@@ -3165,6 +3165,83 @@ def test_apply_thinking_to_body_normalizes_openai_passthrough():
     assert "chat_template_kwargs" not in body
 
 
+def test_apply_thinking_override_disables_reasoning_effort_too(monkeypatch):
+    # Inkling 2 Mini's template ignores enable_thinking and reads
+    # chat_template_kwargs.reasoning_effort, defaulting to "high" when omitted.
+    # think=False must therefore set BOTH fields.
+    monkeypatch.delenv("LLAMA_REASONING_BUDGET", raising=False)
+    payload = {"model": "x"}
+    alpaca_proxy.apply_thinking_override(payload, {"think": False})
+    assert payload["thinking"] is False
+    assert payload["chat_template_kwargs"]["enable_thinking"] is False
+    assert payload["chat_template_kwargs"]["reasoning_effort"] == "none"
+
+
+def test_apply_thinking_override_forwards_explicit_reasoning_effort():
+    # An explicit effort is forwarded into the template kwargs, and it wins over
+    # the "none" default that think=False would otherwise set.
+    payload = {"model": "x"}
+    alpaca_proxy.apply_thinking_override(
+        payload, {"think": False, "reasoning_effort": "low"}
+    )
+    assert payload["thinking"] is False
+    assert payload["chat_template_kwargs"]["enable_thinking"] is False
+    assert payload["chat_template_kwargs"]["reasoning_effort"] == "low"
+
+    # Even with thinking left alone, the effort still reaches the template.
+    payload = {"model": "x"}
+    alpaca_proxy.apply_thinking_override(payload, {"reasoning_effort": "minimal"})
+    assert payload["chat_template_kwargs"]["reasoning_effort"] == "minimal"
+
+    # Ollama-style nesting under options is accepted too.
+    payload = {"model": "x"}
+    alpaca_proxy.apply_thinking_override(payload, {"options": {"reasoning_effort": "medium"}})
+    assert payload["chat_template_kwargs"]["reasoning_effort"] == "medium"
+
+
+def test_resolve_reasoning_effort_precedence():
+    assert alpaca_proxy.resolve_reasoning_effort({"reasoning_effort": "low"}) == "low"
+    assert alpaca_proxy.resolve_reasoning_effort({"reasoning-effort": "high"}) == "high"
+    assert alpaca_proxy.resolve_reasoning_effort({"options": {"reasoning_effort": "none"}}) == "none"
+    assert (
+        alpaca_proxy.resolve_reasoning_effort({"chat_template_kwargs": {"reasoning_effort": "minimal"}})
+        == "minimal"
+    )
+    # Top-level wins over the nested shapes.
+    assert (
+        alpaca_proxy.resolve_reasoning_effort(
+            {"reasoning_effort": "low", "options": {"reasoning_effort": "high"}}
+        )
+        == "low"
+    )
+    assert alpaca_proxy.resolve_reasoning_effort({}) is None
+    assert alpaca_proxy.resolve_reasoning_effort({"options": {}}) is None
+    assert alpaca_proxy.resolve_reasoning_effort({"chat_template_kwargs": {}}) is None
+
+
+def test_apply_thinking_override_voice_origin_sets_reasoning_effort_none():
+    # The voice default disables thinking; the effort must follow it so a
+    # reasoning_effort-only template stops reasoning too.
+    payload = {"model": "x", "n_predict": 120}
+    alpaca_proxy.apply_thinking_override(payload, {}, request_source="voice/assistant")
+    assert payload["thinking"] is False
+    assert payload["chat_template_kwargs"]["enable_thinking"] is False
+    assert payload["chat_template_kwargs"]["reasoning_effort"] == "none"
+
+    # A caller's explicit effort still wins over the voice default.
+    payload = {"model": "x"}
+    alpaca_proxy.apply_thinking_override(
+        payload, {"reasoning_effort": "low"}, request_source="voice/assistant"
+    )
+    assert payload["thinking"] is False
+    assert payload["chat_template_kwargs"]["reasoning_effort"] == "low"
+
+    # apply_thinking_to_body (raw passthrough path) applies it without thinking.
+    body = {"model": "x", "reasoning_effort": "low"}
+    alpaca_proxy.apply_thinking_to_body(body, "openai/client")
+    assert body["chat_template_kwargs"]["reasoning_effort"] == "low"
+
+
 # ---------------------------------------------------------------------------
 # Token-count passthrough in streamed done frames
 # (regression: llama-server streaming frames carry counts only inside

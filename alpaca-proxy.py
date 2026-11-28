@@ -2065,13 +2065,43 @@ def apply_voice_thinking_default(body, request_state):
         body["think"] = False
 
 
-def _merge_thinking_fields(target, think_val):
-    """Merge the upstream thinking controls into ``target`` for ``think_val``.
+def resolve_reasoning_effort(body):
+    """Return the caller's explicit ``reasoning_effort``, or None if unspecified.
 
-    With thinking disabled we set both the ``thinking`` field and the
-    ``chat_template_kwargs.enable_thinking`` kwarg: the field alone is not
-    honoured by every llama.cpp build, while the template kwarg is applied at
-    render time and is the form proven to actually suppress the thinking phase.
+    Some chat templates do not read ``enable_thinking`` at all: Inkling 2 Mini
+    reads ``chat_template_kwargs.reasoning_effort`` and defaults it to 0.9
+    ("high") whenever it is omitted, so ``enable_thinking: false`` alone leaves
+    it reasoning. The value is accepted top-level, under ``options`` (the Ollama
+    shape) or already inside ``chat_template_kwargs`` (the literal llama.cpp
+    shape). Strings (``"none"``/``"low"``/...) and numbers both pass through.
+    """
+    if body.get("reasoning_effort") is not None:
+        return body["reasoning_effort"]
+    if body.get("reasoning-effort") is not None:
+        return body["reasoning-effort"]
+    options = body.get("options")
+    if isinstance(options, dict):
+        for key in ("reasoning_effort", "reasoning-effort"):
+            if options.get(key) is not None:
+                return options[key]
+    ct_kwargs = body.get("chat_template_kwargs")
+    if isinstance(ct_kwargs, dict):
+        for key in ("reasoning_effort", "reasoning-effort"):
+            if ct_kwargs.get(key) is not None:
+                return ct_kwargs[key]
+    return None
+
+
+def _merge_thinking_fields(target, think_val, reasoning_effort=None):
+    """Merge the upstream thinking controls into ``target``.
+
+    With thinking disabled we set the ``thinking`` field, the
+    ``chat_template_kwargs.enable_thinking`` kwarg and the
+    ``chat_template_kwargs.reasoning_effort`` kwarg: the field alone is not
+    honoured by every llama.cpp build, ``enable_thinking`` is not read by every
+    chat template, and a template that only knows ``reasoning_effort`` (Inkling
+    2 Mini) reasons whenever it is omitted. A caller-supplied
+    ``reasoning_effort`` is forwarded as-is, even when thinking is not disabled.
     """
     if think_val is False:
         target["thinking"] = False
@@ -2079,10 +2109,20 @@ def _merge_thinking_fields(target, think_val):
         if not isinstance(ct_kwargs, dict):
             ct_kwargs = {}
         ct_kwargs["enable_thinking"] = False
+        if reasoning_effort is not None:
+            ct_kwargs["reasoning_effort"] = reasoning_effort
+        else:
+            ct_kwargs.setdefault("reasoning_effort", "none")
         target["chat_template_kwargs"] = ct_kwargs
     else:
         # Keep thinking enabled downstream so reasoning models do not crash.
         target["thinking"] = True
+        if reasoning_effort is not None:
+            ct_kwargs = target.get("chat_template_kwargs")
+            if not isinstance(ct_kwargs, dict):
+                ct_kwargs = {}
+            ct_kwargs["reasoning_effort"] = reasoning_effort
+            target["chat_template_kwargs"] = ct_kwargs
     return target
 
 
@@ -2095,11 +2135,12 @@ def apply_thinking_to_body(body, request_source=None):
     Returns the body unchanged when the caller expressed no preference.
     """
     think_val = resolve_think_value(body)
+    reasoning_effort = resolve_reasoning_effort(body)
     if think_val is None and request_source == "voice/assistant":
         think_val = False
-    if think_val is None:
+    if think_val is None and reasoning_effort is None:
         return body
-    return _merge_thinking_fields(body, think_val)
+    return _merge_thinking_fields(body, think_val, reasoning_effort)
 
 
 def apply_thinking_override(payload, body, request_source=None):
@@ -2107,10 +2148,11 @@ def apply_thinking_override(payload, body, request_source=None):
     # forcing thinking on (which left reasoning models burning their whole
     # budget on the thinking phase and returning empty content).
     think_val = resolve_think_value(body)
+    reasoning_effort = resolve_reasoning_effort(body)
     if think_val is None and request_source == "voice/assistant":
         think_val = False
 
-    _merge_thinking_fields(payload, think_val)
+    _merge_thinking_fields(payload, think_val, reasoning_effort)
 
     # Forward an explicit reasoning-budget cap when the caller supplied one.
     # llama.cpp's --reasoning-budget N (-1 unrestricted, 0 immediate end)

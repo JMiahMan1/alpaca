@@ -28,6 +28,7 @@ import context_awareness
 # (models.ini section / {alias}.profile.json) and the [benchmark] default
 # section. No budget configured -> thinking off, no reasoning_budget sent.
 from llm_benchmark_suite import (
+    PHASE2_THINKING_HEADROOM,
     _effective_reasoning_budget,
     _effective_thinking,
     _model_sampling_options,
@@ -48,6 +49,13 @@ from web.thermal import ThermalAbortError, ThermalWatchdog
 # for many minutes; a hard non-streaming deadline kills healthy requests while
 # llama-server is still generating (observed as "Connection handling canceled").
 _STREAM_TIMEOUT = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0)
+
+#: Thinking headroom used when a model has thinking enabled but no configured
+#: reasoning budget and no per-test estimate (a profile may set
+#: ``"thinking": true`` alone). A model that reasons whether or not it is asked
+#: to (Inkling 2 Mini, lfm2.5) otherwise spends the whole 100-300 token answer
+#: cap inside the reasoning stream and returns empty content.
+DEFAULT_THINKING_HEADROOM = 1024
 
 
 async def _read_chat_stream(resp: httpx.Response, watchdog: Any = None) -> dict:
@@ -1092,9 +1100,18 @@ class SharedLLMModelBenchmark:
         # settable [benchmark] default; nothing configured = thinking off).
         thinking = _effective_thinking(model)
         reasoning_budget = _effective_reasoning_budget(model)
-        if thinking and reasoning_budget:
-            # Reasoning headroom: thinking phase + full answer must fit.
-            effective_max_tokens = context_awareness.turn_budget(ctx, est_tokens, max_tokens + 2 * reasoning_budget)
+        if thinking:
+            # Reasoning headroom: the thinking phase plus the complete answer
+            # must fit. A profile can enable thinking without a budget, and an
+            # always-thinking model then spends a 100-300 token cap entirely on
+            # reasoning and answers nothing.
+            if reasoning_budget and reasoning_budget > 0:
+                headroom = 2 * reasoning_budget
+            elif reasoning_estimate > 0:
+                headroom = 2 * reasoning_estimate
+            else:
+                headroom = 2 * DEFAULT_THINKING_HEADROOM
+            effective_max_tokens = context_awareness.turn_budget(ctx, est_tokens, max_tokens + headroom)
         else:
             effective_max_tokens = context_awareness.turn_budget(ctx, est_tokens, max_tokens)
         if effective_max_tokens <= 0:
@@ -1145,20 +1162,30 @@ class SharedLLMModelBenchmark:
 
                         if eval_cnt >= effective_max_tokens:
                             try:
+                                phase2_messages = [
+                                    {"role": "user", "content": prompt},
+                                    {"role": "assistant", "content": content},
+                                    {
+                                        "role": "user",
+                                        "content": "[System: You are halfway through your token budget. Please come up with an answer quickly.]",
+                                    },
+                                ]
+                                # A run that used its whole budget gets a bigger
+                                # answer phase, not the same one: handing it the
+                                # same cap let an always-thinking model reason
+                                # again and answer nothing (see _phase2_num_predict).
+                                phase2_max_tokens = context_awareness.turn_budget(
+                                    ctx,
+                                    context_awareness.estimate_prompt_tokens(phase2_messages),
+                                    effective_max_tokens * (PHASE2_THINKING_HEADROOM if thinking else 1),
+                                )
                                 payload2 = {
                                     "model": model,
-                                    "messages": [
-                                        {"role": "user", "content": prompt},
-                                        {"role": "assistant", "content": content},
-                                        {
-                                            "role": "user",
-                                            "content": "[System: You are halfway through your token budget. Please come up with an answer quickly.]",
-                                        },
-                                    ],
+                                    "messages": phase2_messages,
                                     "stream": True,
                                     "think": thinking,
                                     "options": {
-                                        "num_predict": effective_max_tokens,
+                                        "num_predict": phase2_max_tokens,
                                         "temperature": _model_temperature(model),
                                         **_model_sampling_options(model),
                                     },
@@ -1220,13 +1247,18 @@ class SharedLLMModelBenchmark:
                                     f"{prompt}\n{content}\n"
                                     f"[System: You are halfway through your token budget. Please come up with an answer quickly.]"
                                 )
+                                phase2_max_tokens = context_awareness.turn_budget(
+                                    ctx,
+                                    context_awareness.estimate_prompt_tokens([{"role": "user", "content": new_prompt}]),
+                                    effective_max_tokens * (PHASE2_THINKING_HEADROOM if thinking else 1),
+                                )
                                 payload2 = {
                                     "model": model,
                                     "prompt": new_prompt,
                                     "stream": True,
                                     "think": thinking,
                                     "options": {
-                                        "num_predict": effective_max_tokens,
+                                        "num_predict": phase2_max_tokens,
                                         "temperature": _model_temperature(model),
                                         **_model_sampling_options(model),
                                     },

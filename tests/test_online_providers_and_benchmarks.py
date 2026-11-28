@@ -1480,7 +1480,10 @@ async def test_query_model_impl_streams_via_proxy_and_continues_phase2(tmp_path,
         return real_client(transport=httpx.MockTransport(handler))
 
     bench = SharedLLMModelBenchmark()
-    with patch("web.shared_llm_benchmark.httpx.AsyncClient", side_effect=client_factory):
+    with (
+        patch("web.shared_llm_benchmark.httpx.AsyncClient", side_effect=client_factory),
+        patch("context_awareness.httpx.AsyncClient", side_effect=client_factory),
+    ):
         res = await bench.query_model(model="local-model", use_proxy=True, prompt="hi", max_tokens=4)
 
     assert len(seen) == 2
@@ -1491,6 +1494,96 @@ async def test_query_model_impl_streams_via_proxy_and_continues_phase2(tmp_path,
     assert res["success"] is True
     assert res["response"].replace("\n", "").endswith("part2")
     assert res["tokens_generated"] == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_proxy", [True, False])
+async def test_thinking_model_without_budget_gets_headroom_and_doubled_phase2(
+    tmp_path, monkeypatch, use_proxy
+):
+    """A profile may enable thinking without a reasoning budget.
+
+    Inkling 2 Mini (``"thinking": true``) then ran SharedLLM's 100-token
+    classification tasks on a plain answer cap, spent every token reasoning and
+    scored 25% with ``response: '\\n'``. Thinking on must add headroom even with
+    no budget, and a run that still exhausts its cap gets a bigger answer phase,
+    not the same one.
+    """
+    from unittest.mock import patch
+
+    import httpx
+
+    import llm_benchmark_suite as suite
+    from web.shared_llm_benchmark import DEFAULT_THINKING_HEADROOM, SharedLLMModelBenchmark
+
+    ini = tmp_path / "models.ini"
+    ini.write_text("[*]\ntemperature = 0.5\n\n[think-model--q4]\nctx-size = 32768\n")
+    (tmp_path / "think-model--q4.profile.json").write_text(json.dumps({"thinking": True}))
+    monkeypatch.setenv("MODELS_INI_PATH", str(ini))
+
+    # The precondition of the bug: thinking on, no budget configured.
+    assert suite._effective_thinking("think-model:q4") is True
+    assert suite._effective_reasoning_budget("think-model:q4") is None
+
+    max_tokens = 100
+    first_cap = max_tokens + 2 * DEFAULT_THINKING_HEADROOM
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/admin/runtime":
+            return httpx.Response(
+                200,
+                json={"loaded_models": [
+                    {"name": "think-model:q4", "backend_model": "think-model:q4",
+                     "running_settings": {"ctx-size": "32768"}}
+                ]},
+            )
+        body = json.loads(request.content.decode())
+        seen.append(body)
+        if len(seen) == 1:
+            # Every token went into the reasoning stream: content is empty.
+            metrics = {"eval_count": first_cap, "eval_duration": 5000, "prompt_eval_duration": 100}
+            raw = (
+                _chat_ndjson([{"thinking": "reasoning..."}], metrics)
+                if use_proxy
+                else _generate_ndjson([], metrics)
+            )
+            return httpx.Response(200, content=raw)
+        metrics = {"eval_count": 3, "eval_duration": 10}
+        raw = _chat_ndjson([{"content": "light_on"}], metrics) if use_proxy else _generate_ndjson(["light_on"], metrics)
+        return httpx.Response(200, content=raw)
+
+    real_client = httpx.AsyncClient
+
+    def client_factory(*args, **kwargs):
+        kwargs.pop("timeout", None)
+        return real_client(transport=httpx.MockTransport(handler))
+
+    bench = SharedLLMModelBenchmark()
+    if not use_proxy:
+        monkeypatch.setattr(bench, "OLLAMA_SERVER_URLS", ["http://direct-mock"])
+    # The context-window guard builds its own client from context_awareness.httpx, so
+    # patching only the benchmark module's client left it able to dial a real proxy and
+    # spend the whole 300 s resolve timeout (warm-up retries plus polling) per case.
+    with (
+        patch("web.shared_llm_benchmark.httpx.AsyncClient", side_effect=client_factory),
+        patch("context_awareness.httpx.AsyncClient", side_effect=client_factory),
+    ):
+        res = await bench.query_model(
+            model="think-model:q4", use_proxy=use_proxy, prompt="hi", max_tokens=max_tokens
+        )
+
+    assert res["success"] is True
+    assert len(seen) == 2
+    # Phase 1: headroom, not the bare 100-token answer cap.
+    assert seen[0]["options"]["num_predict"] == first_cap
+    assert seen[0]["options"]["num_predict"] > max_tokens
+    assert seen[0]["think"] is True
+    # Phase 2: doubled for the answer phase, and still thinking.
+    assert seen[1]["options"]["num_predict"] == first_cap * 2
+    assert seen[1]["think"] is True
+    assert res["response"].strip() == "light_on"
+    assert res["tokens_generated"] == first_cap + 3
 
 
 @pytest.mark.asyncio
