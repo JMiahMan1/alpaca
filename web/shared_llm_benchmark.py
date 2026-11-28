@@ -891,6 +891,9 @@ class SharedLLMModelBenchmark:
           case-insensitively.
         - ``min_args`` / ``allow_any_nonempty_args``: tolerate tools whose
           argument name varies while still refusing an empty call.
+        - ``required_arg_substrings``: every substring must appear
+          case-insensitively in the serialized arguments (used to require the
+          specific entities the user named, not just a well-formed call).
         """
         req_tool = str(task.get("required_tool", "")).lower()
         req_args = task.get("required_args", []) or []
@@ -926,7 +929,21 @@ class SharedLLMModelBenchmark:
             args_matched = True
             arg_values_matched = True
 
-        passed = bool(json_val["valid_json"] and tool_matched and args_matched and arg_values_matched)
+        arg_substrings_matched = True
+        required_arg_substrings = task.get("required_arg_substrings") or []
+        if required_arg_substrings:
+            serialized_args = json.dumps(args_obj, ensure_ascii=False, default=str).lower()
+            arg_substrings_matched = all(
+                str(needle).lower() in serialized_args for needle in required_arg_substrings
+            )
+
+        passed = bool(
+            json_val["valid_json"]
+            and tool_matched
+            and args_matched
+            and arg_values_matched
+            and arg_substrings_matched
+        )
         return {
             "valid_json": json_val["valid_json"],
             "emitted_tool": emitted,
@@ -936,6 +953,7 @@ class SharedLLMModelBenchmark:
             "tool_match": tool_matched,
             "args_match": args_matched,
             "arg_values_match": arg_values_matched,
+            "arg_substrings_match": arg_substrings_matched,
             "parsed": parsed,
             "error": json_val.get("error"),
             "is_complete": passed,
@@ -980,6 +998,113 @@ class SharedLLMModelBenchmark:
             "length_ok": length_ok,
             "length": len(text.strip()),
             "is_complete": passed,
+        }
+
+    def grade_structured_prose(self, response_text: str, task: dict) -> dict:
+        """Grade a structured prose answer with headings, a table, and facts.
+
+        Optional task keys:
+        - ``min_words`` / ``max_words``: word-count bounds.
+        - ``required_headings``: each heading must appear, case-insensitively,
+          on a line that starts with ``#``.
+        - ``require_table``: require a markdown table (a pipe and a separator).
+        - ``required_groups``: each group is a list of alternatives; at least
+          one must appear case-insensitively. Groups verify independent
+          dimensions (context, history, language, citations, honesty).
+        - ``forbidden_prefixes`` / ``forbidden_substrings``: reject
+          meta-chatter openings and explicitly disallowed content.
+        """
+        text = (response_text or "").strip()
+        lower = text.lower()
+        word_count = len(text.split())
+
+        word_count_ok = True
+        if task.get("min_words") is not None:
+            word_count_ok = word_count >= int(task["min_words"])
+        if task.get("max_words") is not None:
+            word_count_ok = word_count_ok and word_count <= int(task["max_words"])
+
+        heading_lines = [
+            line.strip().lower() for line in text.splitlines() if line.strip().startswith("#")
+        ]
+        headings_ok = all(
+            any(str(required).lower() in line for line in heading_lines)
+            for required in (task.get("required_headings") or [])
+        )
+
+        table_ok = True
+        if task.get("require_table"):
+            table_ok = "|" in text and ("---" in text or "--" in text)
+
+        missing_groups: list[int] = []
+        for index, group in enumerate(task.get("required_groups") or []):
+            options = group if isinstance(group, (list, tuple)) else [group]
+            if not any(str(option).lower() in lower for option in options):
+                missing_groups.append(index)
+        groups_ok = not missing_groups
+
+        forbidden_prefixes = [str(p).lower() for p in (task.get("forbidden_prefixes") or [])]
+        forbidden_substrings = [str(s).lower() for s in (task.get("forbidden_substrings") or [])]
+        no_forbidden = not any(lower.startswith(prefix) for prefix in forbidden_prefixes) and not any(
+            substring in lower for substring in forbidden_substrings
+        )
+
+        is_complete = word_count_ok and headings_ok and table_ok and groups_ok and no_forbidden
+        return {
+            "word_count": word_count,
+            "word_count_ok": word_count_ok,
+            "headings_ok": headings_ok,
+            "table_ok": table_ok,
+            "groups_ok": groups_ok,
+            "missing_groups": missing_groups,
+            "no_forbidden": no_forbidden,
+            "is_complete": is_complete,
+        }
+
+    def grade_voice_reply(self, response_text: str, task: dict) -> dict:
+        """Grade a reply that will be spoken aloud by TTS.
+
+        Optional task keys:
+        - ``min_words`` (default 8) / ``max_words`` (default 55).
+        - ``max_sentences`` (default 3).
+        - ``required_groups``: each group is a list of alternatives; at least
+          one must appear case-insensitively.
+
+        Markdown, code fences, braces, and bullet/numbered list lines make the
+        reply fail, because a speech synthesizer would read them literally.
+        """
+        text = (response_text or "").strip()
+        lower = text.lower()
+        word_count = len(text.split())
+
+        min_words = int(task.get("min_words", 8))
+        max_words = int(task.get("max_words", 55))
+        words_ok = min_words <= word_count <= max_words
+
+        # Mask decimals and clock times so "5:30" and "1.5" are not sentence breaks.
+        masked = re.sub(r"(?<=\d)\.(?=\d)", "", text)
+        masked = re.sub(r"(?<=\d):(?=\d)", "", masked)
+        sentence_count = len([chunk for chunk in re.split(r"[.!?]+", masked) if chunk.strip()])
+        sentences_ok = sentence_count <= int(task.get("max_sentences", 3))
+
+        has_markdown = any(token in text for token in ("**", "__", "`", "#", "{", "}"))
+        has_list_line = bool(re.search(r"^\s*(?:[-*•]|\d+\.)\s+", text, re.MULTILINE))
+        clean_speech = not has_markdown and not has_list_line
+
+        groups_ok = True
+        for group in task.get("required_groups") or []:
+            options = group if isinstance(group, (list, tuple)) else [group]
+            if not any(str(option).lower() in lower for option in options):
+                groups_ok = False
+                break
+
+        is_complete = words_ok and sentences_ok and clean_speech and groups_ok
+        return {
+            "word_count": word_count,
+            "sentence_count": sentence_count,
+            "clean_speech": clean_speech,
+            "groups_ok": groups_ok,
+            "is_complete": is_complete,
         }
 
     def grade_search_replace_patch(self, response_text: str, task: dict) -> dict:
@@ -2530,6 +2655,115 @@ class SharedLLMModelBenchmark:
                     ),
                 ],
             },
+            {
+                "id": "hard_write_structured_devotional",
+                "category": "Writing & Exegesis",
+                "label": "Writing: contextual devotional on Philippians 4:11-13",
+                "prompt": '/no_think Write a concise, biblically accurate devotional study on Philippians 4:11-13 (150-380 words) using exactly these three markdown section headings, in this order:\n## Historical & Literary Context\n## Linguistic Insight\n## Practical Application\n\nRequirements:\n- Ground verse 13 in its actual literary context within Paul\'s argument in Philippians 4, not as a standalone slogan.\n- Explain the historical setting: where Paul was and why he was there when he wrote to the church at Philippi.\n- Highlight at least one relevant original Greek term from verses 11-13 and explain what it means in context.\n- Give grounded, concrete practical application that follows from the passage.\n- Start directly with the first heading. Do not add a preamble or closing chatter.',
+                "max_tokens": 700,
+                "task_type": "structured_prose",
+                "min_words": 120,
+                "max_words": 420,
+                "required_headings": [
+                    "historical & literary context",
+                    "linguistic insight",
+                    "practical application",
+                ],
+                "required_groups": [
+                    ["philippians 4", "4:11", "4:13"],
+                    [
+                        "contentment",
+                        "content",
+                        "abundance",
+                        "plenty",
+                        "need",
+                        "want",
+                        "hunger",
+                        "hardship",
+                        "circumstances",
+                    ],
+                    [
+                        "prison",
+                        "imprison",
+                        "chains",
+                        "captivity",
+                        "house arrest",
+                        "roman custody",
+                        "epaphroditus",
+                    ],
+                    ["autark", "αὐτάρκ", "endynam", "ἐνδυναμ", "memy", "μεμύη", "stoic"],
+                    ["christ", "lord", "strengthen", "empower", "sufficien"],
+                ],
+                "forbidden_prefixes": ["here is", "sure,", "sure!", "certainly", "below is"],
+            },
+            {
+                "id": "hard_research_conflicting_sources",
+                "category": "Research & Synthesis",
+                "label": "Research: reconcile conflicting source documents",
+                "prompt": '/no_think Synthesize a short research brief from these four source excerpts about Nextcloud backup retention and power resilience.\n\n[src_1] Backup runbook (January 2026): Nightly Nextcloud snapshots are retained for 14 days on the local NAS.\n[src_2] Cron schedule: An encrypted off-site sync runs every Sunday at 03:00 to Backblaze B2.\n[src_3] Admin changelog (October 2026): The retention policy was updated to 30 days on the local NAS after a drive expansion.\n[src_4] Power audit note: The 1500VA UPS covers the router and NAS, but runtime under full GPU inference load has not been measured yet.\n\nWrite a concise research synthesis (60-400 words) that:\n- includes a markdown comparison table of the four sources,\n- cites every source inline using its label ([src_1], [src_2], [src_3], [src_4]),\n- explicitly calls out the contradiction in the local NAS retention policy,\n- states plainly what remains unmeasured; do not invent a runtime number.\n\nStart directly with the synthesis. No preamble.',
+                "max_tokens": 600,
+                "task_type": "structured_prose",
+                "min_words": 60,
+                "max_words": 400,
+                "require_table": True,
+                "required_groups": [
+                    ["[src_1]"],
+                    ["[src_2]"],
+                    ["[src_3]"],
+                    ["[src_4]"],
+                    ["contradict", "conflict", "discrepanc", "differ", "supersede", "updated", "mismatch"],
+                    ["14"],
+                    ["30"],
+                    [
+                        "not been measured",
+                        "not measured",
+                        "unmeasured",
+                        "unknown",
+                        "untested",
+                        "not yet measured",
+                        "no measurement",
+                    ],
+                ],
+            },
+            {
+                "id": "hard_tool_dense_disambiguation",
+                "category": "Harness Delegation",
+                "label": "Tool use: pick the right tool from a dense catalog",
+                "prompt": '/no_think The household assistant has this 8-tool catalog:\n- CalendarRequest(action, title, start, end)\n- ChoreRequest(action, chore, assignee, due)\n- TimerRequest(action, duration_minutes, label)\n- TodoListRequest(action: "list" | "add" | "complete", item, list_name)\n- NoteRequest(action, title, body)\n- DelegateRavenRequest(task, reason)\n- DelegateLookupRequest(query, scope)\n- ContextSearchRequest(query, sources)\n\nThe user says: "We ran out of olive oil and whole milk — add both to the household grocery list."\n\nChoose exactly one tool and output ONLY valid JSON in this shape:\n{"tool": "<tool name>", "args": {"action": "<action>", "item": "<items>", "list_name": "<list>"}}\nDo not explain.',
+                "max_tokens": 200,
+                "task_type": "tool_request",
+                "required_tool": "todolistrequest",
+                "required_args": ["action"],
+                "expected_arg_values": {"action": ["add", "create", "append"]},
+                "required_arg_substrings": ["olive oil", "milk"],
+                "min_args": 2,
+                "allow_any_nonempty_args": False,
+            },
+            {
+                "id": "hard_conv_voice_concise_memory",
+                "category": "Conversation & Voice",
+                "label": "Voice: concise reply that remembers earlier constraints",
+                "prompt": '/no_think You are a warm, concise voice assistant. This is a spoken conversation; your reply will be read aloud by TTS.\n\nEarlier, the user said: "Quick reminder: Michele is strictly dairy-free, and the kids have soccer practice at 5:30 PM tonight."\n\nNow the user asks: "What\'s a fast dinner idea for tonight?"\n\nReply in 1-2 spoken sentences (under 45 words). Plain spoken English only: no markdown, no bullets, no bolding, no JSON. Remember what the user told you earlier and honor both constraints.',
+                "max_tokens": 180,
+                "task_type": "voice_reply",
+                "min_words": 10,
+                "max_words": 55,
+                "max_sentences": 3,
+                "required_groups": [
+                    ["dairy-free", "dairy free", "no dairy", "without dairy", "non-dairy", "nondairy"],
+                    [
+                        "quick",
+                        "fast",
+                        "minute",
+                        "5:30",
+                        "soccer",
+                        "practice",
+                        "before",
+                        "ready",
+                        "easy",
+                    ],
+                ],
+            },
         ]
 
     async def run_shared_llm_benchmarks(
@@ -2944,6 +3178,18 @@ class SharedLLMModelBenchmark:
                             "is_complete": passed,
                         }
                         res["success"] = passed
+
+                    elif task_type == "structured_prose":
+                        # Headings, tables, word bounds and independent fact
+                        # groups, so a fluent but shallow answer cannot pass.
+                        validation_results = self.grade_structured_prose(response_text, task)
+                        res["success"] = validation_results["is_complete"]
+
+                    elif task_type == "voice_reply":
+                        # A spoken answer must be short, plain text, and honor
+                        # everything the conversation already established.
+                        validation_results = self.grade_voice_reply(response_text, task)
+                        res["success"] = validation_results["is_complete"]
 
                 response_present = bool(res.get("response"))
                 learning_eligible = bool(res["success"] and response_present and not res.get("error"))

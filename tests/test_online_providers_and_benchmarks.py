@@ -1383,11 +1383,18 @@ def test_shared_llm_v3_task_inventory():
         "hard_reason_delegation_guardrail",
         "hard_reason_concurrent_cache_bug",
     }
+    new_ids = {
+        "hard_write_structured_devotional",
+        "hard_research_conflicting_sources",
+        "hard_tool_dense_disambiguation",
+        "hard_conv_voice_concise_memory",
+    }
     assert len(original_ids) == 49
     assert len(v3_ids) == 13
     assert len(hard_ids) == 5
-    assert len(tasks) == 67
-    assert set(ids) == original_ids | v3_ids | hard_ids
+    assert len(new_ids) == 4
+    assert len(tasks) == 71
+    assert set(ids) == original_ids | v3_ids | hard_ids | new_ids
 
     by_id = {t["id"]: t for t in tasks}
     assert by_id["patch_search_replace_block"]["task_type"] == "search_replace_patch"
@@ -1437,6 +1444,181 @@ def test_shared_llm_v3_task_inventory():
     lookup_prompt = by_id["delegate_raven_to_lookup"]["prompt"]
     assert "DelegateLookupRequest(query, domain)" in lookup_prompt
     assert "household/RAG lookup" in lookup_prompt
+
+    # The writing/research/voice discriminators carry their grading contract.
+    assert by_id["hard_write_structured_devotional"]["task_type"] == "structured_prose"
+    assert by_id["hard_write_structured_devotional"]["category"] == "Writing & Exegesis"
+    assert len(by_id["hard_write_structured_devotional"]["required_groups"]) == 5
+    assert by_id["hard_research_conflicting_sources"]["task_type"] == "structured_prose"
+    assert by_id["hard_research_conflicting_sources"]["require_table"] is True
+    assert by_id["hard_tool_dense_disambiguation"]["task_type"] == "tool_request"
+    assert by_id["hard_tool_dense_disambiguation"]["required_tool"] == "todolistrequest"
+    assert by_id["hard_tool_dense_disambiguation"]["required_arg_substrings"] == ["olive oil", "milk"]
+    assert by_id["hard_conv_voice_concise_memory"]["task_type"] == "voice_reply"
+    assert by_id["hard_conv_voice_concise_memory"]["max_sentences"] == 3
+
+
+_DEVOTIONAL_PASS = """## Historical & Literary Context
+Philippians 4:11-13 belongs to Paul's closing thanksgiving for the Philippians' gift, not to a slogan about self-confidence. Writing from Roman custody, likely under house arrest in Rome, Paul tells the church at Philippi that he has learned contentment in every circumstance, whether plenty or hunger, abundance or need. The passage answers the Philippians' anxiety about his imprisonment and their own hardship.
+
+## Linguistic Insight
+The key term is autarkeia, usually rendered "contentment" or "self-sufficiency." In Greek moral writing it named a disciplined independence, but Paul redefines it: he has learned this state "in Christ." The verb memyemai, "I have learned the secret," carries the image of initiation into a mystery, while endynamoo, "strengthen," in verse 13 is present tense: Christ keeps empowering him.
+
+## Practical Application
+Verse 13 is therefore not a promise that Christians can achieve anything they imagine. It is the secret of steady contentment when circumstances are hard: Christ strengthens his people to remain faithful in need and in plenty. Practically, that means naming our actual circumstances honestly, refusing both self-reliance and despair, and asking Christ for strength to serve where he has placed us."""
+
+_DEVOTIONAL_SHALLOW = """## Historical & Literary Context
+This verse is a promise that you can do anything you set your mind to. God wants you to dream big and never accept limitation. Paul was a successful leader who knew that positive thinking unlocks destiny and abundance.
+
+## Linguistic Insight
+The original language simply means that believers have unlimited potential. The word for strength shows that God backs every ambition.
+
+## Practical Application
+Speak victory over your circumstances, chase your biggest goals, and expect success in everything you attempt."""
+
+_RESEARCH_PASS = """The four sources describe a layered backup and power setup, but they do not agree on retention. [src_1] records 14 days of nightly Nextcloud snapshots on the local NAS, while [src_2] adds an encrypted off-site sync to Backblaze B2 every Sunday at 03:00. [src_3] is the later changelog: after a drive expansion, the local retention policy was updated to 30 days. That is a direct conflict with [src_1], and the newer document should supersede the older runbook.
+
+| Source | Claim | Status |
+| --- | --- | --- |
+| [src_1] | 14-day local snapshots | Outdated |
+| [src_2] | Weekly off-site sync | Current |
+| [src_3] | 30-day local retention | Current |
+| [src_4] | UPS covers router and NAS | Partial |
+
+[src_4] says the 1500VA UPS covers the router and NAS, but runtime under full GPU inference load has not been measured. That remains unknown; no runtime figure should be assumed until it is tested."""
+
+
+def test_shared_llm_structured_devotional_grader():
+    bench = SharedLLMModelBenchmark()
+    task = {t["id"]: t for t in bench.get_all_tasks()}["hard_write_structured_devotional"]
+
+    good = bench.grade_structured_prose(_DEVOTIONAL_PASS, task)
+    assert good["is_complete"] is True
+    assert good["word_count_ok"] is True
+    assert good["headings_ok"] is True
+    assert good["table_ok"] is True
+    assert good["groups_ok"] is True
+    assert good["missing_groups"] == []
+    assert good["no_forbidden"] is True
+
+    # A prosperity-style answer stays fluent but loses the passage's context,
+    # the historical setting, the Greek term, and its Christ-centered point.
+    shallow = bench.grade_structured_prose(_DEVOTIONAL_SHALLOW, task)
+    assert shallow["is_complete"] is False
+    assert shallow["word_count_ok"] is False
+    assert 2 in shallow["missing_groups"]
+    assert 3 in shallow["missing_groups"]
+    assert 4 in shallow["missing_groups"]
+
+    preamble = "Here is the devotional study you requested.\n\n" + _DEVOTIONAL_PASS
+    preamble_result = bench.grade_structured_prose(preamble, task)
+    assert preamble_result["no_forbidden"] is False
+    assert preamble_result["is_complete"] is False
+
+    too_long = _DEVOTIONAL_PASS + (" extra" * 400)
+    assert bench.grade_structured_prose(too_long, task)["word_count_ok"] is False
+
+
+def test_shared_llm_research_synthesis_grader():
+    bench = SharedLLMModelBenchmark()
+    task = {t["id"]: t for t in bench.get_all_tasks()}["hard_research_conflicting_sources"]
+
+    good = bench.grade_structured_prose(_RESEARCH_PASS, task)
+    assert good["is_complete"] is True
+    assert good["table_ok"] is True
+    assert good["groups_ok"] is True
+    assert good["missing_groups"] == []
+
+    missing_citation = _RESEARCH_PASS.replace("[src_2]", "the cron source")
+    missing_citation_result = bench.grade_structured_prose(missing_citation, task)
+    assert missing_citation_result["groups_ok"] is False
+    assert 1 in missing_citation_result["missing_groups"]
+    assert missing_citation_result["is_complete"] is False
+
+    no_table = "\n".join(
+        line for line in _RESEARCH_PASS.splitlines() if not line.strip().startswith("|")
+    )
+    no_table_result = bench.grade_structured_prose(no_table, task)
+    assert no_table_result["table_ok"] is False
+    assert no_table_result["is_complete"] is False
+
+    no_unmeasured = _RESEARCH_PASS.replace(
+        "but runtime under full GPU inference load has not been measured",
+        "and runtime under full GPU inference load is adequate",
+    ).replace("That remains unknown;", "That is settled;")
+    no_unmeasured_result = bench.grade_structured_prose(no_unmeasured, task)
+    assert no_unmeasured_result["groups_ok"] is False
+    assert 7 in no_unmeasured_result["missing_groups"]
+    assert no_unmeasured_result["is_complete"] is False
+
+
+def test_shared_llm_tool_dense_disambiguation_grader():
+    bench = SharedLLMModelBenchmark()
+    task = {t["id"]: t for t in bench.get_all_tasks()}["hard_tool_dense_disambiguation"]
+
+    good = (
+        '{"tool": "TodoListRequest", "args": {"action": "add", '
+        '"item": "olive oil and whole milk", "list_name": "household grocery"}}'
+    )
+    good_result = bench.grade_tool_request(good, task)
+    assert good_result["is_complete"] is True
+    assert good_result["resolved_tool"] == "todolistrequest"
+    assert good_result["arg_substrings_match"] is True
+
+    wrong_tool = good.replace("TodoListRequest", "TimerRequest")
+    wrong_tool_result = bench.grade_tool_request(wrong_tool, task)
+    assert wrong_tool_result["tool_match"] is False
+    assert wrong_tool_result["is_complete"] is False
+
+    missing_item = '{"tool": "TodoListRequest", "args": {"action": "add", "list_name": "household"}}'
+    missing_item_result = bench.grade_tool_request(missing_item, task)
+    assert missing_item_result["arg_substrings_match"] is False
+    assert missing_item_result["is_complete"] is False
+
+
+def test_shared_llm_voice_concise_memory_grader():
+    bench = SharedLLMModelBenchmark()
+    task = {t["id"]: t for t in bench.get_all_tasks()}["hard_conv_voice_concise_memory"]
+
+    good = (
+        "Since Michele is dairy-free, how about a quick stir-fry with rice and vegetables "
+        "before soccer practice at 5:30? It comes together in about fifteen minutes and "
+        "everyone can add their own sauce."
+    )
+    good_result = bench.grade_voice_reply(good, task)
+    assert good_result["is_complete"] is True
+    assert good_result["sentence_count"] == 2
+    assert good_result["clean_speech"] is True
+    assert good_result["groups_ok"] is True
+
+    # Clock times and decimals must not inflate the sentence count.
+    decimal_ok = "Dinner at 5:30 works: a quick dairy-free pasta is ready in 1.5 minutes."
+    decimal_result = bench.grade_voice_reply(decimal_ok, task)
+    assert decimal_result["sentence_count"] == 1
+    assert decimal_result["is_complete"] is True
+
+    markdown = "**Dairy-free pasta** is quick and easy.\n- Use rice noodles\n- Skip the cheese"
+    markdown_result = bench.grade_voice_reply(markdown, task)
+    assert markdown_result["clean_speech"] is False
+    assert markdown_result["is_complete"] is False
+
+    too_long = (
+        "Since Michele is dairy-free, a quick stir-fry with rice and vegetables before soccer "
+        "practice at 5:30 is a good choice, and it is easy to prepare, and you can add tofu or "
+        "chicken, and everyone can choose their own sauce, and it will be ready in about fifteen "
+        "minutes, which leaves plenty of time to eat and get the kids to the field."
+    )
+    too_long_result = bench.grade_voice_reply(too_long, task)
+    assert too_long_result["word_count"] > 55
+    assert too_long_result["is_complete"] is False
+
+    forgets_dairy = (
+        "How about a quick stir-fry with rice and vegetables before soccer practice at 5:30? "
+        "It is easy and ready in about fifteen minutes."
+    )
+    forgets_result = bench.grade_voice_reply(forgets_dairy, task)
+    assert forgets_result["groups_ok"] is False
+    assert forgets_result["is_complete"] is False
 
 
 @pytest.mark.asyncio
