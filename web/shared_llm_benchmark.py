@@ -10,6 +10,7 @@ Evaluates LLM models (both local GPU and online providers) based on Jarvis / Sha
 """
 
 import ast
+import asyncio
 import importlib
 import json
 import os
@@ -3023,7 +3024,12 @@ class SharedLLMModelBenchmark:
                     elif task_type == "functional_code":
                         # Execute the answer against the task's functional tests in
                         # a restricted namespace; syntax alone cannot pass it.
-                        validation_results = self.grade_functional_code(response_text, task)
+                        # Run off the event-loop thread: test cases may call
+                        # asyncio.run(), which raises if invoked while this loop
+                        # is already running.
+                        validation_results = await asyncio.to_thread(
+                            self.grade_functional_code, response_text, task
+                        )
                         res["success"] = validation_results["is_complete"]
 
                     elif task_type == "decision_json":

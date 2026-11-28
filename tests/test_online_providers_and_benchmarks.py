@@ -1654,6 +1654,41 @@ async def test_hard_functional_task_runs_in_code_mode(tmp_path):
     assert task_result["success"] is True
 
 
+@pytest.mark.asyncio
+async def test_hard_functional_async_test_cases_run_off_the_event_loop(tmp_path):
+    """Regression: functional_code test cases that call asyncio.run() must pass.
+
+    The benchmark runs inside an active event loop, so grading on that loop
+    would raise "asyncio.run() cannot be called from a running event loop".
+    """
+    bench = SharedLLMModelBenchmark()
+    bench.RESULTS_DIR = tmp_path / "results"
+    bench.MODELS_DIR = tmp_path / "results" / "models"
+    bench.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    bench.MODELS_DIR.mkdir(parents=True, exist_ok=True)
+
+    async def fake_query(model, use_proxy, prompt, max_tokens=4000, **kwargs):
+        return {
+            "success": True,
+            "latency": 0.01,
+            "response": _HARD_CONCURRENCY_SOLUTION,
+            "tokens_generated": 128,
+            "error": None,
+        }
+
+    with patch.object(bench, "query_model", new=fake_query):
+        results = await bench.run_shared_llm_benchmarks(
+            models=["test-model"],
+            use_proxy=False,
+            task_ids=["hard_reason_concurrent_cache_bug"],
+        )
+
+    assert results["status"] == "completed"
+    task_result = results["results"][0]["tasks"][0]
+    assert task_result["test_id"] == "hard_reason_concurrent_cache_bug"
+    assert task_result["success"] is True, task_result
+
+
 def test_shared_llm_raven_plan_tasks_present():
     bench = SharedLLMModelBenchmark()
     plan_tasks = [t for t in bench.get_all_tasks() if t["task_type"] == "raven_plan"]
