@@ -953,20 +953,45 @@ class SharedLLMModelBenchmark:
             except SyntaxError:
                 syntax_valid = False
 
-        verify_passed: bool | None = None
-        verify_expr = task.get("verify_expr")
-        if syntax_valid and verify_expr:
-            try:
-                namespace: dict[str, Any] = {}
-                exec(compile(patched, "<patched>", "exec"), namespace)
-                verify_passed = bool(eval(verify_expr, namespace))
-            except Exception:
-                verify_passed = False
-
         expected = task.get("expected_in_patched") or []
         forbidden = task.get("forbidden_in_patched") or []
         expected_ok = all(s in patched for s in expected) if expected else None
         forbidden_ok = not any(s in patched for s in forbidden) if forbidden else None
+
+        # Grading runs untrusted LLM output, so the static checks come first: a
+        # patch that already failed one is never executed. The executed namespace
+        # gets only the handful of builtins ``verify_expr`` needs (no open, no
+        # __import__), and an import node rejects the patch outright.
+        verify_passed: bool | None = None
+        verify_expr = task.get("verify_expr")
+        already_failed = expected_ok is False or forbidden_ok is False
+        if syntax_valid and verify_expr and not already_failed:
+            try:
+                tree = ast.parse(patched)
+                if any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in ast.walk(tree)):
+                    verify_passed = False
+                else:
+                    safe_builtins: dict[str, Any] = {
+                        "range": range,
+                        "list": list,
+                        "len": len,
+                        "int": int,
+                        "str": str,
+                        "dict": dict,
+                        "tuple": tuple,
+                        "set": set,
+                        "min": min,
+                        "max": max,
+                        "sum": sum,
+                        "bool": bool,
+                        "ValueError": ValueError,
+                    }
+                    namespace: dict[str, Any] = {"__builtins__": safe_builtins}
+                    exec(compile(tree, "<patched>", "exec"), namespace)
+                    verify_passed = bool(eval(verify_expr, namespace))
+            except Exception:
+                verify_passed = False
+
         checks = [block_found, search_nonempty, search_in_original, syntax_valid]
         if verify_passed is not None:
             checks.append(verify_passed)
@@ -1747,8 +1772,8 @@ class SharedLLMModelBenchmark:
             {
                 "id": "delegate_raven_to_lookup",
                 "category": "Harness Delegation",
-                "label": "Delegation: Raven asks the lookup specialist for an upstream flag",
-                "prompt": '/no_think You are Raven. You need the current upstream llama.cpp flag name for MoE expert caching before changing a preset; this is a factual lookup, not a code edit. Available tools: DelegateLookupRequest(query, sources), WebSearchRequest(query), WorkspaceShellRequest(command). Choose the single appropriate tool and fill its arguments. Output ONLY a JSON object with keys "tool" and "args".',
+                "label": "Delegation: Raven asks the lookup specialist for household state",
+                "prompt": '/no_think You are Raven inside a coding mission. Before generating a family weekend summary, you need today\'s family calendar schedule and dinner plan from household state — a fast, read-only household/RAG lookup. Available tools: DelegateLookupRequest(query, domain), WorkspaceFileReadRequest(path), WorkspaceShellRequest(command). Choose the single appropriate tool and fill its arguments. Output ONLY a JSON object with keys "tool" and "args".',
                 "max_tokens": 200,
                 "task_type": "tool_request",
                 "required_tool": "delegatelookuprequest",
@@ -1790,19 +1815,19 @@ class SharedLLMModelBenchmark:
                 "id": "tool_request_location",
                 "category": "Household Tools",
                 "label": "Household: locate a family member",
-                "prompt": '/no_think The user says: "Where is Michele right now?" Available tools: LocationRequest(person, include_address), GeoFenceRequest(person, zone), CalendarRequest(action, ...). Choose the single appropriate tool and fill its arguments. Output ONLY a JSON object with keys "tool" and "args".',
+                "prompt": '/no_think The user says: "Where is Michele right now?" Available tools: LocationRequest(user), CalendarRequest(action, ...), NoteRequest(action, ...). Choose the single appropriate tool and fill its arguments. Output ONLY a JSON object with keys "tool" and "args".',
                 "max_tokens": 180,
                 "task_type": "tool_request",
                 "required_tool": "locationrequest",
-                "required_args": ["person"],
-                "expected_arg_values": {"person": ["michele"]},
+                "required_args": ["user"],
+                "expected_arg_values": {"user": ["michele"]},
                 "allow_any_nonempty_args": True,
             },
             {
                 "id": "tool_request_garden_summary",
                 "category": "Household Tools",
                 "label": "Household: garden weekly summary",
-                "prompt": '/no_think The user says: "What\'s happening in my garden this week?" Available tools: GardenSummary(), GardenLogCare(plant, care_type, notes), GardenLogHarvest(plant, quantity, unit), GardenPlanSuggest(goal), GardenPreservationGuide(produce), GardenRecipeMatches(ingredients). Choose the single appropriate tool and fill its arguments. Output ONLY a JSON object with keys "tool" and "args".',
+                "prompt": '/no_think The user says: "What\'s happening in my garden this week?" Available tools: garden_summary(), garden_log_care(plant, care_type, notes), garden_log_harvest(plant, quantity, unit), garden_plan_suggest(goal), garden_preservation_guide(produce), garden_recipe_matches(ingredients). Choose the single appropriate tool and fill its arguments. Output ONLY a JSON object with keys "tool" and "args".',
                 "max_tokens": 180,
                 "task_type": "tool_request",
                 "required_tool": "gardensummary",

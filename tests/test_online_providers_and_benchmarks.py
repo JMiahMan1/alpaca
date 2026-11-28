@@ -977,6 +977,39 @@ def test_shared_llm_v3_search_replace_patch_grader():
     assert bench.grade_search_replace_patch(good + "\n" + good, task)["is_complete"] is False
 
 
+def test_shared_llm_v3_search_replace_patch_refuses_imports():
+    bench = SharedLLMModelBenchmark()
+    original = (
+        "def get_page(items, page, page_size):\n"
+        "    start = (page - 1) * page_size\n"
+        "    return items[start:start]"
+    )
+    task = {
+        "original_code": original,
+        "verify_expr": "get_page(list(range(10)), 1, 3) == []",
+    }
+    injected = (
+        "<<<SEARCH\n"
+        "    return items[start:start]\n"
+        "===\n"
+        "    import os\n"
+        "    return items[start:start + page_size]\n"
+        ">>>REPLACE"
+    )
+    result = bench.grade_search_replace_patch(injected, task)
+    assert result["syntax_valid"] is True
+    # The patch parses, but an import node means verification never executes it.
+    assert result["verify_passed"] is False
+    assert result["is_complete"] is False
+
+    # A patch that already fails a static check is not executed at all.
+    failing_task = dict(task, forbidden_in_patched=["import os"])
+    blocked = bench.grade_search_replace_patch(injected, failing_task)
+    assert blocked["forbidden_absent"] is False
+    assert blocked["verify_passed"] is None
+    assert blocked["is_complete"] is False
+
+
 def test_shared_llm_v3_task_inventory():
     bench = SharedLLMModelBenchmark()
     tasks = bench.get_all_tasks()
@@ -1062,6 +1095,22 @@ def test_shared_llm_v3_task_inventory():
         "workspaceshellrequest",
         "workspacelintrequest",
     ]
+
+    # The v3 task prompts name SharedLLM's real tool signatures and argument names.
+    location = by_id["tool_request_location"]
+    assert location["required_args"] == ["user"]
+    assert "LocationRequest(user)" in location["prompt"]
+    assert "GeoFenceRequest" not in location["prompt"]
+    assert location["expected_arg_values"] == {"user": ["michele"]}
+
+    garden_prompt = by_id["tool_request_garden_summary"]["prompt"]
+    assert "garden_summary()" in garden_prompt
+    assert "garden_log_care(plant, care_type, notes)" in garden_prompt
+    assert "garden_log_harvest(plant, quantity, unit)" in garden_prompt
+
+    lookup_prompt = by_id["delegate_raven_to_lookup"]["prompt"]
+    assert "DelegateLookupRequest(query, domain)" in lookup_prompt
+    assert "household/RAG lookup" in lookup_prompt
 
 
 def test_shared_llm_raven_plan_tasks_present():
