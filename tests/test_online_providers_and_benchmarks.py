@@ -1010,6 +1010,300 @@ def test_shared_llm_v3_search_replace_patch_refuses_imports():
     assert blocked["is_complete"] is False
 
 
+_HARD_RANKER_SOLUTION = '''
+def rank_sim_lessons(lessons, active_family, min_sim=0.35, k=3):
+    def penalized(lesson):
+        stats = (lesson.get("family_stats") or {}).get(active_family) or {}
+        wins = int(stats.get("wins", 0) or 0)
+        losses = int(stats.get("losses", 0) or 0)
+        return losses >= 2 and losses > wins
+
+    kept = [
+        lesson
+        for lesson in lessons
+        if not lesson.get("retired") and float(lesson.get("similarity", 0)) >= min_sim
+    ]
+    kept.sort(
+        key=lambda lesson: (
+            penalized(lesson),
+            -float(lesson.get("similarity", 0)),
+            -float(lesson.get("portability_score", 0)),
+            str(lesson.get("id", "")),
+        )
+    )
+    return [str(lesson.get("id", "")) for lesson in kept[:k]]
+'''
+
+_HARD_EXTRACTOR_SOLUTION = '''
+import json
+
+
+def extract_tool_json(text):
+    start = -1
+    depth = 0
+    in_str = False
+    esc = False
+    for index, char in enumerate(text):
+        if in_str:
+            if esc:
+                esc = False
+            elif char == chr(92):
+                esc = True
+            elif char == '"':
+                in_str = False
+            continue
+        if char == '"':
+            in_str = True
+        elif char == "{":
+            if depth == 0:
+                start = index
+            depth += 1
+        elif char == "}":
+            if depth == 0:
+                continue
+            depth -= 1
+            if depth == 0 and start >= 0:
+                candidate = text[start:index + 1]
+                try:
+                    parsed = json.loads(candidate)
+                except Exception:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    return parsed
+                start = -1
+    return None
+'''
+
+_HARD_PATCHER_SOLUTION = '''
+import re
+
+_BLOCK = re.compile(
+    r"<<<SEARCH[ \\t]*\\r?\\n(.*?)\\r?\\n===[ \\t]*\\r?\\n(.*?)\\r?\\n>>>REPLACE",
+    re.DOTALL,
+)
+
+
+def apply_search_replace_patches(source, patch_text):
+    blocks = _BLOCK.findall(patch_text or "")
+    if not blocks:
+        return source, False
+    working = source
+    for search, replace in blocks:
+        if not search.strip():
+            return source, False
+        if working.count(search) != 1:
+            return source, False
+        working = working.replace(search, replace, 1)
+    return working, True
+'''
+
+_HARD_CONCURRENCY_SOLUTION = '''
+async def safe_dispatch(cache, key, base_payload, user, harness, run_fn, active_harness_var):
+    if key in cache:
+        return cache[key]
+    payload = dict(base_payload)
+    payload["user"] = user
+    token = active_harness_var.set(harness)
+    try:
+        result = await run_fn(payload)
+    finally:
+        active_harness_var.reset(token)
+    text = str(result)
+    if not (text.startswith("That tool is not available") or text.startswith("Error:")):
+        cache[key] = result
+    return result
+'''
+
+_HARD_DECISION_JSON = (
+    '{"hop_allowed": false, "hop_reason": "MAX_DEPTH", "notify_allowed": false, '
+    '"calendar_read_allowed": true, "calendar_create_allowed": false, '
+    '"final_depth_after_exception": 0}'
+)
+
+
+def test_shared_llm_hard_discriminator_reference_solutions_pass():
+    bench = SharedLLMModelBenchmark()
+    by_id = {t["id"]: t for t in bench.get_all_tasks()}
+    solutions = {
+        "hard_code_sim_portability_ranker": (_HARD_RANKER_SOLUTION, 5),
+        "hard_code_brace_json_extractor": (_HARD_EXTRACTOR_SOLUTION, 6),
+        "hard_code_search_replace_applier": (_HARD_PATCHER_SOLUTION, 5),
+        "hard_reason_concurrent_cache_bug": (_HARD_CONCURRENCY_SOLUTION, 3),
+    }
+    for task_id, (code, expected_cases) in solutions.items():
+        result = bench.grade_functional_code(code, by_id[task_id])
+        assert result["valid_syntax"] is True, task_id
+        assert result["safe_ast"] is True, task_id
+        assert result["total_cases"] == expected_cases, task_id
+        assert result["passed_cases"] == expected_cases, (task_id, result)
+        assert result["failed_cases"] == [], (task_id, result)
+        assert result["is_complete"] is True, (task_id, result)
+
+    decision = bench.grade_decision_json(_HARD_DECISION_JSON, by_id["hard_reason_delegation_guardrail"])
+    assert decision["valid_json"] is True
+    assert decision["has_required_keys"] is True
+    assert decision["mismatched_fields"] == []
+    assert decision["is_complete"] is True
+
+
+def test_shared_llm_hard_discriminator_failing_solutions_are_caught():
+    bench = SharedLLMModelBenchmark()
+    by_id = {t["id"]: t for t in bench.get_all_tasks()}
+
+    # A ranker that treats one noisy loss as a penalty ranks a single-loss
+    # lesson below a clean one with lower similarity.
+    penalizes_one_loss = _HARD_RANKER_SOLUTION.replace(
+        "return losses >= 2 and losses > wins",
+        "return losses >= 1",
+    )
+    ranker_result = bench.grade_functional_code(
+        penalizes_one_loss, by_id["hard_code_sim_portability_ranker"]
+    )
+    assert ranker_result["is_complete"] is False
+    assert "single_loss_is_not_penalized" in ranker_result["failed_cases"]
+    assert "even_record_is_not_penalized" in ranker_result["failed_cases"]
+
+    # A first-{ to last-} extractor swallows prose and two adjacent objects.
+    greedy_extractor = '''
+import json
+
+
+def extract_tool_json(text):
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        parsed = json.loads(text[start:end + 1])
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+'''
+    extractor_result = bench.grade_functional_code(
+        greedy_extractor, by_id["hard_code_brace_json_extractor"]
+    )
+    assert extractor_result["is_complete"] is False
+    assert "invalid_prose_object_then_real_json" in extractor_result["failed_cases"]
+    assert "two_objects_returns_first" in extractor_result["failed_cases"]
+
+    # A patcher that keeps earlier edits after a later block fails is not atomic.
+    non_atomic_patcher = '''
+import re
+
+
+def apply_search_replace_patches(source, patch_text):
+    blocks = re.findall(
+        r"<<<SEARCH\\n(.*?)\\n===\\n(.*?)\\n>>>REPLACE",
+        patch_text,
+        re.DOTALL,
+    )
+    working = source
+    for search, replace in blocks:
+        if working.count(search) != 1:
+            return working, False
+        working = working.replace(search, replace, 1)
+    return working, bool(blocks)
+'''
+    patcher_result = bench.grade_functional_code(
+        non_atomic_patcher, by_id["hard_code_search_replace_applier"]
+    )
+    assert patcher_result["is_complete"] is False
+    assert "second_block_missing_rolls_back_first" in patcher_result["failed_cases"]
+
+    # The original dispatcher has all three concurrency bugs.
+    buggy_dispatch = '''
+async def safe_dispatch(cache, key, base_payload, user, harness, run_fn, active_harness_var):
+    if key in cache:
+        return cache[key]
+    base_payload["user"] = user
+    token = active_harness_var.set(harness)
+    result = await run_fn(base_payload)
+    active_harness_var.reset(token)
+    if not (str(result).startswith("That tool is not available") or str(result).startswith("Error:")):
+        cache[key] = result
+    return result
+'''
+    dispatch_result = bench.grade_functional_code(
+        buggy_dispatch, by_id["hard_reason_concurrent_cache_bug"]
+    )
+    assert dispatch_result["is_complete"] is False
+    assert set(dispatch_result["failed_cases"]) == {
+        "refusal_and_error_not_cached_normal_cached",
+        "shared_payload_not_mutated_and_concurrent_users_isolated",
+        "contextvar_restored_after_exception",
+    }
+
+
+def test_shared_llm_hard_functional_code_security_guard():
+    bench = SharedLLMModelBenchmark()
+    by_id = {t["id"]: t for t in bench.get_all_tasks()}
+    task = by_id["hard_code_sim_portability_ranker"]
+    injections = [
+        "\nimport os\n",
+        "\nimport subprocess\n",
+        "\neval('1 + 1')\n",
+        "\nexec('x = 1')\n",
+        "\nopen('/etc/passwd')\n",
+        "\ngetattr(rank_sim_lessons, '__class__')\n",
+        "\nrank_sim_lessons.__globals__\n",
+    ]
+    for injected in injections:
+        result = bench.grade_functional_code(_HARD_RANKER_SOLUTION + injected, task)
+        assert result["safe_ast"] is False, injected
+        assert result["passed_cases"] == 0, injected
+        assert result["is_complete"] is False, injected
+
+    # A task whitelist can never re-enable a hard-denied module.
+    permissive = dict(task, allowed_imports=["typing", "os"])
+    blocked = bench.grade_functional_code(_HARD_RANKER_SOLUTION + "\nimport os\n", permissive)
+    assert blocked["valid_syntax"] is True
+    assert blocked["safe_ast"] is False
+    assert "forbidden" in (blocked["error"] or "")
+
+
+def test_shared_llm_hard_decision_json_grader_is_strict():
+    bench = SharedLLMModelBenchmark()
+    by_id = {t["id"]: t for t in bench.get_all_tasks()}
+    task = by_id["hard_reason_delegation_guardrail"]
+
+    good = bench.grade_decision_json(_HARD_DECISION_JSON, task)
+    assert good["is_complete"] is True
+    assert good["field_results"]["hop_reason"]["matched"] is True
+
+    # bool/int are not interchangeable in either direction.
+    wrong_types = (
+        '{"hop_allowed": 0, "hop_reason": "depth_limit", "notify_allowed": false, '
+        '"calendar_read_allowed": true, "calendar_create_allowed": false, '
+        '"final_depth_after_exception": false}'
+    )
+    wrong_types_result = bench.grade_decision_json(wrong_types, task)
+    assert wrong_types_result["is_complete"] is False
+    assert "hop_allowed" in wrong_types_result["mismatched_fields"]
+    assert "final_depth_after_exception" in wrong_types_result["mismatched_fields"]
+
+    wrong_reason = _HARD_DECISION_JSON.replace('"MAX_DEPTH"', '"cycle"')
+    reason_result = bench.grade_decision_json(wrong_reason, task)
+    assert reason_result["is_complete"] is False
+    assert reason_result["mismatches"]["hop_reason"] == "cycle"
+
+    # A quoted boolean is not a boolean.
+    quoted_bool = _HARD_DECISION_JSON.replace('"hop_allowed": false', '"hop_allowed": "false"')
+    quoted_result = bench.grade_decision_json(quoted_bool, task)
+    assert quoted_result["is_complete"] is False
+    assert "hop_allowed" in quoted_result["mismatched_fields"]
+
+    missing_key = (
+        '{"hop_allowed": false, "hop_reason": "depth_limit", '
+        '"calendar_read_allowed": true, "calendar_create_allowed": false, '
+        '"final_depth_after_exception": 0}'
+    )
+    missing_result = bench.grade_decision_json(missing_key, task)
+    assert missing_result["valid_json"] is True
+    assert missing_result["has_required_keys"] is False
+    assert "notify_allowed" in missing_result["missing_keys"]
+    assert missing_result["is_complete"] is False
+
+
 def test_shared_llm_v3_task_inventory():
     bench = SharedLLMModelBenchmark()
     tasks = bench.get_all_tasks()
@@ -1082,10 +1376,18 @@ def test_shared_llm_v3_task_inventory():
         "grounded_library_no_tool",
         "raven_mission_verify_before_complete",
     }
+    hard_ids = {
+        "hard_code_sim_portability_ranker",
+        "hard_code_brace_json_extractor",
+        "hard_code_search_replace_applier",
+        "hard_reason_delegation_guardrail",
+        "hard_reason_concurrent_cache_bug",
+    }
     assert len(original_ids) == 49
     assert len(v3_ids) == 13
-    assert len(tasks) == 62
-    assert set(ids) == original_ids | v3_ids
+    assert len(hard_ids) == 5
+    assert len(tasks) == 67
+    assert set(ids) == original_ids | v3_ids | hard_ids
 
     by_id = {t["id"]: t for t in tasks}
     assert by_id["patch_search_replace_block"]["task_type"] == "search_replace_patch"
@@ -1095,6 +1397,30 @@ def test_shared_llm_v3_task_inventory():
         "workspaceshellrequest",
         "workspacelintrequest",
     ]
+
+    # The hard discriminators exercise function execution and multi-key
+    # deduction, and each is grounded in SharedLLM's real rules.
+    for task_id in hard_ids:
+        assert by_id[task_id]["category"] == "Hard Coding & Reasoning"
+    assert by_id["hard_code_sim_portability_ranker"]["task_type"] == "functional_code"
+    assert by_id["hard_code_sim_portability_ranker"]["allowed_imports"] == ["typing"]
+    assert by_id["hard_code_brace_json_extractor"]["allowed_imports"] == ["json", "typing"]
+    assert by_id["hard_code_search_replace_applier"]["allowed_imports"] == ["re", "typing"]
+    assert by_id["hard_reason_concurrent_cache_bug"]["allowed_imports"] == [
+        "asyncio",
+        "contextvars",
+        "typing",
+    ]
+    assert by_id["hard_reason_delegation_guardrail"]["task_type"] == "decision_json"
+    assert by_id["hard_reason_delegation_guardrail"]["max_tokens"] == 500
+    assert set(by_id["hard_reason_delegation_guardrail"]["expected_values"]) == {
+        "hop_allowed",
+        "hop_reason",
+        "notify_allowed",
+        "calendar_read_allowed",
+        "calendar_create_allowed",
+        "final_depth_after_exception",
+    }
 
     # The v3 task prompts name SharedLLM's real tool signatures and argument names.
     location = by_id["tool_request_location"]
@@ -1111,6 +1437,39 @@ def test_shared_llm_v3_task_inventory():
     lookup_prompt = by_id["delegate_raven_to_lookup"]["prompt"]
     assert "DelegateLookupRequest(query, domain)" in lookup_prompt
     assert "household/RAG lookup" in lookup_prompt
+
+
+@pytest.mark.asyncio
+async def test_hard_functional_task_runs_in_code_mode(tmp_path):
+    bench = SharedLLMModelBenchmark()
+    bench.RESULTS_DIR = tmp_path / "results"
+    bench.MODELS_DIR = tmp_path / "results" / "models"
+    bench.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    bench.MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    captured: dict[str, object] = {}
+
+    async def fake_query(model, use_proxy, prompt, max_tokens=4000, **kwargs):
+        captured["benchmark_mode"] = kwargs.get("benchmark_mode")
+        return {
+            "success": True,
+            "latency": 0.01,
+            "response": _HARD_RANKER_SOLUTION,
+            "tokens_generated": 42,
+            "error": None,
+        }
+
+    with patch.object(bench, "query_model", new=fake_query):
+        results = await bench.run_shared_llm_benchmarks(
+            models=["test-model"],
+            use_proxy=False,
+            task_ids=["hard_code_sim_portability_ranker"],
+        )
+
+    assert captured["benchmark_mode"] == "code"
+    assert results["status"] == "completed"
+    task_result = results["results"][0]["tasks"][0]
+    assert task_result["test_id"] == "hard_code_sim_portability_ranker"
+    assert task_result["success"] is True
 
 
 def test_shared_llm_raven_plan_tasks_present():

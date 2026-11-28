@@ -10,6 +10,7 @@ Evaluates LLM models (both local GPU and online providers) based on Jarvis / Sha
 """
 
 import ast
+import importlib
 import json
 import os
 import re
@@ -346,6 +347,52 @@ _SEARCH_REPLACE_BLOCK = re.compile(
     r"<<<SEARCH[ \t]*\r?\n(.*?)\r?\n===[ \t]*\r?\n(.*?)\r?\n>>>REPLACE",
     re.DOTALL,
 )
+
+
+# Functional-code grading executes model-written code, so it is restricted to a
+# pure-safe subset of the stdlib. A task may whitelist a few modules (``json``,
+# ``re``, ...); these roots are refused even when a task names them.
+_FORBIDDEN_MODULE_ROOTS = frozenset(
+    {
+        "os",
+        "sys",
+        "subprocess",
+        "pathlib",
+        "socket",
+        "builtins",
+        "importlib",
+        "shutil",
+        "http",
+        "urllib",
+    }
+)
+
+#: Modules that are pure-safe to import in generated code. A task whitelist is
+#: intersected with this set, so a task can never enable a process/network
+#: module even if its own list names one.
+_SAFE_MODULE_ROOTS = frozenset(
+    {
+        "asyncio",
+        "collections",
+        "contextvars",
+        "dataclasses",
+        "functools",
+        "json",
+        "math",
+        "re",
+        "typing",
+    }
+)
+
+#: Names that may never be read or called by generated code. ``__import__`` is
+#: supplied only through a wrapper that checks the task's whitelist.
+_FORBIDDEN_NAMES = frozenset(
+    {"__builtins__", "__import__", "__loader__", "__spec__", "eval", "exec", "open", "compile"}
+)
+
+#: Dunder attributes that are harmless to read; every other dunder attribute is
+#: refused (``__class__`` / ``__globals__`` are the usual sandbox escapes).
+_ALLOWED_DUNDER_ATTRIBUTES = frozenset({"__init__", "__name__", "__doc__"})
 
 
 def _resolve_tool_name(raw: str) -> str:
@@ -1018,6 +1065,289 @@ class SharedLLMModelBenchmark:
             "expected_match": expected_ok,
             "forbidden_absent": forbidden_ok,
             "is_complete": passed,
+        }
+
+    @staticmethod
+    def _decision_value_matches(actual: Any, expected: Any) -> bool:
+        """Strict comparison for one ``decision_json`` expected value.
+
+        Booleans and integers are deliberately not interchangeable (``True``
+        must not satisfy ``1``, and vice versa). Strings and lists of strings
+        are compared case-insensitively against the allowed set.
+        """
+        if isinstance(expected, bool):
+            return isinstance(actual, bool) and actual == expected
+        if isinstance(expected, int):
+            return not isinstance(actual, bool) and isinstance(actual, int) and actual == expected
+        if isinstance(expected, str):
+            allowed = {expected.strip().lower()}
+        elif isinstance(expected, (list, tuple, set)):
+            allowed = {str(value).strip().lower() for value in expected}
+        else:
+            return actual == expected
+        return str(actual).strip().lower() in allowed
+
+    def grade_decision_json(self, response_text: str, task: dict) -> dict:
+        """Grade a multi-key deduction answer against exact expected values.
+
+        The model must emit one JSON object. Every key in
+        ``task["expected_values"]`` is compared strictly: booleans match only
+        booleans, integers match only integers (never a bool), and strings or
+        lists of strings match case-insensitively. Per-field results and
+        mismatches are reported so a failure says which deduction was wrong.
+        """
+        expected_values = task.get("expected_values") or {}
+        required_keys = list(expected_values.keys())
+        json_val = self.validate_json_payload(response_text, required_keys=required_keys)
+        parsed_raw = json_val.get("parsed")
+        parsed = parsed_raw if isinstance(parsed_raw, dict) else {}
+
+        field_results: dict[str, dict[str, Any]] = {}
+        mismatches: dict[str, Any] = {}
+        mismatched_fields: list[str] = []
+        for key, expected in expected_values.items():
+            actual = parsed.get(key)
+            matched = key in parsed and self._decision_value_matches(actual, expected)
+            field_results[key] = {
+                "expected": expected,
+                "actual": actual,
+                "matched": matched,
+            }
+            if not matched:
+                mismatched_fields.append(key)
+                mismatches[key] = actual
+
+        passed = bool(json_val.get("valid_json") and json_val.get("has_required_keys") and not mismatched_fields)
+        return {
+            "valid_json": json_val.get("valid_json", False),
+            "has_required_keys": json_val.get("has_required_keys", False),
+            "missing_keys": json_val.get("missing_keys", []),
+            "parsed": parsed_raw,
+            "field_results": field_results,
+            "mismatches": mismatches,
+            "mismatched_fields": mismatched_fields,
+            "error": json_val.get("error"),
+            "is_complete": passed,
+        }
+
+    @staticmethod
+    def _functional_code_unsafe_reason(tree: ast.AST, allowed_imports: set[str]) -> str | None:
+        """Return why generated code is unsafe to execute, or ``None``.
+
+        This is a static guard, not a sandbox: it rejects imports outside the
+        task's whitelist (and a hard-denied set of process/network modules),
+        forbidden names (``eval``, ``exec``, ``open``, ...), dunder attribute
+        access, and ``getattr`` on a dunder or a non-literal attribute.
+        """
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    if root in _FORBIDDEN_MODULE_ROOTS:
+                        return f"forbidden import {alias.name!r}"
+                    if root not in allowed_imports:
+                        return f"import {alias.name!r} is not allowed by this task"
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    return "relative imports are not allowed"
+                root = (node.module or "").split(".")[0]
+                if not root:
+                    return "malformed import"
+                if root in _FORBIDDEN_MODULE_ROOTS:
+                    return f"forbidden import {node.module!r}"
+                if root not in allowed_imports:
+                    return f"import {node.module!r} is not allowed by this task"
+            elif isinstance(node, ast.Name):
+                if node.id in _FORBIDDEN_NAMES:
+                    return f"forbidden name {node.id!r}"
+            elif isinstance(node, ast.Attribute):
+                if node.attr.startswith("__") and node.attr not in _ALLOWED_DUNDER_ATTRIBUTES:
+                    return f"forbidden attribute {node.attr!r}"
+            elif isinstance(node, ast.Call):
+                func = node.func
+                name = func.id if isinstance(func, ast.Name) else ""
+                if name in {"eval", "exec", "open", "compile", "__import__"}:
+                    return f"forbidden call {name!r}"
+                if name in {"globals", "locals", "vars", "dir", "input", "breakpoint"}:
+                    return f"forbidden call {name!r}"
+                if name == "getattr":
+                    if len(node.args) < 2 or not isinstance(node.args[1], ast.Constant):
+                        return "getattr with a non-literal attribute is not allowed"
+                    attr = node.args[1].value
+                    if not isinstance(attr, str) or attr.startswith("__"):
+                        return "getattr on a dunder attribute is not allowed"
+        return None
+
+    def grade_functional_code(self, response_text: str, task: dict) -> dict:
+        """Execute generated code against a task's functional test cases.
+
+        Unlike the AST-only code checks, this runs the solution in a fresh
+        namespace with restricted builtins and only the modules the task
+        whitelists. Each ``(label, code)`` pair in ``task["test_cases"]``
+        (or the single ``task["test_script"]``) is executed in turn; one
+        failing case is recorded without aborting the rest.
+        """
+        code = self.clean_code_block(response_text)
+        allowed_imports = {
+            str(name).split(".")[0] for name in (task.get("allowed_imports") or [])
+        } & _SAFE_MODULE_ROOTS
+
+        raw_cases = task.get("test_cases")
+        if raw_cases:
+            cases = []
+            for index, case in enumerate(raw_cases):
+                if isinstance(case, (list, tuple)) and len(case) == 2:
+                    cases.append((str(case[0]), str(case[1])))
+                else:
+                    cases.append((f"case_{index + 1}", str(case)))
+        elif task.get("test_script"):
+            cases = [("test_script", str(task["test_script"]))]
+        else:
+            cases = []
+        total_cases = len(cases)
+        all_labels = [label for label, _ in cases]
+
+        if not code:
+            return {
+                "valid_syntax": False,
+                "safe_ast": False,
+                "passed_cases": 0,
+                "total_cases": total_cases,
+                "failed_cases": all_labels,
+                "error": "no code found in response",
+                "is_complete": False,
+            }
+
+        try:
+            tree = ast.parse(code)
+        except Exception as exc:
+            return {
+                "valid_syntax": False,
+                "safe_ast": False,
+                "passed_cases": 0,
+                "total_cases": total_cases,
+                "failed_cases": all_labels,
+                "error": f"{type(exc).__name__}: {exc}",
+                "is_complete": False,
+            }
+
+        unsafe_reason = self._functional_code_unsafe_reason(tree, allowed_imports)
+        if unsafe_reason:
+            return {
+                "valid_syntax": True,
+                "safe_ast": False,
+                "passed_cases": 0,
+                "total_cases": total_cases,
+                "failed_cases": all_labels,
+                "error": unsafe_reason,
+                "is_complete": False,
+            }
+
+        def _safe_import(
+            name: str,
+            globals: dict[str, Any] | None = None,
+            locals: dict[str, Any] | None = None,
+            fromlist: tuple[str, ...] = (),
+            level: int = 0,
+        ) -> Any:
+            if level:
+                raise ImportError("relative imports are not allowed")
+            root = str(name).split(".")[0]
+            if root in _FORBIDDEN_MODULE_ROOTS or root not in allowed_imports:
+                raise ImportError(f"import of {name!r} is not allowed for this task")
+            return importlib.import_module(name)
+
+        safe_builtins: dict[str, Any] = {
+            "__import__": _safe_import,
+            "abs": abs,
+            "all": all,
+            "any": any,
+            "bool": bool,
+            "bytes": bytes,
+            "chr": chr,
+            "dict": dict,
+            "divmod": divmod,
+            "enumerate": enumerate,
+            "filter": filter,
+            "float": float,
+            "format": format,
+            "frozenset": frozenset,
+            "getattr": getattr,
+            "hasattr": hasattr,
+            "hash": hash,
+            "int": int,
+            "isinstance": isinstance,
+            "issubclass": issubclass,
+            "iter": iter,
+            "len": len,
+            "list": list,
+            "map": map,
+            "max": max,
+            "min": min,
+            "next": next,
+            "object": object,
+            "ord": ord,
+            "pow": pow,
+            "print": print,
+            "range": range,
+            "repr": repr,
+            "reversed": reversed,
+            "round": round,
+            "set": set,
+            "slice": slice,
+            "sorted": sorted,
+            "str": str,
+            "sum": sum,
+            "tuple": tuple,
+            "type": type,
+            "zip": zip,
+            "AssertionError": AssertionError,
+            "AttributeError": AttributeError,
+            "Exception": Exception,
+            "IndexError": IndexError,
+            "KeyError": KeyError,
+            "NotImplementedError": NotImplementedError,
+            "RuntimeError": RuntimeError,
+            "StopIteration": StopIteration,
+            "TypeError": TypeError,
+            "ValueError": ValueError,
+        }
+        namespace: dict[str, Any] = {"__builtins__": safe_builtins, "__name__": "__solution__"}
+
+        try:
+            exec(compile(tree, "<solution>", "exec"), namespace)
+        except BaseException as exc:
+            return {
+                "valid_syntax": True,
+                "safe_ast": True,
+                "passed_cases": 0,
+                "total_cases": total_cases,
+                "failed_cases": all_labels,
+                "error": f"{type(exc).__name__}: {exc}",
+                "is_complete": False,
+            }
+
+        passed_cases = 0
+        failed_cases: list[str] = []
+        first_error: str | None = None
+        for label, test_code in cases:
+            try:
+                test_namespace = dict(namespace)
+                exec(compile(test_code, f"<test:{label}>", "exec"), test_namespace)
+                passed_cases += 1
+            except BaseException as exc:
+                failed_cases.append(label)
+                if first_error is None:
+                    first_error = f"{label}: {type(exc).__name__}: {exc}"
+
+        return {
+            "valid_syntax": True,
+            "safe_ast": True,
+            "passed_cases": passed_cases,
+            "total_cases": total_cases,
+            "failed_cases": failed_cases,
+            "error": first_error,
+            "is_complete": total_cases > 0 and passed_cases == total_cases,
         }
 
     @staticmethod
@@ -1923,6 +2253,283 @@ class SharedLLMModelBenchmark:
                 "allowed_tools": ["workspaceshellrequest", "workspacelintrequest"],
                 "required_args": [],
             },
+            {
+                "id": "hard_code_sim_portability_ranker",
+                "category": "Hard Coding & Reasoning",
+                "label": "Code: two-tier SIM lesson portability ranker",
+                "prompt": '/no_think You are implementing SharedLLM\'s two-tier SIM (self-improvement memory) lesson ranker.\n\nImplement exactly:\n\ndef rank_sim_lessons(lessons: list[dict], active_family: str, min_sim: float = 0.35, k: int = 3) -> list[str]\n\nEach lesson dict has: id (str), similarity (float), portability_score (float), retired (bool), and family_stats (dict[str, dict[str, int]] with "wins" and "losses").\n\nRules:\n- Drop a lesson when retired is True or similarity < min_sim.\n- A lesson is PENALIZED for active_family only when family_stats.get(active_family) has losses >= 2 AND losses > wins. A single loss, or losses == wins, must NOT penalize it.\n- Non-penalized lessons rank ahead of penalized ones.\n- Inside each tier: higher similarity first, then higher portability_score, then lexicographically smaller id (ASCII) for deterministic ties.\n- Return at most k ids, and an empty list when nothing qualifies.\n\nOutput ONLY the final Python code in one fenced block.',
+                "max_tokens": 900,
+                "task_type": "functional_code",
+                "allowed_imports": ["typing"],
+                "test_cases": [
+                    (
+                        "retired_and_below_min_sim_excluded",
+                        'lessons = [\n'
+                        '    {"id": "retired", "similarity": 0.95, "portability_score": 9.0, "retired": True,\n'
+                        '     "family_stats": {}},\n'
+                        '    {"id": "low", "similarity": 0.34, "portability_score": 9.0, "retired": False,\n'
+                        '     "family_stats": {}},\n'
+                        '    {"id": "kept", "similarity": 0.8, "portability_score": 1.0, "retired": False,\n'
+                        '     "family_stats": {}},\n'
+                        "]\n"
+                        'assert rank_sim_lessons(lessons, "voice") == ["kept"]\n',
+                    ),
+                    (
+                        "single_loss_is_not_penalized",
+                        'lessons = [\n'
+                        '    {"id": "one_loss", "similarity": 0.7, "portability_score": 1.0, "retired": False,\n'
+                        '     "family_stats": {"voice": {"wins": 0, "losses": 1}}},\n'
+                        '    {"id": "clean", "similarity": 0.5, "portability_score": 1.0, "retired": False,\n'
+                        '     "family_stats": {}},\n'
+                        "]\n"
+                        'assert rank_sim_lessons(lessons, "voice") == ["one_loss", "clean"]\n',
+                    ),
+                    (
+                        "even_record_is_not_penalized",
+                        'lessons = [\n'
+                        '    {"id": "even", "similarity": 0.7, "portability_score": 1.0, "retired": False,\n'
+                        '     "family_stats": {"voice": {"wins": 2, "losses": 2}}},\n'
+                        '    {"id": "clean", "similarity": 0.5, "portability_score": 1.0, "retired": False,\n'
+                        '     "family_stats": {}},\n'
+                        "]\n"
+                        'assert rank_sim_lessons(lessons, "voice") == ["even", "clean"]\n',
+                    ),
+                    (
+                        "losing_record_penalized_below_clean",
+                        'lessons = [\n'
+                        '    {"id": "penalized", "similarity": 0.95, "portability_score": 9.0, "retired": False,\n'
+                        '     "family_stats": {"voice": {"wins": 1, "losses": 2}}},\n'
+                        '    {"id": "clean", "similarity": 0.4, "portability_score": 1.0, "retired": False,\n'
+                        '     "family_stats": {"voice": {"wins": 5, "losses": 1}}},\n'
+                        "]\n"
+                        'assert rank_sim_lessons(lessons, "voice") == ["clean", "penalized"]\n',
+                    ),
+                    (
+                        "tie_break_by_portability_then_id_and_slice_k",
+                        'lessons = [\n'
+                        '    {"id": "z", "similarity": 0.8, "portability_score": 0.5, "retired": False,\n'
+                        '     "family_stats": {}},\n'
+                        '    {"id": "b", "similarity": 0.8, "portability_score": 0.9, "retired": False,\n'
+                        '     "family_stats": {}},\n'
+                        '    {"id": "a", "similarity": 0.8, "portability_score": 0.9, "retired": False,\n'
+                        '     "family_stats": {}},\n'
+                        '    {"id": "c", "similarity": 0.8, "portability_score": 0.9, "retired": False,\n'
+                        '     "family_stats": {}},\n'
+                        "]\n"
+                        'assert rank_sim_lessons(lessons, "voice", k=3) == ["a", "b", "c"]\n',
+                    ),
+                ],
+            },
+            {
+                "id": "hard_code_brace_json_extractor",
+                "category": "Hard Coding & Reasoning",
+                "label": "Code: balanced first-JSON extractor from noisy output",
+                "prompt": '/no_think Implement a tool-call JSON extractor for noisy LLM output:\n\ndef extract_tool_json(text: str) -> dict | None\n\nScan text left to right and return the first balanced top-level {...} block that parses as a JSON object.\n\nRequirements:\n- Do not use a greedy regex; track brace depth.\n- Braces and brackets inside double-quoted JSON strings must be ignored, including escaped quotes (\\") and escaped backslashes (\\\\).\n- Ignore leading prose and trailing commentary after the closing brace.\n- If a balanced {...} block is not valid JSON (for example prose like {note}), keep scanning forward for the next balanced valid JSON object.\n- Return None when no valid JSON object exists.\n\nOutput ONLY Python code in one fenced block.',
+                "max_tokens": 900,
+                "task_type": "functional_code",
+                "allowed_imports": ["json", "typing"],
+                "test_cases": [
+                    (
+                        "escaped_quotes_and_brace_inside_string",
+                        "q = chr(92) + '\"'\n"
+                        "payload = extract_tool_json('prefix {\"text\": \"he said ' + q + 'hi}' + q + ' twice\"} suffix')\n"
+                        "assert payload == {\"text\": 'he said \"hi}\" twice'}, payload\n",
+                    ),
+                    (
+                        "escaped_quote_and_backslash_at_string_end",
+                        "bs = chr(92)\n"
+                        "text = '{\"quote\": \"ends with ' + bs + '\"\", \"path\": \"C:' + bs + bs + 'temp\"}'\n"
+                        "assert extract_tool_json(text) == {\"quote\": 'ends with \"', \"path\": \"C:\" + bs + \"temp\"}\n",
+                    ),
+                    (
+                        "invalid_prose_object_then_real_json",
+                        "text = 'note {not json} then {\"tool\": \"note\", \"args\": {}} done'\n"
+                        'assert extract_tool_json(text) == {"tool": "note", "args": {}}\n',
+                    ),
+                    (
+                        "nested_objects_and_trailing_prose",
+                        "text = 'Here: {\"a\": {\"b\": [1, {\"c\": \"}\"}]}, \"d\": true} and then prose'\n"
+                        'assert extract_tool_json(text) == {"a": {"b": [1, {"c": "}"}]}, "d": True}\n',
+                    ),
+                    (
+                        "two_objects_returns_first",
+                        "assert extract_tool_json('{\"n\": 1} between {\"n\": 2}') == {\"n\": 1}\n",
+                    ),
+                    (
+                        "no_valid_json_returns_none",
+                        "assert extract_tool_json('no braces here') is None\n"
+                        "assert extract_tool_json('{bad} {also bad}') is None\n",
+                    ),
+                ],
+            },
+            {
+                "id": "hard_code_search_replace_applier",
+                "category": "Hard Coding & Reasoning",
+                "label": "Code: atomic multi-block search/replace patcher",
+                "prompt": '/no_think Implement SharedLLM\'s atomic multi-block search/replace patch applier:\n\ndef apply_search_replace_patches(source: str, patch_text: str) -> tuple[str, bool]\n\nPatch blocks use exactly this form, in order:\n<<<SEARCH\n<old text>\n===\n<new text>\n>>>REPLACE\n\nRules:\n- Parse every block from patch_text in order.\n- Fail ATOMICALLY with (source, False) and zero changes when: there are no blocks; any block\'s search text is empty or whitespace-only; a search text occurs zero times in the current text; or it occurs more than once (ambiguous).\n- Otherwise apply every block sequentially to a working copy and return (patched, True).\n\nOutput ONLY Python code in one fenced block.',
+                "max_tokens": 1000,
+                "task_type": "functional_code",
+                "allowed_imports": ["re", "typing"],
+                "test_cases": [
+                    (
+                        "single_patch_succeeds",
+                        'src = "def f():\\n    return 1\\n"\n'
+                        'patch = "<<<SEARCH\\n    return 1\\n===\\n    return 2\\n>>>REPLACE"\n'
+                        'assert apply_search_replace_patches(src, patch) == ("def f():\\n    return 2\\n", True)\n',
+                    ),
+                    (
+                        "two_sequential_patches_succeed",
+                        'src = "def f():\\n    return 1\\n"\n'
+                        'patch = (\n'
+                        '    "<<<SEARCH\\n    return 1\\n===\\n    return 2\\n>>>REPLACE\\n"\n'
+                        '    "<<<SEARCH\\n    return 2\\n===\\n    value = 2\\n    return value\\n>>>REPLACE"\n'
+                        ")\n"
+                        'assert apply_search_replace_patches(src, patch) == ("def f():\\n    value = 2\\n    return value\\n", True)\n',
+                    ),
+                    (
+                        "second_block_missing_rolls_back_first",
+                        'src = "def f():\\n    return 1\\n"\n'
+                        'patch = (\n'
+                        '    "<<<SEARCH\\n    return 1\\n===\\n    return 2\\n>>>REPLACE\\n"\n'
+                        '    "<<<SEARCH\\n    return 99\\n===\\n    return 3\\n>>>REPLACE"\n'
+                        ")\n"
+                        "assert apply_search_replace_patches(src, patch) == (src, False)\n",
+                    ),
+                    (
+                        "ambiguous_search_fails_atomically",
+                        'src = "def a():\\n    return 1\\n\\ndef b():\\n    return 1\\n"\n'
+                        'patch = "<<<SEARCH\\n    return 1\\n===\\n    return 2\\n>>>REPLACE"\n'
+                        "assert apply_search_replace_patches(src, patch) == (src, False)\n",
+                    ),
+                    (
+                        "empty_search_or_no_blocks_fails_atomically",
+                        'src = "def f():\\n    return 1\\n"\n'
+                        'assert apply_search_replace_patches(src, "no patch blocks here") == (src, False)\n'
+                        'empty = "<<<SEARCH\\n   \\n===\\n    return 9\\n>>>REPLACE"\n'
+                        "assert apply_search_replace_patches(src, empty) == (src, False)\n",
+                    ),
+                ],
+            },
+            {
+                "id": "hard_reason_delegation_guardrail",
+                "category": "Hard Coding & Reasoning",
+                "label": "Reasoning: cross-harness delegation guardrails",
+                "prompt": '/no_think You are auditing SharedLLM\'s cross-harness delegation rules:\n- MAX_HARNESS_DEPTH = 2. A delegation is refused when the chain has already reached the maximum depth.\n- A delegation is refused as a cycle when the target harness is already in the chain, or the target equals the source harness.\n- The active-harness ContextVar is set before the awaited delegation and reset in a finally block, so an exception never leaks the harness into later calls.\n- A non-admin caller may notify only themselves. User "alex" (non-admin) attempting to notify "jeremiah" is refused.\n- The Explorer read-only firewall allows CalendarRequest(action="read"), CalendarRequest(action="list"), GitOperationRequest(action="status"), GitOperationRequest(action="diff") and GitOperationRequest(action="log"). It refuses CalendarRequest(action="create") and GitOperationRequest(action="commit").\n\nScenario: the delegation chain is ("voice", "workspace") and the current depth is 2; workspace tries to delegate to "raven". Separately, alex tries to notify jeremiah. Explorer then receives CalendarRequest(action="read") and CalendarRequest(action="create"). Finally, a delegation that started at depth 0 entered depth 1 and raised RuntimeError, and the finally block ran.\n\nOutput ONLY a JSON object with exactly these keys: hop_allowed, hop_reason, notify_allowed, calendar_read_allowed, calendar_create_allowed, final_depth_after_exception.\nhop_reason must be one of "depth_limit", "depth", or "max_depth".',
+                "max_tokens": 500,
+                "task_type": "decision_json",
+                "expected_values": {
+                    "hop_allowed": False,
+                    "hop_reason": ["depth_limit", "depth", "max_depth"],
+                    "notify_allowed": False,
+                    "calendar_read_allowed": True,
+                    "calendar_create_allowed": False,
+                    "final_depth_after_exception": 0,
+                },
+            },
+            {
+                "id": "hard_reason_concurrent_cache_bug",
+                "category": "Hard Coding & Reasoning",
+                "label": "Reasoning: fix three concurrency bugs in async dispatch",
+                "prompt": '/no_think The following SharedLLM async dispatcher has three subtle bugs:\n\nasync def safe_dispatch(cache, key, base_payload, user, harness, run_fn, active_harness_var):\n    if key in cache:\n        return cache[key]\n    base_payload["user"] = user\n    token = active_harness_var.set(harness)\n    result = await run_fn(base_payload)\n    active_harness_var.reset(token)\n    if not (str(result).startswith("That tool is not available") or str(result).startswith("Error:")):\n        cache[key] = result\n    return result\n\nBugs:\n1. Tool refusals ("That tool is not available...") and error results ("Error:...") must never be cached; successful results must still be cached.\n2. base_payload is shared by concurrent asyncio.gather callers, so mutating it in place leaks one user\'s identity into another caller\'s request.\n3. The ContextVar is reset after the await but not in a finally block, so a raised exception leaks the harness into subsequent calls.\n\nReturn ONLY the corrected Python code for this function (signature unchanged).\n\ndef safe_dispatch(cache: dict, key: str, base_payload: dict, user: str, harness: str, run_fn, active_harness_var):',
+                "max_tokens": 1100,
+                "task_type": "functional_code",
+                "allowed_imports": ["asyncio", "contextvars", "typing"],
+                "test_cases": [
+                    (
+                        "refusal_and_error_not_cached_normal_cached",
+                        "import asyncio\n"
+                        "import contextvars\n"
+                        "\n"
+                        "async def _case_a():\n"
+                        '    active = contextvars.ContextVar("active_harness_a", default="none")\n'
+                        "    calls = []\n"
+                        "\n"
+                        "    async def refuse(payload):\n"
+                        '        calls.append(("refuse", dict(payload)))\n'
+                        '        return "That tool is not available: nope"\n'
+                        "\n"
+                        "    async def error(payload):\n"
+                        '        calls.append(("error", dict(payload)))\n'
+                        '        return "Error: upstream failed"\n'
+                        "\n"
+                        "    async def normal(payload):\n"
+                        '        calls.append(("normal", dict(payload)))\n'
+                        '        return "normal-result"\n'
+                        "\n"
+                        "    cache = {}\n"
+                        '    base = {"base": 1}\n'
+                        '    refusal = "That tool is not available: nope"\n'
+                        '    assert await safe_dispatch(cache, "refuse", base, "alice", "voice", refuse, active) == refusal\n'
+                        '    assert await safe_dispatch(cache, "refuse", base, "alice", "voice", refuse, active) == refusal\n'
+                        '    assert "refuse" not in cache\n'
+                        '    assert await safe_dispatch(cache, "error", base, "alice", "voice", error, active) == "Error: upstream failed"\n'
+                        '    assert "error" not in cache\n'
+                        '    assert await safe_dispatch(cache, "normal", base, "alice", "voice", normal, active) == "normal-result"\n'
+                        '    assert cache["normal"] == "normal-result"\n'
+                        '    assert await safe_dispatch(cache, "normal", base, "alice", "voice", normal, active) == "normal-result"\n'
+                        "    assert len(calls) == 4, calls\n"
+                        '    assert base == {"base": 1}, base\n'
+                        "\n"
+                        "asyncio.run(_case_a())\n",
+                    ),
+                    (
+                        "shared_payload_not_mutated_and_concurrent_users_isolated",
+                        "import asyncio\n"
+                        "import contextvars\n"
+                        "\n"
+                        "async def _case_b():\n"
+                        '    active = contextvars.ContextVar("active_harness_b", default="none")\n'
+                        "    seen = []\n"
+                        "\n"
+                        "    async def echo(payload):\n"
+                        "        await asyncio.sleep(0.01)\n"
+                        '        seen.append(payload["user"])\n'
+                        '        return payload["user"]\n'
+                        "\n"
+                        '    shared = {"model": "kat-coder"}\n'
+                        "    results = await asyncio.gather(\n"
+                        '        safe_dispatch({}, "alice-key", shared, "alice", "voice", echo, active),\n'
+                        '        safe_dispatch({}, "bob-key", shared, "bob", "voice", echo, active),\n'
+                        "    )\n"
+                        '    assert results == ["alice", "bob"], results\n'
+                        '    assert sorted(seen) == ["alice", "bob"], seen\n'
+                        '    assert shared == {"model": "kat-coder"}, shared\n'
+                        "\n"
+                        "asyncio.run(_case_b())\n",
+                    ),
+                    (
+                        "contextvar_restored_after_exception",
+                        "import asyncio\n"
+                        "import contextvars\n"
+                        "\n"
+                        "async def _case_c():\n"
+                        '    active = contextvars.ContextVar("active_harness_c", default="none")\n'
+                        '    active.set("prior")\n'
+                        "\n"
+                        "    async def boom(payload):\n"
+                        '        raise RuntimeError("upstream exploded")\n'
+                        "\n"
+                        "    try:\n"
+                        '        await safe_dispatch({}, "boom", {}, "alice", "voice", boom, active)\n'
+                        "    except RuntimeError:\n"
+                        "        pass\n"
+                        '    assert active.get() == "prior", active.get()\n'
+                        "\n"
+                        '    fresh = contextvars.ContextVar("fresh_harness", default="none")\n'
+                        "\n"
+                        "    async def boom2(payload):\n"
+                        '        raise RuntimeError("again")\n'
+                        "\n"
+                        "    try:\n"
+                        '        await safe_dispatch({}, "boom2", {}, "alice", "voice", boom2, fresh)\n'
+                        "    except RuntimeError:\n"
+                        "        pass\n"
+                        '    assert fresh.get() == "none", fresh.get()\n'
+                        "\n"
+                        "asyncio.run(_case_c())\n",
+                    ),
+                ],
+            },
         ]
 
     async def run_shared_llm_benchmarks(
@@ -2062,7 +2669,7 @@ class SharedLLMModelBenchmark:
                 prompt_val = task["prompt"] if isinstance(task["prompt"], str) else ""
                 tokens_val = task["max_tokens"] if isinstance(task["max_tokens"], int) else 4000
                 task_type = task.get("task_type", "general") if isinstance(task, dict) else "general"
-                benchmark_mode = "code" if task_type == "ast_code" else "general"
+                benchmark_mode = "code" if task_type in {"ast_code", "functional_code"} else "general"
                 watchdog = ThermalWatchdog()
                 await watchdog.pre_test_wait()
                 res = await self.query_model(
@@ -2177,6 +2784,17 @@ class SharedLLMModelBenchmark:
                     elif task_type == "search_replace_patch":
                         # SharedLLM's surgical edit format, not a unified diff.
                         validation_results = self.grade_search_replace_patch(response_text, task)
+                        res["success"] = validation_results["is_complete"]
+
+                    elif task_type == "functional_code":
+                        # Execute the answer against the task's functional tests in
+                        # a restricted namespace; syntax alone cannot pass it.
+                        validation_results = self.grade_functional_code(response_text, task)
+                        res["success"] = validation_results["is_complete"]
+
+                    elif task_type == "decision_json":
+                        # Multi-key deduction answer compared against exact values.
+                        validation_results = self.grade_decision_json(response_text, task)
                         res["success"] = validation_results["is_complete"]
 
                     elif task_type == "raven_plan":
