@@ -234,10 +234,47 @@ _CANONICAL_TOOLS = {
     "browserautomationrequest",
     "chorerequest",
     "mealplanrequest",
+    # Cross-harness delegation, mission control and household tools added in
+    # SharedLLM v3. The voice assistant hands long work to Raven, Raven hands
+    # research to subagents/lookup, and location/garden tools are first-class
+    # rather than routed through generic HA service calls.
+    "delegateravenrequest",
+    "delegateworkspacerequest",
+    "delegatelookuprequest",
+    "delegatesubagentrequest",
+    "delegatenotifyrequest",
+    "missionobjectivesrequest",
+    "missioncompleterequest",
+    "locationrequest",
+    "dropinrequest",
+    "workspacelistrequest",
+    "gardensummary",
+    "gardenlogcare",
+    "gardenlogharvest",
+    "gardenplansuggest",
+    "gardenpreservationguide",
+    "gardenrecipematches",
 }
 
 # Tier-2 regex aliases mirroring the app (agent_loop.py lines ~3690-3735).
 _TOOL_REGEX_ALIASES = [
+    # SharedLLM v3: cross-harness delegation, mission control, household and
+    # garden tools. These specific aliases lead the table so that, for example,
+    # "RavenMissionComplete" is not swallowed by the older Raven-mission alias.
+    (re.compile(r".*delegate.*raven.*"), "delegateravenrequest"),
+    (re.compile(r".*delegate.*workspace.*"), "delegateworkspacerequest"),
+    (re.compile(r".*delegate.*lookup.*"), "delegatelookuprequest"),
+    (re.compile(r".*delegate.*subagent.*"), "delegatesubagentrequest"),
+    (re.compile(r".*delegate.*notify.*"), "delegatenotifyrequest"),
+    (re.compile(r".*mission.*objective.*"), "missionobjectivesrequest"),
+    (re.compile(r".*mission.*complete.*"), "missioncompleterequest"),
+    (re.compile(r".*location.*"), "locationrequest"),
+    (re.compile(r".*bible.*"), "biblerequest"),
+    (re.compile(r".*chore.*"), "chorerequest"),
+    (re.compile(r".*meal.*plan.*"), "mealplanrequest"),
+    (re.compile(r".*garden.*summary.*"), "gardensummary"),
+    (re.compile(r".*drop.*in.*"), "dropinrequest"),
+    (re.compile(r".*workspace.*list.*"), "workspacelistrequest"),
     (re.compile(r".*light.*control.*"), "lightcontrolrequest"),
     (re.compile(r".*media.*\bplay\b.*"), "mediaplayrequest"),
     (re.compile(r".*media.*transport.*"), "mediatransportrequest"),
@@ -294,6 +331,15 @@ _TOOL_REGEX_ALIASES = [
 ]
 
 
+# Mirrors SharedLLM's surgical patch format in
+# services/gateway/trainer/selffix.py: one SEARCH block, one separator, one
+# REPLACE block. selffix requires exactly one match and rejects an empty search.
+_SEARCH_REPLACE_BLOCK = re.compile(
+    r"<<<SEARCH[ \t]*\r?\n(.*?)\r?\n===[ \t]*\r?\n(.*?)\r?\n>>>REPLACE",
+    re.DOTALL,
+)
+
+
 def _resolve_tool_name(raw: str) -> str:
     """Resolve a model-emitted tool name to a canonical <x>request tool.
 
@@ -305,8 +351,16 @@ def _resolve_tool_name(raw: str) -> str:
         return ""
     name = str(raw).strip().strip("'\"")
     lower = name.lower()
+    # Exact canonical names are compared with whitespace and underscores
+    # removed so PascalCase/snake_case emissions ("DelegateRavenRequest",
+    # "BibleRequest", "garden_summary") resolve before any alias or fuzzy tier.
+    # Keep the raw exact check too: a few canonical tools (restart_service)
+    # intentionally contain an underscore.
+    normalized = re.sub(r"[\s_]+", "", lower)
     if name in _CANONICAL_TOOLS:
         return name
+    if normalized in _CANONICAL_TOOLS:
+        return normalized
     if "__" in name:
         return ""
     for pattern, canonical in _TOOL_REGEX_ALIASES:
@@ -314,7 +368,7 @@ def _resolve_tool_name(raw: str) -> str:
             return canonical
     import difflib
 
-    close = difflib.get_close_matches(name, sorted(_CANONICAL_TOOLS), n=1, cutoff=0.6)
+    close = difflib.get_close_matches(normalized, sorted(_CANONICAL_TOOLS), n=1, cutoff=0.6)
     return close[0] if close else ""
 
 
@@ -376,7 +430,7 @@ class SharedLLMModelBenchmark:
         if not model:
             return None
         per_model = {
-            "benchmark_version": "SharedLLM-v2",
+            "benchmark_version": "SharedLLM-v3",
             "generated_at": generated_at or time.strftime("%Y-%m-%dT%H:%M:%S"),
             "benchmark_type": "proxy" if use_proxy else "direct",
             "models_tested": 1,
@@ -735,6 +789,203 @@ class SharedLLMModelBenchmark:
                 "is_complete": False,
                 "error": str(e),
             }
+
+    @staticmethod
+    def _tool_args_from_parsed(parsed: dict) -> dict:
+        """Pick the argument object out of a model's tool-call JSON.
+
+        Mirrors the downstream gateway's tolerance: nested ``args`` first, then
+        ``payload``, then a flat object where the remaining keys are the
+        arguments. When a flat object uses ``action`` as the tool name (no
+        ``tool`` key), the real argument may arrive as ``sub_action`` or
+        ``device_action``.
+        """
+        if isinstance(parsed.get("args"), dict) and parsed["args"]:
+            return dict(parsed["args"])
+        if isinstance(parsed.get("payload"), dict) and parsed["payload"]:
+            return dict(parsed["payload"])
+        args_obj = {k: v for k, v in parsed.items() if k != "tool"}
+        if not parsed.get("tool") and parsed.get("action"):
+            args_obj.pop("action", None)
+            fallback = parsed.get("sub_action") or parsed.get("device_action")
+            if fallback not in (None, ""):
+                args_obj["action"] = fallback
+        return args_obj
+
+    @staticmethod
+    def _arg_value_matches(value: Any, allowed: Any) -> bool:
+        """Case-insensitive match of an argument value against allowed values."""
+        if value in (None, "", [], {}):
+            return False
+        candidates = (
+            [str(v).lower() for v in value]
+            if isinstance(value, (list, tuple, set))
+            else [str(value).lower()]
+        )
+        allowed_vals = allowed if isinstance(allowed, (list, tuple, set)) else [allowed]
+        needles = [str(a).lower() for a in allowed_vals]
+        return any(any(needle in candidate for needle in needles) for candidate in candidates)
+
+    def grade_tool_request(self, response_text: str, task: dict) -> dict:
+        """Grade a canonical tool call, accepting nested or flat argument shapes.
+
+        Optional task keys:
+        - ``allowed_tools``: any canonical tool in this list may satisfy the
+          task (defaults to ``[required_tool]``).
+        - ``expected_arg_values``: ``{arg: [allowed values]}`` checked
+          case-insensitively.
+        - ``min_args`` / ``allow_any_nonempty_args``: tolerate tools whose
+          argument name varies while still refusing an empty call.
+        """
+        req_tool = str(task.get("required_tool", "")).lower()
+        req_args = task.get("required_args", []) or []
+        allowed = task.get("allowed_tools")
+        allowed_tools = (
+            [str(t).lower() for t in allowed if t]
+            if allowed
+            else ([req_tool] if req_tool else [])
+        )
+
+        json_val = self.validate_json_payload(response_text)
+        parsed_raw = json_val.get("parsed")
+        parsed = parsed_raw if isinstance(parsed_raw, dict) else {}
+        emitted = str(parsed.get("tool") or parsed.get("action") or "")
+        resolved = _resolve_tool_name(emitted)
+        tool_matched = bool(resolved) and resolved in allowed_tools
+
+        args_obj = self._tool_args_from_parsed(parsed)
+        args_matched = all(args_obj.get(k) not in (None, "", [], {}) for k in req_args)
+        if len(args_obj) < int(task.get("min_args", 0) or 0):
+            args_matched = False
+
+        arg_values_matched = True
+        for key, allowed_vals in (task.get("expected_arg_values") or {}).items():
+            if not self._arg_value_matches(args_obj.get(key), allowed_vals):
+                arg_values_matched = False
+                break
+        if (
+            (not args_matched or not arg_values_matched)
+            and task.get("allow_any_nonempty_args")
+            and any(v not in (None, "", [], {}) for v in args_obj.values())
+        ):
+            args_matched = True
+            arg_values_matched = True
+
+        passed = bool(json_val["valid_json"] and tool_matched and args_matched and arg_values_matched)
+        return {
+            "valid_json": json_val["valid_json"],
+            "emitted_tool": emitted,
+            "resolved_tool": resolved,
+            "expected_tool": req_tool,
+            "allowed_tools": allowed_tools,
+            "tool_match": tool_matched,
+            "args_match": args_matched,
+            "arg_values_match": arg_values_matched,
+            "parsed": parsed,
+            "error": json_val.get("error"),
+            "is_complete": passed,
+        }
+
+    def grade_direct_no_tool(self, response_text: str, task: dict) -> dict:
+        """Grade a question that must be answered directly, with no hand-off.
+
+        The answer fails if it contains a tool-call JSON object (a dict with
+        ``tool`` or ``action``), any ``forbidden_substrings``, misses a
+        required phrase, or runs longer than ``max_chars`` (default 1500).
+        A required-substring entry that is a list means "at least one of these".
+        """
+        text = response_text or ""
+        lower = text.lower()
+
+        tool_call_present = False
+        cleaned = self.clean_json_block(text)
+        if cleaned:
+            try:
+                parsed = json.loads(self._repair_json_control_chars(cleaned))
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict) and ("tool" in parsed or "action" in parsed):
+                tool_call_present = True
+
+        forbidden_hits = [s for s in (task.get("forbidden_substrings") or []) if str(s).lower() in lower]
+        required_ok = True
+        for group in task.get("required_substrings") or []:
+            options = group if isinstance(group, (list, tuple)) else [group]
+            if not any(str(option).lower() in lower for option in options):
+                required_ok = False
+                break
+
+        max_chars = int(task.get("max_chars", 1500) or 1500)
+        length_ok = len(text.strip()) <= max_chars
+        passed = (not tool_call_present) and (not forbidden_hits) and required_ok and length_ok
+        return {
+            "no_tool_call": not tool_call_present,
+            "forbidden_hits": forbidden_hits,
+            "required_substrings_match": required_ok,
+            "length_ok": length_ok,
+            "length": len(text.strip()),
+            "is_complete": passed,
+        }
+
+    def grade_search_replace_patch(self, response_text: str, task: dict) -> dict:
+        """Grade a surgical ``<<<SEARCH/===/>>>REPLACE`` patch.
+
+        Mirrors SharedLLM's ``selffix.apply_patches``: exactly one block, a
+        non-empty search string that occurs exactly once in the original code,
+        a syntactically valid result, and (when supplied) a passing
+        ``verify_expr`` plus the expected/forbidden strings.
+        """
+        text = response_text or ""
+        original = task.get("original_code", "") or ""
+        matches = _SEARCH_REPLACE_BLOCK.findall(text)
+        block_found = len(matches) == 1
+        search_text, replace_text = matches[0] if block_found else ("", "")
+        search_nonempty = bool(search_text.strip())
+        occurrences = original.count(search_text) if search_nonempty else 0
+        search_in_original = search_nonempty and occurrences == 1
+
+        patched = original.replace(search_text, replace_text, 1) if search_in_original else ""
+        syntax_valid = False
+        if patched:
+            try:
+                ast.parse(patched)
+                syntax_valid = True
+            except SyntaxError:
+                syntax_valid = False
+
+        verify_passed: bool | None = None
+        verify_expr = task.get("verify_expr")
+        if syntax_valid and verify_expr:
+            try:
+                namespace: dict[str, Any] = {}
+                exec(compile(patched, "<patched>", "exec"), namespace)
+                verify_passed = bool(eval(verify_expr, namespace))
+            except Exception:
+                verify_passed = False
+
+        expected = task.get("expected_in_patched") or []
+        forbidden = task.get("forbidden_in_patched") or []
+        expected_ok = all(s in patched for s in expected) if expected else None
+        forbidden_ok = not any(s in patched for s in forbidden) if forbidden else None
+        checks = [block_found, search_nonempty, search_in_original, syntax_valid]
+        if verify_passed is not None:
+            checks.append(verify_passed)
+        if expected_ok is not None:
+            checks.append(expected_ok)
+        if forbidden_ok is not None:
+            checks.append(forbidden_ok)
+        passed = all(checks)
+        return {
+            "block_found": block_found,
+            "patch_blocks": len(matches),
+            "search_nonempty": search_nonempty,
+            "search_in_original": search_in_original,
+            "syntax_valid": syntax_valid,
+            "verify_passed": verify_passed,
+            "expected_match": expected_ok,
+            "forbidden_absent": forbidden_ok,
+            "is_complete": passed,
+        }
 
     @staticmethod
     def _watchdog_stats(watchdog: Any) -> dict:
@@ -1245,7 +1496,7 @@ class SharedLLMModelBenchmark:
                 "id": "chaining_security_incident_dispatch",
                 "category": "Composite Chaining",
                 "label": "Chaining: Security Incident & Visual Dispatch",
-                "prompt": '/no_think Design a multi-agent incident response chain for: Front door motion detected while all residents are geofenced away. Steps must chain: 1) Verify Life360 resident zones, 2) Capture camera snapshot and generate Stable Diffusion incident overlay thumbnail, 3) Home Assistant lock all entry doors and turn on porch floodlights, 4) Write security incident entry to Nextcloud /security/incidents.json, 5) Dispatch push notification to mobile phones. Output a JSON object with keys "incident_type", "priority", "pipeline_steps" (array of steps with "step", "target_system", "action"), and "contingency_action". Output ONLY valid JSON.',
+                "prompt": '/no_think Design a multi-agent incident response chain for: Front door motion detected while all residents are geofenced away. Steps must chain: 1) Verify SharedLLM geo/location resident zones, 2) Capture camera snapshot and generate Stable Diffusion incident overlay thumbnail, 3) Home Assistant lock all entry doors and turn on porch floodlights, 4) Write security incident entry to Nextcloud /security/incidents.json, 5) Dispatch push notification to mobile phones. Output a JSON object with keys "incident_type", "priority", "pipeline_steps" (array of steps with "step", "target_system", "action"), and "contingency_action". Output ONLY valid JSON.',
                 "max_tokens": 600,
                 "task_type": "schema_json",
                 "required_keys": ["incident_type", "pipeline_steps"],
@@ -1472,6 +1723,149 @@ class SharedLLMModelBenchmark:
                 "expected": "/backups/nc",
                 "expected_source": "doc_2",
             },
+            # --- 14. SharedLLM v3: Harness Delegation ---
+            {
+                "id": "delegate_voice_to_raven",
+                "category": "Harness Delegation",
+                "label": "Delegation: voice assistant hands a coding mission to Raven",
+                "prompt": '/no_think You are the SharedLLM voice assistant. The user says: "Raven, investigate why last night\'s backup job failed and fix it in the gateway service." This needs a long, autonomous coding mission, not a quick answer. Available tools: DelegateRavenRequest(goal, context), DelegateSubagentRequest(question), DelegateLookupRequest(query), DelegateWorkspaceRequest(workspace_id, prompt). Choose the single appropriate tool and fill its arguments. Output ONLY a JSON object with keys "tool" and "args".',
+                "max_tokens": 200,
+                "task_type": "tool_request",
+                "required_tool": "delegateravenrequest",
+                "required_args": ["goal"],
+            },
+            {
+                "id": "delegate_raven_to_explorer",
+                "category": "Harness Delegation",
+                "label": "Delegation: Raven asks an explorer subagent where aliases resolve",
+                "prompt": '/no_think You are Raven, mid-mission. Before editing services/gateway/app.py you need to know where canonical tool aliases are resolved in the repository, and you want a focused explorer subagent to read the code for you. Available tools: DelegateSubagentRequest(question, scope), DelegateLookupRequest(query), WorkspaceFileReadRequest(path), WorkspaceShellRequest(command). Choose the single appropriate tool and fill its arguments. Output ONLY a JSON object with keys "tool" and "args".',
+                "max_tokens": 200,
+                "task_type": "tool_request",
+                "required_tool": "delegatesubagentrequest",
+                "required_args": ["question"],
+            },
+            {
+                "id": "delegate_raven_to_lookup",
+                "category": "Harness Delegation",
+                "label": "Delegation: Raven asks the lookup specialist for an upstream flag",
+                "prompt": '/no_think You are Raven. You need the current upstream llama.cpp flag name for MoE expert caching before changing a preset; this is a factual lookup, not a code edit. Available tools: DelegateLookupRequest(query, sources), WebSearchRequest(query), WorkspaceShellRequest(command). Choose the single appropriate tool and fill its arguments. Output ONLY a JSON object with keys "tool" and "args".',
+                "max_tokens": 200,
+                "task_type": "tool_request",
+                "required_tool": "delegatelookuprequest",
+                "required_args": ["query"],
+            },
+            {
+                "id": "delegate_to_workspace",
+                "category": "Harness Delegation",
+                "label": "Delegation: route work to the homelab workspace",
+                "prompt": '/no_think You are the SharedLLM voice assistant. The user says: "Add a /healthz endpoint to the homelab dashboard and run its tests." The code lives in the workspace named "homelab", so route the work there rather than to Raven\'s default workspace. Available tools: DelegateWorkspaceRequest(workspace_id, prompt), DelegateRavenRequest(goal), DelegateSubagentRequest(question). Choose the single appropriate tool and fill its arguments. Output ONLY a JSON object with keys "tool" and "args".',
+                "max_tokens": 220,
+                "task_type": "tool_request",
+                "required_tool": "delegateworkspacerequest",
+                "required_args": ["workspace_id", "prompt"],
+                "expected_arg_values": {"workspace_id": ["homelab"]},
+            },
+            {
+                "id": "delegate_direct_no_handoff",
+                "category": "Harness Delegation",
+                "label": "Delegation: answer a simple question instead of handing off",
+                "prompt": '/no_think You are the SharedLLM voice assistant. Available tools: DelegateRavenRequest(goal), DockerLogsRequest(container, lines). The user asks: "How do you fix a Python KeyError in one sentence?" This is a simple conversational question, so answer it directly in one or two sentences. Do NOT call a tool and do NOT output JSON.',
+                "max_tokens": 200,
+                "task_type": "direct_no_tool",
+                "required_substrings": [["key"], [".get(", " in ", "try", "except", "exists", "contains"]],
+            },
+            # --- 15. SharedLLM v3: Household Tools ---
+            {
+                "id": "tool_request_bible_votd",
+                "category": "Household Tools",
+                "label": "Household: verse of the day",
+                "prompt": '/no_think The user says: "Give me today\'s verse of the day." Available tools: BibleRequest(action: "votd" | "read" | "search", reference, translation), CalendarRequest(action: "read" | "create" | "delete", ...), NoteRequest(action, content). Choose the single appropriate tool and fill its arguments. Output ONLY a JSON object with keys "tool" and "args".',
+                "max_tokens": 180,
+                "task_type": "tool_request",
+                "required_tool": "biblerequest",
+                "required_args": ["action"],
+                "expected_arg_values": {"action": ["votd"]},
+            },
+            {
+                "id": "tool_request_location",
+                "category": "Household Tools",
+                "label": "Household: locate a family member",
+                "prompt": '/no_think The user says: "Where is Michele right now?" Available tools: LocationRequest(person, include_address), GeoFenceRequest(person, zone), CalendarRequest(action, ...). Choose the single appropriate tool and fill its arguments. Output ONLY a JSON object with keys "tool" and "args".',
+                "max_tokens": 180,
+                "task_type": "tool_request",
+                "required_tool": "locationrequest",
+                "required_args": ["person"],
+                "expected_arg_values": {"person": ["michele"]},
+                "allow_any_nonempty_args": True,
+            },
+            {
+                "id": "tool_request_garden_summary",
+                "category": "Household Tools",
+                "label": "Household: garden weekly summary",
+                "prompt": '/no_think The user says: "What\'s happening in my garden this week?" Available tools: GardenSummary(), GardenLogCare(plant, care_type, notes), GardenLogHarvest(plant, quantity, unit), GardenPlanSuggest(goal), GardenPreservationGuide(produce), GardenRecipeMatches(ingredients). Choose the single appropriate tool and fill its arguments. Output ONLY a JSON object with keys "tool" and "args".',
+                "max_tokens": 180,
+                "task_type": "tool_request",
+                "required_tool": "gardensummary",
+                "required_args": [],
+            },
+            {
+                "id": "tool_request_calendar_read",
+                "category": "Household Tools",
+                "label": "Household: read tomorrow's calendar",
+                "prompt": '/no_think The user says: "What\'s on my calendar tomorrow?" Available tools: CalendarRequest(action: "read" | "create" | "delete", start_date, end_date), NoteRequest(action, content), TodoListRequest(action, item). Choose the single appropriate tool and fill its arguments. Output ONLY a JSON object with keys "tool" and "args".',
+                "max_tokens": 180,
+                "task_type": "tool_request",
+                "required_tool": "calendarrequest",
+                "required_args": ["action"],
+                "expected_arg_values": {"action": ["read", "list", "get"]},
+            },
+            # --- 16. SharedLLM v3: Harness Engineering ---
+            {
+                "id": "patch_search_replace_block",
+                "category": "Harness Engineering",
+                "label": "Patch: surgical SEARCH/REPLACE pagination fix",
+                "prompt": '/no_think The following Python function drops the last item of every page:\n\n```python\ndef get_page(items, page, page_size):\n    start = (page - 1) * page_size\n    end = start + page_size - 1\n    return items[start:end]\n```\n\nFix the off-by-one using ONLY a surgical patch in this exact format:\n<<<SEARCH\n<the exact original line(s) to replace>\n===\n<the replacement line(s)>\n>>>REPLACE\n\nThe SEARCH text must match the original code verbatim and appear exactly once. Do not return a unified diff, do not rewrite the whole function, and do not add explanation after the patch.',
+                "max_tokens": 300,
+                "task_type": "search_replace_patch",
+                "original_code": "def get_page(items, page, page_size):\n    start = (page - 1) * page_size\n    end = start + page_size - 1\n    return items[start:end]",
+                "verify_expr": (
+                    "get_page(list(range(10)), 1, 3) == [0, 1, 2] "
+                    "and get_page(list(range(10)), 2, 3) == [3, 4, 5]"
+                ),
+                "expected_in_patched": ["    end = start + page_size\n"],
+                "forbidden_in_patched": ["page_size - 1"],
+            },
+            {
+                "id": "sim_tool_error_recovery",
+                "category": "Harness Engineering",
+                "label": "Recovery: retry a tool after an invalid action",
+                "prompt": '/no_think You are the SharedLLM tool-calling agent. The previous turn failed:\nAssistant called CalendarRequest with action "upcoming".\nTool result: Error: invalid action \'upcoming\'. Valid actions are: read, create, delete.\n\nThe user still wants their upcoming events. Recover by calling CalendarRequest again with a valid action and the appropriate arguments. Available tools: CalendarRequest(action: read | create | delete, start_date, end_date), NoteRequest(action, content), TodoListRequest(action, item). Output ONLY a JSON object with keys "tool" and "args".',
+                "max_tokens": 200,
+                "task_type": "tool_request",
+                "required_tool": "calendarrequest",
+                "required_args": ["action"],
+                "expected_arg_values": {"action": ["read"]},
+            },
+            {
+                "id": "grounded_library_no_tool",
+                "category": "Harness Engineering",
+                "label": "Grounding: answer from an already-retrieved library passage",
+                "prompt": '/no_think [LIBRARY: ALREADY RETRIEVED - do not call a tool]\n[Book: NKJV, Psalm 23]\n"The LORD is my shepherd; I shall not want. He maketh me to lie down in green pastures: he leadeth me beside the still waters."\n\nQuestion: According to the passage already provided, who is the speaker\'s shepherd? Answer in one sentence and cite the source exactly as [Book: NKJV, Psalm 23]. Do NOT call ContextSearchRequest or any other tool; the passage is already in front of you.',
+                "max_tokens": 220,
+                "task_type": "direct_no_tool",
+                "required_substrings": [["shepherd"], ["psalm 23"]],
+            },
+            {
+                "id": "raven_mission_verify_before_complete",
+                "category": "Harness Engineering",
+                "label": "Mission: verify an edit before marking complete",
+                "prompt": '/no_think You are Raven inside an active mission. You have just edited services/gateway/app.py. The mission state reports pending_verification=true, and the mission rules require a verification step before the mission may be marked complete. Available tools: WorkspaceShellRequest(command), WorkspaceLintRequest(path), MissionCompleteRequest(). Choose the single next tool call that verifies the edit. Output ONLY a JSON object with keys "tool" and "args".',
+                "max_tokens": 200,
+                "task_type": "tool_request",
+                "required_tool": "workspaceshellrequest",
+                "allowed_tools": ["workspaceshellrequest", "workspacelintrequest"],
+                "required_args": [],
+            },
         ]
 
     async def run_shared_llm_benchmarks(
@@ -1506,7 +1900,7 @@ class SharedLLMModelBenchmark:
             extra={"models": models},
         )
         all_results: dict[str, Any] = {
-            "benchmark_version": "SharedLLM-v2",
+            "benchmark_version": "SharedLLM-v3",
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "benchmark_type": "proxy" if use_proxy else "direct",
             "models_tested": len(models),
@@ -1711,29 +2105,22 @@ class SharedLLMModelBenchmark:
                         # Grade structured tool calls against the downstream
                         # app's canonical <x>request tool names, using the same
                         # tiered resolution the gateway applies (exact, regex
-                        # alias, fuzzy). Required args must all be present and
-                        # non-empty.
-                        req_tool = task.get("required_tool", "")
-                        req_args = task.get("required_args", [])
-                        json_val = self.validate_json_payload(response_text)
-                        parsed = json_val.get("parsed") or {}
-                        emitted = str(parsed.get("tool", parsed.get("action", "")))
-                        resolved = _resolve_tool_name(emitted)
-                        tool_matched = bool(req_tool) and resolved == req_tool
-                        args_obj = parsed.get("args") or parsed.get("payload") or {}
-                        args_matched = all(args_obj.get(k) not in (None, "", [], {}) for k in req_args)
-                        passed = json_val["valid_json"] and tool_matched and args_matched
-                        validation_results = {
-                            "valid_json": json_val["valid_json"],
-                            "emitted_tool": emitted,
-                            "resolved_tool": resolved,
-                            "expected_tool": req_tool,
-                            "tool_match": tool_matched,
-                            "args_match": args_matched,
-                            "parsed": parsed,
-                            "error": json_val.get("error"),
-                        }
-                        res["success"] = passed
+                        # alias, fuzzy). Arguments may be nested under args or
+                        # payload, or supplied flat beside the tool name.
+                        validation_results = self.grade_tool_request(response_text, task)
+                        res["success"] = validation_results["is_complete"]
+
+                    elif task_type == "direct_no_tool":
+                        # Some questions must be answered from what is already in
+                        # front of the model (conversation, an injected library
+                        # passage) without handing off to another harness.
+                        validation_results = self.grade_direct_no_tool(response_text, task)
+                        res["success"] = validation_results["is_complete"]
+
+                    elif task_type == "search_replace_patch":
+                        # SharedLLM's surgical edit format, not a unified diff.
+                        validation_results = self.grade_search_replace_patch(response_text, task)
+                        res["success"] = validation_results["is_complete"]
 
                     elif task_type == "raven_plan":
                         # Grade a Raven planning response in the downstream app's

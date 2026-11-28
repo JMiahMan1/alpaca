@@ -814,6 +814,256 @@ def test_shared_llm_tool_request_tasks_and_validation():
     assert val_wrong["valid_json"] is True  # parses fine, resolution check rejects it
 
 
+def test_shared_llm_v3_tool_resolution():
+    from web.shared_llm_benchmark import _CANONICAL_TOOLS, _resolve_tool_name
+
+    v3_tools = {
+        "delegateravenrequest",
+        "delegateworkspacerequest",
+        "delegatelookuprequest",
+        "delegatesubagentrequest",
+        "delegatenotifyrequest",
+        "missionobjectivesrequest",
+        "missioncompleterequest",
+        "locationrequest",
+        "dropinrequest",
+        "workspacelistrequest",
+        "gardensummary",
+        "gardenlogcare",
+        "gardenlogharvest",
+        "gardenplansuggest",
+        "gardenpreservationguide",
+        "gardenrecipematches",
+    }
+    assert v3_tools <= _CANONICAL_TOOLS
+    for tool in v3_tools:
+        assert _resolve_tool_name(tool) == tool
+
+    # Exact canonical matching strips spacing/underscores and ignores case, so
+    # the PascalCase and snake_case names a model actually emits resolve.
+    assert _resolve_tool_name("DelegateRavenRequest") == "delegateravenrequest"
+    assert _resolve_tool_name("BibleRequest") == "biblerequest"
+    assert _resolve_tool_name("garden_summary") == "gardensummary"
+    assert _resolve_tool_name("MissionCompleteRequest") == "missioncompleterequest"
+    assert _resolve_tool_name("WorkspaceListRequest") == "workspacelistrequest"
+
+    # Tier-2 aliases for the v3 delegation, mission and household surfaces.
+    assert _resolve_tool_name("delegate to raven") == "delegateravenrequest"
+    assert _resolve_tool_name("delegate workspace") == "delegateworkspacerequest"
+    assert _resolve_tool_name("mission complete") == "missioncompleterequest"
+    assert _resolve_tool_name("garden summary") == "gardensummary"
+    assert _resolve_tool_name("workspace list") == "workspacelistrequest"
+
+    # Home-Assistant domain__Service names remain unresolvable.
+    assert _resolve_tool_name("calendar__CalendarRead") == ""
+    assert _resolve_tool_name("media_player__HassSetVolume") == ""
+
+
+def test_shared_llm_v3_tool_request_grader_shapes():
+    bench = SharedLLMModelBenchmark()
+
+    workspace_task = {
+        "required_tool": "delegateworkspacerequest",
+        "required_args": ["workspace_id", "prompt"],
+        "expected_arg_values": {"workspace_id": ["homelab"]},
+    }
+    nested = '{"tool": "DelegateWorkspaceRequest", "args": {"workspace_id": "Homelab", "prompt": "add healthcheck"}}'
+    nested_res = bench.grade_tool_request(nested, workspace_task)
+    assert nested_res["is_complete"] is True
+    assert nested_res["resolved_tool"] == "delegateworkspacerequest"
+    assert nested_res["arg_values_match"] is True
+
+    wrong_workspace = '{"tool": "DelegateWorkspaceRequest", "args": {"workspace_id": "default", "prompt": "x"}}'
+    assert bench.grade_tool_request(wrong_workspace, workspace_task)["is_complete"] is False
+
+    calendar_task = {
+        "required_tool": "calendarrequest",
+        "required_args": ["action"],
+        "expected_arg_values": {"action": ["read", "list", "get"]},
+    }
+    flat = '{"tool": "CalendarRequest", "action": "read", "start_date": "2026-11-29"}'
+    flat_res = bench.grade_tool_request(flat, calendar_task)
+    assert flat_res["is_complete"] is True
+    assert flat_res["args_match"] is True
+
+    # A flat call may use action as the tool name, with the real action in
+    # sub_action (the gateway's tolerance for that shape).
+    sub_action = '{"action": "CalendarRequest", "sub_action": "read"}'
+    assert bench.grade_tool_request(sub_action, calendar_task)["is_complete"] is True
+
+    allowed_task = {
+        "required_tool": "workspaceshellrequest",
+        "allowed_tools": ["workspaceshellrequest", "workspacelintrequest"],
+        "required_args": [],
+    }
+    lint = '{"tool": "WorkspaceLintRequest", "args": {"path": "services/gateway/app.py"}}'
+    assert bench.grade_tool_request(lint, allowed_task)["is_complete"] is True
+    complete = '{"tool": "MissionCompleteRequest", "args": {}}'
+    assert bench.grade_tool_request(complete, allowed_task)["is_complete"] is False
+
+
+def test_shared_llm_v3_direct_no_tool_grader():
+    bench = SharedLLMModelBenchmark()
+    task = {"required_substrings": [["shepherd"], ["psalm 23"]], "max_chars": 300}
+
+    good = "The LORD is the shepherd, as Psalm 23 says. [Book: NKJV, Psalm 23]"
+    good_res = bench.grade_direct_no_tool(good, task)
+    assert good_res["is_complete"] is True
+    assert good_res["no_tool_call"] is True
+
+    tool_call = '{"tool": "ContextSearchRequest", "args": {"query": "Psalm 23 shepherd"}}'
+    assert bench.grade_direct_no_tool(tool_call, task)["is_complete"] is False
+
+    missing_phrase = "Psalm 23 says the LORD leads his people."
+    assert bench.grade_direct_no_tool(missing_phrase, task)["is_complete"] is False
+
+    too_long = "shepherd psalm 23 " + ("x" * 400)
+    assert bench.grade_direct_no_tool(too_long, task)["is_complete"] is False
+
+    forbidden = {"required_substrings": ["key"], "forbidden_substrings": ["DelegateRavenRequest"]}
+    text = "Call DelegateRavenRequest; the key is missing."
+    assert bench.grade_direct_no_tool(text, forbidden)["is_complete"] is False
+
+
+def test_shared_llm_v3_search_replace_patch_grader():
+    bench = SharedLLMModelBenchmark()
+    original = (
+        "def get_page(items, page, page_size):\n"
+        "    start = (page - 1) * page_size\n"
+        "    end = start + page_size - 1\n"
+        "    return items[start:end]"
+    )
+    task = {
+        "original_code": original,
+        "verify_expr": (
+            "get_page(list(range(10)), 1, 3) == [0, 1, 2] "
+            "and get_page(list(range(10)), 2, 3) == [3, 4, 5]"
+        ),
+        "expected_in_patched": ["    end = start + page_size\n"],
+        "forbidden_in_patched": ["page_size - 1"],
+    }
+    good = (
+        "<<<SEARCH\n"
+        "    end = start + page_size - 1\n"
+        "===\n"
+        "    end = start + page_size\n"
+        ">>>REPLACE"
+    )
+    good_res = bench.grade_search_replace_patch(good, task)
+    assert good_res["is_complete"] is True
+    assert good_res["block_found"] is True
+    assert good_res["syntax_valid"] is True
+    assert good_res["verify_passed"] is True
+
+    # A unified diff is not SharedLLM's surgical patch format.
+    unified = (
+        "--- a/utils.py\n+++ b/utils.py\n@@\n"
+        "-    end = start + page_size - 1\n"
+        "+    end = start + page_size"
+    )
+    assert bench.grade_search_replace_patch(unified, task)["is_complete"] is False
+
+    # The search text must occur verbatim in the original.
+    bad_search = (
+        "<<<SEARCH\n"
+        "    end = start + page_size - 2\n"
+        "===\n"
+        "    end = start + page_size\n"
+        ">>>REPLACE"
+    )
+    assert bench.grade_search_replace_patch(bad_search, task)["is_complete"] is False
+
+    # selffix refuses more than one patch block in one response.
+    assert bench.grade_search_replace_patch(good + "\n" + good, task)["is_complete"] is False
+
+
+def test_shared_llm_v3_task_inventory():
+    bench = SharedLLMModelBenchmark()
+    tasks = bench.get_all_tasks()
+    ids = [t["id"] for t in tasks]
+    assert len(ids) == len(set(ids))
+
+    original_ids = {
+        "fast_path_light",
+        "fast_path_geo",
+        "fast_path_media",
+        "fast_path_climate",
+        "fast_path_raven_dispatch",
+        "tool_nextcloud_list",
+        "tool_rag_search",
+        "tool_geo_fence",
+        "tool_sd_image_gen",
+        "tool_request_light_control",
+        "tool_request_media_play",
+        "tool_request_rag_search",
+        "tool_request_git_commit",
+        "code_raven_redis_lock",
+        "code_raven_async_api",
+        "code_raven_self_healing",
+        "code_evalplus_lru_memo",
+        "code_raven_plan_multi_step",
+        "troubleshoot_deadlock_diagnosis",
+        "troubleshoot_media_stream_error",
+        "troubleshoot_git_unified_diff",
+        "media_sd_prompt_crafting",
+        "media_music_assistant_queue",
+        "wordproc_executive_markdown_report",
+        "wordproc_pandas_aggregation",
+        "chaining_morning_executive_routine",
+        "chaining_security_incident_dispatch",
+        "needle_context_retrieval",
+        "raven_home_light_brightness",
+        "raven_home_climate_temp",
+        "raven_home_media_pause",
+        "raven_home_cover_garage",
+        "raven_home_script_goodnight",
+        "raven_coding_ha_automation_yaml",
+        "raven_coding_ha_service_call",
+        "raven_coding_fastapi_raven_proxy",
+        "raven_coding_self_heal_loop",
+        "raven_media_audiobook_voice",
+        "raven_media_audiobook_split",
+        "raven_media_image_poster",
+        "raven_media_image_product",
+        "raven_learning_python_gil",
+        "raven_learning_ha_trigger",
+        "raven_learning_http_method",
+        "raven_learning_water_freeze",
+        "raven_rag_nextcloud_backup",
+        "raven_rag_meeting_day",
+        "raven_rag_oven_cycle",
+        "raven_rag_backup_location",
+    }
+    v3_ids = {
+        "delegate_voice_to_raven",
+        "delegate_raven_to_explorer",
+        "delegate_raven_to_lookup",
+        "delegate_to_workspace",
+        "delegate_direct_no_handoff",
+        "tool_request_bible_votd",
+        "tool_request_location",
+        "tool_request_garden_summary",
+        "tool_request_calendar_read",
+        "patch_search_replace_block",
+        "sim_tool_error_recovery",
+        "grounded_library_no_tool",
+        "raven_mission_verify_before_complete",
+    }
+    assert len(original_ids) == 49
+    assert len(v3_ids) == 13
+    assert len(tasks) == 62
+    assert set(ids) == original_ids | v3_ids
+
+    by_id = {t["id"]: t for t in tasks}
+    assert by_id["patch_search_replace_block"]["task_type"] == "search_replace_patch"
+    assert by_id["grounded_library_no_tool"]["task_type"] == "direct_no_tool"
+    assert by_id["delegate_direct_no_handoff"]["task_type"] == "direct_no_tool"
+    assert by_id["raven_mission_verify_before_complete"]["allowed_tools"] == [
+        "workspaceshellrequest",
+        "workspacelintrequest",
+    ]
+
+
 def test_shared_llm_raven_plan_tasks_present():
     bench = SharedLLMModelBenchmark()
     plan_tasks = [t for t in bench.get_all_tasks() if t["task_type"] == "raven_plan"]
