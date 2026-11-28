@@ -3330,23 +3330,74 @@ document.addEventListener('DOMContentLoaded', () => {
     let lastActiveList = [];
     let lastCompletedList = [];
     let lastQueuedList = [];
+    let lastCompletedTotal = 0;
     let requestsServerContext = null;
+    // The list carries summaries, so a selected request's prompt/response/thinking are fetched by
+    // id and kept here. A phone on a slow link must never be handed 13 MB every two seconds.
+    const requestsDetailCache = new Map();
+    const requestsDetailInFlight = new Set();
+    let requestsPollInFlight = false;
+    let requestsLoadedOnce = false;
+    let requestsSearchTimer = null;
+    const REQUESTS_POLL_DESKTOP_MS = 2000;
+    const REQUESTS_POLL_MOBILE_MS = 5000;
+    const REQUESTS_FETCH_TIMEOUT_MS = 10000;
+
+    function requestsPollIntervalMs() {
+        try {
+            if (window.matchMedia && window.matchMedia('(max-width: 768px)').matches) {
+                return REQUESTS_POLL_MOBILE_MS;
+            }
+        } catch (err) {
+            // matchMedia is missing on very old browsers; the desktop cadence is still correct.
+        }
+        return REQUESTS_POLL_DESKTOP_MS;
+    }
+
+    function requestsQuery() {
+        const input = document.getElementById('requests-search-input');
+        return input ? input.value.trim() : '';
+    }
+
+    function setRequestsStatus(message, kind = 'info') {
+        const el = document.getElementById('requests-status');
+        if (!el) return;
+        el.textContent = message || '';
+        el.classList.toggle('d-none', !message);
+        el.style.color = kind === 'error' ? 'var(--color-danger)' : 'var(--text-muted)';
+    }
 
     function startRequestsPolling() {
-        if (!requestsIntervalId) {
-            setupRequestsControls();
-            pollRequestsStatus(); // immediate load
+        if (requestsIntervalId) return;
+        setupRequestsControls();
+        // Before the first answer lands the lists say "Loading requests…" rather than looking
+        // like an empty history.
+        renderRequestsLists(lastActiveList, lastCompletedList, lastQueuedList);
+        pollRequestsStatus(); // immediate load
+        scheduleNextRequestsPoll();
+    }
+
+    function scheduleNextRequestsPoll() {
+        if (requestsIntervalId) clearTimeout(requestsIntervalId);
+        requestsIntervalId = setTimeout(() => {
+            requestsIntervalId = null;
             // Visibility-aware: skip network churn while the page is hidden.
-            requestsIntervalId = setInterval(() => { if (!document.hidden) pollRequestsStatus(); }, 2000);
-        }
+            if (!document.hidden) pollRequestsStatus();
+            scheduleNextRequestsPoll();
+        }, requestsPollIntervalMs());
     }
 
     function stopRequestsPolling() {
         if (requestsIntervalId) {
-            clearInterval(requestsIntervalId);
+            clearTimeout(requestsIntervalId);
             requestsIntervalId = null;
         }
+        if (requestsSearchTimer) {
+            clearTimeout(requestsSearchTimer);
+            requestsSearchTimer = null;
+        }
     }
+
 
     function showToast(message, type = 'info', opts = {}) {
         let stack = document.getElementById('alpaca-toast-stack');
@@ -3385,39 +3436,112 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
 
+    function requestsFetchOptions(controller) {
+        return controller ? { signal: controller.signal } : undefined;
+    }
+
+    function requestsAbortTimer(controller) {
+        if (!controller) return null;
+        return setTimeout(() => {
+            try { controller.abort(); } catch (err) { /* the fetch already settled */ }
+        }, REQUESTS_FETCH_TIMEOUT_MS);
+    }
+
     async function pollRequestsStatus() {
+        // One poll at a time. On a phone the previous download could still be running when the
+        // next tick fired, and that pile-up is what left the panel blank.
+        if (requestsPollInFlight) return;
+        requestsPollInFlight = true;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timeoutId = requestsAbortTimer(controller);
         try {
-            const res = await fetch('/api/requests');
-            if (!res.ok) {
-                return;
-            }
+            const query = requestsQuery();
+            const url = query ? `/api/requests?q=${encodeURIComponent(query)}` : '/api/requests';
+            const res = await fetch(url, requestsFetchOptions(controller));
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
-            
-            lastActiveList = data.active_requests || [];
-            lastCompletedList = data.completed_requests || [];
-            lastQueuedList = data.queued_requests || [];
+
+            lastActiveList = Array.isArray(data.active_requests) ? data.active_requests : [];
+            lastCompletedList = Array.isArray(data.completed_requests) ? data.completed_requests : [];
+            lastQueuedList = Array.isArray(data.queued_requests) ? data.queued_requests : [];
+            lastCompletedTotal = Number.isFinite(data.completed_total) ? data.completed_total : lastCompletedList.length;
             requestsServerContext = data.server_context || null;
-            
+            requestsLoadedOnce = true;
+
             const newRequestsMap = {};
             lastQueuedList.forEach(r => {
-                newRequestsMap[r.request_id] = r;
+                if (r && r.request_id) newRequestsMap[r.request_id] = r;
             });
             lastActiveList.forEach(r => {
-                newRequestsMap[r.request_id] = r;
+                if (r && r.request_id) newRequestsMap[r.request_id] = r;
             });
             lastCompletedList.forEach(r => {
-                newRequestsMap[r.request_id] = r;
+                if (r && r.request_id) newRequestsMap[r.request_id] = r;
             });
             allRequestsMap = newRequestsMap;
+            // Drop cached text for requests that left the buffer; keep the rest.
+            Array.from(requestsDetailCache.keys()).forEach(id => {
+                if (!newRequestsMap[id]) requestsDetailCache.delete(id);
+            });
 
+            setRequestsStatus('');
             renderRequestsLists(lastActiveList, lastCompletedList, lastQueuedList);
 
-            if (selectedRequestId && allRequestsMap[selectedRequestId]) {
-                updateInspectorDetails(allRequestsMap[selectedRequestId]);
+            if (selectedRequestId) updateSelectedRequest();
+        } catch (err) {
+            // Never a blank panel: say it failed, and the next tick retries.
+            setRequestsStatus("Couldn't load requests — retrying", 'error');
+            console.error("Requests Poller error:", err);
+        } finally {
+            if (timeoutId) clearTimeout(timeoutId);
+            requestsPollInFlight = false;
+        }
+    }
+
+    function mergedRequestEntry(summary) {
+        if (!summary) return null;
+        const detail = requestsDetailCache.get(summary.request_id);
+        return detail ? Object.assign({}, summary, detail) : summary;
+    }
+
+    async function loadRequestDetail(requestId) {
+        if (!requestId || requestsDetailInFlight.has(requestId)) return;
+        requestsDetailInFlight.add(requestId);
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timeoutId = requestsAbortTimer(controller);
+        try {
+            const res = await fetch(`/api/requests/${encodeURIComponent(requestId)}`, requestsFetchOptions(controller));
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const detail = await res.json();
+            if (detail && detail.request_id === requestId) requestsDetailCache.set(requestId, detail);
+            if (selectedRequestId === requestId) {
+                updateInspectorDetails(mergedRequestEntry(allRequestsMap[requestId] || detail));
             }
         } catch (err) {
-            console.error("Requests Poller error:", err);
+            console.error('Request detail error:', err);
+            if (selectedRequestId === requestId) {
+                const promptEl = document.getElementById('inspect-prompt');
+                if (promptEl) promptEl.textContent = "Couldn't load this request's full text — retrying with the next poll.";
+            }
+        } finally {
+            if (timeoutId) clearTimeout(timeoutId);
+            requestsDetailInFlight.delete(requestId);
         }
+    }
+
+    function updateSelectedRequest() {
+        const summary = allRequestsMap[selectedRequestId];
+        if (!summary) return;
+        const cached = requestsDetailCache.get(selectedRequestId);
+        if (!cached) {
+            updateInspectorDetails(summary);
+            loadRequestDetail(selectedRequestId);
+            return;
+        }
+        updateInspectorDetails(Object.assign({}, summary, cached));
+        // A running request's response grows with every poll, so keep its text fresh; a finished
+        // one never changes again.
+        if (!cached.completed_at) loadRequestDetail(selectedRequestId);
     }
 
     function formatInitiatedTime(unixTimestamp) {
@@ -3462,61 +3586,78 @@ document.addEventListener('DOMContentLoaded', () => {
         
         if (!activeContainer || !completedContainer) return;
 
-        const query = (document.getElementById('requests-search-input')?.value || '').toLowerCase();
-        
-        let filteredQueued = queuedList || [];
-        let filteredActive = activeList;
-        let filteredCompleted = completedList;
-        
-        if (query) {
-            const matchesRequestQuery = (req) =>
-                (req.model || '').toLowerCase().includes(query) ||
-                (req.prompt || '').toLowerCase().includes(query) ||
-                (req.request_source || '').toLowerCase().includes(query) ||
-                (req.prompt_keeper && ('warmup prompt-keeper'.includes(query)));
-            filteredQueued = filteredQueued.filter(matchesRequestQuery);
-            filteredActive = activeList.filter(matchesRequestQuery);
-            filteredCompleted = completedList.filter(matchesRequestQuery);
-        }
+        // Filtering happens on the server (`?q=`), because the whole prompt - which a search has
+        // to look inside - is no longer in this payload. The lists that arrive are the matches.
+        const query = requestsQuery();
+        const queued = queuedList || [];
+        const active = activeList || [];
+        const completed = completedList || [];
+        const loading = !requestsLoadedOnce;
+        const placeholder = (message) => `<div style="color:var(--text-muted);font-size:0.75rem;padding:0.5rem;text-align:center;background:#0f172a;border-radius:6px;">${message}</div>`;
 
         // Render Queued Requests: the work waiting behind a busy model or a running
         // benchmark. These are not active yet, so they carry a position or the reason
         // they are held instead of a running clock.
         const queuedCountEl = document.getElementById('queued-requests-count');
-        if (queuedCountEl) queuedCountEl.textContent = String(filteredQueued.length);
+        if (queuedCountEl) queuedCountEl.textContent = String(queued.length);
         if (queuedContainer) {
-            if (filteredQueued.length === 0) {
-                queuedContainer.innerHTML = `<div style="color:var(--text-muted);font-size:0.75rem;padding:0.5rem;text-align:center;background:#0f172a;border-radius:6px;">Nothing waiting</div>`;
+            if (queued.length === 0) {
+                queuedContainer.innerHTML = placeholder(loading ? 'Loading requests…' : 'Nothing waiting');
             } else {
                 queuedContainer.innerHTML = '';
-                filteredQueued.forEach(req => {
+                queued.forEach(req => {
                     queuedContainer.appendChild(createRequestRow(req, false, true));
                 });
             }
         }
 
         // Render Active Requests
-        if (filteredActive.length === 0) {
-            activeContainer.innerHTML = `<div style="color:var(--text-muted);font-size:0.75rem;padding:0.5rem;text-align:center;background:#0f172a;border-radius:6px;">No active requests</div>`;
+        if (active.length === 0) {
+            activeContainer.innerHTML = placeholder(loading ? 'Loading requests…' : 'No active requests');
         } else {
             activeContainer.innerHTML = '';
-            filteredActive.forEach(req => {
+            active.forEach(req => {
                 const item = createRequestRow(req, true);
                 activeContainer.appendChild(item);
             });
         }
         
         // Render Completed Requests
-        if (filteredCompleted.length === 0) {
-            completedContainer.innerHTML = `<div style="color:var(--text-muted);font-size:0.75rem;padding:0.5rem;text-align:center;background:#0f172a;border-radius:6px;">No requests in history</div>`;
+        const completedCountEl = document.getElementById('completed-requests-count');
+        if (completedCountEl) {
+            if (loading || completed.length === 0) {
+                completedCountEl.textContent = '';
+            } else if (lastCompletedTotal > completed.length) {
+                completedCountEl.textContent = `(last ${completed.length} of ${lastCompletedTotal})`;
+            } else {
+                completedCountEl.textContent = `(${completed.length})`;
+            }
+        }
+        if (completed.length === 0) {
+            const emptyMessage = query ? 'No requests match that search' : 'No requests in history';
+            completedContainer.innerHTML = placeholder(loading ? 'Loading requests…' : emptyMessage);
         } else {
             completedContainer.innerHTML = '';
-            const sortedCompleted = [...filteredCompleted].reverse();
+            const sortedCompleted = [...completed].reverse();
             sortedCompleted.forEach(req => {
                 const item = createRequestRow(req, false);
                 completedContainer.appendChild(item);
             });
         }
+    }
+
+
+    // Selecting a row paints the summary at once (the list only carries a
+    // prompt_preview) and asks for the full entry, so the inspector never sits
+    // empty while a long prompt travels from the proxy.
+    function selectRequest(req) {
+        selectedRequestId = req.request_id;
+        const emptyEl = document.getElementById('request-inspector-empty');
+        const detailsEl = document.getElementById('request-inspector-details');
+        if (emptyEl) emptyEl.classList.add('d-none');
+        if (detailsEl) detailsEl.classList.remove('d-none');
+        updateInspectorDetails(mergedRequestEntry(req));
+        if (!requestsDetailCache.has(req.request_id)) loadRequestDetail(req.request_id);
     }
 
     function createRequestRow(req, isActive, isQueued = false) {
@@ -3546,21 +3687,16 @@ document.addEventListener('DOMContentLoaded', () => {
         });
 
         div.addEventListener('click', () => {
-            selectedRequestId = req.request_id;
-            
             document.querySelectorAll('.request-item-row').forEach(row => {
                 row.classList.remove('active');
                 row.style.borderColor = 'var(--border-color)';
             });
             div.classList.add('active');
             div.style.borderColor = 'var(--color-primary)';
-            
-            const emptyEl = document.getElementById('request-inspector-empty');
+
+            selectRequest(req);
+
             const detailsEl = document.getElementById('request-inspector-details');
-            if (emptyEl) emptyEl.classList.add('d-none');
-            if (detailsEl) detailsEl.classList.remove('d-none');
-            
-            updateInspectorDetails(req);
             if (detailsEl && typeof detailsEl.scrollIntoView === 'function' && window.matchMedia && window.matchMedia('(max-width: 900px)').matches) {
                 detailsEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
             }
@@ -3679,6 +3815,8 @@ document.addEventListener('DOMContentLoaded', () => {
         div.appendChild(modelDiv);
 
         // Small preview thumbnail for image-generation requests in the Active Requests list.
+        // List payloads carry image_count only (the base64 data lives in the detail
+        // route), so fall back to a count chip rather than dropping the fact an image exists.
         if (req.type === 'image_generation' && req.images && req.images.length) {
             const first = req.images[0];
             const src = first.type === 'url' ? first.data : `data:image/png;base64,${first.data}`;
@@ -3692,9 +3830,24 @@ document.addEventListener('DOMContentLoaded', () => {
                 window.open(src, '_blank');
             });
             div.appendChild(thumb);
+        } else if (req.type === 'image_generation' && req.image_count) {
+            const chip = document.createElement('div');
+            chip.style.cssText = 'font-size:0.65rem; color:var(--text-muted); margin-top:0.25rem;';
+            chip.textContent = `🖼 ${req.image_count} image(s)`;
+            div.appendChild(chip);
         }
 
         div.appendChild(idDiv);
+
+        // First line or so of the request's text, so the list can be scanned
+        // without downloading every full prompt.
+        if (req.prompt_preview) {
+            const previewDiv = document.createElement('div');
+            previewDiv.style.cssText = 'font-size:0.7rem; color:var(--text-muted); line-height:1.35; margin-top:0.25rem; white-space:normal; overflow-wrap:anywhere;';
+            previewDiv.textContent = req.prompt_preview;
+            previewDiv.title = req.prompt_preview;
+            div.appendChild(previewDiv);
+        }
 
         const initTimeDiv = document.createElement('div');
         initTimeDiv.style.cssText = 'font-size: 0.65rem; color: var(--text-muted); display: flex; align-items: center; gap: 0.25rem; margin-top: 0.1rem;';
@@ -3800,6 +3953,16 @@ document.addEventListener('DOMContentLoaded', () => {
         const thinkingContainer = document.getElementById('inspect-thinking-container');
         const thinkingEl = document.getElementById('inspect-thinking');
         const responseEl = document.getElementById('inspect-response');
+
+        // List entries are summaries (no prompt/response/thinking); the detail
+        // route supplies those. Until it lands, say so instead of pretending the
+        // request was empty.
+        const hasDetail = Object.prototype.hasOwnProperty.call(req, 'prompt')
+            || Object.prototype.hasOwnProperty.call(req, 'response');
+        const pendingDetail = !hasDetail
+            && Boolean(req.request_id)
+            && req.status !== 'queued'
+            && req.position === undefined;
         
         const originEl = document.getElementById('inspect-origin');
         const ipEl = document.getElementById('inspect-ip');
@@ -3850,7 +4013,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
         
-        if (promptEl) promptEl.textContent = req.prompt || '(Empty Prompt)';
+        if (promptEl) promptEl.textContent = req.prompt || (pendingDetail ? 'Loading…' : '(Empty Prompt)');
         
         if (thinkingContainer && thinkingEl) {
             if (req.thinking) {
@@ -3867,7 +4030,9 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         
         if (responseEl) {
-            if (req.type === 'image_generation' && req.images && req.images.length) {
+            if (pendingDetail) {
+                responseEl.textContent = 'Loading…';
+            } else if (req.type === 'image_generation' && req.images && req.images.length) {
                 // Render a preview gallery of generated images (thumbnails, not full-size).
                 let html = `<div style="display:flex; flex-wrap:wrap; gap:0.5rem;">`;
                 req.images.forEach((img, i) => {
@@ -3972,9 +4137,24 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         });
 
+        // The search box drives the server-side `?q=` filter, which also looks
+        // inside full prompts the list payload no longer carries. Debounced so a
+        // phone keyboard's per-key input events do not each start a poll.
         document.getElementById('requests-search-input')?.addEventListener('input', () => {
-            renderRequestsLists(lastActiveList, lastCompletedList, lastQueuedList);
+            if (requestsSearchTimer) clearTimeout(requestsSearchTimer);
+            requestsSearchTimer = setTimeout(() => {
+                requestsSearchTimer = null;
+                pollRequestsStatus();
+            }, 300);
         });
+
+        // Coming back to a backgrounded tab should not wait out the interval.
+        if (!setupRequestsControls.visibilityWired) {
+            setupRequestsControls.visibilityWired = true;
+            document.addEventListener('visibilitychange', () => {
+                if (!document.hidden && requestsIntervalId) pollRequestsStatus();
+            });
+        }
 
         document.getElementById('btn-clear-requests')?.addEventListener('click', async () => {
             if (!confirm('Are you sure you want to clear completed requests history?')) {
@@ -4052,8 +4232,12 @@ document.addEventListener('DOMContentLoaded', () => {
         setupCopyButton('btn-copy-response', 'inspect-response');
 
         document.getElementById('btn-copy-request-details')?.addEventListener('click', async () => {
-            const req = allRequestsMap[selectedRequestId];
-            if (!req) return;
+            const summary = allRequestsMap[selectedRequestId];
+            if (!summary) return;
+            if (!requestsDetailCache.has(selectedRequestId)) {
+                loadRequestDetail(selectedRequestId);
+            }
+            const req = mergedRequestEntry(summary);
             const cap = (text, max = 8000) => {
                 const s = String(text ?? '');
                 return s.length > max ? `${s.slice(0, max)}... [truncated]` : s;
@@ -4083,7 +4267,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (req.error) {
                 lines.push(`Error: ${cap(req.error)}`);
             }
-            lines.push('', '--- Prompt ---', cap(req.prompt || '(Empty Prompt)'));
+            lines.push('', '--- Prompt ---', cap(req.prompt || req.prompt_preview || '(Empty Prompt)'));
             if (req.thinking) {
                 lines.push('', '--- Thinking ---', cap(req.thinking));
             }

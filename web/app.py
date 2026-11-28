@@ -6666,11 +6666,122 @@ def restart_proxy_services():
     return jsonify({"status": "success", "message": "Backend restart sequence initiated.", "steps": steps})
 
 
-@app.route("/api/requests")
-def get_active_requests():
-    """Fetch active and recently completed requests from the proxy"""
+# --- Request Monitor payloads ---------------------------------------------------------------
+# A completed request entry carries its whole prompt (tens of kilobytes) plus the response and
+# thinking text. Two hundred of them came to 13.7 MB, and the monitor polls every couple of
+# seconds, so on a phone the download never finished and the panel stayed blank. The list now
+# serves summaries - the fields a row draws plus a short preview of the prompt - and the full
+# text is fetched from /api/requests/<request_id> when a request is opened.
+_REQUEST_PREVIEW_CHARS = 280
+_REQUEST_LIST_LIMIT_DEFAULT = 50
+_REQUEST_LIST_LIMIT_MAX = 200
+_REQUEST_SUMMARY_MAX_TEXT = 2000
+# Fields only the inspector needs. Dropped from the list payload however small they are.
+_REQUEST_DETAIL_ONLY_FIELDS = frozenset({"prompt", "response", "thinking", "images"})
+# The same redaction the proxy applies in sanitize_prompt when it registers a request. Online
+# provider entries are tracked in this process and were never sanitised, so the monitor runs it
+# rather than trusting where an entry came from.
+_REQUEST_REDACTIONS = (
+    (re.compile(r"(sk-[a-zA-Z0-9]{20,})"), "[REDACTED_API_KEY]"),
+    (re.compile(r"(AIzaSy[a-zA-Z0-9_-]{33})"), "[REDACTED_API_KEY]"),
+    (
+        re.compile(r"(?i)\b(pass|password|passwd|secret|key|token|auth|credentials)\s*[:=]\s*[\"']([^\"']{4,})[\"']"),
+        r'\1 = "[REDACTED]"',
+    ),
+)
+
+
+def _redact_request_text(text: str) -> str:
+    """Strip credentials from prompt/response text, as alpaca-proxy's sanitize_prompt does."""
+    if not text:
+        return ""
+    for pattern, replacement in _REQUEST_REDACTIONS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def _request_prompt_preview(prompt: Any) -> str:
+    """A one-line, redacted, bounded preview of a prompt."""
+    if not isinstance(prompt, str) or not prompt.strip():
+        return ""
+    collapsed = " ".join(_redact_request_text(prompt).split())
+    if len(collapsed) <= _REQUEST_PREVIEW_CHARS:
+        return collapsed
+    return collapsed[: _REQUEST_PREVIEW_CHARS - 1].rstrip() + "\u2026"
+
+
+def _summarize_request(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """One request as the monitor's list needs it: drawing fields plus a prompt preview."""
+    summary: dict[str, Any] = {}
+    for key, value in entry.items():
+        if key in _REQUEST_DETAIL_ONLY_FIELDS:
+            continue
+        # A field nobody listed above is still not worth 40 KB a poll (a tool result, say).
+        if isinstance(value, str) and len(value) > _REQUEST_SUMMARY_MAX_TEXT:
+            continue
+        summary[key] = value
+    preview = _request_prompt_preview(entry.get("prompt"))
+    if preview:
+        summary["prompt_preview"] = preview
+    images = entry.get("images")
+    if isinstance(images, list) and images:
+        # Base64 payloads at roughly a megabyte each; the inspector fetches them by id.
+        summary["image_count"] = len(images)
+    return summary
+
+
+def _request_matches_query(entry: Mapping[str, Any], query: str) -> bool:
+    """Case-insensitive match over the fields the search box used to filter on client-side.
+
+    The prompt is matched in full here - it is the only place the whole prompt exists when the
+    list payload is summaries - so a search for something deep inside a prompt still finds it.
+    """
+    if not query:
+        return True
+    for field in ("model", "request_source", "request_id", "prompt"):
+        value = entry.get(field)
+        if isinstance(value, str) and query in value.lower():
+            return True
+    return bool(entry.get("prompt_keeper") and query in "warmup prompt-keeper")
+
+
+def _request_list_limit(raw: Any) -> int:
+    try:
+        limit = int(raw)
+    except (TypeError, ValueError):
+        return _REQUEST_LIST_LIMIT_DEFAULT
+    return max(1, min(_REQUEST_LIST_LIMIT_MAX, limit))
+
+
+def _find_proxy_request_detail(proxy_url: str, request_id: str) -> dict[str, Any] | None:
+    """Look one request up in the proxy's live lists, then in its resubmit replay records."""
     import httpx
 
+    with httpx.Client(timeout=3.0) as client:
+        resp = client.get(f"{proxy_url}/admin/requests")
+        if resp.status_code == 200:
+            data = resp.json()
+            for bucket in ("active_requests", "completed_requests", "queued_requests"):
+                for entry in data.get(bucket) or []:
+                    if isinstance(entry, Mapping) and str(entry.get("request_id")) == request_id:
+                        return dict(entry)
+        # The proxy keeps the prompt of finished requests for resubmission after they leave the
+        # list; that record is enough for the inspector.
+        replay = client.get(f"{proxy_url}/admin/resubmit/{request_id}")
+        if replay.status_code == 200:
+            recorded = replay.json()
+            if isinstance(recorded, Mapping):
+                return dict(recorded)
+    return None
+
+
+@app.route("/api/requests")
+def get_active_requests():
+    """Summaries of the requests the monitor lists (the full text is fetched per request)."""
+    import httpx
+
+    limit = _request_list_limit(request.args.get("limit"))
+    query = (request.args.get("q") or "").strip().lower()
     proxy_url = _find_proxy_url()
 
     if not proxy_url:
@@ -6684,22 +6795,81 @@ def get_active_requests():
                 from online_providers import get_online_requests
 
                 online = get_online_requests()
-                data.setdefault("active_requests", []).extend(online.get("active_requests", []))
-                data.setdefault("completed_requests", []).extend(online.get("completed_requests", []))
+                active = list(data.get("active_requests") or []) + list(online.get("active_requests") or [])
+                completed = list(data.get("completed_requests") or []) + list(
+                    online.get("completed_requests") or []
+                )
                 # The proxy also reports work still waiting for a slot or held by a
                 # benchmark; those never reach active_requests, so the monitor would
                 # otherwise show nothing while a queue is backed up.
-                data.setdefault("queued_requests", [])
+                queued = list(data.get("queued_requests") or [])
                 # Merge proxy + online entries into a single time-ordered list so the
                 # dashboard's newest-first render does not put stale entries on top
                 # (online entries are appended after the proxy's, not interleaved).
-                data["active_requests"].sort(key=lambda r: r.get("started_at") or 0)
-                data["completed_requests"].sort(key=lambda r: r.get("completed_at") or 0)
-                return jsonify(data)
+                active.sort(key=lambda r: r.get("started_at") or 0)
+                completed.sort(key=lambda r: r.get("completed_at") or 0)
+                matching_completed = [entry for entry in completed if _request_matches_query(entry, query)]
+                return jsonify(
+                    {
+                        "active_requests": [
+                            _summarize_request(entry) for entry in active if _request_matches_query(entry, query)
+                        ],
+                        "completed_requests": [_summarize_request(entry) for entry in matching_completed[-limit:]],
+                        "completed_total": len(matching_completed),
+                        "queued_requests": [
+                            _summarize_request(entry) for entry in queued if _request_matches_query(entry, query)
+                        ],
+                        "server_context": data.get("server_context"),
+                        "limit": limit,
+                    }
+                )
             else:
                 return jsonify({"error": f"Proxy returned status {resp.status_code}"}), resp.status_code
     except Exception as e:
         return jsonify({"error": f"Failed to fetch requests telemetry from proxy: {e!s}"}), 500
+
+
+@app.route("/api/requests/<string:request_id>")
+def get_request_detail(request_id: str):
+    """The full text of one request (prompt, response, thinking), redacted as the monitor shows it."""
+    wanted = (request_id or "").strip()
+    if not wanted:
+        return jsonify({"error": "request_id is required"}), 400
+
+    from online_providers import get_online_requests
+
+    found: dict[str, Any] | None = None
+    online = get_online_requests()
+    for bucket in ("active_requests", "completed_requests"):
+        for entry in online.get(bucket) or []:
+            if isinstance(entry, Mapping) and str(entry.get("request_id")) == wanted:
+                found = dict(entry)
+                break
+        if found is not None:
+            break
+
+    proxy_url = _find_proxy_url() if found is None else None
+    if found is None and proxy_url:
+        try:
+            found = _find_proxy_request_detail(proxy_url, wanted)
+        except Exception as e:
+            return jsonify({"error": f"Failed to fetch request detail from proxy: {e!s}"}), 500
+
+    if found is None:
+        return jsonify({"error": "Request not found"}), 404
+
+    # A resubmit replay record is keyed by the id in the URL; make sure the
+    # response always says which request it is.
+    found.setdefault("request_id", wanted)
+
+    for field in ("prompt", "response", "thinking"):
+        value = found.get(field)
+        if isinstance(value, str) and value:
+            found[field] = _redact_request_text(value)
+    images = found.get("images")
+    if isinstance(images, list) and images:
+        found.setdefault("image_count", len(images))
+    return jsonify(found)
 
 
 @app.route("/api/requests/clear", methods=["POST"])
