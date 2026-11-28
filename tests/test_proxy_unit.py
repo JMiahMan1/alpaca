@@ -3242,6 +3242,93 @@ def test_apply_thinking_override_voice_origin_sets_reasoning_effort_none():
     assert body["chat_template_kwargs"]["reasoning_effort"] == "low"
 
 
+def test_is_inkling_model_detects_family_names():
+    assert alpaca_proxy._is_inkling_model("inkling-2-mini:iq3core-q4outer")
+    assert alpaca_proxy._is_inkling_model("inkling-2-mini--iq3core-q4outer")
+    assert alpaca_proxy._is_inkling_model("Inkling2_Loop")
+    assert not alpaca_proxy._is_inkling_model("kwaipilot-kat-coder-v2.5-dev-iq4-nl")
+    assert not alpaca_proxy._is_inkling_model(None)
+    assert not alpaca_proxy._is_inkling_model("")
+
+
+def test_inkling_think_false_keeps_thinking_and_uses_low_effort(monkeypatch):
+    # Inkling 2 Mini cannot have thinking disabled: its template strips the
+    # reasoning channel tags and leaks reasoning prose into content. think=False
+    # must keep thinking on and only trim the effort to 0.2 ("low").
+    monkeypatch.delenv("LLAMA_REASONING_BUDGET", raising=False)
+    payload = {"model": "inkling-2-mini--iq3core-q4outer"}
+    alpaca_proxy.apply_thinking_override(
+        payload, {"model": "inkling-2-mini:iq3core-q4outer", "think": False}
+    )
+    assert payload["thinking"] is True
+    assert payload["chat_template_kwargs"]["reasoning_effort"] == 0.2
+    assert "enable_thinking" not in payload["chat_template_kwargs"]
+
+
+def test_inkling_voice_origin_defaults_to_low_effort(monkeypatch):
+    # Voice requests default to think=False; for Inkling that is 0.2, not a
+    # disabled reasoning channel.
+    monkeypatch.delenv("LLAMA_REASONING_BUDGET", raising=False)
+    payload = {"model": "inkling-2-mini--iq3core-q4outer", "n_predict": 120}
+    alpaca_proxy.apply_thinking_override(
+        payload,
+        {"model": "inkling-2-mini:iq3core-q4outer"},
+        request_source="voice/assistant",
+    )
+    assert payload["thinking"] is True
+    assert payload["chat_template_kwargs"]["reasoning_effort"] == 0.2
+
+    # Thinking stays on, so a bounded request still gets answer headroom and
+    # the voice reply is never truncated by the thinking phase.
+    monkeypatch.setenv("LLAMA_REASONING_BUDGET", "2048")
+    payload = {"model": "inkling-2-mini--iq3core-q4outer", "n_predict": 120}
+    alpaca_proxy.apply_thinking_override(
+        payload,
+        {"model": "inkling-2-mini:iq3core-q4outer"},
+        request_source="voice/assistant",
+    )
+    assert payload["n_predict"] == 120 + 2048
+
+
+def test_inkling_explicit_reasoning_effort_overrides_low_default(monkeypatch):
+    monkeypatch.delenv("LLAMA_REASONING_BUDGET", raising=False)
+    for effort in (0.7, "medium"):
+        payload = {"model": "inkling-2-mini--iq3core-q4outer"}
+        alpaca_proxy.apply_thinking_override(
+            payload,
+            {
+                "model": "inkling-2-mini:iq3core-q4outer",
+                "think": False,
+                "reasoning_effort": effort,
+            },
+        )
+        assert payload["thinking"] is True
+        assert payload["chat_template_kwargs"]["reasoning_effort"] == effort
+
+
+def test_inkling_apply_thinking_to_body_keeps_channel(monkeypatch):
+    # The raw OpenAI passthrough path must treat Inkling the same way.
+    monkeypatch.delenv("LLAMA_REASONING_BUDGET", raising=False)
+    body = {"model": "inkling-2-mini:iq3core-q4outer", "enable_thinking": False}
+    alpaca_proxy.apply_thinking_to_body(body, "openai/client")
+    assert body["thinking"] is True
+    assert body["chat_template_kwargs"]["reasoning_effort"] == 0.2
+    assert "enable_thinking" not in body["chat_template_kwargs"]
+
+
+def test_non_inkling_think_false_still_disables_thinking(monkeypatch):
+    # Every other model keeps the original behaviour: thinking fully off.
+    monkeypatch.delenv("LLAMA_REASONING_BUDGET", raising=False)
+    payload = {"model": "kwaipilot-kat-coder-v2.5-dev--iq4_nl"}
+    alpaca_proxy.apply_thinking_override(
+        payload,
+        {"model": "kwaipilot-kat-coder-v2.5-dev-iq4-nl", "think": False},
+    )
+    assert payload["thinking"] is False
+    assert payload["chat_template_kwargs"]["enable_thinking"] is False
+    assert payload["chat_template_kwargs"]["reasoning_effort"] == "none"
+
+
 # ---------------------------------------------------------------------------
 # Token-count passthrough in streamed done frames
 # (regression: llama-server streaming frames carry counts only inside

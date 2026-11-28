@@ -2092,17 +2092,55 @@ def resolve_reasoning_effort(body):
     return None
 
 
-def _merge_thinking_fields(target, think_val, reasoning_effort=None):
+INKLING_LOW_REASONING_EFFORT = 0.2
+
+
+def _is_inkling_model(model: str | None) -> bool:
+    """Return True for Inkling 2 Mini-family models (``inkling2_loop``).
+
+    Inkling 2 Mini cannot have thinking disabled: stripping the reasoning
+    channel makes it leak its internal reasoning prose straight into
+    ``content``, which breaks voice TTS and structured JSON tool calls. Its
+    GGUF Jinja template instead accepts a numeric ``reasoning_effort`` in
+    ``[0.0, 0.99]`` (``0.2`` = "low", ``0.7`` = "medium", ``0.9`` = "high"
+    default), so thinking stays on and only the effort is trimmed.
+    """
+    return bool(model and "inkling" in str(model).lower())
+
+
+def _merge_thinking_fields(target, think_val, reasoning_effort=None, model=None):
     """Merge the upstream thinking controls into ``target``.
 
     With thinking disabled we set the ``thinking`` field, the
     ``chat_template_kwargs.enable_thinking`` kwarg and the
     ``chat_template_kwargs.reasoning_effort`` kwarg: the field alone is not
     honoured by every llama.cpp build, ``enable_thinking`` is not read by every
-    chat template, and a template that only knows ``reasoning_effort`` (Inkling
-    2 Mini) reasons whenever it is omitted. A caller-supplied
-    ``reasoning_effort`` is forwarded as-is, even when thinking is not disabled.
+    chat template, and a template that only knows ``reasoning_effort`` reasons
+    whenever it is omitted. A caller-supplied ``reasoning_effort`` is forwarded
+    as-is, even when thinking is not disabled.
+
+    Inkling 2 Mini is the exception: it must keep thinking enabled (disabling
+    it leaks reasoning prose into ``content``) and is instead given a low
+    numeric effort, defaulting to ``INKLING_LOW_REASONING_EFFORT`` for
+    ``think=False``.
     """
+    model_name = model if model is not None else target.get("model")
+    if _is_inkling_model(model_name):
+        # Never disable thinking for Inkling; keep the reasoning channel and
+        # just ask for less of it. An explicit effort always wins.
+        target["thinking"] = True
+        if think_val is False:
+            effort = reasoning_effort if reasoning_effort is not None else INKLING_LOW_REASONING_EFFORT
+        else:
+            effort = reasoning_effort
+        if effort is not None:
+            ct_kwargs = target.get("chat_template_kwargs")
+            if not isinstance(ct_kwargs, dict):
+                ct_kwargs = {}
+            ct_kwargs["reasoning_effort"] = effort
+            target["chat_template_kwargs"] = ct_kwargs
+        return target
+
     if think_val is False:
         target["thinking"] = False
         ct_kwargs = target.get("chat_template_kwargs")
@@ -2140,7 +2178,7 @@ def apply_thinking_to_body(body, request_source=None):
         think_val = False
     if think_val is None and reasoning_effort is None:
         return body
-    return _merge_thinking_fields(body, think_val, reasoning_effort)
+    return _merge_thinking_fields(body, think_val, reasoning_effort, model=body.get("model"))
 
 
 def apply_thinking_override(payload, body, request_source=None):
@@ -2152,7 +2190,7 @@ def apply_thinking_override(payload, body, request_source=None):
     if think_val is None and request_source == "voice/assistant":
         think_val = False
 
-    _merge_thinking_fields(payload, think_val, reasoning_effort)
+    _merge_thinking_fields(payload, think_val, reasoning_effort, model=body.get("model") or payload.get("model"))
 
     # Forward an explicit reasoning-budget cap when the caller supplied one.
     # llama.cpp's --reasoning-budget N (-1 unrestricted, 0 immediate end)
@@ -2165,9 +2203,10 @@ def apply_thinking_override(payload, body, request_source=None):
         with suppress(TypeError, ValueError):
             payload["reasoning_budget"] = int(budget)
 
-    # With thinking disabled there is no thinking phase to reserve headroom for,
-    # so leave n_predict untouched.
-    if think_val is False:
+    # With thinking genuinely disabled there is no thinking phase to reserve
+    # headroom for, so leave n_predict untouched. Inkling 2 Mini keeps thinking
+    # on at a low effort, so the pad still applies to it.
+    if payload.get("thinking") is False:
         return payload
 
     # Reasoning models ALWAYS consume tokens on a thinking phase before producing
