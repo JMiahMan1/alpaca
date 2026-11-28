@@ -3326,19 +3326,22 @@ document.addEventListener('DOMContentLoaded', () => {
 
     let requestsIntervalId = null;
     let selectedRequestId = null;
-    let allRequestsMap = {};
-    let lastActiveList = [];
-    let lastCompletedList = [];
-    let lastQueuedList = [];
-    let lastCompletedTotal = 0;
+    // Every full entry the monitor knows about, keyed by request_id. The server sends an entry
+    // once and afterwards only what changed, so a phone can hold all the prompts without
+    // downloading the whole history on every poll.
+    const allRequestsMap = new Map();
+    let requestsCursor = null;
+    let requestsCompletedTotal = 0;
+    let requestsHasMore = false;
     let requestsServerContext = null;
-    // The list carries summaries, so a selected request's prompt/response/thinking are fetched by
-    // id and kept here. A phone on a slow link must never be handed 13 MB every two seconds.
-    const requestsDetailCache = new Map();
     const requestsDetailInFlight = new Set();
+    // Request ids whose prompt is expanded in the list; a poll re-renders the rows, and an
+    // expanded prompt should stay open across that.
+    const requestsExpandedPrompts = new Set();
     let requestsPollInFlight = false;
     let requestsLoadedOnce = false;
     let requestsSearchTimer = null;
+    let requestsSyncQuery = '';
     const REQUESTS_POLL_DESKTOP_MS = 2000;
     const REQUESTS_POLL_MOBILE_MS = 5000;
     const REQUESTS_FETCH_TIMEOUT_MS = 10000;
@@ -3372,7 +3375,7 @@ document.addEventListener('DOMContentLoaded', () => {
         setupRequestsControls();
         // Before the first answer lands the lists say "Loading requests…" rather than looking
         // like an empty history.
-        renderRequestsLists(lastActiveList, lastCompletedList, lastQueuedList);
+        renderRequestsLists();
         pollRequestsStatus(); // immediate load
         scheduleNextRequestsPoll();
     }
@@ -3447,6 +3450,52 @@ document.addEventListener('DOMContentLoaded', () => {
         }, REQUESTS_FETCH_TIMEOUT_MS);
     }
 
+    function resetRequestsSync() {
+        allRequestsMap.clear();
+        requestsCursor = null;
+        requestsCompletedTotal = 0;
+        requestsHasMore = false;
+        requestsLoadedOnce = false;
+    }
+
+    function countCompletedRequests() {
+        let count = 0;
+        allRequestsMap.forEach(entry => {
+            if (entry && entry._role === 'completed') count += 1;
+        });
+        return count;
+    }
+
+    // Merge one poll's payload into the client-side map. A first page (or a new search) arrives
+    // without `incremental` and replaces what we hold; a delta only carries new or changed
+    // entries plus the ids that left the proxy's buffer.
+    function mergeRequestsPayload(data, { advanceCursor = true } = {}) {
+        const full = !data || data.incremental !== true;
+        let changed = full;
+        if (full) allRequestsMap.clear();
+
+        const add = (entry, role) => {
+            if (!entry || !entry.request_id) return;
+            entry._role = role;
+            allRequestsMap.set(entry.request_id, entry);
+            changed = true;
+        };
+        (data.queued_requests || []).forEach(entry => add(entry, 'queued'));
+        (data.active_requests || []).forEach(entry => add(entry, 'active'));
+        (data.completed_requests || []).forEach(entry => add(entry, 'completed'));
+
+        const removed = Array.isArray(data.removed_ids) ? data.removed_ids : [];
+        removed.forEach(id => {
+            if (allRequestsMap.delete(id)) changed = true;
+        });
+        if (removed.length) changed = true;
+
+        if (advanceCursor && data.cursor) requestsCursor = data.cursor;
+        if (Number.isFinite(data.completed_total)) requestsCompletedTotal = data.completed_total;
+        requestsHasMore = countCompletedRequests() < requestsCompletedTotal;
+        return changed;
+    }
+
     async function pollRequestsStatus() {
         // One poll at a time. On a phone the previous download could still be running when the
         // next tick fired, and that pile-up is what left the panel blank.
@@ -3456,37 +3505,27 @@ document.addEventListener('DOMContentLoaded', () => {
         const timeoutId = requestsAbortTimer(controller);
         try {
             const query = requestsQuery();
-            const url = query ? `/api/requests?q=${encodeURIComponent(query)}` : '/api/requests';
+            if (query !== requestsSyncQuery) {
+                // A different search is a different result set: start over instead of merging
+                // matches into the entries the previous search left behind.
+                requestsSyncQuery = query;
+                resetRequestsSync();
+            }
+            const params = [];
+            if (query) params.push(`q=${encodeURIComponent(query)}`);
+            if (requestsCursor) params.push(`since=${encodeURIComponent(requestsCursor)}`);
+            const url = params.length ? `/api/requests?${params.join('&')}` : '/api/requests';
             const res = await fetch(url, requestsFetchOptions(controller));
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
 
-            lastActiveList = Array.isArray(data.active_requests) ? data.active_requests : [];
-            lastCompletedList = Array.isArray(data.completed_requests) ? data.completed_requests : [];
-            lastQueuedList = Array.isArray(data.queued_requests) ? data.queued_requests : [];
-            lastCompletedTotal = Number.isFinite(data.completed_total) ? data.completed_total : lastCompletedList.length;
-            requestsServerContext = data.server_context || null;
+            const changed = mergeRequestsPayload(data);
+            requestsServerContext = data.server_context || requestsServerContext;
             requestsLoadedOnce = true;
 
-            const newRequestsMap = {};
-            lastQueuedList.forEach(r => {
-                if (r && r.request_id) newRequestsMap[r.request_id] = r;
-            });
-            lastActiveList.forEach(r => {
-                if (r && r.request_id) newRequestsMap[r.request_id] = r;
-            });
-            lastCompletedList.forEach(r => {
-                if (r && r.request_id) newRequestsMap[r.request_id] = r;
-            });
-            allRequestsMap = newRequestsMap;
-            // Drop cached text for requests that left the buffer; keep the rest.
-            Array.from(requestsDetailCache.keys()).forEach(id => {
-                if (!newRequestsMap[id]) requestsDetailCache.delete(id);
-            });
-
             setRequestsStatus('');
-            renderRequestsLists(lastActiveList, lastCompletedList, lastQueuedList);
-
+            // Re-rendering 20 prompts is not free, so only touch the DOM when something moved.
+            if (changed) renderRequestsLists();
             if (selectedRequestId) updateSelectedRequest();
         } catch (err) {
             // Never a blank panel: say it failed, and the next tick retries.
@@ -3498,12 +3537,47 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function mergedRequestEntry(summary) {
-        if (!summary) return null;
-        const detail = requestsDetailCache.get(summary.request_id);
-        return detail ? Object.assign({}, summary, detail) : summary;
+    // Fetch the page of history older than the oldest completed entry on screen.
+    async function loadOlderRequests() {
+        const completedDates = [];
+        allRequestsMap.forEach(entry => {
+            if (entry && entry._role === 'completed' && Number.isFinite(Number(entry.completed_at))) {
+                completedDates.push(Number(entry.completed_at));
+            }
+        });
+        if (!completedDates.length) return;
+        const before = Math.min(...completedDates);
+        const btn = document.getElementById('btn-load-older-requests');
+        const label = btn ? btn.textContent : 'Load older';
+        if (btn) {
+            btn.disabled = true;
+            btn.textContent = 'Loading…';
+        }
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timeoutId = requestsAbortTimer(controller);
+        try {
+            const params = [`before=${encodeURIComponent(before)}`];
+            if (requestsSyncQuery) params.push(`q=${encodeURIComponent(requestsSyncQuery)}`);
+            const res = await fetch(`/api/requests?${params.join('&')}`, requestsFetchOptions(controller));
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = await res.json();
+            // Do not adopt this page's cursor: it was built for older entries and taking it
+            // could skip a change that happened while this request was in flight.
+            mergeRequestsPayload(data, { advanceCursor: false });
+            renderRequestsLists();
+        } catch (err) {
+            console.error('Load older requests error:', err);
+            setRequestsStatus("Couldn't load older requests — retrying", 'error');
+        } finally {
+            if (timeoutId) clearTimeout(timeoutId);
+            if (btn) {
+                btn.disabled = false;
+                btn.textContent = label || 'Load older';
+            }
+        }
     }
 
+    // The detail route is only a fallback now: entries normally arrive complete with the sync.
     async function loadRequestDetail(requestId) {
         if (!requestId || requestsDetailInFlight.has(requestId)) return;
         requestsDetailInFlight.add(requestId);
@@ -3513,10 +3587,12 @@ document.addEventListener('DOMContentLoaded', () => {
             const res = await fetch(`/api/requests/${encodeURIComponent(requestId)}`, requestsFetchOptions(controller));
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const detail = await res.json();
-            if (detail && detail.request_id === requestId) requestsDetailCache.set(requestId, detail);
-            if (selectedRequestId === requestId) {
-                updateInspectorDetails(mergedRequestEntry(allRequestsMap[requestId] || detail));
+            if (detail && detail.request_id === requestId) {
+                const existing = allRequestsMap.get(requestId);
+                if (existing && existing._role) detail._role = existing._role;
+                allRequestsMap.set(requestId, detail);
             }
+            if (selectedRequestId === requestId) updateInspectorDetails(detail);
         } catch (err) {
             console.error('Request detail error:', err);
             if (selectedRequestId === requestId) {
@@ -3530,18 +3606,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function updateSelectedRequest() {
-        const summary = allRequestsMap[selectedRequestId];
-        if (!summary) return;
-        const cached = requestsDetailCache.get(selectedRequestId);
-        if (!cached) {
-            updateInspectorDetails(summary);
-            loadRequestDetail(selectedRequestId);
-            return;
-        }
-        updateInspectorDetails(Object.assign({}, summary, cached));
-        // A running request's response grows with every poll, so keep its text fresh; a finished
-        // one never changes again.
-        if (!cached.completed_at) loadRequestDetail(selectedRequestId);
+        const entry = allRequestsMap.get(selectedRequestId);
+        if (!entry) return;
+        updateInspectorDetails(entry);
     }
 
     function formatInitiatedTime(unixTimestamp) {
@@ -3579,19 +3646,29 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function renderRequestsLists(activeList, completedList, queuedList = lastQueuedList) {
+    function renderRequestsLists() {
         const activeContainer = document.getElementById('active-requests-list');
         const completedContainer = document.getElementById('completed-requests-list');
         const queuedContainer = document.getElementById('queued-requests-list');
         
         if (!activeContainer || !completedContainer) return;
 
-        // Filtering happens on the server (`?q=`), because the whole prompt - which a search has
-        // to look inside - is no longer in this payload. The lists that arrive are the matches.
-        const query = requestsQuery();
-        const queued = queuedList || [];
-        const active = activeList || [];
-        const completed = completedList || [];
+        // Filtering happens on the server (`?q=`), which can look inside the full prompt. The
+        // map holds each matching entry once; this only groups and orders them.
+        const query = requestsSyncQuery;
+        const queued = [];
+        const active = [];
+        const completed = [];
+        allRequestsMap.forEach(entry => {
+            if (!entry) return;
+            if (entry._role === 'queued') queued.push(entry);
+            else if (entry._role === 'active') active.push(entry);
+            else completed.push(entry);
+        });
+        queued.sort((a, b) => (a.position || 0) - (b.position || 0));
+        active.sort((a, b) => (a.started_at || 0) - (b.started_at || 0));
+        completed.sort((a, b) => (a.completed_at || 0) - (b.completed_at || 0));
+
         const loading = !requestsLoadedOnce;
         const placeholder = (message) => `<div style="color:var(--text-muted);font-size:0.75rem;padding:0.5rem;text-align:center;background:#0f172a;border-radius:6px;">${message}</div>`;
 
@@ -3627,17 +3704,22 @@ document.addEventListener('DOMContentLoaded', () => {
         if (completedCountEl) {
             if (loading || completed.length === 0) {
                 completedCountEl.textContent = '';
-            } else if (lastCompletedTotal > completed.length) {
-                completedCountEl.textContent = `(last ${completed.length} of ${lastCompletedTotal})`;
+            } else if (requestsCompletedTotal > completed.length) {
+                completedCountEl.textContent = `(${completed.length} of ${requestsCompletedTotal})`;
             } else {
                 completedCountEl.textContent = `(${completed.length})`;
             }
+        }
+        const loadOlderBtn = document.getElementById('btn-load-older-requests');
+        if (loadOlderBtn) {
+            loadOlderBtn.style.display = requestsHasMore ? 'inline-block' : 'none';
         }
         if (completed.length === 0) {
             const emptyMessage = query ? 'No requests match that search' : 'No requests in history';
             completedContainer.innerHTML = placeholder(loading ? 'Loading requests…' : emptyMessage);
         } else {
             completedContainer.innerHTML = '';
+            // Newest first.
             const sortedCompleted = [...completed].reverse();
             sortedCompleted.forEach(req => {
                 const item = createRequestRow(req, false);
@@ -3647,17 +3729,22 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
 
-    // Selecting a row paints the summary at once (the list only carries a
-    // prompt_preview) and asks for the full entry, so the inspector never sits
-    // empty while a long prompt travels from the proxy.
+    // Selecting a row paints the full entry at once: the sync already carries the prompt, so the
+    // inspector does not wait on another request.
     function selectRequest(req) {
         selectedRequestId = req.request_id;
         const emptyEl = document.getElementById('request-inspector-empty');
         const detailsEl = document.getElementById('request-inspector-details');
         if (emptyEl) emptyEl.classList.add('d-none');
         if (detailsEl) detailsEl.classList.remove('d-none');
-        updateInspectorDetails(mergedRequestEntry(req));
-        if (!requestsDetailCache.has(req.request_id)) loadRequestDetail(req.request_id);
+        const entry = allRequestsMap.get(req.request_id) || req;
+        updateInspectorDetails(entry);
+        // Only an entry without its text needs the detail route (e.g. one selected before its
+        // first poll landed).
+        if (!Object.prototype.hasOwnProperty.call(entry, 'prompt')
+            && !Object.prototype.hasOwnProperty.call(entry, 'response')) {
+            loadRequestDetail(req.request_id);
+        }
     }
 
     function createRequestRow(req, isActive, isQueued = false) {
@@ -3839,14 +3926,42 @@ document.addEventListener('DOMContentLoaded', () => {
 
         div.appendChild(idDiv);
 
-        // First line or so of the request's text, so the list can be scanned
-        // without downloading every full prompt.
-        if (req.prompt_preview) {
-            const previewDiv = document.createElement('div');
-            previewDiv.style.cssText = 'font-size:0.7rem; color:var(--text-muted); line-height:1.35; margin-top:0.25rem; white-space:normal; overflow-wrap:anywhere;';
-            previewDiv.textContent = req.prompt_preview;
-            previewDiv.title = req.prompt_preview;
-            div.appendChild(previewDiv);
+        // The prompt itself: the reason this screen exists. Long prompts start
+        // collapsed so a list of them stays light on a phone, and the full text
+        // is one tap away (the text is in the DOM either way).
+        const promptText = req.prompt || req.prompt_preview || '';
+        if (promptText) {
+            const promptDiv = document.createElement('div');
+            const expanded = requestsExpandedPrompts.has(req.request_id);
+            promptDiv.style.cssText = 'font-size:0.7rem; color:var(--text-muted); line-height:1.35; margin-top:0.25rem; white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word;';
+            if (!expanded) {
+                promptDiv.style.maxHeight = '2.8em';
+                promptDiv.style.overflow = 'hidden';
+            }
+            promptDiv.textContent = promptText;
+            div.appendChild(promptDiv);
+            if (promptText.length > 180) {
+                const toggleBtn = document.createElement('button');
+                toggleBtn.type = 'button';
+                toggleBtn.className = 'req-prompt-toggle';
+                toggleBtn.style.cssText = 'margin-top:0.2rem; padding:0.05rem 0.35rem; font-size:0.62rem; background:transparent; color:var(--color-primary); border:1px solid var(--border-color); border-radius:0.25rem; cursor:pointer;';
+                toggleBtn.textContent = expanded ? 'Hide prompt' : 'Show full prompt';
+                toggleBtn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    const nowExpanded = !requestsExpandedPrompts.has(req.request_id);
+                    if (nowExpanded) {
+                        requestsExpandedPrompts.add(req.request_id);
+                        promptDiv.style.maxHeight = 'none';
+                        promptDiv.style.overflow = 'visible';
+                    } else {
+                        requestsExpandedPrompts.delete(req.request_id);
+                        promptDiv.style.maxHeight = '2.8em';
+                        promptDiv.style.overflow = 'hidden';
+                    }
+                    toggleBtn.textContent = nowExpanded ? 'Hide prompt' : 'Show full prompt';
+                });
+                div.appendChild(toggleBtn);
+            }
         }
 
         const initTimeDiv = document.createElement('div');
@@ -3957,12 +4072,9 @@ document.addEventListener('DOMContentLoaded', () => {
         // List entries are summaries (no prompt/response/thinking); the detail
         // route supplies those. Until it lands, say so instead of pretending the
         // request was empty.
-        const hasDetail = Object.prototype.hasOwnProperty.call(req, 'prompt')
-            || Object.prototype.hasOwnProperty.call(req, 'response');
-        const pendingDetail = !hasDetail
-            && Boolean(req.request_id)
-            && req.status !== 'queued'
-            && req.position === undefined;
+        // A detail fetch is only a fallback now: polls carry the full text.
+        const pendingDetail = !Object.prototype.hasOwnProperty.call(req, 'prompt')
+            && !Object.prototype.hasOwnProperty.call(req, 'response');
         
         const originEl = document.getElementById('inspect-origin');
         const ipEl = document.getElementById('inspect-ip');
@@ -4131,14 +4243,19 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!ev.target || ev.target.id !== 'requests-timezone-select') return;
             const sel = document.getElementById('requests-timezone-select');
             localStorage.setItem('alpaca_requests_timezone', sel ? sel.value : 'local');
-            renderRequestsLists(lastActiveList, lastCompletedList, lastQueuedList);
-            if (selectedRequestId && allRequestsMap[selectedRequestId]) {
-                updateInspectorDetails(allRequestsMap[selectedRequestId]);
+            renderRequestsLists();
+            if (selectedRequestId) {
+                const selected = allRequestsMap.get(selectedRequestId);
+                if (selected) updateInspectorDetails(selected);
             }
         });
 
-        // The search box drives the server-side `?q=` filter, which also looks
-        // inside full prompts the list payload no longer carries. Debounced so a
+        document.getElementById('btn-load-older-requests')?.addEventListener('click', () => {
+            loadOlderRequests();
+        });
+
+        // The search box drives the server-side `?q=` filter, which looks inside
+        // full prompts, not just the fields a card happens to show. Debounced so a
         // phone keyboard's per-key input events do not each start a poll.
         document.getElementById('requests-search-input')?.addEventListener('input', () => {
             if (requestsSearchTimer) clearTimeout(requestsSearchTimer);
@@ -4232,12 +4349,8 @@ document.addEventListener('DOMContentLoaded', () => {
         setupCopyButton('btn-copy-response', 'inspect-response');
 
         document.getElementById('btn-copy-request-details')?.addEventListener('click', async () => {
-            const summary = allRequestsMap[selectedRequestId];
-            if (!summary) return;
-            if (!requestsDetailCache.has(selectedRequestId)) {
-                loadRequestDetail(selectedRequestId);
-            }
-            const req = mergedRequestEntry(summary);
+            const req = allRequestsMap.get(selectedRequestId);
+            if (!req) return;
             const cap = (text, max = 8000) => {
                 const s = String(text ?? '');
                 return s.length > max ? `${s.slice(0, max)}... [truncated]` : s;

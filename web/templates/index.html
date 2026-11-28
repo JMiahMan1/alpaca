@@ -2502,7 +2502,10 @@
                                 </div>
 
                                 <div style="display: flex; flex-direction: column; flex: 1; min-height: 0;">
-                                    <h4 style="font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; margin-bottom: 0.5rem; letter-spacing: 0.05em; flex-shrink: 0;">Completed Requests <span id="completed-requests-count" style="color: var(--text-muted); text-transform: none; letter-spacing: 0;"></span></h4>
+                                    <div style="display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.5rem; flex-shrink: 0;">
+                                        <h4 style="font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; margin: 0; letter-spacing: 0.05em;">Completed Requests <span id="completed-requests-count" style="color: var(--text-muted); text-transform: none; letter-spacing: 0;"></span></h4>
+                                        <button id="btn-load-older-requests" type="button" class="btn btn-sm btn-ghost" style="display:none; font-size:0.65rem; padding:0.1rem 0.4rem; flex-shrink:0;">Load older</button>
+                                    </div>
                                     <div id="completed-requests-list" class="requests-scroll" style="display: flex; flex-direction: column; gap: 0.5rem; overflow-y: auto; flex: 1 1 auto; min-height: 120px;">
                                         <div style="color:var(--text-muted);font-size:0.75rem;padding:0.5rem;text-align:center;background:#0f172a;border-radius:6px;">No requests in history</div>
                                     </div>
@@ -2848,11 +2851,12 @@
                                     <span class="badge badge-success">GET /api/requests</span>
                                 </div>
                                 <p style="font-size:0.8rem; color:var(--text-muted); line-height:1.5; margin-bottom: 1rem;">
-                                    <strong>Dashboard only (port 5000).</strong> There is no `/api/requests` on the proxy &mdash; the proxy's equivalent is <code>GET /admin/requests</code> on port 11434. This route merges that proxy buffer with the in-process online-provider tracker into one time-ordered list. It returns <strong>summaries</strong>: the fields the monitor draws plus a short <code>prompt_preview</code>, never the whole prompt, response or thinking text (200 finished requests with their full prompts came to 13.7 MB, which a phone could not finish downloading between polls). Pass <code>?limit=</code> to choose how many completed requests come back (default 50, max 200) and <code>?q=</code> to search model, source, request id or the full prompt server-side. The full text of one request comes from <code>GET /api/requests/&lt;request_id&gt;</code>. Credentials are automatically redacted.
+                                    <strong>Dashboard only (port 5000).</strong> There is no `/api/requests` on the proxy &mdash; the proxy's equivalent is <code>GET /admin/requests</code> on port 11434. This route merges that proxy buffer with the in-process online-provider tracker into one time-ordered list and serves <strong>full</strong> prompts, responses and thinking text (credentials still automatically redacted), but only sends each entry once. The first call returns all queued and active requests plus the newest <code>?limit=</code> completed ones (default 20, max 200) and a <code>cursor</code>; pass that back as <code>?since=&lt;cursor&gt;</code> to receive only entries that are new or changed, plus <code>removed_ids</code> for ones that left the buffer. <code>?before=&lt;completed_at&gt;</code> pages further back through history, and <code>?q=</code> searches model, source, request id and the full prompt server-side. Responses are gzipped when the client accepts it. One entry on its own: <code>GET /api/requests/&lt;request_id&gt;</code>.
                                 </p>
                                 <h4 style="font-size:0.8rem; color:white; margin-bottom:0.5rem;">Curl Command</h4>
                                 <pre class="code-display-block" style="background:#02040a; max-height:160px;">curl http://localhost:5000/api/requests
-curl "http://localhost:5000/api/requests?limit=10&q=podcast"
+curl "http://localhost:5000/api/requests?since=v1.412&q=podcast"
+curl "http://localhost:5000/api/requests?before=1764300000&limit=20"
 curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
                             </div>
 

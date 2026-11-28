@@ -4,6 +4,7 @@ Flask server for LLM benchmark dashboard with SocketIO
 """
 
 import asyncio
+import gzip
 import hashlib
 import ipaddress
 import json
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -103,6 +105,31 @@ def add_cache_headers(response):
     ):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
+    return response
+
+
+@app.after_request
+def gzip_request_monitor(response):
+    """Compress the Request Monitor's JSON when the client accepts gzip.
+
+    Prompts compress roughly ten to one, which is most of what a phone downloads on the first
+    page. Scoped to /api/requests so no other route's behaviour changes.
+    """
+    if not request.path.startswith("/api/requests"):
+        return response
+    if response.direct_passthrough or response.status_code != 200:
+        return response
+    if response.headers.get("Content-Encoding"):
+        return response
+    if "gzip" not in (request.headers.get("Accept-Encoding") or "").lower():
+        return response
+    data = response.get_data()
+    if len(data) < 500:
+        return response
+    response.set_data(gzip.compress(data, compresslevel=6))
+    response.headers["Content-Encoding"] = "gzip"
+    response.headers["Content-Length"] = str(len(response.get_data()))
+    response.headers.add("Vary", "Accept-Encoding")
     return response
 
 
@@ -6669,15 +6696,20 @@ def restart_proxy_services():
 # --- Request Monitor payloads ---------------------------------------------------------------
 # A completed request entry carries its whole prompt (tens of kilobytes) plus the response and
 # thinking text. Two hundred of them came to 13.7 MB, and the monitor polls every couple of
-# seconds, so on a phone the download never finished and the panel stayed blank. The list now
-# serves summaries - the fields a row draws plus a short preview of the prompt - and the full
-# text is fetched from /api/requests/<request_id> when a request is opened.
-_REQUEST_PREVIEW_CHARS = 280
-_REQUEST_LIST_LIMIT_DEFAULT = 50
+# seconds, so on a phone the download never finished and the panel stayed blank.
+#
+# The prompts are the point of the monitor, so they are not summarised away. The first page
+# sends the newest entries in full, and every later poll asks `?since=<cursor>` and is sent
+# only the entries that are new or changed. An entry's version is a per-entry logical clock,
+# not a single "last updated" time, so several monitors can poll with their own cursor and
+# each is told exactly what it has not seen at its current version - two open dashboards do
+# not starve each other. Unchanged prompts therefore cross the wire once, not every 2 s.
+_REQUEST_LIST_LIMIT_DEFAULT = 20
 _REQUEST_LIST_LIMIT_MAX = 200
-_REQUEST_SUMMARY_MAX_TEXT = 2000
-# Fields only the inspector needs. Dropped from the list payload however small they are.
-_REQUEST_DETAIL_ONLY_FIELDS = frozenset({"prompt", "response", "thinking", "images"})
+_REQUEST_CURSOR_PREFIX = "v1"
+# Removals are remembered long enough for a monitor that missed a few polls to learn that an
+# entry left the buffer (cleared, or aged out of the proxy's 200-entry ring).
+_REQUEST_REMOVALS_MAX = 4000
 # The same redaction the proxy applies in sanitize_prompt when it registers a request. Online
 # provider entries are tracked in this process and were never sanitised, so the monitor runs it
 # rather than trusting where an entry came from.
@@ -6700,41 +6732,134 @@ def _redact_request_text(text: str) -> str:
     return text
 
 
-def _request_prompt_preview(prompt: Any) -> str:
-    """A one-line, redacted, bounded preview of a prompt."""
-    if not isinstance(prompt, str) or not prompt.strip():
-        return ""
-    collapsed = " ".join(_redact_request_text(prompt).split())
-    if len(collapsed) <= _REQUEST_PREVIEW_CHARS:
-        return collapsed
-    return collapsed[: _REQUEST_PREVIEW_CHARS - 1].rstrip() + "\u2026"
+def _redacted_request_entry(entry: Mapping[str, Any], *, include_images: bool = False) -> dict[str, Any]:
+    """One request in full (prompt, response, thinking included), redacted.
 
-
-def _summarize_request(entry: Mapping[str, Any]) -> dict[str, Any]:
-    """One request as the monitor's list needs it: drawing fields plus a prompt preview."""
-    summary: dict[str, Any] = {}
-    for key, value in entry.items():
-        if key in _REQUEST_DETAIL_ONLY_FIELDS:
-            continue
-        # A field nobody listed above is still not worth 40 KB a poll (a tool result, say).
-        if isinstance(value, str) and len(value) > _REQUEST_SUMMARY_MAX_TEXT:
-            continue
-        summary[key] = value
-    preview = _request_prompt_preview(entry.get("prompt"))
-    if preview:
-        summary["prompt_preview"] = preview
-    images = entry.get("images")
+    Image bytes are replaced by a count: a prompt is tens of kilobytes, a base64 image is
+    about a megabyte, and no row needs the bytes to draw its count. The inspector can still
+    fetch the entry by id if it needs them.
+    """
+    full = dict(entry)
+    for field in ("prompt", "response", "thinking"):
+        value = full.get(field)
+        if isinstance(value, str) and value:
+            full[field] = _redact_request_text(value)
+    images = full.get("images")
     if isinstance(images, list) and images:
-        # Base64 payloads at roughly a megabyte each; the inspector fetches them by id.
-        summary["image_count"] = len(images)
-    return summary
+        full["image_count"] = len(images)
+        if not include_images:
+            full.pop("images", None)
+    return full
+
+
+def _request_text_length(value: Any) -> int:
+    return len(value) if isinstance(value, str) else 0
+
+
+def _request_entry_signature(entry: Mapping[str, Any]) -> tuple[Any, ...]:
+    """What a monitor draws for an entry, small enough to remember for every request.
+
+    Lengths rather than contents: an active request's response grows while it streams, and
+    that must count as a change, but the text is re-sent only when it really changed.
+    """
+    images = entry.get("images")
+    return (
+        entry.get("type"),
+        entry.get("status"),
+        entry.get("error"),
+        _request_text_length(entry.get("prompt")),
+        _request_text_length(entry.get("response")),
+        _request_text_length(entry.get("thinking")),
+        entry.get("completed_at"),
+        entry.get("completion_tokens"),
+        entry.get("prompt_tokens"),
+        entry.get("tps"),
+        entry.get("ttft_seconds"),
+        entry.get("position"),
+        entry.get("waiting_s"),
+        entry.get("reason"),
+        entry.get("priority"),
+        len(images) if isinstance(images, list) else 0,
+    )
+
+
+# Guarded because Flask serves requests on several threads and every one of them may touch
+# the versions at once.
+_REQUEST_VERSION_LOCK = threading.Lock()
+_REQUEST_VERSION_COUNTER = 0
+_REQUEST_ENTRY_VERSIONS: dict[str, tuple[int, tuple[Any, ...]]] = {}
+_REQUEST_REMOVALS: deque[tuple[int, str]] = deque(maxlen=_REQUEST_REMOVALS_MAX)
+
+
+def _sync_request_versions(entries: list[Mapping[str, Any]]) -> dict[str, int]:
+    """Give every new or changed entry a new logical version, and record what left the buffer."""
+    global _REQUEST_VERSION_COUNTER
+    versions: dict[str, int] = {}
+    with _REQUEST_VERSION_LOCK:
+        current_ids: set[str] = set()
+        for entry in entries:
+            request_id = str(entry.get("request_id") or "")
+            if not request_id:
+                continue
+            current_ids.add(request_id)
+            signature = _request_entry_signature(entry)
+            known = _REQUEST_ENTRY_VERSIONS.get(request_id)
+            if known is None or known[1] != signature:
+                _REQUEST_VERSION_COUNTER += 1
+                known = (_REQUEST_VERSION_COUNTER, signature)
+                _REQUEST_ENTRY_VERSIONS[request_id] = known
+            versions[request_id] = known[0]
+        # Anything the proxy no longer lists has left the buffer. It gets a version of its
+        # own, newer than the entry's last one, so any cursor sees the removal.
+        for request_id in [rid for rid in _REQUEST_ENTRY_VERSIONS if rid not in current_ids]:
+            _REQUEST_ENTRY_VERSIONS.pop(request_id, None)
+            _REQUEST_VERSION_COUNTER += 1
+            _REQUEST_REMOVALS.append((_REQUEST_VERSION_COUNTER, request_id))
+    return versions
+
+
+def _request_cursor_value() -> str:
+    with _REQUEST_VERSION_LOCK:
+        return f"{_REQUEST_CURSOR_PREFIX}.{_REQUEST_VERSION_COUNTER}"
+
+
+def _request_cursor_since(raw: Any) -> int | None:
+    """Decode ?since=. None means a full first page (absent, malformed, or from a restart)."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    prefix, _, value = raw.partition(".")
+    if prefix != _REQUEST_CURSOR_PREFIX:
+        return None
+    try:
+        since = int(value)
+    except ValueError:
+        return None
+    with _REQUEST_VERSION_LOCK:
+        counter = _REQUEST_VERSION_COUNTER
+    if since < 0 or since > counter:
+        # A cursor past this process's counter comes from before a restart; its versions are
+        # meaningless now, so start over rather than silently claiming there is nothing new.
+        return None
+    return since
+
+
+def _request_removed_since(since: int) -> list[str]:
+    with _REQUEST_VERSION_LOCK:
+        return [request_id for version, request_id in _REQUEST_REMOVALS if version > since]
+
+
+def _request_timestamp(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _request_matches_query(entry: Mapping[str, Any], query: str) -> bool:
-    """Case-insensitive match over the fields the search box used to filter on client-side.
+    """Case-insensitive match over model, source, id and the FULL prompt.
 
-    The prompt is matched in full here - it is the only place the whole prompt exists when the
-    list payload is summaries - so a search for something deep inside a prompt still finds it.
+    The prompt is matched in full here because the search box used to filter client-side over
+    prompt text; searching stays server-side so a phone never downloads the whole buffer.
     """
     if not query:
         return True
@@ -6777,11 +6902,14 @@ def _find_proxy_request_detail(proxy_url: str, request_id: str) -> dict[str, Any
 
 @app.route("/api/requests")
 def get_active_requests():
-    """Summaries of the requests the monitor lists (the full text is fetched per request)."""
+    """The requests the monitor lists, in full; ?since=<cursor> sends only what changed."""
     import httpx
 
     limit = _request_list_limit(request.args.get("limit"))
     query = (request.args.get("q") or "").strip().lower()
+    since = _request_cursor_since(request.args.get("since"))
+    before = request.args.get("before")
+    before_at = _request_timestamp(before) if before else None
     proxy_url = _find_proxy_url()
 
     if not proxy_url:
@@ -6790,41 +6918,80 @@ def get_active_requests():
     try:
         with httpx.Client(timeout=3.0) as client:
             resp = client.get(f"{proxy_url}/admin/requests")
-            if resp.status_code == 200:
-                data = resp.json()
-                from online_providers import get_online_requests
-
-                online = get_online_requests()
-                active = list(data.get("active_requests") or []) + list(online.get("active_requests") or [])
-                completed = list(data.get("completed_requests") or []) + list(
-                    online.get("completed_requests") or []
-                )
-                # The proxy also reports work still waiting for a slot or held by a
-                # benchmark; those never reach active_requests, so the monitor would
-                # otherwise show nothing while a queue is backed up.
-                queued = list(data.get("queued_requests") or [])
-                # Merge proxy + online entries into a single time-ordered list so the
-                # dashboard's newest-first render does not put stale entries on top
-                # (online entries are appended after the proxy's, not interleaved).
-                active.sort(key=lambda r: r.get("started_at") or 0)
-                completed.sort(key=lambda r: r.get("completed_at") or 0)
-                matching_completed = [entry for entry in completed if _request_matches_query(entry, query)]
-                return jsonify(
-                    {
-                        "active_requests": [
-                            _summarize_request(entry) for entry in active if _request_matches_query(entry, query)
-                        ],
-                        "completed_requests": [_summarize_request(entry) for entry in matching_completed[-limit:]],
-                        "completed_total": len(matching_completed),
-                        "queued_requests": [
-                            _summarize_request(entry) for entry in queued if _request_matches_query(entry, query)
-                        ],
-                        "server_context": data.get("server_context"),
-                        "limit": limit,
-                    }
-                )
-            else:
+            if resp.status_code != 200:
                 return jsonify({"error": f"Proxy returned status {resp.status_code}"}), resp.status_code
+
+            data = resp.json()
+            from online_providers import get_online_requests
+
+            online = get_online_requests()
+            active = list(data.get("active_requests") or []) + list(online.get("active_requests") or [])
+            completed = list(data.get("completed_requests") or []) + list(
+                online.get("completed_requests") or []
+            )
+            # The proxy also reports work still waiting for a slot or held by a benchmark;
+            # those never reach active_requests, so the monitor would otherwise show nothing
+            # while a queue is backed up.
+            queued = list(data.get("queued_requests") or [])
+            # Merge proxy + online entries into a single time-ordered list so the newest
+            # render does not put stale entries on top (online entries are appended after
+            # the proxy's, not interleaved).
+            active.sort(key=lambda r: r.get("started_at") or 0)
+            completed.sort(key=lambda r: r.get("completed_at") or 0)
+
+            # Versions cover every entry, before search and paging: a search must not look
+            # like a hundred removals, and an entry older than the first page must still be
+            # tracked so a later page or a delta can hand it over.
+            versions = _sync_request_versions([*active, *queued, *completed])
+
+            def changed(entry: Mapping[str, Any]) -> bool:
+                if since is None:
+                    return True
+                return versions.get(str(entry.get("request_id") or ""), -1) > since
+
+            matching_completed = [entry for entry in completed if _request_matches_query(entry, query)]
+
+            if since is not None:
+                # A delta: everything new or changed, with no page limit. The client already
+                # holds the rest and asks for older entries explicitly with ?before=.
+                page = [entry for entry in matching_completed if changed(entry)]
+                has_more = False
+            elif before_at is not None:
+                older = [
+                    entry
+                    for entry in matching_completed
+                    if _request_timestamp(entry.get("completed_at")) < before_at
+                ]
+                page = older[-limit:]
+                has_more = len(older) > len(page)
+            else:
+                page = matching_completed[-limit:]
+                has_more = len(matching_completed) > len(page)
+
+            return jsonify(
+                {
+                    "active_requests": [
+                        _redacted_request_entry(entry)
+                        for entry in active
+                        if changed(entry) and _request_matches_query(entry, query)
+                    ],
+                    "completed_requests": [_redacted_request_entry(entry) for entry in page],
+                    "completed_total": len(matching_completed),
+                    "queued_requests": [
+                        _redacted_request_entry(entry)
+                        for entry in queued
+                        if changed(entry) and _request_matches_query(entry, query)
+                    ],
+                    "removed_ids": _request_removed_since(since) if since is not None else [],
+                    "cursor": _request_cursor_value(),
+                    "has_more": has_more,
+                    # A `?before=` page is a continuation too: the client merges it into what
+                    # it already holds instead of treating it as a fresh first page.
+                    "incremental": since is not None or before_at is not None,
+                    "server_context": data.get("server_context"),
+                    "limit": limit,
+                }
+            )
     except Exception as e:
         return jsonify({"error": f"Failed to fetch requests telemetry from proxy: {e!s}"}), 500
 
