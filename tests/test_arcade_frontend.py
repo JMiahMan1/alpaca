@@ -11,6 +11,7 @@ JS = (ROOT / "arcade/static/arcade.js").read_text()
 LIFECYCLE = JS[JS.index("  let scorePollToken = 0;") : JS.index("  // Star ratings.")]
 BOARD = JS[JS.index("  function watchBoard(") : JS.index("  // Remember the player's callsign")]
 CONTROLS = JS[JS.index('  const controlsBtn = $("btn-controls");') : JS.index("  function isFull()")]
+SUBMIT = JS[JS.index("  async function submitCapturedScore(") : JS.index("  function startPlayableAutoCapture(")]
 
 PRELUDE = """
 const assert = require('node:assert/strict');
@@ -515,5 +516,33 @@ function run() {
   assert.equal(rowB.style.display, '');
 }
 run();
+"""
+    )
+
+
+def test_score_submit_dethroned_encouragement():
+    """A score that takes a place tells the submitter who it dethroned."""
+    run_node(
+        "const slug = 'game';\n"
+        + SUBMIT
+        + """
+const calls = [];
+let sentRank = null;
+function rememberCallsign(v) { return v; }
+function postCapturedScore(score, rank) { sentRank = rank; }
+let autoLastSubmitted = 0, autoSession = 's', autoPending = 0;
+$('score-initials').value = 'ABC';
+fetch = async (url, options) => {
+  calls.push(url);
+  return {json: async () => ({
+    success: true, rank: 2, made_board: true, personal_best: true, pioneer: false,
+    previous_best: 100, new_unlocks: [],
+    dethroned: [{player_id: null, initials: 'DDD', old_rank: 1, new_rank: 2}],
+  })};
+};
+await submitCapturedScore(42, false);
+assert.equal(calls[0], '/api/games/game/scores');
+assert.match($('score-msg').innerHTML, /Dethroned #1!/);
+assert.equal(sentRank, 2);
 """
     )

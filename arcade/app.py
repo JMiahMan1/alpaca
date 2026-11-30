@@ -65,6 +65,196 @@ SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 app = Flask(__name__, template_folder="templates", static_folder="static")
 _lock = threading.Lock()
 
+# Household-local notification state (toggleable encouraging notifications for
+# games / high scores, family multiplayer nudges, family game play-time schedule).
+NOTIFICATIONS_FILE = ARCADE_DIR / "notifications.json"
+NOTIFICATIONS_LOG = ARCADE_DIR / "notifications.jsonl"
+NOTIFICATION_EVENT_LIMIT = 50
+
+
+def _default_notification_prefs() -> dict:
+    return {
+        "enabled": True,
+        "game_toast": True,
+        "high_score_toast": True,
+        "multiplayer_encourage": True,
+        "schedule": {"enabled": False, "time": "18:30"},
+        "games": {},
+    }
+
+
+def _notification_prefs() -> dict:
+    data = _read_json(NOTIFICATIONS_FILE, None)
+    prefs = _default_notification_prefs()
+    if isinstance(data, dict):
+        for key in ("enabled", "game_toast", "high_score_toast", "multiplayer_encourage"):
+            if isinstance(data.get(key), bool):
+                prefs[key] = data[key]
+        schedule = data.get("schedule")
+        if isinstance(schedule, dict):
+            if isinstance(schedule.get("enabled"), bool):
+                prefs["schedule"]["enabled"] = schedule["enabled"]
+            if isinstance(schedule.get("time"), str):
+                prefs["schedule"]["time"] = schedule["time"]
+        games = data.get("games")
+        if isinstance(games, dict):
+            prefs["games"] = {str(k): v for k, v in games.items() if isinstance(v, (bool, dict))}
+    return prefs
+
+
+def _save_notification_prefs(prefs: dict) -> dict:
+    clean = _default_notification_prefs()
+    for key in ("enabled", "game_toast", "high_score_toast", "multiplayer_encourage"):
+        if isinstance(prefs.get(key), bool):
+            clean[key] = prefs[key]
+    schedule = prefs.get("schedule")
+    if isinstance(schedule, dict):
+        clean["schedule"] = {
+            "enabled": bool(schedule.get("enabled", False)),
+            "time": str(schedule.get("time") or "18:30")[:5],
+        }
+    games = prefs.get("games")
+    clean["games"] = {}
+    if isinstance(games, dict):
+        clean["games"] = {str(k): v for k, v in games.items() if isinstance(v, (bool, dict))}
+    _write_json(NOTIFICATIONS_FILE, clean)
+    return clean
+
+
+def _notification_game_enabled(prefs: dict, slug: str) -> bool:
+    """Per-game mute switch, layered over the household toggles."""
+    if not prefs.get("enabled"):
+        return False
+    gate = "multiplayer_encourage" if _collection_of(slug) == "family" else "game_toast"
+    if not prefs.get(gate):
+        return False
+    games = prefs.get("games")
+    entry = games.get(slug) if isinstance(games, dict) else None
+    if isinstance(entry, dict):
+        return bool(entry.get("enabled", True))
+    if isinstance(entry, bool):
+        return entry
+    return True
+
+
+def _maybe_family_game_time(prefs: dict | None = None, now: str | None = None) -> dict | None:
+    """The household's scheduled family-game nudge, if the clock has reached it.
+
+    ``prefs`` defaults to the stored prefs; ``now`` is the ``HH:MM`` local stamp
+    the schedule was set with, so tests (and midnight rollovers) can pin it.
+    """
+    prefs = _notification_prefs() if prefs is None else prefs
+    schedule = prefs.get("schedule") if isinstance(prefs, dict) else None
+    if not isinstance(schedule, dict) or not bool(schedule.get("enabled")):
+        return None
+    current = str(now if now is not None else time.strftime("%H:%M"))
+    if str(schedule.get("time") or "") != current:
+        return None
+    event_id = f"family-game-time:{time.strftime('%Y-%m-%dT%H:%M')}"
+    # One nudge per scheduled minute: every events poll re-checks the window.
+    if any(e.get("id") == event_id for e in _notification_events(NOTIFICATION_EVENT_LIMIT)):
+        return None
+    event = {
+        "id": event_id,
+        "game": "",
+        "kind": "family_game_time",
+        "title": "🎲 Family game time!",
+        "body": "The family game window is open - grab a phone and a callsign.",
+        "url": "/players?collection=family",
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    return _emit_notification(event)
+
+
+def _notification_events(limit: int = NOTIFICATION_EVENT_LIMIT) -> list[dict]:
+    events: list[dict] = []
+    try:
+        with open(NOTIFICATIONS_LOG, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(event, dict):
+                    events.append(event)
+    except Exception:
+        return []
+    return events[-limit:]
+
+
+def _emit_notification(event: dict) -> dict:
+    event = dict(event)
+    event.setdefault("id", f"{event.get('game')}:{time.strftime('%Y-%m-%dT%H:%M:%S')}")
+    NOTIFICATIONS_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(NOTIFICATIONS_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(event) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    return event
+
+
+def _score_notification_copy(kind: str, slug: str, initials: str, score: int, dethroned: list) -> tuple[str, str]:
+    title = (_game_card(slug) or {}).get("title") or slug
+    if kind == "pioneer":
+        return f"🏆 First score on {title}!", f"{initials} just scored {score} on {slug} - the board has its first entry!"
+    if kind == "personal_best":
+        return f"🎯 New personal best for {initials}!", f"{initials} scored {score} on {slug} - a new personal best!"
+    if kind == "made_board":
+        return f"🏅 {initials} made the board on {slug}!", f"{initials} scored {score} and cracked the top {MAX_SCORES} on {slug}!"
+    taken = ", ".join(f"#{e.get('old_rank')}" for e in dethroned) if dethroned else "someone"
+    return f"🔥 {initials} scored {score} on {slug}!", f"{initials} just dethroned {taken} on {slug}!"
+
+
+def _emit_score_notification(d: Path, initials: str, score: int, result: dict, prefs: dict | None = None) -> list[dict]:
+    """Encouraging notification for a game/high-score event, if the user opted in.
+
+    The event deep-links straight to the game page. Family (multiplayer) games are
+    gated by the multiplayer toggle; solo board events by the high-score/game toast
+    toggle. Notifications can be turned off entirely through the prefs file, and a
+    per-game override can mute one title. The scheduled family-game nudge is emitted
+    by the events endpoint (``api_notification_events``), never by a score landing.
+    """
+    prefs = _notification_prefs() if prefs is None else prefs
+    if not prefs.get("enabled"):
+        return []
+    kind = None
+    if result.get("pioneer"):
+        kind = "pioneer"
+    elif result.get("personal_best"):
+        kind = "personal_best"
+    elif result.get("made_board"):
+        kind = "made_board"
+    elif result.get("dethroned"):
+        kind = "dethroned"
+    if kind is None:
+        return []
+    collection = _collection_of(d.name)
+    if collection == "family":
+        gate_key = "multiplayer_encourage"
+    elif kind in ("pioneer", "personal_best"):
+        gate_key = "high_score_toast"
+    else:
+        gate_key = "game_toast"
+    if not _notification_game_enabled(prefs, d.name):
+        return []
+    if not prefs.get(gate_key):
+        return []
+    slug = d.name
+    title, body = _score_notification_copy(kind, slug, initials, score, result.get("dethroned") or [])
+    event = {
+        "id": f"{slug}:{time.strftime('%Y-%m-%dT%H:%M:%S')}:{score}",
+        "game": slug,
+        "kind": kind,
+        "title": title,
+        "body": body,
+        "url": f"/play/{slug}",
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    return [_emit_notification(event)]
+
 
 def _game_dir(slug: str) -> Path | None:
     if not SLUG_RE.match(slug or ""):
@@ -90,9 +280,12 @@ def _read_json(path: Path, default):
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-            return data if isinstance(data, type(default)) else default
     except Exception:
         return default
+    if default is None:
+        # ``None`` means "whatever JSON gives me, or nothing", not "must be None".
+        return data
+    return data if isinstance(data, type(default)) else default
 
 
 def _write_json(path: Path, data) -> None:
@@ -187,6 +380,54 @@ def _player_rank(scores: list, initials: str, player_id: str | None = None) -> i
         if matches:
             best = i + 1 if best is None else min(best, i + 1)
     return best
+
+
+def _board_identity(entry: dict) -> str:
+    """Stable per-player board key: a real player_id wins over initials.
+
+    Two family members can share initials, and a display-name change can change
+    initials without losing their history, so the player_id is the stable key.
+    """
+    return str(entry.get("player_id") or "").strip() or str(entry.get("initials") or "").upper()
+
+
+def _dethroned_from_boards(prior: list, now: list, desc: bool) -> list[dict]:
+    """Who lost a place on the top board because of a score that just landed.
+
+    ``prior`` is the board before the new score was stored, ``now`` the board
+    after. A player is dethroned when they were on the board before and either
+    dropped off entirely or fell to a worse (higher) rank. Both boards are
+    re-sorted here so the helper does not depend on the caller's ordering, and a
+    player with several rows is compared by their best one, so a score never
+    reports its own submitter as dethroned.
+    """
+    prior_board = sorted(
+        (s for s in prior if isinstance(s, dict)),
+        key=lambda s: int(s.get("score", 0) or 0),
+        reverse=bool(desc),
+    )[:MAX_SCORES]
+    now_board = sorted(
+        (s for s in now if isinstance(s, dict)),
+        key=lambda s: int(s.get("score", 0) or 0),
+        reverse=bool(desc),
+    )[:MAX_SCORES]
+    now_rank: dict[str, int] = {}
+    for i, s in enumerate(now_board):
+        now_rank.setdefault(_board_identity(s), i + 1)
+    dethroned: list[dict] = []
+    for i, s in enumerate(prior_board):
+        old_rank = i + 1
+        new_rank = now_rank.get(_board_identity(s))
+        if new_rank is None or new_rank > old_rank:
+            dethroned.append(
+                {
+                    "player_id": str(s.get("player_id") or "") or None,
+                    "initials": str(s.get("initials") or ""),
+                    "old_rank": old_rank,
+                    "new_rank": new_rank,
+                }
+            )
+    return dethroned
 
 
 def _empty_stats(initials: str) -> dict:
@@ -873,7 +1114,10 @@ def _store_score(
                 "new_unlocks": [],
                 "personal_best": False,
                 "pioneer": False,
+                "dethroned": [],
+                "previous_best": None,
             }
+        prior_scores = [s for s in scores if isinstance(s, dict)]
         player_id = (player_id or "").strip()[:64] or None
         collection = _collection_of(d.name)
         before = unlocked_ids(player_stats(initials, player_id, collection))
@@ -885,8 +1129,8 @@ def _store_score(
         score_entry = {"initials": initials, "score": score, "at": stamp}
         if player_id:
             score_entry["player_id"] = player_id
-        scores.append(score_entry)
         desc = _higher_is_better(d)
+        scores.append(score_entry)
         scores.sort(key=lambda s: int(s.get("score", 0) or 0), reverse=desc)
         scores = scores[:MAX_SCORES]
         if not isinstance(bests.get("players"), dict):
@@ -926,7 +1170,8 @@ def _store_score(
         after_stats = player_stats(initials, player_id, collection)
     new_unlocks = [a for a in after_stats["achievements"] if a["unlocked"] and a["id"] not in before]
     rank = _player_rank(scores, initials, player_id)
-    return {
+    dethroned = _dethroned_from_boards(prior_scores, scores, desc)
+    result = {
         "scores": scores,
         "rank": rank,
         "made_board": rank is not None,
@@ -935,7 +1180,12 @@ def _store_score(
         "new_unlocks": new_unlocks,
         "player_url": f"/player/{initials}",
         "duplicate": False,
+        "dethroned": dethroned,
+        # The submitter's best score before this one landed (None when they had none).
+        "previous_best": prev_best if had_best else None,
     }
+    _emit_score_notification(d, initials, score, result)
+    return result
 
 
 def _sync_score_from_container(container_id: str) -> dict | None:
@@ -1219,6 +1469,36 @@ def api_highscores():
         )
     rows.sort(key=lambda r: (-r["crowns"], -r["podiums"], -r["games_scored"], -r["best_score"], r["initials"]))
     return jsonify({"success": True, "players": rows, "games": games})
+
+
+@app.route("/api/notifications/prefs", methods=["GET", "POST"])
+def api_notification_prefs():
+    """Household notification preferences for the encouraging score notifications.
+
+    ``enabled`` is the master switch; ``game_toast`` / ``high_score_toast`` /
+    ``multiplayer_encourage`` are the per-event-kind switches; ``games`` is a
+    per-game mute override (slug -> bool, or slug -> {enabled}); ``schedule`` is
+    the household family-game play-time window (``enabled`` + ``time`` HH:MM).
+
+    A GET returns the stored prefs, a POST saves (and returns) them.
+    """
+    if request.method == "POST":
+        body = request.get_json(force=True, silent=True) or {}
+        prefs = _save_notification_prefs(body)
+        return jsonify({"success": True, "prefs": prefs})
+    return jsonify({"success": True, "prefs": _notification_prefs()})
+
+
+@app.route("/api/notifications/events", methods=["GET"])
+def api_notification_events():
+    """Recent encouraging notifications (deep-link straight to the game page).
+
+    Polling this route is also what fires the scheduled family-game nudge, once
+    per scheduled minute.
+    """
+    limit = request.args.get("limit", type=int)
+    _maybe_family_game_time()
+    return jsonify({"success": True, "events": _notification_events(limit if limit and limit > 0 else NOTIFICATION_EVENT_LIMIT)})
 
 
 @app.route("/api/family/games", methods=["GET"])

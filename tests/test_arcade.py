@@ -6,6 +6,7 @@ nothing touches the real data/arcade.
 """
 
 import json
+import time
 
 import pytest
 
@@ -204,6 +205,9 @@ def arcade_client(games_dir, source_html, monkeypatch):
 
     monkeypatch.setattr(arcade_app, "GAMES_DIR", games_dir)
     monkeypatch.setattr(arcade_app, "ADMIN_TOKEN", "test-token")
+    # Score notifications write household state; keep it out of the real data dir.
+    monkeypatch.setattr(arcade_app, "NOTIFICATIONS_FILE", games_dir.parent / "notifications.json")
+    monkeypatch.setattr(arcade_app, "NOTIFICATIONS_LOG", games_dir.parent / "notifications.jsonl")
     _publish(games_dir, source_html)
     arcade_app.app.config["TESTING"] = True
     with arcade_app.app.test_client() as client:
@@ -334,6 +338,220 @@ def test_arcade_score_validation(arcade_client):
     assert res.status_code == 400
     res = arcade_client.post("/api/games/missing-game/scores", json={"initials": "X", "score": 5})
     assert res.status_code == 404
+
+
+def test_arcade_score_submit_reports_dethroned_and_previous_best(arcade_client):
+    """A score that takes a place reports who it dethroned, and the submitter's
+    own best before the score landed."""
+    slug = "demo-model_demo-breakout"
+    for initials, pts in (("AAA", 100), ("BBB", 200), ("CCC", 300), ("DDD", 400), ("EEE", 50)):
+        res = arcade_client.post(f"/api/games/{slug}/scores", json={"initials": initials, "score": pts})
+        assert res.status_code == 200
+    board = arcade_client.get(f"/api/games/{slug}").get_json()["game"]["scores"]
+    assert [s["score"] for s in board] == [400, 300, 200, 100, 50]
+
+    first = arcade_client.post(f"/api/games/{slug}/scores", json={"initials": "AAA", "score": 5}).get_json()
+    assert first["pioneer"] is False
+    assert first["made_board"] is True
+    assert first["rank"] == 4
+    assert first["personal_best"] is False
+    assert first["previous_best"] == 100
+
+    beaten = arcade_client.post(f"/api/games/{slug}/scores", json={"initials": "BBB", "score": 900}).get_json()
+    # BBB's 900 took the top spot; everyone below shifted down one place and the
+    # last place fell off the five-row board. BBB's own earlier 200 is one of
+    # those rows, but BBB is not reported as dethroning themselves.
+    assert beaten["rank"] == 1
+    assert beaten["personal_best"] is True
+    assert beaten["previous_best"] == 200
+    assert beaten["dethroned"] == [
+        {"player_id": None, "initials": "DDD", "old_rank": 1, "new_rank": 2},
+        {"player_id": None, "initials": "CCC", "old_rank": 2, "new_rank": 3},
+        {"player_id": None, "initials": "AAA", "old_rank": 4, "new_rank": 5},
+        {"player_id": None, "initials": "EEE", "old_rank": 5, "new_rank": None},
+    ]
+
+    improved = arcade_client.post(f"/api/games/{slug}/scores", json={"initials": "AAA", "score": 150}).get_json()
+    assert improved["personal_best"] is True
+    assert improved["previous_best"] == 100
+    # An improving submitter does not dethrone anyone, not even themselves.
+    assert improved["dethroned"] == []
+
+
+def test_dethroned_from_boards_tie_and_improvement_cases():
+    import arcade.app as arcade_app
+
+    prior = [
+        {"initials": "DDD", "score": 400, "player_id": None},
+        {"initials": "CCC", "score": 300, "player_id": None},
+        {"initials": "BBB", "score": 200, "player_id": None},
+        {"initials": "AAA", "score": 100, "player_id": None},
+        {"initials": "EEE", "score": 50, "player_id": None},
+    ]
+    now = [dict(e) for e in prior]
+    for e in now:
+        if e["initials"] == "BBB":
+            e["score"] = 900  # BBB's score lands: the board re-sorts around it
+    now.sort(key=lambda e: int(e.get("score", 0)), reverse=True)
+    dethroned = arcade_app._dethroned_from_boards(prior, now, desc=True)
+    # BBB's 900 took the top spot; everyone below shifted down one place.
+    assert dethroned == [
+        {"player_id": None, "initials": "DDD", "old_rank": 1, "new_rank": 2},
+        {"player_id": None, "initials": "CCC", "old_rank": 2, "new_rank": 3},
+    ]
+
+    # The same player improving is not a dethrone.
+    assert arcade_app._dethroned_from_boards([{"initials": "AAA", "score": 100}], [{"initials": "AAA", "score": 300}], True) == []
+
+    # A newcomer that reaches the bottom of the board pushes the last one off.
+    full = [{"initials": f"P{i}", "score": 10 * (i + 1), "player_id": None} for i in range(5)]
+    after = sorted(
+        [dict(e) for e in full] + [{"initials": "NEW", "score": 15, "player_id": None}],
+        key=lambda e: int(e.get("score", 0)),
+        reverse=True,
+    )[:5]
+    assert arcade_app._dethroned_from_boards(full, after, True) == [
+        {"player_id": None, "initials": "P0", "old_rank": 5, "new_rank": None},
+    ]
+
+
+def test_dethroned_from_boards_ties_hold_their_places():
+    """A tie does not push anyone down; a tie at the cut line does not evict."""
+    import arcade.app as arcade_app
+
+    prior = [
+        {"initials": "AAA", "score": 100, "player_id": None},
+        {"initials": "BBB", "score": 100, "player_id": None},
+        {"initials": "CCC", "score": 50, "player_id": None},
+    ]
+    tied = [*prior, {"initials": "DDD", "score": 100, "player_id": None}]
+    tied.sort(key=lambda e: int(e.get("score", 0)), reverse=True)
+    # DDD ties AAA and BBB, so it lands below them; only CCC moves down.
+    assert arcade_app._dethroned_from_boards(prior, tied, True) == [
+        {"player_id": None, "initials": "CCC", "old_rank": 3, "new_rank": 4},
+    ]
+
+    full = [{"initials": f"P{i}", "score": 100 * (5 - i), "player_id": None} for i in range(5)]
+    edge = [*full, {"initials": "NEW", "score": 100, "player_id": None}]
+    edge.sort(key=lambda e: int(e.get("score", 0)), reverse=True)
+    # A tie with the last place cannot evict it: the board keeps its five rows.
+    assert arcade_app._dethroned_from_boards(full, edge[:5], True) == []
+
+
+def test_notification_prefs_roundtrip_and_per_game_mute(arcade_client, monkeypatch, tmp_path):
+    import arcade.app as arcade_app
+
+    monkeypatch.setattr(arcade_app, "NOTIFICATIONS_FILE", tmp_path / "notifications.json")
+    monkeypatch.setattr(arcade_app, "NOTIFICATIONS_LOG", tmp_path / "notifications.jsonl")
+
+    prefs = arcade_app._notification_prefs()
+    assert prefs["enabled"] is True
+    assert prefs["schedule"] == {"enabled": False, "time": "18:30"}
+
+    saved = arcade_app._save_notification_prefs(
+        {"enabled": False, "schedule": {"enabled": True, "time": "09:15"}, "games": {"demo-model_demo-breakout": False}}
+    )
+    assert saved["enabled"] is False
+    assert saved["schedule"] == {"enabled": True, "time": "09:15"}
+    assert saved["games"] == {"demo-model_demo-breakout": False}
+    assert arcade_app._notification_prefs()["enabled"] is False
+
+    default = arcade_app._default_notification_prefs()
+    assert arcade_app._notification_game_enabled(default, "demo-model_demo-breakout") is True
+    muted = arcade_app._default_notification_prefs()
+    muted["games"] = {"demo-model_demo-breakout": {"enabled": False}}
+    assert arcade_app._notification_game_enabled(muted, "demo-model_demo-breakout") is False
+
+
+def test_family_game_time_schedule_fires_only_at_the_window(arcade_client):
+    import arcade.app as arcade_app
+
+    prefs = arcade_app._default_notification_prefs()
+    prefs["schedule"] = {"enabled": True, "time": "18:30"}
+    assert arcade_app._maybe_family_game_time(prefs, now="18:29") is None
+    event = arcade_app._maybe_family_game_time(prefs, now="18:30")
+    assert event is not None
+    assert event["kind"] == "family_game_time"
+    assert event["url"] == "/players?collection=family"
+    # Every poll inside the window re-checks it; the nudge lands only once.
+    assert arcade_app._maybe_family_game_time(prefs, now="18:30") is None
+    assert arcade_app._maybe_family_game_time(prefs, now="18:31") is None
+
+
+def test_a_score_never_fires_the_family_game_time_nudge(arcade_client, monkeypatch, tmp_path):
+    """The play-time schedule is the events poll's job, not a side effect of scoring."""
+    import arcade.app as arcade_app
+
+    monkeypatch.setattr(arcade_app, "NOTIFICATIONS_FILE", tmp_path / "notifications.json")
+    monkeypatch.setattr(arcade_app, "NOTIFICATIONS_LOG", tmp_path / "notifications.jsonl")
+    prefs = arcade_app._default_notification_prefs()
+    prefs["schedule"] = {"enabled": True, "time": time.strftime("%H:%M")}
+    result = {"pioneer": True, "personal_best": False, "made_board": True, "dethroned": [], "previous_best": None}
+
+    events = arcade_app._emit_score_notification(arcade_app._game_dir("demo-model_demo-breakout"), "YOU", 10, result, prefs=prefs)
+    assert [e["kind"] for e in events] == ["pioneer"]
+
+
+def test_score_notification_gates_on_prefs_and_deep_links(arcade_client, monkeypatch, tmp_path):
+    import arcade.app as arcade_app
+
+    monkeypatch.setattr(arcade_app, "NOTIFICATIONS_FILE", tmp_path / "notifications.json")
+    monkeypatch.setattr(arcade_app, "NOTIFICATIONS_LOG", tmp_path / "notifications.jsonl")
+    slug = "demo-model_demo-breakout"
+    d = arcade_app._game_dir(slug)
+    result = {"pioneer": True, "personal_best": False, "made_board": True, "dethroned": [], "previous_best": None}
+
+    events = arcade_app._emit_score_notification(d, "YOU", 10, result)
+    assert len(events) == 1
+    assert events[0]["kind"] == "pioneer"
+    assert events[0]["url"] == f"/play/{slug}"
+
+    off = arcade_app._default_notification_prefs()
+    off["enabled"] = False
+    assert arcade_app._emit_score_notification(d, "YOU", 10, result, prefs=off) == []
+
+    muted = arcade_app._default_notification_prefs()
+    muted["games"] = {"demo-model_demo-breakout": False}
+    assert arcade_app._emit_score_notification(d, "YOU", 10, result, prefs=muted) == []
+
+
+def test_notification_prefs_and_events_api(arcade_client, monkeypatch, tmp_path):
+    import arcade.app as arcade_app
+
+    monkeypatch.setattr(arcade_app, "NOTIFICATIONS_FILE", tmp_path / "notifications.json")
+    monkeypatch.setattr(arcade_app, "NOTIFICATIONS_LOG", tmp_path / "notifications.jsonl")
+
+    res = arcade_client.get("/api/notifications/prefs")
+    assert res.status_code == 200
+    assert res.get_json()["success"] is True
+    assert res.get_json()["prefs"]["enabled"] is True
+
+    res = arcade_client.post(
+        "/api/notifications/prefs",
+        json={"enabled": True, "schedule": {"enabled": False, "time": "08:00"}, "games": {"demo-model_demo-breakout": True}},
+    )
+    assert res.status_code == 200
+    saved = res.get_json()["prefs"]
+    assert saved["enabled"] is True
+    assert saved["schedule"] == {"enabled": False, "time": "08:00"}
+
+    res = arcade_client.post("/api/games/demo-model_demo-breakout/scores", json={"initials": "ZZZ", "score": 5})
+    assert res.status_code == 200
+    events = arcade_client.get("/api/notifications/events").get_json()["events"]
+    assert len(events) == 1
+    assert events[0]["url"] == "/play/demo-model_demo-breakout"
+
+    # Turning the household off silences the next score events.
+    res = arcade_client.post(
+        "/api/notifications/prefs",
+        json={"enabled": False, "schedule": {"enabled": False, "time": "08:00"}, "games": {"demo-model_demo-breakout": True}},
+    )
+    assert res.status_code == 200
+    before = arcade_client.get("/api/notifications/events").get_json()["events"]
+    res = arcade_client.post("/api/games/demo-model_demo-breakout/scores", json={"initials": "ZZZ", "score": 6})
+    assert res.status_code == 200
+    assert arcade_client.get("/api/notifications/events").get_json()["events"] == before
+    assert arcade_client.get("/api/notifications/prefs").get_json()["prefs"]["enabled"] is False
 
 
 def test_arcade_rating_average(arcade_client):

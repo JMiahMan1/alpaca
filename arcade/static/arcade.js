@@ -582,6 +582,12 @@
     let extra = "";
     if (data.personal_best) extra += " 🚀 New personal record!";
     if (data.pioneer) extra += " 🚩 First score ever on this machine!";
+    const dethroned = Array.isArray(data.dethroned) ? data.dethroned : [];
+    if (dethroned.length) {
+      const ranks = dethroned.map((e) => `#${e.old_rank}`);
+      const taken = ranks.length > 1 ? `${ranks.slice(0, -1).join(", ")} and ${ranks[ranks.length - 1]}` : ranks[0];
+      extra += ` 🔥 Dethroned ${taken}!`;
+    }
     $("score-msg").innerHTML =
       (data.made_board ? `🏆 #${data.rank} on the board!` : "Saved, but outside the top 5.") + extra + who;
     postCapturedScore(score, data.rank);
