@@ -81,10 +81,14 @@ services:
 
   llama-server-prism:
     # Separate Prism llama.cpp engine. It must never gate the main models:
-    # no depends_on here, and no other service depends on it. Inside the
-    # container it listens on 8082 (its native default); published on host
-    # 8083 because audio-server already owns host 8082. An empty models.ini
-    # starts cleanly with these flags.
+    # no depends_on here, and no other service depends on it. The "prism"
+    # profile keeps it out of a plain `docker compose up -d --build`, so a
+    # failed fork download cannot break the main stack. Enable it explicitly
+    # with `docker compose --profile prism up -d llama-server-prism`.
+    # Inside the container it listens on 8082 (its native default); published
+    # on host 8083 because audio-server already owns host 8082. An empty
+    # models.ini starts cleanly with these flags.
+    profiles: ["prism"]
     mem_limit: 40g
     build:
       context: .
@@ -95,7 +99,7 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-    restart: always
+    restart: unless-stopped
     cap_add:
       - IPC_LOCK
     ulimits:

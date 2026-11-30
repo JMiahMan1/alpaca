@@ -149,6 +149,37 @@ def test_default_import_and_reindex_still_use_main_router(engines, tmp_path):
     assert not (prism_router / "another--latest.gguf").exists()
 
 
+def test_main_reindex_skips_prism_only_models(engines):
+    models, main_router, prism_router = engines
+    add_local_manifest(models)
+    add_local_manifest(models, name="mainkeeper")
+    (prism_router / "tinyllama--latest.profile.json").write_text(
+        json.dumps({"engine": "prism"}), encoding="utf-8"
+    )
+
+    assert alpaca_puller.main(["reindex"]) == 0
+    assert not (main_router / "tinyllama--latest.gguf").exists()
+    main_ini = (main_router / "models.ini").read_text(encoding="utf-8")
+    assert "tinyllama" not in main_ini
+    assert "mainkeeper" in main_ini
+
+
+def test_prism_defaults_drop_main_only_preset_keys(engines):
+    models, _main_router, prism_router = engines
+    add_local_manifest(models)
+    (prism_router / "tinyllama--latest.profile.json").write_text(
+        json.dumps({"engine": "prism", "ctx-size": "65536"}), encoding="utf-8"
+    )
+
+    assert alpaca_puller.main(["reindex", "--engine", "prism"]) == 0
+    ini = (prism_router / "models.ini").read_text(encoding="utf-8")
+    defaults = ini.split("[*]", 1)[1].split("[", 1)[0]
+    assert "kv-unified" not in defaults
+    assert "slot-save-path" in defaults
+    assert "temperature = 0.6" in defaults
+    assert "ctx-size = 65536" in ini
+
+
 def test_engine_flag_defaults_to_main_and_rejects_unknown_engines():
     parser = alpaca_puller.build_parser()
     assert parser.parse_args(["reindex"]).engine == "main"

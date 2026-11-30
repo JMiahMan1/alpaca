@@ -138,7 +138,9 @@ their images and need `sudo docker compose up -d --build <service>` (`audio_loop
   models.ini and profile namespace. Pull/import/reindex with
   `alpaca-puller.py import <path> --name <n> --engine prism` or
   `alpaca-puller.py reindex --engine prism`; without `--engine`, the puller operates only on main.
-  Companions remain main-only.
+  Companions remain main-only. The service is under the compose profile `prism`, so a plain
+  `docker compose up -d --build` neither builds nor starts it (a failed fork download must never
+  break the main stack); enable it with `docker compose --profile prism up -d llama-server-prism`.
 - The proxy resolves a model's engine from its profile and sends chat/completions/embeddings,
   `/models`, slots and related model-scoped calls to that engine's URL. Listings merge both routers.
   If Prism is down, main models stay usable and Prism models are reported unavailable; Prism

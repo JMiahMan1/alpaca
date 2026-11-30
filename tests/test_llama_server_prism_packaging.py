@@ -98,7 +98,8 @@ def test_compose_service_builds_the_prism_dockerfile(services):
 
 def test_prism_matches_the_main_servers_service_hygiene(services):
     svc = services[PRISM_SERVICE]
-    assert svc["restart"] == "always"
+    assert svc["restart"] == "unless-stopped"
+    assert svc.get("profiles") == ["prism"]
     assert svc["logging"]["driver"] == "local"
     assert svc["logging"]["options"] == {"max-size": "10m", "max-file": "3"}
     assert "IPC_LOCK" in svc["cap_add"]

@@ -44,6 +44,31 @@ PRISM_ROUTER_MODELS_DIR = os.getenv(
 ENGINE_MAIN = "main"
 ENGINE_PRISM = "prism"
 SUPPORTED_ENGINES = (ENGINE_MAIN, ENGINE_PRISM)
+# The Prism fork is a different llama.cpp build. Only these b12232 preset keys
+# are safe in its [*] defaults; main-only keys are dropped with a log line.
+PRISM_INI_DEFAULT_KEYS = {
+    "ctx-size",
+    "n-gpu-layers",
+    "flash-attn",
+    "cache-type-k",
+    "cache-type-v",
+    "ubatch-size",
+    "batch-size",
+    "parallel",
+    "temperature",
+    "temp",
+    "top-p",
+    "top-k",
+    "min-p",
+    "presence-penalty",
+    "spec-type",
+    "spec-draft-n-min",
+    "spec-draft-n-max",
+    "spec-draft-p-min",
+    "jinja",
+    "load-mode",
+    "slot-save-path",
+}
 # Router paths llama-server itself sees, per engine (models.ini entries are
 # written from the container's point of view, never the host's).
 _ENGINE_CONTAINER_DIRS = {ENGINE_MAIN: "/router-models", ENGINE_PRISM: "/router-models-prism"}
@@ -134,6 +159,26 @@ def engine_profile_path(router_path, image=False):
     """Profile overlay next to a router entry (in that engine's router dir)."""
     stem = router_path.name if image else router_path.stem
     return router_path.with_name(f"{stem}.profile.json")
+
+
+def profile_engine_for_stem(stem, engine=ENGINE_PRISM):
+    """The engine a profile declares, or None when it declares none (or is unreadable)."""
+    path = engine_profile_path(engine_router_dir(engine) / f"{stem}.gguf")
+    try:
+        with open(path, encoding="utf-8") as f:
+            declared = json.load(f).get("engine")
+    except Exception:
+        return None
+    return declared if declared in SUPPORTED_ENGINES else None
+
+
+def model_eligible_for_engine(model_name):
+    """Whether reindexing the selected engine should touch this local model."""
+    stem = Path(router_filename_for_model_name(normalize_model_name(model_name))).stem
+    declared = profile_engine_for_stem(stem, ENGINE_PRISM)
+    if get_engine() == ENGINE_PRISM:
+        return declared == ENGINE_PRISM
+    return declared != ENGINE_PRISM
 
 
 def _signal_handler(signum, frame):
@@ -504,18 +549,7 @@ def update_models_ini():
         except Exception:
             pass
 
-    content = [
-        "# models.ini - Per-model presets for llama-server router mode",
-        "",
-        "[*]",
-        # NOTE (2026-09): llama.cpp removed --mlock/--mmap/--no-mmap; the
-        # preset parser hard-fails on those keys. load-mode selects the
-        # replacement (mlock = pin pages, mmap = demand-paged file mapping).
-        # Default to mmap: a pinned 17.3 GiB GGUF inside a cgroup memory cap
-        # cannot be reclaimed, so the cgroup sits at memory.max, memory
-        # pressure spikes and systemd-oomd SIGKILLs llama-server mid-load
-        # (exit 137 -> the 503 queue_timeout). mmap keeps the weights in
-        # reclaimable page cache instead.
+    default_lines = [
         "load-mode = mmap",
         "slot-save-path = /slots-cache",
         "batch-size = 1024",
@@ -523,11 +557,35 @@ def update_models_ini():
         "parallel = 2",
         "kv-unified = true",
         "n-gpu-layers = 99",
-        # Global default sampling temperature (timeless). Per-model profile
-        # temperatures override this; benchmarks fail loudly without either.
         "temperature = 0.6",
-        "",
     ]
+    if get_engine() == ENGINE_PRISM:
+        prism_defaults = []
+        for line in default_lines:
+            key = line.split("=", 1)[0].strip()
+            if key in PRISM_INI_DEFAULT_KEYS:
+                prism_defaults.append(line)
+            else:
+                print(f"Prism models.ini: dropping main-only [*] key {key}", file=sys.stderr)
+        default_lines = prism_defaults
+
+    content = [
+        "# models.ini - Per-model presets for llama-server router mode",
+        "",
+        "[*]",
+    ]
+    # NOTE (2026-09): llama.cpp removed --mlock/--mmap/--no-mmap; the
+    # preset parser hard-fails on those keys. load-mode selects the
+    # replacement (mlock = pin pages, mmap = demand-paged file mapping).
+    # Default to mmap: a pinned 17.3 GiB GGUF inside a cgroup memory cap
+    # cannot be reclaimed, so the cgroup sits at memory.max, memory
+    # pressure spikes and systemd-oomd SIGKILLs llama-server mid-load
+    # (exit 137 -> the 503 queue_timeout). mmap keeps the weights in
+    # reclaimable page cache instead.
+    # Global default sampling temperature (timeless). Per-model profile
+    # temperatures override this; benchmarks fail loudly without either.
+    content.extend(default_lines)
+    content.append("")
 
     # Preserve user-authored benchmark-wide defaults ([benchmark] section) that
     # the reindexer does not derive, e.g. reasoning-budget / thinking used by
@@ -556,6 +614,16 @@ def update_models_ini():
     if router_dir.exists():
         for entry in sorted(router_dir.iterdir()):
             if entry.suffix == ".gguf":
+                declared_engine = profile_engine_for_stem(entry.stem, ENGINE_PRISM)
+                if get_engine() == ENGINE_PRISM:
+                    # The prism router dir only holds fork models, including one
+                    # whose profile is written just after the ini during import.
+                    # An explicit main declaration anywhere is the only reason to
+                    # leave it out.
+                    if declared_engine not in (None, ENGINE_PRISM):
+                        continue
+                elif declared_engine == ENGINE_PRISM:
+                    continue
                 resolved = entry.resolve()
                 if not resolved.exists():
                     # Router links are relative to the CONTAINER layout
@@ -1671,6 +1739,8 @@ def blob_referenced_elsewhere(digest, current_manifest_path):
 def reindex_models():
     count = 0
     for model_name, _manifest_path, manifest in iter_local_models():
+        if not model_eligible_for_engine(model_name):
+            continue
         router_path = ensure_router_symlink(model_name, manifest)
         print(f"Indexed {normalize_model_name(model_name)} -> {router_path.name}")
         count += 1

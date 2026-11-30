@@ -91,6 +91,9 @@ client_httpx = None
 model_expires_at = {}
 model_unload_tasks = {}
 router_management_supported = None
+# A 404 from one engine says nothing about the other. Main keeps the original
+# module-level flag (read by admin responses); each engine has its own too.
+router_management_supported_by_engine: dict[str, bool] = {}
 router_model_lock = asyncio.Lock()
 sd_execution_lock = asyncio.Lock()
 
@@ -413,13 +416,16 @@ def container_for_engine(engine: str) -> str:
 
 
 def _profile_stems(*names: str | None) -> list[str]:
-    """Candidate profile stems for a model id/public name."""
+    """Candidate profile stems for a model id/public name.
+
+    Full ids only: two repositories can ship the same bare filename, so a
+    basename match would silently route one repo's model to the other's engine.
+    """
     stems: list[str] = []
     for raw in names:
         if not raw:
             continue
         candidates = [str(raw).strip()]
-        candidates.append(os.path.basename(candidates[0]))
         for value in list(candidates):
             if value.endswith(".gguf"):
                 candidates.append(value[: -len(".gguf")])
@@ -433,19 +439,36 @@ def _profile_stems(*names: str | None) -> list[str]:
     return stems
 
 
+# Per-request engine resolution used to stat and json-load profile files every
+# time. Key on the profile path AND its mtime, so an edit is picked up without a
+# reload (and a profile written elsewhere cannot poison another model's result).
+_profile_engine_cache: dict[tuple[str, int], str] = {}
+
+
 def _profile_engine_from_file(path: str) -> str:
     """Read a harness profile's engine, defaulting to main on any problem."""
     try:
-        if not os.path.exists(path):
-            return ENGINE_MAIN
+        mtime = os.stat(path).st_mtime_ns
+    except OSError:
+        return ENGINE_MAIN
+    key = (path, mtime)
+    cached = _profile_engine_cache.get(key)
+    if cached is not None:
+        return cached
+    try:
         with open(path) as pf:
             profile = json.load(pf)
         if not isinstance(profile, dict):
-            return ENGINE_MAIN
-        value = str(profile.get("engine") or ENGINE_MAIN).strip().lower()
-        return value if value in VALID_ENGINES else ENGINE_MAIN
+            value = ENGINE_MAIN
+        else:
+            requested = str(profile.get("engine") or ENGINE_MAIN).strip().lower()
+            value = requested if requested in VALID_ENGINES else ENGINE_MAIN
     except Exception:
-        return ENGINE_MAIN
+        value = ENGINE_MAIN
+    if len(_profile_engine_cache) > 512:
+        _profile_engine_cache.clear()
+    _profile_engine_cache[key] = value
+    return value
 
 
 def engine_for_backend_model(backend_model: str) -> str:
@@ -2492,10 +2515,21 @@ async def _fetch_router_models_best_effort(
     original two-argument shape so existing instrumentation and tests see the
     same call.
     """
+    if engine == ENGINE_MAIN:
+        return await fetch_router_models(reload=reload)
+    if client_httpx is None:
+        return []
     try:
-        if engine == ENGINE_MAIN:
-            return await fetch_router_models(reload=reload)
-        return await asyncio.wait_for(fetch_router_models(reload=reload, engine=engine), timeout=timeout)
+        # ONE bounded request. Never call fetch_router_models here: it waits up
+        # to 300 s for the engine, and a stopped fork must not delay listings.
+        resp = await client_httpx.get(
+            router_models_url_for_engine(engine),
+            params={"reload": "1"} if reload else None,
+            timeout=httpx.Timeout(timeout, connect=0.5),
+        )
+        if getattr(resp, "status_code", 200) >= 400:
+            return []
+        return (resp.json() or {}).get("data") or []
     except Exception as exc:
         logger.debug(f"Router listing unavailable for the {engine} engine: {exc}")
         return []
@@ -2624,11 +2658,12 @@ def upstream_timeout():
     return httpx.Timeout(600.0, connect=LLAMA_SERVER_CONNECT_TIMEOUT_SECONDS, read=read_timeout)
 
 
-async def post_router_model_action(action, payload, engine: str = ENGINE_MAIN):
+async def post_router_model_action(action, payload, engine: str | None = None):
     global router_management_supported
-    if engine == ENGINE_MAIN:
-        # Existing callers pass only (action, payload); a Prism profile still
-        # has to route those calls to Prism. An explicit engine wins.
+    # Callers that omit the engine still get payload-based inference (a Prism
+    # profile routes its own actions to Prism). An explicit engine — including
+    # "main" — always wins, as the docstring promises.
+    if engine is None:
         engine = _engine_from_action_payload(payload)
     url = f"{router_models_url_for_engine(engine)}/{action}"
 
@@ -2650,14 +2685,18 @@ async def post_router_model_action(action, payload, engine: str = ENGINE_MAIN):
             raise
 
     if resp.status_code == 404:
-        router_management_supported = False
+        router_management_supported_by_engine[engine] = False
+        if engine == ENGINE_MAIN:
+            router_management_supported = False
         if engine == ENGINE_PRISM:
             raise HTTPException(
                 status_code=503,
                 detail=f"Prism llama-server does not support model actions; cannot {action} the model.",
             )
         raise RouterManagementUnsupported(url)
-    router_management_supported = True
+    router_management_supported_by_engine[engine] = True
+    if engine == ENGINE_MAIN:
+        router_management_supported = True
 
     if resp.status_code == 400 and action == "load":
         try:
@@ -3473,11 +3512,11 @@ async def openai_models():
     """OpenAI-compatible model listing. Proxies to llama-server /v1/models or builds from local manifests."""
     sd_entries = [_sd_openai_model_entry(name, manifest) for name, _blob, manifest in iter_local_sd_models()]
 
-    async def _engine_model_entries(engine: str) -> list:
-        """One engine's listings; an unavailable Prism simply contributes nothing."""
+    async def _prism_model_entries() -> list:
+        """Prism's listings; an unavailable Prism simply contributes nothing."""
         try:
             resp = await client_httpx.get(
-                f"{engine_url_for_engine(engine)}/v1/models", timeout=httpx.Timeout(5.0)
+                f"{engine_url_for_engine(ENGINE_PRISM)}/v1/models", timeout=httpx.Timeout(2.0)
             )
             if resp.status_code != 200:
                 return []
@@ -3486,14 +3525,27 @@ async def openai_models():
             return []
 
     try:
-        all_entries: list = []
-        # Main first: its listing must never be gated by Prism being down.
-        for engine in (ENGINE_MAIN, ENGINE_PRISM):
-            for obj in await _engine_model_entries(engine):
-                obj["_alpaca_engine"] = engine
-                all_entries.append(obj)
-        if all_entries:
-            data = {"object": "list", "data": all_entries}
+        # Prism is a strictly additive opt-in: probe it on a short leash, then
+        # keep main's own response (and its timeout) untouched. An unavailable
+        # Prism contributes no entries and must never delay or replace main's.
+        prism_entries = await _prism_model_entries()
+        data = None
+        try:
+            resp = await client_httpx.get(f"{LLAMA_SERVER_URL}/v1/models")
+            if resp.status_code == 200:
+                data = resp.json()
+        except Exception:
+            pass
+        if data is None:
+            if not prism_entries:
+                raise RuntimeError("llama-server /v1/models is unavailable")
+            data = {"object": "list", "data": []}
+        for obj in data.get("data", []):
+            obj["_alpaca_engine"] = ENGINE_MAIN
+        for obj in prism_entries:
+            obj["_alpaca_engine"] = ENGINE_PRISM
+            data.setdefault("data", []).append(obj)
+        if data.get("data"):
             # Enrich with local manifest info
             local_info = {}
             for manifest_base, path, manifest in iter_local_manifests():
@@ -3966,7 +4018,9 @@ async def openai_chat_completions(request: Request):
                     task.set_name("close-old-client-chat")
                     task.add_done_callback(handle_background_task_result)
 
-                await wait_for_llama_server_or_restart(timeout=60.0)
+                # Recover the engine the request was actually using. Main keeps
+                # its original one-argument call shape.
+                await _wait_or_restart_engine(engine_for_backend_model(backend_model), timeout=60.0)
                 if queued_backend is None and model_name:
                     queued_backend = await mark_request_queued(model_name)
                 await ensure_model(model_name)
@@ -4340,7 +4394,9 @@ async def openai_completions(request: Request):
                     task.set_name("close-old-client-completions")
                     task.add_done_callback(handle_background_task_result)
 
-                await wait_for_llama_server_or_restart(timeout=60.0)
+                # Recover the engine the request was actually using. Main keeps
+                # its original one-argument call shape.
+                await _wait_or_restart_engine(engine_for_backend_model(backend_model), timeout=60.0)
                 if queued_backend is None and model_name:
                     queued_backend = await mark_request_queued(model_name)
                 await ensure_model(model_name)
@@ -5616,10 +5672,17 @@ async def _evict_llama_vram() -> None:
     Active-request guards are the caller's responsibility before invoking.
     """
     # SD shares the one GPU with both llama.cpp engines. Evict resident models
-    # from each router; a stopped Prism simply contributes no models.
+    # from each router; a stopped Prism simply contributes no models. Main's
+    # listing still raises on failure, exactly as it did before Prism existed.
+    main_router_models = await fetch_router_models(reload=True)
+    prism_router_models = await _fetch_router_models_best_effort(
+        ENGINE_PRISM, reload=True, timeout=5.0
+    )
     prism_unloaded = False
-    for engine in (ENGINE_MAIN, ENGINE_PRISM):
-        router_models = await _fetch_router_models_best_effort(engine, reload=True, timeout=5.0)
+    for engine, router_models in (
+        (ENGINE_MAIN, main_router_models),
+        (ENGINE_PRISM, prism_router_models),
+    ):
         for entry in router_models:
             if is_resident_status(router_entry_status(entry)):
                 backend_model = entry.get("id")
@@ -6880,10 +6943,14 @@ async def admin_metrics():
 async def admin_models():
     """Extended model inventory with sizes, quantization, manifests, download status."""
     models = []
-    # Read each router once. A Prism outage contributes no entries; a main
-    # outage behaves exactly as before (unknown status for every model).
+    # Read each router once. A Prism outage contributes no entries; main keeps
+    # its original call and error handling (unknown status for every model).
+    try:
+        main_router_models = await fetch_router_models(reload=False)
+    except Exception:
+        main_router_models = []
     router_listings = {
-        ENGINE_MAIN: await _fetch_router_models_best_effort(ENGINE_MAIN),
+        ENGINE_MAIN: main_router_models,
         ENGINE_PRISM: await _fetch_router_models_best_effort(ENGINE_PRISM),
     }
     for manifest_base, path, manifest in iter_local_manifests():
@@ -7191,8 +7258,12 @@ async def admin_runtime():
     router_entries: list[tuple[str, dict]] = []
     for engine in (ENGINE_MAIN, ENGINE_PRISM):
         try:
-            entries = await fetch_router_models(
-                reload=False, **({} if engine == ENGINE_MAIN else {"engine": engine})
+            # Telemetry polls this route every 5 s: a stopped Prism must not
+            # make it wait for that engine. Main keeps its original call.
+            entries = await (
+                fetch_router_models(reload=False)
+                if engine == ENGINE_MAIN
+                else _fetch_router_models_best_effort(ENGINE_PRISM)
             )
             router_entries.extend((engine, entry) for entry in entries)
         except Exception:
@@ -7468,6 +7539,7 @@ async def admin_slots(fail_on_no_slot: int = 0):
     # stopped optional engine cannot hold up the main dashboard.
     loaded_by_engine: dict[str, list[str]] = {ENGINE_MAIN: [], ENGINE_PRISM: []}
     first_error: str | None = None
+    main_offline: str | None = None
     try:
         models_resp = await client_httpx.get(f"{LLAMA_SERVER_URL}/models", timeout=httpx.Timeout(3.0))
         if models_resp.status_code == 200:
@@ -7476,6 +7548,10 @@ async def admin_slots(fail_on_no_slot: int = 0):
                 for m in models_resp.json().get("data", [])
                 if m.get("status", {}).get("value") == "loaded" and m.get("id")
             ]
+    except (httpx.ConnectError, httpx.TimeoutException, httpx.RequestError) as e:
+        # Preserve the pre-Prism contract: a main outage is "offline", not "error".
+        main_offline = f"llama-server is offline: {e}"
+        logger.warning(f"admin_slots: could not determine loaded main model: {e}")
     except Exception as e:
         logger.warning(f"admin_slots: could not determine loaded main model: {e}")
 
@@ -7493,6 +7569,10 @@ async def admin_slots(fail_on_no_slot: int = 0):
     except Exception:
         pass
 
+    # An offline main server is reported as offline even when no model list was
+    # obtainable (the pre-Prism contract); do not let "no models seen" mask it.
+    if main_offline:
+        return {"slots": [], "total": 0, "status": "offline", "message": main_offline}
     if not any(loaded_by_engine.values()):
         return {
             "slots": [],
@@ -7528,10 +7608,14 @@ async def admin_slots(fail_on_no_slot: int = 0):
                     continue
                 slots.extend(_normalize(resp.json(), engine))
             except (httpx.ConnectError, httpx.TimeoutException, httpx.RequestError) as e:
+                if engine == ENGINE_MAIN:
+                    main_offline = main_offline or f"llama-server is offline: {e}"
                 first_error = first_error or f"{engine} llama-server is offline: {e}"
             except Exception as e:
                 first_error = first_error or str(e)
 
+    if main_offline:
+        return {"slots": [], "total": 0, "status": "offline", "message": main_offline}
     if not slots and first_error:
         return {"slots": [], "total": 0, "status": "error", "message": first_error}
     return {"slots": slots, "total": len(slots)}
@@ -8051,16 +8135,31 @@ async def admin_vram_clear():
     # Also unload SD model if active
     await unload_sd_model()
 
+    unloaded_count = 0
+    prism_had_resident_models = False
     try:
-        # 1. Unload all resident models via router
-        router_models = await fetch_router_models(reload=True)
-        unloaded_count = 0
-        for entry in router_models:
-            current_status = router_entry_status(entry)
-            if is_resident_status(current_status):
+        # 1. Unload resident models from both engines. Main keeps its original
+        #    call shape/errors; a stopped Prism contributes no models and never
+        #    blocks clearing VRAM for main.
+        for engine in (ENGINE_MAIN, ENGINE_PRISM):
+            if engine == ENGINE_MAIN:
+                router_models = await fetch_router_models(reload=True)
+            else:
+                router_models = await _fetch_router_models_best_effort(
+                    ENGINE_PRISM, reload=True, timeout=5.0
+                )
+            for entry in router_models:
+                current_status = router_entry_status(entry)
+                if not is_resident_status(current_status):
+                    continue
                 backend_model = entry.get("id")
+                if engine == ENGINE_PRISM:
+                    prism_had_resident_models = True
                 try:
-                    await post_router_model_action("unload", backend_model)
+                    if engine == ENGINE_MAIN:
+                        await post_router_model_action("unload", backend_model)
+                    else:
+                        await post_router_model_action("unload", backend_model, engine=engine)
                     await record_model_unloaded_by_backend_id(backend_model)
                     unloaded_count += 1
                 except Exception as unload_err:
@@ -8081,10 +8180,24 @@ async def admin_vram_clear():
         if not await wait_for_llama_server_or_restart(timeout=30.0):
             raise HTTPException(status_code=502, detail="llama-server failed to recover after VRAM clear restart")
 
+        # 5. Restart Prism only when it actually held a model. A Prism container
+        #    that was already down is left alone.
+        if prism_had_resident_models:
+            try:
+                await _restart_engine(ENGINE_PRISM)
+                if not await _wait_or_restart_engine(ENGINE_PRISM, timeout=30.0):
+                    logger.warning("Prism llama-server did not become healthy after VRAM clear restart")
+            except Exception as prism_restart_err:
+                logger.warning(f"Prism restart during VRAM clear failed: {prism_restart_err}")
+
+        message = f"Successfully cleared VRAM. Unloaded {unloaded_count} model(s) and restarted llama-server."
+        if prism_had_resident_models:
+            message += " Prism llama-server was restarted as well."
         return {
             "status": "success",
-            "message": f"Successfully cleared VRAM. Unloaded {unloaded_count} model(s) and restarted llama-server.",
+            "message": message,
             "unloaded_models_count": unloaded_count,
+            "prism_restarted": prism_had_resident_models,
         }
     except Exception as e:
         logger.error(f"Failed to clear VRAM: {e}", exc_info=True)
@@ -12373,7 +12486,7 @@ async def loaded_models_from_router():
     # Main keeps its original call shape; Prism is bounded so a stopped optional
     # engine cannot hold up /api/ps or /admin/health.
     listings = (
-        (ENGINE_MAIN, await _fetch_router_models_best_effort(ENGINE_MAIN)),
+        (ENGINE_MAIN, await fetch_router_models(reload=False)),
         (ENGINE_PRISM, await _fetch_router_models_best_effort(ENGINE_PRISM)),
     )
     loaded = []

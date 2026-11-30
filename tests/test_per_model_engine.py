@@ -3,11 +3,12 @@ import json
 import os
 import pathlib
 import tempfile
+import time
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from fastapi import Request
+from fastapi import HTTPException, Request
 
 with tempfile.TemporaryDirectory() as tmpdir:
     os.environ["GRAMMAR_REGISTRY_DIR"] = os.path.join(tmpdir, "grammars")
@@ -212,3 +213,111 @@ async def test_loading_on_prism_unloads_the_resident_main_model(monkeypatch):
         await proxy._ensure_model_impl("bonsai:ptq1_0", resolved=resolved)
 
     unload.assert_awaited_once_with("unload", "main-old", engine=proxy.ENGINE_MAIN)
+
+
+@pytest.mark.asyncio
+async def test_best_effort_prism_listing_returns_empty_without_waiting(monkeypatch):
+    proxy = alpaca_proxy
+    http = MockHTTPClient(
+        get_error=httpx.ConnectError("connection refused"),
+        get_error_prefix=proxy.PRISM_LLAMA_SERVER_URL,
+    )
+    monkeypatch.setattr(proxy, "client_httpx", http)
+
+    started = time.monotonic()
+    entries = await proxy._fetch_router_models_best_effort(proxy.ENGINE_PRISM)
+    assert time.monotonic() - started < 1.0
+    assert entries == []
+    proxy.wait_for_llama_server.assert_not_awaited()
+    proxy.wait_for_llama_server_or_restart.assert_not_awaited()
+    assert len([call for call in http.calls if call["method"] == "GET"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_admin_runtime_is_fast_when_prism_is_down(monkeypatch):
+    proxy = alpaca_proxy
+    http = MockHTTPClient(
+        get_error=httpx.ConnectError("connection refused"),
+        get_error_prefix=proxy.PRISM_LLAMA_SERVER_URL,
+    )
+    monkeypatch.setattr(proxy, "client_httpx", http)
+    monkeypatch.setattr(proxy, "iter_local_manifests", lambda: [])
+
+    started = time.monotonic()
+    runtime = await proxy.admin_runtime()
+    assert time.monotonic() - started < 1.0
+    assert runtime["loaded_models"] == []
+    proxy.wait_for_llama_server.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_explicit_engine_argument_wins_over_payload_inference(monkeypatch):
+    proxy = alpaca_proxy
+    prism_router = pathlib.Path(proxy.PRISM_ROUTER_MODELS_DIR)
+    (prism_router / "bonsai--q4.profile.json").write_text(json.dumps({"engine": "prism"}))
+    http = MockHTTPClient()
+    monkeypatch.setattr(proxy, "client_httpx", http)
+    proxy.router_management_supported = None
+    proxy.router_management_supported_by_engine.clear()
+
+    await proxy.post_router_model_action(
+        "unload", {"model": "bonsai:q4"}, engine=proxy.ENGINE_MAIN
+    )
+    post_url = next(call["url"] for call in http.calls if call["method"] == "POST")
+    assert post_url.startswith(proxy.LLAMA_SERVER_URL)
+    assert proxy.router_management_supported is True
+    assert proxy.router_management_supported_by_engine[proxy.ENGINE_MAIN] is True
+    assert proxy.router_management_supported_by_engine.get(proxy.ENGINE_PRISM) is None
+
+
+@pytest.mark.asyncio
+async def test_prism_404_does_not_flip_the_main_router_management_flag(monkeypatch):
+    proxy = alpaca_proxy
+    prism_router = pathlib.Path(proxy.PRISM_ROUTER_MODELS_DIR)
+    (prism_router / "bonsai--q4.profile.json").write_text(json.dumps({"engine": "prism"}))
+
+    class PrismNotFoundClient(MockHTTPClient):
+        async def post(self, url, json=None, **kwargs):
+            self.calls.append({"method": "POST", "url": url, "json": json})
+            if url.startswith(proxy.PRISM_LLAMA_SERVER_URL):
+                return MockResponse({}, status_code=404)
+            return MockResponse(self.post_payload)
+
+    monkeypatch.setattr(proxy, "client_httpx", PrismNotFoundClient())
+    proxy.router_management_supported = True
+    proxy.router_management_supported_by_engine.clear()
+    proxy.router_management_supported_by_engine[proxy.ENGINE_MAIN] = True
+
+    with pytest.raises(HTTPException) as exc:
+        await proxy.post_router_model_action("unload", {"model": "bonsai:q4"})
+    assert exc.value.status_code == 503
+    assert proxy.router_management_supported is True
+    assert proxy.router_management_supported_by_engine[proxy.ENGINE_MAIN] is True
+    assert proxy.router_management_supported_by_engine[proxy.ENGINE_PRISM] is False
+
+
+def test_basename_collision_does_not_route_another_repo_to_prism():
+    proxy = alpaca_proxy
+    prism_router = pathlib.Path(proxy.PRISM_ROUTER_MODELS_DIR)
+    (prism_router / "hf.co_b_x--q4.profile.json").write_text(json.dumps({"engine": "prism"}))
+    # Some ids are flattened with '/'→'--' in router filenames; check both forms.
+    (prism_router / "hf.co--b--x--q4.profile.json").write_text(json.dumps({"engine": "prism"}))
+
+    assert proxy.engine_for_model("hf.co/a/x:q4") == proxy.ENGINE_MAIN
+    assert proxy.engine_for_model("hf.co/b/x:q4") == proxy.ENGINE_PRISM
+
+
+@pytest.mark.asyncio
+async def test_admin_slots_reports_offline_when_main_is_offline(monkeypatch):
+    proxy = alpaca_proxy
+    http = MockHTTPClient(
+        get_error=httpx.ConnectError("connection refused"),
+        get_error_prefix=proxy.LLAMA_SERVER_URL,
+    )
+    monkeypatch.setattr(proxy, "client_httpx", http)
+
+    result = await proxy.admin_slots()
+    assert result["status"] == "offline"
+    assert "offline" in result["message"]
+    assert result["slots"] == []
+    assert result["total"] == 0
