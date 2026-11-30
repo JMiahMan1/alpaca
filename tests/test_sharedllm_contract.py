@@ -217,14 +217,141 @@ def _guard_tokens() -> set[str]:
     }
 
 
+def _normalize_tool_name(name: str) -> str:
+    """Normalise a downstream spelling exactly as alpaca's resolver does."""
+    return re.sub(r"[\s_]+", "", name).lower()
+
+
+def _module_values(tree: ast.Module) -> dict[str, ast.expr]:
+    """The first module-level assignment to each name, as an AST expression.
+
+    ``tool_registry._RAVEN_TOOL_TABLE`` is reassigned later with
+    ``_RAVEN_TOOL_TABLE + _studio_rows()``; only the literal first assignment can
+    be read statically, so keep the first rather than the last.
+    """
+    values: dict[str, ast.expr] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    values.setdefault(target.id, node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            values.setdefault(node.target.id, node.value)
+    return values
+
+
+def _iter_tuple(node: ast.expr | None) -> tuple[ast.expr, ...]:
+    return node.elts if isinstance(node, ast.Tuple) else ()
+
+
+def _literal_collection_names(node: ast.expr | None) -> set[str]:
+    """Top-level string keys/elements of a registry literal, never nested values.
+
+    A blanket ``ast.walk`` would happily collect schema property names like
+    ``goal`` and ``mode`` from ``DELEGATION_TOOL_SCHEMAS`` and turn them into
+    phantom tools. Only the outer collection belongs to this contract.
+    """
+    if node is None:
+        return set()
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.args:
+        if node.func.id in {"set", "frozenset"}:
+            return _literal_collection_names(node.args[0])
+        return set()
+    if isinstance(node, ast.Dict):
+        return {
+            key.value
+            for key in node.keys
+            if isinstance(key, ast.Constant) and isinstance(key.value, str)
+        }
+    if isinstance(node, (ast.Set, ast.List, ast.Tuple)):
+        return {
+            item.value
+            for item in node.elts
+            if isinstance(item, ast.Constant) and isinstance(item.value, str)
+        }
+    return set()
+
+
+def downstream_tool_registry() -> set[str]:
+    """Tools declared in the household tool registry (the fourth source).
+
+    ``agent_loop.ALLOWED_TOOLS`` is the model-facing list, but the gateway also
+    dispatches names that live only in ``tool_registry.py``: ``_RAVEN_TOOL_TABLE``
+    rows, ``TOOL_*`` constants and the single-turn/knowledge-map tables. Garden
+    tools and ``LocationRequest`` are there, not in ``ALLOWED_TOOLS``; reading
+    only the three older sources made real tools look like alpaca inventions.
+    The sibling is parsed, never imported, like the other sources.
+    """
+    tree = ast.parse((GATEWAY / "tool_registry.py").read_text())
+    values = _module_values(tree)
+    raw: set[str] = set()
+
+    # TOOL_GARDEN_SUMMARY = "garden_summary" and friends. Service ids (SVC_*)
+    # are not tools and are deliberately not collected.
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id.startswith("TOOL_"):
+                    raw.add(node.value.value)
+
+    # Each row is (tool_name, service, method, path, ...); only the name counts.
+    for row in _iter_tuple(values.get("_RAVEN_TOOL_TABLE")):
+        if isinstance(row, ast.Tuple) and row.elts:
+            first = row.elts[0]
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                raw.add(first.value)
+
+    for name in (
+        "SINGLE_TURN_EXCLUDED",
+        "HUB_TOOLS",
+        "ADMIN_TOOLS",
+        "MAP_INTERNAL",
+        "SINGLE_TURN_GARDEN_TOOLS",
+        "SINGLE_TURN_ONLY_DESCRIPTIONS",
+    ):
+        raw |= _literal_collection_names(values.get(name))
+
+    # Delegation schemas are dicts; just their top-level "name" is a tool.
+    for schema in _iter_tuple(values.get("DELEGATION_TOOL_SCHEMAS")):
+        if isinstance(schema, ast.Dict):
+            for key, value in zip(schema.keys, schema.values, strict=False):
+                if (
+                    isinstance(key, ast.Constant)
+                    and key.value == "name"
+                    and isinstance(value, ast.Constant)
+                    and isinstance(value.value, str)
+                ):
+                    raw.add(value.value)
+
+    # KnowledgeSource(collection, description, tool_name, example_payload).
+    for source in _iter_tuple(values.get("KNOWLEDGE_SOURCES")):
+        if isinstance(source, ast.Call) and len(source.args) >= 3:
+            tool = source.args[2]
+            if isinstance(tool, ast.Constant) and isinstance(tool.value, str):
+                raw.add(tool.value)
+
+    normalized: set[str] = set()
+    for name in raw:
+        candidate = _normalize_tool_name(name)
+        if candidate and not candidate.startswith("sharedllm"):
+            normalized.add(candidate)
+    return normalized
+
+
 def downstream_canonical() -> set[str]:
     """Every lowercase tool name the downstream gateway will actually dispatch.
 
-    Three sources, because the vocabulary is genuinely split across them:
+    Four sources, because the vocabulary is genuinely split across them:
       * ``agent_loop.ALLOWED_TOOLS`` - the names a model may emit, including
         snake_case aliases and the hallucination-guard tokens.
       * ``tool_builder._Tool`` - the canonical types described to the model.
       * ``prose_tools._RAVEN_TOOL_TYPES`` - the types parsed out of prose.
+      * ``tool_registry.py`` - the household registry tables, including the
+        Raven dispatch rows and the garden/location tools.
 
     The hallucination-guard tokens ("tool_name", "command", "parameters",
     "request", ...) are *not* tools, and treating them as such would make the
@@ -235,9 +362,24 @@ def downstream_canonical() -> set[str]:
     guards = _guard_tokens()
     assert guards, "no guard tokens identified - the comment-guided extraction is broken"
     types = _tool_builder_types() | _assigned_set(GATEWAY / "prose_tools.py", "_RAVEN_TOOL_TYPES")
-    return {name for name in allowed if name.endswith("request") and name not in guards} | {
-        t.lower() for t in types if not t.startswith("sharedllm_")
-    }
+    return (
+        {name for name in allowed if name.endswith("request") and name not in guards}
+        | {t.lower() for t in types if not t.startswith("sharedllm_")}
+        | downstream_tool_registry()
+    )
+
+
+def downstream_accepted_names() -> set[str]:
+    """Every downstream spelling, in alpaca's normalised form.
+
+    Used for the reverse check: a snake_case household tool such as
+    ``garden_summary`` is accepted downstream even though it is not in the
+    model-facing ``ALLOWED_TOOLS`` set.
+    """
+    allowed = _assigned_set(GATEWAY / "agent_loop.py", "ALLOWED_TOOLS")
+    # Keep the raw spelling too: a few canonical tools (restart_service) carry
+    # an underscore downstream that the normalised comparison would erase.
+    return set(allowed) | {_normalize_tool_name(name) for name in allowed} | downstream_canonical()
 
 
 # --------------------------------------------------------------------------
@@ -282,12 +424,38 @@ def test_the_sibling_repo_actually_declares_the_four():
 def test_alpaca_invents_no_tools_the_downstream_app_would_reject():
     """A phantom name is as bad as a missing one: the model is told the tool
     exists, uses it, and the app refuses."""
-    allowed = _assigned_set(GATEWAY / "agent_loop.py", "ALLOWED_TOOLS")
-    phantoms = sorted(_CANONICAL_TOOLS - allowed)
+    phantoms = sorted(_CANONICAL_TOOLS - downstream_accepted_names())
     assert not phantoms, (
         f"alpaca advertises tool names the downstream gateway would reject: {phantoms}. "
         "A model benchmarked on a name the app refuses is scored for a tool that cannot exist."
     )
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        "gardenlogcare",
+        "gardenlogharvest",
+        "gardenplansuggest",
+        "gardenpreservationguide",
+        "gardenrecipematches",
+        "gardensummary",
+        "locationrequest",
+    ],
+)
+def test_the_former_phantoms_are_declared_in_the_tool_registry(tool):
+    """Each name once flagged as a phantom must map to a real downstream definition."""
+    assert tool in downstream_tool_registry(), (
+        f"{tool} is not in the household tool registry - remove it from alpaca's vocabulary"
+    )
+
+
+def test_an_invented_tool_is_in_neither_downstream_vocabulary():
+    """Pins the reverse check from going vacuous: it must still reject a fake."""
+    invented = "gardenphotosynthesisschedulerrequest"
+    assert invented not in downstream_canonical()
+    assert invented not in downstream_accepted_names()
+    assert invented not in _CANONICAL_TOOLS
 
 
 def test_the_guard_tokens_are_excluded_from_the_contract():
@@ -324,7 +492,17 @@ def test_every_regex_alias_targets_a_canonical_tool():
     )
 
 
-@pytest.mark.parametrize("name", ["imageeditrequest", "ocrrequest", "ravenmissionrequest", "redisinspectrequest"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "imageeditrequest",
+        "ocrrequest",
+        "ravenmissionrequest",
+        "redisinspectrequest",
+        "multifileeditrequest",
+        "sourcequoterequest",
+    ],
+)
 def test_the_new_tools_have_fuzzy_aliases_too(name):
     """A canonical name only helps when the model emits it verbatim. The regex
     tier is what rescues `ImageEdit`, `image_edit` and `edit image`."""
@@ -416,5 +594,5 @@ def test_the_downstream_sources_are_parseable_without_being_imported():
     """The contract has to hold on a machine with nothing running, so the sibling
     repo is read as source. This asserts the source is still parseable - the
     failure mode a stale regex extractor would otherwise hide."""
-    for name in ("agent_loop.py", "tool_builder.py", "prose_tools.py"):
+    for name in ("agent_loop.py", "tool_builder.py", "prose_tools.py", "tool_registry.py"):
         ast.parse((GATEWAY / name).read_text())

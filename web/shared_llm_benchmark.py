@@ -155,8 +155,9 @@ _THINKING_PATTERNS = [
 ]
 
 # Canonical downstream SharedLLM tool names (ALLOWED_TOOLS in the gateway's
-# agent_loop). The benchmark grades whether a model's structured tool call
-# resolves to one of these, mirroring the app's own resolution tiers.
+# agent_loop plus the household tool_registry tables). The benchmark grades
+# whether a model's structured tool call resolves to one of these, mirroring
+# the app's own resolution tiers.
 _CANONICAL_TOOLS = {
     "lightcontrolrequest",
     "mediaplayrequest",
@@ -264,6 +265,11 @@ _CANONICAL_TOOLS = {
     "gardenplansuggest",
     "gardenpreservationguide",
     "gardenrecipematches",
+    # Raven tools advertised in _RAVEN_TOOL_TABLE (tool_registry.py) but not
+    # listed in ALLOWED_TOOLS. Without copies here a model naming either one
+    # falls through to difflib and can be graded against the wrong tool.
+    "multifileeditrequest",
+    "sourcequoterequest",
 }
 
 # Tier-2 regex aliases mirroring the app (agent_loop.py lines ~3690-3735).
@@ -300,6 +306,7 @@ _TOOL_REGEX_ALIASES = [
     (re.compile(r".*talk.*"), "talkrequest"),
     (re.compile(r".*web.*search.*"), "websearchrequest"),
     (re.compile(r".*web.*read.*"), "webreadrequest"),
+    (re.compile(r".*source.*quote.*"), "sourcequoterequest"),
     (re.compile(r".*web.*scrap.*"), "webscraperrequest"),
     (re.compile(r".*code.*search.*"), "codesearchrequest"),
     (re.compile(r".*docker.*log.*"), "dockerlogsrequest"),
@@ -308,6 +315,7 @@ _TOOL_REGEX_ALIASES = [
     (re.compile(r".*workspace.*read.*"), "workspacefilereadrequest"),
     (re.compile(r".*workspace.*write.*"), "workspacefilewriterequest"),
     (re.compile(r".*workspace.*patch.*"), "workspacefilepatchrequest"),
+    (re.compile(r".*multi.*file.*edit.*"), "multifileeditrequest"),
     (re.compile(r".*workspace.*lint.*"), "workspacelintrequest"),
     (re.compile(r".*workspace.*search.*"), "workspacesearchrequest"),
     (re.compile(r".*workspace.*shell.*"), "workspaceshellrequest"),
