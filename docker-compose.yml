@@ -78,6 +78,61 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+
+  llama-server-prism:
+    # Separate Prism llama.cpp engine. It must never gate the main models:
+    # no depends_on here, and no other service depends on it. Inside the
+    # container it listens on 8082 (its native default); published on host
+    # 8083 because audio-server already owns host 8082. An empty models.ini
+    # starts cleanly with these flags.
+    mem_limit: 40g
+    build:
+      context: .
+      dockerfile: Dockerfile.llama-server-prism
+    container_name: llama-server-prism
+    logging:
+      driver: "local"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: always
+    cap_add:
+      - IPC_LOCK
+    ulimits:
+      memlock: -1
+    ports:
+      - "127.0.0.1:8083:8082"
+    volumes:
+      - /usr/share/ollama/.ollama/models:/models:ro
+      - ./.alpaca-router-prism:/router-models-prism
+    environment:
+      TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      GGML_CUDA_DISABLE_GRAPHS: "1"
+    entrypoint:
+      - /prism/llama-server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8082"
+      - --models-dir
+      - /models
+      - --models-preset
+      - /router-models-prism/models.ini
+      - --models-max
+      - "1"
+      - --no-models-autoload
+      - --jinja
+    deploy:
+      resources:
+        limits:
+          memory: 40G
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
   alpaca-proxy:
     # routing state plus the completed-request buffer, which is capped
     # at 200 records and observed carrying ~1.9 MB of base64 image each.
@@ -93,6 +148,7 @@ services:
     volumes:
       - /usr/share/ollama/.ollama/models:/models
       - ./.alpaca-router:/router-models
+      - ./.alpaca-router-prism:/router-models-prism
       - ./.slots-cache:/slots-cache
       - "${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock"
       - ./alpaca-proxy.py:/app/alpaca-proxy.py:ro
@@ -109,6 +165,11 @@ services:
       SLOTS_CACHE_DIR: /slots-cache
       TELEMETRY_DIR: /app/data/telemetry
       LLAMA_SERVER_URL: "http://localhost:8080"
+      # The proxy is on the host network, so it reaches Prism through the
+      # published host port, not the compose service name.
+      PRISM_LLAMA_SERVER_URL: "http://localhost:8083"
+      PRISM_ROUTER_MODELS_DIR: "/router-models-prism"
+      PRISM_LLAMA_DOCKER_CONTAINER: "llama-server-prism"
       SD_SERVER_URL: "http://localhost:8081"
       SD_CONTAINER_NAME: "sd-server"
       # Keep the assistant model resident. The card is an 8 GB RTX 4060, so only
@@ -169,6 +230,7 @@ services:
       # needs only a restart rather than a rebuild.
       - ./imageanim.py:/app/imageanim.py:ro
       - ./.alpaca-router:/router-models
+      - ./.alpaca-router-prism:/router-models-prism
       - ./analyzer.py:/app/analyzer.py:ro
       - ./sandbox_exec.py:/app/sandbox_exec.py:ro
       - /usr/share/ollama/.ollama/models:/models
@@ -187,6 +249,10 @@ services:
       ROUTER_MODELS_DIR: "/router-models"
       MODELS_DIR: "/models"
       MODELS_INI_PATH: "/router-models/models.ini"
+      # Visibility only for the dashboard: Prism is a separate engine on the
+      # compose network. No existing web route switches over to it.
+      PRISM_LLAMA_SERVER_URL: "http://llama-server-prism:8082"
+      PRISM_ROUTER_MODELS_DIR: "/router-models-prism"
       PATH: "/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
     extra_hosts:
       - "host.docker.internal:host-gateway"

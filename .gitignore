@@ -7,6 +7,10 @@ data/
 venv/
 *.pyc
 .alpaca-router/
+.engines/
+# Prism engine runtime state: keep only the tracked empty preset placeholder.
+.alpaca-router-prism/*
+!.alpaca-router-prism/models.ini
 .benchmark_host/
 .agents/
 

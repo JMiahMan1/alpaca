@@ -31,6 +31,23 @@ ROUTER_MODELS_DIR = os.getenv(
     "ROUTER_MODELS_DIR",
     str(Path(__file__).resolve().parent / ".alpaca-router"),
 )
+# The Prism ML fork has its own llama-server image and must never share a
+# models.ini (or profile overlays) with the main engine. Inside the containers
+# both routers are mounted by absolute path; on the host they are siblings of
+# this script.
+PRISM_ROUTER_MODELS_DIR = os.getenv(
+    "PRISM_ROUTER_MODELS_DIR",
+    "/router-models-prism"
+    if Path("/.dockerenv").exists()
+    else str(Path(__file__).resolve().parent / ".alpaca-router-prism"),
+)
+ENGINE_MAIN = "main"
+ENGINE_PRISM = "prism"
+SUPPORTED_ENGINES = (ENGINE_MAIN, ENGINE_PRISM)
+# Router paths llama-server itself sees, per engine (models.ini entries are
+# written from the container's point of view, never the host's).
+_ENGINE_CONTAINER_DIRS = {ENGINE_MAIN: "/router-models", ENGINE_PRISM: "/router-models-prism"}
+_ENGINE = ENGINE_MAIN
 HUGGING_FACE_BASE = os.getenv("HUGGING_FACE_BASE", "https://huggingface.co")
 
 
@@ -68,10 +85,55 @@ def _find_dotenv():
 dotenv_path = _find_dotenv()
 if dotenv_path:
     _load_dotenv(dotenv_path)
+    # The constants above are read before .env is loaded; pick up a Prism
+    # override from it without changing how main's ROUTER_MODELS_DIR behaves.
+    PRISM_ROUTER_MODELS_DIR = os.getenv("PRISM_ROUTER_MODELS_DIR", PRISM_ROUTER_MODELS_DIR)
 
 HUGGING_FACE_TOKEN = os.getenv("HUGGING_FACE_TOKEN") or os.getenv("HF_TOKEN")
 _STOPPED = False
 _CURRENT_MODEL = ""
+
+
+def set_engine(engine):
+    """Select which llama.cpp engine's router dir/ini/profiles this process writes.
+
+    Called by the CLI dispatch before any router work; direct callers (tests and
+    other scripts) can use it the same way. The default is always ``main``.
+    """
+    global _ENGINE
+    if engine not in SUPPORTED_ENGINES:
+        raise ValueError(f"Unknown engine {engine!r}; expected one of {', '.join(SUPPORTED_ENGINES)}")
+    _ENGINE = engine
+
+
+def get_engine():
+    return _ENGINE
+
+
+def engine_router_dir(engine=None):
+    """Host-side router directory for ``engine`` (monkeypatch-friendly)."""
+    engine = engine or _ENGINE
+    if engine == ENGINE_PRISM:
+        # Read the env at call time too: a .env loaded after the constants, or
+        # a caller that sets the variable before invoking the CLI, must win.
+        return Path(os.getenv("PRISM_ROUTER_MODELS_DIR") or PRISM_ROUTER_MODELS_DIR)
+    return Path(ROUTER_MODELS_DIR)
+
+
+def engine_ini_path(engine=None):
+    return engine_router_dir(engine) / "models.ini"
+
+
+def engine_container_dir(engine=None):
+    """Path llama-server sees for the engine's router directory."""
+    engine = engine or _ENGINE
+    return _ENGINE_CONTAINER_DIRS[engine]
+
+
+def engine_profile_path(router_path, image=False):
+    """Profile overlay next to a router entry (in that engine's router dir)."""
+    stem = router_path.name if image else router_path.stem
+    return router_path.with_name(f"{stem}.profile.json")
 
 
 def _signal_handler(signum, frame):
@@ -336,14 +398,18 @@ def create_model_profile(router_path, manifest=None, repo=None, filename=None):
     if family:
         # Image/SD models: name the profile after the full symlink so the proxy's
         # iter_router_sd_models() (entry.path + ".profile.json") discovers it.
-        profile_path = router_path.with_name(router_path.name + ".profile.json")
+        profile_path = engine_profile_path(router_path, image=True)
         content = {"model_family": family}
         if family in ("qwen-image", "flux", "stable-diffusion"):
             content["gpu_layers"] = os.environ.get("SD_GPU_LAYERS", "40")
     else:
         # LLM models: name the profile after the symlink stem (alias.profile.json).
-        profile_path = router_path.with_name(router_path.stem + ".profile.json")
+        profile_path = engine_profile_path(router_path)
         content = {}
+        if _ENGINE == ENGINE_PRISM:
+            # The profile is the per-model record of which fork owns it;
+            # models.ini stays a valid llama-server preset file (no engine key).
+            content["engine"] = ENGINE_PRISM
 
     if profile_path.exists():
         return
@@ -373,9 +439,11 @@ def settings_scan_active(router_dir: Path) -> bool:
 
 # Profile overlay keys consumed by the proxy/web/SD harnesses rather than
 # llama-server's --models-preset parser (which rejects unknown keys and crash-loops).
+# `engine` selects the router/llama-server fork and belongs only in the profile.
 _HARNESS_ONLY_PROFILE_KEYS = frozenset(
     {
         "model",
+        "engine",
         "thinking",
         "think",
         "reasoning-mode",
@@ -403,9 +471,10 @@ def _is_harness_only_profile_key(key: str) -> bool:
 
 
 def update_models_ini():
-    """Scan all GGUF models in the router directory and regenerate models.ini."""
-    router_dir = Path(ROUTER_MODELS_DIR)
-    ini_path = router_dir / "models.ini"
+    """Scan the selected engine's router directory and regenerate its models.ini."""
+    router_dir = engine_router_dir()
+    ini_path = engine_ini_path()
+    container_dir = engine_container_dir()
     if settings_scan_active(router_dir):
         # Skip, never fail: the container's one-shot indexer runs this at
         # startup, and the stack waits for it to exit 0.
@@ -571,7 +640,7 @@ def update_models_ini():
                                 or len(list(router_dir.glob("*projector*.gguf"))) == 1
                                 or len(list(router_dir.glob("*mmproj*.gguf"))) == 1
                             ):
-                                projector_path = f"/router-models/{p_entry.name}"
+                                projector_path = f"{container_dir}/{p_entry.name}"
                                 break
 
                 try:
@@ -655,7 +724,7 @@ def update_models_ini():
                         model_settings["load-mode"] = "mmap"
 
                 content.append(f"[{alias}]")
-                content.append(f"model = /router-models/{entry.name}")
+                content.append(f"model = {container_dir}/{entry.name}")
                 for k, v in model_settings.items():
                     content.append(f"{k} = {v}")
 
@@ -717,7 +786,7 @@ def router_filename_for_model_name(model_name):
 
 
 def router_models_dir():
-    return Path(ROUTER_MODELS_DIR)
+    return engine_router_dir()
 
 
 def router_model_path_for_name(model_name):
@@ -1680,6 +1749,15 @@ def remove_model_benchmarks(model_name):
     return removed
 
 
+def _add_engine_argument(parser):
+    parser.add_argument(
+        "--engine",
+        choices=SUPPORTED_ENGINES,
+        default=ENGINE_MAIN,
+        help="llama.cpp engine whose router dir, models.ini and profiles to write (default: main).",
+    )
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="Pull, reindex, or remove models in Ollama storage format.")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -1743,15 +1821,20 @@ def build_parser():
     import_parser.add_argument("--keep-source", action="store_true", help="Copy instead of moving the file.")
     import_parser.add_argument("--download-only", action="store_true",
                                help="Store blob + manifest only; register later with a reindex.")
-    subparsers.add_parser(
+    _add_engine_argument(import_parser)
+    reindex_parser = subparsers.add_parser(
         "reindex",
         help="Create or refresh llama-server router symlinks for all complete local models.",
     )
+    _add_engine_argument(reindex_parser)
     return parser
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    # The engine decides every router/ini/profile path below, so select it
+    # before dispatch touches any of them. Commands without --engine mean main.
+    set_engine(getattr(args, "engine", ENGINE_MAIN))
     if args.command == "pull":
         return pull_model(
             args.model,

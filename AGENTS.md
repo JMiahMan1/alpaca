@@ -18,6 +18,7 @@ The project's main Docker services, defined in `docker-compose.yml`:
 | Service | Image | Role | Network | Port |
 |---------|-------|------|---------|------|
 | `llama-server` | `Dockerfile.llama-server` (llama.cpp CUDA) | Direct GPU inference server | Compose network | 8080 |
+| `llama-server-prism` | `Dockerfile.llama-server-prism` (Prism ML llama.cpp CUDA) | Additive GPU inference server for models marked `engine = prism` | Compose network | 8082 internally, `127.0.0.1:8083` on host |
 | `sd-server` | `Dockerfile.sd-server` (stable-diffusion.cpp CUDA) | Direct GPU image generation server | Compose network | 8081 |
 | `audio-server` | `Dockerfile.audio` (pytorch CUDA) | TTS, music, voice cloning, speaker ID | Compose network | 8082 |
 | `alpaca-proxy` | `Dockerfile.proxy` (FastAPI/Uvicorn) | Model router, proxy, slot management | **host** | 11434 |
@@ -44,8 +45,11 @@ their images and need `sudo docker compose up -d --build <service>` (`audio_loop
 - `MODELS_DIR` - Path to Ollama models directory (`/models` in containers, `/usr/share/ollama/.ollama/models` on host)
 - `ROUTER_MODELS_DIR` - Router symlink directory (`.alpaca-router` / `.alpaca-router`)
 - `LLAMA_SERVER_URL` - URL to llama-server (usually `http://llama-server:8080` or `http://localhost:8080`)
+- `PRISM_LLAMA_SERVER_URL` - URL to llama-server-prism (`http://llama-server-prism:8082` in compose, `http://localhost:8083` from the host-network proxy)
 - `AUDIO_SERVER_URL` - URL to audio-server (`http://audio-server:8082` or `http://localhost:8082`)
 - `LLAMA_DOCKER_CONTAINER` - Docker container name for llama-server (used by telemetry to query child process)
+- `PRISM_ROUTER_MODELS_DIR` - Router symlink directory for Prism models (`.alpaca-router-prism` / `/router-models-prism`)
+- `PRISM_LLAMA_DOCKER_CONTAINER` - Docker container name for llama-server-prism
 - `TELEMETRY_DIR` - Output directory for `.jsonl` telemetry logs
 - `SLOTS_CACHE_DIR` - KV cache checkpoint directory
 - `PROXY_URL` - URL to alpaca-proxy (must be `http://host.docker.internal:11434` for `alpaca-telemetry` since proxy uses `network_mode: host`)
@@ -59,6 +63,8 @@ their images and need `sudo docker compose up -d --build <service>` (`audio_loop
 - **audio-server** provides `/api/tts`, `/api/music`, `/api/voices*`, `POST /api/voices/identify` and `/calibrate`. It is the only service with torch, which is why speaker identification lives here and not in the dashboard.
 - **alpaca-web** communicates with both proxy (model list, benchmark orchestration) and llama-server (telemetry history), and bridges `/api/audio/*` → audio-server plus the podcast mixer on top of it
 - **alpaca-telemetry** polls proxy runtime + llama-server props/slots, writes per-model `.jsonl` files
+- **llama-server-prism** exposes the same llama.cpp REST API on compose port 8082, published to the host only as `127.0.0.1:8083` (audio-server owns host 8082); it has its own router dir and models.ini.
+- **alpaca-proxy** routes only models explicitly marked `engine = prism` to Prism; every other model keeps using main `llama-server`, so an unavailable Prism never takes main models down.
 - **Network topology**: `alpaca-proxy` is on `host` network; all other services use compose network. Telemetry needs `extra_hosts` + `PROXY_URL=http://host.docker.internal:11434` to reach proxy.
 
 
@@ -109,6 +115,7 @@ their images and need `sudo docker compose up -d --build <service>` (`audio_loop
 | `Dockerfile.web` | Web builder image (Flask + SocketIO + dashboard deps) |
 | `Dockerfile.audio` | Audio server image (pytorch CUDA + espeak-ng + ffmpeg + OpenVoice) |
 | `Dockerfile.llama-server` | llama.cpp server image (CUDA) |
+| `Dockerfile.llama-server-prism` | Additive Prism ML llama.cpp image; downloads a pinned release and runs `/prism/llama-server` directly |
 | `llama-server-entrypoint.sh` | Entrypoint script for llama-server container |
 | `llama-server-flags.py` | llama-server CLI flags configuration |
 | `mypy.ini` | mypy config - `disallow_untyped_defs = False` for `web.*` package, `python_version = 3.12` |
@@ -118,6 +125,32 @@ their images and need `sudo docker compose up -d --build <service>` (`audio_loop
 | `.env.example` | The required vars a fresh clone cannot start without (`LLAMA_REASONING_BUDGET`, `LLAMA_REASONING_FORMAT`) |
 
 ## Critical Patterns & Gotchas
+
+### Per-model engines (`main` vs `prism`)
+- Engine selection is **additive and opt-in**. A model's `<section>.profile.json` may carry
+  `"engine": "prism"`; absent, empty, unreadable or any other value means `main`. The default
+  engine is unchanged, so existing models and `models.ini` sections keep the exact main-server
+  behavior they had before Prism existed.
+- `engine` is a harness key, never a llama.cpp preset key. It is stored only in the profile JSON
+  overlay, never written into `models.ini`, and is filtered out when settings are split between
+  ini and profile. Writing it into an ini would crash-loop llama-server.
+- Prism lives in a separate service (`llama-server-prism`), router dir (`.alpaca-router-prism`),
+  models.ini and profile namespace. Pull/import/reindex with
+  `alpaca-puller.py import <path> --name <n> --engine prism` or
+  `alpaca-puller.py reindex --engine prism`; without `--engine`, the puller operates only on main.
+  Companions remain main-only.
+- The proxy resolves a model's engine from its profile and sends chat/completions/embeddings,
+  `/models`, slots and related model-scoped calls to that engine's URL. Listings merge both routers.
+  If Prism is down, main models stay usable and Prism models are reported unavailable; Prism
+  availability never gates main requests.
+- One GPU still holds one model. Before loading on either engine, the proxy unloads models on the
+  other engine and reuses the existing swap-release wait and OOM retry logic. VRAM estimates come
+  from the GGUF file size on disk, not a parameter-count guess; this matters for Prism ternary
+  quantizations.
+- The host-network proxy reaches Prism at `http://localhost:8083` because host port 8082 belongs to
+  audio-server. Other compose services use `http://llama-server-prism:8082`. Prism is built from a
+  pinned Prism ML release and runs its own binary with explicit flags; it does not use
+  `llama-server-entrypoint.sh` or `llama-server-flags.py`.
 
 ### Model Pulling
 - Pulls run as **subprocesses** (`alpaca-puller.py pull <model>`) in background threads
@@ -1069,6 +1102,9 @@ and **`addopts = "-q -m 'not live'"`** - the `live` marker is deselected by defa
 | File | Covers |
 |---|---|
 | `test_proxy_unit.py` | Slot allocation, queueing, VRAM budgeting, MTP/OOM ladders, keep-alive, SD native params |
+| `test_per_model_engine.py` | Engine resolution, proxy chat routing, cross-engine swap, merged listings with Prism down, VRAM file-size estimate |
+| `test_puller_engine.py` | `--engine prism` import/reindex, main-router isolation, profile-only `engine` key |
+| `test_llama_server_prism_packaging.py` | Pinned Prism Dockerfile, compose service/env/mounts/ports, additive gitignore and env example |
 | `test_web_integration.py` | Dashboard REST surface, profiles, pull, arcade, sandbox proxy, vision |
 | `test_web_audio_routes.py` | All 7 `/api/audio/*` bridge routes (upstream path/verb/timeout per route) |
 | `test_web_sd_routes.py` | All 7 `/api/sd/*` routes + `/api/companions` + QR burn-in |
@@ -1172,7 +1208,9 @@ python llm_benchmark_suite.py
 python alpaca-puller.py pull qwen3.6-35b-a3b:q4_k_m
 python alpaca-puller.py pull username/repo.gguf --source huggingface
 python alpaca-puller.py pull model --no-resume   # fresh download
-python alpaca-puller.py reindex   # rebuild router symlinks
+python alpaca-puller.py import /models/partials/model.gguf --name model:q4_k_m --engine prism
+python alpaca-puller.py reindex   # rebuild main router symlinks
+python alpaca-puller.py reindex --engine prism   # rebuild Prism router symlinks only
 python alpaca-puller.py remove model_name
 ```
 

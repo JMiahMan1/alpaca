@@ -1653,12 +1653,16 @@ async def test_admin_slots_direct_child_query():
         "data": [{"id": "test-model", "status": {"value": "loaded", "args": ["--port", "37825", "-m", "test.gguf"]}}]
     }
 
-    # 2. Mock /slots response
+    # 2. Prism is optional: a stopped engine contributes no models.
+    mock_prism_models_resp = MagicMock()
+    mock_prism_models_resp.status_code = 503
+
+    # 3. Mock /slots response
     mock_slots_resp = MagicMock()
     mock_slots_resp.status_code = 200
     mock_slots_resp.json.return_value = [{"id": 0, "is_processing": True, "n_ctx": 4096, "prompt": [1, 2]}]
 
-    mock_get = AsyncMock(side_effect=[mock_models_resp, mock_slots_resp])
+    mock_get = AsyncMock(side_effect=[mock_models_resp, mock_prism_models_resp, mock_slots_resp])
 
     # Apply patches directly on alpaca_proxy
     original_client = alpaca_proxy.client_httpx
