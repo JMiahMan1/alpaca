@@ -114,32 +114,40 @@ def test_profile_default_is_read_from_the_models_own_engine(routers):
     assert payload["chat_template_kwargs"]["reasoning_effort"] == "high"
 
 
-def test_inkling_without_profile_key_keeps_its_low_effort(routers):
-    payload = {"model": "inkling-2-mini--iq3core-q4outer"}
+def test_thinking_off_effort_profile_keeps_thinking(routers):
+    main, _ = routers
+    write_profile(main, "demo--latest", {"thinking-off-effort": 0.2})
+
+    payload = {"model": "demo--latest"}
     alpaca_proxy.apply_thinking_override(
-        payload, {"model": "inkling-2-mini:iq3core-q4outer", "think": False}
+        payload, {"model": "demo:latest", "think": False}
     )
     assert payload["thinking"] is True
-    assert payload["chat_template_kwargs"]["reasoning_effort"] == alpaca_proxy.INKLING_LOW_REASONING_EFFORT
+    assert payload["chat_template_kwargs"]["reasoning_effort"] == 0.2
     assert "enable_thinking" not in payload["chat_template_kwargs"]
 
 
-def test_inkling_profile_effort_replaces_the_low_effort(routers):
+def test_thinking_off_effort_profile_reasoning_effort_and_caller_win(routers):
     main, _ = routers
-    write_profile(main, "inkling-2-mini--iq3core-q4outer", {"reasoning-effort": 0.7})
+    # The profile's reasoning-effort default replaces the thinking-off-effort
+    # fallback, and an explicit caller effort wins over both.
+    write_profile(
+        main,
+        "demo--latest",
+        {"thinking-off-effort": 0.2, "reasoning-effort": 0.7},
+    )
 
-    payload = {"model": "inkling-2-mini--iq3core-q4outer"}
+    payload = {"model": "demo--latest"}
     alpaca_proxy.apply_thinking_override(
-        payload, {"model": "inkling-2-mini:iq3core-q4outer", "think": False}
+        payload, {"model": "demo:latest", "think": False}
     )
     assert payload["thinking"] is True
     assert payload["chat_template_kwargs"]["reasoning_effort"] == 0.7
 
-    # An explicit caller effort still beats the profile default here.
-    payload = {"model": "inkling-2-mini--iq3core-q4outer"}
+    payload = {"model": "demo--latest"}
     alpaca_proxy.apply_thinking_override(
         payload,
-        {"model": "inkling-2-mini:iq3core-q4outer", "think": False, "reasoning_effort": "medium"},
+        {"model": "demo:latest", "think": False, "reasoning_effort": "medium"},
     )
     assert payload["chat_template_kwargs"]["reasoning_effort"] == "medium"
 

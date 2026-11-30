@@ -6241,10 +6241,12 @@ LLAMA_PRESET_KEYS = frozenset(
         "spec-draft-n-min",
         "spec-draft-p-split",
         "spec-draft-p-min",
-        # Reasoning. reasoning-effort and reasoning-effort-levels are
-        # deliberately NOT here: they are harness-only profile values the proxy
-        # uses to choose chat_template_kwargs.reasoning_effort, not preset
-        # llama-server flags. split_preset_settings keeps them in the overlay.
+        # Reasoning. reasoning-effort, reasoning-effort-levels and
+        # thinking-off-effort are deliberately NOT here: they are harness-only
+        # profile values the proxy uses to choose
+        # chat_template_kwargs.reasoning_effort / keep thinking on for
+        # think=False, not preset llama-server flags. split_preset_settings
+        # keeps them in the overlay.
         "reasoning",
         "reasoning-format",
         "reasoning-budget",

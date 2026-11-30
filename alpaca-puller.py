@@ -498,10 +498,13 @@ _HARNESS_ONLY_PROFILE_KEYS = frozenset(
         "think",
         # The proxy reads these per-model values from the profile and maps the
         # effort onto the template's named levels before injecting it as
-        # chat_template_kwargs.reasoning_effort; llama-server's preset parser
-        # would reject either key and crash-loop.
+        # chat_template_kwargs.reasoning_effort. ``thinking-off-effort`` keeps
+        # thinking on at a reduced effort when think=False would leak reasoning
+        # into content. llama-server's preset parser would reject these keys
+        # and crash-loop.
         "reasoning-effort",
         "reasoning-effort-levels",
+        "thinking-off-effort",
         "reasoning-mode",
         "model_family",
         "extra_args",
@@ -1902,7 +1905,7 @@ def build_parser():
 
     import_parser = subparsers.add_parser("import", help="Import a GGUF file already on this machine.")
     import_parser.add_argument("path", help="Path to the .gguf file (same filesystem as the models directory).")
-    import_parser.add_argument("--name", required=True, help="Local model name, for example inkling-2-mini:mix.")
+    import_parser.add_argument("--name", required=True, help="Local model name, for example my-model:mix.")
     import_parser.add_argument("--keep-source", action="store_true", help="Copy instead of moving the file.")
     import_parser.add_argument("--download-only", action="store_true",
                                help="Store blob + manifest only; register later with a reindex.")
