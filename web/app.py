@@ -770,7 +770,9 @@ def run_general_in_thread(
     loop.close()
 
 
-def run_shared_llm_in_thread(models, use_proxy, run_cancel_event, callback, task_ids=None, custom_keys=None):
+def run_shared_llm_in_thread(
+    models, use_proxy, run_cancel_event, callback, task_ids=None, custom_keys=None, repeats: int = 1
+):
     global active_run
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
@@ -784,6 +786,7 @@ def run_shared_llm_in_thread(models, use_proxy, run_cancel_event, callback, task
                 cancel_event=run_cancel_event,
                 task_ids=task_ids,
                 custom_keys=custom_keys,
+                repeats=repeats,
             )
         except Exception as e:
             print(f"Error in SharedLLM execution: {e}")
@@ -4954,6 +4957,7 @@ def start_shared_llm_benchmark():
     use_proxy = data.get("use_proxy", True)
     test_ids = data.get("test_ids") or None  # None means run all
     custom_keys = data.get("custom_keys") or None
+    repeats = data.get("repeats") or 1
 
     if not models:
         return jsonify({"error": "No models specified"}), 400
@@ -4974,7 +4978,7 @@ def start_shared_llm_benchmark():
 
         benchmark_thread = threading.Thread(
             target=run_shared_llm_in_thread,
-            args=(models, use_proxy, cancel_event, callback, test_ids, custom_keys),
+            args=(models, use_proxy, cancel_event, callback, test_ids, custom_keys, repeats),
             daemon=True,
         )
         benchmark_thread.start()

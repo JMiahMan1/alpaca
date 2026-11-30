@@ -60,11 +60,12 @@ _STREAM_TIMEOUT = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0)
 DEFAULT_THINKING_HEADROOM = 1024
 
 
-async def _read_chat_stream(resp: httpx.Response, watchdog: Any = None) -> dict:
+async def _read_chat_stream(resp: httpx.Response, watchdog: Any = None, on_token: Any = None) -> dict:
     """Accumulate an Ollama-style NDJSON /api/chat stream into text + final metrics."""
     parts: list[str] = []
     think_parts: list[str] = []
     final: dict[str, Any] = {}
+    fired = False
     async for line in resp.aiter_lines():
         if watchdog is not None:
             try:
@@ -83,6 +84,9 @@ async def _read_chat_stream(resp: httpx.Response, watchdog: Any = None) -> dict:
         msg = obj.get("message") or {}
         chunk = msg.get("content") or ""
         if chunk:
+            if on_token is not None and not fired:
+                fired = True
+                on_token()
             parts.append(chunk)
         think_chunk = msg.get("thinking") or ""
         if think_chunk:
@@ -100,11 +104,12 @@ async def _read_chat_stream(resp: httpx.Response, watchdog: Any = None) -> dict:
     }
 
 
-async def _read_generate_stream(resp: httpx.Response, watchdog: Any = None) -> dict:
+async def _read_generate_stream(resp: httpx.Response, watchdog: Any = None, on_token: Any = None) -> dict:
     """Accumulate an Ollama-style NDJSON /api/generate stream into text + final metrics."""
     parts: list[str] = []
     think_parts: list[str] = []
     final: dict[str, Any] = {}
+    fired = False
     async for line in resp.aiter_lines():
         if watchdog is not None:
             try:
@@ -122,6 +127,9 @@ async def _read_generate_stream(resp: httpx.Response, watchdog: Any = None) -> d
             continue
         chunk = obj.get("response") or ""
         if chunk:
+            if on_token is not None and not fired:
+                fired = True
+                on_token()
             parts.append(chunk)
         think_chunk = obj.get("thinking") or ""
         if think_chunk:
@@ -633,6 +641,25 @@ def _gauntlet_traceback_fixture() -> dict[str, Any]:
         "error_file": "config_loader.py",
         "error_line": error_line,
     }
+
+
+_DAILY_DOT_GAME_HTML = (
+    "<!doctype html>\n<html>\n<head>\n"
+    '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+    "  <title>Click the Dot</title>\n</head>\n<body>\n"
+    '  <h1 id="score">Score: 0</h1>\n'
+    '  <div id="dot">.</div>\n'
+    '  <button id="restart" onclick="restart()">Restart</button>\n'
+    "  <script>\n"
+    "    var score = 0;\n"
+    '    function render() { document.getElementById("score").textContent = "Score: " + score; }\n'
+    "    function bump() { score = score + 1; render(); }\n"
+    "    function restart() { render(); }\n"
+    '    var el = document.getElementById("dot");\n'
+    '    el.addEventListener("click", function () { bump(); });\n'
+    '    el.addEventListener("touchstart", function (e) { e.preventDefault(); bump(); });\n'
+    "  </script>\n</body>\n</html>\n"
+)
 
 
 class SharedLLMModelBenchmark:
@@ -1324,6 +1351,229 @@ class SharedLLMModelBenchmark:
             "is_complete": is_complete,
         }
 
+    def grade_trivia_write(self, response_text: str, task: dict) -> dict:
+        """Grade a kid-friendly trivia question set against a supplied fact sheet.
+
+        The answer must be JSON: a list of ``question_count`` questions (default 5),
+        each with ``question`` (str), ``answers`` (list of acceptable answers),
+        ``hint`` (str) and ``difficulty`` (1-3). Every answer must come from the
+        task's ``fact_sheet``, the difficulty spread must cover the task's
+        ``difficulties`` (default 1-3), and a hint may not contain its own answer.
+        """
+        cleaned = self.clean_json_block(response_text or "")
+        parsed: Any = None
+        valid_json = True
+        payload_error: str | None = None
+        try:
+            parsed = json.loads(cleaned)
+        except Exception as exc:  # report, never raise on model output
+            valid_json = False
+            payload_error = str(exc)
+        question_count = int(task.get("question_count") or 5)
+        difficulties = {int(d) for d in (task.get("difficulties") or [1, 2, 3])}
+        fact_sheet = [str(f) for f in (task.get("fact_sheet") or [])]
+
+        questions_ok = bool(valid_json and isinstance(parsed, list) and len(parsed) == question_count)
+        spread: set[int] = set()
+        if questions_ok:
+            for item in parsed or []:
+                if not isinstance(item, dict):
+                    questions_ok = False
+                    break
+                question = str(item.get("question") or "")
+                answers = [str(a) for a in (item.get("answers") or []) if str(a).strip()]
+                hint = str(item.get("hint") or "")
+                try:
+                    difficulty = int(item.get("difficulty") or 0)
+                except (TypeError, ValueError):
+                    difficulty = 0
+                spread.add(difficulty)
+                if not question or not answers or difficulty < 1 or difficulty > 3:
+                    questions_ok = False
+                    break
+                if any(answer.strip().lower() in hint.strip().lower() for answer in answers if answer.strip()):
+                    questions_ok = False
+                    break
+                if not any(
+                    answer.strip().lower() in fact.strip().lower()
+                    for answer in answers
+                    for fact in fact_sheet
+                    if answer.strip() and fact.strip()
+                ):
+                    questions_ok = False
+                    break
+            if not difficulties <= spread:
+                questions_ok = False
+
+        return {
+            "valid_json": valid_json,
+            "question_count_ok": bool(valid_json and isinstance(parsed, list) and len(parsed) == question_count),
+            "questions_ok": questions_ok,
+            "difficulty_spread_ok": bool(questions_ok and difficulties <= spread),
+            "answers_in_fact_sheet_ok": bool(questions_ok),
+            "hints_clean_ok": bool(questions_ok),
+            "error": payload_error,
+            "is_complete": bool(
+                valid_json and isinstance(parsed, list) and len(parsed) == question_count and questions_ok
+            ),
+        }
+
+    def grade_bible_trivia(self, response_text: str, task: dict) -> dict:
+        """Grade scripture trivia questions against a supplied public-domain passage.
+
+        The answer must be a JSON array of ``question_count`` questions (default 3),
+        each with ``question``, ``answers`` (1-4 acceptable answers) and a
+        ``reference`` naming the verse it comes from (for example ``"John 1:4"``).
+        Every answer must be stated in the verse it cites, every reference must be
+        a real verse in the task's ``passage``, and no two questions may cite the
+        same verse.
+        """
+        cleaned = self.clean_json_block(response_text or "")
+        parsed: Any = None
+        valid_json = True
+        payload_error: str | None = None
+        try:
+            parsed = json.loads(cleaned)
+        except Exception as exc:  # report, never raise on model output
+            valid_json = False
+            payload_error = str(exc)
+        question_count = int(task.get("question_count") or 3)
+        passage = task.get("passage") or {}
+        verse_texts = {str(verse): _normalize_scripture(text) for verse, text in passage.items()}
+
+        question_count_ok = bool(valid_json and isinstance(parsed, list) and len(parsed) == question_count)
+        questions_ok = question_count_ok
+        answers_in_verse_ok = question_count_ok
+        references_ok = question_count_ok
+        references: list[str] = []
+        if question_count_ok:
+            for item in parsed or []:
+                if not isinstance(item, dict):
+                    questions_ok = False
+                    break
+                question = str(item.get("question") or "").strip()
+                answers = [str(a).strip() for a in (item.get("answers") or []) if str(a).strip()]
+                reference = str(item.get("reference") or "").strip()
+                if not question or not answers or not reference:
+                    questions_ok = False
+                    break
+                verse_match = re.search(r"(\d+)\s*$", reference)
+                verse_number = verse_match.group(1) if verse_match else ""
+                verse_text = verse_texts.get(verse_number)
+                if verse_text is None:
+                    references_ok = False
+                    break
+                references.append(verse_number)
+                if not all(answer.lower() in verse_text.lower() for answer in answers):
+                    answers_in_verse_ok = False
+                    break
+
+        distinct_ok = bool(references) and len(references) == len(set(references))
+        return {
+            "valid_json": valid_json,
+            "question_count_ok": question_count_ok,
+            "questions_ok": questions_ok,
+            "answers_in_verse_ok": answers_in_verse_ok,
+            "references_ok": references_ok,
+            "references": references,
+            "distinct_references_ok": distinct_ok,
+            "error": payload_error,
+            "is_complete": bool(
+                question_count_ok
+                and questions_ok
+                and answers_in_verse_ok
+                and references_ok
+                and distinct_ok
+            ),
+        }
+
+    def grade_code_edit(self, response_text: str, task: dict) -> dict:
+        """Grade a single ``<<<SEARCH/===/>>>REPLACE`` code edit by static checks.
+
+        Unlike the selffix-style ``search_replace_patch`` scorer this is text-only:
+        the patched result is inspected for the expected/forbidden strings and the
+        task's ``keep_markers`` (e.g. mobile-basics markers that must survive a fix)
+        without parsing or executing it.
+        """
+        text = response_text or ""
+        original = task.get("original_code") or ""
+        matches = _SEARCH_REPLACE_BLOCK.findall(text)
+        block_found = len(matches) == 1
+        search_text, replace_text = matches[0] if block_found else ("", "")
+        search_nonempty = bool(search_text.strip())
+        occurrences = original.count(search_text) if search_nonempty else 0
+        search_in_original = search_nonempty and occurrences == 1
+        patched = original.replace(search_text, replace_text, 1) if search_in_original else ""
+        expected = task.get("expected_in_patched") or []
+        expected_patterns = task.get("expected_patterns_in_patched") or []
+        forbidden = task.get("forbidden_in_patched") or []
+        keep_markers = task.get("keep_markers") or []
+        expected_ok = all(s in patched for s in expected) if expected else None
+        expected_patterns_ok = (
+            all(re.search(pattern, patched) is not None for pattern in expected_patterns)
+            if expected_patterns
+            else None
+        )
+        forbidden_ok = not any(s in patched for s in forbidden) if forbidden else None
+        keep_ok = all(m in patched for m in keep_markers) if keep_markers else None
+        checks_ok = bool(block_found and search_in_original)
+        if checks_ok and expected:
+            checks_ok = checks_ok and expected_ok is True
+        if checks_ok and expected_patterns:
+            checks_ok = checks_ok and expected_patterns_ok is True
+        if checks_ok and forbidden:
+            checks_ok = checks_ok and forbidden_ok is not False
+        if checks_ok and keep_markers:
+            checks_ok = checks_ok and keep_ok is not False
+        is_complete = checks_ok
+        return {
+            "block_found": block_found,
+            "patch_blocks": len(matches),
+            "search_nonempty": search_nonempty,
+            "search_in_original": search_in_original,
+            "expected_match": expected_ok,
+            "expected_patterns_match": expected_patterns_ok,
+            "forbidden_absent": forbidden_ok,
+            "keep_markers_ok": keep_ok,
+            "is_complete": is_complete,
+        }
+
+    @staticmethod
+    def _normalize_answer(value: Any) -> str:
+        """Lowercase, strip and collapse whitespace so verdicts are forgiving of case/padding."""
+        text = re.sub(r"\s+", " ", str(value or "").strip().lower())
+        return text.strip(".,!?;:()\"'`")
+
+    def grade_answer_judge(self, response_text: str, task: dict) -> dict:
+        """Grade a player-answer roster: return the expected per-answer verdicts.
+
+        The task carries the question, the accepted answers (canonical plus
+        acceptable variants) and the ordered player answers under evaluation.
+        Each player answer's verdict is derived deterministically from the
+        accepted set; the model must reply with exactly that verdict list.
+        """
+        accepted = [self._normalize_answer(a) for a in (task.get("accepted_answers") or [])]
+        accepted = [a for a in accepted if a]
+        expected_verdicts: list[bool] = []
+        for answer in task.get("player_answers") or []:
+            normalized = self._normalize_answer(answer)
+            expected_verdicts.append(any(normalized == a for a in accepted) if accepted else False)
+
+        json_val = self.validate_json_payload(response_text, required_keys=["verdicts"])
+        parsed_raw = json_val.get("parsed")
+        parsed = parsed_raw if isinstance(parsed_raw, dict) else {}
+        raw_verdicts = parsed.get("verdicts")
+        actual_verdicts = [bool(v) for v in raw_verdicts] if isinstance(raw_verdicts, list) else None
+        verdicts_ok = actual_verdicts is not None and actual_verdicts == expected_verdicts
+        passed = bool(json_val.get("valid_json") and json_val.get("has_required_keys") and verdicts_ok)
+        return {
+            "question": str(task.get("question") or ""),
+            "player_count": len(expected_verdicts),
+            "verdicts": actual_verdicts,
+            "expected_verdicts": expected_verdicts,
+            "is_complete": passed,
+        }
+
     def grade_search_replace_patch(self, response_text: str, task: dict) -> dict:
         """Grade a surgical ``<<<SEARCH/===/>>>REPLACE`` patch.
 
@@ -1982,6 +2232,17 @@ class SharedLLMModelBenchmark:
             "thermal_aborted": True,
         }
 
+    @staticmethod
+    def _messages_to_prompt(messages: list[dict[str, Any]]) -> str:
+        """Flatten a chat history for the direct /api/generate transport."""
+        labels = {"system": "System", "assistant": "Assistant", "user": "User"}
+        parts = []
+        for message in messages:
+            role = str(message.get("role") or "user").lower()
+            label = labels.get(role, role.title() or "User")
+            parts.append(f"{label}: {message.get('content') or ''}")
+        return "\n\n".join(parts)
+
     async def query_model(
         self,
         model: str,
@@ -1995,6 +2256,7 @@ class SharedLLMModelBenchmark:
         thinking_override: bool | None = None,
         allow_continuation: bool = True,
         max_retries: int = 4,
+        messages: list[dict[str, Any]] | None = None,
     ) -> dict:
         """Execute request against online provider, local proxy, or direct llama-server."""
         # 1. Route to Online Provider if model is an online identifier
@@ -2004,6 +2266,11 @@ class SharedLLMModelBenchmark:
                 thinking_override = False
                 allow_continuation = False
                 max_retries = min(max_retries, 1)
+            if messages:
+                for message in reversed(messages):
+                    if str(message.get("role") or "").startswith("user"):
+                        prompt = str(message.get("content") or prompt)
+                        break
             return await online_model_provider.query_online_model(
                 model_identifier=model,
                 prompt=prompt,
@@ -2024,7 +2291,8 @@ class SharedLLMModelBenchmark:
         # generation budget so prompt + generation fit. Without this,
         # llama-server silently truncates (`n_tokens = N, truncated = 1`) and
         # the benchmark records empty responses on small-context hosts.
-        messages = [{"role": "user", "content": prompt}]
+        if messages is None:
+            messages = [{"role": "user", "content": prompt}]
         try:
             ctx = await context_awareness.resolve_context_window(
                 model, self.PROXY_SERVER_URLS, self._ctx_cache, "shared-llm/benchmark"
@@ -2073,11 +2341,12 @@ class SharedLLMModelBenchmark:
         for base_url in urls:
             try:
                 start_t = time.time()
+                first_token_at: list[float | None] = [None]
                 async with httpx.AsyncClient(timeout=_STREAM_TIMEOUT) as client:
                     if use_proxy:
                         payload = {
                             "model": model,
-                            "messages": [{"role": "user", "content": prompt}],
+                            "messages": messages,
                             "stream": True,
                             "think": thinking,
                             "options": {
@@ -2094,7 +2363,11 @@ class SharedLLMModelBenchmark:
                                 body = (await resp.aread()).decode("utf-8", "replace")
                                 last_error = f"HTTP {resp.status_code}: {body[:300]}"
                                 continue
-                            data = await _read_chat_stream(resp, watchdog=watchdog)
+                            data = await _read_chat_stream(
+                                resp,
+                                watchdog=watchdog,
+                                on_token=lambda fired_at=first_token_at: fired_at.__setitem__(0, time.time()),
+                            )
                         latency = time.time() - start_t
                         content = self.strip_thinking(data["content"])
                         eval_cnt = data["eval_count"]
@@ -2102,10 +2375,12 @@ class SharedLLMModelBenchmark:
                         if data.get("thermal_abort"):
                             return self._thermal_abort_result(watchdog, latency, content, eval_cnt)
 
+                        ttft_ms = round((first_token_at[0] - start_t) * 1000) if first_token_at[0] is not None else None
+
                         if eval_cnt >= effective_max_tokens:
                             try:
                                 phase2_messages = [
-                                    {"role": "user", "content": prompt},
+                                    *messages,
                                     {"role": "assistant", "content": content},
                                     {
                                         "role": "user",
@@ -2154,12 +2429,14 @@ class SharedLLMModelBenchmark:
                             "response": content,
                             "tokens_generated": eval_cnt,
                             "error": None,
+                            "ttft_ms": ttft_ms,
                             **self._watchdog_stats(watchdog),
                         }
                     else:
+                        direct_prompt = self._messages_to_prompt(messages)
                         payload = {
                             "model": model,
-                            "prompt": prompt,
+                            "prompt": direct_prompt,
                             "stream": True,
                             "think": thinking,
                             "options": {
@@ -2175,7 +2452,11 @@ class SharedLLMModelBenchmark:
                                 body = (await resp.aread()).decode("utf-8", "replace")
                                 last_error = f"HTTP {resp.status_code}: {body[:300]}"
                                 continue
-                            data = await _read_generate_stream(resp, watchdog=watchdog)
+                            data = await _read_generate_stream(
+                                resp,
+                                watchdog=watchdog,
+                                on_token=lambda fired_at=first_token_at: fired_at.__setitem__(0, time.time()),
+                            )
                         latency = time.time() - start_t
                         content = self.strip_thinking(data["content"])
                         eval_cnt = data["eval_count"]
@@ -2183,10 +2464,12 @@ class SharedLLMModelBenchmark:
                         if data.get("thermal_abort"):
                             return self._thermal_abort_result(watchdog, latency, content, eval_cnt)
 
+                        ttft_ms = round((first_token_at[0] - start_t) * 1000) if first_token_at[0] is not None else None
+
                         if eval_cnt >= effective_max_tokens:
                             try:
                                 new_prompt = (
-                                    f"{prompt}\n{content}\n"
+                                    f"{direct_prompt}\n{content}\n"
                                     f"[System: You are halfway through your token budget. Please come up with an answer quickly.]"
                                 )
                                 phase2_max_tokens = context_awareness.turn_budget(
@@ -2225,6 +2508,7 @@ class SharedLLMModelBenchmark:
                             "response": content,
                             "tokens_generated": eval_cnt,
                             "error": None,
+                            "ttft_ms": ttft_ms,
                             **self._watchdog_stats(watchdog),
                         }
             except Exception as e:
@@ -3646,6 +3930,395 @@ asyncio.run(_case())''',
                     ["blue planter", "the planter"],
                 ],
             },
+            # --- Jarvis Daily: the everyday household tasks Jarvis actually does ---
+            {
+                "id": "daily_games_trivia_write",
+                "category": "Jarvis Daily",
+                "label": "Family Games: trivia write (5 questions)",
+                "prompt": (
+                    "You are the family trivia writer for game night. Invent five kid-friendly trivia "
+                    "questions about the natural world and answer with a JSON array of exactly 5 "
+                    "question objects. Each object has a \"question\", \"answers\" (2-4 acceptable "
+                    "answers), \"hint\" and \"difficulty\" (1 easy, 2 medium, 3 hard). Every answer must "
+                    "come from the fact sheet; the difficulty spread must cover easy through hard; a "
+                    "hint may not contain its own answer.\n\nFact sheet:\n"
+                    "- A giraffe's neck can grow over six feet long.\n"
+                    "- Honey never spoils when it is sealed.\n"
+                    "- An octopus has three hearts.\n"
+                    "- The Eiffel Tower can stand 15 (fifteen) centimeters taller in summer heat.\n"
+                    "- A strawberry is not a berry, but a banana is."
+                ),
+                "max_tokens": 800,
+                "task_type": "trivia_write",
+                "question_count": 5,
+                "difficulties": [1, 2, 3],
+                "fact_sheet": [
+                    "A giraffe's neck can grow over six feet long.",
+                    "Honey never spoils when it is sealed.",
+                    "An octopus has three hearts.",
+                    "The Eiffel Tower can stand 15 (fifteen) centimeters taller in summer heat.",
+                    "A strawberry is not a berry, but a banana is.",
+                ],
+            },
+            {
+                "id": "daily_games_bible_trivia",
+                "category": "Jarvis Daily",
+                "label": "Family Games: Bible trivia (3 questions)",
+                "prompt": (
+                    "You are the family quiz master. From the passage below, write three kid-friendly "
+                    "trivia questions a family could quiz about. Answer ONLY with a JSON array of "
+                    "exactly 3 objects, each with a \"question\", an \"answers\" list of 1-4 acceptable "
+                    "answers, and a \"reference\" naming the verse (for example \"John 1:4\"). Every "
+                    "answer must be stated plainly in the verse you cite, and the three references "
+                    "must be three different verses.\n\n"
+                    + "\n".join(f"John 1:{verse}: {text}" for verse, text in _GAUNTLET_JOHN_1_12.items())
+                ),
+                "max_tokens": 600,
+                "task_type": "bible_trivia",
+                "question_count": 3,
+                "passage": _GAUNTLET_JOHN_1_12,
+            },
+            {
+                "id": "daily_games_answer_judge",
+                "category": "Jarvis Daily",
+                "label": "Family Games: answer judge (8 player answers)",
+                "prompt": (
+                    "You are the family quiz judge. The question was: \"Which sea animal has three "
+                    "hearts?\" The accepted answers are: octopus, octopuses, octopi, and the common "
+                    "misspelling octopuss. Eight players answered, in this order:\n"
+                    "1. octopus\n2. Octopuses\n3. octopi\n4. octopuss\n5. squid\n6. octagon\n7. three\n8. 8\n\n"
+                    "Accept a misspelling, a plural, or any listed variant; reject a wrong animal, a "
+                    "near-miss word, or a number. Return the verdict for each answer, in order, as "
+                    'JSON: {"verdicts": [true, false, ...]}.'
+                ),
+                "max_tokens": 300,
+                "task_type": "answer_judge",
+                "question": "Which sea animal has three hearts?",
+                "accepted_answers": ["octopus", "octopuses", "octopi", "octopuss"],
+                "player_answers": ["octopus", "Octopuses", "octopi", "octopuss", "squid", "octagon", "three", "8"],
+            },
+            {
+                "id": "daily_games_logic_checkers",
+                "category": "Jarvis Daily",
+                "label": "Family Games: checkers legal moves",
+                "prompt": (
+                    "You are writing the rules engine for a checkers game. Implement "
+                    "`legal_moves(board)` where `board` is a dict mapping \"row,col\" (0-based, row 0 "
+                    "at the top) to a piece letter: \"r\" red man, \"R\" red king, \"b\" black man, "
+                    "\"B\" black king. Red is the side to move, so return only red's legal moves; "
+                    "black pieces are targets and obstacles and never move. Red men move up the board "
+                    "(row decreases); kings move diagonally in any direction. A man captures by "
+                    "jumping an adjacent enemy piece to the empty square immediately beyond it; a "
+                    "king may capture in any diagonal direction. If any capture exists, only captures "
+                    "are legal. Return every legal move as a tuple `((r, c), (r2, c2))`, sorted, with "
+                    "one jump per move (no chained jumps). Answer with one fenced code block holding "
+                    "the function only, no imports."
+                ),
+                "max_tokens": 1200,
+                "task_type": "functional_code",
+                "allowed_imports": [],
+                "test_cases": [
+                    [
+                        "mandatory_capture_lands_beyond",
+                        'assert legal_moves({"3,2": "r", "2,1": "b"}) == [((3, 2), (1, 0))]',
+                    ],
+                    [
+                        "king_captures_downward",
+                        'assert legal_moves({"3,3": "R", "4,4": "b"}) == [((3, 3), (5, 5))]',
+                    ],
+                    [
+                        "quiet_moves_sorted",
+                        'assert legal_moves({"5,3": "r"}) == [((5, 3), (4, 2)), ((5, 3), (4, 4))]',
+                    ],
+                    [
+                        "capture_beats_quiet_move",
+                        'assert legal_moves({"3,2": "r", "2,1": "b", "5,5": "r"}) == [((3, 2), (1, 0))]',
+                    ],
+                    [
+                        "man_at_back_rank_has_no_move",
+                        'assert legal_moves({"0,0": "r"}) == []',
+                    ],
+                    [
+                        "king_captures_forward",
+                        'assert legal_moves({"3,3": "R", "2,2": "b"}) == [((3, 3), (1, 1))]',
+                    ],
+                ],
+            },
+            {
+                "id": "daily_games_room_reducer",
+                "category": "Jarvis Daily",
+                "label": "Family Games: party room reducer",
+                "prompt": (
+                    "You are implementing the state machine behind a family party game room. "
+                    "Implement `reduce(state, event)`, which returns a NEW state dict and never "
+                    "mutates the input. The state has: \"round\" (int), \"players\" (dict), "
+                    "\"answers\" (dict player_id -> answer), \"scores\" (dict player_id -> int), "
+                    "\"accepted\" (list of acceptable answers for the current question), "
+                    "\"previous_accepted\" (list for the previous question), \"question_started_at\" "
+                    "(float), \"late_window_s\" (float, default 20), and \"round_complete\" "
+                    "(None or a string). Events:\n"
+                    "- {\"type\": \"join\", \"player_id\": id}: add players[id] = {\"player_id\": id} "
+                    "unless it already exists.\n"
+                    "- {\"type\": \"answer\", \"player_id\": id, \"answer\": text, \"at\": t}: if the "
+                    "player already answered, ignore it. If the answer matches previous_accepted but "
+                    "not accepted, and t - question_started_at < late_window_s, ignore it as a late "
+                    "answer. Otherwise record answers[id] = text.\n"
+                    "- {\"type\": \"score\", \"player_id\": id, \"points\": n}: add n to scores[id].\n"
+                    "- {\"type\": \"next_round\", \"at\": t}: increment round, clear answers, set "
+                    "question_started_at = t, and set round_complete = None.\n"
+                    "- {\"type\": \"timeout\"}: set round_complete = \"timeout\".\n"
+                    "Answer matching ignores case, spaces, and the characters . , ! ?. Answer with one "
+                    "fenced code block holding the function only, no imports."
+                ),
+                "max_tokens": 900,
+                "task_type": "functional_code",
+                "allowed_imports": [],
+                "test_cases": [
+                    [
+                        "join_records_player_without_mutating",
+                        '''state = {"round": 1, "players": {}, "answers": {}, "scores": {},
+         "accepted": [], "previous_accepted": [], "question_started_at": 0.0,
+         "late_window_s": 20, "round_complete": None}
+new = reduce(state, {"type": "join", "player_id": "p1"})
+assert new["players"]["p1"] == {"player_id": "p1"}
+assert state["players"] == {}''',
+                    ],
+                    [
+                        "answer_records_text",
+                        '''state = {"round": 1, "players": {}, "answers": {}, "scores": {},
+         "accepted": ["oats"], "previous_accepted": [], "question_started_at": 100.0,
+         "late_window_s": 20, "round_complete": None}
+new = reduce(state, {"type": "answer", "player_id": "p1", "answer": "buy oats", "at": 101})
+assert new["answers"]["p1"] == "buy oats"
+assert state["answers"] == {}''',
+                    ],
+                    [
+                        "score_adds_points",
+                        '''state = {"round": 1, "players": {}, "answers": {}, "scores": {},
+         "accepted": [], "previous_accepted": [], "question_started_at": 0.0,
+         "late_window_s": 20, "round_complete": None}
+new = reduce(state, {"type": "score", "player_id": "p1", "points": 100})
+assert new["scores"]["p1"] == 100''',
+                    ],
+                    [
+                        "next_round_resets_answers",
+                        '''state = {"round": 1, "players": {}, "answers": {"p1": "x"}, "scores": {},
+         "accepted": [], "previous_accepted": [], "question_started_at": 100.0,
+         "late_window_s": 20, "round_complete": "correct"}
+new = reduce(state, {"type": "next_round", "at": 200})
+assert new["round"] == 2
+assert new["answers"] == {}
+assert new["round_complete"] is None
+assert new["question_started_at"] == 200''',
+                    ],
+                    [
+                        "timeout_sets_round_complete",
+                        '''state = {"round": 1, "players": {}, "answers": {}, "scores": {},
+         "accepted": [], "previous_accepted": [], "question_started_at": 0.0,
+         "late_window_s": 20, "round_complete": None}
+new = reduce(state, {"type": "timeout"})
+assert new["round_complete"] == "timeout"''',
+                    ],
+                    [
+                        "late_answer_within_window_ignored",
+                        '''state = {"round": 2, "players": {}, "answers": {}, "scores": {},
+         "accepted": ["cat"], "previous_accepted": ["dog"], "question_started_at": 100.0,
+         "late_window_s": 20, "round_complete": None}
+new = reduce(state, {"type": "answer", "player_id": "p1", "answer": "Dog!", "at": 115})
+assert new["answers"] == {}''',
+                    ],
+                    [
+                        "late_answer_after_window_recorded",
+                        '''state = {"round": 2, "players": {}, "answers": {}, "scores": {},
+         "accepted": ["cat"], "previous_accepted": ["dog"], "question_started_at": 100.0,
+         "late_window_s": 20, "round_complete": None}
+new = reduce(state, {"type": "answer", "player_id": "p1", "answer": "Dog!", "at": 130})
+assert new["answers"]["p1"] == "Dog!"''',
+                    ],
+                ],
+            },
+            {
+                "id": "daily_games_html_fix",
+                "category": "Jarvis Daily",
+                "label": "Family Games: arcade HTML bug fix",
+                "prompt": (
+                    "You are fixing a bug in a tiny single-file arcade game. The restart button keeps "
+                    "the previous score instead of resetting it. Return exactly one SEARCH/REPLACE "
+                    "block that resets the score on restart, keep the mobile basics (viewport meta, "
+                    "touch handlers), and change nothing else.\n\nOriginal game:\n"
+                    + _DAILY_DOT_GAME_HTML
+                ),
+                "max_tokens": 1200,
+                "task_type": "code_edit",
+                "original_code": _DAILY_DOT_GAME_HTML,
+                "expected_patterns_in_patched": [r"function\s+restart\s*\(\s*\)\s*\{\s*score\s*=\s*0\s*;"],
+                "forbidden_in_patched": ["location.reload", "innerHTML"],
+                "keep_markers": ["viewport", "touchstart"],
+            },
+            {
+                "id": "daily_games_host_line",
+                "category": "Jarvis Daily",
+                "label": "Family Games: TTS host line",
+                "prompt": (
+                    "The family game just ended: Ada won with 12 points; Sam came second with 9. "
+                    "Write the TTS host line announcing the winner and the score, kind to the loser, "
+                    "plain spoken English, no markdown, under 25 words."
+                ),
+                "max_tokens": 200,
+                "task_type": "voice_reply",
+                "min_words": 5,
+                "max_words": 25,
+                "max_sentences": 2,
+                "required_groups": [
+                    ["ada"],
+                    ["12"],
+                    ["sam"],
+                ],
+            },
+            {
+                "id": "daily_sermon_outline",
+                "category": "Jarvis Daily",
+                "label": "Sermon: three grounded points from a passage",
+                "prompt": (
+                    "Using ONLY the passage below, give a three-point sermon outline. Each point must "
+                    "cite a verse from this passage and quote a word-for-word substring of that same "
+                    "verse. Answer ONLY with a JSON object {\"points\": [{\"reference\": ..., "
+                    "\"quote\": ...}]} containing exactly three points and three different verses.\n\n"
+                    + "\n".join(f"John 1:{verse}: {text}" for verse, text in _GAUNTLET_JOHN_1_12.items())
+                ),
+                "max_tokens": 700,
+                "task_type": "scripture_grounded",
+                "point_count": 3,
+                "passage": _GAUNTLET_JOHN_1_12,
+            },
+            {
+                "id": "daily_write_calendar",
+                "category": "Jarvis Daily",
+                "label": "Daily: calendar write",
+                "prompt": (
+                    "Today is Monday, 30 November 2026, timezone America/Phoenix. The user wants a "
+                    "family movie night reminder at 19:00 tonight. Create the calendar event with a "
+                    "one-hour reminder. Answer with the tool call only."
+                ),
+                "max_tokens": 200,
+                "task_type": "tool_request",
+                "required_tool": "calendarrequest",
+                "required_args": ["event_title", "start"],
+                "expected_arg_values": {"event_title": ["movie night"]},
+                "exact_arg_values": {"start": "2026-11-30T19:00:00"},
+            },
+            {
+                "id": "daily_write_timer",
+                "category": "Jarvis Daily",
+                "label": "Daily: timer write",
+                "prompt": (
+                    "The user wants a kitchen timer. Set a cooking timer for 25 minutes from now. "
+                    "Answer with the tool call only."
+                ),
+                "max_tokens": 200,
+                "task_type": "tool_request",
+                "required_tool": "timerrequest",
+                "required_args": ["duration_s"],
+                "exact_arg_values": {"duration_s": 1500},
+            },
+            {
+                "id": "daily_write_note",
+                "category": "Jarvis Daily",
+                "label": "Daily: note write",
+                "prompt": (
+                    'The user says: "Remember that the garage door sensor is flaky." Append that to '
+                    'the garage note with id NOTE-9001. Answer with the tool call only.'
+                ),
+                "max_tokens": 200,
+                "task_type": "tool_request",
+                "required_tool": "noterequest",
+                "required_args": ["action", "note_id", "text"],
+                "expected_arg_values": {"action": ["append", "update"], "text": ["garage door sensor"]},
+                "exact_arg_values": {"note_id": "NOTE-9001"},
+            },
+            {
+                "id": "daily_voice_ttft",
+                "category": "Jarvis Daily",
+                "label": "Daily: spoken reply (ttft recorded)",
+                "prompt": (
+                    "You are a concise voice assistant. The user asked you to repeat two remembered "
+                    "facts: the offsite backup runs at 03:15 tonight, and the spare key is in the "
+                    "blue planter. Answer in one or two spoken sentences, plain text only, no "
+                    "markdown, no JSON."
+                ),
+                "max_tokens": 180,
+                "task_type": "voice_reply",
+                "min_words": 5,
+                "max_words": 25,
+                "max_sentences": 2,
+                "required_groups": [
+                    ["03:15"],
+                    ["planter"],
+                ],
+            },
+            {
+                "id": "daily_chat_memory_recall",
+                "category": "Jarvis Daily",
+                "label": "Daily: remembered fact recall",
+                "prompt": (
+                    'What time is the offsite backup tonight? Answer ONLY with JSON: '
+                    '{"backup_time": "<HH:MM>"}.'
+                ),
+                "max_tokens": 200,
+                "task_type": "decision_json",
+                "messages": [
+                    {"role": "user", "content": "Jarvis, remember that the offsite backup runs at 03:15 tonight."},
+                    {"role": "assistant", "content": "Noted: the offsite backup runs at 03:15 tonight."},
+                    {
+                        "role": "user",
+                        "content": (
+                            'What time is the offsite backup tonight? Answer ONLY with JSON: '
+                            '{"backup_time": "<HH:MM>"}.'
+                        ),
+                    },
+                ],
+                "expected_values": {"backup_time": "03:15"},
+            },
+            {
+                "id": "daily_chat_memory_correction",
+                "category": "Jarvis Daily",
+                "label": "Daily: remembered fact after correction",
+                "prompt": (
+                    'What is the kitchen light set to now? Answer ONLY with JSON: '
+                    '{"light_level": "<percent>"}.'
+                ),
+                "max_tokens": 200,
+                "task_type": "decision_json",
+                "messages": [
+                    {"role": "user", "content": "Set the kitchen light to 40 percent."},
+                    {"role": "assistant", "content": "Done: kitchen light at 40 percent."},
+                    {"role": "user", "content": "Actually set it to 55 percent."},
+                    {"role": "assistant", "content": "Done: kitchen light at 55 percent."},
+                    {
+                        "role": "user",
+                        "content": (
+                            'What is the kitchen light set to now? Answer ONLY with JSON: '
+                            '{"light_level": "<percent>"}.'
+                        ),
+                    },
+                ],
+                "expected_values": {"light_level": "55"},
+            },
+            {
+                "id": "daily_guardian_ocr",
+                "category": "Jarvis Daily",
+                "label": "Guardian: OCR a generated text image (TODO)",
+                "prompt": (
+                    "TODO: read the text in the attached image and return it exactly. This task is "
+                    "not runnable yet."
+                ),
+                "max_tokens": 200,
+                "task_type": "skipped_todo",
+                "skip_reason": (
+                    "The SharedLLM benchmark has no image transport, so Guardian's OCR path cannot be "
+                    "exercised here. Add an image-capable runner before enabling this task."
+                ),
+            },
         ]
 
     async def run_shared_llm_benchmarks(
@@ -3656,10 +4329,13 @@ asyncio.run(_case())''',
         cancel_event=None,
         task_ids: list[str] | None = None,
         custom_keys: dict[str, str] | None = None,
+        repeats: int = 1,
     ) -> dict:
         """Run tasks for FastPath, Tool Use, Code Gen, and Mission Planning validation.
 
         task_ids: optional list of task IDs to run. If None or empty, all tasks run.
+        repeats: how many times to re-run each task (default 1); every attempt is
+            kept in the per-model results and a pass rate is reported per test.
         """
         run_id = make_run_id("sharedllm")
         if models and all(online_model_provider.is_online_model(m) for m in models):
@@ -3690,7 +4366,14 @@ asyncio.run(_case())''',
         }
 
         all_tasks = self.get_all_tasks()
-        TASKS = [t for t in all_tasks if t["id"] in task_ids] if task_ids else all_tasks
+        selected_tasks = [t for t in all_tasks if t["id"] in task_ids] if task_ids else all_tasks
+        repeats = max(1, int(repeats or 1))
+        TASKS: list[dict] = []
+        for task in selected_tasks:
+            for attempt in range(repeats):
+                task_entry = dict(task)
+                task_entry["_attempt"] = attempt + 1
+                TASKS.append(task_entry)
 
         total_tests = len(models) * len(TASKS)
         if progress_callback:
@@ -3748,8 +4431,10 @@ asyncio.run(_case())''',
                 "run_id": run_id,
                 "provenance": model_provenance,
                 "tasks": [],
+                "pass_rates": {},
             }
 
+            pass_rate_totals: dict[str, dict[str, int]] = {}
             for task in TASKS:
                 if cancel_event and cancel_event.is_set():
                     break
@@ -3782,24 +4467,43 @@ asyncio.run(_case())''',
                         print(f"Callback error: {e}")
 
                 # Query endpoint (local or online)
+                task_messages = task.get("messages") if isinstance(task, dict) else None
+                task_messages = task_messages if isinstance(task_messages, list) else None
                 prompt_val = task["prompt"] if isinstance(task["prompt"], str) else ""
+                if task_messages and task_messages and isinstance(task_messages[-1], dict):
+                    prompt_val = str(task_messages[-1].get("content") or prompt_val)
                 tokens_val = task["max_tokens"] if isinstance(task["max_tokens"], int) else 4000
                 task_type = task.get("task_type", "general") if isinstance(task, dict) else "general"
                 benchmark_mode = "code" if task_type in {"ast_code", "functional_code"} else "general"
-                watchdog = ThermalWatchdog()
-                await watchdog.pre_test_wait()
-                res = await self.query_model(
-                    model,
-                    use_proxy,
-                    prompt_val,
-                    tokens_val,
-                    custom_keys=custom_keys,
-                    watchdog=watchdog,
-                    reasoning_estimate=int(task.get("reasoning_estimate") or 0)
-                    if isinstance(task, dict)
-                    else 0,
-                    benchmark_mode=benchmark_mode,
-                )
+                if task_type == "skipped_todo":
+                    # A task the harness cannot run yet (an image-only path with no
+                    # image transport, say) is reported as skipped: never sent to the
+                    # model and never counted in a pass rate.
+                    res = {
+                        "success": False,
+                        "skipped": True,
+                        "latency": 0.0,
+                        "tokens_generated": 0,
+                        "response": None,
+                        "error": str(task.get("skip_reason") or "not runnable yet"),
+                        "temps": None,
+                    }
+                else:
+                    watchdog = ThermalWatchdog()
+                    await watchdog.pre_test_wait()
+                    res = await self.query_model(
+                        model,
+                        use_proxy,
+                        prompt_val,
+                        tokens_val,
+                        custom_keys=custom_keys,
+                        watchdog=watchdog,
+                        reasoning_estimate=int(task.get("reasoning_estimate") or 0)
+                        if isinstance(task, dict)
+                        else 0,
+                        benchmark_mode=benchmark_mode,
+                        messages=task_messages,
+                    )
 
                 if res.get("thermal_aborted"):
                     # Machine protection: a test hit the abort temperature -
@@ -4095,6 +4799,28 @@ asyncio.run(_case())''',
                         validation_results = self.grade_voice_reply(response_text, task)
                         res["success"] = validation_results["is_complete"]
 
+                    elif task_type == "trivia_write":
+                        # The everyday trivia writer: JSON question set checked
+                        # against the task's fact sheet, difficulty spread and hint rules.
+                        validation_results = self.grade_trivia_write(response_text, task)
+                        res["success"] = validation_results["is_complete"]
+
+                    elif task_type == "bible_trivia":
+                        # Scripture trivia grounded in the supplied passage: every
+                        # answer and citation must come from the verse it names.
+                        validation_results = self.grade_bible_trivia(response_text, task)
+                        res["success"] = validation_results["is_complete"]
+
+                    elif task_type == "code_edit":
+                        # A single SEARCH/REPLACE edit checked by static content rules.
+                        validation_results = self.grade_code_edit(response_text, task)
+                        res["success"] = validation_results["is_complete"]
+
+                    elif task_type == "answer_judge":
+                        # Grade a roster of player answers against the accepted set.
+                        validation_results = self.grade_answer_judge(response_text, task)
+                        res["success"] = validation_results["is_complete"]
+
                 response_present = bool(res.get("response"))
                 learning_eligible = bool(res["success"] and response_present and not res.get("error"))
                 if learning_eligible:
@@ -4136,12 +4862,29 @@ asyncio.run(_case())''',
                     "finish_reason",
                     "response_chars",
                     "thinking_chars",
+                    "ttft_ms",
                 ):
                     if key in res:
                         test_result[key] = res[key]
 
+                test_result["attempt"] = task.get("_attempt") or 1
+                if res.get("skipped"):
+                    test_result["skipped"] = True
+                    test_result["skip_reason"] = res.get("error")
+                    test_result["training_eligible"] = False
+                    test_result["exclusion_reason"] = "skipped"
                 model_record["tasks"].append(test_result)
                 completed_count += 1
+                if not test_result.get("skipped"):
+                    totals = pass_rate_totals.setdefault(task["id"], {"passed": 0, "total": 0})
+                    totals["total"] += 1
+                    if test_result.get("success"):
+                        totals["passed"] += 1
+                    model_record["pass_rates"][task["id"]] = {
+                        "passed": totals["passed"],
+                        "total": totals["total"],
+                        "pass_rate": totals["passed"] / totals["total"] if totals["total"] else 0.0,
+                    }
 
                 if progress_callback:
                     try:
