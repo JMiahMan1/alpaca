@@ -622,6 +622,52 @@ def _is_harness_only_profile_key(key: str) -> bool:
     return key in _HARNESS_ONLY_PROFILE_KEYS or key.startswith("bench-verified")
 
 
+def _reasoning_default_lines() -> list[str]:
+    """Return the [*] reasoning defaults from the Settings-UI environment.
+
+    These used to be server command line flags (--reasoning-budget /
+    --reasoning-format). The llama.cpp router lets the command line override a
+    model's preset, so those flags silently overrode every model's own
+    reasoning-budget in its section. Written into ``[*]`` they are a default
+    that a model section overrides, which is what a per-model budget means.
+
+    An unset or malformed value is skipped with a warning, never raised: the
+    one-shot indexer must exit 0, and a value the preset parser rejects would
+    crash-loop the engine. Compose still requires both variables for the
+    services that generate models.ini.
+    """
+    lines: list[str] = []
+    raw_budget = os.getenv("LLAMA_REASONING_BUDGET", "").strip()
+    if not raw_budget:
+        print(
+            "Warning: LLAMA_REASONING_BUDGET is not set; models.ini [*] gets no default "
+            "reasoning budget (set it in .env via the Settings UI).",
+            file=sys.stderr,
+        )
+    else:
+        try:
+            budget = int(raw_budget)
+        except ValueError:
+            print(
+                f"Warning: LLAMA_REASONING_BUDGET={raw_budget!r} is not an integer; "
+                "models.ini [*] gets no default reasoning budget.",
+                file=sys.stderr,
+            )
+        else:
+            lines.append(f"reasoning-budget = {budget}")
+
+    fmt = os.getenv("LLAMA_REASONING_FORMAT", "").strip()
+    if not fmt:
+        print(
+            "Warning: LLAMA_REASONING_FORMAT is not set; models.ini [*] gets no default "
+            "reasoning format (set it in .env via the Settings UI).",
+            file=sys.stderr,
+        )
+    else:
+        lines.append(f"reasoning-format = {fmt}")
+    return lines
+
+
 def update_models_ini():
     """Scan the selected engine's router directory and regenerate its models.ini."""
     router_dir = engine_router_dir()
@@ -666,6 +712,9 @@ def update_models_ini():
         "n-gpu-layers = 99",
         "temperature = 0.6",
     ]
+    # Server-wide reasoning defaults, overridable per model. Written here (not
+    # passed as command line flags) so a model's own reasoning-budget wins.
+    default_lines.extend(_reasoning_default_lines())
     if get_engine() in (ENGINE_PRISM, ENGINE_VISION):
         engine = get_engine()
         # Both additive engines use the same conservative allow-list so a main

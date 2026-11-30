@@ -9,7 +9,9 @@ here opens a socket or talks to Docker.
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -20,6 +22,9 @@ COMPOSE_PATH = REPO / "docker-compose.yml"
 DOCKERFILE_PATH = REPO / "Dockerfile.llama-server-prism"
 GITIGNORE_PATH = REPO / ".gitignore"
 ENV_EXAMPLE_PATH = REPO / ".env.example"
+FLAGS_SCRIPT_PATH = REPO / "llama-server-flags.py"
+MAIN_ENTRYPOINT_PATH = REPO / "llama-server-entrypoint.sh"
+EXPECTED_STARTUP_FLAGS = "--host 0.0.0.0 --port 8080 --models-preset /router-models/models.ini"
 
 PRISM_SERVICE = "llama-server-prism"
 PRISM_TARBALL = (
@@ -181,37 +186,114 @@ def test_prism_starts_the_binary_directly_with_explicit_flags(services):
     assert "--jinja" in argv
 
 
-def test_prism_entrypoint_applies_the_same_reasoning_defaults_as_main(services):
-    """The fork applies the budget at server start, not per request. Without
-    these flags a Prism thinking model can reason without limit even though a
-    profile asks for a bounded budget."""
-    prism = services[PRISM_SERVICE]
-    argv = _entrypoint(prism)
-    for flag, var in (
-        ("--reasoning-budget", "LLAMA_REASONING_BUDGET"),
-        ("--reasoning-format", "LLAMA_REASONING_FORMAT"),
-    ):
-        index = argv.index(flag)
-        assert index + 1 < len(argv), f"{flag} has no value"
-        assert var in argv[index + 1], f"{flag} must read {var}, got {argv[index + 1]!r}"
+def test_no_engine_passes_reasoning_flags_on_its_command_line(services):
+    """A model's own reasoning-budget must be the budget its engine enforces.
 
-    # Match main's strict interpolation, so a missing value fails loudly rather
-    # than silently starting a server with an unbounded thinking phase.
+    llama.cpp lets a server command line flag outrank a model's preset, so the
+    two flags silently overrode every per-model reasoning-budget. They now live
+    in models.ini [*] instead, and no engine may carry them on its argv.
+    """
+    for name in ("llama-server", PRISM_SERVICE, "llama-server-vision"):
+        argv = _entrypoint(services[name])
+        assert "--reasoning-budget" not in argv, f"{name} still passes --reasoning-budget"
+        assert "--reasoning-format" not in argv, f"{name} still passes --reasoning-format"
+
+
+def test_the_flags_script_no_longer_emits_reasoning_flags():
+    text = FLAGS_SCRIPT_PATH.read_text(encoding="utf-8")
+    assert "--reasoning-budget" not in text
+    assert "--reasoning-format" not in text
+
+
+def _run_flags_script(**env_overrides: str | None) -> subprocess.CompletedProcess[str]:
+    """Run the real script the way the main entrypoint does: python3, env in."""
+    env = os.environ.copy()
+    for name, value in env_overrides.items():
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = value
+    return subprocess.run(
+        ["python3", str(FLAGS_SCRIPT_PATH)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
+def test_the_main_engine_still_mounts_and_runs_its_flags_script(services):
+    """The flags script is the main engine's only command: without it llama-server
+    gets no --host/--port/--models-preset and every main engine model goes down.
+    Pin the whole chain - compose mounts it, the entrypoint runs it."""
+    volumes = _volumes(services["llama-server"])
+    assert "./llama-server-flags.py:/scripts/llama-server-flags.py:ro" in volumes, (
+        "the main engine lost its flags-script mount"
+    )
+    assert "./llama-server-entrypoint.sh:/scripts/llama-server-entrypoint.sh:ro" in volumes, (
+        "the main engine lost its entrypoint mount"
+    )
+    script = MAIN_ENTRYPOINT_PATH.read_text(encoding="utf-8")
+    assert "FLAGS=$(python3 /scripts/llama-server-flags.py)" in script
+    assert "exec /app/llama-server $FLAGS" in script
+
+
+def test_the_flags_script_still_emits_the_startup_flags():
+    """Runs as the entrypoint does and checks what reaches llama-server: the host,
+    port and models.ini preset, and never the reasoning flags."""
+    result = _run_flags_script(LLAMA_REASONING_BUDGET="2048", LLAMA_REASONING_FORMAT="deepseek")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == EXPECTED_STARTUP_FLAGS + "\n"
+    for flag in ("--reasoning-budget", "--reasoning-format"):
+        assert flag not in result.stdout, "the script started emitting reasoning flags again"
+    assert "[llama-flags]" in result.stderr
+    assert "models.ini preset" in result.stderr
+
+
+def test_the_flags_script_refuses_to_start_without_the_reasoning_budget():
+    """The values stay required: the puller writes them into every engine's
+    models.ini [*], and a stack started without them would generate an ini with
+    no reasoning defaults. Unset they fail loudly here too."""
+    result = _run_flags_script(LLAMA_REASONING_BUDGET=None, LLAMA_REASONING_FORMAT="deepseek")
+    assert result.returncode != 0
+    assert "LLAMA_REASONING_BUDGET" in result.stderr
+
+
+def test_the_flags_script_refuses_a_non_integer_reasoning_budget():
+    result = _run_flags_script(LLAMA_REASONING_BUDGET="soon", LLAMA_REASONING_FORMAT="deepseek")
+    assert result.returncode != 0
+    assert "not an integer" in result.stderr
+
+
+def test_the_flags_script_refuses_to_start_without_the_reasoning_format():
+    result = _run_flags_script(LLAMA_REASONING_BUDGET="2048", LLAMA_REASONING_FORMAT=None)
+    assert result.returncode != 0
+    assert "LLAMA_REASONING_FORMAT" in result.stderr
+
+
+def test_every_service_that_generates_models_ini_requires_the_reasoning_defaults(services):
+    """The puller writes both values into [*]; every service that runs it (the
+    indexer, the proxy after a delete, the web settings panel) needs them, and
+    a missing value must fail before start rather than generate a wrong ini."""
+    generators = {
+        "llama-server",
+        PRISM_SERVICE,
+        "llama-server-vision",
+        "alpaca-indexer",
+        "alpaca-proxy",
+        "alpaca-web",
+    }
     main_env = _env(services["llama-server"])
-    prism_env = _env(prism)
-    for var in ("LLAMA_REASONING_BUDGET", "LLAMA_REASONING_FORMAT"):
-        assert ":?" in prism_env[var], f"{var} must be required, got {prism_env[var]!r}"
-        assert prism_env[var] == main_env[var], f"Prism must use main's {var} interpolation"
+    for name in sorted(generators):
+        env = _env(services[name])
+        for var in ("LLAMA_REASONING_BUDGET", "LLAMA_REASONING_FORMAT"):
+            assert ":?" in env[var], f"{name} must require {var}, got {env[var]!r}"
+            assert env[var] == main_env[var], f"{name} must use main's {var} interpolation"
 
 
-def test_main_llama_server_still_gets_reasoning_defaults_from_its_flags_script(services):
-    """The Prism change is additive: main keeps its flags.py entrypoint."""
+def test_main_still_starts_through_its_flags_entrypoint(services):
     main_argv = _entrypoint(services["llama-server"])
     assert main_argv[1].endswith("llama-server-entrypoint.sh")
-    assert not any("reasoning-budget" in part for part in main_argv)
-    assert not any("reasoning-format" in part for part in main_argv)
-    assert "--reasoning-budget" in (REPO / "llama-server-flags.py").read_text(encoding="utf-8")
-    assert "--reasoning-format" in (REPO / "llama-server-flags.py").read_text(encoding="utf-8")
 
 
 def test_empty_prism_models_ini_is_present_for_a_clean_start():

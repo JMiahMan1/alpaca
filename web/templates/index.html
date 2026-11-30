@@ -3217,7 +3217,7 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
                     </div>
                 </div>
 
-                <!-- Local LLM Server Section (UI-owned reasoning settings, no defaults) -->
+                <!-- Local LLM Server Section (UI-owned reasoning defaults for models.ini [*]) -->
                 <div style="background:#090d16; border:1px solid var(--border-color); border-radius:8px; padding:1rem; display:flex; flex-direction:column; gap:0.6rem;">
                     <div class="kv-row">
                         <strong style="color:white; font-size:0.88rem; display:flex; align-items:center; gap:0.4rem;">
@@ -3226,9 +3226,12 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
                         <span id="badge-status-llm-server" class="badge badge-secondary" style="font-size:0.68rem;">Unknown</span>
                     </div>
                     <p style="font-size:0.75rem; color:var(--text-muted); margin:0;">
-                        Thinking budget cap + reasoning format for llama-server. These values are the single source of
-                        truth (stored in .env); saving recreates the server container so they apply. If the saved
-                        values differ from the running server, the badge warns until applied.
+                        Default thinking budget cap + reasoning format for llama-server. These values are the single
+                        source of truth (stored in .env) and are written into every engine's models.ini
+                        <code>[*]</code> defaults; a model's own <code>reasoning-budget</code> in its section
+                        overrides them. Saving regenerates those ini files and recreates the main server container so
+                        the new defaults apply. If the saved values differ from the running server, the badge warns
+                        until applied.
                     </p>
                     <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap;">
                         <label style="font-size:0.75rem; color:var(--text-muted);">Thinking budget (tokens)</label>
