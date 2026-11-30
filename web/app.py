@@ -6241,10 +6241,11 @@ LLAMA_PRESET_KEYS = frozenset(
         "spec-draft-n-min",
         "spec-draft-p-split",
         "spec-draft-p-min",
-        # Reasoning
+        # Reasoning. reasoning-effort is deliberately NOT here: it is a
+        # harness-only profile default the proxy sends per request as
+        # chat_template_kwargs.reasoning_effort, not a preset llama-server flag.
         "reasoning",
         "reasoning-format",
-        "reasoning-effort",
         "reasoning-budget",
         "reasoning-preserve",
         # Chat template

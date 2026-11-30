@@ -513,6 +513,61 @@ def engine_url_for_backend_model(backend_model: str) -> str:
     return engine_url_for_engine(engine_for_backend_model(backend_model))
 
 
+# Harness-only profile values are read from the model's own engine directory and
+# never sent to llama-server as a preset (its parser rejects unknown keys). Key
+# the cache on path + mtime like the engine lookup, so an edit is picked up
+# without a reload and one model's profile cannot poison another's result.
+_profile_value_cache: dict[tuple[str, int, str], object] = {}
+
+
+def _profile_value_from_file(path: str, key: str):
+    """Read one harness-only key from a profile, or None when unavailable."""
+    try:
+        mtime = os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+    cache_key = (path, mtime, key)
+    if cache_key in _profile_value_cache:
+        return _profile_value_cache[cache_key]
+    try:
+        with open(path) as pf:
+            profile = json.load(pf)
+        value = profile.get(key) if isinstance(profile, dict) else None
+    except Exception:
+        value = None
+    if len(_profile_value_cache) > 512:
+        _profile_value_cache.clear()
+    _profile_value_cache[cache_key] = value
+    return value
+
+
+def profile_value_for_model(model_name: str | None, key: str):
+    """Read a harness-only profile key from the model's own engine directory.
+
+    Engine resolution reuses ``engine_for_model``, so a model marked
+    ``engine: prism`` reads its default from the Prism router and never from
+    main. A profile without an explicit engine is a main-engine profile.
+    """
+    if not model_name:
+        return None
+    try:
+        name = str(model_name)
+        router_dir = router_dir_for_engine(engine_for_model(name))
+        stems = _profile_stems(name, public_model_name(name), router_filename_for_model_name(name))
+        for stem in stems:
+            value = _profile_value_from_file(os.path.join(router_dir, f"{stem}.profile.json"), key)
+            if value is not None:
+                return value
+    except Exception:
+        pass
+    return None
+
+
+def profile_reasoning_effort(model_name: str | None):
+    """A model's default reasoning effort from its profile, if it sets one."""
+    return profile_value_for_model(model_name, "reasoning-effort")
+
+
 def gguf_file_size_mib(model_path: str) -> float:
     """GGUF size on disk in MiB; 0.0 when missing or unreadable."""
     try:
@@ -2268,6 +2323,21 @@ def resolve_reasoning_effort(body):
     return None
 
 
+def effective_reasoning_effort(body, model=None):
+    """Resolve the effort to send upstream: caller first, then the model profile.
+
+    A caller-supplied effort always wins. With none supplied, a model whose
+    profile sets the harness-only ``reasoning-effort`` key gets that default
+    (a string like "medium" or a number). Returning None means "no default",
+    which preserves every existing path — including Inkling's hard-coded low
+    effort for think=False.
+    """
+    explicit = resolve_reasoning_effort(body)
+    if explicit is not None:
+        return explicit
+    return profile_reasoning_effort(model if model is not None else body.get("model"))
+
+
 INKLING_LOW_REASONING_EFFORT = 0.2
 
 
@@ -2293,12 +2363,14 @@ def _merge_thinking_fields(target, think_val, reasoning_effort=None, model=None)
     honoured by every llama.cpp build, ``enable_thinking`` is not read by every
     chat template, and a template that only knows ``reasoning_effort`` reasons
     whenever it is omitted. A caller-supplied ``reasoning_effort`` is forwarded
-    as-is, even when thinking is not disabled.
+    as-is, even when thinking is not disabled. ``apply_thinking_override`` also
+    passes the model profile's harness-only ``reasoning-effort`` default here
+    when the caller gave none; an effort alone never turns thinking off.
 
     Inkling 2 Mini is the exception: it must keep thinking enabled (disabling
     it leaks reasoning prose into ``content``) and is instead given a low
     numeric effort, defaulting to ``INKLING_LOW_REASONING_EFFORT`` for
-    ``think=False``.
+    ``think=False``. A profile ``reasoning-effort`` replaces that fallback.
     """
     model_name = model if model is not None else target.get("model")
     if _is_inkling_model(model_name):
@@ -2349,7 +2421,7 @@ def apply_thinking_to_body(body, request_source=None):
     Returns the body unchanged when the caller expressed no preference.
     """
     think_val = resolve_think_value(body)
-    reasoning_effort = resolve_reasoning_effort(body)
+    reasoning_effort = effective_reasoning_effort(body)
     if think_val is None and request_source == "voice/assistant":
         think_val = False
     if think_val is None and reasoning_effort is None:
@@ -2362,7 +2434,7 @@ def apply_thinking_override(payload, body, request_source=None):
     # forcing thinking on (which left reasoning models burning their whole
     # budget on the thinking phase and returning empty content).
     think_val = resolve_think_value(body)
-    reasoning_effort = resolve_reasoning_effort(body)
+    reasoning_effort = effective_reasoning_effort(body, model=body.get("model") or payload.get("model"))
     if think_val is None and request_source == "voice/assistant":
         think_val = False
 

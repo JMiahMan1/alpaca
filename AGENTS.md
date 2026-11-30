@@ -472,11 +472,16 @@ changed file in them; `web/` and `data/` are directory mounts and are not affect
   and `LLAMA_ARG_*` env names also work. `[*]` is the defaults section.
 - Flags worth knowing, exposed in the Model Profiles editor: `cache-reuse` (min chunk
   reused from the prompt cache via KV shifting, 0 = off), `batch-size` / `ubatch-size`
-  (llama.cpp defaults 2048 / 512), `swa-full`, `reasoning-effort`, `split-mode`,
-  `spec-draft-n-min`, `n-cpu-moe` (**MoE layers kept in RAM - not a thread count**),
-  `moe-cache-mib` (a VRAM cache for the hot experts `n-cpu-moe` keeps in RAM; 0 = off) and
-  `moe-cache-cpu-share` (0-1, share of cache misses the CPU computes instead of uploading;
-  **new in b12233**, so a preset carrying it crash-loops an older image).
+  (llama.cpp defaults 2048 / 512), `swa-full`, `split-mode`, `spec-draft-n-min`,
+  `n-cpu-moe` (**MoE layers kept in RAM - not a thread count**), `moe-cache-mib` (a VRAM
+  cache for the hot experts `n-cpu-moe` keeps in RAM; 0 = off) and `moe-cache-cpu-share`
+  (0-1, share of cache misses the CPU computes instead of uploading; **new in b12233**,
+  so a preset carrying it crash-loops an older image).
+- **`reasoning-effort` is a harness-only profile key**, not a preset: the proxy reads it
+  from the model's own engine `<alias>.profile.json` and sends it per request as
+  `chat_template_kwargs.reasoning_effort` (explicit caller effort wins). The puller and
+  the profile editor strip it from `models.ini`; Inkling falls back to its hard-coded low
+  effort only when the profile does not set the key.
 - **`mmap` / `mlock` are not preset keys.** llama.cpp replaced `--mmap`/`--no-mmap`/`--mlock`
   with `--load-mode` (`auto|mmap|mlock|mmap+mlock`); saving a profile sweeps them out of the
   section and reindex maps an old `mlock=false` to `load-mode = mmap`.

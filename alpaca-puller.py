@@ -491,6 +491,10 @@ _HARNESS_ONLY_PROFILE_KEYS = frozenset(
         "engine",
         "thinking",
         "think",
+        # The proxy reads this per-model default from the profile and injects it
+        # as chat_template_kwargs.reasoning_effort; llama-server's preset parser
+        # would reject the key and crash-loop.
+        "reasoning-effort",
         "reasoning-mode",
         "model_family",
         "extra_args",
