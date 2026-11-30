@@ -585,6 +585,17 @@ def profile_reasoning_effort_levels(model_name: str | None):
     return levels or None
 
 
+def profile_reasoning_budget(model_name: str | None):
+    """A model's own thinking-phase cap from its profile, if it declares one.
+
+    ``reasoning-budget`` is a real llama-server setting that the puller mirrors
+    into the profile overlay alongside the ini section. Reading it through
+    ``profile_value_for_model`` keeps the lookup engine-aware: a model marked
+    ``engine: prism`` reads its own engine's profile, never main's.
+    """
+    return profile_value_for_model(model_name, "reasoning-budget")
+
+
 def profile_thinking_off_effort(model_name: str | None):
     """Effort to send when a profile opts out of disabling thinking.
 
@@ -2525,11 +2536,12 @@ def apply_thinking_override(payload, body, request_source=None):
     # forcing thinking on (which left reasoning models burning their whole
     # budget on the thinking phase and returning empty content).
     think_val = resolve_think_value(body)
-    reasoning_effort = effective_reasoning_effort(body, model=body.get("model") or payload.get("model"))
+    model_name = body.get("model") or payload.get("model")
+    reasoning_effort = effective_reasoning_effort(body, model=model_name)
     if think_val is None and request_source == "voice/assistant":
         think_val = False
 
-    _merge_thinking_fields(payload, think_val, reasoning_effort, model=body.get("model") or payload.get("model"))
+    _merge_thinking_fields(payload, think_val, reasoning_effort, model=model_name)
 
     # Forward an explicit reasoning-budget cap when the caller supplied one.
     # llama.cpp's --reasoning-budget N (-1 unrestricted, 0 immediate end)
@@ -2554,14 +2566,27 @@ def apply_thinking_override(payload, body, request_source=None):
     # a bounded request needs headroom for the thinking phase, otherwise the
     # n_predict budget is consumed by thinking and the response comes back
     # empty. The pad is NOT a hardcoded number: it is the caller-supplied
-    # reasoning_budget when present, else the UI-owned server budget
-    # (LLAMA_REASONING_BUDGET, same value llama-server enforces). Padding
-    # n_predict by the full thinking cap guarantees room for the answer no
-    # matter how much thinking the model uses.
+    # reasoning_budget when present, else the model's own profile budget (the
+    # cap its engine enforces), else the UI-owned server budget
+    # (LLAMA_REASONING_BUDGET). A model whose profile raises the cap above the
+    # server default must not be padded with the smaller default: its thinking
+    # alone can consume a request that looked safely bounded.
+    #
+    # Keep the existing rule shape: pad only a small, bounded request, by the
+    # whole cap. ``n_predict + pad`` leaves at least the caller's original
+    # n_predict for the answer even when thinking uses the entire cap, so
+    # padding never shrinks the answer budget. A caller that already asked for
+    # n_predict >= the cap has budgeted a full thinking phase within that
+    # number and is not padded twice (pinned by test_proxy_unit.py).
     pad = None
     if budget is not None:
         with suppress(TypeError, ValueError):
             pad = int(budget)
+    if pad is None:
+        profile_budget = profile_reasoning_budget(model_name)
+        if profile_budget is not None:
+            with suppress(TypeError, ValueError):
+                pad = int(profile_budget)
     if pad is None:
         with suppress(TypeError, ValueError):
             env_budget = os.getenv("LLAMA_REASONING_BUDGET", "").strip()
