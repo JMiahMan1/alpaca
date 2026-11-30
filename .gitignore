@@ -18,6 +18,7 @@ venv/
 # build artifacts / runtime caches
 .sd-build/
 .slots-cache/
+.slots-cache-prism/
 node_modules/
 .tmp/
 .tmp/

@@ -109,6 +109,11 @@ services:
     volumes:
       - /usr/share/ollama/.ollama/models:/models:ro
       - ./.alpaca-router-prism:/router-models-prism
+      # The puller keeps slot-save-path = /slots-cache in the [*] defaults, so
+      # the fork refuses to load a model without this directory. Keep it
+      # separate from the main server's ./.slots-cache: saved slot files must
+      # never be shared between the two engines.
+      - ./.slots-cache-prism:/slots-cache
     environment:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
       CUDA_DEVICE_ORDER: PCI_BUS_ID

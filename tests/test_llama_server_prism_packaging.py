@@ -146,6 +146,22 @@ def test_prism_mounts_its_own_models_and_router_dirs(services):
     assert not any("llama-server-flags.py" in v or "llama-server-entrypoint.sh" in v for v in volumes)
 
 
+def test_prism_mounts_a_slot_cache_separate_from_the_main_server(services):
+    """The fork inherits slot-save-path = /slots-cache, so no mount means no model loads."""
+
+    def mounts_at(volume: str, target: str) -> bool:
+        return volume.split(":")[1:2] == [target]
+
+    prism_mounts = [v for v in _volumes(services[PRISM_SERVICE]) if mounts_at(v, "/slots-cache")]
+    assert len(prism_mounts) == 1, f"Prism needs exactly one mount at /slots-cache: {prism_mounts}"
+    prism_host_path = prism_mounts[0].split(":", 1)[0]
+    assert prism_host_path != "./.slots-cache", "Prism's saved slots must not mix with the main server's"
+
+    main_mounts = [v for v in _volumes(services["llama-server"]) if mounts_at(v, "/slots-cache")]
+    assert "./.slots-cache:/slots-cache" in main_mounts
+    assert prism_mounts[0] not in main_mounts
+
+
 def test_prism_starts_the_binary_directly_with_explicit_flags(services):
     argv = _entrypoint(services[PRISM_SERVICE])
     assert argv[0] == "/prism/llama-server"
