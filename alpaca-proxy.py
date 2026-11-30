@@ -6,6 +6,7 @@ import ipaddress
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -567,6 +568,21 @@ def profile_value_for_model(model_name: str | None, key: str):
 def profile_reasoning_effort(model_name: str | None):
     """A model's default reasoning effort from its profile, if it sets one."""
     return profile_value_for_model(model_name, "reasoning-effort")
+
+
+def profile_reasoning_effort_levels(model_name: str | None):
+    """Named efforts the model's chat template accepts, lowest to highest.
+
+    ``reasoning-effort-levels`` is harness-only, like ``reasoning-effort``: it
+    belongs in the profile overlay, never in models.ini (llama.cpp's preset
+    parser rejects unknown keys and crash-loops). A model without the key keeps
+    its current numeric-effort behaviour.
+    """
+    value = profile_value_for_model(model_name, "reasoning-effort-levels")
+    if not isinstance(value, (list, tuple)):
+        return None
+    levels = [str(level) for level in value if isinstance(level, str) and level]
+    return levels or None
 
 
 def gguf_file_size_mib(model_path: str) -> float:
@@ -2324,6 +2340,44 @@ def resolve_reasoning_effort(body):
     return None
 
 
+_UNSUPPORTED_EFFORT_WARNED: set[tuple[str, str]] = set()
+
+
+def _warn_unsupported_effort(model, effort, levels):
+    """Warn once per model/effort pair, not once per request."""
+    key = (str(model or ""), str(effort))
+    if key in _UNSUPPORTED_EFFORT_WARNED:
+        return
+    _UNSUPPORTED_EFFORT_WARNED.add(key)
+    logger.warning(
+        "Unsupported reasoning effort %r for model %s (supported: %s); ignoring it",
+        effort,
+        model or "<unknown>",
+        ", ".join(levels),
+    )
+
+
+def _effort_for_levels(effort, levels, model=None):
+    """Coerce an effort to one of ``levels``, or None when unsupported.
+
+    Numeric values (including numeric strings) choose an index by
+    ``min(int(effort * len(levels)), len(levels) - 1)``, clamped from below.
+    A named level passes through unchanged; anything else is dropped so a
+    template that only knows named levels is never handed a bad value.
+    """
+    if isinstance(effort, str) and effort in levels:
+        return effort
+    try:
+        numeric = float(effort)
+    except (TypeError, ValueError, OverflowError):
+        numeric = None
+    if numeric is None or not math.isfinite(numeric):
+        _warn_unsupported_effort(model, effort, levels)
+        return None
+    index = min(int(numeric * len(levels)), len(levels) - 1)
+    return levels[max(0, index)]
+
+
 def effective_reasoning_effort(body, model=None):
     """Resolve the effort to send upstream: caller first, then the model profile.
 
@@ -2332,11 +2386,25 @@ def effective_reasoning_effort(body, model=None):
     (a string like "medium" or a number). Returning None means "no default",
     which preserves every existing path — including Inkling's hard-coded low
     effort for think=False.
+
+    A profile that declares ``reasoning-effort-levels`` maps numeric efforts
+    (from the caller or the profile default) onto those named levels. An
+    unsupported string is dropped in favour of the profile default, if any.
     """
     explicit = resolve_reasoning_effort(body)
-    if explicit is not None:
-        return explicit
-    return profile_reasoning_effort(model if model is not None else body.get("model"))
+    model_name = model if model is not None else body.get("model")
+    levels = profile_reasoning_effort_levels(model_name)
+    default = profile_reasoning_effort(model_name)
+    if levels:
+        if explicit is not None:
+            mapped = _effort_for_levels(explicit, levels, model_name)
+            if mapped is not None:
+                return mapped
+            # Unsupported caller value: log (above) and use the profile default.
+        if default is not None:
+            return _effort_for_levels(default, levels, model_name)
+        return None
+    return explicit if explicit is not None else default
 
 
 INKLING_LOW_REASONING_EFFORT = 0.2
@@ -2366,7 +2434,9 @@ def _merge_thinking_fields(target, think_val, reasoning_effort=None, model=None)
     whenever it is omitted. A caller-supplied ``reasoning_effort`` is forwarded
     as-is, even when thinking is not disabled. ``apply_thinking_override`` also
     passes the model profile's harness-only ``reasoning-effort`` default here
-    when the caller gave none; an effort alone never turns thinking off.
+    when the caller gave none; an effort alone never turns thinking off. A
+    profile declaring ``reasoning-effort-levels`` maps numeric efforts onto the
+    template's named levels and drops unsupported values.
 
     Inkling 2 Mini is the exception: it must keep thinking enabled (disabling
     it leaks reasoning prose into ``content``) and is instead given a low
@@ -2374,6 +2444,21 @@ def _merge_thinking_fields(target, think_val, reasoning_effort=None, model=None)
     ``think=False``. A profile ``reasoning-effort`` replaces that fallback.
     """
     model_name = model if model is not None else target.get("model")
+    levels = profile_reasoning_effort_levels(model_name)
+    if levels:
+        # An effort can also arrive already nested in options'
+        # chat_template_kwargs: clean it too, so a value the template cannot
+        # parse never reaches llama-server.
+        ct_kwargs = target.get("chat_template_kwargs")
+        if isinstance(ct_kwargs, dict) and "reasoning_effort" in ct_kwargs:
+            mapped = _effort_for_levels(ct_kwargs["reasoning_effort"], levels, model_name)
+            if mapped is None:
+                ct_kwargs.pop("reasoning_effort", None)
+            else:
+                ct_kwargs["reasoning_effort"] = mapped
+        if reasoning_effort is not None:
+            mapped = _effort_for_levels(reasoning_effort, levels, model_name)
+            reasoning_effort = mapped  # None means "omit" on every path below
     if _is_inkling_model(model_name):
         # Never disable thinking for Inkling; keep the reasoning channel and
         # just ask for less of it. An explicit effort always wins.
@@ -2382,6 +2467,8 @@ def _merge_thinking_fields(target, think_val, reasoning_effort=None, model=None)
             effort = reasoning_effort if reasoning_effort is not None else INKLING_LOW_REASONING_EFFORT
         else:
             effort = reasoning_effort
+        if levels and effort is not None:
+            effort = _effort_for_levels(effort, levels, model_name)
         if effort is not None:
             ct_kwargs = target.get("chat_template_kwargs")
             if not isinstance(ct_kwargs, dict):
@@ -2398,7 +2485,9 @@ def _merge_thinking_fields(target, think_val, reasoning_effort=None, model=None)
         ct_kwargs["enable_thinking"] = False
         if reasoning_effort is not None:
             ct_kwargs["reasoning_effort"] = reasoning_effort
-        else:
+        elif not levels:
+            # "none" is not a named level; omit it for templates that only
+            # understand the levels list (thinking is already off here).
             ct_kwargs.setdefault("reasoning_effort", "none")
         target["chat_template_kwargs"] = ct_kwargs
     else:
