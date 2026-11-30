@@ -5,10 +5,13 @@ services:
       dockerfile: Dockerfile.proxy
     container_name: alpaca-indexer
     restart: "no"
-    command: python /app/alpaca-puller.py reindex
+    # Vision reindex is additive and non-gating: a broken vision router must
+    # never stop the main indexer (which llama-server and the proxy wait on).
+    command: sh -c 'python /app/alpaca-puller.py reindex && { python /app/alpaca-puller.py reindex --engine vision || true; }'
     volumes:
       - /usr/share/ollama/.ollama/models:/models:ro
       - ./.alpaca-router:/router-models
+      - ./.alpaca-router-vision:/router-models-vision
       # Mount the puller like the proxy does: without this the one-shot
       # reindex runs the copy baked into the image, so a changed models.ini
       # generator (e.g. the mlock -> mmap default) silently does nothing
@@ -18,6 +21,7 @@ services:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
       MODELS_DIR: /models
       ROUTER_MODELS_DIR: /router-models
+      VISION_ROUTER_MODELS_DIR: /router-models-vision
 
   llama-server:
     # model weights + KV cache + CPU offload. The assistant GGUF is 17.3 GiB
@@ -154,6 +158,70 @@ services:
               count: all
               capabilities: [gpu]
 
+  llama-server-vision:
+    # CPU-only llama.cpp engine for vision/OCR models. It reuses the exact
+    # image as the main llama-server (same Dockerfile + base image), but runs
+    # with CUDA hidden and no device reservation, so a Guardian image check
+    # never unloads the GPU model or makes the next voice request pay a reload.
+    # Additive: no compose profile (it downloads nothing new), no depends_on,
+    # and nothing depends on it. An outage only makes vision models
+    # unavailable; main and Prism keep working. Publishes 8084 on loopback,
+    # like Prism's 8083, so it is reachable from the host-network proxy.
+    mem_limit: 16g
+    build:
+      context: .
+      dockerfile: Dockerfile.llama-server
+      args:
+        LLAMA_BASE_IMAGE: ${LLAMA_BASE_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda12-b12211}
+    container_name: llama-server-vision
+    logging:
+      driver: "local"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8084:8084"
+    volumes:
+      - /usr/share/ollama/.ollama/models:/models:ro
+      - ./.alpaca-router-vision:/router-models-vision
+      # The puller keeps slot-save-path = /slots-cache in its [*] defaults.
+      # Keep this engine's checkpoints in their own directory so a vision
+      # save can never restore into a GPU engine's slot.
+      - ./.slots-cache-vision:/slots-cache
+    environment:
+      TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
+      # The image is CUDA-enabled; hiding the device makes llama.cpp fall
+      # back to CPU. No IPC_LOCK/memlock and no GPU reservation here.
+      CUDA_VISIBLE_DEVICES: ""
+      NVIDIA_VISIBLE_DEVICES: none
+      LLAMA_REASONING_BUDGET: "${LLAMA_REASONING_BUDGET:?set LLAMA_REASONING_BUDGET in .env via the Settings UI}"
+      LLAMA_REASONING_FORMAT: "${LLAMA_REASONING_FORMAT:?set LLAMA_REASONING_FORMAT in .env via the Settings UI}"
+    entrypoint:
+      - /app/llama-server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8084"
+      - --models-dir
+      - /models
+      - --models-preset
+      - /router-models-vision/models.ini
+      - --models-max
+      - "1"
+      - --no-models-autoload
+      - --jinja
+      - --threads
+      - "${VISION_THREADS:-6}"
+      - --reasoning-budget
+      - "${LLAMA_REASONING_BUDGET}"
+      - --reasoning-format
+      - "${LLAMA_REASONING_FORMAT}"
+    deploy:
+      resources:
+        limits:
+          memory: 16G
+
   alpaca-proxy:
     # routing state plus the completed-request buffer, which is capped
     # at 200 records and observed carrying ~1.9 MB of base64 image each.
@@ -170,12 +238,15 @@ services:
       - /usr/share/ollama/.ollama/models:/models
       - ./.alpaca-router:/router-models
       - ./.alpaca-router-prism:/router-models-prism
+      - ./.alpaca-router-vision:/router-models-vision
       - ./.slots-cache:/slots-cache
       # Read/write: the proxy prunes the checkpoints the engines write here.
       # Prism writes into its own /slots-cache (./.slots-cache-prism on the
       # host), so the proxy must mount that dir too or it can never restore
-      # or delete those files.
+      # or delete those files. The CPU-only vision engine gets its own dir as
+      # well; the same per-engine caps apply to it.
       - ./.slots-cache-prism:/slots-cache-prism
+      - ./.slots-cache-vision:/slots-cache-vision
       - "${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock"
       - ./alpaca-proxy.py:/app/alpaca-proxy.py:ro
       - ./alpaca-puller.py:/app/alpaca-puller.py:ro
@@ -190,6 +261,7 @@ services:
       ROUTER_MODELS_DIR: /router-models
       SLOTS_CACHE_DIR: /slots-cache
       PRISM_SLOTS_CACHE_DIR: /slots-cache-prism
+      VISION_SLOTS_CACHE_DIR: /slots-cache-vision
       # Per-engine checkpoint bounds: count is fixed in the proxy (15), these
       # two are tunable from .env. A save is skipped when the target filesystem
       # has less than the minimum free space, however many files are present.
@@ -202,6 +274,12 @@ services:
       PRISM_LLAMA_SERVER_URL: "http://localhost:8083"
       PRISM_ROUTER_MODELS_DIR: "/router-models-prism"
       PRISM_LLAMA_DOCKER_CONTAINER: "llama-server-prism"
+      # CPU-only vision engine: optional, loopback-published, never a
+      # dependency of main-model paths. Its router dir is separate from the
+      # GPU routers, so a model marked engine=vision never evicts a GPU model.
+      VISION_LLAMA_SERVER_URL: "http://localhost:8084"
+      VISION_ROUTER_MODELS_DIR: "/router-models-vision"
+      VISION_LLAMA_DOCKER_CONTAINER: "llama-server-vision"
       SD_SERVER_URL: "http://localhost:8081"
       SD_CONTAINER_NAME: "sd-server"
       # Keep the assistant model resident. The card is an 8 GB RTX 4060, so only
@@ -263,6 +341,7 @@ services:
       - ./imageanim.py:/app/imageanim.py:ro
       - ./.alpaca-router:/router-models
       - ./.alpaca-router-prism:/router-models-prism
+      - ./.alpaca-router-vision:/router-models-vision
       - ./analyzer.py:/app/analyzer.py:ro
       - ./sandbox_exec.py:/app/sandbox_exec.py:ro
       - /usr/share/ollama/.ollama/models:/models
@@ -285,6 +364,10 @@ services:
       # compose network. No existing web route switches over to it.
       PRISM_LLAMA_SERVER_URL: "http://llama-server-prism:8082"
       PRISM_ROUTER_MODELS_DIR: "/router-models-prism"
+      # Visibility only, like Prism: the dashboard does not switch engines
+      # here, but the CPU-only router can be inspected without another mount.
+      VISION_LLAMA_SERVER_URL: "http://llama-server-vision:8084"
+      VISION_ROUTER_MODELS_DIR: "/router-models-vision"
       PATH: "/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
     extra_hosts:
       - "host.docker.internal:host-gateway"

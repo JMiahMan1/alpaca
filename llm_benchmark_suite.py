@@ -67,6 +67,7 @@ ONLINE_BENCHMARK_THROTTLE_S = 3.0
 # Prism model's lookup.
 _ENGINE_MAIN = "main"
 _ENGINE_PRISM = "prism"
+_ENGINE_VISION = "vision"
 _PROFILE_SUFFIXES = (".profile.json", ".gguf.profile.json", ".safetensors.profile.json")
 
 
@@ -92,6 +93,18 @@ def _prism_models_ini_candidates() -> list[Path]:
         Path(__file__).parent / ".alpaca-router-prism" / "models.ini",
         Path(".alpaca-router-prism/models.ini"),
         Path("/router-models-prism/models.ini"),
+    ]
+
+
+def _vision_models_ini_candidates() -> list[Path]:
+    """models.ini candidates for the CPU-only vision engine's router directory."""
+    env = os.getenv("VISION_ROUTER_MODELS_DIR", "").strip()
+    if env:
+        return [Path(env) / "models.ini"]
+    return [
+        Path(__file__).parent / ".alpaca-router-vision" / "models.ini",
+        Path(".alpaca-router-vision/models.ini"),
+        Path("/router-models-vision/models.ini"),
     ]
 
 
@@ -172,6 +185,8 @@ def _model_engine(model: str) -> str:
         return _ENGINE_MAIN
     if _dir_has_model(_prism_models_ini_candidates(), model):
         return _ENGINE_PRISM
+    if _dir_has_model(_vision_models_ini_candidates(), model):
+        return _ENGINE_VISION
     return _ENGINE_MAIN
 
 
@@ -185,9 +200,13 @@ def _model_profile_raw(model: str) -> dict:
     """
     profile: dict = {}
     ini_dir: Path | None = None
-    ini_candidates = (
-        _prism_models_ini_candidates() if _model_engine(model) == _ENGINE_PRISM else _models_ini_candidates()
-    )
+    engine = _model_engine(model)
+    if engine == _ENGINE_PRISM:
+        ini_candidates = _prism_models_ini_candidates()
+    elif engine == _ENGINE_VISION:
+        ini_candidates = _vision_models_ini_candidates()
+    else:
+        ini_candidates = _models_ini_candidates()
     for ini in ini_candidates:
         try:
             if not ini.exists():

@@ -19,6 +19,7 @@ The project's main Docker services, defined in `docker-compose.yml`:
 |---------|-------|------|---------|------|
 | `llama-server` | `Dockerfile.llama-server` (llama.cpp CUDA) | Direct GPU inference server | Compose network | 8080 |
 | `llama-server-prism` | `Dockerfile.llama-server-prism` (Prism ML llama.cpp CUDA) | Additive GPU inference server for models marked `engine = prism` | Compose network | 8082 internally, `127.0.0.1:8083` on host |
+| `llama-server-vision` | `Dockerfile.llama-server` (same llama.cpp image as main, CPU-only) | Additive CPU inference server for models marked `engine = vision`; never evicts a GPU model | Compose network | `127.0.0.1:8084` on host |
 | `sd-server` | `Dockerfile.sd-server` (stable-diffusion.cpp CUDA) | Direct GPU image generation server | Compose network | 8081 |
 | `audio-server` | `Dockerfile.audio` (pytorch CUDA) | TTS, music, voice cloning, speaker ID | Compose network | 8082 |
 | `alpaca-proxy` | `Dockerfile.proxy` (FastAPI/Uvicorn) | Model router, proxy, slot management | **host** | 11434 |
@@ -46,10 +47,15 @@ their images and need `sudo docker compose up -d --build <service>` (`audio_loop
 - `ROUTER_MODELS_DIR` - Router symlink directory (`.alpaca-router` / `.alpaca-router`)
 - `LLAMA_SERVER_URL` - URL to llama-server (usually `http://llama-server:8080` or `http://localhost:8080`)
 - `PRISM_LLAMA_SERVER_URL` - URL to llama-server-prism (`http://llama-server-prism:8082` in compose, `http://localhost:8083` from the host-network proxy)
+- `VISION_LLAMA_SERVER_URL` - URL to the CPU-only llama-server-vision (`http://llama-server-vision:8084` in compose, `http://localhost:8084` from the host-network proxy)
 - `AUDIO_SERVER_URL` - URL to audio-server (`http://audio-server:8082` or `http://localhost:8082`)
 - `LLAMA_DOCKER_CONTAINER` - Docker container name for llama-server (used by telemetry to query child process)
 - `PRISM_ROUTER_MODELS_DIR` - Router symlink directory for Prism models (`.alpaca-router-prism` / `/router-models-prism`)
 - `PRISM_LLAMA_DOCKER_CONTAINER` - Docker container name for llama-server-prism
+- `VISION_ROUTER_MODELS_DIR` - Router symlink directory for CPU-only vision models (`.alpaca-router-vision` / `/router-models-vision`)
+- `VISION_LLAMA_DOCKER_CONTAINER` - Docker container name for llama-server-vision
+- `VISION_THREADS` - CPU threads for llama-server-vision (default `6`)
+- `VISION_SLOTS_CACHE_DIR` - CPU vision KV cache checkpoint directory (`.slots-cache-vision` / `/slots-cache-vision`)
 - `TELEMETRY_DIR` - Output directory for `.jsonl` telemetry logs
 - `SLOTS_CACHE_DIR` - KV cache checkpoint directory
 - `PROXY_URL` - URL to alpaca-proxy (must be `http://host.docker.internal:11434` for `alpaca-telemetry` since proxy uses `network_mode: host`)
@@ -64,7 +70,9 @@ their images and need `sudo docker compose up -d --build <service>` (`audio_loop
 - **alpaca-web** communicates with both proxy (model list, benchmark orchestration) and llama-server (telemetry history), and bridges `/api/audio/*` → audio-server plus the podcast mixer on top of it
 - **alpaca-telemetry** polls proxy runtime + llama-server props/slots, writes per-model `.jsonl` files
 - **llama-server-prism** exposes the same llama.cpp REST API on compose port 8082, published to the host only as `127.0.0.1:8083` (audio-server owns host 8082); it has its own router dir and models.ini.
-- **alpaca-proxy** routes only models explicitly marked `engine = prism` to Prism; every other model keeps using main `llama-server`, so an unavailable Prism never takes main models down.
+- **llama-server-vision** exposes the same llama.cpp REST API on `127.0.0.1:8084`, runs CPU-only (`CUDA_VISIBLE_DEVICES=""`, no GPU reservation), and has its own router dir/models.ini and slot cache. It has no compose profile and no `depends_on`: an outage makes only vision models unavailable.
+- **alpaca-proxy** routes only models explicitly marked `engine = prism` or `engine = vision` to those engines; every other model keeps using main `llama-server`. An unavailable Prism or vision server never takes main models down.
+- Vision loads never evict GPU engines, and GPU loads never evict vision; VRAM budgets, step-down/OOM recovery, swap-release waits, and `PROXY_HOME_MODEL` eviction only consider engines whose `uses_gpu` is true (overridable per engine with `ENGINE_<NAME>_USES_GPU`).
 - **Network topology**: `alpaca-proxy` is on `host` network; all other services use compose network. Telemetry needs `extra_hosts` + `PROXY_URL=http://host.docker.internal:11434` to reach proxy.
 
 
@@ -73,8 +81,8 @@ their images and need `sudo docker compose up -d --build <service>` (`audio_loop
 ### Core Python Files
 | File | Role |
 |------|------|
-| `alpaca-puller.py` | CLI tool for pulling/downloading models from Ollama registry or Hugging Face |
-| `alpaca-proxy.py` | FastAPI proxy/router managing llama-server lifecycle, model switching, slot allocation, KV cache checkpoints |
+| `alpaca-puller.py` | CLI tool for pulling/downloading models from Ollama registry or Hugging Face; per-engine reindex and `migrate <model> --to <engine>` |
+| `alpaca-proxy.py` | FastAPI proxy/router managing llama-server lifecycle, model switching, slot allocation, KV cache checkpoints; generic `ENGINE_TABLE` for main/prism/vision |
 | `llm_benchmark_suite.py` | `LLMModelBenchmark` class - functional + performance benchmarks for llama.cpp models |
 | `online_providers.py` | `OnlineModelProvider` adapter - queries OpenRouter, Hugging Face, Cloudflare Workers AI, OpenCode Zen, and the Claude/Codex/DeepSeek/Pi/Cline CLIs |
 | `audio_server.py` | TTS (Kokoro) + music (MusicGen) + OpenVoice cloning + speaker identification, on :8082 |
@@ -126,11 +134,16 @@ their images and need `sudo docker compose up -d --build <service>` (`audio_loop
 
 ## Critical Patterns & Gotchas
 
-### Per-model engines (`main` vs `prism`)
+### Per-model engines (`main`, `prism`, `vision`)
 - Engine selection is **additive and opt-in**. A model's `<section>.profile.json` may carry
-  `"engine": "prism"`; absent, empty, unreadable or any other value means `main`. The default
-  engine is unchanged, so existing models and `models.ini` sections keep the exact main-server
-  behavior they had before Prism existed.
+  `"engine": "prism"` or `"engine": "vision"`; absent, empty, unreadable or any other value means
+  `main`. The default engine is unchanged, so existing models and `models.ini` sections keep the
+  exact main-server behavior they had before Prism or vision existed.
+- `alpaca-proxy.py` keeps one generic engine table (`ENGINE_TABLE`, alias `ENGINES`) instead of
+  engine-specific branches. Each entry declares its URL, router dir, container and `uses_gpu`
+  capability by naming module globals, so runtime/test monkeypatches are honored at call time.
+  `gpu_engines()` is the only set used for VRAM budgets, swap-release waits, step-down/OOM
+  recovery and `PROXY_HOME_MODEL` eviction; `ENGINE_<NAME>_USES_GPU` can override the default.
 - `engine` is a harness key, never a llama.cpp preset key. It is stored only in the profile JSON
   overlay, never written into `models.ini`, and is filtered out when settings are split between
   ini and profile. Writing it into an ini would crash-loop llama-server.
@@ -141,14 +154,25 @@ their images and need `sudo docker compose up -d --build <service>` (`audio_loop
   Companions remain main-only. The service is under the compose profile `prism`, so a plain
   `docker compose up -d --build` neither builds nor starts it (a failed fork download must never
   break the main stack); enable it with `docker compose --profile prism up -d llama-server-prism`.
+- Vision lives in its own CPU-only service (`llama-server-vision`), router dir
+  (`.alpaca-router-vision`), models.ini/profile namespace and slot cache (`.slots-cache-vision`).
+  Pull/import/reindex with `--engine vision`; the puller forces `n-gpu-layers = 0` for vision
+  sections and never moves or deletes shared `companions/`. An existing model can be moved with
+  `alpaca-puller.py migrate <model> --to vision`: the command is idempotent, merges the profile,
+  moves the router link, keeps the model name resolving, and removes only the stale old link and
+  old profile. There is no compose profile: vision reuses the main llama.cpp image, so a plain
+  `docker compose up -d --build` starts it; no service depends on it, and its reindex in
+  `alpaca-indexer` is best-effort (`|| true`).
 - The proxy resolves a model's engine from its profile and sends chat/completions/embeddings,
-  `/models`, slots and related model-scoped calls to that engine's URL. Listings merge both routers.
-  If Prism is down, main models stay usable and Prism models are reported unavailable; Prism
-  availability never gates main requests.
-- One GPU still holds one model. Before loading on either engine, the proxy unloads models on the
-  other engine and reuses the existing swap-release wait and OOM retry logic. VRAM estimates come
-  from the GGUF file size on disk, not a parameter-count guess; this matters for Prism ternary
-  quantizations.
+  `/models`, slots and related model-scoped calls to that engine's URL. Listings merge all routers;
+  image requests use the same Ollama `images` → OpenAI `image_url` transport on every engine. If
+  Prism or vision is down, main models stay usable and that engine's models are reported
+  unavailable; an optional engine's availability never gates main requests.
+- One GPU still holds one model. Before loading on a GPU engine, the proxy unloads models on the
+  other GPU engine and reuses the existing swap-release wait and OOM retry logic. A CPU-only
+  engine is never a peer: vision loads do not unload GPU residents, GPU loads do not unload
+  vision, and VRAM/step-down/home-model logic ignores it. VRAM estimates come from the GGUF file
+  size on disk, not a parameter-count guess; this matters for Prism ternary quantizations.
 - The host-network proxy reaches Prism at `http://localhost:8083` because host port 8082 belongs to
   audio-server. Other compose services use `http://llama-server-prism:8082`. Prism is built from a
   pinned Prism ML release and runs its own binary with explicit flags; it does not use
@@ -1238,8 +1262,11 @@ python alpaca-puller.py pull qwen3.6-35b-a3b:q4_k_m
 python alpaca-puller.py pull username/repo.gguf --source huggingface
 python alpaca-puller.py pull model --no-resume   # fresh download
 python alpaca-puller.py import /models/partials/model.gguf --name model:q4_k_m --engine prism
+python alpaca-puller.py import /models/partials/model.gguf --name model:q4_k_m --engine vision
 python alpaca-puller.py reindex   # rebuild main router symlinks
 python alpaca-puller.py reindex --engine prism   # rebuild Prism router symlinks only
+python alpaca-puller.py reindex --engine vision   # rebuild vision router symlinks only
+python alpaca-puller.py migrate model_name --to vision   # move an existing model to CPU vision
 python alpaca-puller.py remove model_name
 ```
 
