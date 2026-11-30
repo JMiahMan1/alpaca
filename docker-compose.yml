@@ -171,6 +171,11 @@ services:
       - ./.alpaca-router:/router-models
       - ./.alpaca-router-prism:/router-models-prism
       - ./.slots-cache:/slots-cache
+      # Read/write: the proxy prunes the checkpoints the engines write here.
+      # Prism writes into its own /slots-cache (./.slots-cache-prism on the
+      # host), so the proxy must mount that dir too or it can never restore
+      # or delete those files.
+      - ./.slots-cache-prism:/slots-cache-prism
       - "${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock"
       - ./alpaca-proxy.py:/app/alpaca-proxy.py:ro
       - ./alpaca-puller.py:/app/alpaca-puller.py:ro
@@ -184,6 +189,12 @@ services:
       MODELS_DIR: /models
       ROUTER_MODELS_DIR: /router-models
       SLOTS_CACHE_DIR: /slots-cache
+      PRISM_SLOTS_CACHE_DIR: /slots-cache-prism
+      # Per-engine checkpoint bounds: count is fixed in the proxy (15), these
+      # two are tunable from .env. A save is skipped when the target filesystem
+      # has less than the minimum free space, however many files are present.
+      PROXY_SLOTS_CACHE_MAX_GB: ${PROXY_SLOTS_CACHE_MAX_GB:-6}
+      PROXY_SLOTS_CACHE_MIN_FREE_GB: ${PROXY_SLOTS_CACHE_MIN_FREE_GB:-10}
       TELEMETRY_DIR: /app/data/telemetry
       LLAMA_SERVER_URL: "http://localhost:8080"
       # The proxy is on the host network, so it reaches Prism through the

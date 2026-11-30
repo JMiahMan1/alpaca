@@ -436,6 +436,20 @@ changed file in them; `web/` and `data/` are directory mounts and are not affect
   `x-alpaca-prompt-keeper`, the caller's request source). Its checkpoint lands just before the end of the system
   prompt, so the next question reads only its own part: measured 27 s -> about 7 s. It never loads a model,
   waits for work in flight, images and settings scans, and saves no conversation file for its replay.
+- **Checkpoints live in the writing engine's mount, not one shared dir.** `save_slot_cache`, `restore_slot_cache`
+  and `prune_slots_cache` resolve the directory from `engine_for_backend_model`: main = `SLOTS_CACHE_DIR`
+  (`/slots-cache`, `./.slots-cache` on the host), Prism = `PRISM_SLOTS_CACHE_DIR` (`/slots-cache-prism`,
+  `./.slots-cache-prism`). The proxy now mounts both read-write. Prism's llama-server inherited
+  `slot-save-path = /slots-cache` from the puller's `[*]` defaults, so when it saved a checkpoint the file landed
+  in *its* mount while the proxy looked in the main one: restore never found it (new save every request) and prune
+  never deleted it. In one benchmark run 95 files x ~600 MB filled 58 GB of a 476 GB disk.
+- **Both count and total bytes are bounded, per engine dir.** After every successful save, and once at proxy
+  startup for every engine (`prune_all_slot_caches`), files older than the rest are deleted until the dir holds at
+  most 15 files *and* at most `PROXY_SLOTS_CACHE_MAX_GB` (default 6) of bytes. The byte cap caught what the count
+  cap could not: a handful of 64K checkpoints is already gigabytes.
+- **No save on a nearly full filesystem.** `save_slot_cache` calls `shutil.disk_usage` on the target engine dir
+  first and skips with a warning when it has less than `PROXY_SLOTS_CACHE_MIN_FREE_GB` (default 10) free. A save
+  that cannot be sized is skipped too; housekeeping must never be what fills the disk.
 - **Needs in models.ini** for the model it serves: `checkpoint-min-step = 512` (the default 8192 refuses a new
   checkpoint near an older one, so the replay's checkpoint is never made) and `ctx-checkpoints = 8` (every
   conversation file holds all of a slot's checkpoints, ~63 MiB each for kat-coder; 16 made 650 MB files).

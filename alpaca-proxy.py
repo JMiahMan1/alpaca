@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 import subprocess
 import threading
@@ -3099,6 +3100,10 @@ async def lifespan(app: FastAPI):
     # Restore completed request history from disk so the UI has the audit trail
     # even after a proxy restart (OOM, docker restart, etc.).
     _load_completed_requests()
+    # Checkpoints outlive the process that saved them. Sweep every engine's
+    # directory once: Prism's files are in a different mount and were the ones
+    # that used to grow without bound (95 files, ~58 GB in one benchmark run).
+    prune_all_slot_caches()
     await restore_models_on_recovery()
 
     # Start SD VRAM tracking background task
@@ -11441,6 +11446,19 @@ async def wait_for_slot(
 
 
 SLOTS_CACHE_DIR = os.getenv("SLOTS_CACHE_DIR", "/slots-cache")
+# Each engine writes checkpoints into its OWN /slots-cache mount: the Prism
+# container has ./.slots-cache-prism mounted there, never the main server's dir.
+# The proxy must read and prune the same directory the engine wrote to, or a
+# Prism checkpoint is never restored and never deleted.
+PRISM_SLOTS_CACHE_DIR = os.getenv("PRISM_SLOTS_CACHE_DIR", "/slots-cache-prism")
+SLOTS_CACHE_MAX_FILES = 15
+SLOTS_CACHE_MAX_BYTES = max(0, int(float(os.getenv("PROXY_SLOTS_CACHE_MAX_GB", "6")) * 1024**3))
+SLOTS_CACHE_MIN_FREE_BYTES = max(0, int(float(os.getenv("PROXY_SLOTS_CACHE_MIN_FREE_GB", "10")) * 1024**3))
+
+
+def slots_cache_dir_for_engine(engine: str) -> str:
+    """Directory the engine itself writes its slot checkpoints into."""
+    return PRISM_SLOTS_CACHE_DIR if engine == ENGINE_PRISM else SLOTS_CACHE_DIR
 
 
 def get_prefix_hash(model_name: str, messages: list, options: dict | None = None) -> str:
@@ -11480,7 +11498,8 @@ async def restore_slot_cache(backend_model: str, prefix_hash: str) -> bool:
     if not prefix_hash:
         return False
     filename = f"conv_{prefix_hash}.bin"
-    filepath = os.path.join(SLOTS_CACHE_DIR, filename)
+    engine = engine_for_backend_model(backend_model)
+    filepath = os.path.join(slots_cache_dir_for_engine(engine), filename)
     if not os.path.exists(filepath):
         return False
 
@@ -11489,7 +11508,7 @@ async def restore_slot_cache(backend_model: str, prefix_hash: str) -> bool:
         logger.info(f"Restoring KV Cache checkpoint {filename} into slot {target_slot_id}...")
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(
-                f"{engine_url_for_backend_model(backend_model)}/slots/{target_slot_id}",
+                f"{engine_url_for_engine(engine)}/slots/{target_slot_id}",
                 params={"action": "restore"},
                 json={"filename": filename, "model": backend_model},
                 timeout=10.0,
@@ -11546,19 +11565,32 @@ async def save_slot_cache(backend_model: str, new_prefix_hash: str, slot_id: int
     if not new_prefix_hash:
         return False
     filename = f"conv_{new_prefix_hash}.bin"
+    engine = engine_for_backend_model(backend_model)
+    cache_dir = slots_cache_dir_for_engine(engine)
     try:
-        os.makedirs(SLOTS_CACHE_DIR, exist_ok=True)
+        os.makedirs(cache_dir, exist_ok=True)
+        try:
+            free_bytes = shutil.disk_usage(cache_dir).free
+        except Exception as e:
+            logger.warning(f"Skipping KV Cache save {filename}: cannot check free space on {cache_dir}: {e}")
+            return False
+        if free_bytes < SLOTS_CACHE_MIN_FREE_BYTES:
+            logger.warning(
+                f"Skipping KV Cache save {filename}: only {free_bytes / 1024**3:.1f} GB free on {cache_dir} "
+                f"(need {SLOTS_CACHE_MIN_FREE_BYTES / 1024**3:.0f} GB)"
+            )
+            return False
         logger.info(f"Saving KV Cache checkpoint {filename} from slot {slot_id}...")
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(
-                f"{engine_url_for_backend_model(backend_model)}/slots/{slot_id}",
+                f"{engine_url_for_engine(engine)}/slots/{slot_id}",
                 params={"action": "save"},
                 json={"filename": filename, "model": backend_model},
                 timeout=10.0,
             )
             if resp.status_code == 200:
                 logger.info(f"Successfully saved KV Cache {filename} from slot {slot_id}")
-                prune_slots_cache()
+                prune_slots_cache(engine=engine)
                 return True
             else:
                 logger.warning(f"Failed to save slot {slot_id}: status {resp.status_code} {resp.text}")
@@ -11567,27 +11599,60 @@ async def save_slot_cache(backend_model: str, new_prefix_hash: str, slot_id: int
     return False
 
 
-def prune_slots_cache(max_files: int = 15):
+def prune_slots_cache(max_files: int = SLOTS_CACHE_MAX_FILES, engine: str = ENGINE_MAIN):
+    """Cap one engine's checkpoint dir by count AND total bytes, oldest first."""
+    cache_dir = slots_cache_dir_for_engine(engine)
     try:
-        if not os.path.exists(SLOTS_CACHE_DIR):
+        if not os.path.isdir(cache_dir):
             return
         files = [
-            os.path.join(SLOTS_CACHE_DIR, f)
-            for f in os.listdir(SLOTS_CACHE_DIR)
+            os.path.join(cache_dir, f)
+            for f in os.listdir(cache_dir)
             if f.startswith("conv_") and f.endswith(".bin")
         ]
-        if len(files) <= max_files:
-            return
-        files.sort(key=os.path.getmtime)
-        to_delete = files[: len(files) - max_files]
-        for f in to_delete:
+
+        def _mtime(path: str) -> float:
             try:
-                os.remove(f)
-                logger.info(f"Deleted old slot cache file: {f}")
+                return os.path.getmtime(path)
+            except OSError:
+                return 0.0
+
+        def _delete(path: str) -> bool:
+            try:
+                os.remove(path)
+                logger.info(f"Deleted old slot cache file: {path}")
+                return True
             except Exception as e:
-                logger.warning(f"Failed to delete {f}: {e}")
+                logger.warning(f"Failed to delete {path}: {e}")
+                return False
+
+        files.sort(key=_mtime)
+        excess = max(0, len(files) - max_files)
+        for path in files[:excess]:
+            _delete(path)
+
+        remaining = [p for p in files[excess:] if os.path.exists(p)]
+        total_bytes = 0
+        for path in remaining:
+            with suppress(OSError):
+                total_bytes += os.path.getsize(path)
+        for path in remaining:
+            if total_bytes <= SLOTS_CACHE_MAX_BYTES:
+                break
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            if _delete(path):
+                total_bytes -= size
     except Exception as e:
         logger.warning(f"Error pruning slots cache: {e}")
+
+
+def prune_all_slot_caches() -> None:
+    """Startup sweep: each engine has its own directory and its own caps."""
+    for engine in VALID_ENGINES:
+        prune_slots_cache(engine=engine)
 
 
 def _parse_sse_json_line(raw_line: str) -> dict | None:
