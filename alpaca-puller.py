@@ -41,9 +41,10 @@ PRISM_ROUTER_MODELS_DIR = os.getenv(
     if Path("/.dockerenv").exists()
     else str(Path(__file__).resolve().parent / ".alpaca-router-prism"),
 )
-# CPU-only llama.cpp engine for vision/OCR models. It has its own router dir
+# Additive llama.cpp engine for vision/OCR models. It has its own router dir
 # but shares the main server image and model store; its profile declares
-# engine=vision so the proxy routes it without ever unloading a GPU model.
+# engine=vision so the proxy routes it. VISION_GPU_MODE decides whether it is
+# isolated on the CPU, a full GPU peer, or auto-selects a hidden GPU twin.
 VISION_ROUTER_MODELS_DIR = os.getenv(
     "VISION_ROUTER_MODELS_DIR",
     "/router-models-vision"
@@ -54,6 +55,18 @@ ENGINE_MAIN = "main"
 ENGINE_PRISM = "prism"
 ENGINE_VISION = "vision"
 SUPPORTED_ENGINES = (ENGINE_MAIN, ENGINE_PRISM, ENGINE_VISION)
+
+# The vision engine's GPU use is a service-wide setting, not a profile key.
+# ``auto`` writes both a CPU preset and a hidden GPU twin; the proxy picks one
+# at load time. ``cpu``/``gpu`` write only the matching preset.
+VISION_GPU_MODES = ("auto", "cpu", "gpu")
+GPU_VARIANT_SUFFIX = "@gpu"
+
+
+def vision_gpu_mode() -> str:
+    """Vision GPU mode, read at call time so `.env` and tests are honoured."""
+    mode = str(os.getenv("VISION_GPU_MODE", "auto") or "auto").strip().lower()
+    return mode if mode in VISION_GPU_MODES else "auto"
 # The Prism fork is a different llama.cpp build. Only these b12232 preset keys
 # are safe in its [*] defaults; main-only keys are dropped with a log line.
 PRISM_INI_DEFAULT_KEYS = {
@@ -599,8 +612,9 @@ def update_models_ini():
     if get_engine() in (ENGINE_PRISM, ENGINE_VISION):
         engine = get_engine()
         # Both additive engines use the same conservative allow-list so a main
-        # preset key cannot crash-loop their server. The CPU-only vision engine
-        # then overrides the GPU layer count: it must never claim VRAM.
+        # preset key cannot crash-loop their server. In CPU mode vision's
+        # default must not claim VRAM; in gpu/auto mode the normal GPU default
+        # stays and auto adds a hidden @gpu twin beside each model section.
         allowed = PRISM_INI_DEFAULT_KEYS
         filtered_defaults = []
         for line in default_lines:
@@ -609,7 +623,7 @@ def update_models_ini():
                 filtered_defaults.append(line)
             else:
                 print(f"{engine} models.ini: dropping main-only [*] key {key}", file=sys.stderr)
-        if engine == ENGINE_VISION:
+        if engine == ENGINE_VISION and vision_gpu_mode() == "cpu":
             filtered_defaults = [
                 "n-gpu-layers = 0" if line.startswith("n-gpu-layers") else line for line in filtered_defaults
             ]
@@ -841,16 +855,36 @@ def update_models_ini():
                         model_settings["load-mode"] = "mmap"
 
                 if get_engine() == ENGINE_VISION:
-                    # A migrated profile may carry GPU settings from its old
-                    # engine. The vision server has no CUDA device, so force a
-                    # CPU-only preset and never leak those values into its ini.
-                    model_settings["n-gpu-layers"] = "0"
-                    model_settings["flash-attn"] = "off"
+                    # A migrated profile may carry settings from its old engine.
+                    # cpu/auto write a public CPU section; the hidden GPU twin
+                    # below is what auto selects when the card is free.
+                    gpu_settings = dict(model_settings)
+                    if flash_attn and not is_safe:
+                        gpu_settings["flash-attn"] = "on"
+                    else:
+                        gpu_settings["flash-attn"] = "off"
+                    if vision_gpu_mode() == "gpu":
+                        model_settings = gpu_settings
+                        model_settings["n-gpu-layers"] = "99"
+                    else:
+                        model_settings["n-gpu-layers"] = "0"
+                        model_settings["flash-attn"] = "off"
 
                 content.append(f"[{alias}]")
                 content.append(f"model = {container_dir}/{entry.name}")
                 for k, v in model_settings.items():
                     content.append(f"{k} = {v}")
+
+                if get_engine() == ENGINE_VISION and vision_gpu_mode() == "auto":
+                    # Hidden twin: no router symlink is made, so the public
+                    # model list stays exactly one entry per GGUF. The proxy
+                    # resolves this section at load time and rewrites learned
+                    # settings here instead of touching the public profile.
+                    gpu_settings["n-gpu-layers"] = "99"
+                    content.append(f"[{alias}{GPU_VARIANT_SUFFIX}]")
+                    content.append(f"model = {container_dir}/{entry.name}")
+                    for k, v in gpu_settings.items():
+                        content.append(f"{k} = {v}")
 
                 content.append("")
 

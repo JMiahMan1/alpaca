@@ -159,10 +159,12 @@ services:
               capabilities: [gpu]
 
   llama-server-vision:
-    # CPU-only llama.cpp engine for vision/OCR models. It reuses the exact
-    # image as the main llama-server (same Dockerfile + base image), but runs
-    # with CUDA hidden and no device reservation, so a Guardian image check
-    # never unloads the GPU model or makes the next voice request pay a reload.
+    # Additive llama.cpp engine for vision/OCR models. It reuses the exact
+    # image as the main llama-server (same Dockerfile + base image). With
+    # VISION_GPU_MODE=auto/gpu it is a GPU peer; with =cpu the entrypoint hides
+    # CUDA so a Guardian image check never unloads the GPU model. The device is
+    # always reserved here: the runtime decides visibility before any
+    # entrypoint runs, so CUDA_VISIBLE_DEVICES is toggled in the shell instead.
     # Additive: no compose profile (it downloads nothing new), no depends_on,
     # and nothing depends on it. An outage only makes vision models
     # unavailable; main and Prism keep working. Publishes 8084 on loopback,
@@ -191,36 +193,36 @@ services:
       - ./.slots-cache-vision:/slots-cache
     environment:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
-      # The image is CUDA-enabled; hiding the device makes llama.cpp fall
-      # back to CPU. No IPC_LOCK/memlock and no GPU reservation here.
-      CUDA_VISIBLE_DEVICES: ""
-      NVIDIA_VISIBLE_DEVICES: none
+      VISION_GPU_MODE: "${VISION_GPU_MODE:-auto}"
       LLAMA_REASONING_BUDGET: "${LLAMA_REASONING_BUDGET:?set LLAMA_REASONING_BUDGET in .env via the Settings UI}"
       LLAMA_REASONING_FORMAT: "${LLAMA_REASONING_FORMAT:?set LLAMA_REASONING_FORMAT in .env via the Settings UI}"
     entrypoint:
-      - /app/llama-server
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8084"
-      - --models-dir
-      - /models
-      - --models-preset
-      - /router-models-vision/models.ini
-      - --models-max
-      - "1"
-      - --no-models-autoload
-      - --jinja
-      - --threads
-      - "${VISION_THREADS:-6}"
-      - --reasoning-budget
-      - "${LLAMA_REASONING_BUDGET}"
-      - --reasoning-format
-      - "${LLAMA_REASONING_FORMAT}"
+      - /bin/sh
+      - -c
+      - |
+        if [ "$${VISION_GPU_MODE:-auto}" = "cpu" ]; then
+          export CUDA_VISIBLE_DEVICES=""
+        fi
+        exec /app/llama-server \
+          --host 0.0.0.0 \
+          --port 8084 \
+          --models-dir /models \
+          --models-preset /router-models-vision/models.ini \
+          --models-max 1 \
+          --no-models-autoload \
+          --jinja \
+          --threads "${VISION_THREADS:-6}" \
+          --reasoning-budget "${LLAMA_REASONING_BUDGET}" \
+          --reasoning-format "${LLAMA_REASONING_FORMAT}"
     deploy:
       resources:
         limits:
           memory: 16G
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
 
   alpaca-proxy:
     # routing state plus the completed-request buffer, which is capped
@@ -274,9 +276,9 @@ services:
       PRISM_LLAMA_SERVER_URL: "http://localhost:8083"
       PRISM_ROUTER_MODELS_DIR: "/router-models-prism"
       PRISM_LLAMA_DOCKER_CONTAINER: "llama-server-prism"
-      # CPU-only vision engine: optional, loopback-published, never a
-      # dependency of main-model paths. Its router dir is separate from the
-      # GPU routers, so a model marked engine=vision never evicts a GPU model.
+      # Vision engine: optional, loopback-published, never a dependency of
+      # main-model paths. Its router dir is separate from the GPU routers;
+      # VISION_GPU_MODE decides whether a vision load participates in swapping.
       VISION_LLAMA_SERVER_URL: "http://localhost:8084"
       VISION_ROUTER_MODELS_DIR: "/router-models-vision"
       VISION_LLAMA_DOCKER_CONTAINER: "llama-server-vision"

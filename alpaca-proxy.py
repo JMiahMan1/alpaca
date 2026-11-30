@@ -387,8 +387,10 @@ LOADED_MODELS_STATE_FILE = os.path.join(ROUTER_MODELS_DIR, ".loaded-models.json"
 #
 # All engine-specific behaviour lives in ENGINE_TABLE. ``uses_gpu`` is the one
 # capability that changes load/swap policy: main and Prism share the single GPU
-# (so one model at a time), while the vision engine is CPU-only and may hold a
-# model alongside either GPU engine without evicting it - in both directions.
+# (so one model at a time). Vision is controlled by ``VISION_GPU_MODE``:
+# ``cpu`` keeps it isolated beside the GPU engines, ``gpu`` makes it a normal
+# GPU peer, and ``auto`` (the default) decides per load - GPU when free, CPU
+# when a GPU model is busy, GPU again only when the CPU is overloaded too.
 ENGINE_MAIN = "main"
 ENGINE_PRISM = "prism"
 ENGINE_VISION = "vision"
@@ -398,11 +400,37 @@ PRISM_LLAMA_SERVER_URL = os.getenv("PRISM_LLAMA_SERVER_URL", "http://llama-serve
 PRISM_ROUTER_MODELS_DIR = os.getenv("PRISM_ROUTER_MODELS_DIR", "/router-models-prism")
 PRISM_LLAMA_DOCKER_CONTAINER = os.getenv("PRISM_LLAMA_DOCKER_CONTAINER", "llama-server-prism")
 
-# The CPU-only vision engine is optional: no other service waits for it, and an
-# outage only makes vision models unavailable (never main/Prism models).
+# The vision engine is optional: no other service waits for it, and an outage
+# only makes vision models unavailable (never main/Prism models).
 VISION_LLAMA_SERVER_URL = os.getenv("VISION_LLAMA_SERVER_URL", "http://llama-server-vision:8084")
 VISION_ROUTER_MODELS_DIR = os.getenv("VISION_ROUTER_MODELS_DIR", "/router-models-vision")
 VISION_LLAMA_DOCKER_CONTAINER = os.getenv("VISION_LLAMA_DOCKER_CONTAINER", "llama-server-vision")
+
+VISION_GPU_MODES = ("auto", "cpu", "gpu")
+GPU_VARIANT_SUFFIX = "@gpu"
+
+
+def vision_gpu_mode() -> str:
+    """The one vision capability setting. Read at call time so tests and runtime config agree."""
+    mode = str(os.getenv("VISION_GPU_MODE", "auto") or "auto").strip().lower()
+    return mode if mode in VISION_GPU_MODES else "auto"
+
+
+# Auto-mode vision loads that chose the GPU variant. A CPU vision load never
+# enters these sets, so it stays invisible to every GPU policy.
+_vision_gpu_residents: set[str] = set()
+_vision_gpu_sections: dict[str, str] = {}
+
+
+def forget_vision_variant(backend_model: str) -> None:
+    """Forget which preset a vision model used when it is unloaded."""
+    _vision_gpu_residents.discard(backend_model)
+    _vision_gpu_sections.pop(backend_model, None)
+
+
+def vision_variant_for(backend_model: str) -> str:
+    """Whether a vision model is currently running from its hidden GPU preset."""
+    return "gpu" if backend_model in _vision_gpu_residents else "cpu"
 
 # Each spec names module globals rather than snapshotting their values: tests
 # (and runtime config) patch LLAMA_SERVER_URL / ROUTER_MODELS_DIR / the Prism
@@ -452,19 +480,182 @@ def engine_label(engine: str) -> str:
 def engine_uses_gpu(engine: str) -> bool:
     """Whether an engine holds models on the GPU.
 
-    Defaults come from ENGINE_TABLE (vision is CPU-only); an
-    ``ENGINE_<NAME>_USES_GPU`` env var overrides the default for unusual hosts.
+    ``VISION_GPU_MODE`` is the only vision capability setting: ``cpu`` keeps
+    vision isolated, ``gpu`` makes it a peer, and ``auto`` reports GPU only
+    while a vision model is actually running from its hidden GPU preset.
     """
-    spec = engine_spec(engine)
-    raw = os.getenv(f"ENGINE_{str(engine).upper()}_USES_GPU")
-    if raw is None or not str(raw).strip():
-        return bool(spec["uses_gpu"])
-    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+    if engine == ENGINE_VISION:
+        mode = vision_gpu_mode()
+        if mode == "gpu":
+            return True
+        if mode == "cpu":
+            return False
+        return bool(_vision_gpu_residents)
+    return bool(engine_spec(engine)["uses_gpu"])
 
 
 def gpu_engines() -> tuple[str, ...]:
     """Engines that share the GPU, and therefore one resident model."""
     return tuple(e for e in VALID_ENGINES if engine_uses_gpu(e))
+
+
+# --------------------------------------------------------------------------- shared CPU sampling
+# /admin/system and the auto-mode vision decision must see the SAME CPU reading.
+# psutil.cpu_percent(interval=None) measures since its previous call, so a lone
+# call from a request handler would report "since the last request". The SD/VRAM
+# poller takes a light sample every 5 s; the vision decision uses a short rolling
+# average of those samples. No samples (or no psutil) means "not busy".
+VISION_CPU_BUSY_PERCENT = float(os.getenv("VISION_CPU_BUSY_PERCENT", "75"))
+VISION_CPU_BUSY_WINDOW_S = float(os.getenv("VISION_CPU_BUSY_WINDOW_S", "10"))
+_cpu_samples: deque[tuple[float, float]] = deque(maxlen=256)
+
+
+def sample_cpu_usage() -> dict[str, Any]:
+    """One psutil CPU/load reading. Used by /admin/system (unchanged output)."""
+    import psutil
+
+    return {
+        "percent": psutil.cpu_percent(interval=None),
+        "load_avg": [round(x, 2) for x in os.getloadavg()] if hasattr(os, "getloadavg") else [],
+    }
+
+
+def note_cpu_sample(now: float | None = None) -> None:
+    """Record a periodic sample for the vision CPU-busy decision."""
+    try:
+        percent = float(sample_cpu_usage()["percent"])
+    except Exception as exc:
+        logger.debug(f"CPU sample unavailable: {exc}")
+        return
+    _cpu_samples.append(((time.time() if now is None else now), percent))
+
+
+def cpu_is_busy(now: float | None = None) -> bool:
+    """True when the rolling CPU average is above the configured threshold."""
+    cutoff = (time.time() if now is None else now) - VISION_CPU_BUSY_WINDOW_S
+    recent = [percent for at, percent in _cpu_samples if at >= cutoff]
+    if not recent:
+        return False
+    return (sum(recent) / len(recent)) > VISION_CPU_BUSY_PERCENT
+
+
+# --------------------------------------------------------------------------- vision GPU variants
+def vision_variant_section(config, backend_model: str, engine: str, variant: str) -> str:
+    """The ini section to use for a vision load (the hidden ``@gpu`` twin for GPU)."""
+    base = _resolve_ini_section_name(config, backend_model, engine=engine)
+    if variant == "gpu":
+        twin = base + GPU_VARIANT_SUFFIX
+        if config.has_section(twin):
+            return twin
+    return base
+
+
+def vision_variant_suffix(backend_model: str) -> str:
+    """Suffix used when writing learned settings for a GPU variant.
+
+    Only the hidden variant gets VRAM step-downs and safe settings; the public
+    CPU section (and its profile overlay) must stay untouched.
+    """
+    return GPU_VARIANT_SUFFIX if backend_model in _vision_gpu_sections else ""
+
+
+async def _gpu_engine_residents(exclude_engine: str | None = None) -> list[dict]:
+    """Loaded/loading models on GPU engines, tagged with their ``_engine``.
+
+    Direct short-timeout probes, like ``_other_engine_loaded_models``: an
+    unreadable engine is treated as idle rather than delaying a vision load.
+    """
+    if client_httpx is None:
+        return []
+    result: list[dict] = []
+    for engine in gpu_engines():
+        if engine == exclude_engine:
+            continue
+        try:
+            resp = await asyncio.wait_for(
+                client_httpx.get(router_models_url_for_engine(engine), timeout=httpx.Timeout(2.0)),
+                timeout=5.0,
+            )
+            if resp.status_code != 200:
+                continue
+            data = resp.json().get("data") or []
+            result.extend(
+                dict(entry, _engine=engine)
+                for entry in data
+                if router_entry_status(entry) in ("loaded", "loading")
+            )
+        except Exception as exc:
+            logger.debug(f"No resident models readable from the {engine} engine: {exc}")
+    return result
+
+
+def _vision_model_file_mib(backend_model: str, engine: str, entry: dict | None = None) -> float:
+    """On-disk size of a vision GGUF plus its projector, in MiB."""
+    total = 0.0
+    candidates = []
+    path = _read_ini_model_setting(backend_model, "model", "", engine=engine)
+    if path:
+        candidates.append(path)
+    candidates.append(os.path.join(router_dir_for_engine(engine), f"{backend_model}.gguf"))
+    if entry and entry.get("file"):
+        candidates.append(str(entry["file"]))
+    seen = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            if os.path.isfile(candidate):
+                total += gguf_file_size_mib(candidate)
+                break
+        except Exception:
+            pass
+    for companions_dir in (
+        os.path.join(router_dir_for_engine(engine), "companions"),
+        os.path.join(router_dir_for_engine(ENGINE_MAIN), "companions"),
+    ):
+        try:
+            for name in os.listdir(companions_dir):
+                if "mmproj" not in name.lower():
+                    continue
+                path = os.path.join(companions_dir, name)
+                if os.path.isfile(path):
+                    total += gguf_file_size_mib(path)
+        except Exception:
+            pass
+    return total
+
+
+async def _choose_vision_variant(backend_model: str, engine: str, entry: dict | None = None) -> tuple[str, str]:
+    """Pick the vision preset for one load: ``(variant, reason)``."""
+    mode = vision_gpu_mode()
+    if mode == "gpu":
+        return "gpu", "GPU mode"
+    if mode == "cpu":
+        return "cpu", "CPU mode"
+
+    # auto: a model already loaded on the GPU keeps its variant.
+    if backend_model in _vision_gpu_residents:
+        return "gpu", "already loaded on GPU"
+
+    residents = await _gpu_engine_residents()
+    if not residents:
+        free_mib = await _get_available_vram_mib()
+        needed_mib = _vision_model_file_mib(backend_model, engine, entry)
+        free_budget = int(free_mib * 0.90) if free_mib is not None else None
+        if free_budget is not None and needed_mib + _VRAM_OVERHEAD_MIB <= free_budget:
+            return "gpu", "GPU free"
+        detail = f"need {int(needed_mib)} MiB, free {int(free_mib) if free_mib is not None else 'unknown'} MiB"
+        return "cpu", f"VRAM short: {detail}"
+
+    busy_id = str(residents[0].get("id") or residents[0].get("name") or "model")
+    in_flight = any(
+        active_requests.get(str(r.get("id")), 0) + queued_requests.get(str(r.get("id")), 0) > 0
+        for r in residents
+    )
+    if cpu_is_busy() and not in_flight:
+        return "gpu", f"GPU busy: {busy_id} loaded (CPU busy)"
+    return "cpu", f"GPU busy: {busy_id} loaded"
 
 
 def engine_url_for_engine(engine: str) -> str:
@@ -3025,6 +3216,7 @@ async def unload_model(model_name):
             else:
                 raise
     model_expires_at.pop(public_model_name(model_name), None)
+    forget_vision_variant(backend_model)
     await record_model_unloaded(model_name)
 
 
@@ -4831,6 +5023,11 @@ async def sd_vram_poll_loop() -> None:
     global active_llama_model, active_sd_model
     while True:
         try:
+            # Piggyback the rolling CPU sample on this existing 5 s loop so
+            # psutil.cpu_percent(interval=None) stays meaningful without a
+            # second periodic task.
+            note_cpu_sample()
+
             # 1. Poll llama-server
             if client_httpx:
                 try:
@@ -7052,10 +7249,7 @@ async def admin_system():
                 "used_gb": round(vm.used / 1e9, 2),
                 "used_pct": vm.percent,
             }
-            info["cpu_usage"] = {
-                "percent": psutil.cpu_percent(interval=None),
-                "load_avg": [round(x, 2) for x in os.getloadavg()] if hasattr(os, "getloadavg") else [],
-            }
+            info["cpu_usage"] = sample_cpu_usage()
         except Exception as e:
             logger.warning(f"Failed to fetch psutil system metrics: {e}")
 
@@ -9913,7 +10107,7 @@ def _resolve_ini_section_name(config, backend_model: str, engine: str | None = N
     return sanitized
 
 
-def _write_ini_model_setting(backend_model, key, value, engine: str | None = None):
+def _write_ini_model_setting(backend_model, key, value, engine: str | None = None, section_suffix: str = ""):
     """Write a setting to a model section in the model's engine models.ini. No-op if already correct."""
     engine = engine or engine_for_backend_model(backend_model)
     router_dir = router_dir_for_engine(engine)
@@ -9927,6 +10121,8 @@ def _write_ini_model_setting(backend_model, key, value, engine: str | None = Non
         config.read(ini_path)
 
         section = _resolve_ini_section_name(config, backend_model, engine=engine)
+        if section_suffix:
+            section = section + section_suffix
 
         if config.has_section(section) and config[section].get(key) == str(value):
             return
@@ -9937,8 +10133,10 @@ def _write_ini_model_setting(backend_model, key, value, engine: str | None = Non
             config.write(f)
         logger.info(f"Updated models.ini: [{section}] {key} = {value}")
 
-        # Also update profile.json to prevent reversion on reindexing
-        if section != "*":
+        # Also update profile.json to prevent reversion on reindexing. A hidden
+        # GPU variant has no public profile: learned settings stay in its own
+        # ini section only.
+        if section != "*" and not section_suffix:
             try:
                 profile_path = os.path.join(router_dir, f"{section}.profile.json")
                 profile = {}
@@ -10434,7 +10632,29 @@ async def _ensure_model_impl(
     router_models = resolved["router_models"]
     entry = resolved["entry"]
 
-    # Read n-gpu-layers preset from this engine's models.ini if available, otherwise default to -1
+    # auto mode decides which preset to load THIS time. A model already on the
+    # GPU keeps its variant; GPU engines always take priority for the card.
+    if engine == ENGINE_VISION and vision_gpu_mode() == "auto":
+        variant, reason = await _choose_vision_variant(backend_model, engine, entry)
+        if variant == "gpu":
+            _vision_gpu_residents.add(backend_model)
+            _vision_gpu_sections[backend_model] = GPU_VARIANT_SUFFIX
+        else:
+            forget_vision_variant(backend_model)
+        logger.info(f"Vision load {backend_model}: {variant} ({reason})")
+    elif engine == ENGINE_VISION:
+        variant = "gpu" if vision_gpu_mode() == "gpu" else "cpu"
+        if variant == "gpu":
+            _vision_gpu_residents.add(backend_model)
+            _vision_gpu_sections[backend_model] = GPU_VARIANT_SUFFIX
+        else:
+            forget_vision_variant(backend_model)
+    else:
+        variant = "cpu"
+
+    # Read n-gpu-layers preset from this engine's models.ini if available,
+    # otherwise default to -1. An auto-mode GPU vision load uses the hidden
+    # ``@gpu`` twin section but keeps the public model id.
     n_gpu_layers_preset = -1
     ini_path = os.path.join(router_dir_for_engine(engine), "models.ini")
     if os.path.exists(ini_path):
@@ -10443,7 +10663,7 @@ async def _ensure_model_impl(
 
             config = configparser.ConfigParser()
             config.read(ini_path)
-            section = _resolve_ini_section_name(config, backend_model, engine=engine)
+            section = vision_variant_section(config, backend_model, engine, variant)
             if config.has_section(section):
                 sec = config[section]
                 if "n-gpu-layers" in sec:
@@ -10459,9 +10679,9 @@ async def _ensure_model_impl(
     vram_before_swap: int | None = None
     if MAX_LOADED_MODELS == 1 and not skip_swap:
         # One GPU holds one model, so a load on a GPU engine must first evict a
-        # resident model from a *different GPU engine*. The CPU-only vision
-        # engine is deliberately outside this rule in both directions: a vision
-        # load never unloads a GPU model, and a GPU load never unloads vision.
+        # resident model from a *different GPU engine*. A vision model loaded on
+        # the GPU is a normal peer in both directions; a vision model on the CPU
+        # section stays outside the rule and never swaps with a GPU resident.
         # The probe is deliberately short: an unavailable peer has nothing
         # loaded and must not gate this engine's requests.
         peer_models = await _other_engine_loaded_models(engine)
@@ -10484,8 +10704,8 @@ async def _ensure_model_impl(
             other_engine = other.get("_engine") or next(
                 (e for e in gpu_engines() if e != engine), ENGINE_MAIN
             )
-            # The CPU-only engine never holds GPU memory: even a stale or
-            # hand-injected peer entry must never make a GPU load evict it.
+            # An engine kept on the CPU never holds GPU memory: even a stale
+            # or hand-injected peer entry must never make a GPU load evict it.
             if not engine_uses_gpu(other_engine):
                 continue
             await _wait_for_requests_to_finish(other_id, priority)
@@ -10681,9 +10901,9 @@ async def _ensure_model_impl(
             load_payload["spec_type"] = "draft-mtp"
             load_payload["spec_draft_n_max"] = 3
             load_payload["n_parallel"] = 1
-            _write_ini_model_setting(backend_model, "spec-type", "draft-mtp", engine=engine)
-            _write_ini_model_setting(backend_model, "spec-draft-n-max", "3", engine=engine)
-            _write_ini_model_setting(backend_model, "parallel", "1", engine=engine)
+            _write_ini_model_setting(backend_model, "spec-type", "draft-mtp", engine=engine, section_suffix=vision_variant_suffix(backend_model))
+            _write_ini_model_setting(backend_model, "spec-draft-n-max", "3", engine=engine, section_suffix=vision_variant_suffix(backend_model))
+            _write_ini_model_setting(backend_model, "parallel", "1", engine=engine, section_suffix=vision_variant_suffix(backend_model))
             logger.info(
                 f"Detected MTP heads in {backend_model} GGUF. Enabling speculative decoding (n_parallel forced to 1)."
             )
@@ -10739,7 +10959,7 @@ async def _ensure_model_impl(
     # Gated on a real GGUF file so unit tests without a model path don't
     # create phantom sections in the live models.ini.
     if model_path and os.path.exists(model_path):
-        _write_ini_model_setting(backend_model, "cache-reuse", "256", engine=engine)
+        _write_ini_model_setting(backend_model, "cache-reuse", "256", engine=engine, section_suffix=vision_variant_suffix(backend_model))
 
     # Proactive VRAM budgeting for dense models: if the model won't fit in GPU
     # VRAM with the current preset, compute RUNTIME-ONLY overrides (KV cache
@@ -11171,7 +11391,7 @@ async def _ensure_model_impl(
                         if key in _ANALYZER_SKIP_KEYS:
                             logger.debug(f"Auto-tuning: skipping '{key}' (managed by VRAM budget logic)")
                             continue
-                        _write_ini_model_setting(backend_model, key, val, engine=engine)
+                        _write_ini_model_setting(backend_model, key, val, engine=engine, section_suffix=vision_variant_suffix(backend_model))
                         applied[key] = val
                     if applied:
                         logger.info(f"Auto-tuning recovery applied configurations: {applied}")

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import configparser
 import importlib.util
 import json
+import logging
 import os
 import pathlib
 import tempfile
@@ -145,7 +147,7 @@ def proxy_env(tmp_path, monkeypatch):
     monkeypatch.setattr(proxy, "VISION_SLOTS_CACHE_DIR", state["vision_cache"])
     monkeypatch.setattr(proxy, "_COMPLETED_REQUESTS_PATH", tmp_path / "completed.jsonl")
     monkeypatch.setattr(proxy, "MODEL_ERRORS_FILE", tmp_path / "errors.jsonl")
-    monkeypatch.delenv("ENGINE_VISION_USES_GPU", raising=False)
+    monkeypatch.setenv("VISION_GPU_MODE", "cpu")
     for name in ("find_slot_for_request", "restore_slot_cache", "save_slot_cache",
                  "wait_for_llama_server", "wait_for_llama_server_or_restart",
                  "restart_llama_server"):
@@ -155,6 +157,9 @@ def proxy_env(tmp_path, monkeypatch):
     for name in ("active_requests", "queued_requests", "model_loading",
                  "_slot_waiters", "_slot_capacity_cache"):
         getattr(proxy, name).clear()
+    proxy._vision_gpu_residents.clear()
+    proxy._vision_gpu_sections.clear()
+    proxy._cpu_samples.clear()
     proxy.client_httpx = None
     yield state
     proxy.client_httpx = None
@@ -172,17 +177,30 @@ def resident_entry(model_id, engine=None):
 
 
 @pytest.mark.asyncio
-async def test_vision_engine_is_registered_as_cpu_only(proxy_env, monkeypatch):
+async def test_vision_gpu_modes(proxy_env, monkeypatch):
     assert proxy.ENGINE_VISION in proxy.VALID_ENGINES
     assert proxy.engine_spec(proxy.ENGINE_VISION)["uses_gpu"] is False
-    assert proxy.gpu_engines() == (proxy.ENGINE_MAIN, proxy.ENGINE_PRISM)
 
-    monkeypatch.setenv("ENGINE_VISION_USES_GPU", "true")
+    monkeypatch.delenv("VISION_GPU_MODE", raising=False)
+    assert proxy.vision_gpu_mode() == "auto"
+    assert proxy.engine_uses_gpu(proxy.ENGINE_VISION) is False
+    assert proxy.ENGINE_VISION not in proxy.gpu_engines()
+
+    monkeypatch.setenv("VISION_GPU_MODE", "nonsense")
+    assert proxy.vision_gpu_mode() == "auto"
+
+    monkeypatch.setenv("VISION_GPU_MODE", "cpu")
+    assert proxy.engine_uses_gpu(proxy.ENGINE_VISION) is False
+    assert proxy.ENGINE_VISION not in proxy.gpu_engines()
+
+    monkeypatch.setenv("VISION_GPU_MODE", "gpu")
     assert proxy.engine_uses_gpu(proxy.ENGINE_VISION) is True
     assert proxy.ENGINE_VISION in proxy.gpu_engines()
 
-    monkeypatch.setenv("ENGINE_VISION_USES_GPU", "no")
-    assert proxy.engine_uses_gpu(proxy.ENGINE_VISION) is False
+    monkeypatch.setenv("VISION_GPU_MODE", "auto")
+    proxy._vision_gpu_residents.add("eye--q4")
+    assert proxy.engine_uses_gpu(proxy.ENGINE_VISION) is True
+    assert proxy.ENGINE_VISION in proxy.gpu_engines()
 
 
 @pytest.mark.asyncio
@@ -398,6 +416,7 @@ def puller_env(tmp_path, monkeypatch):
     monkeypatch.setattr(puller, "PRISM_ROUTER_MODELS_DIR", state["prism_router"])
     monkeypatch.setattr(puller, "VISION_ROUTER_MODELS_DIR", state["vision_router"])
     monkeypatch.setenv("VISION_ROUTER_MODELS_DIR", str(state["vision_router"]))
+    monkeypatch.setenv("VISION_GPU_MODE", "cpu")
     monkeypatch.setattr(puller, "_ENGINE", puller.ENGINE_MAIN)
     yield state
 
@@ -438,6 +457,27 @@ def test_vision_reindex_is_isolated_and_cpu_only(puller_env, monkeypatch):
     ini = (puller_env["vision_router"] / "models.ini").read_text()
     assert "n-gpu-layers = 0" in ini
     assert "n-gpu-layers = 99" not in ini
+
+
+def test_vision_auto_reindex_writes_hidden_gpu_twin(puller_env, monkeypatch):
+    monkeypatch.setenv("VISION_GPU_MODE", "auto")
+    add_local_manifest(puller_env["models"], "eye")
+    write_profile(puller_env["vision_router"], "eye--latest", puller.ENGINE_VISION)
+    monkeypatch.setattr(puller, "_ENGINE", puller.ENGINE_VISION)
+
+    puller.main(["reindex", "--engine", "vision"])
+
+    public_link = puller_env["vision_router"] / "eye--latest.gguf"
+    assert public_link.exists()
+    assert not (puller_env["vision_router"] / "eye--latest@gpu.gguf").exists()
+    ini = (puller_env["vision_router"] / "models.ini").read_text()
+    assert "[eye--latest]" in ini
+    assert "[eye--latest@gpu]" in ini
+    public_section = ini.split("[eye--latest]\n", 1)[1].split("\n[", 1)[0]
+    gpu_section = ini.split("[eye--latest@gpu]\n", 1)[1]
+    assert "n-gpu-layers = 0" in public_section
+    assert "n-gpu-layers = 99" in gpu_section
+    assert "model = " in gpu_section
 
 
 def test_migration_moves_only_the_model_and_keeps_companions(puller_env, monkeypatch):
@@ -482,7 +522,7 @@ def _entrypoint(service):
     return " ".join(str(part) for part in value)
 
 
-def test_compose_adds_cpu_only_vision_without_touching_other_services():
+def test_compose_adds_mode_switchable_vision_without_touching_other_services():
     compose = yaml.safe_load((REPO / "docker-compose.yml").read_text())
     services = compose["services"]
     main = services["llama-server"]
@@ -497,11 +537,17 @@ def test_compose_adds_cpu_only_vision_without_touching_other_services():
         assert "llama-server-vision" not in depends, name
 
     env = _env(vision)
-    assert env["CUDA_VISIBLE_DEVICES"] == ""
-    assert env["NVIDIA_VISIBLE_DEVICES"] == "none"
-    assert not vision.get("devices")
+    assert "${VISION_GPU_MODE:-auto}" in env["VISION_GPU_MODE"]
+    assert "CUDA_VISIBLE_DEVICES" not in env
+    assert "NVIDIA_VISIBLE_DEVICES" not in env
     reservations = vision.get("deploy", {}).get("resources", {}).get("reservations") or {}
-    assert not reservations.get("devices")
+    devices = reservations.get("devices") or []
+    assert any(
+        device.get("driver") == "nvidia"
+        and str(device.get("count")) == "all"
+        and "gpu" in (device.get("capabilities") or [])
+        for device in devices
+    )
 
     assert "127.0.0.1:8084:8084" in vision.get("ports", [])
     volumes = vision.get("volumes", [])
@@ -510,10 +556,13 @@ def test_compose_adds_cpu_only_vision_without_touching_other_services():
     assert vision.get("mem_limit") == "16g"
 
     entry = _entrypoint(vision)
+    assert "/bin/sh" in entry
+    assert "$${VISION_GPU_MODE:-auto}" in entry
+    assert 'CUDA_VISIBLE_DEVICES=""' in entry
     assert "/app/llama-server" in entry
     assert "--port 8084" in entry
     assert "--models-preset /router-models-vision/models.ini" in entry
-    assert "--threads ${VISION_THREADS:-6}" in entry
+    assert "--threads " in entry and "${VISION_THREADS:-6}" in entry
     assert "llama-server-flags.py" not in entry
     assert "llama-server-entrypoint.sh" not in entry
 
@@ -525,6 +574,9 @@ def test_vision_documentation_and_runtime_state_are_declared():
     assert ".slots-cache-vision/" in gitignore
     assert "VISION_LLAMA_SERVER_URL=http://localhost:8084" in env_example
     assert "VISION_ROUTER_MODELS_DIR=.alpaca-router-vision" in env_example
+    assert "VISION_GPU_MODE=auto" in env_example
+    assert "VISION_CPU_BUSY_PERCENT=75" in env_example
+    assert "VISION_CPU_BUSY_WINDOW_S=10" in env_example
     assert "VISION_THREADS=6" in env_example
 
 
@@ -560,3 +612,191 @@ async def test_vision_slot_cache_has_its_own_dir_and_prune_sweeps_it(proxy_env, 
     proxy.prune_all_slot_caches()
 
     assert len(list(proxy_env["vision_cache"].glob("conv_*.bin"))) <= 1
+
+
+def _patch_auto_decision(
+    monkeypatch,
+    *,
+    residents=None,
+    free_mib=8192,
+    needed_mib=4000,
+    cpu_busy=False,
+):
+    monkeypatch.setenv("VISION_GPU_MODE", "auto")
+    monkeypatch.setattr(proxy, "_gpu_engine_residents", AsyncMock(return_value=list(residents or [])))
+    monkeypatch.setattr(proxy, "_get_available_vram_mib", AsyncMock(return_value=free_mib))
+    monkeypatch.setattr(proxy, "_vision_model_file_mib", lambda *args, **kwargs: needed_mib)
+    monkeypatch.setattr(proxy, "cpu_is_busy", lambda now=None: cpu_busy)
+
+
+@pytest.mark.asyncio
+async def test_auto_vision_uses_gpu_when_the_card_is_free(proxy_env, monkeypatch):
+    _patch_auto_decision(monkeypatch)
+
+    variant, reason = await proxy._choose_vision_variant("eye--q4", proxy.ENGINE_VISION, {})
+
+    assert (variant, reason) == ("gpu", "GPU free")
+
+
+@pytest.mark.asyncio
+async def test_auto_vision_stays_on_cpu_when_gpu_busy_and_cpu_calm(proxy_env, monkeypatch):
+    _patch_auto_decision(
+        monkeypatch,
+        residents=[resident_entry("main--q4", proxy.ENGINE_MAIN)],
+        cpu_busy=False,
+    )
+
+    variant, reason = await proxy._choose_vision_variant("eye--q4", proxy.ENGINE_VISION, {})
+
+    assert variant == "cpu"
+    assert "GPU busy" in reason
+    assert "CPU busy" not in reason
+
+
+@pytest.mark.asyncio
+async def test_auto_vision_uses_gpu_when_gpu_busy_but_cpu_busy_too(proxy_env, monkeypatch):
+    _patch_auto_decision(
+        monkeypatch,
+        residents=[resident_entry("main--q4", proxy.ENGINE_MAIN)],
+        cpu_busy=True,
+    )
+
+    variant, reason = await proxy._choose_vision_variant("eye--q4", proxy.ENGINE_VISION, {})
+
+    assert variant == "gpu"
+    assert "CPU busy" in reason
+
+
+@pytest.mark.asyncio
+async def test_auto_vision_never_displaces_gpu_work_in_flight(proxy_env, monkeypatch):
+    _patch_auto_decision(
+        monkeypatch,
+        residents=[resident_entry("main--q4", proxy.ENGINE_MAIN)],
+        cpu_busy=True,
+    )
+    proxy.active_requests["main--q4"] = 1
+
+    variant, reason = await proxy._choose_vision_variant("eye--q4", proxy.ENGINE_VISION, {})
+
+    assert variant == "cpu"
+    assert "GPU busy" in reason
+
+
+@pytest.mark.asyncio
+async def test_auto_vision_checks_the_existing_vram_margin(proxy_env, monkeypatch):
+    # 8000 MiB * 90% = 7200 MiB budget; 7000 MiB model + 256 MiB overhead does not fit.
+    _patch_auto_decision(monkeypatch, free_mib=8000, needed_mib=7000)
+
+    variant, reason = await proxy._choose_vision_variant("eye--q4", proxy.ENGINE_VISION, {})
+
+    assert variant == "cpu"
+    assert reason.startswith("VRAM short")
+    assert "7256" not in reason  # the margin, not just raw MiB, decided it
+
+
+def test_cpu_busy_helper_ignores_old_samples(proxy_env):
+    proxy._cpu_samples.clear()
+    assert proxy.cpu_is_busy() is False
+
+    proxy._cpu_samples.append((time.time() - 60, 99.0))
+    assert proxy.cpu_is_busy() is False
+
+    proxy._cpu_samples.append((time.time(), 99.0))
+    assert proxy.cpu_is_busy() is True
+
+
+def test_vision_vram_estimate_includes_the_projector(proxy_env, monkeypatch):
+    model = proxy_env["vision_router"] / "eye--q4.gguf"
+    write_gguf(model)
+    companions = proxy_env["vision_router"] / "companions"
+    companions.mkdir(parents=True, exist_ok=True)
+    projector = companions / "mmproj-F16.gguf"
+    projector.write_bytes(b"x" * 1024)
+    monkeypatch.setattr(proxy, "_read_ini_model_setting", lambda *args, **kwargs: str(model))
+
+    expected = proxy.gguf_file_size_mib(str(model)) + proxy.gguf_file_size_mib(str(projector))
+    assert proxy._vision_model_file_mib("eye--q4", proxy.ENGINE_VISION) == pytest.approx(expected)
+
+
+def test_vision_gpu_variant_uses_the_hidden_ini_section(proxy_env):
+    config = configparser.ConfigParser()
+    config.read_string(
+        "[eye--q4]\nmodel = eye--q4.gguf\nn-gpu-layers = 0\n"
+        "\n[eye--q4@gpu]\nmodel = eye--q4.gguf\nn-gpu-layers = 99\n"
+    )
+
+    assert proxy.vision_variant_section(config, "eye--q4", proxy.ENGINE_VISION, "cpu") == "eye--q4"
+    assert proxy.vision_variant_section(config, "eye--q4", proxy.ENGINE_VISION, "gpu") == "eye--q4@gpu"
+
+
+@pytest.mark.asyncio
+async def test_auto_vision_load_logs_one_variant_line(proxy_env, monkeypatch, caplog):
+    monkeypatch.setenv("VISION_GPU_MODE", "auto")
+    monkeypatch.setattr(proxy, "_choose_vision_variant", AsyncMock(return_value=("gpu", "GPU free")))
+    monkeypatch.setattr(proxy, "_other_engine_loaded_models", AsyncMock(return_value=[]))
+    monkeypatch.setattr(proxy, "_get_gpu_vram_used_mib", AsyncMock(return_value=100))
+    monkeypatch.setattr(proxy, "post_router_model_action", AsyncMock())
+    monkeypatch.setattr(proxy, "record_model_unloaded_by_backend_id", AsyncMock())
+    monkeypatch.setattr(proxy, "_wait_release_for_engine", AsyncMock())
+    monkeypatch.setattr(proxy, "_is_healthy_for_engine", AsyncMock(side_effect=StopHere()))
+    caplog.set_level(logging.INFO, logger=proxy.logger.name)
+
+    with pytest.raises(StopHere):
+        await proxy._ensure_model_impl("eye:q4", resolved=_resolved(proxy.ENGINE_VISION, "eye--q4"))
+
+    lines = [record.message for record in caplog.records if record.message.startswith("Vision load ")]
+    assert lines == ["Vision load eye--q4: gpu (GPU free)"]
+    assert proxy.vision_variant_for("eye--q4") == "gpu"
+
+
+@pytest.mark.asyncio
+async def test_gpu_mode_vision_is_a_full_gpu_peer(proxy_env, monkeypatch):
+    monkeypatch.setenv("VISION_GPU_MODE", "gpu")
+    unload = AsyncMock()
+    vram = AsyncMock(return_value=100)
+    monkeypatch.setattr(proxy, "MAX_LOADED_MODELS", 1)
+    monkeypatch.setattr(
+        proxy,
+        "_other_engine_loaded_models",
+        AsyncMock(return_value=[resident_entry("prism--q4", proxy.ENGINE_PRISM)]),
+    )
+    monkeypatch.setattr(proxy, "_get_gpu_vram_used_mib", vram)
+    monkeypatch.setattr(proxy, "post_router_model_action", unload)
+    monkeypatch.setattr(proxy, "record_model_unloaded_by_backend_id", AsyncMock())
+    monkeypatch.setattr(proxy, "_wait_release_for_engine", AsyncMock())
+    monkeypatch.setattr(proxy, "_is_healthy_for_engine", AsyncMock(side_effect=StopHere()))
+
+    with pytest.raises(StopHere):
+        await proxy._ensure_model_impl("eye:q4", resolved=_resolved(proxy.ENGINE_VISION, "eye--q4"))
+
+    assert unload.await_count == 1
+    assert unload.await_args.args == ("unload", "prism--q4")
+    assert unload.await_args.kwargs == {"engine": proxy.ENGINE_PRISM}
+    assert vram.await_count == 1
+
+
+def test_learned_settings_on_hidden_variant_leave_the_public_profile_alone(proxy_env):
+    ini = proxy_env["vision_router"] / "models.ini"
+    ini.write_text(
+        "[eye--q4]\nmodel = eye--q4.gguf\nn-gpu-layers = 0\n"
+        "\n[eye--q4@gpu]\nmodel = eye--q4.gguf\nn-gpu-layers = 99\n"
+    )
+    profile = proxy_env["vision_router"] / "eye--q4.profile.json"
+    original = {"engine": proxy.ENGINE_VISION, "n-gpu-layers": 0}
+    profile.write_text(json.dumps(original))
+    proxy._vision_gpu_sections["eye--q4"] = proxy.GPU_VARIANT_SUFFIX
+
+    proxy._write_ini_model_setting(
+        "eye--q4",
+        "n-gpu-layers",
+        9,
+        engine=proxy.ENGINE_VISION,
+        section_suffix=proxy.vision_variant_suffix("eye--q4"),
+    )
+
+    text = ini.read_text()
+    public_section = text.split("[eye--q4]\n", 1)[1].split("\n[", 1)[0]
+    gpu_section = text.split("[eye--q4@gpu]\n", 1)[1]
+    assert "n-gpu-layers = 0" in public_section
+    assert "n-gpu-layers = 9" in gpu_section
+    assert json.loads(profile.read_text()) == original
