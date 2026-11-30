@@ -109,6 +109,7 @@ def test_prism_matches_the_main_servers_service_hygiene(services):
     assert "${TZ" in env["TZ"]
     assert env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
     assert str(env["GGML_CUDA_DISABLE_GRAPHS"]) == "1"
+    assert str(env["GGML_CUDA_ENABLE_UNIFIED_MEMORY"]) == "1"
 
 
 def test_prism_memory_caps_agree_at_40g(services):

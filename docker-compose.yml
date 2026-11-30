@@ -113,6 +113,8 @@ services:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
       CUDA_DEVICE_ORDER: PCI_BUS_ID
       GGML_CUDA_DISABLE_GRAPHS: "1"
+      # Unified (managed) memory lets the fork overcommit the 8 GB card on Linux, the way the Windows driver spills to shared memory: Bonsai PTQ1_0 runs 64K q8_0 KV this way (full speed until the context fills past ~56K, then slower).
+      GGML_CUDA_ENABLE_UNIFIED_MEMORY: "1"
     entrypoint:
       - /prism/llama-server
       - --host

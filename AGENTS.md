@@ -153,6 +153,7 @@ their images and need `sudo docker compose up -d --build <service>` (`audio_loop
   audio-server. Other compose services use `http://llama-server-prism:8082`. Prism is built from a
   pinned Prism ML release and runs its own binary with explicit flags; it does not use
   `llama-server-entrypoint.sh` or `llama-server-flags.py`.
+- The Prism service sets `GGML_CUDA_ENABLE_UNIFIED_MEMORY=1` alongside `GGML_CUDA_DISABLE_GRAPHS=1` so the fork can overcommit the 8 GB card on Linux via CUDA managed memory (like the Windows driver's shared-memory spill): Bonsai PTQ1_0 runs 64K q8_0 KV this way, at full speed until context fills past ~56K, then slower.
 
 ### Model Pulling
 - Pulls run as **subprocesses** (`alpaca-puller.py pull <model>`) in background threads
