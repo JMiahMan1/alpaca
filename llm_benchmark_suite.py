@@ -59,6 +59,17 @@ ONLINE_BENCHMARK_THROTTLE_S = 3.0
 # web dashboard's merge order. Nothing here is test-specific: a per-model
 # setting applies to every benchmark test run for that model, so a model
 # profile fully controls how long the model is allowed to think.
+#
+# The optional Prism engine keeps its own models.ini and profile overlays in a
+# separate router directory (`.alpaca-router-prism` on the host,
+# `/router-models-prism` in the containers), just as the proxy and puller do.
+# MODELS_INI_PATH points at the MAIN engine only, so it must never redirect a
+# Prism model's lookup.
+_ENGINE_MAIN = "main"
+_ENGINE_PRISM = "prism"
+_PROFILE_SUFFIXES = (".profile.json", ".gguf.profile.json", ".safetensors.profile.json")
+
+
 def _models_ini_candidates() -> list[Path]:
     env = os.getenv("MODELS_INI_PATH", "").strip()
     if env:
@@ -69,6 +80,18 @@ def _models_ini_candidates() -> list[Path]:
         # Standard in-container location: compose mounts .alpaca-router at
         # /router-models (ROUTER_MODELS_DIR), so models.ini lands there.
         Path("/router-models/models.ini"),
+    ]
+
+
+def _prism_models_ini_candidates() -> list[Path]:
+    """models.ini candidates for the opt-in Prism engine's router directory."""
+    env = os.getenv("PRISM_ROUTER_MODELS_DIR", "").strip()
+    if env:
+        return [Path(env) / "models.ini"]
+    return [
+        Path(__file__).parent / ".alpaca-router-prism" / "models.ini",
+        Path(".alpaca-router-prism/models.ini"),
+        Path("/router-models-prism/models.ini"),
     ]
 
 
@@ -100,7 +123,7 @@ def _profile_overlay(ini_dir: Path, model: str) -> dict:
     """
     merged: dict = {}
     for alias in _model_section_names(model):
-        for ext in (".profile.json", ".gguf.profile.json", ".safetensors.profile.json"):
+        for ext in _PROFILE_SUFFIXES:
             candidate = ini_dir / f"{alias}{ext}"
             try:
                 if candidate.exists():
@@ -112,16 +135,60 @@ def _profile_overlay(ini_dir: Path, model: str) -> dict:
     return merged
 
 
+def _dir_has_model(ini_candidates: list[Path], model: str) -> bool:
+    """Whether an ini candidate owns a section or a profile overlay for ``model``."""
+    checked_dirs: set[Path] = set()
+    for ini in ini_candidates:
+        try:
+            if ini.exists():
+                cp = configparser.ConfigParser(delimiters=("=",))
+                cp.read(ini)
+                if any(cp.has_section(name) for name in _model_section_names(model)):
+                    return True
+        except Exception:
+            continue
+        if ini.parent in checked_dirs:
+            continue
+        checked_dirs.add(ini.parent)
+        for alias in _model_section_names(model):
+            for ext in _PROFILE_SUFFIXES:
+                try:
+                    if (ini.parent / f"{alias}{ext}").exists():
+                        return True
+                except Exception:
+                    continue
+    return False
+
+
+def _model_engine(model: str) -> str:
+    """Router directory that owns this model's profile.
+
+    A model with its section/profile in the Prism router dir (where the harness
+    writes ``"engine": "prism"``) is a Prism model; everything else stays on
+    main. Main is checked first, so a model present in both dirs resolves to
+    main exactly as it did before Prism existed.
+    """
+    if _dir_has_model(_models_ini_candidates(), model):
+        return _ENGINE_MAIN
+    if _dir_has_model(_prism_models_ini_candidates(), model):
+        return _ENGINE_PRISM
+    return _ENGINE_MAIN
+
+
 def _model_profile_raw(model: str) -> dict:
     """Merged per-model settings dict: models.ini section + profile overlay.
 
-    Resolution order per key: ``[model]`` / ``[model--latest]`` section, then
-    the ``{alias}.profile.json`` companion overlay, then the global defaults
-    (``[*]`` then ``[DEFAULT]``).
+    Read from the router dir of the model's own engine (main first, Prism for
+    Prism-only models). Resolution order per key: ``[model]`` /
+    ``[model--latest]`` section, then the ``{alias}.profile.json`` companion
+    overlay, then that engine's global defaults (``[*]`` then ``[DEFAULT]``).
     """
     profile: dict = {}
     ini_dir: Path | None = None
-    for ini in _models_ini_candidates():
+    ini_candidates = (
+        _prism_models_ini_candidates() if _model_engine(model) == _ENGINE_PRISM else _models_ini_candidates()
+    )
+    for ini in ini_candidates:
         try:
             if not ini.exists():
                 continue
