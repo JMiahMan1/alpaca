@@ -454,6 +454,37 @@ changed file in them; `web/` and `data/` are directory mounts and are not affect
   "mtp_incompatible", "crashed"]`). The response lists what was cleared. Clearing a safe-settings or MTP mark
   rewrites models.ini through `update_models_ini` (skipped while a settings scan holds its lock).
 
+### GPU placement is the model's own (vision excepted)
+- **Only vision models may move between CPU and GPU at runtime.** That is the vision engine's
+  `VISION_GPU_MODE` / hidden `@gpu`-twin choice. For every other model the persisted preset
+  (`n-gpu-layers`, `cache-type-k/v`, `ctx-size`, flash attention) is the only authority:
+  `runtime_gpu_override_allowed(engine)` is `engine == ENGINE_VISION`, and it gates every runtime
+  rewrite - the dense-model VRAM budget, the KV-cache/ctx ladder, the Safe Settings escalation and
+  the OOM CPU fallback. A CPU-configured model (`n-gpu-layers = 0`) is never raised to GPU layers.
+- **Why:** the proxy used to "budget" VRAM at load time. On 2026-11-30 it reloaded a 1-bit Bonsai
+  (6 GB file, `ngl 99`, q8_0 KV) with 5 GPU layers and q4_0 KV mid-mission (26 tok/s prompt
+  processing instead of ~490), and pushed a CPU-configured VL model to 28 GPU layers, taking
+  2.4 GB and displacing the resident model. The estimate behind it charged ~47.6 GB for a 6 GB
+  file because it counted the hidden dimension for KV on a low-bit ternary quant.
+- **What happens instead:** a model that does not fit gets the card freed (peer unload + release
+  wait, the swap path above), then loads with its own settings. If it still fails, the proxy logs
+  `logger.critical` and raises HTTP 500 with a clear detail (`_raise_load_failure_for_engine`);
+  nothing is silently degraded. MTP disable on a crash is still allowed for non-vision models: it
+  reverts the proxy's own auto-detected speculative decoding, not a placement/quality choice.
+- **The estimate is vision-only now** (`_estimate_vram_mib` <- `_compute_safe_n_gpu_layers` <-
+  `_budget_dense_model_vram`, called only at the two vision-gated sites). Weights come from the
+  real GGUF file size and KV from the attention geometry (head_count/head_count_kv, key/value
+  length, `full_attention_interval`, sliding window), so low-bit/ternary quants are sized
+  correctly. `.vram-downgrades.json` is **advisory only**: it feeds the Recommendations UI and
+  `reset-learned-state`; no load path reads it, so a stale step-down counter cannot resurrect an
+  old override after a restart.
+- **A CPU-configured section is written with `device = none`** (`alpaca-puller.py`
+  `update_models_ini`), so llama.cpp registers no GPU device at all and the model cannot allocate
+  (or displace a resident model's) VRAM. This covers main/prism CPU sections and vision
+  cpu/auto public sections; the hidden `@gpu` twin never carries it. `device` is in
+  `LLAMA_PRESET_KEYS`, and `--device none` is verified present in the main image (b12708) and the
+  Prism fork (prism-b12232).
+
 ### Prompt keeper (`PROXY_PROMPT_KEEPER`, on by default)
 - **Why:** kat-coder and the qwen3.5/3.6 MoEs are hybrid (recurrent layers), so llama-server cannot reuse an
   arbitrary cached prefix: it rolls a slot back only to a saved context checkpoint at or before the first token

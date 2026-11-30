@@ -9885,6 +9885,20 @@ def _supports_flash_attn(meta: dict) -> bool:
     return arch not in _FA_UNSUPPORTED_ARCHS
 
 
+def runtime_gpu_override_allowed(engine: str) -> bool:
+    """Whether a load on ``engine`` may be given a RUNTIME GPU-placement override.
+
+    Only vision-language (VL) models may be switched between CPU and GPU at
+    runtime; that is the vision engine's hidden-GPU-twin vs public-CPU-variant
+    choice. For every other model the persisted ``n-gpu-layers`` preset /
+    profile is the only authority, so a runtime step-down override (the VRAM
+    budget rewriting ``n-gpu_layers`` at load time) is not an option there - it
+    is a bug for the proxy to silently rewrite GPU placement of a model that is
+    not VL-capable.
+    """
+    return engine == ENGINE_VISION
+
+
 # ---------------------------------------------------------------------------
 # VRAM-aware n_gpu_layers computation (metadata-driven, no hardcoded model names)
 #
@@ -9931,13 +9945,57 @@ async def _get_available_vram_mib() -> int | None:
     return None
 
 
+def _kv_cache_mib(meta, n_ctx, cache_type, n_parallel, n_gpu_layers):
+    """KV-cache VRAM for `n_gpu_layers` layers of this model at `n_ctx` tokens.
+
+    KV is charged per attention head, not per hidden dimension: a GQA model with
+    four times fewer KV heads than query heads keeps a quarter of the cache, and
+    hybrid models (``full_attention_interval``) or sliding-window models keep only
+    a fraction of their layers at full context. Charging hidden_dim x layers
+    over-estimated ternary-bonsai-2.5-27b by ~8x (~47.6 GB for a 6 GB file).
+    """
+    arch, n_layers, n_embd = _get_model_arch_meta(meta)
+    if n_layers <= 0 or n_gpu_layers <= 0:
+        return 0.0
+    kv_bytes = _KV_CACHE_BYTES.get(cache_type, 2)
+    n_head = int(meta.get(f"{arch}.attention.head_count", 0) or 0)
+    n_head_kv = int(meta.get(f"{arch}.attention.head_count_kv", 0) or 0) or n_head
+    head_dim = int(meta.get(f"{arch}.attention.key_length", 0) or 0)
+    if head_dim <= 0 and n_head > 0 and n_embd:
+        head_dim = n_embd // n_head
+    value_dim = int(meta.get(f"{arch}.attention.value_length", 0) or 0) or head_dim
+    if n_head_kv <= 0 or head_dim <= 0:
+        # No attention geometry in the metadata: bound it with the old
+        # hidden-dimension formula (over-estimates GQA, never under).
+        return (2 * n_gpu_layers * n_ctx * n_embd * kv_bytes * n_parallel) / (1024 * 1024)
+    per_layer_token = 2 * n_head_kv * (head_dim + value_dim) * kv_bytes * n_parallel
+    window = int(meta.get(f"{arch}.attention.sliding_window", 0) or 0)
+    interval = int(meta.get(f"{arch}.full_attention_interval", 0) or 0)
+    pattern = meta.get(f"{arch}.attention.sliding_window_pattern", 0)
+    pattern = pattern if isinstance(pattern, int) else 0
+    if interval > 1:
+        full_layers = -(-n_layers // interval)
+        layer_tokens = full_layers * n_ctx
+    elif window and pattern > 1:
+        full_layers = -(-n_layers // pattern)
+        sliding_layers = n_layers - full_layers
+        layer_tokens = full_layers * n_ctx + sliding_layers * min(n_ctx, window)
+    else:
+        layer_tokens = n_layers * n_ctx
+    gpu_fraction = min(n_gpu_layers, n_layers) / n_layers
+    return per_layer_token * layer_tokens * gpu_fraction / (1024 * 1024)
+
+
 def _estimate_vram_mib(model_path, meta, n_ctx, cache_type, n_parallel, n_gpu_layers):
     """Estimate GPU VRAM usage in MiB for the given parameters.
 
     Only layers on GPU (n_gpu_layers) consume VRAM for weights, KV cache,
     and compute buffers. Layers on CPU don't contribute to VRAM usage.
+    Weights use the real GGUF file size (so low-bit/ternary quantizations are
+    sized correctly); KV uses the model's attention geometry (see
+    ``_kv_cache_mib``) rather than the hidden dimension.
     """
-    _, n_layers, n_embd = _get_model_arch_meta(meta)
+    _, n_layers, _ = _get_model_arch_meta(meta)
     file_size_mib = gguf_file_size_mib(model_path)
     if n_gpu_layers <= 0:
         return _VRAM_OVERHEAD_MIB
@@ -9946,10 +10004,7 @@ def _estimate_vram_mib(model_path, meta, n_ctx, cache_type, n_parallel, n_gpu_la
         file_size_mib * (n_gpu_layers / n_layers) if n_layers > 0 and n_gpu_layers < n_layers else file_size_mib
     )
     # KV cache: only for layers on GPU (proportional to n_gpu_layers / n_layers)
-    kv_cache_mib = 0
-    if n_layers and n_embd:
-        kv_bytes = _KV_CACHE_BYTES.get(cache_type, 2)
-        kv_cache_mib = (2 * n_gpu_layers * n_ctx * n_embd * kv_bytes * n_parallel) / (1024 * 1024)
+    kv_cache_mib = _kv_cache_mib(meta, n_ctx, cache_type, n_parallel, n_gpu_layers)
     # Compute buffers: proportional to weights on GPU
     compute_mib = max(weights_mib * 0.12, 128)
     return int(weights_mib + kv_cache_mib + compute_mib + _VRAM_OVERHEAD_MIB)
@@ -9962,23 +10017,18 @@ def _compute_safe_n_gpu_layers(
     _, n_layers, _ = _get_model_arch_meta(meta)
     if n_layers == 0:
         return requested_n_gpu_layers
+    if requested_n_gpu_layers == 0:
+        # n-gpu-layers 0 is a deliberate CPU configuration, not an artifact of a
+        # previous OOM recovery: never raise it to GPU layers at runtime.
+        return 0
     target_vram = int(available_vram_mib * 0.90)
-    if requested_n_gpu_layers < 0:
-        candidate = n_layers
-    elif requested_n_gpu_layers == 0:
-        # A preset of 0 means "CPU-only" - usually the artifact of a previous
-        # OOM recovery that guessed the worst case instead of the real max that
-        # fits. Treat 0 as "recompute the best fit from the top" rather than
-        # short-circuiting to 0 forever (which self-perpetuates CPU-only mode).
-        candidate = n_layers
-    else:
-        candidate = min(requested_n_gpu_layers, n_layers)
+    candidate = n_layers if requested_n_gpu_layers < 0 else min(requested_n_gpu_layers, n_layers)
     estimated = _estimate_vram_mib(model_path, meta, n_ctx, cache_type, n_parallel, candidate)
     if estimated <= target_vram:
         logger.info(
             f"VRAM check passed: ~{estimated}MiB needed, ~{available_vram_mib}MiB available (n_gpu_layers={candidate})"
         )
-        return candidate if requested_n_gpu_layers == 0 else requested_n_gpu_layers
+        return requested_n_gpu_layers
     lo, hi, best = 0, candidate, 0
     while lo <= hi:
         mid = (lo + hi) // 2
@@ -10094,7 +10144,12 @@ def _record_vram_downgrade(backend_model: str, budget: dict, requested_ngl) -> d
 
 
 def _vram_downgrade_recommendations() -> dict:
-    """Read the recorded VRAM step-downs for the recommendations UI."""
+    """Read the recorded VRAM step-downs for the recommendations UI.
+
+    Advisory only: these records are never read at load time. A load uses the
+    model's persisted preset (and only the vision engine may be overridden at
+    runtime), so a stale counter cannot resurrect an old override.
+    """
     path = os.path.join(ROUTER_MODELS_DIR, _VRAM_DOWNGRADES_FILE)
     try:
         if os.path.exists(path):
@@ -10690,6 +10745,10 @@ async def _ensure_model_impl(
     engine = (resolved or {}).get("engine") or engine_for_backend_model(
         str((resolved or {}).get("backend_model") or model_name)
     )
+    # Only vision-language models may have their GPU placement/quality settings
+    # rewritten at runtime (VISION_GPU_MODE). For every other model the persisted
+    # profile is the only authority; a runtime override silently misloads it.
+    may_use_safe_settings = runtime_gpu_override_allowed(engine)
     if skip_swap:
         # During mid-stream crash recovery, don't try to load the crashed model.
         # Another model may be loaded (user's current session) and MAX_LOADED_MODELS
@@ -11004,7 +11063,7 @@ async def _ensure_model_impl(
             load_payload["spec_draft_n_max"] = 0
             logger.info(f"Model {backend_model} is marked as MTP incompatible. Disabling speculative decoding.")
 
-    if backend_model in SAFE_SETTINGS_MODELS:
+    if may_use_safe_settings and backend_model in SAFE_SETTINGS_MODELS:
         load_payload["flash_attn"] = False
         load_payload["n_ctx"] = 8192
         # One slot: every extra slot is more compute and KV memory, so "safe" means one.
@@ -11052,8 +11111,17 @@ async def _ensure_model_impl(
     # Metadata-driven (no hardcoded model names).
     is_dense = meta is not None and not _is_moe(meta)
     # A CPU-only engine has no GPU VRAM to budget against; runtime KV/layer
-    # step-downs would silently misconfigure it.
-    if engine_uses_gpu(engine) and is_dense and model_path and os.path.exists(model_path):
+    # step-downs would silently misconfigure it. For non-vision models, runtime
+    # GPU-placement overrides are a bug: the persisted n-gpu-layers preset is
+    # the only authority. Only VL models (engine=vision) may switch between
+    # CPU and GPU at runtime.
+    if (
+        engine_uses_gpu(engine)
+        and is_dense
+        and model_path
+        and os.path.exists(model_path)
+        and runtime_gpu_override_allowed(engine)
+    ):
         if _is_bench_verified(backend_model):
             logger.info(
                 f"Skipping VRAM budgeting for {backend_model}: benchmark-verified settings present in models.ini."
@@ -11220,7 +11288,7 @@ async def _ensure_model_impl(
                 load_payload["spec_type"] = "none"
                 load_payload["spec_draft_n_max"] = 0
 
-                if backend_model in SAFE_SETTINGS_MODELS:
+                if may_use_safe_settings and backend_model in SAFE_SETTINGS_MODELS:
                     load_payload["flash_attn"] = False
                     if "n_ctx" not in load_payload:
                         load_payload["n_ctx"] = 8192
@@ -11245,6 +11313,18 @@ async def _ensure_model_impl(
                     if is_moe:
                         logger.info(f"Model {model_name} is an MoE model. Skipping Safe Settings escalation.")
                         raise
+                    if not may_use_safe_settings:
+                        # Safe Settings rewrite the model's quality settings (flash attention
+                        # off, n_ctx capped to 8192) at runtime. That is only allowed for VL
+                        # models; for every other model the persisted profile is the only
+                        # authority, so surface the failure instead of degrading it.
+                        logger.critical(
+                            f"Model {backend_model} failed to load with its persisted settings "
+                            f"(n-gpu-layers={n_gpu_layers_preset}) and runtime safe-settings overrides "
+                            f"are disabled for non-VL models. Reduce the model's n-gpu-layers/ctx-size "
+                            f"or free VRAM, then retry."
+                        )
+                        await _raise_load_failure_for_engine(engine, model_name, backend_model, str(retry_exc))
                     if backend_model not in SAFE_SETTINGS_MODELS:
                         logger.warning(
                             f"Failed to load model {backend_model} even without speculative decoding: {retry_exc}. "
@@ -11302,6 +11382,14 @@ async def _ensure_model_impl(
             if is_moe:
                 logger.info(f"Model {model_name} is an MoE model. Skipping Safe Settings escalation.")
                 raise
+            if not may_use_safe_settings:
+                logger.critical(
+                    f"Model {backend_model} failed to load under spec_type='none' with its persisted "
+                    f"settings (n-gpu-layers={n_gpu_layers_preset}); runtime safe-settings overrides are "
+                    f"disabled for non-VL models. Reduce the model's n-gpu-layers/ctx-size or free VRAM, "
+                    f"then retry."
+                )
+                await _raise_load_failure_for_engine(engine, model_name, backend_model, str(exc))
             logger.warning(
                 f"Failed to load model {backend_model} under spec_type='none': {exc}. "
                 "Escalating to Safe Settings (disabling flash attention, capping n_ctx to 8192)..."
@@ -11446,7 +11534,10 @@ async def _ensure_model_impl(
             is_moe = is_model_moe(backend_model, meta) or is_model_over_9b(
                 model_name, resolved.get("manifest") if resolved else None
             )
-            if not is_moe and model_path and os.path.exists(model_path) and meta:
+            # Only vision models may have their GPU placement overridden at
+            # runtime; for all others the persisted preset is the only authority.
+            can_override = runtime_gpu_override_allowed(engine)
+            if not is_moe and can_override and model_path and os.path.exists(model_path) and meta:
                 if _is_bench_verified(backend_model):
                     logger.info(
                         f"Skipping VRAM budgeting for {backend_model}: benchmark-verified settings present in models.ini."
@@ -11512,34 +11603,73 @@ async def _ensure_model_impl(
             else:
                 # Tiered recovery/escalation for <= 9B models
                 if oom_detected:
-                    # OOM recovery: the VRAM budget above already wrote the
-                    # best-fitting ngl/ctx/cache ladder to models.ini and updated
-                    # n_gpu_layers_preset. Fall back to that budgeted value (never
-                    # 0 unless the ladder genuinely had nowhere to go), with CPU
-                    # safety settings as a last resort.
-                    safe_ngl = n_gpu_layers_preset if n_gpu_layers_preset >= 0 else 0
-                    logger.warning(
-                        f"Model {backend_model} OOM'ed. Falling back to budgeted "
-                        f"CPU settings (n_gpu_layers={safe_ngl})..."
-                    )
-                    load_payload = {"model": backend_model}
-                    load_payload["n_parallel"] = 1  # a safe or OOM-safe load uses one slot
-                    if options:
-                        n_ctx = options.get("num_ctx") or options.get("n_ctx")
-                        if n_ctx:
-                            load_payload["n_ctx"] = int(n_ctx)
-                    load_payload["n_gpu_layers"] = safe_ngl
-                    load_payload["n_thread"] = 8
-                    load_payload["n_batch"] = 256
-                    load_payload["n_ubatch"] = 512
-                    load_payload["use_mmap"] = True
-                    load_payload["flash_attn"] = False
-                    load_payload["spec_type"] = "none"
-                    load_payload["spec_draft_n_max"] = 0
+                    if runtime_gpu_override_allowed(engine):
+                        # OOM recovery for VL models: the VRAM budget above
+                        # already wrote the best-fitting ngl/ctx/cache ladder
+                        # to models.ini and updated n_gpu_layers_preset. Fall
+                        # back to that budgeted value (never 0 unless the
+                        # ladder genuinely had nowhere to go), with CPU safety
+                        # settings as a last resort.
+                        safe_ngl = n_gpu_layers_preset if n_gpu_layers_preset >= 0 else 0
+                        logger.warning(
+                            f"Model {backend_model} OOM'ed. Falling back to budgeted "
+                            f"CPU settings (n_gpu_layers={safe_ngl})..."
+                        )
+                        load_payload = {"model": backend_model}
+                        load_payload["n_parallel"] = 1  # a safe or OOM-safe load uses one slot
+                        if options:
+                            n_ctx = options.get("num_ctx") or options.get("n_ctx")
+                            if n_ctx:
+                                load_payload["n_ctx"] = int(n_ctx)
+                        load_payload["n_gpu_layers"] = safe_ngl
+                        load_payload["n_thread"] = 8
+                        load_payload["n_batch"] = 256
+                        load_payload["n_ubatch"] = 512
+                        load_payload["use_mmap"] = True
+                        load_payload["flash_attn"] = False
+                        load_payload["spec_type"] = "none"
+                        load_payload["spec_draft_n_max"] = 0
 
-                    logger.info(f"Retrying load of {backend_model} with OOM-safe settings...")
-                    await post_router_model_action("load", load_payload)
-                    logger.info(f"Model {backend_model} loaded successfully with OOM-safe settings.")
+                        logger.info(f"Retrying load of {backend_model} with OOM-safe settings...")
+                        await post_router_model_action("load", load_payload)
+                        logger.info(f"Model {backend_model} loaded successfully with OOM-safe settings.")
+                    else:
+                        # Non-VL models: runtime GPU placement overrides are a
+                        # bug. The card has already been freed by the restart
+                        # above, so retry ONCE with the model's own persisted
+                        # settings. If it still OOMs, fail loudly: silently
+                        # loading it on the CPU (or with fewer layers) would
+                        # misconfigure a model the user tuned deliberately.
+                        logger.critical(
+                            f"Model {backend_model} OOM'ed on GPU engine {engine}. "
+                            f"Runtime n_gpu_layers overrides are disabled for non-VL models "
+                            f"(persisted n-gpu-layers={n_gpu_layers_preset}). Retrying once with the "
+                            f"model's own settings; if it fails again, reduce the model's n-gpu-layers "
+                            f"or free VRAM."
+                        )
+                        retry_payload = {"model": backend_model}
+                        if options:
+                            n_ctx = options.get("num_ctx") or options.get("n_ctx")
+                            if n_ctx:
+                                retry_payload["n_ctx"] = int(n_ctx)
+                        retry_payload["n_gpu_layers"] = n_gpu_layers_preset
+                        retry_payload["use_mmap"] = True
+                        retry_payload["spec_type"] = "none"
+                        retry_payload["spec_draft_n_max"] = 0
+                        logger.info(f"Retrying load of {backend_model} with its own settings...")
+                        await post_router_model_action("load", retry_payload)
+                        retry_crash, retry_oom = await _verify_started_load(backend_model, resolved, meta)
+                        if retry_crash or retry_oom:
+                            await _raise_load_failure_for_engine(
+                                engine,
+                                model_name,
+                                backend_model,
+                                f"Out of memory with the model's own settings "
+                                f"(n-gpu-layers={n_gpu_layers_preset}). Runtime GPU-placement "
+                                f"overrides are disabled for non-VL models: lower the model's "
+                                f"n-gpu-layers or free VRAM.",
+                            )
+                        logger.info(f"Model {backend_model} loaded with its own settings after the card was freed.")
                 else:
                     # crash_detected: Check if speculative decoding (MTP) was active and caused the crash
                     if load_payload.get("spec_type") != "none":
@@ -11562,7 +11692,7 @@ async def _ensure_model_impl(
                         load_payload["spec_type"] = "none"
                         load_payload["spec_draft_n_max"] = 0
 
-                        if backend_model in SAFE_SETTINGS_MODELS:
+                        if may_use_safe_settings and backend_model in SAFE_SETTINGS_MODELS:
                             load_payload["flash_attn"] = False
                             if "n_ctx" not in load_payload:
                                 load_payload["n_ctx"] = 8192
@@ -11571,6 +11701,18 @@ async def _ensure_model_impl(
                         await post_router_model_action("load", load_payload)
                         logger.info(f"Model {backend_model} loaded successfully after disabling speculative decoding.")
                     # If MTP is already disabled, check if we can escalate to Safe Settings
+                    elif not may_use_safe_settings:
+                        # Non-VL: no runtime quality/ctx rewrite and no silent CPU
+                        # fallback. Fail loudly instead of misconfiguring a model
+                        # the user tuned deliberately.
+                        await _raise_load_failure_for_engine(
+                            engine,
+                            model_name,
+                            backend_model,
+                            f"Model crashed with its own settings (n-gpu-layers={n_gpu_layers_preset}). "
+                            f"Runtime quality/placement overrides are disabled for non-VL models: "
+                            f"reduce the model's n-gpu-layers/ctx-size or free VRAM.",
+                        )
                     elif backend_model not in SAFE_SETTINGS_MODELS:
                         logger.warning(
                             f"Failed to load model {backend_model} even without speculative decoding. "
@@ -11597,7 +11739,8 @@ async def _ensure_model_impl(
                         logger.info(f"Retrying load of {backend_model} with Safe Settings...")
                         await post_router_model_action("load", load_payload)
                         logger.info(f"Model {backend_model} loaded successfully with Safe Settings.")
-                    # If already using Safe Settings, fall back to OOM-safe settings (n_gpu_layers=0)
+                    # If already using Safe Settings, fall back to OOM-safe settings (n_gpu_layers=0).
+                    # Vision-only: a non-VL model reaching this point failed loudly above.
                     else:
                         logger.warning(
                             f"Model {backend_model} failed even with Safe Settings. "
