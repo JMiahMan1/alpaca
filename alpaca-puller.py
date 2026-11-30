@@ -196,6 +196,60 @@ def engine_profile_path(router_path, image=False):
     return router_path.with_name(f"{stem}.profile.json")
 
 
+def _container_to_host_path(path):
+    """Map a path llama-server sees to the same file on the host, or None.
+
+    Router links written by pull/import are relative (``../models/blobs/...``),
+    which dangles in another engine's router dir. Profiles, however, carry
+    container paths such as ``/router-models/companions/mmproj-F16.gguf``, so a
+    companion-backed model has to be resolved through the same mounts the
+    containers use before deciding whether it exists.
+    """
+    p = Path(path)
+    if not p.is_absolute():
+        return None
+    parts = p.parts
+    mappings = [("/models", Path(MODELS_DIR))]
+    mappings.extend(
+        (container_dir, engine_router_dir(engine)) for engine, container_dir in _ENGINE_CONTAINER_DIRS.items()
+    )
+    for container_dir, host_dir in mappings:
+        container_parts = Path(container_dir).parts
+        if parts[: len(container_parts)] == container_parts:
+            return host_dir.joinpath(*parts[len(container_parts) :])
+    return None
+
+
+def _resolve_router_link(link):
+    """The file a router entry points at, resolving container paths on the host.
+
+    A link can be relative (the normal manifest-backed case), absolute (a
+    companion-backed model, so the same link works from every engine's router
+    dir), or point at a path that only exists inside a container. Returning None
+    means it cannot be followed from here, which keeps the old "keep its ini
+    section" behavior instead of dropping a model.
+    """
+    if not link.is_symlink():
+        return link if link.exists() else None
+    raw = os.readlink(link)
+    target = Path(raw)
+    if target.is_absolute():
+        if target.exists():
+            return target
+        mapped = _container_to_host_path(target)
+        return mapped if mapped is not None and mapped.exists() else None
+    direct = link.parent / target
+    if direct.exists():
+        return direct
+    normalized = os.path.normpath(str(target))
+    prefix = f"..{os.sep}models"
+    if normalized == prefix or normalized.startswith(prefix + os.sep):
+        mapped = Path(MODELS_DIR) / normalized[len(prefix) :].lstrip(os.sep)
+        if mapped.exists():
+            return mapped
+    return None
+
+
 def profile_engine_for_stem(stem, engine=ENGINE_PRISM):
     """The engine a profile declares in ``engine``'s router, or None."""
     path = engine_profile_path(engine_router_dir(engine) / f"{stem}.gguf")
@@ -686,8 +740,8 @@ def update_models_ini():
                     # ini during import. An unannotated link still belongs to
                     # main, so a fresh clone's startup reindex keeps working.
                     continue
-                resolved = entry.resolve()
-                if not resolved.exists():
+                resolved = _resolve_router_link(entry)
+                if resolved is None:
                     # Router links are relative to the CONTAINER layout
                     # (../models/blobs = /models). Run on the host, every one of
                     # them dangles, and dropping their sections wiped models.ini
@@ -1831,17 +1885,43 @@ def blob_referenced_elsewhere(digest, current_manifest_path):
 
 def reindex_models():
     count = 0
+    indexed_stems = set()
     for model_name, _manifest_path, manifest in iter_local_models():
         if not model_eligible_for_engine(model_name):
             continue
         router_path = ensure_router_symlink(model_name, manifest)
+        indexed_stems.add(router_path.stem)
         print(f"Indexed {normalize_model_name(model_name)} -> {router_path.name}")
         count += 1
-    if count == 0:
+
+    # Models stored as companions have no Ollama manifest, so the loop above can
+    # never see them; their router link is the only record. Index a link that
+    # resolves from here (a shared companion, or a blob link) so moving such a
+    # model to the vision engine gets a real [section] instead of an empty ini.
+    link_only = 0
+    router_dir = engine_router_dir()
+    if router_dir.exists():
+        for entry in sorted(router_dir.iterdir()):
+            if entry.suffix != ".gguf" or entry.stem in indexed_stems:
+                continue
+            alias = entry.stem
+            if "projector" in alias.lower() or "mmproj" in alias.lower():
+                continue
+            declared_engine = declared_engine_for_stem(alias)
+            if declared_engine is not None and declared_engine != get_engine():
+                continue
+            if _resolve_router_link(entry) is None:
+                continue
+            indexed_stems.add(alias)
+            print(f"Indexed {alias} (existing router link)")
+            link_only += 1
+
+    total = count + link_only
+    if total == 0:
         print("No complete local models found to index.")
         return 0
     update_models_ini()
-    print(f"Indexed {count} model(s) for llama-server router discovery.")
+    print(f"Indexed {total} model(s) for llama-server router discovery.")
     return 0
 
 
@@ -1851,6 +1931,11 @@ def migrate_model_engine(model_name, target_engine=ENGINE_VISION):
     Idempotent: a model already on the target engine is only reindexed. Companion
     files (mmproj / VL GGUFs under ``companions/``) are deliberately never moved,
     renamed or deleted - sd-server shares them with the main engine.
+
+    The move is transactional: the target engine is staged and validated first
+    (its link resolves from here and reindex writes the section), and only then
+    is the source engine emptied. Any failure restores the original files and
+    exits non-zero, so the model is never left unusable on both engines.
     """
     if target_engine not in SUPPORTED_ENGINES:
         print(f"Error: unknown engine {target_engine}.", file=sys.stderr)
@@ -1891,37 +1976,128 @@ def migrate_model_engine(model_name, target_engine=ENGINE_VISION):
     else:
         profile["engine"] = target_engine
 
-    if source_link.exists() or source_link.is_symlink():
-        link_target = os.readlink(source_link) if source_link.is_symlink() else str(source_link.resolve())
-        if target_link.exists() or target_link.is_symlink():
-            if target_link.is_symlink() and os.readlink(target_link) == link_target:
-                pass
-            else:
+    # A companion-backed model keeps its GGUF under the main router's shared
+    # companions/ dir. Rewrite the link so the target engine can follow it: a
+    # main link stays relative to its own router dir, another engine points at
+    # the container path the profiles already use (/router-models/companions/).
+    source_present = source_link.exists() or source_link.is_symlink()
+    resolved = _resolve_router_link(source_link) if source_present else None
+    companions_dir = Path(engine_router_dir(ENGINE_MAIN)) / "companions"
+    companion_file = None
+    if resolved is not None:
+        try:
+            if resolved.resolve().is_relative_to(companions_dir.resolve()):
+                companion_file = resolved.name
+        except (OSError, ValueError):
+            companion_file = None
+    if companion_file and target_engine == ENGINE_PRISM:
+        print(
+            f"Error: {normalize_model_name(model_name)} is stored under companions/, which the "
+            f"{ENGINE_PRISM} engine has no mount for. Migrate to {ENGINE_VISION} instead.",
+            file=sys.stderr,
+        )
+        return 1
+    container_companion = (
+        f"{engine_container_dir(ENGINE_MAIN)}/companions/{companion_file}" if companion_file else None
+    )
+
+    if target_link.exists() and not target_link.is_symlink():
+        print(f"Error: refusing to overwrite {target_link}: it is not a symlink.", file=sys.stderr)
+        return 1
+
+    def _snapshot_link(path):
+        if path.is_symlink():
+            return os.readlink(path)
+        if path.exists():
+            return True
+        return None
+
+    stash = {
+        "target_link": _snapshot_link(target_link),
+        "target_profile": target_profile.read_bytes() if target_profile.exists() else None,
+        "source_link": _snapshot_link(source_link),
+        "source_profile": source_profile.read_bytes() if source_profile.exists() else None,
+        "target_touched": False,
+        "source_touched": False,
+    }
+
+    def rollback():
+        # Restore the pre-migration files; the source reindex afterwards rebuilds
+        # the source ini from them so no stale section survives.
+        if stash["target_touched"]:
+            if target_link.is_symlink() or target_link.exists():
                 target_link.unlink()
-                os.symlink(link_target, target_link)
-        else:
-            os.symlink(link_target, target_link)
-
-    try:
-        with open(target_profile, "w", encoding="utf-8") as f:
-            json.dump(profile, f, indent=2)
-            f.write("\n")
-    except Exception as exc:
-        print(f"Warning: could not write {target_profile}: {exc}", file=sys.stderr)
-
-    # Remove only this model's own link/profile/ini section from the old engine.
-    # Never walk into companions/: those files belong to every engine and to
-    # sd-server. Reindexing rebuilds the old ini from what is left there.
-    if source_link.exists() or source_link.is_symlink():
-        source_link.unlink()
-    if source_profile.exists() and source_profile != target_profile:
-        source_profile.unlink()
+            snap = stash["target_link"]
+            if isinstance(snap, str):
+                os.symlink(snap, target_link)
+        if stash["target_profile"] is not None:
+            target_profile.write_bytes(stash["target_profile"])
+        elif target_profile.exists():
+            target_profile.unlink()
+        if stash["source_touched"]:
+            snap = stash["source_link"]
+            if isinstance(snap, str):
+                os.symlink(snap, source_link)
+            if stash["source_profile"] is not None:
+                source_profile.write_bytes(stash["source_profile"])
+        try:
+            set_engine(source_engine)
+            reindex_models()
+        except Exception:
+            pass
 
     previous = _ENGINE
     try:
-        for engine in dict.fromkeys((source_engine, target_engine)):
-            set_engine(engine)
-            reindex_models()
+        if source_present:
+            if companion_file:
+                link_target = (
+                    f"companions/{companion_file}" if target_engine == ENGINE_MAIN else container_companion
+                )
+            else:
+                link_target = os.readlink(source_link) if source_link.is_symlink() else str(source_link.resolve())
+            if target_link.is_symlink() and os.readlink(target_link) == link_target:
+                pass
+            else:
+                if target_link.is_symlink() or target_link.exists():
+                    target_link.unlink()
+                os.symlink(link_target, target_link)
+                stash["target_touched"] = True
+
+        try:
+            with open(target_profile, "w", encoding="utf-8") as f:
+                json.dump(profile, f, indent=2)
+                f.write("\n")
+        except Exception as exc:
+            raise RuntimeError(f"could not write {target_profile}: {exc}") from exc
+
+        # Validate the target engine BEFORE removing anything from the source:
+        # reindex writes the ini, and a missing section (or a link that does not
+        # resolve from here) means the target llama-server could not use it.
+        set_engine(target_engine)
+        reindex_models()
+        section = f"[{stem}]"
+        ini_path = engine_ini_path()
+        ini_text = ini_path.read_text(encoding="utf-8") if ini_path.exists() else ""
+        if not any(line.strip() == section for line in ini_text.splitlines()):
+            raise RuntimeError(f"{ini_path} has no {section} section")
+        if _resolve_router_link(target_link) is None:
+            raise RuntimeError(f"{target_link} does not resolve from here")
+
+        # Commit: only now remove the model from the source engine.
+        if source_present:
+            source_link.unlink()
+        if source_profile.exists() and source_profile != target_profile:
+            source_profile.unlink()
+        set_engine(source_engine)
+        reindex_models()
+    except Exception as exc:
+        rollback()
+        print(
+            f"Error: migrating {normalize_model_name(model_name)} to the {target_engine} engine failed: "
+            f"{exc}. The original router state was restored; nothing was moved.",
+            file=sys.stderr,
+        )
+        return 1
     finally:
         set_engine(previous)
     print(
