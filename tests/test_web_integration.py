@@ -1687,6 +1687,10 @@ def test_llm_server_settings_post_saves_and_recreates(client):
 
     with (
         patch.object(online_model_provider, "save_credentials", return_value={"success": True}),
+        patch(
+            "web.app.regenerate_models_ini_for_reasoning",
+            return_value=(["main", "prism", "vision"], {}),
+        ) as mock_regen,
         patch("web.app.docker") as mock_docker,
     ):
         mock_docker.from_env.return_value = fake_client
@@ -1697,6 +1701,9 @@ def test_llm_server_settings_post_saves_and_recreates(client):
         assert res.status_code == 200
         data = json.loads(res.data.decode("utf-8"))
         assert data["success"] is True and data["applied"] is True
+        mock_regen.assert_called_once_with(2048, "deepseek")
+        assert data["models_ini_updated"] == ["main", "prism", "vision"]
+        assert data["models_ini_errors"] == {}
         _, kwargs = fake_client.containers.run.call_args
         assert kwargs["environment"]["LLAMA_REASONING_BUDGET"] == "2048"
         assert kwargs["environment"]["LLAMA_REASONING_FORMAT"] == "deepseek"

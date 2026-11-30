@@ -3864,13 +3864,53 @@ def _llama_recreate_kwargs(attrs, new_env):
     return kwargs, networks
 
 
+def regenerate_models_ini_for_reasoning(budget: int, fmt: str) -> tuple[list[str], dict[str, str]]:
+    """Rewrite every engine's models.ini so the new [*] reasoning defaults apply.
+
+    The engines deliberately receive no --reasoning-budget / --reasoning-format
+    on their command lines: llama.cpp lets the command line override a model's
+    preset, which silently overrode every per-model reasoning-budget. The value
+    an engine enforces is now the ``[*]`` default in its own models.ini, with a
+    model's section overriding it, so saving the Settings-UI value has to
+    regenerate all three ini files. Each engine reads its ini at model load.
+
+    Returns ``(updated_engines, errors_by_engine)``; never raises, because a
+    failed regeneration must not undo a saved .env value.
+    """
+    env = os.environ.copy()
+    env["LLAMA_REASONING_BUDGET"] = str(budget)
+    env["LLAMA_REASONING_FORMAT"] = fmt
+    commands = [
+        ("main", [sys.executable, puller_path, "reindex"]),
+        ("prism", [sys.executable, puller_path, "reindex", "--engine", "prism"]),
+        ("vision", [sys.executable, puller_path, "reindex", "--engine", "vision"]),
+    ]
+    updated = []
+    errors = {}
+    for engine, command in commands:
+        try:
+            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=120)
+        except Exception as exc:
+            errors[engine] = str(exc)
+            continue
+        if result.returncode == 0:
+            updated.append(engine)
+        else:
+            detail = (result.stderr or result.stdout or f"exit {result.returncode}").strip()
+            errors[engine] = detail[-500:]
+    return updated, errors
+
+
 @app.route("/api/settings/llm-server", methods=["POST"])
 def save_llm_server_settings_api():
-    """Save UI-owned reasoning settings to .env and recreate llama-server so they apply.
+    """Save UI-owned reasoning settings to .env, rewrite the models.ini defaults, recreate llama-server.
 
     A container recreate (not a restart) is required: compose .env values are
     baked in at container creation. The replacement is rebuilt from the live
     container's own attrs, so image/mounts/ports/GPU/networks are preserved.
+    All three engines' models.ini files are regenerated too: the budget and
+    format now reach llama.cpp through the ``[*]`` preset defaults, not through
+    command line flags, and a model's own section overrides them.
     """
     try:
         from online_providers import online_model_provider
@@ -3896,6 +3936,10 @@ def save_llm_server_settings_api():
         if not saved.get("success"):
             return jsonify(saved), 500
 
+        # The engines enforce the [*] default from models.ini, so the saved
+        # values only take effect once every engine's ini is regenerated.
+        models_ini_updated, models_ini_errors = regenerate_models_ini_for_reasoning(budget, fmt)
+
         try:
             client = docker.from_env()
             old = client.containers.get("llama-server")
@@ -3919,13 +3963,25 @@ def save_llm_server_settings_api():
                     {
                         "success": False,
                         "saved": True,
+                        "models_ini_updated": models_ini_updated,
+                        "models_ini_errors": models_ini_errors,
                         "error": f".env saved but llama-server recreate failed: {e}. "
                         "Recreate llama-server (docker compose up -d llama-server) to apply.",
                     }
                 ),
                 500,
             )
-        return jsonify({"success": True, "saved": True, "applied": True, "budget": budget, "format": fmt})
+        return jsonify(
+            {
+                "success": True,
+                "saved": True,
+                "applied": True,
+                "budget": budget,
+                "format": fmt,
+                "models_ini_updated": models_ini_updated,
+                "models_ini_errors": models_ini_errors,
+            }
+        )
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 

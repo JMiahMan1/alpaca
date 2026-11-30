@@ -516,6 +516,16 @@ changed file in them; `web/` and `data/` are directory mounts and are not affect
   and the profile editor used to write it straight into `models.ini`.
 - Preset keys are long options without the dashes (`ctx-size`, `n-gpu-layers`); short names
   and `LLAMA_ARG_*` env names also work. `[*]` is the defaults section.
+- **`reasoning-budget` / `reasoning-format` are preset keys, and a model's own value wins.**
+  Every generated `models.ini` carries the Settings-UI values (`LLAMA_REASONING_BUDGET` /
+  `LLAMA_REASONING_FORMAT`) in `[*]`; a model section with its own `reasoning-budget` (from the
+  profile) overrides them. The engines deliberately do **not** pass `--reasoning-budget` /
+  `--reasoning-format` on their command lines: llama.cpp lets a command line flag outrank a
+  model's preset, which silently ignored every per-model budget on main, Prism and vision.
+  Saving the Settings-UI values regenerates all three engines' `models.ini` (POST
+  `/api/settings/llm-server`), which each engine picks up at its next model load. Verify with
+  the spawn args in `docker logs llama-server-prism` (the `[*]` value appears at load, and a
+  model with its own budget shows that one instead).
 - Flags worth knowing, exposed in the Model Profiles editor: `cache-reuse` (min chunk
   reused from the prompt cache via KV shifting, 0 = off), `batch-size` / `ubatch-size`
   (llama.cpp defaults 2048 / 512), `swa-full`, `split-mode`, `spec-draft-n-min`,

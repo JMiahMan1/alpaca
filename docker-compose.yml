@@ -22,6 +22,11 @@ services:
       MODELS_DIR: /models
       ROUTER_MODELS_DIR: /router-models
       VISION_ROUTER_MODELS_DIR: /router-models-vision
+      # The puller writes these into every engine's models.ini [*] defaults;
+      # a model's own section overrides them. Required, so the indexer never
+      # generates an ini without a reasoning budget.
+      LLAMA_REASONING_BUDGET: "${LLAMA_REASONING_BUDGET:?set LLAMA_REASONING_BUDGET in .env via the Settings UI}"
+      LLAMA_REASONING_FORMAT: "${LLAMA_REASONING_FORMAT:?set LLAMA_REASONING_FORMAT in .env via the Settings UI}"
 
   llama-server:
     # model weights + KV cache + CPU offload. The assistant GGUF is 17.3 GiB
@@ -59,14 +64,14 @@ services:
     environment:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
       CUDA_DEVICE_ORDER: PCI_BUS_ID
-      # Reasoning-budget control for reasoning models (Qwen3 MoE etc.).
-      # --reasoning-budget is a llama.cpp server-startup flag (NOT per-request):
-      # it caps the thinking phase so the model cannot spend the whole
-      # generation budget on thinking and return empty content. deepseek format
-      # routes thoughts into message.thinking separate from scored content.
+      # Reasoning defaults for every model on this engine. These are NOT command
+      # line flags any more: the puller writes them into the [*] defaults of
+      # models.ini, so a model's own reasoning-budget / reasoning-format in its
+      # section overrides them. A command line flag outranks the preset and
+      # silently ignored every per-model budget.
       # NO DEFAULTS HERE: both values are owned by the Settings UI and stored
-      # in .env. Unset values fail loudly (compose :? and llama-server-flags.py
-      # both refuse to start) instead of silently running a wrong config.
+      # in .env. Unset values fail loudly (compose :?) instead of silently
+      # generating a wrong models.ini.
       LLAMA_REASONING_BUDGET: "${LLAMA_REASONING_BUDGET:?set LLAMA_REASONING_BUDGET in .env via the Settings UI}"
       LLAMA_REASONING_FORMAT: "${LLAMA_REASONING_FORMAT:?set LLAMA_REASONING_FORMAT in .env via the Settings UI}"
     entrypoint: ["/bin/sh", "/scripts/llama-server-entrypoint.sh"]
@@ -124,10 +129,12 @@ services:
       GGML_CUDA_DISABLE_GRAPHS: "1"
       # Unified (managed) memory lets the fork overcommit the 8 GB card on Linux, the way the Windows driver spills to shared memory: Bonsai PTQ1_0 runs 64K q8_0 KV this way (full speed until the context fills past ~56K, then slower).
       GGML_CUDA_ENABLE_UNIFIED_MEMORY: "1"
-      # Same server-level reasoning defaults as main. llama.cpp applies the
-      # budget at server start (not per request), so a thinking model on the
-      # fork must not be allowed to reason without limit. Strict :? as on main:
-      # a missing value fails before start instead of silently running unbound.
+      # Same reasoning defaults as main, written into this engine's models.ini
+      # [*] section by the puller. They are deliberately NOT passed as command
+      # line flags: llama.cpp lets the command line override a model's preset,
+      # which ignored every per-model reasoning-budget on the fork too.
+      # Strict :? as on main: a missing value fails before start instead of
+      # silently generating an ini without a budget.
       LLAMA_REASONING_BUDGET: "${LLAMA_REASONING_BUDGET:?set LLAMA_REASONING_BUDGET in .env via the Settings UI}"
       LLAMA_REASONING_FORMAT: "${LLAMA_REASONING_FORMAT:?set LLAMA_REASONING_FORMAT in .env via the Settings UI}"
     entrypoint:
@@ -144,10 +151,6 @@ services:
       - "1"
       - --no-models-autoload
       - --jinja
-      - --reasoning-budget
-      - "${LLAMA_REASONING_BUDGET}"
-      - --reasoning-format
-      - "${LLAMA_REASONING_FORMAT}"
     deploy:
       resources:
         limits:
@@ -215,9 +218,7 @@ services:
           --models-max 1 \
           --no-models-autoload \
           --jinja \
-          --threads "${VISION_THREADS:-6}" \
-          --reasoning-budget "${LLAMA_REASONING_BUDGET}" \
-          --reasoning-format "${LLAMA_REASONING_FORMAT}"
+          --threads "${VISION_THREADS:-6}"
     deploy:
       resources:
         limits:
@@ -265,6 +266,11 @@ services:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
       MODELS_DIR: /models
       ROUTER_MODELS_DIR: /router-models
+      # The reasoning defaults live in models.ini [*]; the proxy regenerates
+      # models.ini after a model is deleted, so it needs the same values the
+      # engines and the indexer get.
+      LLAMA_REASONING_BUDGET: "${LLAMA_REASONING_BUDGET:?set LLAMA_REASONING_BUDGET in .env via the Settings UI}"
+      LLAMA_REASONING_FORMAT: "${LLAMA_REASONING_FORMAT:?set LLAMA_REASONING_FORMAT in .env via the Settings UI}"
       SLOTS_CACHE_DIR: /slots-cache
       PRISM_SLOTS_CACHE_DIR: /slots-cache-prism
       VISION_SLOTS_CACHE_DIR: /slots-cache-vision
@@ -366,6 +372,10 @@ services:
       ROUTER_MODELS_DIR: "/router-models"
       MODELS_DIR: "/models"
       MODELS_INI_PATH: "/router-models/models.ini"
+      # Written into models.ini [*] for every engine when the settings panel is
+      # saved; models own their own override. Required, like the engines' copies.
+      LLAMA_REASONING_BUDGET: "${LLAMA_REASONING_BUDGET:?set LLAMA_REASONING_BUDGET in .env via the Settings UI}"
+      LLAMA_REASONING_FORMAT: "${LLAMA_REASONING_FORMAT:?set LLAMA_REASONING_FORMAT in .env via the Settings UI}"
       # Visibility only for the dashboard: Prism is a separate engine on the
       # compose network. No existing web route switches over to it.
       PRISM_LLAMA_SERVER_URL: "http://llama-server-prism:8082"

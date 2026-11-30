@@ -2871,10 +2871,11 @@ def apply_thinking_override(payload, body, request_source=None):
     # n_predict budget is consumed by thinking and the response comes back
     # empty. The pad is NOT a hardcoded number: it is the caller-supplied
     # reasoning_budget when present, else the model's own profile budget (the
-    # cap its engine enforces), else the UI-owned server budget
-    # (LLAMA_REASONING_BUDGET). A model whose profile raises the cap above the
-    # server default must not be padded with the smaller default: its thinking
-    # alone can consume a request that looked safely bounded.
+    # cap its engine enforces from that model's preset section), else the
+    # UI-owned server budget (LLAMA_REASONING_BUDGET, which is the [*] default
+    # every generated models.ini carries). A model whose profile raises the cap
+    # above the server default must not be padded with the smaller default: its
+    # thinking alone can consume a request that looked safely bounded.
     #
     # Keep the existing rule shape: pad only a small, bounded request, by the
     # whole cap. ``n_predict + pad`` leaves at least the caller's original

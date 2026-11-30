@@ -6,6 +6,7 @@ running stack. The CLI dispatcher is exercised end to end so the engine really
 has to be selected before any router work happens.
 """
 
+import configparser
 import importlib.util
 import json
 import pathlib
@@ -213,6 +214,69 @@ def test_reindex_writes_profile_reasoning_preset_into_prism_section(engines):
 def test_prism_ini_allow_list_keeps_reasoning_keys():
     """The fork rejects unknown preset keys; these two are real options."""
     assert {"reasoning-budget", "reasoning-format"} <= alpaca_puller.PRISM_INI_DEFAULT_KEYS
+
+
+def test_reasoning_env_defaults_reach_every_engine_section(engines, monkeypatch, tmp_path):
+    """The Settings-UI budget/format land in each engine's [*] defaults, not flags."""
+    models, main_router, prism_router = engines
+    vision_router = tmp_path / "vision-router"
+    vision_router.mkdir()
+    # A reindex only touches models whose profile declares this engine, so a
+    # model can belong to one engine only: a distinct one for each.
+    add_local_manifest(models, name="tinyllama")
+    add_local_manifest(models, name="prism-model")
+    add_local_manifest(models, name="vision-model")
+    (prism_router / "prism-model--latest.profile.json").write_text(json.dumps({"engine": "prism"}), encoding="utf-8")
+    (vision_router / "vision-model--latest.profile.json").write_text(json.dumps({"engine": "vision"}), encoding="utf-8")
+    monkeypatch.setenv("LLAMA_REASONING_BUDGET", "2048")
+    monkeypatch.setenv("LLAMA_REASONING_FORMAT", "deepseek")
+    monkeypatch.delenv("VISION_ROUTER_MODELS_DIR", raising=False)
+    monkeypatch.setattr(alpaca_puller, "VISION_ROUTER_MODELS_DIR", vision_router)
+
+    assert alpaca_puller.main(["reindex"]) == 0
+    assert alpaca_puller.main(["reindex", "--engine", "prism"]) == 0
+    assert alpaca_puller.main(["reindex", "--engine", "vision"]) == 0
+
+    ini_paths = [
+        main_router / "models.ini",
+        prism_router / "models.ini",
+        vision_router / "models.ini",
+    ]
+    for ini_path in ini_paths:
+        assert ini_path.exists()
+        cp = configparser.ConfigParser(delimiters=("=",))
+        cp.read(ini_path)
+        assert "reasoning-budget" in cp["*"], ini_path.read_text(encoding="utf-8")
+        assert cp["*"]["reasoning-budget"] == "2048"
+        assert cp["*"]["reasoning-format"] == "deepseek"
+
+
+def test_missing_reasoning_env_warns_but_still_writes_ini(engines, monkeypatch, capsys):
+    """The one-shot indexer exits 0 even when the Settings-UI vars are absent."""
+    models, main_router, _prism_router = engines
+    add_local_manifest(models)
+    monkeypatch.delenv("LLAMA_REASONING_BUDGET", raising=False)
+    monkeypatch.delenv("LLAMA_REASONING_FORMAT", raising=False)
+
+    assert alpaca_puller.main(["reindex"]) == 0
+    err = capsys.readouterr().err
+    assert "LLAMA_REASONING_BUDGET" in err and "LLAMA_REASONING_FORMAT" in err
+    ini = (main_router / "models.ini").read_text(encoding="utf-8")
+    assert "reasoning-budget" not in ini
+    assert "reasoning-format" not in ini
+
+
+def test_malformed_reasoning_budget_is_skipped_not_fatal(engines, monkeypatch, capsys):
+    """A non-integer budget is dropped with a warning; a preset it would reject crash-loops."""
+    models, main_router, _prism_router = engines
+    add_local_manifest(models)
+    monkeypatch.setenv("LLAMA_REASONING_BUDGET", "lots")
+    monkeypatch.delenv("LLAMA_REASONING_FORMAT", raising=False)
+
+    assert alpaca_puller.main(["reindex"]) == 0
+    assert "not an integer" in capsys.readouterr().err
+    ini = (main_router / "models.ini").read_text(encoding="utf-8")
+    assert "reasoning-budget" not in ini
 
 
 def test_engine_flag_defaults_to_main_and_rejects_unknown_engines():
