@@ -927,6 +927,14 @@ def update_models_ini():
                         model_settings["n-gpu-layers"] = "0"
                         model_settings["flash-attn"] = "off"
 
+                if str(model_settings.get("n-gpu-layers", "")).strip() == "0":
+                    # A CPU-configured section must not touch the GPU at all:
+                    # `device = none` makes llama.cpp register no GPU device, so
+                    # the model cannot allocate (or displace a resident model's)
+                    # VRAM. Without it, a CUDA context still reserves ~300 MiB
+                    # and KV/compute buffers may land on the card.
+                    model_settings["device"] = "none"
+
                 content.append(f"[{alias}]")
                 content.append(f"model = {container_dir}/{entry.name}")
                 for k, v in model_settings.items():

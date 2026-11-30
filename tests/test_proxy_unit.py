@@ -677,8 +677,11 @@ async def test_ps_endpoint_returns_loaded_router_models():
 
 
 @pytest.mark.asyncio
-async def test_ensure_model_escalates_to_safe_settings_when_load_fails_completely():
+async def test_ensure_model_escalates_to_safe_settings_when_load_fails_completely(monkeypatch):
     alpaca_proxy.ensure_model = REAL_ENSURE_MODEL
+    # Safe Settings (flash attention off, n_ctx 8192) are a VL-only runtime
+    # rewrite; this test exercises the ladder itself.
+    monkeypatch.setattr(alpaca_proxy, "runtime_gpu_override_allowed", lambda engine: True)
     alpaca_proxy.MTP_INCOMPATIBLE_MODELS.clear()
     alpaca_proxy.SAFE_SETTINGS_MODELS.clear()
 
@@ -735,8 +738,10 @@ async def test_ensure_model_escalates_to_safe_settings_when_load_fails_completel
 
 
 @pytest.mark.asyncio
-async def test_ensure_model_uses_saved_safe_settings_immediately():
+async def test_ensure_model_uses_saved_safe_settings_immediately(monkeypatch):
     alpaca_proxy.ensure_model = REAL_ENSURE_MODEL
+    # A saved safe-settings mark is honoured only on the VL engine.
+    monkeypatch.setattr(alpaca_proxy, "runtime_gpu_override_allowed", lambda engine: True)
     alpaca_proxy.MTP_INCOMPATIBLE_MODELS.clear()
     alpaca_proxy.SAFE_SETTINGS_MODELS.clear()
 
@@ -851,7 +856,7 @@ async def test_get_llama_server_logs_endpoint():
 
 
 @pytest.mark.asyncio
-async def test_ensure_model_recovers_from_oom_by_restarting_server():
+async def test_ensure_model_recovers_from_oom_by_restarting_server(monkeypatch):
     alpaca_proxy.ensure_model = REAL_ENSURE_MODEL
     alpaca_proxy.resolve_router_model = AsyncMock(
         return_value={
@@ -865,12 +870,17 @@ async def test_ensure_model_recovers_from_oom_by_restarting_server():
             ],
         }
     )
-    alpaca_proxy.post_router_model_action = AsyncMock()
-    alpaca_proxy.restart_llama_server = AsyncMock(return_value=True)
-    alpaca_proxy.wait_for_llama_server_or_restart = AsyncMock(return_value=True)
+    monkeypatch.setattr(alpaca_proxy, "post_router_model_action", AsyncMock())
+    monkeypatch.setattr(alpaca_proxy, "restart_llama_server", AsyncMock(return_value=True))
+    monkeypatch.setattr(alpaca_proxy, "wait_for_llama_server_or_restart", AsyncMock(return_value=True))
 
-    # Mock get_child_model_props so check returns n_gpu_layers=0 (OOM!)
-    alpaca_proxy.get_child_model_props = AsyncMock(return_value={"n_gpu_layers": 0})
+    # First load reports n_gpu_layers=0 (OOM); the retry with the model's own
+    # settings loads as configured. The mock must not leak into later tests.
+    monkeypatch.setattr(
+        alpaca_proxy,
+        "get_child_model_props",
+        AsyncMock(side_effect=[{"n_gpu_layers": 0}, {"n_gpu_layers": 40}]),
+    )
 
     resolved = await alpaca_proxy.ensure_model("tinyllama")
 
@@ -878,22 +888,12 @@ async def test_ensure_model_recovers_from_oom_by_restarting_server():
     # Verify that we called restart_llama_server and wait_for_llama_server_or_restart
     alpaca_proxy.restart_llama_server.assert_awaited_once()
     alpaca_proxy.wait_for_llama_server_or_restart.assert_awaited_once()
-    # Verify we retried loading with OOM safe settings (n_gpu_layers=0)
-    alpaca_proxy.post_router_model_action.assert_any_await(
-        "load",
-        {
-            "model": "sha256-deadbeef",
-            "n_parallel": 1,
-            "n_gpu_layers": 0,
-            "n_thread": 8,
-            "n_batch": 256,
-            "n_ubatch": 512,
-            "use_mmap": True,
-            "flash_attn": False,
-            "spec_type": "none",
-            "spec_draft_n_max": 0,
-        },
-    )
+    # No silent CPU fallback: the retry keeps the model's own n-gpu-layers and
+    # does not force CPU tuning knobs onto it.
+    loads = [c.args[1] for c in alpaca_proxy.post_router_model_action.await_args_list if c.args[0] == "load"]
+    assert loads[-1]["n_gpu_layers"] == -1
+    assert all(payload.get("n_gpu_layers") != 0 for payload in loads)
+    assert "n_thread" not in loads[-1]
 
 
 @pytest.mark.asyncio
@@ -2627,12 +2627,13 @@ def write_synthetic_gguf(path, tensor_names, kv=None):
 Qwen35_META = {"general.architecture": "qwen35", "qwen35.block_count": 32, "qwen35.embedding_length": 4096}
 
 
-def test_compute_safe_n_gpu_layers_escalates_from_preset_zero(tmp_path):
-    """Regression: a preset n_gpu_layers of 0 must escalate, not stay CPU-only.
+def test_compute_safe_n_gpu_layers_never_raises_a_cpu_preset(tmp_path):
+    """A preset n_gpu_layers of 0 is a deliberate CPU configuration.
 
-    Before the fix, `_compute_safe_n_gpu_layers` short-circuited to 0 whenever
-    models.ini had `n-gpu-layers = 0` (set by an earlier OOM recovery), so the
-    model was stuck on CPU forever. Now 0 means 'recompute the best fit'.
+    The estimator used to treat 0 as "recompute the best fit", which is how a
+    CPU-configured model got pushed onto the GPU at runtime (and displaced the
+    resident model). n-gpu-layers 0 now stays 0; only vision models may move
+    between CPU and GPU at runtime.
     """
     model_file = tmp_path / "qwen35-9b.gguf"
     model_file.write_bytes(b"\x00" * 1048576)  # 1 MiB file
@@ -2646,9 +2647,7 @@ def test_compute_safe_n_gpu_layers_escalates_from_preset_zero(tmp_path):
         available_vram_mib=8000,
         requested_n_gpu_layers=0,
     )
-    # RTX 4060 (8GB), 32 layers, 1MiB file, f16 KV at 32k ctx -> ~7-8 layers fit.
-    assert ngl > 0
-    assert ngl < 32
+    assert ngl == 0
 
 
 def test_compute_safe_n_gpu_layers_respects_explicit_preset(tmp_path):
@@ -2790,6 +2789,73 @@ def test_budget_dense_model_vram_returns_empty_when_unavailable(tmp_path):
     assert alpaca_proxy._budget_dense_model_vram(str(model_file), Qwen35_META, 32768, "f16", 2, None, -1) == {}
     # No meta -> empty.
     assert alpaca_proxy._budget_dense_model_vram(str(model_file), {}, 32768, "f16", 2, 8000, -1) == {}
+
+
+def test_runtime_gpu_override_allowed_vision():
+    """Only the vision engine may have runtime GPU-placement overrides."""
+    assert alpaca_proxy.runtime_gpu_override_allowed("vision") is True
+    assert alpaca_proxy.runtime_gpu_override_allowed("main") is False
+    assert alpaca_proxy.runtime_gpu_override_allowed("prism") is False
+    assert alpaca_proxy.runtime_gpu_override_allowed("") is False
+    assert alpaca_proxy.runtime_gpu_override_allowed(None) is False  # type: ignore[arg-type]
+
+
+def test_compute_safe_n_gpu_layers_zero_is_cpu_not_recompute_for_non_vision(tmp_path):
+    """A preset n_gpu_layers of 0 means CPU-only - never escalate.
+
+    The old behaviour treated 0 as 'recompute from top', which silently overrode
+    a deliberate CPU-only setting. 0 now stays 0 in the estimator itself, so even
+    a caller that forgets to gate cannot push a CPU-configured model onto the GPU.
+    """
+    model_file = tmp_path / "qwen35-9b.gguf"
+    model_file.write_bytes(b"\x00" * 1048576)
+
+    # 0 requested -> 0, not a recomputed layer count.
+    ngl = alpaca_proxy._compute_safe_n_gpu_layers(
+        str(model_file),
+        Qwen35_META,
+        n_ctx=32768,
+        cache_type="f16",
+        n_parallel=2,
+        available_vram_mib=8000,
+        requested_n_gpu_layers=0,
+    )
+    assert ngl == 0
+
+
+def test_compute_safe_n_gpu_layers_negative_from_top(tmp_path):
+    """Negative requested_n_gpu_layers means 'full GPU offload' - compute from n_layers."""
+    model_file = tmp_path / "qwen35-9b.gguf"
+    model_file.write_bytes(b"\x00" * 1048576)
+
+    ngl = alpaca_proxy._compute_safe_n_gpu_layers(
+        str(model_file),
+        Qwen35_META,
+        n_ctx=32768,
+        cache_type="f16",
+        n_parallel=2,
+        available_vram_mib=8000,
+        requested_n_gpu_layers=-1,
+    )
+    assert ngl <= 32  # capped at n_layers
+
+
+def test_budget_dense_model_vram_no_ctx_in_output(tmp_path):
+    """The budget must never include ctx-size - it is not a lever for step-down."""
+    model_file = tmp_path / "qwen35-9b.gguf"
+    model_file.write_bytes(b"\x00" * 1048576)
+
+    for ctx in (65536, 32768, 8192, 4096):
+        budget = alpaca_proxy._budget_dense_model_vram(
+            str(model_file),
+            Qwen35_META,
+            n_ctx=ctx,
+            cache_type="f16",
+            n_parallel=2,
+            available_vram_mib=8000,
+            requested_n_gpu_layers=-1,
+        )
+        assert "ctx-size" not in budget, f"context {ctx} leaked ctx-size into budget"
 
 
 def test_gguf_has_mtp_heads_detects_nextn_tensors(tmp_path):
@@ -4295,6 +4361,7 @@ def _swap_resolved(backend="tiny--latest", other="vl--7b"):
 def swap_env(monkeypatch):
     """ensure_model with one other model loaded; router state and VRAM are scripted per test."""
     events: list[tuple] = []
+    load_payloads: list[dict] = []
     script = {"states": {"vl--7b": ["unloaded"], "tiny--latest": ["unloaded"]}, "vram": [None]}
 
     async def fake_state(backend):
@@ -4311,6 +4378,8 @@ def swap_env(monkeypatch):
 
     async def fake_action(action, payload):
         events.append((action, payload if isinstance(payload, str) else payload.get("model")))
+        if action == "load" and isinstance(payload, dict):
+            load_payloads.append(payload)
         failures = script.get("fail_loads", 0)
         if action == "load" and failures:
             script["fail_loads"] = failures - 1
@@ -4332,9 +4401,10 @@ def swap_env(monkeypatch):
     monkeypatch.setattr(alpaca_proxy, "crashed_models", {})
     monkeypatch.setattr(alpaca_proxy, "save_mtp_incompatible_models", MagicMock())
     monkeypatch.setattr(alpaca_proxy, "save_safe_settings_models", MagicMock())
-    monkeypatch.setattr(alpaca_proxy, "_record_vram_downgrade", MagicMock())
+    record_vram_downgrade_mock = MagicMock()
+    monkeypatch.setattr(alpaca_proxy, "_record_vram_downgrade", record_vram_downgrade_mock)
     monkeypatch.setattr(alpaca_proxy.asyncio, "sleep", AsyncMock())
-    return {"events": events, "script": script, "action": action}
+    return {"events": events, "script": script, "action": action, "_record_vram_downgrade": record_vram_downgrade_mock, "load_payloads": load_payloads}
 
 
 def _load_calls(events):
@@ -4440,6 +4510,231 @@ async def test_an_oom_with_the_card_free_is_still_a_crash(swap_env):
     assert alpaca_proxy.crashed_models.get("tiny--latest") is True
     assert "tiny--latest" in alpaca_proxy.MTP_INCOMPATIBLE_MODELS
     alpaca_proxy.restart_llama_server.assert_awaited()
+
+
+# --------------------------------------------------------------------------- non-VL OOM recovery
+# 2026-11-30: non-VL models must NOT have runtime GPU-placement overrides.
+# If a non-VL model OOMs, retry with original settings only; do not silently
+# reduce n_gpu_layers. Vision models keep the existing fallback behaviour.
+
+
+@pytest.mark.asyncio
+async def test_non_vl_oom_recovery_uses_original_preset(swap_env, monkeypatch, tmp_path):
+    """Non-VL model OOM recovery must NOT silently reduce n_gpu_layers.
+
+    Before the fix, a model like kat-coder with n-gpu-layers=40 in models.ini
+    would be silently reduced to n_gpu_layers=5 on OOM. Now it retries with the
+    original preset (99 or -1) - if it OOMs again, the error propagates.
+    """
+    # The swap_env fixture mocks resolve_router_model to return backend_model="tiny--latest".
+    # INI lookups use the backend model name, so we must write [tiny--latest].
+    ini = tmp_path / "models.ini"
+    ini.write_text("[tiny--latest]\nn-gpu-layers = 40\n")
+    monkeypatch.setattr(alpaca_proxy, "ROUTER_MODELS_DIR", str(tmp_path))
+
+    script = swap_env["script"]
+    # First load fails with OOM; retry must use original n_gpu_layers
+    script["states"]["tiny--latest"] = ["loaded", "unloaded"]
+    script["states"]["vl--7b"] = ["unloaded"]  # the peer really released its memory
+    script["vram"] = [1000, 488, 488]  # old model holds VRAM, then frees
+    script["fail_loads"] = 1  # first load fails
+
+    await alpaca_proxy.ensure_model("kat-coder:latest")
+
+    # The retry load should have the original n_gpu_layers=40 (not reduced)
+    load_calls = _load_calls(swap_env["events"])
+    assert len(load_calls) == 2, f"Expected 2 load calls, got {len(load_calls)}: {swap_env['events']}"
+    retry_payload = swap_env["load_payloads"][1]
+    assert retry_payload.get("n_gpu_layers") == 40, (
+        f"Non-VL model OOM retry should use original preset, got n_gpu_layers={retry_payload.get('n_gpu_layers')}"
+    )
+    # _record_vram_downgrade should NOT be called for non-vision models
+    swap_env["_record_vram_downgrade"].assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_vl_oom_recovery_still_falls_back_to_cpu(swap_env, monkeypatch, tmp_path):
+    """Vision models keep their runtime CPU fallback on OOM (the one engine allowed to switch)."""
+    # The swap_env fixture mocks resolve_router_model to return backend_model="tiny--latest".
+    # INI lookups use the backend model name. We mock the engine lookup so tiny--latest
+    # is treated as a vision model, so runtime overrides ARE allowed, and put vision in
+    # gpu mode so the engine is a real GPU peer (the CPU fallback is a post-load path).
+    ini = tmp_path / "models.ini"
+    ini.write_text("[tiny--latest]\nn-gpu-layers = 0\n\n[tiny--latest@gpu]\nn-gpu-layers = 0\n")
+    monkeypatch.setattr(alpaca_proxy, "ROUTER_MODELS_DIR", str(tmp_path))
+    monkeypatch.setattr(alpaca_proxy, "VISION_ROUTER_MODELS_DIR", str(tmp_path))
+    monkeypatch.setenv("VISION_GPU_MODE", "gpu")
+    monkeypatch.setattr(
+        alpaca_proxy,
+        "engine_for_backend_model",
+        lambda bm: "vision" if bm == "tiny--latest" else "main",
+    )
+    # First load reports OOM; the CPU fallback load succeeds.
+    monkeypatch.setattr(
+        alpaca_proxy, "_verify_started_load", AsyncMock(side_effect=[(False, True), (False, False)])
+    )
+
+    script = swap_env["script"]
+    script["states"]["tiny--latest"] = ["loaded", "unloaded"]
+    script["states"]["vl--7b"] = ["unloaded"]
+    # The vision engine queries VRAM with an `engine=` kwarg the shared fixture's
+    # fake does not take; script the release drop directly.
+    monkeypatch.setattr(
+        alpaca_proxy, "_get_gpu_vram_used_mib", AsyncMock(side_effect=[7000, 488, 488])
+    )
+
+    await alpaca_proxy.ensure_model("qwen2.5-vl:7b")
+
+    # The retry load uses the vision engine's OOM-safe CPU settings.
+    load_calls = _load_calls(swap_env["events"])
+    assert len(load_calls) == 2, f"Expected 2 load calls, got {len(load_calls)}: {swap_env['events']}"
+    retry_payload = swap_env["load_payloads"][1]
+    assert retry_payload.get("n_gpu_layers") == 0, (
+        f"VL model OOM retry should use CPU fallback, got n_gpu_layers={retry_payload.get('n_gpu_layers')}"
+    )
+    assert retry_payload.get("n_thread") == 8
+    assert retry_payload.get("flash_attn") is False
+
+
+@pytest.mark.asyncio
+async def test_non_vl_oom_with_cpu_preset_stays_cpu(swap_env, monkeypatch, tmp_path):
+    """Non-VL model with n-gpu-layers=0 (CPU) stays at 0 on OOM - no GPU override."""
+    ini = tmp_path / "models.ini"
+    ini.write_text("[tiny--latest]\nn-gpu-layers = 0\n")
+    monkeypatch.setattr(alpaca_proxy, "ROUTER_MODELS_DIR", str(tmp_path))
+
+    script = swap_env["script"]
+    script["states"]["tiny--latest"] = ["loaded", "unloaded"]
+    script["states"]["vl--7b"] = ["unloaded"]
+    script["vram"] = [1000, 488, 488]
+    script["fail_loads"] = 1
+
+    await alpaca_proxy.ensure_model("cpu-model:latest")
+
+    load_calls = _load_calls(swap_env["events"])
+    assert len(load_calls) == 2
+    retry_payload = swap_env["load_payloads"][1]
+    assert retry_payload.get("n_gpu_layers") == 0
+
+
+@pytest.mark.asyncio
+async def test_non_vl_crash_recovery_still_tries_mtp_disable(swap_env, monkeypatch, tmp_path):
+    """Non-VL model crash (not OOM) still tries MTP disable and safe settings.
+
+    GPU placement overrides are only disabled for OOM recovery. Crash recovery
+    still tries the MTP/safe-settings ladder with the original n_gpu_layers_preset.
+    """
+    ini = tmp_path / "models.ini"
+    ini.write_text("[tiny--latest]\nn-gpu-layers = 40\n")
+    monkeypatch.setattr(alpaca_proxy, "ROUTER_MODELS_DIR", str(tmp_path))
+
+    script = swap_env["script"]
+    script["states"]["kat-coder"] = ["unloaded"]
+    script["vram"] = [None]
+
+    # is_child_model_healthy returns False first time (crash detected),
+    # True on restart (server healthy), then we need a second failure to
+    # trigger MTP disable path
+    alpaca_proxy.is_child_model_healthy.side_effect = [False, True, False, True]
+    # Make the second load also fail to trigger MTP disable path
+    script["fail_loads"] = 1
+
+    await alpaca_proxy.ensure_model("kat-coder:latest")
+
+    # Should have multiple load attempts: initial + restart + MTP disable
+    load_calls = _load_calls(swap_env["events"])
+    # At least 2 loads: first failed, then retry (MTP disable uses same n_gpu_layers)
+    assert len(load_calls) >= 2, f"Expected >=2 load calls, got {len(load_calls)}: {swap_env['events']}"
+
+
+@pytest.mark.asyncio
+async def test_non_vl_does_not_call_vram_downgrade_on_oom(swap_env, monkeypatch, tmp_path):
+    """Non-VL models must not record VRAM downgrades - that is a vision-only mechanism."""
+    ini = tmp_path / "models.ini"
+    ini.write_text("[tiny--latest]\nn-gpu-layers = 99\n")
+    monkeypatch.setattr(alpaca_proxy, "ROUTER_MODELS_DIR", str(tmp_path))
+
+    script = swap_env["script"]
+    script["states"]["main-model"] = ["loaded", "unloaded"]
+    script["states"]["vl--7b"] = ["unloaded"]
+    script["vram"] = [1000, 488, 488]
+    script["fail_loads"] = 1
+
+    await alpaca_proxy.ensure_model("main-model:latest")
+
+    # _record_vram_downgrade should NOT be called for non-vision engines
+    swap_env["_record_vram_downgrade"].assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_non_vl_oom_is_retried_with_its_own_settings_and_can_succeed(swap_env, monkeypatch, tmp_path):
+    """A post-load OOM retries once with the model's own settings (never fewer layers)."""
+    ini = tmp_path / "models.ini"
+    ini.write_text("[tiny--latest]\nn-gpu-layers = 40\n")
+    monkeypatch.setattr(alpaca_proxy, "ROUTER_MODELS_DIR", str(tmp_path))
+    monkeypatch.setattr(alpaca_proxy, "_fetch_llama_server_logs", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        alpaca_proxy, "_verify_started_load", AsyncMock(side_effect=[(False, True), (False, False)])
+    )
+    script = swap_env["script"]
+    script["states"]["tiny--latest"] = ["loaded", "unloaded"]
+    script["states"]["vl--7b"] = ["unloaded"]
+    script["vram"] = [1000, 488, 488]
+
+    await alpaca_proxy.ensure_model("kat-coder:latest")
+
+    payloads = swap_env["load_payloads"]
+    assert len(payloads) == 2
+    assert payloads[0]["n_gpu_layers"] == 40
+    assert payloads[1]["n_gpu_layers"] == 40
+    # No KV-cache or ctx rewrite either: only the persisted settings.
+    assert "cache_type_k" not in payloads[1]
+    assert payloads[1].get("n_ctx") != 8192
+    swap_env["_record_vram_downgrade"].assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_non_vl_oom_that_persists_fails_loudly(swap_env, monkeypatch, tmp_path):
+    """No silent CPU fallback: a second OOM with the model's own settings raises."""
+    ini = tmp_path / "models.ini"
+    ini.write_text("[tiny--latest]\nn-gpu-layers = 40\n")
+    monkeypatch.setattr(alpaca_proxy, "ROUTER_MODELS_DIR", str(tmp_path))
+    monkeypatch.setattr(alpaca_proxy, "_fetch_llama_server_logs", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        alpaca_proxy, "_verify_started_load", AsyncMock(side_effect=[(False, True), (False, True)])
+    )
+    monkeypatch.chdir(tmp_path)
+    script = swap_env["script"]
+    script["states"]["tiny--latest"] = ["loaded", "unloaded"]
+    script["states"]["vl--7b"] = ["unloaded"]
+    script["vram"] = [1000, 488, 488]
+
+    with pytest.raises(HTTPException) as err:
+        await alpaca_proxy.ensure_model("kat-coder:latest")
+
+    assert err.value.status_code == 500
+    payloads = swap_env["load_payloads"]
+    assert len(payloads) == 2
+    assert all(p.get("n_gpu_layers") == 40 for p in payloads)
+    assert all(p.get("n_gpu_layers") != 0 for p in payloads)
+    swap_env["_record_vram_downgrade"].assert_not_called()
+    assert "tiny--latest" not in alpaca_proxy.SAFE_SETTINGS_MODELS
+
+
+@pytest.mark.asyncio
+async def test_a_stale_safe_settings_mark_is_ignored_for_non_vl(swap_env, monkeypatch):
+    """Persisted safe-settings marks are vision-only: they must not rewrite a
+    non-VL model's flash attention or ctx-size at load time."""
+    monkeypatch.setattr(alpaca_proxy, "SAFE_SETTINGS_MODELS", {"tiny--latest"})
+    script = swap_env["script"]
+    script["states"]["vl--7b"] = ["unloaded"]
+    script["vram"] = [None]
+
+    await alpaca_proxy.ensure_model("tiny:latest")
+
+    payload = swap_env["load_payloads"][0]
+    assert payload.get("n_ctx") != 8192
+    assert payload.get("flash_attn") is not False
 
 
 @pytest.mark.asyncio

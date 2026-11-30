@@ -473,6 +473,34 @@ def test_update_models_ini_never_writes_thinking_from_profile_json(monkeypatch, 
     assert "extra_args" not in cp["lfm2.5--q4"]
 
 
+def test_update_models_ini_gives_a_cpu_section_no_gpu_device(monkeypatch, tmp_path):
+    """A CPU-configured section (n-gpu-layers 0) must not touch the GPU at all.
+
+    `device = none` makes llama.cpp register no GPU device, so the model cannot
+    allocate VRAM (or displace a resident GPU model). A GPU-configured section
+    must not carry the key.
+    """
+    router = tmp_path / "router"
+    router.mkdir()
+    blob = tmp_path / "model.gguf"
+    blob.write_bytes(b"NOTGGUF")
+    (router / "cpu--q4.gguf").symlink_to(blob)
+    (router / "cpu--q4.profile.json").write_text(json.dumps({"n-gpu-layers": "0"}))
+    (router / "gpu--q4.gguf").symlink_to(blob)
+    (router / "gpu--q4.profile.json").write_text(json.dumps({"n-gpu-layers": "40"}))
+    monkeypatch.setattr(alpaca_puller, "ROUTER_MODELS_DIR", str(router))
+    alpaca_puller.update_models_ini()
+
+    import configparser
+
+    cp = configparser.ConfigParser(delimiters=("=",))
+    cp.read(router / "models.ini")
+    assert cp["cpu--q4"]["n-gpu-layers"] == "0"
+    assert cp["cpu--q4"]["device"] == "none"
+    assert cp["gpu--q4"]["n-gpu-layers"] == "40"
+    assert "device" not in cp["gpu--q4"]
+
+
 def test_import_local_gguf_moves_the_file_into_the_store_and_writes_a_manifest(monkeypatch):
     with tempfile.TemporaryDirectory() as tmpdir:
         base = pathlib.Path(tmpdir)
