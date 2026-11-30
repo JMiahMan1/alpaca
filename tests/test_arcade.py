@@ -340,6 +340,104 @@ def test_arcade_score_validation(arcade_client):
     assert res.status_code == 404
 
 
+def test_arcade_score_submit_reports_dethroned_and_previous_best(arcade_client):
+    """A score that takes a place reports who it dethroned, and the submitter's
+    own best before the score landed."""
+    slug = "demo-model_demo-breakout"
+    for initials, pts in (("AAA", 100), ("BBB", 200), ("CCC", 300), ("DDD", 400), ("EEE", 50)):
+        res = arcade_client.post(f"/api/games/{slug}/scores", json={"initials": initials, "score": pts})
+        assert res.status_code == 200
+    board = arcade_client.get(f"/api/games/{slug}").get_json()["game"]["scores"]
+    assert [s["score"] for s in board] == [400, 300, 200, 100, 50]
+
+    first = arcade_client.post(f"/api/games/{slug}/scores", json={"initials": "AAA", "score": 5}).get_json()
+    assert first["pioneer"] is False
+    assert first["made_board"] is True
+    assert first["rank"] == 4
+    assert first["personal_best"] is False
+    assert first["previous_best"] == 100
+
+    beaten = arcade_client.post(f"/api/games/{slug}/scores", json={"initials": "BBB", "score": 900}).get_json()
+    # BBB's 900 took the top spot; everyone below shifted down one place and the
+    # last place fell off the five-row board. BBB's own earlier 200 is one of
+    # those rows, but BBB is not reported as dethroning themselves.
+    assert beaten["rank"] == 1
+    assert beaten["personal_best"] is True
+    assert beaten["previous_best"] == 200
+    assert beaten["dethroned"] == [
+        {"player_id": None, "initials": "DDD", "old_rank": 1, "new_rank": 2},
+        {"player_id": None, "initials": "CCC", "old_rank": 2, "new_rank": 3},
+        {"player_id": None, "initials": "AAA", "old_rank": 4, "new_rank": 5},
+        {"player_id": None, "initials": "EEE", "old_rank": 5, "new_rank": None},
+    ]
+
+    improved = arcade_client.post(f"/api/games/{slug}/scores", json={"initials": "AAA", "score": 150}).get_json()
+    assert improved["personal_best"] is True
+    assert improved["previous_best"] == 100
+    # An improving submitter does not dethrone anyone, not even themselves.
+    assert improved["dethroned"] == []
+
+
+def test_dethroned_from_boards_tie_and_improvement_cases():
+    import arcade.app as arcade_app
+
+    prior = [
+        {"initials": "DDD", "score": 400, "player_id": None},
+        {"initials": "CCC", "score": 300, "player_id": None},
+        {"initials": "BBB", "score": 200, "player_id": None},
+        {"initials": "AAA", "score": 100, "player_id": None},
+        {"initials": "EEE", "score": 50, "player_id": None},
+    ]
+    now = [dict(e) for e in prior]
+    for e in now:
+        if e["initials"] == "BBB":
+            e["score"] = 900  # BBB's score lands: the board re-sorts around it
+    now.sort(key=lambda e: int(e.get("score", 0)), reverse=True)
+    dethroned = arcade_app._dethroned_from_boards(prior, now, desc=True)
+    # BBB's 900 took the top spot; everyone below shifted down one place.
+    assert dethroned == [
+        {"player_id": None, "initials": "DDD", "old_rank": 1, "new_rank": 2},
+        {"player_id": None, "initials": "CCC", "old_rank": 2, "new_rank": 3},
+    ]
+
+    # The same player improving is not a dethrone.
+    assert arcade_app._dethroned_from_boards([{"initials": "AAA", "score": 100}], [{"initials": "AAA", "score": 300}], True) == []
+
+    # A newcomer that reaches the bottom of the board pushes the last one off.
+    full = [{"initials": f"P{i}", "score": 10 * (i + 1), "player_id": None} for i in range(5)]
+    after = sorted(
+        [dict(e) for e in full] + [{"initials": "NEW", "score": 15, "player_id": None}],
+        key=lambda e: int(e.get("score", 0)),
+        reverse=True,
+    )[:5]
+    assert arcade_app._dethroned_from_boards(full, after, True) == [
+        {"player_id": None, "initials": "P0", "old_rank": 5, "new_rank": None},
+    ]
+
+
+def test_dethroned_from_boards_ties_hold_their_places():
+    """A tie does not push anyone down; a tie at the cut line does not evict."""
+    import arcade.app as arcade_app
+
+    prior = [
+        {"initials": "AAA", "score": 100, "player_id": None},
+        {"initials": "BBB", "score": 100, "player_id": None},
+        {"initials": "CCC", "score": 50, "player_id": None},
+    ]
+    tied = [*prior, {"initials": "DDD", "score": 100, "player_id": None}]
+    tied.sort(key=lambda e: int(e.get("score", 0)), reverse=True)
+    # DDD ties AAA and BBB, so it lands below them; only CCC moves down.
+    assert arcade_app._dethroned_from_boards(prior, tied, True) == [
+        {"player_id": None, "initials": "CCC", "old_rank": 3, "new_rank": 4},
+    ]
+
+    full = [{"initials": f"P{i}", "score": 100 * (5 - i), "player_id": None} for i in range(5)]
+    edge = [*full, {"initials": "NEW", "score": 100, "player_id": None}]
+    edge.sort(key=lambda e: int(e.get("score", 0)), reverse=True)
+    # A tie with the last place cannot evict it: the board keeps its five rows.
+    assert arcade_app._dethroned_from_boards(full, edge[:5], True) == []
+
+
 def test_notification_prefs_roundtrip_and_per_game_mute(arcade_client, monkeypatch, tmp_path):
     import arcade.app as arcade_app
 

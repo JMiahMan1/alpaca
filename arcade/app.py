@@ -382,6 +382,54 @@ def _player_rank(scores: list, initials: str, player_id: str | None = None) -> i
     return best
 
 
+def _board_identity(entry: dict) -> str:
+    """Stable per-player board key: a real player_id wins over initials.
+
+    Two family members can share initials, and a display-name change can change
+    initials without losing their history, so the player_id is the stable key.
+    """
+    return str(entry.get("player_id") or "").strip() or str(entry.get("initials") or "").upper()
+
+
+def _dethroned_from_boards(prior: list, now: list, desc: bool) -> list[dict]:
+    """Who lost a place on the top board because of a score that just landed.
+
+    ``prior`` is the board before the new score was stored, ``now`` the board
+    after. A player is dethroned when they were on the board before and either
+    dropped off entirely or fell to a worse (higher) rank. Both boards are
+    re-sorted here so the helper does not depend on the caller's ordering, and a
+    player with several rows is compared by their best one, so a score never
+    reports its own submitter as dethroned.
+    """
+    prior_board = sorted(
+        (s for s in prior if isinstance(s, dict)),
+        key=lambda s: int(s.get("score", 0) or 0),
+        reverse=bool(desc),
+    )[:MAX_SCORES]
+    now_board = sorted(
+        (s for s in now if isinstance(s, dict)),
+        key=lambda s: int(s.get("score", 0) or 0),
+        reverse=bool(desc),
+    )[:MAX_SCORES]
+    now_rank: dict[str, int] = {}
+    for i, s in enumerate(now_board):
+        now_rank.setdefault(_board_identity(s), i + 1)
+    dethroned: list[dict] = []
+    for i, s in enumerate(prior_board):
+        old_rank = i + 1
+        new_rank = now_rank.get(_board_identity(s))
+        if new_rank is None or new_rank > old_rank:
+            dethroned.append(
+                {
+                    "player_id": str(s.get("player_id") or "") or None,
+                    "initials": str(s.get("initials") or ""),
+                    "old_rank": old_rank,
+                    "new_rank": new_rank,
+                }
+            )
+    return dethroned
+
+
 def _empty_stats(initials: str) -> dict:
     return {
         "initials": initials,
@@ -1066,7 +1114,10 @@ def _store_score(
                 "new_unlocks": [],
                 "personal_best": False,
                 "pioneer": False,
+                "dethroned": [],
+                "previous_best": None,
             }
+        prior_scores = [s for s in scores if isinstance(s, dict)]
         player_id = (player_id or "").strip()[:64] or None
         collection = _collection_of(d.name)
         before = unlocked_ids(player_stats(initials, player_id, collection))
@@ -1078,8 +1129,8 @@ def _store_score(
         score_entry = {"initials": initials, "score": score, "at": stamp}
         if player_id:
             score_entry["player_id"] = player_id
-        scores.append(score_entry)
         desc = _higher_is_better(d)
+        scores.append(score_entry)
         scores.sort(key=lambda s: int(s.get("score", 0) or 0), reverse=desc)
         scores = scores[:MAX_SCORES]
         if not isinstance(bests.get("players"), dict):
@@ -1119,6 +1170,7 @@ def _store_score(
         after_stats = player_stats(initials, player_id, collection)
     new_unlocks = [a for a in after_stats["achievements"] if a["unlocked"] and a["id"] not in before]
     rank = _player_rank(scores, initials, player_id)
+    dethroned = _dethroned_from_boards(prior_scores, scores, desc)
     result = {
         "scores": scores,
         "rank": rank,
@@ -1128,6 +1180,9 @@ def _store_score(
         "new_unlocks": new_unlocks,
         "player_url": f"/player/{initials}",
         "duplicate": False,
+        "dethroned": dethroned,
+        # The submitter's best score before this one landed (None when they had none).
+        "previous_best": prev_best if had_best else None,
     }
     _emit_score_notification(d, initials, score, result)
     return result
