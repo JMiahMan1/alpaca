@@ -41,9 +41,32 @@ PRISM_ROUTER_MODELS_DIR = os.getenv(
     if Path("/.dockerenv").exists()
     else str(Path(__file__).resolve().parent / ".alpaca-router-prism"),
 )
+# Additive llama.cpp engine for vision/OCR models. It has its own router dir
+# but shares the main server image and model store; its profile declares
+# engine=vision so the proxy routes it. VISION_GPU_MODE decides whether it is
+# isolated on the CPU, a full GPU peer, or auto-selects a hidden GPU twin.
+VISION_ROUTER_MODELS_DIR = os.getenv(
+    "VISION_ROUTER_MODELS_DIR",
+    "/router-models-vision"
+    if Path("/.dockerenv").exists()
+    else str(Path(__file__).resolve().parent / ".alpaca-router-vision"),
+)
 ENGINE_MAIN = "main"
 ENGINE_PRISM = "prism"
-SUPPORTED_ENGINES = (ENGINE_MAIN, ENGINE_PRISM)
+ENGINE_VISION = "vision"
+SUPPORTED_ENGINES = (ENGINE_MAIN, ENGINE_PRISM, ENGINE_VISION)
+
+# The vision engine's GPU use is a service-wide setting, not a profile key.
+# ``auto`` writes both a CPU preset and a hidden GPU twin; the proxy picks one
+# at load time. ``cpu``/``gpu`` write only the matching preset.
+VISION_GPU_MODES = ("auto", "cpu", "gpu")
+GPU_VARIANT_SUFFIX = "@gpu"
+
+
+def vision_gpu_mode() -> str:
+    """Vision GPU mode, read at call time so `.env` and tests are honoured."""
+    mode = str(os.getenv("VISION_GPU_MODE", "auto") or "auto").strip().lower()
+    return mode if mode in VISION_GPU_MODES else "auto"
 # The Prism fork is a different llama.cpp build. Only these b12232 preset keys
 # are safe in its [*] defaults; main-only keys are dropped with a log line.
 PRISM_INI_DEFAULT_KEYS = {
@@ -76,7 +99,11 @@ PRISM_INI_DEFAULT_KEYS = {
 }
 # Router paths llama-server itself sees, per engine (models.ini entries are
 # written from the container's point of view, never the host's).
-_ENGINE_CONTAINER_DIRS = {ENGINE_MAIN: "/router-models", ENGINE_PRISM: "/router-models-prism"}
+_ENGINE_CONTAINER_DIRS = {
+    ENGINE_MAIN: "/router-models",
+    ENGINE_PRISM: "/router-models-prism",
+    ENGINE_VISION: "/router-models-vision",
+}
 _ENGINE = ENGINE_MAIN
 HUGGING_FACE_BASE = os.getenv("HUGGING_FACE_BASE", "https://huggingface.co")
 
@@ -118,6 +145,7 @@ if dotenv_path:
     # The constants above are read before .env is loaded; pick up a Prism
     # override from it without changing how main's ROUTER_MODELS_DIR behaves.
     PRISM_ROUTER_MODELS_DIR = os.getenv("PRISM_ROUTER_MODELS_DIR", PRISM_ROUTER_MODELS_DIR)
+    VISION_ROUTER_MODELS_DIR = os.getenv("VISION_ROUTER_MODELS_DIR", VISION_ROUTER_MODELS_DIR)
 
 HUGGING_FACE_TOKEN = os.getenv("HUGGING_FACE_TOKEN") or os.getenv("HF_TOKEN")
 _STOPPED = False
@@ -147,6 +175,8 @@ def engine_router_dir(engine=None):
         # Read the env at call time too: a .env loaded after the constants, or
         # a caller that sets the variable before invoking the CLI, must win.
         return Path(os.getenv("PRISM_ROUTER_MODELS_DIR") or PRISM_ROUTER_MODELS_DIR)
+    if engine == ENGINE_VISION:
+        return Path(os.getenv("VISION_ROUTER_MODELS_DIR") or VISION_ROUTER_MODELS_DIR)
     return Path(ROUTER_MODELS_DIR)
 
 
@@ -167,7 +197,7 @@ def engine_profile_path(router_path, image=False):
 
 
 def profile_engine_for_stem(stem, engine=ENGINE_PRISM):
-    """The engine a profile declares, or None when it declares none (or is unreadable)."""
+    """The engine a profile declares in ``engine``'s router, or None."""
     path = engine_profile_path(engine_router_dir(engine) / f"{stem}.gguf")
     try:
         with open(path, encoding="utf-8") as f:
@@ -177,13 +207,22 @@ def profile_engine_for_stem(stem, engine=ENGINE_PRISM):
     return declared if declared in SUPPORTED_ENGINES else None
 
 
+def declared_engine_for_stem(stem):
+    """The engine a model is assigned to, looking in every router dir."""
+    for engine in SUPPORTED_ENGINES:
+        declared = profile_engine_for_stem(stem, engine)
+        if declared:
+            return declared
+    return None
+
+
 def model_eligible_for_engine(model_name):
     """Whether reindexing the selected engine should touch this local model."""
     stem = Path(router_filename_for_model_name(normalize_model_name(model_name))).stem
-    declared = profile_engine_for_stem(stem, ENGINE_PRISM)
-    if get_engine() == ENGINE_PRISM:
-        return declared == ENGINE_PRISM
-    return declared != ENGINE_PRISM
+    declared = declared_engine_for_stem(stem)
+    # An unannotated model belongs to main. A model annotated for a different
+    # engine is invisible to every other reindex, so sections stay isolated.
+    return declared == get_engine() if declared else get_engine() == ENGINE_MAIN
 
 
 def _signal_handler(signum, frame):
@@ -456,10 +495,10 @@ def create_model_profile(router_path, manifest=None, repo=None, filename=None):
         # LLM models: name the profile after the symlink stem (alias.profile.json).
         profile_path = engine_profile_path(router_path)
         content = {}
-        if _ENGINE == ENGINE_PRISM:
-            # The profile is the per-model record of which fork owns it;
+        if _ENGINE != ENGINE_MAIN:
+            # The profile is the per-model record of which engine owns it;
             # models.ini stays a valid llama-server preset file (no engine key).
-            content["engine"] = ENGINE_PRISM
+            content["engine"] = _ENGINE
 
     if profile_path.exists():
         return
@@ -573,15 +612,27 @@ def update_models_ini():
         "n-gpu-layers = 99",
         "temperature = 0.6",
     ]
-    if get_engine() == ENGINE_PRISM:
-        prism_defaults = []
+    if get_engine() in (ENGINE_PRISM, ENGINE_VISION):
+        engine = get_engine()
+        # Both additive engines use the same conservative allow-list so a main
+        # preset key cannot crash-loop their server. In CPU mode vision's
+        # default must not claim VRAM; in gpu/auto mode the normal GPU default
+        # stays and auto adds a hidden @gpu twin beside each model section.
+        allowed = PRISM_INI_DEFAULT_KEYS
+        filtered_defaults = []
         for line in default_lines:
             key = line.split("=", 1)[0].strip()
-            if key in PRISM_INI_DEFAULT_KEYS:
-                prism_defaults.append(line)
+            if key in allowed:
+                filtered_defaults.append(line)
             else:
-                print(f"Prism models.ini: dropping main-only [*] key {key}", file=sys.stderr)
-        default_lines = prism_defaults
+                print(f"{engine} models.ini: dropping main-only [*] key {key}", file=sys.stderr)
+        if engine == ENGINE_VISION and vision_gpu_mode() == "cpu":
+            filtered_defaults = [
+                "n-gpu-layers = 0" if line.startswith("n-gpu-layers") else line for line in filtered_defaults
+            ]
+            if not any(line.startswith("n-gpu-layers") for line in filtered_defaults):
+                filtered_defaults.append("n-gpu-layers = 0")
+        default_lines = filtered_defaults
 
     content = [
         "# models.ini - Per-model presets for llama-server router mode",
@@ -628,15 +679,12 @@ def update_models_ini():
     if router_dir.exists():
         for entry in sorted(router_dir.iterdir()):
             if entry.suffix == ".gguf":
-                declared_engine = profile_engine_for_stem(entry.stem, ENGINE_PRISM)
-                if get_engine() == ENGINE_PRISM:
-                    # The prism router dir only holds fork models, including one
-                    # whose profile is written just after the ini during import.
-                    # An explicit main declaration anywhere is the only reason to
-                    # leave it out.
-                    if declared_engine not in (None, ENGINE_PRISM):
-                        continue
-                elif declared_engine == ENGINE_PRISM:
+                declared_engine = declared_engine_for_stem(entry.stem)
+                if declared_engine is not None and declared_engine != get_engine():
+                    # Each router dir only holds its own engine's models,
+                    # including one whose profile is written just after the
+                    # ini during import. An unannotated link still belongs to
+                    # main, so a fresh clone's startup reindex keeps working.
                     continue
                 resolved = entry.resolve()
                 if not resolved.exists():
@@ -809,10 +857,37 @@ def update_models_ini():
                         # Old mlock=false/no-mmap=false meant plain mmap.
                         model_settings["load-mode"] = "mmap"
 
+                if get_engine() == ENGINE_VISION:
+                    # A migrated profile may carry settings from its old engine.
+                    # cpu/auto write a public CPU section; the hidden GPU twin
+                    # below is what auto selects when the card is free.
+                    gpu_settings = dict(model_settings)
+                    if flash_attn and not is_safe:
+                        gpu_settings["flash-attn"] = "on"
+                    else:
+                        gpu_settings["flash-attn"] = "off"
+                    if vision_gpu_mode() == "gpu":
+                        model_settings = gpu_settings
+                        model_settings["n-gpu-layers"] = "99"
+                    else:
+                        model_settings["n-gpu-layers"] = "0"
+                        model_settings["flash-attn"] = "off"
+
                 content.append(f"[{alias}]")
                 content.append(f"model = {container_dir}/{entry.name}")
                 for k, v in model_settings.items():
                     content.append(f"{k} = {v}")
+
+                if get_engine() == ENGINE_VISION and vision_gpu_mode() == "auto":
+                    # Hidden twin: no router symlink is made, so the public
+                    # model list stays exactly one entry per GGUF. The proxy
+                    # resolves this section at load time and rewrites learned
+                    # settings here instead of touching the public profile.
+                    gpu_settings["n-gpu-layers"] = "99"
+                    content.append(f"[{alias}{GPU_VARIANT_SUFFIX}]")
+                    content.append(f"model = {container_dir}/{entry.name}")
+                    for k, v in gpu_settings.items():
+                        content.append(f"{k} = {v}")
 
                 content.append("")
 
@@ -1770,6 +1845,92 @@ def reindex_models():
     return 0
 
 
+def migrate_model_engine(model_name, target_engine=ENGINE_VISION):
+    """Move one model's router link, profile and ini section to another engine.
+
+    Idempotent: a model already on the target engine is only reindexed. Companion
+    files (mmproj / VL GGUFs under ``companions/``) are deliberately never moved,
+    renamed or deleted - sd-server shares them with the main engine.
+    """
+    if target_engine not in SUPPORTED_ENGINES:
+        print(f"Error: unknown engine {target_engine}.", file=sys.stderr)
+        return 1
+    filename = router_filename_for_model_name(model_name)
+    stem = Path(filename).stem
+    source_engine = declared_engine_for_stem(stem) or ENGINE_MAIN
+    source_dir = engine_router_dir(source_engine)
+    target_dir = engine_router_dir(target_engine)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    source_link = source_dir / filename
+    target_link = target_dir / filename
+    source_profile = engine_profile_path(source_link)
+    target_profile = engine_profile_path(target_link)
+
+    if source_engine == target_engine:
+        print(f"{normalize_model_name(model_name)} is already on the {target_engine} engine.")
+        previous = _ENGINE
+        try:
+            set_engine(target_engine)
+            reindex_models()
+        finally:
+            set_engine(previous)
+        return 0
+
+    # Preserve the GGUF overlay, changing only the engine marker; preset keys
+    # stay exactly as the owner set them (update_models_ini forces CPU settings
+    # for the vision engine when it writes the target section).
+    profile = {}
+    for path in (source_profile, target_profile):
+        try:
+            with open(path, encoding="utf-8") as f:
+                profile.update(json.load(f))
+        except Exception:
+            pass
+    if target_engine == ENGINE_MAIN:
+        profile.pop("engine", None)
+    else:
+        profile["engine"] = target_engine
+
+    if source_link.exists() or source_link.is_symlink():
+        link_target = os.readlink(source_link) if source_link.is_symlink() else str(source_link.resolve())
+        if target_link.exists() or target_link.is_symlink():
+            if target_link.is_symlink() and os.readlink(target_link) == link_target:
+                pass
+            else:
+                target_link.unlink()
+                os.symlink(link_target, target_link)
+        else:
+            os.symlink(link_target, target_link)
+
+    try:
+        with open(target_profile, "w", encoding="utf-8") as f:
+            json.dump(profile, f, indent=2)
+            f.write("\n")
+    except Exception as exc:
+        print(f"Warning: could not write {target_profile}: {exc}", file=sys.stderr)
+
+    # Remove only this model's own link/profile/ini section from the old engine.
+    # Never walk into companions/: those files belong to every engine and to
+    # sd-server. Reindexing rebuilds the old ini from what is left there.
+    if source_link.exists() or source_link.is_symlink():
+        source_link.unlink()
+    if source_profile.exists() and source_profile != target_profile:
+        source_profile.unlink()
+
+    previous = _ENGINE
+    try:
+        for engine in dict.fromkeys((source_engine, target_engine)):
+            set_engine(engine)
+            reindex_models()
+    finally:
+        set_engine(previous)
+    print(
+        f"Migrated {normalize_model_name(model_name)} from {source_engine} to {target_engine}. "
+        "Companion files were left in place."
+    )
+    return 0
+
+
 def remove_model(model_name):
     _repo, _tag, manifest_path = get_model_info(model_name)
     if not manifest_path.exists():
@@ -1894,6 +2055,19 @@ def build_parser():
             "no models.ini change). Use while a settings scan runs; reindex in the container afterwards."
         ),
     )
+    _add_engine_argument(pull_parser)
+
+    migrate_parser = subparsers.add_parser(
+        "migrate",
+        help="Move a model's router link, section and profile to another engine (companions stay put).",
+    )
+    migrate_parser.add_argument("model", help="Local model name, for example qwen2.5-vl:7b.")
+    migrate_parser.add_argument(
+        "--to",
+        choices=SUPPORTED_ENGINES,
+        default=ENGINE_VISION,
+        help="Target engine (default: vision).",
+    )
 
     remove_parser = subparsers.add_parser("remove", help="Remove a local model manifest and unshared blobs.")
     remove_parser.add_argument("model", help="Local model name, for example tinyllama or qwen3:35b-q4.")
@@ -1924,6 +2098,9 @@ def main(argv=None):
     # before dispatch touches any of them. Commands without --engine mean main.
     set_engine(getattr(args, "engine", ENGINE_MAIN))
     if args.command == "pull":
+        if args.companion and get_engine() != ENGINE_MAIN:
+            print("Error: --companion is main-only (companion files are shared with sd-server).", file=sys.stderr)
+            return 1
         return pull_model(
             args.model,
             source=args.source,
@@ -1937,6 +2114,8 @@ def main(argv=None):
         return import_local_gguf(args.path, args.name, register=not args.download_only, keep_source=args.keep_source)
     if args.command == "reindex":
         return reindex_models()
+    if args.command == "migrate":
+        return migrate_model_engine(args.model, args.to)
     if args.command == "remove":
         result = remove_model(args.model)
         if args.remove_benchmarks:

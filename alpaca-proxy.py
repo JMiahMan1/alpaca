@@ -380,27 +380,333 @@ FOREVER_EXPIRES_AT = "9999-12-31T23:59:59Z"
 LOADED_MODELS_STATE_FILE = os.path.join(ROUTER_MODELS_DIR, ".loaded-models.json")
 
 # --------------------------------------------------------------------------- per-model engines
-# Every existing model stays on the main engine. Only a profile that explicitly
-# sets ``engine: prism`` routes a model to the second llama.cpp instance. The
-# engine key is a harness-only profile key: it is never sent to llama-server as
-# a preset and never written into models.ini.
+# Every existing model stays on the main engine. A profile that explicitly sets
+# ``engine: prism`` or ``engine: vision`` routes a model to its own llama.cpp
+# instance. The engine key is a harness-only profile key: it is never sent to
+# llama-server as a preset and never written into models.ini.
+#
+# All engine-specific behaviour lives in ENGINE_TABLE. ``uses_gpu`` is the one
+# capability that changes load/swap policy: main and Prism share the single GPU
+# (so one model at a time). Vision is controlled by ``VISION_GPU_MODE``:
+# ``cpu`` keeps it isolated beside the GPU engines, ``gpu`` makes it a normal
+# GPU peer, and ``auto`` (the default) decides per load - GPU when free, CPU
+# when a GPU model is busy, GPU again only when the CPU is overloaded too.
 ENGINE_MAIN = "main"
 ENGINE_PRISM = "prism"
-VALID_ENGINES = (ENGINE_MAIN, ENGINE_PRISM)
+ENGINE_VISION = "vision"
+VALID_ENGINES = (ENGINE_MAIN, ENGINE_PRISM, ENGINE_VISION)
 
 PRISM_LLAMA_SERVER_URL = os.getenv("PRISM_LLAMA_SERVER_URL", "http://llama-server-prism:8082")
 PRISM_ROUTER_MODELS_DIR = os.getenv("PRISM_ROUTER_MODELS_DIR", "/router-models-prism")
 PRISM_LLAMA_DOCKER_CONTAINER = os.getenv("PRISM_LLAMA_DOCKER_CONTAINER", "llama-server-prism")
 
+# The vision engine is optional: no other service waits for it, and an outage
+# only makes vision models unavailable (never main/Prism models).
+VISION_LLAMA_SERVER_URL = os.getenv("VISION_LLAMA_SERVER_URL", "http://llama-server-vision:8084")
+VISION_ROUTER_MODELS_DIR = os.getenv("VISION_ROUTER_MODELS_DIR", "/router-models-vision")
+VISION_LLAMA_DOCKER_CONTAINER = os.getenv("VISION_LLAMA_DOCKER_CONTAINER", "llama-server-vision")
+
+VISION_GPU_MODES = ("auto", "cpu", "gpu")
+GPU_VARIANT_SUFFIX = "@gpu"
+
+
+def vision_gpu_mode() -> str:
+    """The one vision capability setting. Read at call time so tests and runtime config agree."""
+    mode = str(os.getenv("VISION_GPU_MODE", "auto") or "auto").strip().lower()
+    return mode if mode in VISION_GPU_MODES else "auto"
+
+
+# Auto-mode vision loads that chose the GPU variant. A CPU vision load never
+# enters these sets, so it stays invisible to every GPU policy.
+_vision_gpu_residents: set[str] = set()
+_vision_gpu_sections: dict[str, str] = {}
+
+
+def _vision_variant_key(model_id: str) -> str:
+    """Normalise the ids callers use for a model to the resident-set form."""
+    key = str(model_id).strip()
+    # Unload callers variously pass a backend id, a router id with ``.gguf``,
+    # a public ``name:quant``, or a hidden ``@gpu`` section. Normalise the
+    # router/section decorations so every one of them finds the same entry.
+    while True:
+        if key.endswith(GPU_VARIANT_SUFFIX):
+            key = key[: -len(GPU_VARIANT_SUFFIX)]
+        elif key.endswith(".gguf"):
+            key = key[: -len(".gguf")]
+        else:
+            return key
+
+
+def forget_vision_variant(backend_model: str) -> None:
+    """Forget which preset a vision model used when it is unloaded."""
+    keys = {_vision_variant_key(backend_model)}
+    # Public names reach unload_model()/the admin routes; the resident set
+    # is keyed by backend id (``eye--q4``, not ``eye:q4`` or its .gguf).
+    with suppress(Exception):
+        keys.add(_vision_variant_key(router_model_id_for_name(backend_model)))
+    for key in keys:
+        _vision_gpu_residents.discard(key)
+        _vision_gpu_sections.pop(key, None)
+
+
+def vision_variant_for(backend_model: str) -> str:
+    """Whether a vision model is currently running from its hidden GPU preset."""
+    return "gpu" if backend_model in _vision_gpu_residents else "cpu"
+
+# Each spec names module globals rather than snapshotting their values: tests
+# (and runtime config) patch LLAMA_SERVER_URL / ROUTER_MODELS_DIR / the Prism
+# equivalents, and resolution must honour those patches at call time.
+ENGINE_TABLE: dict[str, dict[str, Any]] = {
+    ENGINE_MAIN: {
+        "url_global": "LLAMA_SERVER_URL",
+        "router_dir_global": "ROUTER_MODELS_DIR",
+        "container_global": "_LLAMA_CONTAINER",
+        "container_fallback": "llama-server",
+        "uses_gpu": True,
+    },
+    ENGINE_PRISM: {
+        "url_global": "PRISM_LLAMA_SERVER_URL",
+        "router_dir_global": "PRISM_ROUTER_MODELS_DIR",
+        "container_global": "PRISM_LLAMA_DOCKER_CONTAINER",
+        "container_fallback": "llama-server-prism",
+        "uses_gpu": True,
+    },
+    ENGINE_VISION: {
+        "url_global": "VISION_LLAMA_SERVER_URL",
+        "router_dir_global": "VISION_ROUTER_MODELS_DIR",
+        "container_global": "VISION_LLAMA_DOCKER_CONTAINER",
+        "container_fallback": "llama-server-vision",
+        "uses_gpu": False,
+    },
+}
+# Historical name kept for callers that just want the registry.
+ENGINES = ENGINE_TABLE
+
+
+def engine_spec(engine: str) -> dict[str, Any]:
+    """Specification for an engine, falling back to main for unknown names."""
+    return ENGINE_TABLE.get(engine) or ENGINE_TABLE[ENGINE_MAIN]
+
+
+def _engine_global(name: str, fallback: Any) -> Any:
+    return globals().get(name) or fallback
+
+
+def engine_label(engine: str) -> str:
+    """Human-readable name for outage messages, never tied to one engine."""
+    name = str(engine or ENGINE_MAIN)
+    return f"{name} llama-server" if name != ENGINE_MAIN else "llama-server"
+
+
+def engine_uses_gpu(engine: str) -> bool:
+    """Whether an engine holds models on the GPU.
+
+    ``VISION_GPU_MODE`` is the only vision capability setting: ``cpu`` keeps
+    vision isolated, ``gpu`` makes it a peer, and ``auto`` reports GPU only
+    while a vision model is actually running from its hidden GPU preset.
+    """
+    if engine == ENGINE_VISION:
+        mode = vision_gpu_mode()
+        if mode == "gpu":
+            return True
+        if mode == "cpu":
+            return False
+        return bool(_vision_gpu_residents)
+    return bool(engine_spec(engine)["uses_gpu"])
+
+
+def gpu_engines() -> tuple[str, ...]:
+    """Engines that share the GPU, and therefore one resident model."""
+    return tuple(e for e in VALID_ENGINES if engine_uses_gpu(e))
+
+
+# --------------------------------------------------------------------------- shared CPU sampling
+# /admin/system and the auto-mode vision decision must see the SAME CPU reading.
+# psutil.cpu_percent(interval=None) measures since its previous call, so a lone
+# call from a request handler would report "since the last request". The SD/VRAM
+# poller takes a light sample every 5 s; the vision decision uses a short rolling
+# average of those samples. No samples (or no psutil) means "not busy".
+VISION_CPU_BUSY_PERCENT = float(os.getenv("VISION_CPU_BUSY_PERCENT", "75"))
+VISION_CPU_BUSY_WINDOW_S = float(os.getenv("VISION_CPU_BUSY_WINDOW_S", "10"))
+_cpu_samples: deque[tuple[float, float]] = deque(maxlen=256)
+
+
+def sample_cpu_usage() -> dict[str, Any]:
+    """One psutil CPU/load reading. Used by /admin/system (unchanged output)."""
+    import psutil
+
+    return {
+        "percent": psutil.cpu_percent(interval=None),
+        "load_avg": [round(x, 2) for x in os.getloadavg()] if hasattr(os, "getloadavg") else [],
+    }
+
+
+def note_cpu_sample(now: float | None = None) -> None:
+    """Record a periodic sample for the vision CPU-busy decision."""
+    try:
+        percent = float(sample_cpu_usage()["percent"])
+    except Exception as exc:
+        logger.debug(f"CPU sample unavailable: {exc}")
+        return
+    _cpu_samples.append(((time.time() if now is None else now), percent))
+
+
+def cpu_is_busy(now: float | None = None) -> bool:
+    """True when the rolling CPU average is above the configured threshold."""
+    cutoff = (time.time() if now is None else now) - VISION_CPU_BUSY_WINDOW_S
+    recent = [percent for at, percent in _cpu_samples if at >= cutoff]
+    if not recent:
+        return False
+    return (sum(recent) / len(recent)) > VISION_CPU_BUSY_PERCENT
+
+
+# --------------------------------------------------------------------------- vision GPU variants
+def vision_variant_section(config, backend_model: str, engine: str, variant: str) -> str:
+    """The ini section to use for a vision load (the hidden ``@gpu`` twin for GPU)."""
+    base = _resolve_ini_section_name(config, backend_model, engine=engine)
+    if variant == "gpu":
+        twin = base + GPU_VARIANT_SUFFIX
+        if config.has_section(twin):
+            return twin
+    return base
+
+
+def vision_variant_suffix(backend_model: str) -> str:
+    """Suffix used when writing learned settings for a GPU variant.
+
+    Only the hidden variant gets VRAM step-downs and safe settings; the public
+    CPU section (and its profile overlay) must stay untouched.
+    """
+    return GPU_VARIANT_SUFFIX if backend_model in _vision_gpu_sections else ""
+
+
+async def _gpu_engine_residents(exclude_engine: str | None = None) -> list[dict]:
+    """Loaded/loading models on GPU engines, tagged with their ``_engine``.
+
+    Direct short-timeout probes, like ``_other_engine_loaded_models``: an
+    unreadable engine is treated as idle rather than delaying a vision load.
+    """
+    if client_httpx is None:
+        return []
+    result: list[dict] = []
+    for engine in gpu_engines():
+        if engine == exclude_engine:
+            continue
+        try:
+            resp = await asyncio.wait_for(
+                client_httpx.get(router_models_url_for_engine(engine), timeout=httpx.Timeout(2.0)),
+                timeout=5.0,
+            )
+            if resp.status_code != 200:
+                continue
+            data = resp.json().get("data") or []
+            result.extend(
+                dict(entry, _engine=engine)
+                for entry in data
+                if router_entry_status(entry) in ("loaded", "loading")
+            )
+        except Exception as exc:
+            logger.debug(f"No resident models readable from the {engine} engine: {exc}")
+    return result
+
+
+def _vision_model_file_mib(backend_model: str, engine: str, entry: dict | None = None) -> float:
+    """On-disk size of a vision GGUF plus its projector, in MiB."""
+    total = 0.0
+    seen: set[str] = set()
+
+    def add_file(path: str) -> bool:
+        nonlocal total
+        if not path or path in seen:
+            return False
+        seen.add(path)
+        try:
+            if os.path.isfile(path):
+                total += gguf_file_size_mib(path)
+                return True
+        except Exception:
+            pass
+        return False
+
+    path = _read_ini_model_setting(backend_model, "model", "", engine=engine)
+    if path:
+        add_file(path)
+    add_file(os.path.join(router_dir_for_engine(engine), f"{backend_model}.gguf"))
+    if entry and entry.get("file"):
+        add_file(str(entry["file"]))
+
+    # The puller records the exact projector path in models.ini. Use it: a
+    # broad companions/ scan would sum projectors belonging to other vision
+    # models and push a load onto the CPU when the card really is free.
+    projector = _read_ini_model_setting(backend_model, "mmproj", "", engine=engine)
+    if projector:
+        add_file(projector)
+    else:
+        candidates = []
+        for companions_dir in (
+            os.path.join(router_dir_for_engine(engine), "companions"),
+            os.path.join(router_dir_for_engine(ENGINE_MAIN), "companions"),
+        ):
+            try:
+                for name in os.listdir(companions_dir):
+                    lower = name.lower()
+                    if "mmproj" in lower or "projector" in lower:
+                        candidates.append(os.path.join(companions_dir, name))
+            except Exception:
+                pass
+        # Only a unique candidate can be attributed to this model safely.
+        matches = [
+            path for path in candidates if backend_model.split("--", 1)[0].lower() in os.path.basename(path).lower()
+        ]
+        for choice in (matches, candidates):
+            if len(choice) == 1:
+                add_file(choice[0])
+                break
+    return total
+
+
+async def _choose_vision_variant(backend_model: str, engine: str, entry: dict | None = None) -> tuple[str, str]:
+    """Pick the vision preset for one load: ``(variant, reason)``."""
+    mode = vision_gpu_mode()
+    if mode == "gpu":
+        return "gpu", "GPU mode"
+    if mode == "cpu":
+        return "cpu", "CPU mode"
+
+    # auto: a model already loaded on the GPU keeps its variant.
+    if backend_model in _vision_gpu_residents:
+        return "gpu", "already loaded on GPU"
+
+    residents = await _gpu_engine_residents()
+    if not residents:
+        free_mib = await _get_available_vram_mib()
+        needed_mib = _vision_model_file_mib(backend_model, engine, entry)
+        free_budget = int(free_mib * 0.90) if free_mib is not None else None
+        if free_budget is not None and needed_mib + _VRAM_OVERHEAD_MIB <= free_budget:
+            return "gpu", "GPU free"
+        detail = f"need {int(needed_mib)} MiB, free {int(free_mib) if free_mib is not None else 'unknown'} MiB"
+        return "cpu", f"VRAM short: {detail}"
+
+    busy_id = str(residents[0].get("id") or residents[0].get("name") or "model")
+    in_flight = any(
+        active_requests.get(str(r.get("id")), 0) + queued_requests.get(str(r.get("id")), 0) > 0
+        for r in residents
+    )
+    if cpu_is_busy() and not in_flight:
+        return "gpu", f"GPU busy: {busy_id} loaded (CPU busy)"
+    return "cpu", f"GPU busy: {busy_id} loaded"
+
 
 def engine_url_for_engine(engine: str) -> str:
     """Base URL of the llama.cpp engine. Unknown names fall back to main."""
-    return PRISM_LLAMA_SERVER_URL if engine == ENGINE_PRISM else LLAMA_SERVER_URL
+    spec = engine_spec(engine)
+    return str(_engine_global(spec["url_global"], LLAMA_SERVER_URL))
 
 
 def router_dir_for_engine(engine: str) -> str:
     """Router symlink/models directory for an engine."""
-    return PRISM_ROUTER_MODELS_DIR if engine == ENGINE_PRISM else ROUTER_MODELS_DIR
+    spec = engine_spec(engine)
+    return str(_engine_global(spec["router_dir_global"], ROUTER_MODELS_DIR))
 
 
 def router_models_url_for_engine(engine: str) -> str:
@@ -410,11 +716,9 @@ def router_models_url_for_engine(engine: str) -> str:
 
 def container_for_engine(engine: str) -> str:
     """Docker container running an engine's llama-server."""
-    if engine == ENGINE_PRISM:
-        return PRISM_LLAMA_DOCKER_CONTAINER
-    # Preserve the module-level name used by the VRAM-eviction helpers (and by
-    # tests that patch it) while still honouring an env override at import.
-    return globals().get("_LLAMA_CONTAINER") or os.getenv("LLAMA_DOCKER_CONTAINER", "llama-server")
+    spec = engine_spec(engine)
+    # Preserve `_LLAMA_CONTAINER` for main: the VRAM helpers patch it in tests.
+    return str(_engine_global(spec["container_global"], spec["container_fallback"]))
 
 
 def _profile_stems(*names: str | None) -> list[str]:
@@ -481,7 +785,7 @@ def engine_for_backend_model(backend_model: str) -> str:
     """
     try:
         stems = _profile_stems(backend_model, public_model_name(str(backend_model)))
-        for engine in (ENGINE_MAIN, ENGINE_PRISM):
+        for engine in VALID_ENGINES:
             router_dir = router_dir_for_engine(engine)
             for stem in stems:
                 value = _profile_engine_from_file(os.path.join(router_dir, f"{stem}.profile.json"))
@@ -496,7 +800,7 @@ def engine_for_model(model_name: str) -> str:
     """Resolve a public/router model name's engine from its profile (default main)."""
     try:
         stems = _profile_stems(model_name, public_model_name(str(model_name)), router_filename_for_model_name(model_name))
-        for engine in (ENGINE_MAIN, ENGINE_PRISM):
+        for engine in VALID_ENGINES:
             router_dir = router_dir_for_engine(engine)
             for stem in stems:
                 value = _profile_engine_from_file(os.path.join(router_dir, f"{stem}.profile.json"))
@@ -2682,10 +2986,10 @@ async def fetch_router_models(reload=False, engine: str = ENGINE_MAIN):
             resp = await client_httpx.get(url, params=params)
             resp.raise_for_status()
         else:
-            if engine == ENGINE_PRISM:
+            if engine != ENGINE_MAIN:
                 raise HTTPException(
                     status_code=503,
-                    detail=f"Prism llama-server is unavailable; cannot query Prism router models ({exc}).",
+                    detail=f"{engine_label(engine)} is unavailable; cannot query its router models ({exc}).",
                 ) from exc
             raise
     data = resp.json()
@@ -2735,17 +3039,17 @@ async def resolve_router_model(model_name, reload=True):
             router_models = await fetch_router_models(reload=reload, engine=engine)
     except HTTPException:
         raise
-    except Exception as prism_exc:
-        if engine == ENGINE_PRISM:
+    except Exception as optional_exc:
+        if engine != ENGINE_MAIN:
             raise HTTPException(
                 status_code=503,
-                detail=f"Prism llama-server is unavailable for model {model_name}: {prism_exc}",
-            ) from prism_exc
+                detail=f"{engine_label(engine)} is unavailable for model {model_name}: {optional_exc}",
+            ) from optional_exc
         raise
-    if engine == ENGINE_PRISM and not router_models:
+    if engine != ENGINE_MAIN and not router_models:
         raise HTTPException(
             status_code=503,
-            detail=f"Prism llama-server has no router entries for model {model_name}; Prism is unavailable.",
+            detail=f"{engine_label(engine)} has no router entries for model {model_name}; {engine} is unavailable.",
         )
 
     raw_name = model_name.strip()
@@ -2784,10 +3088,10 @@ async def resolve_router_model(model_name, reload=True):
         router_models = await fetch_router_models(reload=reload)
     else:
         router_models = await fetch_router_models(reload=reload, engine=engine)
-    if engine == ENGINE_PRISM and not router_models:
+    if engine != ENGINE_MAIN and not router_models:
         raise HTTPException(
             status_code=503,
-            detail=f"Prism llama-server has no router entries for model {model_name}; Prism is unavailable.",
+            detail=f"{engine_label(engine)} has no router entries for model {model_name}; {engine} is unavailable.",
         )
     for entry in router_models:
         if router_entry_matches(entry, candidates):
@@ -2866,10 +3170,10 @@ async def post_router_model_action(action, payload, engine: str | None = None):
         if await _wait_for_engine(engine):
             resp = await client_httpx.post(url, json=json_body)
         else:
-            if engine == ENGINE_PRISM:
+            if engine != ENGINE_MAIN:
                 raise HTTPException(
                     status_code=503,
-                    detail=f"Prism llama-server is unavailable; cannot {action} the model: {exc}",
+                    detail=f"{engine_label(engine)} is unavailable; cannot {action} the model: {exc}",
                 ) from exc
             raise
 
@@ -2877,10 +3181,10 @@ async def post_router_model_action(action, payload, engine: str | None = None):
         router_management_supported_by_engine[engine] = False
         if engine == ENGINE_MAIN:
             router_management_supported = False
-        if engine == ENGINE_PRISM:
+        if engine != ENGINE_MAIN:
             raise HTTPException(
                 status_code=503,
-                detail=f"Prism llama-server does not support model actions; cannot {action} the model.",
+                detail=f"{engine_label(engine)} does not support model actions; cannot {action} the model.",
             )
         raise RouterManagementUnsupported(url)
     router_management_supported_by_engine[engine] = True
@@ -2900,10 +3204,10 @@ async def post_router_model_action(action, payload, engine: str | None = None):
     try:
         resp.raise_for_status()
     except httpx.HTTPStatusError as exc:
-        if engine == ENGINE_PRISM:
+        if engine != ENGINE_MAIN:
             raise HTTPException(
                 status_code=503,
-                detail=f"Prism llama-server rejected {action} for the model: {exc}",
+                detail=f"{engine_label(engine)} rejected {action} for the model: {exc}",
             ) from exc
         raise
     return resp.json()
@@ -2978,6 +3282,7 @@ async def unload_model(model_name):
             else:
                 raise
     model_expires_at.pop(public_model_name(model_name), None)
+    forget_vision_variant(backend_model)
     await record_model_unloaded(model_name)
 
 
@@ -3705,11 +4010,11 @@ async def openai_models():
     """OpenAI-compatible model listing. Proxies to llama-server /v1/models or builds from local manifests."""
     sd_entries = [_sd_openai_model_entry(name, manifest) for name, _blob, manifest in iter_local_sd_models()]
 
-    async def _prism_model_entries() -> list:
-        """Prism's listings; an unavailable Prism simply contributes nothing."""
+    async def _optional_engine_model_entries(engine: str) -> list:
+        """An optional engine's listings; a down engine contributes nothing."""
         try:
             resp = await client_httpx.get(
-                f"{engine_url_for_engine(ENGINE_PRISM)}/v1/models", timeout=httpx.Timeout(2.0)
+                f"{engine_url_for_engine(engine)}/v1/models", timeout=httpx.Timeout(2.0)
             )
             if resp.status_code != 200:
                 return []
@@ -3718,10 +4023,14 @@ async def openai_models():
             return []
 
     try:
-        # Prism is a strictly additive opt-in: probe it on a short leash, then
-        # keep main's own response (and its timeout) untouched. An unavailable
-        # Prism contributes no entries and must never delay or replace main's.
-        prism_entries = await _prism_model_entries()
+        # Optional engines (Prism, CPU-only vision) are strictly additive: probe
+        # each on a short leash, then keep main's own response (and its timeout)
+        # untouched. A down engine contributes no entries and must never delay
+        # or replace main's listings.
+        optional_entries: dict[str, list] = {}
+        for engine in VALID_ENGINES:
+            if engine != ENGINE_MAIN:
+                optional_entries[engine] = await _optional_engine_model_entries(engine)
         data = None
         try:
             resp = await client_httpx.get(f"{LLAMA_SERVER_URL}/v1/models")
@@ -3730,14 +4039,15 @@ async def openai_models():
         except Exception:
             pass
         if data is None:
-            if not prism_entries:
+            if not any(optional_entries.values()):
                 raise RuntimeError("llama-server /v1/models is unavailable")
             data = {"object": "list", "data": []}
         for obj in data.get("data", []):
             obj["_alpaca_engine"] = ENGINE_MAIN
-        for obj in prism_entries:
-            obj["_alpaca_engine"] = ENGINE_PRISM
-            data.setdefault("data", []).append(obj)
+        for engine, entries in optional_entries.items():
+            for obj in entries:
+                obj["_alpaca_engine"] = engine
+                data.setdefault("data", []).append(obj)
         if data.get("data"):
             # Enrich with local manifest info
             local_info = {}
@@ -3766,11 +4076,12 @@ async def openai_models():
                 # the raw id above.
                 obj["id"] = public_model_name(obj.get("id", ""))
                 listed_engine = obj.pop("_alpaca_engine", ENGINE_MAIN)
-                # A profile is authoritative: a model explicitly marked prism
-                # is reported as prism even if a stale main listing contains it.
+                # A profile is authoritative: a model explicitly marked with an
+                # optional engine is reported there even if a stale main listing
+                # still contains it.
                 profiled_engine = engine_for_model(obj["id"])
                 obj.setdefault("alpaca", {})["engine"] = (
-                    profiled_engine if profiled_engine == ENGINE_PRISM else listed_engine
+                    profiled_engine if profiled_engine != ENGINE_MAIN else listed_engine
                 )
             data.setdefault("data", []).extend(sd_entries)
             # A model may appear under more than one id (e.g. a router
@@ -4778,6 +5089,11 @@ async def sd_vram_poll_loop() -> None:
     global active_llama_model, active_sd_model
     while True:
         try:
+            # Piggyback the rolling CPU sample on this existing 5 s loop so
+            # psutil.cpu_percent(interval=None) stays meaningful without a
+            # second periodic task.
+            note_cpu_sample()
+
             # 1. Poll llama-server
             if client_httpx:
                 try:
@@ -5864,26 +6180,31 @@ async def _evict_llama_vram() -> None:
     backend_swap_lock (which is already held by the caller).
     Active-request guards are the caller's responsibility before invoking.
     """
-    # SD shares the one GPU with both llama.cpp engines. Evict resident models
-    # from each router; a stopped Prism simply contributes no models. Main's
-    # listing still raises on failure, exactly as it did before Prism existed.
-    main_router_models = await fetch_router_models(reload=True)
-    prism_router_models = await _fetch_router_models_best_effort(
-        ENGINE_PRISM, reload=True, timeout=5.0
-    )
-    prism_unloaded = False
-    for engine, router_models in (
-        (ENGINE_MAIN, main_router_models),
-        (ENGINE_PRISM, prism_router_models),
-    ):
+    # SD shares the one GPU with the GPU llama.cpp engines. Evict resident models
+    # from each GPU router; a stopped optional engine contributes no models. A
+    # CPU-only engine (vision) keeps its model and is never restarted here.
+    # Main's listing still raises on failure, exactly as before Prism existed.
+    router_models_by_engine: dict[str, list] = {}
+    for engine in gpu_engines():
+        try:
+            router_models_by_engine[engine] = await (
+                fetch_router_models(reload=True)
+                if engine == ENGINE_MAIN
+                else _fetch_router_models_best_effort(engine, reload=True, timeout=5.0)
+            )
+        except Exception:
+            if engine == ENGINE_MAIN:
+                raise
+            router_models_by_engine[engine] = []
+    unloaded_engines: set[str] = set()
+    for engine, router_models in router_models_by_engine.items():
         for entry in router_models:
             if is_resident_status(router_entry_status(entry)):
                 backend_model = entry.get("id")
                 try:
                     await post_router_model_action("unload", backend_model, engine=engine)
                     await record_model_unloaded_by_backend_id(backend_model)
-                    if engine == ENGINE_PRISM:
-                        prism_unloaded = True
+                    unloaded_engines.add(engine)
                 except Exception as unload_err:
                     logger.warning(f"Failed to unload {backend_model} during LLM eviction: {unload_err}")
 
@@ -5896,14 +6217,16 @@ async def _evict_llama_vram() -> None:
     logger.info("Restarting llama-server to release VRAM for SD model...")
     await restart_llama_server()
     await wait_for_llama_server_or_restart(timeout=30.0)
-    if prism_unloaded:
-        # Only restart an engine that actually held a model. A Prism container
-        # that was already down is left alone.
+    for engine in gpu_engines():
+        if engine == ENGINE_MAIN or engine not in unloaded_engines:
+            continue
+        # Only restart an engine that actually held a model. A container that
+        # was already down is left alone.
         try:
-            await _restart_engine(ENGINE_PRISM)
-            await _wait_or_restart_engine(ENGINE_PRISM, timeout=30.0)
+            await _restart_engine(engine)
+            await _wait_or_restart_engine(engine, timeout=30.0)
         except Exception as exc:
-            logger.warning(f"Prism restart during SD eviction failed: {exc}")
+            logger.warning(f"{engine_label(engine)} restart during SD eviction failed: {exc}")
 
 
 async def _unload_sd_now() -> bool:
@@ -6831,10 +7154,10 @@ async def admin_health():
         "models": {"total_local": 0, "loaded": 0, "available": []},
     }
 
-    # Check each engine independently. Prism being down must never rewrite the
-    # main engine's health, so each check is isolated and the overall status
-    # stays keyed to the main engine (the household's default).
-    for engine in (ENGINE_MAIN, ENGINE_PRISM):
+    # Check each engine independently. An optional engine being down must never
+    # rewrite the main engine's health, so each check is isolated and the overall
+    # status stays keyed to the main engine (the household's default).
+    for engine in VALID_ENGINES:
         url = engine_url_for_engine(engine)
         status: dict[str, Any] = {"status": "unknown", "url": url}
         try:
@@ -6848,6 +7171,7 @@ async def admin_health():
         if engine == ENGINE_MAIN:
             health["llama_server"] = status
     health["prism_server"] = health["engines"][ENGINE_PRISM]
+    health["vision_server"] = health["engines"][ENGINE_VISION]
 
     # Count local models
     local_models = []
@@ -6991,10 +7315,7 @@ async def admin_system():
                 "used_gb": round(vm.used / 1e9, 2),
                 "used_pct": vm.percent,
             }
-            info["cpu_usage"] = {
-                "percent": psutil.cpu_percent(interval=None),
-                "load_avg": [round(x, 2) for x in os.getloadavg()] if hasattr(os, "getloadavg") else [],
-            }
+            info["cpu_usage"] = sample_cpu_usage()
         except Exception as e:
             logger.warning(f"Failed to fetch psutil system metrics: {e}")
 
@@ -7136,16 +7457,19 @@ async def admin_metrics():
 async def admin_models():
     """Extended model inventory with sizes, quantization, manifests, download status."""
     models = []
-    # Read each router once. A Prism outage contributes no entries; main keeps
-    # its original call and error handling (unknown status for every model).
-    try:
-        main_router_models = await fetch_router_models(reload=False)
-    except Exception:
-        main_router_models = []
-    router_listings = {
-        ENGINE_MAIN: main_router_models,
-        ENGINE_PRISM: await _fetch_router_models_best_effort(ENGINE_PRISM),
-    }
+    # Read each router once. An optional engine outage contributes no entries;
+    # main keeps its original call and error handling (unknown status for every
+    # model).
+    router_listings: dict[str, list] = {}
+    for engine in VALID_ENGINES:
+        try:
+            router_listings[engine] = await (
+                fetch_router_models(reload=False)
+                if engine == ENGINE_MAIN
+                else _fetch_router_models_best_effort(engine)
+            )
+        except Exception:
+            router_listings[engine] = []
     for manifest_base, path, manifest in iter_local_manifests():
         mn = manifest_model_name(manifest_base, path)
         if not mn:
@@ -7427,7 +7751,8 @@ async def admin_runtime():
         }
 
     # Fetch live props per engine (n_ctx, n_gpu_layers, flash_attn etc.).
-    # Prism is optional: an unavailable Prism never hides main-engine models.
+    # Optional engines are best-effort: a down Prism or vision server never
+    # hides main-engine models.
     live_props_by_engine: dict[str, dict] = {}
 
     async def _admin_props_for_engine(engine: str) -> dict:
@@ -7445,18 +7770,18 @@ async def admin_runtime():
         live_props_by_engine[engine] = props
         return props
 
-    for engine in (ENGINE_MAIN, ENGINE_PRISM):
+    for engine in VALID_ENGINES:
         await _admin_props_for_engine(engine)
 
     router_entries: list[tuple[str, dict]] = []
-    for engine in (ENGINE_MAIN, ENGINE_PRISM):
+    for engine in VALID_ENGINES:
         try:
-            # Telemetry polls this route every 5 s: a stopped Prism must not
-            # make it wait for that engine. Main keeps its original call.
+            # Telemetry polls this route every 5 s: a stopped optional engine
+            # must not make it wait. Main keeps its original call.
             entries = await (
                 fetch_router_models(reload=False)
                 if engine == ENGINE_MAIN
-                else _fetch_router_models_best_effort(ENGINE_PRISM)
+                else _fetch_router_models_best_effort(engine)
             )
             router_entries.extend((engine, entry) for entry in entries)
         except Exception:
@@ -7728,9 +8053,9 @@ async def admin_slots(fail_on_no_slot: int = 0):
 
     # Determine which backend model is loaded so we can pass the required
     # ?model= query param to /slots (omitting it returns 400). Main is queried
-    # first with its original call shape; Prism is best-effort and bounded so a
-    # stopped optional engine cannot hold up the main dashboard.
-    loaded_by_engine: dict[str, list[str]] = {ENGINE_MAIN: [], ENGINE_PRISM: []}
+    # first with its original call shape; optional engines are best-effort and
+    # bounded so a stopped engine cannot hold up the main dashboard.
+    loaded_by_engine: dict[str, list[str]] = {engine: [] for engine in VALID_ENGINES}
     first_error: str | None = None
     main_offline: str | None = None
     try:
@@ -7748,19 +8073,22 @@ async def admin_slots(fail_on_no_slot: int = 0):
     except Exception as e:
         logger.warning(f"admin_slots: could not determine loaded main model: {e}")
 
-    try:
-        prism_url = engine_url_for_engine(ENGINE_PRISM)
-        prism_resp = await asyncio.wait_for(
-            client_httpx.get(f"{prism_url}/models", timeout=httpx.Timeout(2.0)), timeout=3.0
-        )
-        if prism_resp.status_code == 200:
-            loaded_by_engine[ENGINE_PRISM] = [
-                m.get("id")
-                for m in prism_resp.json().get("data", [])
-                if m.get("status", {}).get("value") == "loaded" and m.get("id")
-            ]
-    except Exception:
-        pass
+    for engine in VALID_ENGINES:
+        if engine == ENGINE_MAIN:
+            continue
+        try:
+            url = engine_url_for_engine(engine)
+            resp = await asyncio.wait_for(
+                client_httpx.get(f"{url}/models", timeout=httpx.Timeout(2.0)), timeout=3.0
+            )
+            if resp.status_code == 200:
+                loaded_by_engine[engine] = [
+                    m.get("id")
+                    for m in resp.json().get("data", [])
+                    if m.get("status", {}).get("value") == "loaded" and m.get("id")
+                ]
+        except Exception:
+            pass
 
     # An offline main server is reported as offline even when no model list was
     # obtainable (the pre-Prism contract); do not let "no models seen" mask it.
@@ -7775,7 +8103,7 @@ async def admin_slots(fail_on_no_slot: int = 0):
         }
 
     slots: list[dict] = []
-    for engine in (ENGINE_MAIN, ENGINE_PRISM):
+    for engine in VALID_ENGINES:
         for backend_model in loaded_by_engine[engine]:
             url = engine_url_for_engine(engine)
             try:
@@ -8329,25 +8657,23 @@ async def admin_vram_clear():
     await unload_sd_model()
 
     unloaded_count = 0
-    prism_had_resident_models = False
+    gpu_engines_with_models: set[str] = set()
     try:
-        # 1. Unload resident models from both engines. Main keeps its original
-        #    call shape/errors; a stopped Prism contributes no models and never
-        #    blocks clearing VRAM for main.
-        for engine in (ENGINE_MAIN, ENGINE_PRISM):
+        # 1. Unload resident models from GPU engines. Main keeps its original
+        #    call shape/errors; a stopped optional engine contributes no models
+        #    and never blocks clearing VRAM for main. CPU-only engines (vision)
+        #    hold no VRAM and are deliberately left alone.
+        for engine in gpu_engines():
             if engine == ENGINE_MAIN:
                 router_models = await fetch_router_models(reload=True)
             else:
-                router_models = await _fetch_router_models_best_effort(
-                    ENGINE_PRISM, reload=True, timeout=5.0
-                )
+                router_models = await _fetch_router_models_best_effort(engine, reload=True, timeout=5.0)
             for entry in router_models:
                 current_status = router_entry_status(entry)
                 if not is_resident_status(current_status):
                     continue
                 backend_model = entry.get("id")
-                if engine == ENGINE_PRISM:
-                    prism_had_resident_models = True
+                gpu_engines_with_models.add(engine)
                 try:
                     if engine == ENGINE_MAIN:
                         await post_router_model_action("unload", backend_model)
@@ -8373,24 +8699,30 @@ async def admin_vram_clear():
         if not await wait_for_llama_server_or_restart(timeout=30.0):
             raise HTTPException(status_code=502, detail="llama-server failed to recover after VRAM clear restart")
 
-        # 5. Restart Prism only when it actually held a model. A Prism container
-        #    that was already down is left alone.
-        if prism_had_resident_models:
+        # 5. Restart optional GPU engines only when they actually held a model.
+        #    A container that was already down is left alone.
+        restarted_engines: list[str] = []
+        for engine in gpu_engines():
+            if engine == ENGINE_MAIN or engine not in gpu_engines_with_models:
+                continue
             try:
-                await _restart_engine(ENGINE_PRISM)
-                if not await _wait_or_restart_engine(ENGINE_PRISM, timeout=30.0):
-                    logger.warning("Prism llama-server did not become healthy after VRAM clear restart")
-            except Exception as prism_restart_err:
-                logger.warning(f"Prism restart during VRAM clear failed: {prism_restart_err}")
+                await _restart_engine(engine)
+                if not await _wait_or_restart_engine(engine, timeout=30.0):
+                    logger.warning(f"{engine_label(engine)} did not become healthy after VRAM clear restart")
+                restarted_engines.append(engine)
+            except Exception as restart_err:
+                logger.warning(f"{engine_label(engine)} restart during VRAM clear failed: {restart_err}")
 
         message = f"Successfully cleared VRAM. Unloaded {unloaded_count} model(s) and restarted llama-server."
-        if prism_had_resident_models:
-            message += " Prism llama-server was restarted as well."
+        if restarted_engines:
+            message += " Also restarted: " + ", ".join(engine_label(e) for e in restarted_engines) + "."
         return {
             "status": "success",
             "message": message,
             "unloaded_models_count": unloaded_count,
-            "prism_restarted": prism_had_resident_models,
+            # Legacy key kept for existing dashboard/telemetry consumers.
+            "prism_restarted": ENGINE_PRISM in restarted_engines,
+            "restarted_engines": restarted_engines,
         }
     except Exception as e:
         logger.error(f"Failed to clear VRAM: {e}", exc_info=True)
@@ -8637,6 +8969,9 @@ async def record_model_loaded(model_name):
 
 
 async def record_model_unloaded(model_name):
+    # Model deletion and the admin unload route record by public name rather
+    # than backend id; both must forget an auto-mode GPU variant too.
+    forget_vision_variant(model_name)
     async with _loaded_models_state_lock:
         current_loaded = await load_loaded_models_state()
         public = public_model_name(model_name)
@@ -8651,6 +8986,10 @@ async def record_model_unloaded(model_name):
 
 
 async def record_model_unloaded_by_backend_id(backend_id):
+    # Any recorded unload clears the dynamic auto-mode variant, including peer
+    # eviction and expiry paths that do not go through unload_model(). A stale
+    # "already loaded on GPU" flag could otherwise displace live GPU work.
+    forget_vision_variant(backend_id)
     async with _loaded_models_state_lock:
         current_loaded = await load_loaded_models_state()
         modified = False
@@ -8720,15 +9059,23 @@ def note_inference_activity(now: float | None = None, source: str | None = None)
         _last_inference_was_benchmark = "benchmark" in source
 
 
-async def _router_resident_ids() -> list[str]:
-    """Ids of the models the router has loaded or is loading (reads /models, which loads nothing)."""
+async def _router_resident_ids(engine: str = ENGINE_MAIN) -> list[str]:
+    """Ids the router has loaded or is loading (reads /models, which loads nothing).
+
+    Callers deciding whether the GPU home model was displaced must pass a GPU
+    engine: a CPU-only engine (vision) can load beside the home model and must
+    never look like an eviction.
+    """
     if client_httpx is None:
         return []
-    resp = await client_httpx.get(ROUTER_MODELS_URL, timeout=httpx.Timeout(3.0))
+    resp = await client_httpx.get(router_models_url_for_engine(engine), timeout=httpx.Timeout(3.0))
     if resp.status_code != 200:
         return []
-    return [m.get("id", "") for m in resp.json().get("data", [])
-            if router_entry_status(m) in ("loaded", "loading")]
+    ids = [m.get("id", "") for m in resp.json().get("data", [])
+           if router_entry_status(m) in ("loaded", "loading")]
+    if engine_uses_gpu(engine):
+        return ids
+    return [mid for mid in ids if engine_uses_gpu(engine_for_backend_model(mid))]
 
 
 async def home_model_return_once(now: float | None = None) -> str:
@@ -8748,13 +9095,22 @@ async def home_model_return_once(now: float | None = None) -> str:
     if settings_scan_active():
         return "scan"
     home = (await resolve_router_model(HOME_MODEL, reload=False))["backend_model"]
+    # Only the main (GPU) router can displace the household's GPU model. A
+    # vision request on the CPU-only engine coexists and is not an eviction.
     resident = await _router_resident_ids()
     if home in resident:
         return "home"
     if not resident:
         return "empty"
     logger.info(f"[home-model] {', '.join(resident)} displaced {home}; the server is quiet, loading it back")
-    await ensure_model(HOME_MODEL)
+    loaded = await ensure_model(HOME_MODEL)
+    # The home model may have evicted an auto-mode vision GPU variant. Its
+    # own unload path clears the marker; do this after the load so a variant
+    # still resident here is not mistaken for a live GPU peer during it.
+    loaded_backend = loaded.get("backend_model") if isinstance(loaded, dict) else None
+    for backend_id in list(_vision_gpu_residents):
+        if backend_id != loaded_backend:
+            forget_vision_variant(backend_id)
     note_inference_activity()
     return "returned"
 
@@ -8929,11 +9285,17 @@ async def wait_for_llama_server(timeout=300.0, engine: str = ENGINE_MAIN):
 llama_server_restart_lock = asyncio.Lock()
 prism_llama_server_restart_lock = asyncio.Lock()
 last_llama_server_restart_time = 0.0
-last_llama_server_restart_times: dict[str, float] = {ENGINE_MAIN: 0.0, ENGINE_PRISM: 0.0}
+last_llama_server_restart_times: dict[str, float] = {engine: 0.0 for engine in VALID_ENGINES}
+_engine_restart_locks: dict[str, asyncio.Lock] = {
+    ENGINE_MAIN: llama_server_restart_lock,
+    ENGINE_PRISM: prism_llama_server_restart_lock,
+}
 
 
 def _restart_lock_for_engine(engine: str) -> asyncio.Lock:
-    return prism_llama_server_restart_lock if engine == ENGINE_PRISM else llama_server_restart_lock
+    # Each engine restarts on its own lock; a busy GPU restart can never delay
+    # a CPU-only vision restart (or vice versa).
+    return _engine_restart_locks.setdefault(engine, asyncio.Lock())
 
 
 def _last_restart_time_for_engine(engine: str) -> float:
@@ -9283,6 +9645,9 @@ async def wait_for_models_released(
     global _idle_vram_used_mib
     if not backend_models:
         return True
+    # A CPU-only engine has no VRAM to wait for. Router state alone decides;
+    # nvidia-smi (which does not exist in the vision container) is never called.
+    gpu_engine = engine_uses_gpu(engine)
     limit = SWAP_RELEASE_TIMEOUT_S if timeout is None else timeout
     loop = asyncio.get_event_loop()
     started = loop.time()
@@ -9294,11 +9659,15 @@ async def wait_for_models_released(
     while True:
         states = {m: await router_model_state(m) for m in backend_models}
         resident = any(s in ("loaded", "loading") for s in states.values())
-        if engine == ENGINE_MAIN:
-            used = await _get_gpu_vram_used_mib()
+        if gpu_engine:
+            # Preserve the zero-argument main call shape for scripted tests.
+            used = await _get_gpu_vram_used_mib() if engine == ENGINE_MAIN else await _get_gpu_vram_used_mib(engine=engine)
         else:
-            used = await _get_gpu_vram_used_mib(engine=engine)
+            used = None
         if not resident:
+            if not gpu_engine:
+                logger.info(f"Previous model(s) {names} released from the CPU-only {engine} engine.")
+                return True
             if used is None:
                 if any(s == "unknown" for s in states.values()):
                     logger.warning(f"Cannot confirm that {names} released its memory (router and nvidia-smi unreadable).")
@@ -9818,7 +10187,7 @@ def _resolve_ini_section_name(config, backend_model: str, engine: str | None = N
     return sanitized
 
 
-def _write_ini_model_setting(backend_model, key, value, engine: str | None = None):
+def _write_ini_model_setting(backend_model, key, value, engine: str | None = None, section_suffix: str = ""):
     """Write a setting to a model section in the model's engine models.ini. No-op if already correct."""
     engine = engine or engine_for_backend_model(backend_model)
     router_dir = router_dir_for_engine(engine)
@@ -9832,6 +10201,8 @@ def _write_ini_model_setting(backend_model, key, value, engine: str | None = Non
         config.read(ini_path)
 
         section = _resolve_ini_section_name(config, backend_model, engine=engine)
+        if section_suffix:
+            section = section + section_suffix
 
         if config.has_section(section) and config[section].get(key) == str(value):
             return
@@ -9842,8 +10213,10 @@ def _write_ini_model_setting(backend_model, key, value, engine: str | None = Non
             config.write(f)
         logger.info(f"Updated models.ini: [{section}] {key} = {value}")
 
-        # Also update profile.json to prevent reversion on reindexing
-        if section != "*":
+        # Also update profile.json to prevent reversion on reindexing. A hidden
+        # GPU variant has no public profile: learned settings stay in its own
+        # ini section only.
+        if section != "*" and not section_suffix:
             try:
                 profile_path = os.path.join(router_dir, f"{section}.profile.json")
                 profile = {}
@@ -9853,8 +10226,8 @@ def _write_ini_model_setting(backend_model, key, value, engine: str | None = Non
                             profile = json.load(pf)
                     except Exception:
                         pass
-                if engine == ENGINE_PRISM:
-                    profile.setdefault("engine", ENGINE_PRISM)
+                if engine != ENGINE_MAIN:
+                    profile.setdefault("engine", engine)
                 profile[key] = value
                 with open(profile_path, "w") as pf:
                     json.dump(profile, pf, indent=4)
@@ -10189,8 +10562,9 @@ async def _verify_started_load(backend_model: str, resolved: dict | None, meta) 
         logger.warning(
             f"Crash detected: model {backend_model} is not running or failed after load. Triggering recovery."
         )
-    elif not is_model_moe(backend_model, meta):
-        # For <= 9B models, if it's running, we also check if it OOM'ed to CPU (n_gpu_layers=0)
+    elif not is_model_moe(backend_model, meta) and engine_uses_gpu(engine):
+        # For <= 9B models on a GPU engine, if it's running, we also check if it OOM'ed to CPU (n_gpu_layers=0).
+        # CPU-only engines intentionally load at n_gpu_layers=0, so that check would report a false OOM.
         try:
             if client_httpx is None:
                 logger.debug("client_httpx not initialized; skipping OOM check")
@@ -10266,28 +10640,42 @@ async def _wait_for_requests_to_finish(other_id: str, priority: int) -> bool:
 
 
 async def _other_engine_loaded_models(engine: str) -> list:
-    """Loaded models on the other engine, without letting its availability gate this engine.
+    """Loaded models on the *other GPU engines*, without gating this engine.
 
     A direct short-timeout probe is used instead of ``fetch_router_models``: that
     helper waits for a missing server, which would make a main request sit behind
-    an unavailable Prism container. An unreadable other engine simply has no
-    models to evict from this caller's point of view.
+    an unavailable Prism container. An unreadable engine simply has no models to
+    evict from this caller's point of view. CPU-only engines never probe a GPU
+    engine and are never probed by one: the vision model coexists with the one
+    GPU resident model instead of swapping it out.
+
+    Each returned entry carries a private ``_engine`` key naming the engine it
+    came from; callers that supply their own entries without that key keep the
+    historical single-peer behaviour.
     """
-    other_engine = ENGINE_PRISM if engine == ENGINE_MAIN else ENGINE_MAIN
-    if client_httpx is None:
+    if not engine_uses_gpu(engine) or client_httpx is None:
         return []
-    try:
-        resp = await asyncio.wait_for(
-            client_httpx.get(router_models_url_for_engine(other_engine), timeout=httpx.Timeout(2.0)),
-            timeout=5.0,
-        )
-        if resp.status_code != 200:
-            return []
-        data = resp.json().get("data") or []
-        return [entry for entry in data if router_entry_status(entry) == "loaded"]
-    except Exception as exc:
-        logger.debug(f"No loaded models readable from the {other_engine} engine: {exc}")
+    peers = tuple(e for e in gpu_engines() if e != engine)
+    if not peers:
         return []
+    result: list = []
+    for other_engine in peers:
+        try:
+            resp = await asyncio.wait_for(
+                client_httpx.get(router_models_url_for_engine(other_engine), timeout=httpx.Timeout(2.0)),
+                timeout=5.0,
+            )
+            if resp.status_code != 200:
+                continue
+            data = resp.json().get("data") or []
+            result.extend(
+                dict(entry, _engine=other_engine)
+                for entry in data
+                if router_entry_status(entry) == "loaded"
+            )
+        except Exception as exc:
+            logger.debug(f"No loaded models readable from the {other_engine} engine: {exc}")
+    return result
 
 
 async def _ensure_model_impl(
@@ -10324,7 +10712,29 @@ async def _ensure_model_impl(
     router_models = resolved["router_models"]
     entry = resolved["entry"]
 
-    # Read n-gpu-layers preset from this engine's models.ini if available, otherwise default to -1
+    # auto mode decides which preset to load THIS time. A model already on the
+    # GPU keeps its variant; GPU engines always take priority for the card.
+    if engine == ENGINE_VISION and vision_gpu_mode() == "auto":
+        variant, reason = await _choose_vision_variant(backend_model, engine, entry)
+        if variant == "gpu":
+            _vision_gpu_residents.add(backend_model)
+            _vision_gpu_sections[backend_model] = GPU_VARIANT_SUFFIX
+        else:
+            forget_vision_variant(backend_model)
+        logger.info(f"Vision load {backend_model}: {variant} ({reason})")
+    elif engine == ENGINE_VISION:
+        variant = "gpu" if vision_gpu_mode() == "gpu" else "cpu"
+        if variant == "gpu":
+            _vision_gpu_residents.add(backend_model)
+            _vision_gpu_sections[backend_model] = GPU_VARIANT_SUFFIX
+        else:
+            forget_vision_variant(backend_model)
+    else:
+        variant = "cpu"
+
+    # Read n-gpu-layers preset from this engine's models.ini if available,
+    # otherwise default to -1. An auto-mode GPU vision load uses the hidden
+    # ``@gpu`` twin section but keeps the public model id.
     n_gpu_layers_preset = -1
     ini_path = os.path.join(router_dir_for_engine(engine), "models.ini")
     if os.path.exists(ini_path):
@@ -10333,7 +10743,7 @@ async def _ensure_model_impl(
 
             config = configparser.ConfigParser()
             config.read(ini_path)
-            section = _resolve_ini_section_name(config, backend_model, engine=engine)
+            section = vision_variant_section(config, backend_model, engine, variant)
             if config.has_section(section):
                 sec = config[section]
                 if "n-gpu-layers" in sec:
@@ -10348,24 +10758,35 @@ async def _ensure_model_impl(
     release_incomplete = False
     vram_before_swap: int | None = None
     if MAX_LOADED_MODELS == 1 and not skip_swap:
-        # One GPU holds one model, so a load on either engine must first evict a
-        # resident model from the *other* engine. The probe is deliberately
-        # short: an unavailable peer has nothing loaded and must not gate this
-        # engine's requests.
-        other_engine = ENGINE_PRISM if engine == ENGINE_MAIN else ENGINE_MAIN
+        # One GPU holds one model, so a load on a GPU engine must first evict a
+        # resident model from a *different GPU engine*. A vision model loaded on
+        # the GPU is a normal peer in both directions; a vision model on the CPU
+        # section stays outside the rule and never swaps with a GPU resident.
+        # The probe is deliberately short: an unavailable peer has nothing
+        # loaded and must not gate this engine's requests.
         peer_models = await _other_engine_loaded_models(engine)
         same_engine_loaded = any(
             o.get("id") != backend_model and router_entry_status(o) == "loaded" for o in router_models
         )
-        if peer_models or same_engine_loaded:
+        if engine_uses_gpu(engine) and (peer_models or same_engine_loaded):
+            # Preserve the historical call shape for main (tests patch this
+            # helper with a zero-argument scripted fake).
             vram_before_swap = (
-                await _get_gpu_vram_used_mib(engine=engine)
-                if engine == ENGINE_PRISM
-                else await _get_gpu_vram_used_mib()
+                await _get_gpu_vram_used_mib()
+                if engine == ENGINE_MAIN
+                else await _get_gpu_vram_used_mib(engine=engine)
             )
-        for other in peer_models:
+        for other in (peer_models if engine_uses_gpu(engine) else []):
             other_id = other.get("id")
             if not other_id or other_id == backend_model:
+                continue
+            # An injected peer entry (tests) may predate the per-engine marker.
+            other_engine = other.get("_engine") or next(
+                (e for e in gpu_engines() if e != engine), ENGINE_MAIN
+            )
+            # An engine kept on the CPU never holds GPU memory: even a stale
+            # or hand-injected peer entry must never make a GPU load evict it.
+            if not engine_uses_gpu(other_engine):
                 continue
             await _wait_for_requests_to_finish(other_id, priority)
             logger.info(
@@ -10466,6 +10887,7 @@ async def _ensure_model_impl(
                 f"Model {backend_model} did not finish loading after {_load_grace}s. Force-unloading and retrying..."
             )
             _slot_capacity_cache.pop(backend_model, None)
+            forget_vision_variant(backend_model)
             with suppress(Exception):
                 await post_router_model_action("unload", backend_model)
             await asyncio.sleep(2.0)
@@ -10560,9 +10982,9 @@ async def _ensure_model_impl(
             load_payload["spec_type"] = "draft-mtp"
             load_payload["spec_draft_n_max"] = 3
             load_payload["n_parallel"] = 1
-            _write_ini_model_setting(backend_model, "spec-type", "draft-mtp", engine=engine)
-            _write_ini_model_setting(backend_model, "spec-draft-n-max", "3", engine=engine)
-            _write_ini_model_setting(backend_model, "parallel", "1", engine=engine)
+            _write_ini_model_setting(backend_model, "spec-type", "draft-mtp", engine=engine, section_suffix=vision_variant_suffix(backend_model))
+            _write_ini_model_setting(backend_model, "spec-draft-n-max", "3", engine=engine, section_suffix=vision_variant_suffix(backend_model))
+            _write_ini_model_setting(backend_model, "parallel", "1", engine=engine, section_suffix=vision_variant_suffix(backend_model))
             logger.info(
                 f"Detected MTP heads in {backend_model} GGUF. Enabling speculative decoding (n_parallel forced to 1)."
             )
@@ -10619,7 +11041,7 @@ async def _ensure_model_impl(
     # Gated on a real GGUF file so unit tests without a model path don't
     # create phantom sections in the live models.ini.
     if model_path and os.path.exists(model_path):
-        _write_ini_model_setting(backend_model, "cache-reuse", "256", engine=engine)
+        _write_ini_model_setting(backend_model, "cache-reuse", "256", engine=engine, section_suffix=vision_variant_suffix(backend_model))
 
     # Proactive VRAM budgeting for dense models: if the model won't fit in GPU
     # VRAM with the current preset, compute RUNTIME-ONLY overrides (KV cache
@@ -10628,7 +11050,9 @@ async def _ensure_model_impl(
     # Benchmark-verified settings are never budgeted at all.
     # Metadata-driven (no hardcoded model names).
     is_dense = meta is not None and not _is_moe(meta)
-    if is_dense and model_path and os.path.exists(model_path):
+    # A CPU-only engine has no GPU VRAM to budget against; runtime KV/layer
+    # step-downs would silently misconfigure it.
+    if engine_uses_gpu(engine) and is_dense and model_path and os.path.exists(model_path):
         if _is_bench_verified(backend_model):
             logger.info(
                 f"Skipping VRAM budgeting for {backend_model}: benchmark-verified settings present in models.ini."
@@ -10684,6 +11108,27 @@ async def _ensure_model_impl(
             "manifest": resolved["manifest"],
         }
     except (httpx.RequestError, httpx.HTTPStatusError) as exc:
+        if not engine_uses_gpu(engine):
+            # CPU-only engines have no GPU crash ladder: no VRAM step-downs, no
+            # MTP/safe-settings escalation and no engine restart. A 400 "already
+            # running" is still success; any other failure is surfaced unchanged.
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 400:
+                try:
+                    payload = exc.response.json()
+                    msg = str(payload.get("error", {}).get("message", "")) if isinstance(payload, dict) else ""
+                except Exception:
+                    msg = exc.response.text
+                if "already running" in msg.lower() or "model is already running" in msg.lower():
+                    logger.info(f"Model {backend_model} already loaded (detected via 400), proceeding.")
+                    mark_model_loaded(model_name)
+                    await record_model_loaded(model_name)
+                    return {
+                        "model_name": model_name,
+                        "backend_model": backend_model,
+                        "manifest_path": resolved["manifest_path"],
+                        "manifest": resolved["manifest"],
+                    }
+            raise
         # Skip changing settings for MoE models, but allow for dense models
         is_moe = is_model_moe(backend_model, meta) or is_model_over_9b(
             model_name, resolved.get("manifest") if resolved else None
@@ -10935,6 +11380,7 @@ async def _ensure_model_impl(
             f"Load of {backend_model} failed while {', '.join(swapped_out)} was still releasing GPU memory; "
             "not counted as a crash of this model. Waiting for the release and retrying once."
         )
+        forget_vision_variant(backend_model)
         with suppress(Exception):
             await post_router_model_action("unload", backend_model)
         await _wait_release_for_engine(engine, [*swapped_out, backend_model], vram_before_swap)
@@ -10948,6 +11394,31 @@ async def _ensure_model_impl(
             logger.info(f"Model {backend_model} loaded on the retry once the previous model had released.")
 
     if oom_detected or crash_detected:
+        if not engine_uses_gpu(engine):
+            # CPU-only engine: no VRAM budget, step-downs, safe-settings or
+            # MTP marks. A clean engine restart and one retry with the original
+            # settings is the whole recovery ladder here.
+            logger.warning(
+                f"Model {backend_model} failed to settle on the CPU-only {engine_label(engine)}; "
+                "retrying once after an engine restart without changing settings."
+            )
+            forget_vision_variant(backend_model)
+            with suppress(Exception):
+                await post_router_model_action("unload", backend_model)
+            await _restart_engine(engine)
+            if not await _wait_or_restart_engine(engine, timeout=60.0):
+                raise RuntimeError(f"{engine_label(engine)} did not recover after a load failure.")
+            resolved = await resolve_router_model(model_name, reload=True)
+            backend_model = resolved["backend_model"]
+            await post_router_model_action("load", {"model": backend_model})
+            mark_model_loaded(model_name)
+            await record_model_loaded(model_name)
+            return {
+                "model_name": model_name,
+                "backend_model": backend_model,
+                "manifest_path": resolved["manifest_path"],
+                "manifest": resolved["manifest"],
+            }
         try:
             # Mark model as crashed so other models don't try to unload it (prevents deadlock)
             crashed_models[backend_model] = True
@@ -10962,6 +11433,7 @@ async def _ensure_model_impl(
                 logger.info(f"Cleared active_requests for crashed model {backend_model}")
 
             logger.info(f"Recovery: unloading {backend_model} and restarting llama-server to release GPU memory...")
+            forget_vision_variant(backend_model)
             with suppress(Exception):
                 await post_router_model_action("unload", backend_model)
 
@@ -11004,7 +11476,7 @@ async def _ensure_model_impl(
                         if key in _ANALYZER_SKIP_KEYS:
                             logger.debug(f"Auto-tuning: skipping '{key}' (managed by VRAM budget logic)")
                             continue
-                        _write_ini_model_setting(backend_model, key, val, engine=engine)
+                        _write_ini_model_setting(backend_model, key, val, engine=engine, section_suffix=vision_variant_suffix(backend_model))
                         applied[key] = val
                     if applied:
                         logger.info(f"Auto-tuning recovery applied configurations: {applied}")
@@ -11475,6 +11947,10 @@ async def wait_for_slot(
                                 reservation["backend_model"] = current_backend
                             return True
             elif state == "failed" or (state == "unloaded" and model_name):
+                # The router says this backend is gone. Auto mode must stop
+                # treating a vision GPU variant as the card's occupant even
+                # if the unload happened outside the proxy's own paths.
+                forget_vision_variant(current_backend)
                 if not model_name:
                     logger.warning(f"Model {current_backend} failed to load; not waiting out the slot timeout.")
                     return False
@@ -11564,10 +12040,17 @@ async def wait_for_slot(
 
 SLOTS_CACHE_DIR = os.getenv("SLOTS_CACHE_DIR", "/slots-cache")
 # Each engine writes checkpoints into its OWN /slots-cache mount: the Prism
-# container has ./.slots-cache-prism mounted there, never the main server's dir.
-# The proxy must read and prune the same directory the engine wrote to, or a
-# Prism checkpoint is never restored and never deleted.
+# container has ./.slots-cache-prism mounted there, and the CPU-only vision
+# server ./.slots-cache-vision, never the main server's dir. The proxy must
+# read and prune the same directory the engine wrote to, or a checkpoint is
+# never restored and never deleted. The proxy sees them under distinct paths.
 PRISM_SLOTS_CACHE_DIR = os.getenv("PRISM_SLOTS_CACHE_DIR", "/slots-cache-prism")
+VISION_SLOTS_CACHE_DIR = os.getenv("VISION_SLOTS_CACHE_DIR", "/slots-cache-vision")
+SLOTS_CACHE_DIRS = {
+    ENGINE_MAIN: "SLOTS_CACHE_DIR",
+    ENGINE_PRISM: "PRISM_SLOTS_CACHE_DIR",
+    ENGINE_VISION: "VISION_SLOTS_CACHE_DIR",
+}
 SLOTS_CACHE_MAX_FILES = 15
 SLOTS_CACHE_MAX_BYTES = max(0, int(float(os.getenv("PROXY_SLOTS_CACHE_MAX_GB", "6")) * 1024**3))
 SLOTS_CACHE_MIN_FREE_BYTES = max(0, int(float(os.getenv("PROXY_SLOTS_CACHE_MIN_FREE_GB", "10")) * 1024**3))
@@ -11575,7 +12058,7 @@ SLOTS_CACHE_MIN_FREE_BYTES = max(0, int(float(os.getenv("PROXY_SLOTS_CACHE_MIN_F
 
 def slots_cache_dir_for_engine(engine: str) -> str:
     """Directory the engine itself writes its slot checkpoints into."""
-    return PRISM_SLOTS_CACHE_DIR if engine == ENGINE_PRISM else SLOTS_CACHE_DIR
+    return _engine_global(SLOTS_CACHE_DIRS.get(engine, "SLOTS_CACHE_DIR"), SLOTS_CACHE_DIR)
 
 
 def get_prefix_hash(model_name: str, messages: list, options: dict | None = None) -> str:
@@ -12736,13 +13219,20 @@ async def tags():
 
 
 async def loaded_models_from_router():
-    """Loaded models from both engines, deduped by backend id."""
-    # Main keeps its original call shape; Prism is bounded so a stopped optional
-    # engine cannot hold up /api/ps or /admin/health.
-    listings = (
-        (ENGINE_MAIN, await fetch_router_models(reload=False)),
-        (ENGINE_PRISM, await _fetch_router_models_best_effort(ENGINE_PRISM)),
-    )
+    """Loaded models from every engine, deduped by backend id."""
+    # Main keeps its original call shape; optional engines are bounded so a
+    # stopped engine cannot hold up /api/ps or /admin/health.
+    listings = []
+    for engine in VALID_ENGINES:
+        try:
+            router_models = (
+                await fetch_router_models(reload=False)
+                if engine == ENGINE_MAIN
+                else await _fetch_router_models_best_effort(engine)
+            )
+        except Exception:
+            router_models = []
+        listings.append((engine, router_models))
     loaded = []
     local_records = []
     for manifest_base, path, manifest in iter_local_manifests():
@@ -12828,9 +13318,9 @@ async def get_llama_server_slots():
     seen_ids = set()
     try:
         # Get router model IDs for loaded models - /slots requires the router
-        # model ID (with -- separators). Both engines are merged; a down Prism
-        # contributes nothing and never blocks main slot accounting.
-        for engine in (ENGINE_MAIN, ENGINE_PRISM):
+        # model ID (with -- separators). Every engine is merged; a down optional
+        # engine contributes nothing and never blocks main slot accounting.
+        for engine in VALID_ENGINES:
             for entry in await _fetch_router_models_best_effort(engine):
                 if router_entry_status(entry) != "loaded":
                     continue
