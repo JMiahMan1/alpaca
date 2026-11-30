@@ -181,6 +181,39 @@ def test_prism_starts_the_binary_directly_with_explicit_flags(services):
     assert "--jinja" in argv
 
 
+def test_prism_entrypoint_applies_the_same_reasoning_defaults_as_main(services):
+    """The fork applies the budget at server start, not per request. Without
+    these flags a Prism thinking model can reason without limit even though a
+    profile asks for a bounded budget."""
+    prism = services[PRISM_SERVICE]
+    argv = _entrypoint(prism)
+    for flag, var in (
+        ("--reasoning-budget", "LLAMA_REASONING_BUDGET"),
+        ("--reasoning-format", "LLAMA_REASONING_FORMAT"),
+    ):
+        index = argv.index(flag)
+        assert index + 1 < len(argv), f"{flag} has no value"
+        assert var in argv[index + 1], f"{flag} must read {var}, got {argv[index + 1]!r}"
+
+    # Match main's strict interpolation, so a missing value fails loudly rather
+    # than silently starting a server with an unbounded thinking phase.
+    main_env = _env(services["llama-server"])
+    prism_env = _env(prism)
+    for var in ("LLAMA_REASONING_BUDGET", "LLAMA_REASONING_FORMAT"):
+        assert ":?" in prism_env[var], f"{var} must be required, got {prism_env[var]!r}"
+        assert prism_env[var] == main_env[var], f"Prism must use main's {var} interpolation"
+
+
+def test_main_llama_server_still_gets_reasoning_defaults_from_its_flags_script(services):
+    """The Prism change is additive: main keeps its flags.py entrypoint."""
+    main_argv = _entrypoint(services["llama-server"])
+    assert main_argv[1].endswith("llama-server-entrypoint.sh")
+    assert not any("reasoning-budget" in part for part in main_argv)
+    assert not any("reasoning-format" in part for part in main_argv)
+    assert "--reasoning-budget" in (REPO / "llama-server-flags.py").read_text(encoding="utf-8")
+    assert "--reasoning-format" in (REPO / "llama-server-flags.py").read_text(encoding="utf-8")
+
+
 def test_empty_prism_models_ini_is_present_for_a_clean_start():
     ini = REPO / ".alpaca-router-prism" / "models.ini"
     assert ini.is_file(), "the tracked empty models.ini placeholder is missing"

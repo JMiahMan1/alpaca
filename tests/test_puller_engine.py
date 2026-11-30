@@ -180,6 +180,41 @@ def test_prism_defaults_drop_main_only_preset_keys(engines):
     assert "ctx-size = 65536" in ini
 
 
+def test_reindex_writes_profile_reasoning_preset_into_main_section(engines):
+    models, main_router, _prism_router = engines
+    add_local_manifest(models)
+    (main_router / "tinyllama--latest.profile.json").write_text(
+        json.dumps({"reasoning-budget": "8192", "reasoning-format": "deepseek"}), encoding="utf-8"
+    )
+
+    assert alpaca_puller.main(["reindex"]) == 0
+    ini = (main_router / "models.ini").read_text(encoding="utf-8")
+    assert "[tinyllama--latest]" in ini
+    assert "reasoning-budget = 8192" in ini
+    assert "reasoning-format = deepseek" in ini
+
+
+def test_reindex_writes_profile_reasoning_preset_into_prism_section(engines):
+    models, _main_router, prism_router = engines
+    add_local_manifest(models)
+    (prism_router / "tinyllama--latest.profile.json").write_text(
+        json.dumps({"engine": "prism", "reasoning-budget": "8192", "reasoning-format": "deepseek"}),
+        encoding="utf-8",
+    )
+
+    assert alpaca_puller.main(["reindex", "--engine", "prism"]) == 0
+    ini = (prism_router / "models.ini").read_text(encoding="utf-8")
+    assert "[tinyllama--latest]" in ini
+    assert "reasoning-budget = 8192" in ini
+    assert "reasoning-format = deepseek" in ini
+    assert "engine" not in ini
+
+
+def test_prism_ini_allow_list_keeps_reasoning_keys():
+    """The fork rejects unknown preset keys; these two are real options."""
+    assert {"reasoning-budget", "reasoning-format"} <= alpaca_puller.PRISM_INI_DEFAULT_KEYS
+
+
 def test_engine_flag_defaults_to_main_and_rejects_unknown_engines():
     parser = alpaca_puller.build_parser()
     assert parser.parse_args(["reindex"]).engine == "main"

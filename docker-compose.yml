@@ -120,6 +120,12 @@ services:
       GGML_CUDA_DISABLE_GRAPHS: "1"
       # Unified (managed) memory lets the fork overcommit the 8 GB card on Linux, the way the Windows driver spills to shared memory: Bonsai PTQ1_0 runs 64K q8_0 KV this way (full speed until the context fills past ~56K, then slower).
       GGML_CUDA_ENABLE_UNIFIED_MEMORY: "1"
+      # Same server-level reasoning defaults as main. llama.cpp applies the
+      # budget at server start (not per request), so a thinking model on the
+      # fork must not be allowed to reason without limit. Strict :? as on main:
+      # a missing value fails before start instead of silently running unbound.
+      LLAMA_REASONING_BUDGET: "${LLAMA_REASONING_BUDGET:?set LLAMA_REASONING_BUDGET in .env via the Settings UI}"
+      LLAMA_REASONING_FORMAT: "${LLAMA_REASONING_FORMAT:?set LLAMA_REASONING_FORMAT in .env via the Settings UI}"
     entrypoint:
       - /prism/llama-server
       - --host
@@ -134,6 +140,10 @@ services:
       - "1"
       - --no-models-autoload
       - --jinja
+      - --reasoning-budget
+      - "${LLAMA_REASONING_BUDGET}"
+      - --reasoning-format
+      - "${LLAMA_REASONING_FORMAT}"
     deploy:
       resources:
         limits:

@@ -68,6 +68,11 @@ PRISM_INI_DEFAULT_KEYS = {
     "jinja",
     "load-mode",
     "slot-save-path",
+    # Server-level reasoning defaults are real llama-server preset options.
+    # The fork applies them at load time, so they belong in [*] and in a
+    # model's section (a profile's reasoning-budget is copied through below).
+    "reasoning-budget",
+    "reasoning-format",
 }
 # Router paths llama-server itself sees, per engine (models.ini entries are
 # written from the container's point of view, never the host's).
@@ -790,6 +795,10 @@ def update_models_ini():
                             continue
                         if _is_harness_only_profile_key(k):
                             continue
+                        # reasoning-budget / reasoning-format are llama-server
+                        # options, not harness keys: a profile's value becomes
+                        # this model's own preset on either engine (server-level
+                        # reasoning caps cannot be applied per request).
                         model_settings[k] = str(v)
                     if unpin and "load-mode" not in model_settings:
                         # Old mlock=false/no-mmap=false meant plain mmap.
