@@ -1389,12 +1389,27 @@ def test_shared_llm_v3_task_inventory():
         "hard_tool_dense_disambiguation",
         "hard_conv_voice_concise_memory",
     }
+    gauntlet_ids = {
+        "gauntlet_needle_multi_latest",
+        "gauntlet_code_read_cite",
+        "gauntlet_code_absent_symbol",
+        "gauntlet_multi_file_patch",
+        "gauntlet_dst_schedule_merge",
+        "gauntlet_async_retry_budget",
+        "gauntlet_energy_cost_math",
+        "gauntlet_plan_dag",
+        "gauntlet_tool_chain_dependency",
+        "gauntlet_scripture_grounded",
+        "gauntlet_traceback_root_cause",
+        "gauntlet_voice_two_facts",
+    }
     assert len(original_ids) == 49
     assert len(v3_ids) == 13
     assert len(hard_ids) == 5
     assert len(new_ids) == 4
-    assert len(tasks) == 71
-    assert set(ids) == original_ids | v3_ids | hard_ids | new_ids
+    assert len(gauntlet_ids) == 12
+    assert len(tasks) == 83
+    assert set(ids) == original_ids | v3_ids | hard_ids | new_ids | gauntlet_ids
 
     by_id = {t["id"]: t for t in tasks}
     assert by_id["patch_search_replace_block"]["task_type"] == "search_replace_patch"

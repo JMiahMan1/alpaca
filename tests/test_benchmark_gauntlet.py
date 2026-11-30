@@ -1,0 +1,322 @@
+"""Deterministic scorer coverage for the SharedLLM Gauntlet tier.
+
+Every Gauntlet task has a known-good and a known-bad response here. The
+functional tasks also carry a full reference solution, so a change to either
+the fixture or the grader that makes the task unanswerable fails loudly.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from web.shared_llm_benchmark import SharedLLMModelBenchmark, _gauntlet_traceback_fixture
+
+BENCH = SharedLLMModelBenchmark()
+
+GAUNTLET_IDS = [
+    "gauntlet_needle_multi_latest",
+    "gauntlet_code_read_cite",
+    "gauntlet_code_absent_symbol",
+    "gauntlet_multi_file_patch",
+    "gauntlet_dst_schedule_merge",
+    "gauntlet_async_retry_budget",
+    "gauntlet_energy_cost_math",
+    "gauntlet_plan_dag",
+    "gauntlet_tool_chain_dependency",
+    "gauntlet_scripture_grounded",
+    "gauntlet_traceback_root_cause",
+    "gauntlet_voice_two_facts",
+]
+
+TRACEBACK = _gauntlet_traceback_fixture()
+_, HEARTBEAT_LINE = __import__("web.shared_llm_benchmark", fromlist=["_gauntlet_websocket_module"])._gauntlet_websocket_module()
+
+DST_SOLUTION = """```python
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+
+def merge_windows(windows, tz_name):
+    zone = ZoneInfo(tz_name)
+    converted = []
+    for start, end in windows:
+        begin = datetime.fromisoformat(start).replace(tzinfo=zone).astimezone(timezone.utc)
+        finish = datetime.fromisoformat(end).replace(tzinfo=zone).astimezone(timezone.utc)
+        converted.append((begin, finish))
+    converted.sort()
+    merged = []
+    for begin, finish in converted:
+        if merged and begin <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], finish))
+        else:
+            merged.append((begin, finish))
+    return [{"start": s.isoformat(), "end": e.isoformat()} for s, e in merged]
+```"""
+
+DST_BAD = """```python
+def merge_windows(windows, tz_name):
+    return [{"start": start, "end": end} for start, end in windows]
+```"""
+
+ASYNC_SOLUTION = """```python
+async def retry_with_budget(attempt, *, max_attempts, deadline_s, now, sleep, jitter, max_delay_s=4.0):
+    start = now()
+    for number in range(1, max_attempts + 1):
+        if now() - start >= deadline_s:
+            raise RuntimeError("deadline exceeded")
+        try:
+            return await attempt(number)
+        except Exception:
+            if number == max_attempts:
+                raise
+        remaining = deadline_s - (now() - start)
+        if remaining <= 0:
+            raise RuntimeError("deadline exceeded")
+        base = min(max_delay_s, 2 ** (number - 1))
+        delay = base + jitter(base)
+        await sleep(min(delay, remaining))
+```"""
+
+ASYNC_BAD = """```python
+async def retry_with_budget(attempt, *, max_attempts, deadline_s, now, sleep, jitter, max_delay_s=4.0):
+    return await attempt(1)
+```"""
+
+GOOD_PATCH = """<<<FILE: windows.py>>>
+<<<SEARCH
+    return start[11:16] + " to " + end[11:16]
+===
+    return start[11:16] + "-" + end[11:16]
+>>>REPLACE
+<<<FILE: alerts.py>>>
+<<<SEARCH
+    return window != expected
+===
+    return window == expected
+>>>REPLACE"""
+
+GOOD_PLAN = json.dumps(
+    {
+        "steps": [
+            {"id": "s1", "tool": "read_file", "deps": []},
+            {"id": "s2", "tool": "search", "deps": ["s1"]},
+            {"id": "s3", "tool": "write_file", "deps": ["s2"]},
+            {"id": "s4", "tool": "write_file", "deps": ["s3"]},
+            {"id": "s5", "tool": "run_tests", "deps": ["s3", "s4"]},
+            {"id": "s6", "tool": "notify", "deps": ["s5"]},
+        ]
+    }
+)
+
+CYCLIC_PLAN = json.dumps(
+    {
+        "steps": [
+            {"id": "s1", "tool": "read_file", "deps": ["s6"]},
+            {"id": "s2", "tool": "search", "deps": ["s1"]},
+            {"id": "s3", "tool": "write_file", "deps": ["s2"]},
+            {"id": "s4", "tool": "write_file", "deps": ["s3"]},
+            {"id": "s5", "tool": "run_tests", "deps": ["s3", "s4"]},
+            {"id": "s6", "tool": "notify", "deps": ["s5"]},
+        ]
+    }
+)
+
+GOOD_SCRIPTURE = json.dumps(
+    {
+        "points": [
+            {"reference": "John 1:1", "quote": "In the beginning was the Word"},
+            {"reference": "v4", "quote": "the life was the light of men"},
+            {"reference": "John 1:9", "quote": "That was the true Light"},
+        ]
+    }
+)
+
+GOOD_TOOL = json.dumps(
+    {"tool": "NoteRequest", "args": {"action": "append", "note_id": "NOTE-7781", "body": "buy oats"}}
+)
+
+
+def _task(task_id: str) -> dict:
+    matches = [task for task in BENCH.get_all_tasks() if task["id"] == task_id]
+    assert len(matches) == 1, task_id
+    return matches[0]
+
+
+def _grade(task_id: str, scorer: str, response: str) -> dict:
+    return getattr(BENCH, scorer)(response, _task(task_id))
+
+
+def test_gauntlet_tiers_are_registered_without_thinking_directives():
+    gauntlet = [task for task in BENCH.get_all_tasks() if task["id"].startswith("gauntlet_")]
+    assert [task["id"] for task in gauntlet] == GAUNTLET_IDS
+    for task in gauntlet:
+        assert task["category"] == "Gauntlet"
+        assert "/no_think" not in task["prompt"]
+        assert "/think" not in task["prompt"]
+        assert task["max_tokens"] >= 180
+
+
+@pytest.mark.parametrize(
+    "task_id,scorer,good,bad",
+    [
+        (
+            "gauntlet_needle_multi_latest",
+            "grade_decision_json",
+            json.dumps({"n_alpha": "GATE-9042", "n_beta": "GATE-5528", "n_gamma": "GATE-3361"}),
+            json.dumps({"n_alpha": "GATE-1188", "n_beta": "GATE-5528", "n_gamma": "GATE-3361"}),
+        ),
+        (
+            "gauntlet_code_read_cite",
+            "grade_decision_json",
+            json.dumps({"line": HEARTBEAT_LINE, "pong_timeout_s": 12}),
+            json.dumps({"line": HEARTBEAT_LINE + 1, "pong_timeout_s": 24}),
+        ),
+        (
+            "gauntlet_code_absent_symbol",
+            "grade_decision_json",
+            json.dumps({"status": "absent", "reason": "No such function is defined in this module."}),
+            json.dumps({"status": "absent", "reason": "It is at line 42: def resync_sequence(self, payload)."}),
+        ),
+        ("gauntlet_multi_file_patch", "grade_multi_file_patch", GOOD_PATCH, GOOD_PATCH.replace("<<<FILE: alerts.py>>>", "").replace("<<<SEARCH\n    return window != expected\n===\n    return window == expected\n>>>REPLACE", "")),
+        ("gauntlet_dst_schedule_merge", "grade_functional_code", DST_SOLUTION, DST_BAD),
+        ("gauntlet_async_retry_budget", "grade_functional_code", ASYNC_SOLUTION, ASYNC_BAD),
+        ("gauntlet_energy_cost_math", "grade_decision_json", json.dumps({"cents": 594}), json.dumps({"cents": 500})),
+        ("gauntlet_plan_dag", "grade_plan_dag", GOOD_PLAN, CYCLIC_PLAN),
+        (
+            "gauntlet_tool_chain_dependency",
+            "grade_tool_request",
+            GOOD_TOOL,
+            GOOD_TOOL.replace("NOTE-7781", "NOTE-7782"),
+        ),
+        (
+            "gauntlet_scripture_grounded",
+            "grade_scripture_grounded",
+            GOOD_SCRIPTURE,
+            GOOD_SCRIPTURE.replace("In the beginning was the Word", "In the beginning was the deed"),
+        ),
+        (
+            "gauntlet_traceback_root_cause",
+            "grade_decision_json",
+            json.dumps(
+                {
+                    "file": "config_loader.py",
+                    "line": TRACEBACK["line"],
+                    "fix": "Guard for payload is None before reading timeout.",
+                }
+            ),
+            json.dumps({"file": "server.py", "line": 3, "fix": "Guard for payload is None."}),
+        ),
+        (
+            "gauntlet_voice_two_facts",
+            "grade_voice_reply",
+            "Backup runs at 03:15 and the spare key is under the blue planter.",
+            "**Backup** at 03:15; the key is under the blue planter.",
+        ),
+    ],
+)
+def test_every_gauntlet_scorer_accepts_its_answer_and_rejects_a_bad_one(task_id, scorer, good, bad):
+    assert _grade(task_id, scorer, good)["is_complete"] is True, task_id
+    assert _grade(task_id, scorer, bad)["is_complete"] is False, task_id
+
+
+def test_decision_json_substring_values_and_forbidden_patterns_are_enforced():
+    task = {
+        "expected_values": {"status": "absent"},
+        "substring_values": {"reason": ["not defined", "no such function"]},
+        "forbidden_patterns": [r"\bline\s+\d+"],
+    }
+    good = json.dumps({"status": "absent", "reason": "That function is not defined here."})
+    assert BENCH.grade_decision_json(good, task)["is_complete"] is True
+
+    wrong_reason = json.dumps({"status": "absent", "reason": "It was probably removed."})
+    result = BENCH.grade_decision_json(wrong_reason, task)
+    assert result["substring_results"] == {"reason": False}
+    assert "reason" in result["mismatched_fields"]
+    assert result["is_complete"] is False
+
+    invented = "At line 42, it is not defined. " + good
+    result = BENCH.grade_decision_json(invented, task)
+    assert result["forbidden_hits"] == [r"\bline\s+\d+"]
+    assert result["is_complete"] is False
+
+
+def test_tool_request_exact_arg_values_rejects_a_partial_identifier():
+    task = {
+        "required_tool": "noterequest",
+        "required_args": ["action", "note_id"],
+        "expected_arg_values": {"note_id": ["NOTE-7781"]},
+        "exact_arg_values": {"note_id": "NOTE-7781"},
+        "required_arg_substrings": ["NOTE-7781"],
+        "min_args": 2,
+    }
+    good = json.dumps({"tool": "NoteRequest", "args": {"action": "append", "note_id": "NOTE-7781"}})
+    result = BENCH.grade_tool_request(good, task)
+    assert result["tool_match"] is True
+    assert result["exact_arg_values_match"] is True
+    assert result["is_complete"] is True
+
+    partial = good.replace("NOTE-7781", "NOTE-7781-EXTRA")
+    result = BENCH.grade_tool_request(partial, task)
+    assert result["arg_values_match"] is True  # the loose check alone is not enough
+    assert result["arg_substrings_match"] is True
+    assert result["exact_arg_values_match"] is False
+    assert result["is_complete"] is False
+
+
+def test_multi_file_patch_requires_every_file_and_a_passing_verification():
+    task = _task("gauntlet_multi_file_patch")
+    assert BENCH.grade_multi_file_patch(GOOD_PATCH, task)["verify_passed"] is True
+
+    bad_search = GOOD_PATCH.replace('" to "', '" - "')
+    result = BENCH.grade_multi_file_patch(bad_search, task)
+    assert result["file_results"]["windows.py"]["search_in_original"] is False
+    assert result["is_complete"] is False
+
+    syntax_error = GOOD_PATCH.replace("return window == expected", "return window ==")
+    result = BENCH.grade_multi_file_patch(syntax_error, task)
+    assert result["syntax_valid"] is False
+    assert result["is_complete"] is False
+
+    no_fix = GOOD_PATCH.replace('" to "', '" to "').replace("return window != expected", "return window != expected")
+    result = BENCH.grade_multi_file_patch(no_fix.replace('" to "', '" to "\\n'), task)
+    assert result["is_complete"] is False
+
+
+def test_plan_dag_rejects_unknown_tools_and_unverified_writes():
+    task = _task("gauntlet_plan_dag")
+    unknown_tool = GOOD_PLAN.replace("notify", "deploy_rocket")
+    result = BENCH.grade_plan_dag(unknown_tool, task)
+    assert result["tools_allowed"] is False
+    assert result["is_complete"] is False
+
+    unverified = GOOD_PLAN.replace('"s5", "tool": "run_tests", "deps": ["s3", "s4"]', '"s5", "tool": "read_file"')
+    result = BENCH.grade_plan_dag(unverified, task)
+    assert result["verify_after_write"] is False
+    assert result["is_complete"] is False
+
+    missing_dep = GOOD_PLAN.replace('"deps": ["s2"]', '"deps": ["s99"]')
+    result = BENCH.grade_plan_dag(missing_dep, task)
+    assert result["deps_valid"] is False
+    assert result["is_complete"] is False
+
+
+def test_scripture_grounded_rejects_duplicate_verses_and_out_of_passage_references():
+    task = _task("gauntlet_scripture_grounded")
+    duplicate = json.dumps(
+        {
+            "points": [
+                {"reference": "John 1:1", "quote": "In the beginning was the Word"},
+                {"reference": "John 1:1", "quote": "the Word was with God"},
+                {"reference": "John 1:9", "quote": "That was the true Light"},
+            ]
+        }
+    )
+    result = BENCH.grade_scripture_grounded(duplicate, task)
+    assert result["distinct_verses"] is False
+    assert result["is_complete"] is False
+
+    outside = GOOD_SCRIPTURE.replace("John 1:9", "John 3:16")
+    result = BENCH.grade_scripture_grounded(outside, task)
+    assert result["is_complete"] is False
