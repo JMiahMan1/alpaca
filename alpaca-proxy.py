@@ -422,10 +422,31 @@ _vision_gpu_residents: set[str] = set()
 _vision_gpu_sections: dict[str, str] = {}
 
 
+def _vision_variant_key(model_id: str) -> str:
+    """Normalise the ids callers use for a model to the resident-set form."""
+    key = str(model_id).strip()
+    # Unload callers variously pass a backend id, a router id with ``.gguf``,
+    # a public ``name:quant``, or a hidden ``@gpu`` section. Normalise the
+    # router/section decorations so every one of them finds the same entry.
+    while True:
+        if key.endswith(GPU_VARIANT_SUFFIX):
+            key = key[: -len(GPU_VARIANT_SUFFIX)]
+        elif key.endswith(".gguf"):
+            key = key[: -len(".gguf")]
+        else:
+            return key
+
+
 def forget_vision_variant(backend_model: str) -> None:
     """Forget which preset a vision model used when it is unloaded."""
-    _vision_gpu_residents.discard(backend_model)
-    _vision_gpu_sections.pop(backend_model, None)
+    keys = {_vision_variant_key(backend_model)}
+    # Public names reach unload_model()/the admin routes; the resident set
+    # is keyed by backend id (``eye--q4``, not ``eye:q4`` or its .gguf).
+    with suppress(Exception):
+        keys.add(_vision_variant_key(router_model_id_for_name(backend_model)))
+    for key in keys:
+        _vision_gpu_residents.discard(key)
+        _vision_gpu_sections.pop(key, None)
 
 
 def vision_variant_for(backend_model: str) -> str:
@@ -8948,6 +8969,9 @@ async def record_model_loaded(model_name):
 
 
 async def record_model_unloaded(model_name):
+    # Model deletion and the admin unload route record by public name rather
+    # than backend id; both must forget an auto-mode GPU variant too.
+    forget_vision_variant(model_name)
     async with _loaded_models_state_lock:
         current_loaded = await load_loaded_models_state()
         public = public_model_name(model_name)
@@ -9079,7 +9103,14 @@ async def home_model_return_once(now: float | None = None) -> str:
     if not resident:
         return "empty"
     logger.info(f"[home-model] {', '.join(resident)} displaced {home}; the server is quiet, loading it back")
-    await ensure_model(HOME_MODEL)
+    loaded = await ensure_model(HOME_MODEL)
+    # The home model may have evicted an auto-mode vision GPU variant. Its
+    # own unload path clears the marker; do this after the load so a variant
+    # still resident here is not mistaken for a live GPU peer during it.
+    loaded_backend = loaded.get("backend_model") if isinstance(loaded, dict) else None
+    for backend_id in list(_vision_gpu_residents):
+        if backend_id != loaded_backend:
+            forget_vision_variant(backend_id)
     note_inference_activity()
     return "returned"
 
@@ -10856,6 +10887,7 @@ async def _ensure_model_impl(
                 f"Model {backend_model} did not finish loading after {_load_grace}s. Force-unloading and retrying..."
             )
             _slot_capacity_cache.pop(backend_model, None)
+            forget_vision_variant(backend_model)
             with suppress(Exception):
                 await post_router_model_action("unload", backend_model)
             await asyncio.sleep(2.0)
@@ -11348,6 +11380,7 @@ async def _ensure_model_impl(
             f"Load of {backend_model} failed while {', '.join(swapped_out)} was still releasing GPU memory; "
             "not counted as a crash of this model. Waiting for the release and retrying once."
         )
+        forget_vision_variant(backend_model)
         with suppress(Exception):
             await post_router_model_action("unload", backend_model)
         await _wait_release_for_engine(engine, [*swapped_out, backend_model], vram_before_swap)
@@ -11369,6 +11402,7 @@ async def _ensure_model_impl(
                 f"Model {backend_model} failed to settle on the CPU-only {engine_label(engine)}; "
                 "retrying once after an engine restart without changing settings."
             )
+            forget_vision_variant(backend_model)
             with suppress(Exception):
                 await post_router_model_action("unload", backend_model)
             await _restart_engine(engine)
@@ -11399,6 +11433,7 @@ async def _ensure_model_impl(
                 logger.info(f"Cleared active_requests for crashed model {backend_model}")
 
             logger.info(f"Recovery: unloading {backend_model} and restarting llama-server to release GPU memory...")
+            forget_vision_variant(backend_model)
             with suppress(Exception):
                 await post_router_model_action("unload", backend_model)
 
@@ -11912,6 +11947,10 @@ async def wait_for_slot(
                                 reservation["backend_model"] = current_backend
                             return True
             elif state == "failed" or (state == "unloaded" and model_name):
+                # The router says this backend is gone. Auto mode must stop
+                # treating a vision GPU variant as the card's occupant even
+                # if the unload happened outside the proxy's own paths.
+                forget_vision_variant(current_backend)
                 if not model_name:
                     logger.warning(f"Model {current_backend} failed to load; not waiting out the slot timeout.")
                     return False

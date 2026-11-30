@@ -837,3 +837,170 @@ def test_learned_settings_on_hidden_variant_leave_the_public_profile_alone(proxy
     assert "n-gpu-layers = 0" in public_section
     assert "n-gpu-layers = 9" in gpu_section
     assert json.loads(profile.read_text()) == original
+
+
+@pytest.mark.asyncio
+async def test_vision_vram_estimate_refuses_ambiguous_same_named_companions(proxy_env, monkeypatch):
+    """Two models share `mmproj-F16.gguf`; only the section's own file counts."""
+    model = proxy_env["vision_router"] / "eye--q4.gguf"
+    with model.open("wb") as handle:
+        handle.truncate(64 * 1024 * 1024)
+    vision_companions = proxy_env["vision_router"] / "companions"
+    main_companions = proxy_env["main_router"] / "companions"
+    vision_companions.mkdir(parents=True, exist_ok=True)
+    main_companions.mkdir(parents=True, exist_ok=True)
+    projector = vision_companions / "mmproj-F16.gguf"
+    projector.write_bytes(b"p" * 1024)
+    (main_companions / "mmproj-F16.gguf").write_bytes(b"x" * 4096)
+
+    section_projector = ""
+
+    def _setting(_section, key, default="", engine=None):
+        if key == "model":
+            return str(model)
+        if key == "mmproj":
+            return section_projector
+        return default
+
+    monkeypatch.setattr(proxy, "_read_ini_model_setting", _setting)
+    # Two same-named companions are ambiguous: never guess one of them.
+    assert proxy._vision_model_file_mib("eye--q4", "vision") == pytest.approx(64.0)
+
+    section_projector = str(projector)
+    expected = proxy.gguf_file_size_mib(str(model)) + proxy.gguf_file_size_mib(str(projector))
+    assert proxy._vision_model_file_mib("eye--q4", "vision") == pytest.approx(expected)
+
+
+@pytest.mark.asyncio
+async def test_public_name_recorded_unload_forgets_the_vision_gpu_variant(proxy_env, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(proxy, "load_loaded_models_state", AsyncMock(return_value={}))
+    monkeypatch.setattr(proxy, "save_loaded_models_state", AsyncMock())
+    proxy._vision_gpu_residents.add("eye--q4")
+    proxy._vision_gpu_sections["eye--q4"] = proxy.GPU_VARIANT_SUFFIX
+
+    await proxy.record_model_unloaded("eye:q4")
+    assert not proxy._vision_gpu_residents
+    assert not proxy._vision_gpu_sections
+
+
+@pytest.mark.asyncio
+async def test_expiry_unload_forgets_the_vision_gpu_variant(proxy_env, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    unload = AsyncMock()
+    monkeypatch.setattr(proxy, "resolve_router_model", AsyncMock(return_value=_resolved("vision", "eye--q4")))
+    monkeypatch.setattr(proxy, "post_router_model_action", unload)
+    monkeypatch.setattr(proxy, "load_loaded_models_state", AsyncMock(return_value={}))
+    monkeypatch.setattr(proxy, "save_loaded_models_state", AsyncMock())
+    proxy._vision_gpu_residents.add("eye--q4")
+    proxy._vision_gpu_sections["eye--q4"] = proxy.GPU_VARIANT_SUFFIX
+
+    await proxy.unload_model_later("eye:q4", 0)
+    unload.assert_awaited_once()
+    assert not proxy._vision_gpu_residents
+    assert not proxy._vision_gpu_sections
+
+
+@pytest.mark.asyncio
+async def test_router_poller_sees_vision_variant_gone(proxy_env, monkeypatch):
+    monkeypatch.setattr(proxy, "router_model_state", AsyncMock(return_value="unloaded"))
+    monkeypatch.setattr(proxy, "ensure_model", AsyncMock(side_effect=StopHere()))
+    monkeypatch.setattr(proxy, "_other_model_work", lambda *args, **kwargs: None)
+    proxy._vision_gpu_residents.add("eye--q4")
+    proxy._vision_gpu_sections["eye--q4"] = proxy.GPU_VARIANT_SUFFIX
+
+    # With no reloads the poller gives up immediately, but it must first
+    # forget the variant it saw vanish.
+    result = await proxy.wait_for_slot(
+        "eye--q4", model_name="eye:q4", timeout=5.0, reloads=0, reconcile_interval=0.01
+    )
+    assert result is False
+    assert not proxy._vision_gpu_residents
+    assert not proxy._vision_gpu_sections
+
+
+@pytest.mark.asyncio
+async def test_cross_engine_unload_forgets_the_vision_gpu_variant(proxy_env, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("VISION_GPU_MODE", "gpu")
+    monkeypatch.setattr(proxy, "MAX_LOADED_MODELS", 1)
+    monkeypatch.setattr(
+        proxy,
+        "_other_engine_loaded_models",
+        AsyncMock(return_value=[resident_entry("eye--q4", "vision")]),
+    )
+    monkeypatch.setattr(proxy, "load_loaded_models_state", AsyncMock(return_value={}))
+    monkeypatch.setattr(proxy, "save_loaded_models_state", AsyncMock())
+    monkeypatch.setattr(proxy, "post_router_model_action", AsyncMock())
+    monkeypatch.setattr(proxy, "_wait_release_for_engine", AsyncMock())
+    monkeypatch.setattr(proxy, "_get_gpu_vram_used_mib", AsyncMock(return_value=100))
+    monkeypatch.setattr(proxy, "_is_healthy_for_engine", AsyncMock(side_effect=StopHere()))
+    proxy._vision_gpu_residents.add("eye--q4")
+    proxy._vision_gpu_sections["eye--q4"] = proxy.GPU_VARIANT_SUFFIX
+
+    with pytest.raises(StopHere):
+        await proxy._ensure_model_impl("main:q4", resolved=_resolved("main", "main--q4"))
+    assert not proxy._vision_gpu_residents
+    assert not proxy._vision_gpu_sections
+
+
+@pytest.mark.asyncio
+async def test_crash_recovery_unload_forgets_the_vision_gpu_variant(proxy_env, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("VISION_GPU_MODE", "gpu")
+    unload = AsyncMock()
+    monkeypatch.setattr(proxy, "_verify_started_load", AsyncMock(return_value=(True, False)))
+    # Force the load path (a healthy already-loaded model skips verification).
+    monkeypatch.setattr(proxy, "router_entry_status", lambda *a, **k: "unloaded")
+    monkeypatch.setattr(proxy, "post_router_model_action", unload)
+    monkeypatch.setattr(proxy, "_other_engine_loaded_models", AsyncMock(return_value=[]))
+    monkeypatch.setattr(proxy, "_wait_release_for_engine", AsyncMock())
+    monkeypatch.setattr(proxy, "_get_gpu_vram_used_mib", AsyncMock(return_value=100))
+
+    class StopRecovery(BaseException):
+        pass
+
+    def _stop_after_unload(*args, **kwargs):
+        raise StopRecovery()
+
+    # BaseException escapes the recovery `except Exception` so the test stops
+    # right after the crash unload, without writing failed-config files.
+    monkeypatch.setattr(proxy, "is_model_moe", _stop_after_unload)
+    proxy._vision_gpu_residents.add("eye--q4")
+    proxy._vision_gpu_sections["eye--q4"] = proxy.GPU_VARIANT_SUFFIX
+
+    with pytest.raises(StopRecovery):
+        await proxy._ensure_model_impl("eye:q4", resolved=_resolved("vision", "eye--q4"))
+    unload.assert_awaited_with("unload", "eye--q4")
+    assert not proxy._vision_gpu_residents
+    assert not proxy._vision_gpu_sections
+
+
+@pytest.mark.asyncio
+async def test_home_model_return_forgets_the_vision_gpu_variant(proxy_env, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    ensure = AsyncMock()
+    monkeypatch.setattr(proxy, "HOME_MODEL", "home:q4")
+    monkeypatch.setattr(proxy, "_last_inference_at", 0)
+    monkeypatch.setattr(proxy, "_last_inference_was_benchmark", False)
+    monkeypatch.setattr(proxy, "note_inference_activity", lambda *a, **k: None)
+    monkeypatch.setattr(
+        proxy,
+        "resolve_router_model",
+        AsyncMock(return_value={"backend_model": "home--q4", "engine": "main"}),
+    )
+    monkeypatch.setattr(proxy, "_router_resident_ids", AsyncMock(return_value=["main--q4"]))
+    monkeypatch.setattr(proxy, "ensure_model", ensure)
+    proxy._vision_gpu_residents.add("eye--q4")
+    proxy._vision_gpu_sections["eye--q4"] = proxy.GPU_VARIANT_SUFFIX
+
+    result = await proxy.home_model_return_once(now=time.time() + 999)
+    assert result == "returned"
+    ensure.assert_awaited_once_with("home:q4")
+    assert not proxy._vision_gpu_residents
+    assert not proxy._vision_gpu_sections
