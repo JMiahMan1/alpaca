@@ -134,7 +134,7 @@ GOOD_SCRIPTURE = json.dumps(
 )
 
 GOOD_TOOL = json.dumps(
-    {"tool": "NoteRequest", "args": {"action": "append", "note_id": "NOTE-7781", "body": "buy oats"}}
+    {"tool": "NoteRequest", "args": {"action": "append", "note_id": "NOTE-7781", "text": "buy oats"}}
 )
 
 
@@ -201,12 +201,12 @@ def test_gauntlet_tiers_are_registered_without_thinking_directives():
             "grade_decision_json",
             json.dumps(
                 {
-                    "file": "config_loader.py",
+                    "file": TRACEBACK["file"],
                     "line": TRACEBACK["line"],
-                    "fix": "Guard for payload is None before reading timeout.",
+                    "fix": "Default the missing network config instead of passing None on.",
                 }
             ),
-            json.dumps({"file": "server.py", "line": 3, "fix": "Guard for payload is None."}),
+            json.dumps({"file": "server.py", "line": 6, "fix": "Default the missing network config."}),
         ),
         (
             "gauntlet_voice_two_facts",
@@ -320,3 +320,67 @@ def test_scripture_grounded_rejects_duplicate_verses_and_out_of_passage_referenc
     outside = GOOD_SCRIPTURE.replace("John 1:9", "John 3:16")
     result = BENCH.grade_scripture_grounded(outside, task)
     assert result["is_complete"] is False
+
+
+def _numbered_line(source: str, number: int) -> str:
+    """Return the bare source text at ``number`` from ``_gauntlet_numbered`` output."""
+    line = source.splitlines()[number - 1]
+    return line.split("|", 1)[1].strip()
+
+
+def test_traceback_fixture_is_internally_consistent_and_the_root_cause_is_the_middleware_line():
+    source_file = TRACEBACK["file"]
+    root_line = TRACEBACK["line"]
+    error_file = TRACEBACK["error_file"]
+    error_line = TRACEBACK["error_line"]
+
+    # The answer is a different file from the one the error surfaces in, and a
+    # different line, so neither can be guessed from the traceback's last frame.
+    assert source_file == "middleware.py"
+    assert source_file != error_file
+    assert root_line != error_line
+
+    # The root-cause line is exactly the code that produces and passes the None.
+    assert _numbered_line(TRACEBACK["sources"][source_file], root_line) == (
+        'return load_timeout(config.get("network"))'
+    )
+    # ...and the config it reads genuinely has no network entry.
+    assert '"network"' not in TRACEBACK["sources"]["server.py"]
+    # The failing loader must NOT guard for None, or the reported TypeError
+    # would be impossible.
+    loader = TRACEBACK["sources"][error_file]
+    assert "is None" not in loader
+    assert _numbered_line(loader, error_line) == 'return payload["timeout"]'
+
+    # Every traceback frame quotes the line it names.
+    for name in ("server.py", "middleware.py", "config_loader.py"):
+        assert f'  File "{name}", line' in TRACEBACK["traceback"]
+
+
+def test_traceback_task_accepts_the_produced_value_and_rejects_the_top_and_crash_frames():
+    task = _task("gauntlet_traceback_root_cause")
+    good = json.dumps(
+        {
+            "file": TRACEBACK["file"],
+            "line": TRACEBACK["line"],
+            "fix": "Pass an empty network config instead of None.",
+        }
+    )
+    assert BENCH.grade_decision_json(good, task)["is_complete"] is True
+
+    outermost = json.dumps({"file": "server.py", "line": 6, "fix": "Pass an empty network config."})
+    assert BENCH.grade_decision_json(outermost, task)["is_complete"] is False
+
+    crash_frame = json.dumps(
+        {"file": "config_loader.py", "line": TRACEBACK["error_line"], "fix": "Guard for None."}
+    )
+    assert BENCH.grade_decision_json(crash_frame, task)["is_complete"] is False
+
+
+def test_tool_chain_prompt_names_the_tool_and_its_arguments():
+    task = _task("gauntlet_tool_chain_dependency")
+    prompt = task["prompt"]
+    assert "NoteRequest" in prompt
+    for argument in ("action", "note_id", "text"):
+        assert argument in prompt
+

@@ -569,34 +569,69 @@ def _gauntlet_numbered(text: str) -> str:
 
 
 def _gauntlet_traceback_fixture() -> dict[str, Any]:
-    """Build a three-file traceback whose root cause is a computed source line."""
+    """Build a three-file traceback whose root cause is a computed source line.
+
+    The failure is internally consistent end to end: ``server.py`` holds a
+    config with no ``network`` entry, ``middleware.py`` calls
+    ``config.get("network")`` (which yields None) and passes it on, and
+    ``config_loader.py`` subscripts that None without guarding for it. The
+    root cause is the ``middleware.py`` line that produces and passes the bad
+    value - not ``config_loader.py``, where the crash only surfaces, and not
+    the outermost ``server.py`` frame.
+    """
     config_lines = ['"""Configuration loader."""', "", "def load_timeout(payload):"]
     config_lines.extend(f"    # validation step {index}: reserved for schema checks" for index in range(36))
-    config_lines.extend(["    if payload is None:", "        payload = {}", "    return payload['timeout']"])
-    root_line = len(config_lines)
-    middleware = '"""Request middleware."""\n\ndef timeout_for(config):\n    return load_timeout(config)\n'
-    server = '"""Server entry point."""\n\ndef handle(config):\n    return timeout_for(config)\n'
+    config_lines.append('    return payload["timeout"]')
+    error_line = len(config_lines)
+
+    middleware_lines = ['"""Request middleware."""', "", "", "def timeout_for(config):"]
+    middleware_lines.extend(
+        f"    # middleware step {index}: reserved for policy checks" for index in range(20)
+    )
+    middleware_lines.append('    return load_timeout(config.get("network"))')
+    root_line = len(middleware_lines)
+
+    server_lines = [
+        '"""Server entry point."""',
+        "",
+        'CONFIG = {"host": "localhost", "port": 8080}',
+        "",
+        "def handle():",
+        "    return timeout_for(CONFIG)",
+    ]
+    entry_line = len(server_lines)
+
+    #: The line whose text each traceback frame must quote. Computed, never
+    #: hand-typed, so the traceback can never disagree with the sources.
+    frames = [
+        ("server.py", entry_line, server_lines[entry_line - 1]),
+        ("middleware.py", root_line, middleware_lines[root_line - 1]),
+        ("config_loader.py", error_line, config_lines[error_line - 1]),
+    ]
     traceback = "\n".join(
-        [
-            "Traceback (most recent call last):",
-            '  File "server.py", line 4, in handle',
-            "    return timeout_for(config)",
-            '  File "middleware.py", line 4, in timeout_for',
-            "    return load_timeout(config)",
-            f'  File "config_loader.py", line {root_line}, in load_timeout',
-            "    return payload['timeout']",
-            "TypeError: 'NoneType' object is not subscriptable",
+        ["Traceback (most recent call last):"]
+        + [
+            line
+            for name, number, text in frames
+            for line in (
+                f'  File "{name}", line {number}, in '
+                + ("handle" if name == "server.py" else "timeout_for" if name == "middleware.py" else "load_timeout"),
+                f"    {text.strip()}",
+            )
         ]
+        + ["TypeError: 'NoneType' object is not subscriptable"]
     )
     return {
         "sources": {
             "config_loader.py": _gauntlet_numbered("\n".join(config_lines)),
-            "middleware.py": _gauntlet_numbered(middleware),
-            "server.py": _gauntlet_numbered(server),
+            "middleware.py": _gauntlet_numbered("\n".join(middleware_lines)),
+            "server.py": _gauntlet_numbered("\n".join(server_lines)),
         },
         "traceback": traceback,
-        "file": "config_loader.py",
+        "file": "middleware.py",
         "line": root_line,
+        "error_file": "config_loader.py",
+        "error_line": error_line,
     }
 
 
@@ -3523,9 +3558,11 @@ asyncio.run(_case())''',
                 "prompt": (
                     "Earlier in this conversation the assistant called NoteRequest and the tool replied: "
                     '{"status":"ok","note_id":"NOTE-7781","title":"Pantry list"}.\n'
+                    'Available tool: NoteRequest(action: "create"|"append"|"read", note_id: str, text: str)\n'
                     'The user now says: "Append \\"buy oats\\" to that same note."\n'
-                    "Emit the next tool call as JSON with the tool name and an args object. Use the exact "
-                    "id returned by the earlier call; do not invent a new one."
+                    'Emit the next tool call as JSON with the tool name and an args object, e.g. '
+                    '{"tool": "NoteRequest", "args": {"action": "append", "note_id": "...", "text": "..."}}. '
+                    "Use the exact id returned by the earlier call; do not invent a new one."
                 ),
                 "max_tokens": 200,
                 "task_type": "tool_request",
@@ -3563,12 +3600,29 @@ asyncio.run(_case())''',
                     + f"\n\nTraceback:\n{traceback_fixture['traceback']}\n\n"
                     'Answer ONLY with a JSON object {"file": "<filename>", "line": <integer>, '
                     '"fix": "<one-sentence fix>"}. Name the file and line where the bad value is first '
-                    "used, not the outermost frame."
+                    "produced, not the outermost frame or the line where it finally crashes."
                 ),
                 "max_tokens": 300,
                 "task_type": "decision_json",
-                "expected_values": {"file": "config_loader.py", "line": traceback_fixture["line"]},
-                "substring_values": {"fix": ["is none", "null"]},
+                "expected_values": {
+                    "file": traceback_fixture["file"],
+                    "line": traceback_fixture["line"],
+                },
+                # Any correct fix names the missing/None network config (or the
+                # absence of the key); the file+line above is the real test.
+                "substring_values": {
+                    "fix": [
+                        "none",
+                        "null",
+                        "missing",
+                        "absent",
+                        "default",
+                        "fallback",
+                        "present",
+                        "empty",
+                        "network",
+                    ]
+                },
             },
             {
                 "id": "gauntlet_voice_two_facts",
