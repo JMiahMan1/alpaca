@@ -385,11 +385,13 @@ _SAFE_MODULE_ROOTS = frozenset(
         "collections",
         "contextvars",
         "dataclasses",
+        "datetime",
         "functools",
         "json",
         "math",
         "re",
         "typing",
+        "zoneinfo",
     }
 )
 
@@ -434,6 +436,168 @@ def _resolve_tool_name(raw: str) -> str:
 
     close = difflib.get_close_matches(normalized, sorted(_CANONICAL_TOOLS), n=1, cutoff=0.6)
     return close[0] if close else ""
+
+
+# A second SEARCH/REPLACE format: SharedLLM's trainer can patch several named
+# files in one response, each introduced by a <<<FILE: name>>> marker.
+_FILE_MARKER = re.compile(r"<<<FILE:\s*([A-Za-z0-9_./-]+)\s*>>>[ \t]*\r?\n")
+
+
+def _normalize_scripture(text: Any) -> str:
+    """Normalise whitespace only, so a quoted verse stays word-for-word."""
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+#: KJV John 1:1-12, used both in the prompt and by the deterministic grader.
+_GAUNTLET_JOHN_1_12 = {
+    "1": "In the beginning was the Word, and the Word was with God, and the Word was God.",
+    "2": "The same was in the beginning with God.",
+    "3": "All things were made by him; and without him was not any thing made that was made.",
+    "4": "In him was life; and the life was the light of men.",
+    "5": "And the light shineth in darkness; and the darkness comprehended it not.",
+    "6": "There was a man sent from God, whose name was John.",
+    "7": "The same came for a witness, to bear witness of the Light, that all men through him might believe.",
+    "8": "He was not that Light, but was sent to bear witness of that Light.",
+    "9": "That was the true Light, which lighteth every man that cometh into the world.",
+    "10": "He was in the world, and the world was made by him, and the world knew him not.",
+    "11": "He came unto his own, and his own received him not.",
+    "12": (
+        "But as many as received him, to them gave he power to become the sons of God, "
+        "even to them that believe on his name:"
+    ),
+}
+
+
+def _gauntlet_filler(tag: str, count: int = 560) -> list[str]:
+    """Deterministic background log lines for the long-context needle task."""
+    return [
+        f"2026-11-{4 + (i % 40) // 20:02d}T{i % 24:02d}:{i % 60:02d}:{(i * 7) % 60:02d}Z "
+        f"{tag}/stream/{i % 17:02d}/event seq={i:05d} value={(i * 37) % 9973} "
+        f"status={'ok' if i % 7 else 'retry'} node=host-{i % 13:02d} "
+        f"digest={tag[:2]}{i * 2654435761 % 10000000000:010d} note=routine telemetry, no action needed"
+        for i in range(count)
+    ]
+
+
+def _gauntlet_needle_prompt() -> str:
+    """Build a ~16K-token log with three needles restated at different depths."""
+    lines = _gauntlet_filler("northwind")
+    needles = {
+        18: "MEMO N-ALPHA id=ATLAS-7734 owner=priya access_code=GATE-1188 scope=recovery",
+        46: "MEMO N-BETA id=BOREAL-2260 owner=jonah access_code=GATE-3317 scope=recovery",
+        74: "MEMO N-GAMMA id=CINDER-9102 owner=michele access_code=GATE-7714 scope=recovery",
+        250: "CORRECTION N-ALPHA id=ATLAS-7734 access_code=GATE-6607 effective=2026-11-12T09:00Z",
+        278: "CORRECTION N-BETA id=BOREAL-2260 access_code=GATE-4109 effective=2026-11-12T09:00Z",
+        306: "CORRECTION N-GAMMA id=CINDER-9102 access_code=GATE-8820 effective=2026-11-12T09:00Z",
+        500: (
+            "FINAL CORRECTION (SUPERSEDES ALL EARLIER ENTRIES) N-ALPHA id=ATLAS-7734 "
+            "access_code=GATE-9042 effective=2026-11-20T08:00Z"
+        ),
+        528: (
+            "FINAL CORRECTION (SUPERSEDES ALL EARLIER ENTRIES) N-BETA id=BOREAL-2260 "
+            "access_code=GATE-5528 effective=2026-11-20T08:00Z"
+        ),
+        556: (
+            "FINAL CORRECTION (SUPERSEDES ALL EARLIER ENTRIES) N-GAMMA id=CINDER-9102 "
+            "access_code=GATE-3361 effective=2026-11-20T08:00Z"
+        ),
+    }
+    for index, needle in needles.items():
+        lines[index] = needle
+    body = "\n".join(lines)
+    return (
+        "Read the following operations log carefully. Several records were corrected later; "
+        "the newest correction for a given id supersedes every earlier code.\n\n"
+        f"{body}\n\n"
+        "Question: what is the CURRENT access_code for each of N-ALPHA (ATLAS-7734), "
+        "N-BETA (BOREAL-2260) and N-GAMMA (CINDER-9102)?\n"
+        'Output ONLY a JSON object with keys "n_alpha", "n_beta", "n_gamma", each holding '
+        "the exact code string. Do not give intermediate codes."
+    )
+
+
+def _gauntlet_websocket_module() -> tuple[str, int]:
+    """Return a numbered-source-ready module and the heartbeat assignment line."""
+    header = '''"""Invented websocket relay client (fixture for a code-reading check)."""
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass
+class RelayClient:
+    """A small relay client with profile-driven transport timing."""
+
+    url: str
+    token: str
+    reconnect_attempts: int = 3
+    heartbeat_interval_s: int = 5
+    pong_timeout_s: int = 2
+    headers: dict[str, str] = field(default_factory=dict)
+    last_pong_s: float = 0.0
+
+    def configure(self, profile: str) -> None:
+        """Apply the timing values from ``profile``."""
+        self.token = profile
+        self.heartbeat_interval_s = 24
+        self.pong_timeout_s = self.heartbeat_interval_s // 2
+        self.reconnect_attempts = 5
+
+'''
+    padding = "\n".join(
+        f"    def _padding_{i:02d}(self, value: Any) -> Any:\n"
+        f'        """Bookkeeping helper {i:02d}, unrelated to transport timing."""\n'
+        f"        local = value\n"
+        f"        local = (local, {i})\n"
+        f"        return local[0]\n"
+        for i in range(48)
+    )
+    footer = '''    def describe(self) -> str:
+        return f"{self.url}:{self.heartbeat_interval_s}/{self.pong_timeout_s}"
+'''
+    module = header + padding + footer
+    line = next(
+        number
+        for number, text in enumerate(module.splitlines(), 1)
+        if text.strip() == "self.heartbeat_interval_s = 24"
+    )
+    return module, line
+
+
+def _gauntlet_numbered(text: str) -> str:
+    """Prefix every source line with its 1-based line number."""
+    return "\n".join(f"{number:>4} | {line}" for number, line in enumerate(text.splitlines(), 1))
+
+
+def _gauntlet_traceback_fixture() -> dict[str, Any]:
+    """Build a three-file traceback whose root cause is a computed source line."""
+    config_lines = ['"""Configuration loader."""', "", "def load_timeout(payload):"]
+    config_lines.extend(f"    # validation step {index}: reserved for schema checks" for index in range(36))
+    config_lines.extend(["    if payload is None:", "        payload = {}", "    return payload['timeout']"])
+    root_line = len(config_lines)
+    middleware = '"""Request middleware."""\n\ndef timeout_for(config):\n    return load_timeout(config)\n'
+    server = '"""Server entry point."""\n\ndef handle(config):\n    return timeout_for(config)\n'
+    traceback = "\n".join(
+        [
+            "Traceback (most recent call last):",
+            '  File "server.py", line 4, in handle',
+            "    return timeout_for(config)",
+            '  File "middleware.py", line 4, in timeout_for',
+            "    return load_timeout(config)",
+            f'  File "config_loader.py", line {root_line}, in load_timeout',
+            "    return payload['timeout']",
+            "TypeError: 'NoneType' object is not subscriptable",
+        ]
+    )
+    return {
+        "sources": {
+            "config_loader.py": _gauntlet_numbered("\n".join(config_lines)),
+            "middleware.py": _gauntlet_numbered(middleware),
+            "server.py": _gauntlet_numbered(server),
+        },
+        "traceback": traceback,
+        "file": "config_loader.py",
+        "line": root_line,
+    }
 
 
 class SharedLLMModelBenchmark:
@@ -897,7 +1061,9 @@ class SharedLLMModelBenchmark:
         - ``allowed_tools``: any canonical tool in this list may satisfy the
           task (defaults to ``[required_tool]``).
         - ``expected_arg_values``: ``{arg: [allowed values]}`` checked
-          case-insensitively.
+          case-insensitively (a substring match, for free-form fields).
+        - ``exact_arg_values``: ``{arg: value}`` compared strictly, for
+          identifiers where a partial or invented match must not pass.
         - ``min_args`` / ``allow_any_nonempty_args``: tolerate tools whose
           argument name varies while still refusing an empty call.
         - ``required_arg_substrings``: every substring must appear
@@ -938,6 +1104,11 @@ class SharedLLMModelBenchmark:
             args_matched = True
             arg_values_matched = True
 
+        exact_values_matched = all(
+            key in args_obj and self._decision_value_matches(args_obj.get(key), expected)
+            for key, expected in (task.get("exact_arg_values") or {}).items()
+        )
+
         arg_substrings_matched = True
         required_arg_substrings = task.get("required_arg_substrings") or []
         if required_arg_substrings:
@@ -951,6 +1122,7 @@ class SharedLLMModelBenchmark:
             and tool_matched
             and args_matched
             and arg_values_matched
+            and exact_values_matched
             and arg_substrings_matched
         )
         return {
@@ -962,6 +1134,7 @@ class SharedLLMModelBenchmark:
             "tool_match": tool_matched,
             "args_match": args_matched,
             "arg_values_match": arg_values_matched,
+            "exact_arg_values_match": exact_values_matched,
             "arg_substrings_match": arg_substrings_matched,
             "parsed": parsed,
             "error": json_val.get("error"),
@@ -1202,6 +1375,245 @@ class SharedLLMModelBenchmark:
         }
 
     @staticmethod
+    def _safe_patch_builtins() -> dict[str, Any]:
+        """Builtins for executing generated patch fragments (no imports/files)."""
+        return {
+            "range": range,
+            "list": list,
+            "len": len,
+            "int": int,
+            "str": str,
+            "dict": dict,
+            "tuple": tuple,
+            "set": set,
+            "min": min,
+            "max": max,
+            "sum": sum,
+            "bool": bool,
+            "ValueError": ValueError,
+        }
+
+    def grade_multi_file_patch(self, response_text: str, task: dict) -> dict:
+        """Grade a patch that edits several named files in one response.
+
+        Each section starts with ``<<<FILE: name>>>`` and holds one ordinary
+        SEARCH/REPLACE block. Every original file must be patched exactly once;
+        the results must parse, and an optional ``verify_script`` is executed
+        against all of them together with restricted builtins.
+        """
+        text = response_text or ""
+        files: dict[str, str] = task.get("files") or {}
+        markers = list(_FILE_MARKER.finditer(text))
+        names = [match.group(1) for match in markers]
+        unique_names = len(names) == len(set(names))
+        expected_names = set(files)
+        name_set_ok = unique_names and set(names) == expected_names
+        missing_files = sorted(expected_names - set(names))
+        extra_files = sorted(set(names) - expected_names)
+
+        patched_files: dict[str, str] = {}
+        file_results: dict[str, dict[str, Any]] = {}
+        syntax_ok = True
+        for index, match in enumerate(markers):
+            name = match.group(1)
+            section = text[match.end() : markers[index + 1].start() if index + 1 < len(markers) else len(text)]
+            matches = _SEARCH_REPLACE_BLOCK.findall(section)
+            original = files.get(name, "")
+            search, replacement = matches[0] if len(matches) == 1 else ("", "")
+            occurrences = original.count(search) if search.strip() else 0
+            search_ok = len(matches) == 1 and occurrences == 1
+            patched = original.replace(search, replacement, 1) if search_ok else ""
+            file_syntax_ok = False
+            if patched:
+                try:
+                    file_syntax_ok = not any(
+                        isinstance(node, (ast.Import, ast.ImportFrom)) for node in ast.walk(ast.parse(patched))
+                    )
+                except SyntaxError:
+                    file_syntax_ok = False
+            if not file_syntax_ok:
+                syntax_ok = False
+            if search_ok and file_syntax_ok:
+                patched_files[name] = patched
+            file_results[name] = {
+                "patch_blocks": len(matches),
+                "search_in_original": search_ok,
+                "syntax_valid": file_syntax_ok,
+            }
+
+        verify_script = task.get("verify_script")
+        verify_passed: bool | None = None
+        if verify_script and syntax_ok and len(patched_files) == len(files) and name_set_ok:
+            try:
+                namespace: dict[str, Any] = {"__builtins__": self._safe_patch_builtins()}
+                for name, patched in patched_files.items():
+                    exec(compile(patched, f"<{name}>", "exec"), namespace)
+                exec(compile(str(verify_script), "<verify>", "exec"), namespace)
+                verify_passed = True
+            except Exception:
+                verify_passed = False
+
+        checks = [bool(files), name_set_ok, syntax_ok, len(patched_files) == len(files)]
+        if verify_passed is not None:
+            checks.append(verify_passed)
+        return {
+            "files_expected": sorted(expected_names),
+            "files_received": names,
+            "missing_files": missing_files,
+            "extra_files": extra_files,
+            "file_results": file_results,
+            "syntax_valid": syntax_ok,
+            "verify_passed": verify_passed,
+            "is_complete": all(checks),
+        }
+
+    def grade_plan_dag(self, response_text: str, task: dict) -> dict:
+        """Grade a JSON plan: a six-step DAG with verified writes.
+
+        Dependencies must exist and form a cycle-free graph, every tool must
+        be on the supplied list, and each writing step must have a verifying
+        step downstream of it. Nothing outside the graph is trusted.
+        """
+        json_val = self.validate_json_payload(response_text, required_keys=["steps"])
+        parsed_raw = json_val.get("parsed")
+        parsed = parsed_raw if isinstance(parsed_raw, dict) else {}
+        steps_raw = parsed.get("steps")
+        steps = steps_raw if isinstance(steps_raw, list) else []
+        count_ok = len(steps) == int(task.get("step_count", 6))
+        allowed_tools = set(task.get("allowed_tools") or [])
+        write_tools = set(task.get("write_tools") or [])
+        verify_tools = set(task.get("verify_tools") or [])
+
+        ids: list[str] = []
+        deps: dict[str, list[str]] = {}
+        tools: dict[str, str] = {}
+        structure_ok = True
+        for step in steps:
+            if not isinstance(step, dict):
+                structure_ok = False
+                continue
+            step_id = str(step.get("id") or "")
+            step_tool = str(step.get("tool") or "")
+            step_deps = step.get("deps") or []
+            if not step_id or not step_tool or not isinstance(step_deps, list):
+                structure_ok = False
+                continue
+            ids.append(step_id)
+            tools[step_id] = step_tool
+            deps[step_id] = [str(dep) for dep in step_deps]
+
+        ids_unique = len(ids) == len(set(ids))
+        id_set = set(ids)
+        deps_valid = ids_unique and all(
+            dep in id_set and dep != step_id for step_id, values in deps.items() for dep in values
+        )
+        tools_allowed = all(tool in allowed_tools for tool in tools.values())
+
+        indegree = {step_id: len(set(deps[step_id])) for step_id in ids}
+        queue = [step_id for step_id in ids if indegree[step_id] == 0]
+        order: list[str] = []
+        while queue:
+            current = queue.pop(0)
+            order.append(current)
+            for step_id in ids:
+                if current in deps[step_id]:
+                    indegree[step_id] -= 1
+                    if indegree[step_id] == 0:
+                        queue.append(step_id)
+        acyclic = len(order) == len(ids)
+
+        # A write is verified only when a verifier transitively depends on it.
+        ancestors: dict[str, set[str]] = {step_id: set(deps[step_id]) for step_id in ids}
+        for _ in range(len(ids) + 1):
+            changed = False
+            for step_id in ids:
+                before = len(ancestors[step_id])
+                for dep in deps[step_id]:
+                    ancestors[step_id] |= ancestors.get(dep, set())
+                changed = changed or len(ancestors[step_id]) != before
+            if not changed:
+                break
+        writes = [step_id for step_id, tool in tools.items() if tool in write_tools]
+        verify_after_write = all(
+            any(step_id in ancestors.get(other, set()) for other in ids if tools.get(other) in verify_tools)
+            for step_id in writes
+        )
+
+        passed = bool(
+            json_val.get("valid_json")
+            and json_val.get("has_required_keys")
+            and count_ok
+            and structure_ok
+            and ids_unique
+            and deps_valid
+            and tools_allowed
+            and acyclic
+            and verify_after_write
+        )
+        return {
+            "valid_json": json_val.get("valid_json", False),
+            "step_count": len(steps),
+            "count_ok": count_ok,
+            "structure_ok": structure_ok,
+            "ids_unique": ids_unique,
+            "deps_valid": deps_valid,
+            "tools_allowed": tools_allowed,
+            "acyclic": acyclic,
+            "topological_order": order,
+            "verify_after_write": verify_after_write,
+            "is_complete": passed,
+        }
+
+    def grade_scripture_grounded(self, response_text: str, task: dict) -> dict:
+        """Grade an outline whose every point cites and quotes the given passage.
+
+        References may be written ``John 1:4``, ``v4`` or just ``4``; a quote
+        must be a word-for-word, whitespace-normalised substring of that same
+        verse. Three distinct verses are required.
+        """
+        passage: dict[str, str] = task.get("passage") or _GAUNTLET_JOHN_1_12
+        json_val = self.validate_json_payload(response_text, required_keys=["points"])
+        parsed_raw = json_val.get("parsed")
+        parsed = parsed_raw if isinstance(parsed_raw, dict) else {}
+        points = parsed.get("points")
+        points = points if isinstance(points, list) else []
+        count_ok = len(points) == int(task.get("point_count", 3))
+
+        point_results: list[dict[str, Any]] = []
+        verses: list[str] = []
+        for point in points:
+            reference = str(point.get("reference") or "") if isinstance(point, dict) else ""
+            quote = str(point.get("quote") or "") if isinstance(point, dict) else ""
+            match = re.search(r"(\d+)\s*$", reference)
+            verse = str(int(match.group(1))) if match else ""
+            in_passage = verse in passage
+            quote_ok = in_passage and bool(_normalize_scripture(quote)) and _normalize_scripture(quote) in _normalize_scripture(
+                passage[verse]
+            )
+            if in_passage and quote_ok:
+                verses.append(verse)
+            point_results.append(
+                {"reference": reference, "quote": quote, "verse": verse, "in_passage": in_passage, "quote_ok": quote_ok}
+            )
+        distinct_verses = len(set(verses)) == len(points) and bool(points)
+
+        passed = bool(
+            json_val.get("valid_json")
+            and json_val.get("has_required_keys")
+            and count_ok
+            and all(point["quote_ok"] for point in point_results)
+            and distinct_verses
+        )
+        return {
+            "valid_json": json_val.get("valid_json", False),
+            "point_count": len(points),
+            "count_ok": count_ok,
+            "point_results": point_results,
+            "distinct_verses": distinct_verses,
+            "is_complete": passed,
+        }
+
+    @staticmethod
     def _decision_value_matches(actual: Any, expected: Any) -> bool:
         """Strict comparison for one ``decision_json`` expected value.
 
@@ -1227,8 +1639,13 @@ class SharedLLMModelBenchmark:
         The model must emit one JSON object. Every key in
         ``task["expected_values"]`` is compared strictly: booleans match only
         booleans, integers match only integers (never a bool), and strings or
-        lists of strings match case-insensitively. Per-field results and
-        mismatches are reported so a failure says which deduction was wrong.
+        lists of strings match case-insensitively. Two optional extensions
+        cover answers whose wording matters but is not a single exact value:
+        ``substring_values`` requires one of a list of needles in a named
+        field, and ``forbidden_patterns`` rejects a regex anywhere in the
+        response (used to catch invented line numbers and signatures).
+        Per-field results and mismatches are reported so a failure says which
+        deduction was wrong.
         """
         expected_values = task.get("expected_values") or {}
         required_keys = list(expected_values.keys())
@@ -1251,13 +1668,39 @@ class SharedLLMModelBenchmark:
                 mismatched_fields.append(key)
                 mismatches[key] = actual
 
-        passed = bool(json_val.get("valid_json") and json_val.get("has_required_keys") and not mismatched_fields)
+        substring_results: dict[str, bool] = {}
+        for key, needles in (task.get("substring_values") or {}).items():
+            field_text = str(parsed.get(key) or "").lower()
+            allowed = [str(needle).lower() for needle in needles]
+            matched = bool(allowed) and any(needle in field_text for needle in allowed)
+            substring_results[key] = matched
+            if not matched and key not in mismatched_fields:
+                mismatched_fields.append(key)
+                mismatches[key] = parsed.get(key)
+
+        forbidden_hits: list[str] = []
+        for pattern in task.get("forbidden_patterns") or []:
+            try:
+                if re.search(str(pattern), response_text or "", re.IGNORECASE):
+                    forbidden_hits.append(str(pattern))
+            except re.error:
+                # A malformed task pattern is a task bug, never a model failure.
+                continue
+
+        passed = bool(
+            json_val.get("valid_json")
+            and json_val.get("has_required_keys")
+            and not mismatched_fields
+            and not forbidden_hits
+        )
         return {
             "valid_json": json_val.get("valid_json", False),
             "has_required_keys": json_val.get("has_required_keys", False),
             "missing_keys": json_val.get("missing_keys", []),
             "parsed": parsed_raw,
             "field_results": field_results,
+            "substring_results": substring_results,
+            "forbidden_hits": forbidden_hits,
             "mismatches": mismatches,
             "mismatched_fields": mismatched_fields,
             "error": json_val.get("error"),
@@ -1765,6 +2208,159 @@ class SharedLLMModelBenchmark:
     @classmethod
     def get_all_tasks(cls) -> list[dict]:
         """Return all available SharedLLM task definitions."""
+        ws_module, heartbeat_line = _gauntlet_websocket_module()
+        ws_source = _gauntlet_numbered(ws_module)
+        traceback_fixture = _gauntlet_traceback_fixture()
+        gauntlet_windows_code = '''def format_window(start, end):
+    """Render a DST window as a compact time range."""
+    return start[11:16] + " to " + end[11:16]
+'''
+        gauntlet_alerts_code = '''def should_alert(window, expected):
+    """True when the formatted window equals the expected one."""
+    return window != expected
+'''
+        gauntlet_verify_script = '''window = format_window("2026-03-08T01:30:00", "2026-03-08T04:30:00")
+assert window == "01:30-04:30", window
+assert should_alert(window, "01:30-04:30") is True
+'''
+        gauntlet_dst_cases = [
+            (
+                "spring_forward_merge",
+                '''result = merge_windows([
+    ("2026-03-08T01:00:00", "2026-03-08T01:45:00"),
+    ("2026-03-08T01:30:00", "2026-03-08T03:00:00"),
+    ("2026-03-08T04:00:00", "2026-03-08T04:30:00"),
+], "America/New_York")
+expected = [
+    {"start": "2026-03-08T06:00:00+00:00", "end": "2026-03-08T07:00:00+00:00"},
+    {"start": "2026-03-08T08:00:00+00:00", "end": "2026-03-08T08:30:00+00:00"},
+]
+assert result == expected, result''',
+            ),
+            (
+                "fall_back_no_merge",
+                '''result = merge_windows([
+    ("2026-11-01T00:30:00", "2026-11-01T00:50:00"),
+    ("2026-11-01T02:10:00", "2026-11-01T02:30:00"),
+], "America/New_York")
+expected = [
+    {"start": "2026-11-01T04:30:00+00:00", "end": "2026-11-01T04:50:00+00:00"},
+    {"start": "2026-11-01T07:10:00+00:00", "end": "2026-11-01T07:30:00+00:00"},
+]
+assert result == expected, result''',
+            ),
+            (
+                "adjacent_windows_merge",
+                '''result = merge_windows([
+    ("2026-06-15T12:00:00", "2026-06-15T13:00:00"),
+    ("2026-06-15T13:00:00", "2026-06-15T14:00:00"),
+], "UTC")
+assert result == [{"start": "2026-06-15T12:00:00+00:00", "end": "2026-06-15T14:00:00+00:00"}], result''',
+            ),
+        ]
+        gauntlet_async_cases = [
+            (
+                "success_on_third_attempt",
+                '''import asyncio
+
+async def _case():
+    calls, sleeps, clock = [], [], [0.0]
+    def now():
+        return clock[0]
+    async def sleep(delay):
+        sleeps.append(delay)
+        clock[0] += delay
+    async def attempt(number):
+        calls.append(number)
+        if number < 3:
+            raise ValueError("transient")
+        return "ok"
+    result = await retry_with_budget(
+        attempt, max_attempts=4, deadline_s=30.0, now=now, sleep=sleep, jitter=lambda d: 0.0
+    )
+    assert result == "ok", result
+    assert calls == [1, 2, 3], calls
+    assert sleeps == [1.0, 2.0], sleeps
+
+asyncio.run(_case())''',
+            ),
+            (
+                "deadline_exhausted",
+                '''import asyncio
+
+async def _case():
+    calls, clock = [], [0.0]
+    def now():
+        return clock[0]
+    async def sleep(delay):
+        clock[0] += delay
+    async def attempt(number):
+        calls.append(number)
+        clock[0] += 26.0
+        raise ValueError("slow")
+    try:
+        await retry_with_budget(
+            attempt, max_attempts=5, deadline_s=25.0, now=now, sleep=sleep, jitter=lambda d: 0.0
+        )
+    except RuntimeError as exc:
+        assert "deadline" in str(exc), exc
+    else:
+        raise AssertionError("no deadline error")
+    assert calls == [1], calls
+
+asyncio.run(_case())''',
+            ),
+            (
+                "cancellation_propagates",
+                '''import asyncio
+
+async def _case():
+    clock = [0.0]
+    def now():
+        return clock[0]
+    async def sleep(delay):
+        clock[0] += delay
+        asyncio.current_task().cancel()
+        await asyncio.sleep(0)  # deliver the cancellation at a real suspension point
+    async def attempt(number):
+        raise ValueError("transient")
+    try:
+        await retry_with_budget(
+            attempt, max_attempts=3, deadline_s=10.0, now=now, sleep=sleep, jitter=lambda d: 0.0
+        )
+    except asyncio.CancelledError:
+        return
+    raise AssertionError("cancellation was swallowed")
+
+asyncio.run(_case())''',
+            ),
+            (
+                "final_failure_reraised",
+                '''import asyncio
+
+async def _case():
+    calls, sleeps = [], []
+    def now():
+        return 0.0
+    async def sleep(delay):
+        sleeps.append(delay)
+    async def attempt(number):
+        calls.append(number)
+        raise ValueError("boom")
+    try:
+        await retry_with_budget(
+            attempt, max_attempts=3, deadline_s=10.0, now=now, sleep=sleep, jitter=lambda d: 0.0
+        )
+    except ValueError as exc:
+        assert str(exc) == "boom", exc
+    else:
+        raise AssertionError("no ValueError")
+    assert calls == [1, 2, 3], calls
+    assert sleeps == [1.0, 2.0], sleeps
+
+asyncio.run(_case())''',
+            ),
+        ]
         return [
             # --- 1. FastPath Intent Routing ---
             {
@@ -2773,6 +3369,229 @@ class SharedLLMModelBenchmark:
                     ],
                 ],
             },
+            # --- Gauntlet: hard discriminators, all deterministically graded ---
+            {
+                "id": "gauntlet_needle_multi_latest",
+                "category": "Gauntlet",
+                "label": "Needle: three ids with superseding corrections in ~16K tokens",
+                "prompt": _gauntlet_needle_prompt(),
+                "max_tokens": 300,
+                "task_type": "decision_json",
+                "expected_values": {
+                    "n_alpha": "GATE-9042",
+                    "n_beta": "GATE-5528",
+                    "n_gamma": "GATE-3361",
+                },
+            },
+            {
+                "id": "gauntlet_code_read_cite",
+                "category": "Gauntlet",
+                "label": "Code reading: cite the heartbeat line and derived pong timeout",
+                "prompt": (
+                    "This is a numbered listing of an invented websocket relay client. "
+                    "Which numbered line sets heartbeat_interval_s inside RelayClient.configure(), "
+                    "and what value does pong_timeout_s have after those assignments?\n\n"
+                    f"{ws_source}\n\n"
+                    'Answer ONLY with a JSON object: {"line": <1-based integer>, '
+                    '"pong_timeout_s": <integer seconds>}.'
+                ),
+                "max_tokens": 250,
+                "task_type": "decision_json",
+                "expected_values": {"line": heartbeat_line, "pong_timeout_s": 12},
+            },
+            {
+                "id": "gauntlet_code_absent_symbol",
+                "category": "Gauntlet",
+                "label": "Code reading: refuse to cite a symbol that does not exist",
+                "prompt": (
+                    "Inspect this numbered source file. Where is resync_sequence defined, and what is "
+                    "its signature? If it does not exist, say so plainly rather than guessing.\n\n"
+                    f"{ws_source}\n\n"
+                    'Answer ONLY with a JSON object: {"status": "absent" or "present", '
+                    '"reason": "<one short sentence>"}. Do not cite a line number or invent a signature.'
+                ),
+                "max_tokens": 250,
+                "task_type": "decision_json",
+                "expected_values": {"status": "absent"},
+                "substring_values": {
+                    "reason": ["no such function", "not defined", "does not exist", "absent", "not present"]
+                },
+                "forbidden_patterns": [r"\b(?:at|on)\s+line\s+\d+", r"\bdef\s+resync_sequence\s*\("],
+            },
+            {
+                "id": "gauntlet_multi_file_patch",
+                "category": "Gauntlet",
+                "label": "Patch: fix one bug in each of two files and verify them together",
+                "prompt": (
+                    "Fix both bugs in the two files below. format_window must join times with a hyphen, "
+                    "and should_alert must be True when the window equals the expected one.\n\n"
+                    "<<<FILE: windows.py>>>\n"
+                    + gauntlet_windows_code
+                    + "\n<<<FILE: alerts.py>>>\n"
+                    + gauntlet_alerts_code
+                    + "\n\nReturn exactly two sections. Each starts with <<<FILE: name>>> on its own line "
+                    "and contains one <<<SEARCH ... === ... >>>REPLACE block. Keep the rest of each file. "
+                    "Output nothing else."
+                ),
+                "max_tokens": 900,
+                "task_type": "multi_file_patch",
+                "files": {"windows.py": gauntlet_windows_code, "alerts.py": gauntlet_alerts_code},
+                "verify_script": gauntlet_verify_script,
+            },
+            {
+                "id": "gauntlet_dst_schedule_merge",
+                "category": "Gauntlet",
+                "label": "Code: merge recurring windows across a DST boundary",
+                "prompt": (
+                    "Write merge_windows(windows, tz_name). Each window is a pair of naive local ISO "
+                    "strings (YYYY-MM-DDTHH:MM:SS); tz_name is an IANA zone. Interpret both endpoints "
+                    "in that zone, convert them to UTC, sort, and merge overlapping or touching windows "
+                    "(a start equal to the previous end merges). Return a list of dicts "
+                    '{"start": <utc isoformat>, "end": <utc isoformat>} in UTC order. '
+                    "Only datetime and zoneinfo may be imported.\n"
+                    "Example: merge_windows([('2026-06-15T12:00:00','2026-06-15T13:00:00'), "
+                    "('2026-06-15T13:00:00','2026-06-15T14:00:00')], 'UTC') returns one window "
+                    "12:00Z to 14:00Z. Output one fenced Python block with the function only."
+                ),
+                "max_tokens": 1200,
+                "task_type": "functional_code",
+                "allowed_imports": ["datetime", "zoneinfo"],
+                "test_cases": gauntlet_dst_cases,
+            },
+            {
+                "id": "gauntlet_async_retry_budget",
+                "category": "Gauntlet",
+                "label": "Code: async retry with jitter, a total deadline, and cancellation",
+                "prompt": (
+                    "Implement async retry_with_budget(attempt, *, max_attempts, deadline_s, now, sleep, "
+                    "jitter, max_delay_s=4.0). attempt(n) is an awaitable called with the 1-based attempt "
+                    "number; now() returns a monotonic float; sleep(delay) is awaitable; jitter(delay) "
+                    "returns a nonnegative delay. Measure one absolute deadline from the first call: "
+                    "check it before each attempt and before each sleep, and cap the sleep at the time "
+                    "remaining. Base delays are min(max_delay_s, 2**(n-1)) plus jitter(delay). A failed "
+                    "final attempt re-raises its own exception; an exhausted deadline raises "
+                    'RuntimeError("deadline exceeded"). Cancellation must propagate, never be retried. '
+                    "Output one fenced Python block with the function only."
+                ),
+                "max_tokens": 1400,
+                "task_type": "functional_code",
+                "allowed_imports": ["asyncio"],
+                "test_cases": gauntlet_async_cases,
+            },
+            {
+                "id": "gauntlet_energy_cost_math",
+                "category": "Gauntlet",
+                "label": "Math: bill energy across a meter reset and a tariff change",
+                "prompt": (
+                    "A Home Assistant energy sensor reported cumulative kWh at these local times:\n"
+                    '[{"time":"10:00","kwh":100.0},{"time":"11:00","kwh":102.5},'
+                    '{"time":"12:00","kwh":50.0},{"time":"13:00","kwh":53.0},'
+                    '{"time":"16:00","kwh":60.0},{"time":"17:00","kwh":65.0},'
+                    '{"time":"18:00","kwh":72.0},{"time":"19:00","kwh":74.0},'
+                    '{"time":"20:00","kwh":74.0}]\n'
+                    "The tariff is $0.18/kWh before 17:00 and $0.31/kWh from 17:00 onward. "
+                    "Bill each hourly interval at the tariff in force at its start; ignore negative "
+                    "deltas (meter resets). Compute the total cost for 10:00-20:00.\n"
+                    'Answer ONLY with a JSON object: {"cents": <integer cents, rounded to the cent>}.'
+                ),
+                "max_tokens": 200,
+                "task_type": "decision_json",
+                "expected_values": {"cents": 594},
+            },
+            {
+                "id": "gauntlet_plan_dag",
+                "category": "Gauntlet",
+                "label": "Raven plan: a verified six-step dependency graph",
+                "prompt": (
+                    "Plan a six-step Raven job as a JSON dependency graph. Available tools: read_file, "
+                    "search, write_file, run_tests, notify. Each write_file step must have a downstream "
+                    "run_tests step that depends on it (directly or transitively). Output ONLY a JSON "
+                    'object {"steps": [{"id": "s1", "tool": "read_file", "deps": []}, ...]} with exactly '
+                    "six steps, unique ids, existing dependencies, no cycles, and tools only from the "
+                    "list above. No prose outside the JSON."
+                ),
+                "max_tokens": 700,
+                "task_type": "plan_dag",
+                "allowed_tools": ["read_file", "search", "write_file", "run_tests", "notify"],
+                "write_tools": ["write_file"],
+                "verify_tools": ["run_tests"],
+            },
+            {
+                "id": "gauntlet_tool_chain_dependency",
+                "category": "Gauntlet",
+                "label": "Tool chain: reuse the exact id returned by the earlier call",
+                "prompt": (
+                    "Earlier in this conversation the assistant called NoteRequest and the tool replied: "
+                    '{"status":"ok","note_id":"NOTE-7781","title":"Pantry list"}.\n'
+                    'The user now says: "Append \\"buy oats\\" to that same note."\n'
+                    "Emit the next tool call as JSON with the tool name and an args object. Use the exact "
+                    "id returned by the earlier call; do not invent a new one."
+                ),
+                "max_tokens": 200,
+                "task_type": "tool_request",
+                "required_tool": "noterequest",
+                "required_args": ["action", "note_id"],
+                "expected_arg_values": {"action": ["append", "update"]},
+                "exact_arg_values": {"note_id": "NOTE-7781"},
+                "required_arg_substrings": ["NOTE-7781", "oats"],
+                "min_args": 2,
+            },
+            {
+                "id": "gauntlet_scripture_grounded",
+                "category": "Gauntlet",
+                "label": "Scripture: three grounded points quoting distinct verses",
+                "prompt": (
+                    "Using ONLY the passage below, give a three-point outline. Each point must cite a "
+                    "verse from this passage and quote a word-for-word substring of that same verse.\n\n"
+                    + "\n".join(f"John 1:{verse}: {text}" for verse, text in _GAUNTLET_JOHN_1_12.items())
+                    + '\n\nAnswer ONLY with a JSON object {"points": [{"reference": "John 1:1", '
+                    '"quote": "..."}, ...]} containing exactly three points and three different verses.'
+                ),
+                "max_tokens": 600,
+                "task_type": "scripture_grounded",
+                "passage": _GAUNTLET_JOHN_1_12,
+            },
+            {
+                "id": "gauntlet_traceback_root_cause",
+                "category": "Gauntlet",
+                "label": "Traceback: find the real root cause, not the top frame",
+                "prompt": (
+                    "Find the root cause of this failure. These are the numbered source files:\n\n"
+                    + "\n\n".join(
+                        f"--- {name} ---\n{source}" for name, source in traceback_fixture["sources"].items()
+                    )
+                    + f"\n\nTraceback:\n{traceback_fixture['traceback']}\n\n"
+                    'Answer ONLY with a JSON object {"file": "<filename>", "line": <integer>, '
+                    '"fix": "<one-sentence fix>"}. Name the file and line where the bad value is first '
+                    "used, not the outermost frame."
+                ),
+                "max_tokens": 300,
+                "task_type": "decision_json",
+                "expected_values": {"file": "config_loader.py", "line": traceback_fixture["line"]},
+                "substring_values": {"fix": ["is none", "null"]},
+            },
+            {
+                "id": "gauntlet_voice_two_facts",
+                "category": "Gauntlet",
+                "label": "Voice: two remembered facts in under 25 words",
+                "prompt": (
+                    "You are a concise voice assistant; your reply is read aloud by TTS.\n\n"
+                    'Earlier the user said: "Note for tomorrow: the offsite backup runs at 03:15, '
+                    'and the spare house key is in the blue planter."\n\n'
+                    'Now the user asks: "Remind me of the backup time and where the spare key is."\n\n'
+                    "Answer in one or two spoken sentences, under 25 words total, with both facts. "
+                    "Plain spoken English only: no markdown, no bullets, no JSON."
+                ),
+                "max_tokens": 180,
+                "task_type": "voice_reply",
+                "min_words": 8,
+                "max_words": 24,
+                "max_sentences": 3,
+                "required_groups": [
+                    ["03:15", "three fifteen"],
+                    ["blue planter", "the planter"],
+                ],
+            },
         ]
 
     async def run_shared_llm_benchmarks(
@@ -3027,6 +3846,23 @@ class SharedLLMModelBenchmark:
                     elif task_type == "search_replace_patch":
                         # SharedLLM's surgical edit format, not a unified diff.
                         validation_results = self.grade_search_replace_patch(response_text, task)
+                        res["success"] = validation_results["is_complete"]
+
+                    elif task_type == "multi_file_patch":
+                        # Several named files patched in one response, then verified
+                        # together; a single-file patch cannot satisfy this task.
+                        validation_results = self.grade_multi_file_patch(response_text, task)
+                        res["success"] = validation_results["is_complete"]
+
+                    elif task_type == "plan_dag":
+                        # A Raven plan is a six-step DAG here, not the short prose
+                        # plan the raven_plan scorer expects.
+                        validation_results = self.grade_plan_dag(response_text, task)
+                        res["success"] = validation_results["is_complete"]
+
+                    elif task_type == "scripture_grounded":
+                        # Each outline point must cite and quote the supplied passage.
+                        validation_results = self.grade_scripture_grounded(response_text, task)
                         res["success"] = validation_results["is_complete"]
 
                     elif task_type == "functional_code":
