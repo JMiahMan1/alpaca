@@ -526,8 +526,7 @@ changed file in them; `web/` and `data/` are directory mounts and are not affect
 - **`reasoning-effort` is a harness-only profile key**, not a preset: the proxy reads it
   from the model's own engine `<alias>.profile.json` and sends it per request as
   `chat_template_kwargs.reasoning_effort` (explicit caller effort wins). The puller and
-  the profile editor strip it from `models.ini`; Inkling falls back to its hard-coded low
-  effort only when the profile does not set the key.
+  the profile editor strip it from `models.ini`.
 - **`reasoning-effort-levels` is another harness-only profile key**: an ordered list of the
   named efforts a chat template accepts, lowest to highest (e.g. `["low","medium","xhigh"]`).
   When declared, numeric efforts (including numeric strings) map by
@@ -535,6 +534,14 @@ changed file in them; `web/` and `data/` are directory mounts and are not affect
   unchanged, and an unsupported string is dropped in favour of the profile `reasoning-effort`
   default. Without it, efforts pass through unchanged - templates that need numbers keep
   getting numbers. The puller and profile editor keep the key out of `models.ini`.
+- **`thinking-off-effort` is a harness-only profile key** for models whose chat template
+  leaks reasoning into `content` when thinking is disabled. When present, a `think=False` /
+  `enable_thinking: false` request keeps `thinking` enabled and sends this value as
+  `chat_template_kwargs.reasoning_effort` instead. An explicit caller effort still wins; if
+  the profile also declares `reasoning-effort-levels`, the effort is mapped through those
+  named levels like any other effort. Without the key, think=False disables thinking exactly
+  as it does for every other model. The puller and profile editor keep the key out of
+  `models.ini`.
 - **`mmap` / `mlock` are not preset keys.** llama.cpp replaced `--mmap`/`--no-mmap`/`--mlock`
   with `--load-mode` (`auto|mmap|mlock|mmap+mlock`); saving a profile sweeps them out of the
   section and reindex maps an old `mlock=false` to `load-mode = mmap`.

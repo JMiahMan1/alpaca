@@ -137,18 +137,39 @@ def test_model_without_levels_key_keeps_numeric_efforts(router):
     assert body["chat_template_kwargs"]["reasoning_effort"] == 0.9
 
 
-def test_inkling_without_levels_key_is_unchanged(router):
+def test_inkling_named_model_without_profile_keys_has_no_special_case(router):
+    # Model names have no special meaning; only profile keys change behaviour.
     model = "inkling-2-mini:iq3core-q4outer"
     backend = "inkling-2-mini--iq3core-q4outer"
     payload = {"model": backend}
     alpaca_proxy.apply_thinking_override(payload, {"model": model, "think": False})
-    assert payload["thinking"] is True
-    assert payload["chat_template_kwargs"]["reasoning_effort"] == 0.2
-    assert "enable_thinking" not in payload["chat_template_kwargs"]
+    assert payload["thinking"] is False
+    assert payload["chat_template_kwargs"]["enable_thinking"] is False
+    assert payload["chat_template_kwargs"]["reasoning_effort"] == "none"
 
     assert forwarded_effort(
         {"think": False, "reasoning_effort": 0.7}, model=model, backend=backend
     ) == 0.7
+
+
+def test_thinking_off_effort_maps_through_reasoning_effort_levels(router):
+    write_profile(
+        router,
+        "demo",
+        {"thinking-off-effort": 0.5, "reasoning-effort-levels": LEVELS},
+    )
+    payload = {"model": "demo--latest"}
+    alpaca_proxy.apply_thinking_override(payload, {"model": "demo:latest", "think": False})
+    assert payload["thinking"] is True
+    assert payload["chat_template_kwargs"]["reasoning_effort"] == "medium"
+    assert "enable_thinking" not in payload["chat_template_kwargs"]
+
+    # An explicit caller effort still wins, and is mapped through the levels.
+    payload = {"model": "demo--latest"}
+    alpaca_proxy.apply_thinking_override(
+        payload, {"model": "demo:latest", "think": False, "reasoning_effort": 0.9}
+    )
+    assert payload["chat_template_kwargs"]["reasoning_effort"] == "xhigh"
 
 
 def test_puller_reindex_never_writes_levels_to_models_ini(tmp_path, monkeypatch):

@@ -850,6 +850,29 @@ def profile_reasoning_effort_levels(model_name: str | None):
     return levels or None
 
 
+def profile_reasoning_budget(model_name: str | None):
+    """A model's own thinking-phase cap from its profile, if it declares one.
+
+    ``reasoning-budget`` is a real llama-server setting that the puller mirrors
+    into the profile overlay alongside the ini section. Reading it through
+    ``profile_value_for_model`` keeps the lookup engine-aware: a model marked
+    ``engine: prism`` reads its own engine's profile, never main's.
+    """
+    return profile_value_for_model(model_name, "reasoning-budget")
+
+
+def profile_thinking_off_effort(model_name: str | None):
+    """Effort to send when a profile opts out of disabling thinking.
+
+    ``thinking-off-effort`` is harness-only. Some chat templates leak reasoning
+    into ``content`` when thinking is disabled; a model whose profile sets this
+    key keeps ``thinking`` enabled on think=False requests and uses this value
+    as ``chat_template_kwargs.reasoning_effort`` instead. An explicit caller
+    effort still wins, and ``reasoning-effort-levels`` mapping applies.
+    """
+    return profile_value_for_model(model_name, "thinking-off-effort")
+
+
 def gguf_file_size_mib(model_path: str) -> float:
     """GGUF size on disk in MiB; 0.0 when missing or unreadable."""
     try:
@@ -2581,12 +2604,15 @@ def apply_voice_thinking_default(body, request_state):
 def resolve_reasoning_effort(body):
     """Return the caller's explicit ``reasoning_effort``, or None if unspecified.
 
-    Some chat templates do not read ``enable_thinking`` at all: Inkling 2 Mini
-    reads ``chat_template_kwargs.reasoning_effort`` and defaults it to 0.9
-    ("high") whenever it is omitted, so ``enable_thinking: false`` alone leaves
-    it reasoning. The value is accepted top-level, under ``options`` (the Ollama
-    shape) or already inside ``chat_template_kwargs`` (the literal llama.cpp
-    shape). Strings (``"none"``/``"low"``/...) and numbers both pass through.
+    Some chat templates do not read ``enable_thinking`` at all: they read
+    ``chat_template_kwargs.reasoning_effort`` and default it to a high value
+    when omitted, so ``enable_thinking: false`` alone leaves them reasoning.
+    Models whose templates leak reasoning when thinking is disabled can set the
+    harness-only ``thinking-off-effort`` profile key so think=False keeps the
+    channel open at a reduced effort instead. The value is accepted top-level,
+    under ``options`` (the Ollama shape) or already inside
+    ``chat_template_kwargs`` (the literal llama.cpp shape). Strings
+    (``"none"``/``"low"``/...) and numbers both pass through.
     """
     if body.get("reasoning_effort") is not None:
         return body["reasoning_effort"]
@@ -2649,8 +2675,8 @@ def effective_reasoning_effort(body, model=None):
     A caller-supplied effort always wins. With none supplied, a model whose
     profile sets the harness-only ``reasoning-effort`` key gets that default
     (a string like "medium" or a number). Returning None means "no default",
-    which preserves every existing path — including Inkling's hard-coded low
-    effort for think=False.
+    which preserves every existing path — including models whose profiles use
+    ``thinking-off-effort`` to keep a reasoning channel active on think=False.
 
     A profile that declares ``reasoning-effort-levels`` maps numeric efforts
     (from the caller or the profile default) onto those named levels. An
@@ -2672,22 +2698,6 @@ def effective_reasoning_effort(body, model=None):
     return explicit if explicit is not None else default
 
 
-INKLING_LOW_REASONING_EFFORT = 0.2
-
-
-def _is_inkling_model(model: str | None) -> bool:
-    """Return True for Inkling 2 Mini-family models (``inkling2_loop``).
-
-    Inkling 2 Mini cannot have thinking disabled: stripping the reasoning
-    channel makes it leak its internal reasoning prose straight into
-    ``content``, which breaks voice TTS and structured JSON tool calls. Its
-    GGUF Jinja template instead accepts a numeric ``reasoning_effort`` in
-    ``[0.0, 0.99]`` (``0.2`` = "low", ``0.7`` = "medium", ``0.9`` = "high"
-    default), so thinking stays on and only the effort is trimmed.
-    """
-    return bool(model and "inkling" in str(model).lower())
-
-
 def _merge_thinking_fields(target, think_val, reasoning_effort=None, model=None):
     """Merge the upstream thinking controls into ``target``.
 
@@ -2703,10 +2713,12 @@ def _merge_thinking_fields(target, think_val, reasoning_effort=None, model=None)
     profile declaring ``reasoning-effort-levels`` maps numeric efforts onto the
     template's named levels and drops unsupported values.
 
-    Inkling 2 Mini is the exception: it must keep thinking enabled (disabling
-    it leaks reasoning prose into ``content``) and is instead given a low
-    numeric effort, defaulting to ``INKLING_LOW_REASONING_EFFORT`` for
-    ``think=False``. A profile ``reasoning-effort`` replaces that fallback.
+    ``thinking-off-effort`` is the exception: a model whose chat template leaks
+    reasoning into ``content`` when thinking is disabled can set that
+    harness-only profile key. On think=False requests we keep thinking enabled
+    and send this value as ``chat_template_kwargs.reasoning_effort`` instead.
+    An explicit caller effort still wins, and ``reasoning-effort-levels``
+    mapping applies.
     """
     model_name = model if model is not None else target.get("model")
     levels = profile_reasoning_effort_levels(model_name)
@@ -2724,25 +2736,25 @@ def _merge_thinking_fields(target, think_val, reasoning_effort=None, model=None)
         if reasoning_effort is not None:
             mapped = _effort_for_levels(reasoning_effort, levels, model_name)
             reasoning_effort = mapped  # None means "omit" on every path below
-    if _is_inkling_model(model_name):
-        # Never disable thinking for Inkling; keep the reasoning channel and
-        # just ask for less of it. An explicit effort always wins.
-        target["thinking"] = True
-        if think_val is False:
-            effort = reasoning_effort if reasoning_effort is not None else INKLING_LOW_REASONING_EFFORT
-        else:
-            effort = reasoning_effort
-        if levels and effort is not None:
-            effort = _effort_for_levels(effort, levels, model_name)
-        if effort is not None:
-            ct_kwargs = target.get("chat_template_kwargs")
-            if not isinstance(ct_kwargs, dict):
-                ct_kwargs = {}
-            ct_kwargs["reasoning_effort"] = effort
-            target["chat_template_kwargs"] = ct_kwargs
-        return target
 
     if think_val is False:
+        thinking_off_effort = profile_thinking_off_effort(model_name)
+        if thinking_off_effort is not None:
+            # Keep the reasoning channel open but trim it: the template cannot
+            # have thinking disabled cleanly. An explicit caller/profile effort
+            # already resolved above wins over the profile fallback.
+            target["thinking"] = True
+            effort = reasoning_effort if reasoning_effort is not None else thinking_off_effort
+            if levels and effort is not None:
+                effort = _effort_for_levels(effort, levels, model_name)
+            if effort is not None:
+                ct_kwargs = target.get("chat_template_kwargs")
+                if not isinstance(ct_kwargs, dict):
+                    ct_kwargs = {}
+                ct_kwargs["reasoning_effort"] = effort
+                target["chat_template_kwargs"] = ct_kwargs
+            return target
+
         target["thinking"] = False
         ct_kwargs = target.get("chat_template_kwargs")
         if not isinstance(ct_kwargs, dict):
@@ -2789,11 +2801,12 @@ def apply_thinking_override(payload, body, request_source=None):
     # forcing thinking on (which left reasoning models burning their whole
     # budget on the thinking phase and returning empty content).
     think_val = resolve_think_value(body)
-    reasoning_effort = effective_reasoning_effort(body, model=body.get("model") or payload.get("model"))
+    model_name = body.get("model") or payload.get("model")
+    reasoning_effort = effective_reasoning_effort(body, model=model_name)
     if think_val is None and request_source == "voice/assistant":
         think_val = False
 
-    _merge_thinking_fields(payload, think_val, reasoning_effort, model=body.get("model") or payload.get("model"))
+    _merge_thinking_fields(payload, think_val, reasoning_effort, model=model_name)
 
     # Forward an explicit reasoning-budget cap when the caller supplied one.
     # llama.cpp's --reasoning-budget N (-1 unrestricted, 0 immediate end)
@@ -2807,8 +2820,9 @@ def apply_thinking_override(payload, body, request_source=None):
             payload["reasoning_budget"] = int(budget)
 
     # With thinking genuinely disabled there is no thinking phase to reserve
-    # headroom for, so leave n_predict untouched. Inkling 2 Mini keeps thinking
-    # on at a low effort, so the pad still applies to it.
+    # headroom for, so leave n_predict untouched. A profile using
+    # ``thinking-off-effort`` keeps thinking on at a reduced effort, so the
+    # pad still applies to it.
     if payload.get("thinking") is False:
         return payload
 
@@ -2817,14 +2831,27 @@ def apply_thinking_override(payload, body, request_source=None):
     # a bounded request needs headroom for the thinking phase, otherwise the
     # n_predict budget is consumed by thinking and the response comes back
     # empty. The pad is NOT a hardcoded number: it is the caller-supplied
-    # reasoning_budget when present, else the UI-owned server budget
-    # (LLAMA_REASONING_BUDGET, same value llama-server enforces). Padding
-    # n_predict by the full thinking cap guarantees room for the answer no
-    # matter how much thinking the model uses.
+    # reasoning_budget when present, else the model's own profile budget (the
+    # cap its engine enforces), else the UI-owned server budget
+    # (LLAMA_REASONING_BUDGET). A model whose profile raises the cap above the
+    # server default must not be padded with the smaller default: its thinking
+    # alone can consume a request that looked safely bounded.
+    #
+    # Keep the existing rule shape: pad only a small, bounded request, by the
+    # whole cap. ``n_predict + pad`` leaves at least the caller's original
+    # n_predict for the answer even when thinking uses the entire cap, so
+    # padding never shrinks the answer budget. A caller that already asked for
+    # n_predict >= the cap has budgeted a full thinking phase within that
+    # number and is not padded twice (pinned by test_proxy_unit.py).
     pad = None
     if budget is not None:
         with suppress(TypeError, ValueError):
             pad = int(budget)
+    if pad is None:
+        profile_budget = profile_reasoning_budget(model_name)
+        if profile_budget is not None:
+            with suppress(TypeError, ValueError):
+                pad = int(profile_budget)
     if pad is None:
         with suppress(TypeError, ValueError):
             env_budget = os.getenv("LLAMA_REASONING_BUDGET", "").strip()
@@ -10937,8 +10964,9 @@ async def _ensure_model_impl(
     # can use auto (typically 4) since their KV cache footprint is minimal.
     # MTP speculative decoding requires a single pipeline (n_parallel=1), so
     # never override that.
-    # A cap only ever lowers the slot count: a model's own `parallel` (Inkling 2 Mini sets 1) and safe
-    # settings' one slot win over it. It used to set 2 outright and so raised them.
+    # A cap only ever lowers the slot count: a model's own `parallel` (e.g. a
+    # profile sets 1) and safe settings' one slot win over it. It used to set 2
+    # outright and so raised them.
     if load_payload.get("spec_type") != "draft-mtp" and is_model_over_9b(model_name, resolved.get("manifest")):
         wanted = [2]
         own = _read_ini_section_setting(backend_model, "parallel", engine=engine).strip()
