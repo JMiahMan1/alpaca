@@ -11,6 +11,7 @@ JS = (ROOT / "arcade/static/arcade.js").read_text()
 LIFECYCLE = JS[JS.index("  let scorePollToken = 0;") : JS.index("  // Star ratings.")]
 BOARD = JS[JS.index("  function watchBoard(") : JS.index("  // Remember the player's callsign")]
 CONTROLS = JS[JS.index('  const controlsBtn = $("btn-controls");') : JS.index("  function isFull()")]
+SUBMIT = JS[JS.index("  async function submitCapturedScore(") : JS.index("  function startPlayableAutoCapture(")]
 
 PRELUDE = """
 const assert = require('node:assert/strict');
