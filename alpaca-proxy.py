@@ -592,37 +592,55 @@ async def _gpu_engine_residents(exclude_engine: str | None = None) -> list[dict]
 def _vision_model_file_mib(backend_model: str, engine: str, entry: dict | None = None) -> float:
     """On-disk size of a vision GGUF plus its projector, in MiB."""
     total = 0.0
-    candidates = []
+    seen: set[str] = set()
+
+    def add_file(path: str) -> bool:
+        nonlocal total
+        if not path or path in seen:
+            return False
+        seen.add(path)
+        try:
+            if os.path.isfile(path):
+                total += gguf_file_size_mib(path)
+                return True
+        except Exception:
+            pass
+        return False
+
     path = _read_ini_model_setting(backend_model, "model", "", engine=engine)
     if path:
-        candidates.append(path)
-    candidates.append(os.path.join(router_dir_for_engine(engine), f"{backend_model}.gguf"))
+        add_file(path)
+    add_file(os.path.join(router_dir_for_engine(engine), f"{backend_model}.gguf"))
     if entry and entry.get("file"):
-        candidates.append(str(entry["file"]))
-    seen = set()
-    for candidate in candidates:
-        if candidate in seen:
-            continue
-        seen.add(candidate)
-        try:
-            if os.path.isfile(candidate):
-                total += gguf_file_size_mib(candidate)
+        add_file(str(entry["file"]))
+
+    # The puller records the exact projector path in models.ini. Use it: a
+    # broad companions/ scan would sum projectors belonging to other vision
+    # models and push a load onto the CPU when the card really is free.
+    projector = _read_ini_model_setting(backend_model, "mmproj", "", engine=engine)
+    if projector:
+        add_file(projector)
+    else:
+        candidates = []
+        for companions_dir in (
+            os.path.join(router_dir_for_engine(engine), "companions"),
+            os.path.join(router_dir_for_engine(ENGINE_MAIN), "companions"),
+        ):
+            try:
+                for name in os.listdir(companions_dir):
+                    lower = name.lower()
+                    if "mmproj" in lower or "projector" in lower:
+                        candidates.append(os.path.join(companions_dir, name))
+            except Exception:
+                pass
+        # Only a unique candidate can be attributed to this model safely.
+        matches = [
+            path for path in candidates if backend_model.split("--", 1)[0].lower() in os.path.basename(path).lower()
+        ]
+        for choice in (matches, candidates):
+            if len(choice) == 1:
+                add_file(choice[0])
                 break
-        except Exception:
-            pass
-    for companions_dir in (
-        os.path.join(router_dir_for_engine(engine), "companions"),
-        os.path.join(router_dir_for_engine(ENGINE_MAIN), "companions"),
-    ):
-        try:
-            for name in os.listdir(companions_dir):
-                if "mmproj" not in name.lower():
-                    continue
-                path = os.path.join(companions_dir, name)
-                if os.path.isfile(path):
-                    total += gguf_file_size_mib(path)
-        except Exception:
-            pass
     return total
 
 
@@ -8944,6 +8962,10 @@ async def record_model_unloaded(model_name):
 
 
 async def record_model_unloaded_by_backend_id(backend_id):
+    # Any recorded unload clears the dynamic auto-mode variant, including peer
+    # eviction and expiry paths that do not go through unload_model(). A stale
+    # "already loaded on GPU" flag could otherwise displace live GPU work.
+    forget_vision_variant(backend_id)
     async with _loaded_models_state_lock:
         current_loaded = await load_loaded_models_state()
         modified = False

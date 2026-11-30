@@ -712,8 +712,32 @@ def test_vision_vram_estimate_includes_the_projector(proxy_env, monkeypatch):
     companions.mkdir(parents=True, exist_ok=True)
     projector = companions / "mmproj-F16.gguf"
     projector.write_bytes(b"x" * 1024)
-    monkeypatch.setattr(proxy, "_read_ini_model_setting", lambda *args, **kwargs: str(model))
+    def ini_setting(_model, key, _default="", engine=None):
+        return str(projector) if key == "mmproj" else str(model)
 
+    monkeypatch.setattr(proxy, "_read_ini_model_setting", ini_setting)
+
+    expected = proxy.gguf_file_size_mib(str(model)) + proxy.gguf_file_size_mib(str(projector))
+    assert proxy._vision_model_file_mib("eye--q4", proxy.ENGINE_VISION) == pytest.approx(expected)
+
+
+def test_vision_vram_estimate_ignores_unrelated_companions(proxy_env, monkeypatch):
+    model = proxy_env["vision_router"] / "eye--q4.gguf"
+    write_gguf(model)
+    companions = proxy_env["vision_router"] / "companions"
+    companions.mkdir(parents=True, exist_ok=True)
+    projector = companions / "mmproj-eye.gguf"
+    projector.write_bytes(b"x" * 1024)
+    (companions / "mmproj-other-model.gguf").write_bytes(b"y" * 4096)
+
+    def ini_setting(_model, key, _default="", engine=None):
+        if key == "model":
+            return str(model)
+        if key == "mmproj":
+            return str(projector)
+        return ""
+
+    monkeypatch.setattr(proxy, "_read_ini_model_setting", ini_setting)
     expected = proxy.gguf_file_size_mib(str(model)) + proxy.gguf_file_size_mib(str(projector))
     assert proxy._vision_model_file_mib("eye--q4", proxy.ENGINE_VISION) == pytest.approx(expected)
 
@@ -727,6 +751,19 @@ def test_vision_gpu_variant_uses_the_hidden_ini_section(proxy_env):
 
     assert proxy.vision_variant_section(config, "eye--q4", proxy.ENGINE_VISION, "cpu") == "eye--q4"
     assert proxy.vision_variant_section(config, "eye--q4", proxy.ENGINE_VISION, "gpu") == "eye--q4@gpu"
+
+
+@pytest.mark.asyncio
+async def test_recorded_unload_forgets_the_vision_gpu_variant(proxy_env, monkeypatch):
+    monkeypatch.setattr(proxy, "load_loaded_models_state", AsyncMock(return_value=[]))
+    monkeypatch.setattr(proxy, "save_loaded_models_state", AsyncMock())
+    proxy._vision_gpu_residents.add("eye--q4")
+    proxy._vision_gpu_sections["eye--q4"] = proxy.GPU_VARIANT_SUFFIX
+
+    await proxy.record_model_unloaded_by_backend_id("eye--q4")
+
+    assert proxy._vision_gpu_residents == set()
+    assert proxy._vision_gpu_sections == {}
 
 
 @pytest.mark.asyncio
