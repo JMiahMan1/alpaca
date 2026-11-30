@@ -187,6 +187,10 @@ services:
     volumes:
       - /usr/share/ollama/.ollama/models:/models:ro
       - ./.alpaca-router-vision:/router-models-vision
+      # Companion files stay in the main router's companions/ dir; profiles
+      # reference them at /router-models/companions. Mount them read-only so a
+      # migrated vision model can still reach its GGUF and mmproj.
+      - ./.alpaca-router/companions:/router-models/companions:ro
       # The puller keeps slot-save-path = /slots-cache in its [*] defaults.
       # Keep this engine's checkpoints in their own directory so a vision
       # save can never restore into a GPU engine's slot.

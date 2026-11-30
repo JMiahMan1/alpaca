@@ -508,6 +508,103 @@ def test_migration_moves_only_the_model_and_keeps_companions(puller_env, monkeyp
     assert companion.read_bytes() == b"projector"
 
 
+def add_companion_model(main_router, stem="qwen2.5-vl--7b"):
+    """Reproduce the live shape: GGUF + mmproj in companions/, relative link, pinned CPU profile."""
+    companions = main_router / "companions"
+    companions.mkdir(parents=True, exist_ok=True)
+    gguf = companions / "Qwen2.5-VL-7B-Instruct.Q4_K_M.gguf"
+    write_gguf(gguf)
+    projector = companions / "mmproj-F16.gguf"
+    projector.write_bytes(b"projector")
+    link = main_router / f"{stem}.gguf"
+    os.symlink(f"companions/{gguf.name}", link)
+    link.parent.joinpath(f"{stem}.profile.json").write_text(
+        json.dumps({"mmproj": "/router-models/companions/mmproj-F16.gguf", "n-gpu-layers": "0"})
+    )
+    return link
+
+
+def test_companion_model_migrates_to_vision_with_container_link(puller_env, monkeypatch):
+    monkeypatch.setenv("VISION_GPU_MODE", "auto")
+    link = add_companion_model(puller_env["main_router"])
+    monkeypatch.setattr(puller, "_ENGINE", puller.ENGINE_MAIN)
+
+    puller.main(["migrate", "qwen2.5-vl:7b", "--to", "vision"])
+
+    vision_link = puller_env["vision_router"] / "qwen2.5-vl--7b.gguf"
+    assert vision_link.is_symlink()
+    # Absolute so the vision container resolves it inside its own file tree.
+    assert os.readlink(vision_link) == "/router-models/companions/Qwen2.5-VL-7B-Instruct.Q4_K_M.gguf"
+    assert not link.is_symlink()
+    assert not (puller_env["main_router"] / "qwen2.5-vl--7b.profile.json").exists()
+    vision_profile = puller.engine_profile_path(vision_link)
+    assert json.loads(vision_profile.read_text()).get("engine") == "vision"
+    ini = (puller_env["vision_router"] / "models.ini").read_text()
+    public_section = ini.split("[qwen2.5-vl--7b]\n", 1)[1].split("\n[", 1)[0]
+    assert "model = /router-models-vision/qwen2.5-vl--7b.gguf" in public_section
+    assert "mmproj = /router-models/companions/mmproj-F16.gguf" in public_section
+    # A profile-pinned CPU layer count stays on the public section only; the
+    # hidden twin keeps its GPU layers even though the profile pins "0".
+    assert "n-gpu-layers = 0" in public_section
+    gpu_section = ini.split("[qwen2.5-vl--7b@gpu]\n", 1)[1]
+    assert "n-gpu-layers = 99" in gpu_section
+    assert (puller_env["main_router"] / "companions" / "Qwen2.5-VL-7B-Instruct.Q4_K_M.gguf").exists()
+    assert (puller_env["main_router"] / "companions" / "mmproj-F16.gguf").exists()
+
+
+def test_failed_companion_migrate_restores_main_link_and_profile(puller_env, monkeypatch):
+    link = add_companion_model(puller_env["main_router"])
+    original_profile = json.loads((puller_env["main_router"] / "qwen2.5-vl--7b.profile.json").read_text())
+    monkeypatch.setattr(puller, "_ENGINE", puller.ENGINE_MAIN)
+
+    def boom():
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(puller, "update_models_ini", boom)
+
+    rc = puller.main(["migrate", "qwen2.5-vl:7b", "--to", "vision"])
+
+    assert rc == 1
+    # The source engine kept the model exactly as it was.
+    assert link.is_symlink()
+    assert os.readlink(link) == "companions/Qwen2.5-VL-7B-Instruct.Q4_K_M.gguf"
+    assert json.loads((puller_env["main_router"] / "qwen2.5-vl--7b.profile.json").read_text()) == original_profile
+    assert not (puller_env["vision_router"] / "qwen2.5-vl--7b.gguf").exists()
+    assert not (puller_env["vision_router"] / "qwen2.5-vl--7b.profile.json").exists()
+
+
+def test_manifest_model_migrates_to_vision_unchanged(puller_env, monkeypatch):
+    add_local_manifest(puller_env["models"], "eye")
+    source = puller_env["models"] / "partials" / "eye.gguf"
+    write_gguf(source)
+    monkeypatch.setattr(puller, "_ENGINE", puller.ENGINE_MAIN)
+    puller.main(["import", str(source), "--name", "eye:latest", "--keep-source"])
+    main_link = puller_env["main_router"] / "eye--latest.gguf"
+    original_target = os.readlink(main_link)
+    assert "blobs" in original_target
+
+    rc = puller.main(["migrate", "eye:latest", "--to", "vision"])
+
+    assert rc == 0
+    assert not main_link.exists()
+    vision_link = puller_env["vision_router"] / "eye--latest.gguf"
+    assert vision_link.is_symlink()
+    assert os.readlink(vision_link) == original_target
+    ini = (puller_env["vision_router"] / "models.ini").read_text()
+    assert "[eye--latest]" in ini
+
+
+def test_companion_migrate_to_prism_is_refused(puller_env):
+    link = add_companion_model(puller_env["main_router"])
+
+    rc = puller.main(["migrate", "qwen2.5-vl:7b", "--to", "prism"])
+
+    assert rc == 1
+    assert link.is_symlink()
+    assert (puller_env["main_router"] / "qwen2.5-vl--7b.profile.json").exists()
+    assert not (puller_env["prism_router"] / "qwen2.5-vl--7b.gguf").exists()
+
+
 def _env(service):
     env = service.get("environment", {})
     if isinstance(env, dict):
@@ -552,6 +649,9 @@ def test_compose_adds_mode_switchable_vision_without_touching_other_services():
     assert "127.0.0.1:8084:8084" in vision.get("ports", [])
     volumes = vision.get("volumes", [])
     assert any(".alpaca-router-vision:/router-models-vision" in v for v in volumes)
+    # Companions stay in the main router's dir; the vision engine mounts them
+    # read-only at the path migrated profiles reference.
+    assert any(".alpaca-router/companions:/router-models/companions:ro" in v for v in volumes)
     assert any(".slots-cache-vision:/slots-cache" in v for v in volumes)
     assert vision.get("mem_limit") == "16g"
 
