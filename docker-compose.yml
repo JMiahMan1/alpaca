@@ -70,8 +70,8 @@ services:
       # section overrides them. A command line flag outranks the preset and
       # silently ignored every per-model budget.
       # NO DEFAULTS HERE: both values are owned by the Settings UI and stored
-      # in .env. Unset values fail loudly (compose :?) instead of silently
-      # generating a wrong models.ini.
+      # in .env. Unset values fail loudly (compose :? and llama-server-flags.py
+      # both refuse to start) instead of silently generating a wrong models.ini.
       LLAMA_REASONING_BUDGET: "${LLAMA_REASONING_BUDGET:?set LLAMA_REASONING_BUDGET in .env via the Settings UI}"
       LLAMA_REASONING_FORMAT: "${LLAMA_REASONING_FORMAT:?set LLAMA_REASONING_FORMAT in .env via the Settings UI}"
     entrypoint: ["/bin/sh", "/scripts/llama-server-entrypoint.sh"]

@@ -129,6 +129,31 @@ def _find_active_model() -> str | None:
 
 def get_llama_server_flags() -> list[str]:
     """Return the llama-server flag list appropriate for router mode with models preset."""
+    # The reasoning defaults are still REQUIRED even though they are no longer
+    # passed on the command line: a server flag outranks each model's own
+    # reasoning-budget / reasoning-format in models.ini, so the puller and the
+    # settings UI write the values into every engine's models.ini [*] instead.
+    # Refusing here keeps a stack started without them loud instead of
+    # generating a models.ini with no reasoning defaults at all.
+    budget = os.getenv("LLAMA_REASONING_BUDGET", "").strip()
+    if not budget:
+        raise SystemExit(
+            "[llama-flags] LLAMA_REASONING_BUDGET is not set - refusing to start llama-server without an "
+            "explicit reasoning budget (set it in the llama-server service environment, e.g. "
+            "LLAMA_REASONING_BUDGET=2048)"
+        )
+    try:
+        int(budget)
+    except ValueError:
+        raise SystemExit(f"[llama-flags] LLAMA_REASONING_BUDGET={budget!r} is not an integer") from None
+    fmt = os.getenv("LLAMA_REASONING_FORMAT", "").strip()
+    if not fmt:
+        raise SystemExit(
+            "[llama-flags] LLAMA_REASONING_FORMAT is not set - refusing to start llama-server without an "
+            "explicit reasoning format (set it in the llama-server service environment, e.g. "
+            "LLAMA_REASONING_FORMAT=deepseek)"
+        )
+
     flags = [
         "--host",
         "0.0.0.0",

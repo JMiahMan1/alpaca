@@ -522,6 +522,10 @@ changed file in them; `web/` and `data/` are directory mounts and are not affect
   profile) overrides them. The engines deliberately do **not** pass `--reasoning-budget` /
   `--reasoning-format` on their command lines: llama.cpp lets a command line flag outrank a
   model's preset, which silently ignored every per-model budget on main, Prism and vision.
+  `llama-server-flags.py` still validates both values at main-engine startup (the budget must be an
+  integer) and refuses to start without them - it only stopped *emitting* them; the values stay
+  required because the puller writes them into every engine's `models.ini`, so a stack started
+  without them would generate an ini with no reasoning defaults.
   Saving the Settings-UI values regenerates all three engines' `models.ini` (POST
   `/api/settings/llm-server`), which each engine picks up at its next model load. Verify with
   the spawn args in `docker logs llama-server-prism` (the `[*]` value appears at load, and a
