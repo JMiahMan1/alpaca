@@ -2714,7 +2714,7 @@ def effective_reasoning_effort(body, model=None):
     A caller-supplied effort always wins. With none supplied, a model whose
     profile sets the harness-only ``reasoning-effort`` key gets that default
     (a string like "medium" or a number). Returning None means "no default",
-    which preserves every existing path — including models whose profiles use
+    which preserves every existing path, including models whose profiles use
     ``thinking-off-effort`` to keep a reasoning channel active on think=False.
 
     A profile that declares ``reasoning-effort-levels`` maps numeric efforts
@@ -3155,8 +3155,8 @@ def upstream_timeout():
 async def post_router_model_action(action, payload, engine: str | None = None):
     global router_management_supported
     # Callers that omit the engine still get payload-based inference (a Prism
-    # profile routes its own actions to Prism). An explicit engine — including
-    # "main" — always wins, as the docstring promises.
+    # profile routes its own actions to Prism). An explicit engine (including
+    # "main") always wins, as the docstring promises.
     if engine is None:
         engine = _engine_from_action_payload(payload)
     url = f"{router_models_url_for_engine(engine)}/{action}"
@@ -11996,7 +11996,7 @@ async def wait_for_slot(
 
             # Head waiter fast-path: if we already know this model's slot capacity and
             # local in-flight requests already fill every slot, wait on our wakeup event
-            # instead of hammering /slots — but periodically reconcile against real
+            # instead of hammering /slots, but periodically reconcile against real
             # llama-server /slots so a drifted counter can NEVER permanently deadlock
             # the queue.
             cached_cap = _slot_capacity_cache.get(current_backend)

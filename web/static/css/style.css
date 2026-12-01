@@ -414,7 +414,7 @@ header {
     min-width: 0;
 }
 
-/* Card Styling — Obsidian Glass Surface */
+/* Card Styling: Obsidian Glass Surface */
 .card {
     background: linear-gradient(180deg, rgba(18, 26, 45, 0.82) 0%, rgba(12, 18, 32, 0.88) 100%);
     border: 1px solid var(--border-color);
@@ -1305,7 +1305,7 @@ header {
     text-overflow: ellipsis;
 }
 
-/* Performance Overview Summary Cards — Hero KPIs */
+/* Performance Overview Summary Cards: Hero KPIs */
 .metrics-summary-grid {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1900,7 +1900,7 @@ a.badge {
     to { transform: rotate(360deg); }
 }
 
-/* Tab Navigation System — All 10 Tabs Fit Cleanly at 1440px */
+/* Tab Navigation System: All 10 Tabs Fit Cleanly at 1440px */
 .main-tabs {
     display: flex;
     flex-wrap: nowrap;
@@ -3977,7 +3977,7 @@ a.badge {
     flex-wrap: wrap;
 }
 
-/* Request Monitor Toolbar — clean 2-row layout so search & timezone never clip */
+/* Request Monitor Toolbar: clean 2-row layout so search & timezone never clip */
 .requests-toolbar {
     display: flex;
     gap: 0.5rem;
