@@ -1403,13 +1403,31 @@ def test_shared_llm_v3_task_inventory():
         "gauntlet_traceback_root_cause",
         "gauntlet_voice_two_facts",
     }
+    daily_ids = {
+        "daily_games_trivia_write",
+        "daily_games_bible_trivia",
+        "daily_games_answer_judge",
+        "daily_games_logic_checkers",
+        "daily_games_room_reducer",
+        "daily_games_html_fix",
+        "daily_games_host_line",
+        "daily_sermon_outline",
+        "daily_write_calendar",
+        "daily_write_timer",
+        "daily_write_note",
+        "daily_voice_ttft",
+        "daily_chat_memory_recall",
+        "daily_chat_memory_correction",
+        "daily_guardian_ocr",
+    }
     assert len(original_ids) == 49
     assert len(v3_ids) == 13
     assert len(hard_ids) == 5
     assert len(new_ids) == 4
     assert len(gauntlet_ids) == 12
-    assert len(tasks) == 83
-    assert set(ids) == original_ids | v3_ids | hard_ids | new_ids | gauntlet_ids
+    assert len(daily_ids) == 15
+    assert len(tasks) == 98
+    assert set(ids) == original_ids | v3_ids | hard_ids | new_ids | gauntlet_ids | daily_ids
 
     by_id = {t["id"]: t for t in tasks}
     assert by_id["patch_search_replace_block"]["task_type"] == "search_replace_patch"
