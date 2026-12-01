@@ -219,6 +219,21 @@ services:
           --no-models-autoload \
           --jinja \
           --threads "${VISION_THREADS:-6}"
+    healthcheck:
+      # The shared llama.cpp server image hardcodes HEALTHCHECK CMD
+      # ["curl", "-f", "http://localhost:8080/health"] (upstream .devops/
+      # cuda.Dockerfile server stage), but this engine serves --port 8084, so
+      # Docker kept probing 8080 and marked the container unhealthy while it
+      # served requests fine. Probe the real port: same shape as the image's
+      # own check (its bare CMD means Docker defaults apply - interval 30s,
+      # timeout 30s, retries 3) and a start_period long enough for a CPU model
+      # load: in cpu/auto mode the CPU public section loads over CPU and /health
+      # answers 503 until it is up, which takes minutes on this hardware.
+      test: ["CMD", "curl", "-f", "http://localhost:8084/health"]
+      interval: 30s
+      timeout: 30s
+      retries: 3
+      start_period: 10m
     deploy:
       resources:
         limits:

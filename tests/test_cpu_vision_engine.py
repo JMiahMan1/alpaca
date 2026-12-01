@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import tempfile
 import time
 from typing import ClassVar
@@ -665,6 +666,90 @@ def test_compose_adds_mode_switchable_vision_without_touching_other_services():
     assert "--threads " in entry and "${VISION_THREADS:-6}" in entry
     assert "llama-server-flags.py" not in entry
     assert "llama-server-entrypoint.sh" not in entry
+
+
+def _compose_duration_seconds(value: str) -> int:
+    """Parse a compose duration (30s, 10m) into seconds."""
+    match = re.fullmatch(r"(\d+)([smh])", str(value))
+    assert match, f"not a compose duration: {value!r}"
+    return int(match.group(1)) * {"s": 1, "m": 60, "h": 3600}[match.group(2)]
+
+
+def test_each_engine_probes_the_port_it_serves_on():
+    """A healthcheck must aim at the port the engine actually serves.
+
+    The shared llama.cpp server image ships HEALTHCHECK CMD ["curl", "-f",
+    "http://localhost:8080/health"] (upstream .devops/cuda.Dockerfile, server
+    stage). llama-server serves on that default port and may keep the image's
+    check; llama-server-vision serves 8084 and needs its own probe (Docker
+    kept reporting it unhealthy while it served requests fine). Prism's image
+    (Dockerfile.llama-server-prism, plain nvidia/cuda) carries no HEALTHCHECK
+    at all, so compose adds none.
+    """
+    compose = yaml.safe_load((REPO / "docker-compose.yml").read_text())
+    services = compose["services"]
+
+    def serve_port(name: str) -> int:
+        entry = _entrypoint(services[name])
+        match = re.search(r"--port\s+(\d+)", entry)
+        # No explicit port means the llama.cpp default: the image exports
+        # LLAMA_ARG_PORT=8080 and llama-server-flags.py writes --port 8080.
+        return int(match.group(1)) if match else 8080
+
+    def probe_urls(name: str) -> list[str]:
+        check = services[name].get("healthcheck") or {}
+        parts = check.get("test")
+        if isinstance(parts, str):
+            parts = [parts]
+        if not parts:
+            return []
+        return re.findall(r"https?://\S+", " ".join(str(part) for part in parts))
+
+    # Whatever probe an engine carries (compose here, or a copied image's
+    # HEALTHCHECK), it must aim at the port that engine serves.
+    for name in ("llama-server", "llama-server-vision", "llama-server-prism"):
+        port = serve_port(name)
+        for url in probe_urls(name):
+            found = re.search(r"://localhost:(\d+)/", url)
+            assert found, f"{name} healthcheck probe {url!r} is not a localhost URL"
+            assert int(found.group(1)) == port, (
+                f"{name} serves on {port} but its healthcheck probes {url!r}"
+            )
+
+    vision = services["llama-server-vision"]
+    check = vision.get("healthcheck") or {}
+    urls = probe_urls("llama-server-vision")
+    assert urls, (
+        "llama-server-vision needs its own healthcheck: it reuses the main "
+        "llama.cpp image, whose shipped check probes 8080 while this engine serves 8084"
+    )
+    assert any(":8084/health" in url for url in urls)
+    assert not any(":8080/" in url for url in urls), urls
+    # The build args share Dockerfile.llama-server, whose upstream base image
+    # ships a bare HEALTHCHECK CMD, so Docker defaults apply: 30s / 30s / 3.
+    assert check["interval"] == "30s"
+    assert check["timeout"] == "30s"
+    assert check["retries"] == 3
+    # In cpu/auto mode the CPU public section loads over CPU and /health
+    # answers 503 until the model is up: a load takes minutes on this
+    # hardware, so the start period must cover one.
+    assert _compose_duration_seconds(check["start_period"]) >= 300
+
+    # Main keeps the image's own 8080 check: do not override it with anything
+    # else, and do confirm the check's port still matches what main serves.
+    assert services["llama-server"].get("healthcheck") is None
+    flags = (REPO / "llama-server-flags.py").read_text()
+    assert re.search(r'"--port",\s*"8080"', flags), (
+        "llama-server-flags.py no longer serves 8080; the copied image's "
+        "HEALTHCHECK probes that default and must be revisited"
+    )
+
+    # Prism pins the leave-it decision: its image has no HEALTHCHECK directive
+    # and compose must not silently start probing (or probe the wrong port).
+    # If the base image ever gains one, its port must be updated here.
+    assert "HEALTHCHECK" not in (REPO / "Dockerfile.llama-server-prism").read_text()
+    assert services["llama-server-prism"].get("healthcheck") is None
+    assert serve_port("llama-server-prism") == 8082
 
 
 def test_vision_documentation_and_runtime_state_are_declared():
