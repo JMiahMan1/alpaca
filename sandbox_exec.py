@@ -1766,7 +1766,7 @@ def _checkers_playability_probe(container, code: str, timeout: int, result: dict
     The static keyword check cannot tell a playable game from a screenshot of
     one. This renders the page in a same-origin iframe, switches it into its AI
     mode, plays one human move by clicking a piece and then a diagonal
-    destination, and requires the board to change a second time — the AI's
+    destination, and requires the board to change a second time: the AI's
     reply. It runs only for ``test_id == "game_checkers_web"`` and fails the run
     (``ran=False``) when no legal first move can be made or the AI never answers,
     with the probe's reason in the error.

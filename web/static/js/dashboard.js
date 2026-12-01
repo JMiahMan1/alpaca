@@ -3529,7 +3529,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (selectedRequestId) updateSelectedRequest();
         } catch (err) {
             // Never a blank panel: say it failed, and the next tick retries.
-            setRequestsStatus("Couldn't load requests — retrying", 'error');
+            setRequestsStatus("Couldn't load requests, retrying", 'error');
             console.error("Requests Poller error:", err);
         } finally {
             if (timeoutId) clearTimeout(timeoutId);
@@ -3567,7 +3567,7 @@ document.addEventListener('DOMContentLoaded', () => {
             renderRequestsLists();
         } catch (err) {
             console.error('Load older requests error:', err);
-            setRequestsStatus("Couldn't load older requests — retrying", 'error');
+            setRequestsStatus("Couldn't load older requests, retrying", 'error');
         } finally {
             if (timeoutId) clearTimeout(timeoutId);
             if (btn) {
@@ -3597,7 +3597,7 @@ document.addEventListener('DOMContentLoaded', () => {
             console.error('Request detail error:', err);
             if (selectedRequestId === requestId) {
                 const promptEl = document.getElementById('inspect-prompt');
-                if (promptEl) promptEl.textContent = "Couldn't load this request's full text — retrying with the next poll.";
+                if (promptEl) promptEl.textContent = "Couldn't load this request's full text; retrying with the next poll.";
             }
         } finally {
             if (timeoutId) clearTimeout(timeoutId);

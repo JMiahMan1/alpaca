@@ -22,6 +22,8 @@ jobs:
           pip install mypy
       - name: Run lint
         run: ruff check .
+      - name: Check for em/en dashes
+        run: bash scripts/check_no_dashes.sh
       # -m "not live" is belt-and-braces: pyproject addopts already deselects
       # them, but an explicit marker keeps this line honest if addopts changes.
       # The live suite (test_live_services / test_dashboard_e2e /
