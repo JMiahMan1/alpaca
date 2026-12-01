@@ -12,7 +12,7 @@
 ## Core Functions
 
 ### `mark_request_queued(model_name)` (line 117)
-- Resolves `model_name` → `backend_model` via router manifest
+- Resolves `model_name` -> `backend_model` via router manifest
 - Increments `queued_requests[backend_model]`
 - Prevents model swap-out while request is being admitted
 - Returns `backend_model` for later pairing with `release_request_queued`
@@ -46,23 +46,23 @@ Client request arrives
     │
     ▼
 1. mark_request_queued(model_name)
-   → queued_requests[backend]++
+   -> queued_requests[backend]++
    │
     ▼
 2. ensure_model(model_name)
-   → Lock-free check: already loaded? return immediately.
-   → Acquire router_model_lock
-   → Increment active_requests[backend] (in ensure_model, decremented in finally)
-   → _ensure_model_impl():
+   -> Lock-free check: already loaded? return immediately.
+   -> Acquire router_model_lock
+   -> Increment active_requests[backend] (in ensure_model, decremented in finally)
+   -> _ensure_model_impl():
        If MAX_LOADED_MODELS==1 and another model loaded:
            Wait for active_requests[other]==0 AND queued_requests[other]==0 (180s timeout)
            Unload other model
-   → Decrement active_requests[backend] in finally
+   -> Decrement active_requests[backend] in finally
    │
     ▼
 3. wait_for_slot(backend_model)
-   → Poll llama-server /slots?model={backend_model}
-   → Wait until at least one idle slot exists
+   -> Poll llama-server /slots?model={backend_model}
+   -> Wait until at least one idle slot exists
    │
     ▼
 4. active_requests[backend]++  (before HTTP request)
@@ -72,12 +72,12 @@ Client request arrives
    │
     ▼
 6. active_requests[backend]--
-   → notify_all()  (wakes swap-waiters)
+   -> notify_all()  (wakes swap-waiters)
    │
     ▼
 7. release_request_queued(queued_backend)
-   → queued_requests[backend]--
-   → notify_all()
+   -> queued_requests[backend]--
+   -> notify_all()
 ```
 
 ## Model Swap Sequence
@@ -132,8 +132,8 @@ This means a swap for model Y waits for the entire duration of an in-flight requ
 Call `release_request_queued` **after** `wait_for_slot` returns (slot confirmed), not at request completion.
 
 ```
-NEW: queued[X]++ → ensure_model → wait_for_slot → release_request_queued (slot confirmed!)
-     → active[X]++ → send to server → active[X]-- → finally: release (no-op)
+NEW: queued[X]++ -> ensure_model -> wait_for_slot -> release_request_queued (slot confirmed!)
+     -> active[X]++ -> send to server -> active[X]-- -> finally: release (no-op)
      └─────────── queued[X] only > 0 during admission window ───────────┘
 ```
 
@@ -144,27 +144,27 @@ Client request arrives
     │
     ▼
 1. mark_request_queued(model_name)
-   → queued_requests[backend]++
+   -> queued_requests[backend]++
    │
     ▼
 2. ensure_model(model_name)
-   → Lock-free check: already loaded? return immediately.
-   → Acquire router_model_lock
-   → Increment active_requests[backend] (in ensure_model, decremented in finally)
-   → _ensure_model_impl():
+   -> Lock-free check: already loaded? return immediately.
+   -> Acquire router_model_lock
+   -> Increment active_requests[backend] (in ensure_model, decremented in finally)
+   -> _ensure_model_impl():
        If MAX_LOADED_MODELS==1 and another model loaded:
            Wait for active_requests[other]==0 AND queued_requests[other]==0
            Unload other model
-   → Decrement active_requests[backend] in finally
+   -> Decrement active_requests[backend] in finally
    │
     ▼
 3. wait_for_slot(backend_model)
-   → Poll llama-server /slots?model={backend_model}
-   → Wait until at least one idle slot exists
+   -> Poll llama-server /slots?model={backend_model}
+   -> Wait until at least one idle slot exists
    │
     ▼
 4. release_request_queued(queued_backend)  ← NEW: swap gate lifts here
-   → queued_requests[backend]--
+   -> queued_requests[backend]--
    │
     ▼
 5. active_requests[backend]++
@@ -174,7 +174,7 @@ Client request arrives
    │
     ▼
 7. active_requests[backend]--
-   → notify_all()
+   -> notify_all()
    │
     ▼
 8. release_request_queued(queued_backend)  ← no-op (backend already released)
@@ -185,30 +185,30 @@ Client request arrives
 ### Scenario 1: Single model, multiple requests
 ```
 35B loaded
-Request A: queued[35B]++ → ensure_model → wait_for_slot → release queued → active[35B]++ → in-flight → active[35B]-- → release (no-op)
-Request B: queued[35B]++ → ensure_model (already loaded) → wait_for_slot → release queued → active[35B]++ → in-flight → active[35B]-- → release (no-op)
+Request A: queued[35B]++ -> ensure_model -> wait_for_slot -> release queued -> active[35B]++ -> in-flight -> active[35B]-- -> release (no-op)
+Request B: queued[35B]++ -> ensure_model (already loaded) -> wait_for_slot -> release queued -> active[35B]++ -> in-flight -> active[35B]-- -> release (no-op)
 ```
 **No change** - both proceed normally, same behavior.
 
 ### Scenario 2: 35B in-flight, VL requested
 ```
 35B loaded, Request A (35B) in-flight (active[35B]==1)
-Request B (VL): queued[VL]++ → ensure_model(VL):
+Request B (VL): queued[VL]++ -> ensure_model(VL):
   sees 35B loaded
-  waits: active[35B]==1 → BLOCKED
-Request A completes: active[35B]-- → notify_all()
-ensure_model(VL) wakes: queued[35B]==0 AND active[35B]==0 → unload 35B, load VL
+  waits: active[35B]==1 -> BLOCKED
+Request A completes: active[35B]-- -> notify_all()
+ensure_model(VL) wakes: queued[35B]==0 AND active[35B]==0 -> unload 35B, load VL
   wait_for_slot(VL)
   release queued[VL]
-  active[VL]++ → in-flight
+  active[VL]++ -> in-flight
 ```
 **Correct behavior** - B waits for A to finish, then swaps. No change in outcome.
 
 ### Scenario 3: VL swap triggered while 35B request is between steps 4-5 (tiny race window)
 ```
-Request A (35B): ... release queued[35B] (step 4) → [context switch] → active[35B]++ (step 5)
-Request B (VL):  ... ensure_model(VL): sees active[35B]==0 AND queued[35B]==0 → swap!
-Request A:     → active[35B]++ → POST to llama-server → model unloaded → error → retry
+Request A (35B): ... release queued[35B] (step 4) -> [context switch] -> active[35B]++ (step 5)
+Request B (VL):  ... ensure_model(VL): sees active[35B]==0 AND queued[35B]==0 -> swap!
+Request A:     -> active[35B]++ -> POST to llama-server -> model unloaded -> error -> retry
 ```
 **Microsecond race** - swap kicks in fraction of a second early. Recovery via retry logic.
 **Impact:** Minimal - llama-server returns error for unloaded model, ensure_model retries, loads model.
@@ -217,13 +217,13 @@ Request A:     → active[35B]++ → POST to llama-server → model unloaded →
 ### Scenario 4: Two different model requests arrive simultaneously
 ```
 35B loaded, idle
-Request A (VL): queued[VL]++ → ensure_model(VL): sees 35B, waits for queued[35B]==0
-Request B (35B): queued[35B]++ → ensure_model(35B): already loaded, returns immediately
-                 → wait_for_slot(35B) → release queued[35B]
-                 → active[35B]++ → in-flight
+Request A (VL): queued[VL]++ -> ensure_model(VL): sees 35B, waits for queued[35B]==0
+Request B (35B): queued[35B]++ -> ensure_model(35B): already loaded, returns immediately
+                 -> wait_for_slot(35B) -> release queued[35B]
+                 -> active[35B]++ -> in-flight
 Request A (VL): queued[35B] still > 0, still waits
-Request B (35B) completes: active[35B]-- → notify_all()
-Request A (VL): wakes, queued[35B]==0 AND active[35B]==0 → swap
+Request B (35B) completes: active[35B]-- -> notify_all()
+Request A (VL): wakes, queued[35B]==0 AND active[35B]==0 -> swap
 ```
 **Correct** - VL waits for 35B in-flight to finish. No change.
 
@@ -232,14 +232,14 @@ Request A (VL): wakes, queued[35B]==0 AND active[35B]==0 → swap
 35B loaded
 Request A (35B) completes its ensure_model + wait_for_slot but is still processing
   queued[35B] is still > 0 (will be released when request completes)
-Request B (VL): queued[VL]++ → ensure_model(VL):
+Request B (VL): queued[VL]++ -> ensure_model(VL):
   sees 35B loaded
   waits: active[35B]==1 (A is in-flight) AND queued[35B]==1 (A's stale count)
-  → waits for A to complete
-A completes: active[35B]-- → notify_all()
+  -> waits for A to complete
+A completes: active[35B]-- -> notify_all()
   queued[35B] still == 1!
-ensure_model(VL) wakes: active[35B]==0 BUT queued[35B]==1 → STUCK!
-  → waits 180s then force-unloads
+ensure_model(VL) wakes: active[35B]==0 BUT queued[35B]==1 -> STUCK!
+  -> waits 180s then force-unloads
 ```
 **With fix:** `release_request_queued` called after `wait_for_slot`, so `queued[35B]==0` as soon as A's slot is confirmed. Swap proceeds immediately after A finishes in-flight.
 
@@ -357,7 +357,7 @@ sequenceDiagram
     E->>SW: Wait for active[35B]==0
     Note over SW: BLOCKED: active[35B]==1 (queued doesn't matter)
     P->>P: request completes (above)
-    P->>P: active[35B]-- → notify_all()
+    P->>P: active[35B]-- -> notify_all()
     SW->>SW: wakes: active[35B]==0 AND queued[35B]==0
     SW->>L: unload 35B
     SW->>L: load VL

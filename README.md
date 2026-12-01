@@ -205,7 +205,7 @@ a model that still has admitted-but-not-yet-in-flight requests is never force-un
 
 If a model is still loading past its timeout, the proxy force-unloads it only when doing
 so is safe - there must be no active **or** queued requests for that model. The timeout
-scales with model size (`is_model_over_9b()` → 360s, otherwise 120s) so large models are
+scales with model size (`is_model_over_9b()` -> 360s, otherwise 120s) so large models are
 not killed mid-load by an aggressive timer.
 
 ### Stable Diffusion queue
