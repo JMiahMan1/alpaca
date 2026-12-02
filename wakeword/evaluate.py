@@ -142,7 +142,7 @@ def cutoff_table(
         accepts = sum(len(detections(stream, cutoff, window, frame_s, hold_s)) for stream in streams)
         fa_per_hour = accepts / hours if hours > 0 else 0.0
         row: dict[str, Any] = {
-            "cutoff": round(float(cutoff), 2),
+            "cutoff": round(float(cutoff), 4),
             "window": int(window),
             "false_accepts": accepts,
             "ambient_hours": round(hours, 3),
@@ -267,7 +267,7 @@ def format_table(rows: Sequence[dict[str, Any]]) -> str:
 
     for row in rows:
         lines.append(
-            f"{row['cutoff']:7.2f} {row['false_accepts_per_hour']:8.3f} "
+            f"{row['cutoff']:7.4f} {row['false_accepts_per_hour']:8.3f} "
             f"{_pct(row, 'false_reject_rate_tts'):>8} {_pct(row, 'false_reject_rate_child_shifted'):>9} "
             f"{_pct(row, 'false_reject_rate_family'):>10}"
         )

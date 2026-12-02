@@ -276,7 +276,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     print(format_table(report["cutoff_table"]))
     selected = report["selected"]
     print(
-        f"\nselected cutoff {selected['cutoff']:.2f} window {selected['window']}: "
+        f"\nselected cutoff {selected['cutoff']:.4f} window {selected['window']}: "
         f"{selected['false_accepts_per_hour']:.3f} FA/h"
     )
     print(f"verdict: {'SHIP' if report['verdict']['ship'] else 'DO NOT SHIP'}")

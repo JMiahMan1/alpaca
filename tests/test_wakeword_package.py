@@ -6,8 +6,10 @@ import hashlib
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 
+from wakeword.evaluate import evaluate
 from wakeword.package import (
     MODEL_MAX_BYTES,
     PackageError,
@@ -157,3 +159,30 @@ def test_package_requires_a_gateway_url_before_writing(tmp_path, monkeypatch) ->
     with pytest.raises(PackageError, match="JARVIS_URL"):
         package_model(source, tmp_path / "out")
     assert not (tmp_path / "out").exists()
+
+
+def test_custom_cutoffs_report_exactly_and_package_the_chosen_one(tmp_path) -> None:
+    ambient = np.zeros(3000)
+    ambient[1000:1004] = 0.99
+    report = evaluate(
+        {
+            "window": 4,
+            "ambient": {"streams": [ambient], "hours": 0.025},
+            "positives": {"tts": [[0.99] * 8], "child_shifted": [], "family": []},
+        },
+        cutoffs=[0.99, 0.995],
+    )
+    assert [row["cutoff"] for row in report["cutoff_table"]] == [0.99, 0.995]
+    # 0.99 trips the FA gate, so the evaluated 0.995 is chosen and must survive.
+    assert report["selected"]["cutoff"] == 0.995
+    source = fake_tflite(tmp_path / "best.tflite")
+    result = package_model(
+        source,
+        tmp_path / "package",
+        model_id="hey_jarvis_family",
+        cutoff=float(report["selected"]["cutoff"]),
+        window=4,
+        gateway_url="http://gateway:5000",
+    )
+    manifest = json.loads(Path(result["manifest"]).read_text())
+    assert manifest["micro"]["probability_cutoff"] == 0.995
