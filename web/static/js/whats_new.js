@@ -1,7 +1,8 @@
 // Optional "What's New" plugin frontend. Self-contained: it owns the tab it
 // renders into (#whats-new-root) and never touches the shared dashboard logic.
 // Reads the cached /api/whats-new snapshot and renders three cards, with a
-// manual refresh that re-fetches in the background.
+// manual refresh that re-fetches in the background and per-pick pull buttons
+// that POST /api/models/pull exactly like the dashboard's HF browser.
 
 (function () {
     const ROOT_ID = 'whats-new-root';
@@ -10,6 +11,7 @@
     const PROVIDER_DIV_ID = 'whats-new-providers';
     const HF_DIV_ID = 'whats-new-hf';
     const ERROR_DIV_ID = 'whats-new-error';
+    const PULL_STATUS_ID = 'whats-new-pull-status';
 
     function escapeHtml(value) {
         return String(value == null ? '' : value)
@@ -45,10 +47,18 @@
         return `<div class="whats-new-card"><div class="whats-new-card-title">${escapeHtml(title)}</div><div class="whats-new-card-body">${bodyHtml}</div></div>`;
     }
 
+    function localName(pick) {
+        // Same alias the dashboard derives for an HF file pull.
+        const stem = String(pick && pick.filename ? pick.filename : '')
+            .replace(/\.(gguf|safetensors)$/i, '')
+            .toLowerCase()
+            .replace(/[^a-z0-9\-]/g, '-');
+        return stem || String((pick && pick.repo) || '');
+    }
+
     function renderBenchmarks(data) {
         const section = (data && data.benchmarks) || {};
         const suites = Array.isArray(section.suites) ? section.suites : [];
-        const generatedAt = section.generated_at || (data && data.generated_at);
         if (!suites.length) {
             return card('Latest Benchmarks', '<div class="whats-new-empty">No benchmark runs yet.</div>');
         }
@@ -56,16 +66,31 @@
             .map((suite) => {
                 const top = Array.isArray(suite.top_models) ? suite.top_models : [];
                 const rows = top
-                    .map(
-                        (m) => `
+                    .map((m) => {
+                        const score = m.score == null ? '-' : fmtNum(m.score);
+                        const letter = m.letter ? `<span class="whats-new-metric">${escapeHtml(m.letter)}</span>` : '';
+                        const pass =
+                            m.pass_rate == null
+                                ? ''
+                                : `<span class="whats-new-metric">pass ${escapeHtml(fmtNum(m.pass_rate))}%</span>`;
+                        const tps =
+                            m.tokens_per_sec == null
+                                ? ''
+                                : `<span class="whats-new-metric">${escapeHtml(fmtNum(m.tokens_per_sec))} tok/s</span>`;
+                        const delta =
+                            m.delta == null
+                                ? 'n/a'
+                                : `${m.delta > 0 ? '+' : ''}${escapeHtml(String(m.delta))}`;
+                        return `
                         <li class="whats-new-row">
                             <span class="whats-new-model">${escapeHtml(m.model)}</span>
-                            <span class="whats-new-metric">score ${escapeHtml(fmtNum(m.score))}</span>
-                            <span class="whats-new-metric">pass ${escapeHtml(fmtNum(m.pass_rate))}%</span>
-                            <span class="whats-new-metric">${escapeHtml(fmtNum(m.tokens_per_sec))} tok/s</span>
-                            <span class="whats-new-metric">delta ${escapeHtml(m.delta == null ? 'n/a' : m.delta)}</span>
-                        </li>`
-                    )
+                            <span class="whats-new-metric">score ${escapeHtml(score)}</span>
+                            ${letter}
+                            ${pass}
+                            ${tps}
+                            <span class="whats-new-metric">delta ${delta}</span>
+                        </li>`;
+                    })
                     .join('');
                 const when = suite.run_date ? `<span class="whats-new-when">run ${escapeHtml(relTime(suite.run_date))}</span>` : '';
                 return `<div class="whats-new-suite"><div class="whats-new-suite-name">${escapeHtml(suite.type)}</div><ul class="whats-new-list">${rows}</ul>${when}</div>`;
@@ -77,8 +102,11 @@
     function renderProviders(data) {
         const section = (data && data.provider_models) || {};
         const fresh = Array.isArray(section.new) ? section.new : [];
+        const note = section.note
+            ? `<div class="whats-new-note">${escapeHtml(section.note)}</div>`
+            : '';
         if (!fresh.length) {
-            return card('New Models', '<div class="whats-new-empty">No new models across providers.</div>');
+            return card('New Models', note || '<div class="whats-new-empty">No new models across providers.</div>');
         }
         const rows = fresh
             .map(
@@ -92,7 +120,6 @@
                 </li>`
             )
             .join('');
-        const note = Array.isArray(section.seen) ? '' : '';
         return card('New Models', `<ul class="whats-new-list">${rows}</ul>${note}`);
     }
 
@@ -107,8 +134,13 @@
             return card('Hugging Face Fits', '<div class="whats-new-empty">No recent GGUF picks right now.</div>');
         }
         const rows = picks
-            .map(
-                (p) => `
+            .map((p) => {
+                const pull =
+                    !p.installed && p.pull_model
+                        ? `<button type="button" class="btn btn-primary btn-sm whats-new-pull-btn" data-pull-model="${escapeHtml(p.pull_model)}" data-pull-name="${escapeHtml(localName(p))}">Pull</button>`
+                        : '';
+                const installed = p.installed ? '<span class="whats-new-metric">installed</span>' : '';
+                return `
                 <li class="whats-new-row">
                     <span class="whats-new-model">${escapeHtml(p.repo)}</span>
                     <span class="whats-new-metric">${escapeHtml(p.quant || '')}</span>
@@ -116,11 +148,50 @@
                     <span class="whats-new-metric">${escapeHtml(fmtNum(p.downloads))} dl</span>
                     <span class="whats-new-metric">${escapeHtml(fmtNum(p.likes))} likes</span>
                     <span class="whats-new-metric">${escapeHtml(p.fits || '')}</span>
-                    ${p.installed ? '<span class="whats-new-metric">installed</span>' : ''}
-                </li>`
-            )
+                    ${installed}
+                    ${pull}
+                </li>`;
+            })
             .join('');
-        return card('Hugging Face Fits', `<ul class="whats-new-list">${rows}</ul>`);
+        const status = `<div id="${PULL_STATUS_ID}" class="whats-new-pull-status" role="status"></div>`;
+        return card('Hugging Face Fits', `<ul class="whats-new-list">${rows}</ul>${status}`);
+    }
+
+    function setPullStatus(text) {
+        const status = document.getElementById(PULL_STATUS_ID);
+        if (status) status.textContent = text || '';
+    }
+
+    async function pullPick(btn) {
+        const model = btn.getAttribute('data-pull-model');
+        const alias = btn.getAttribute('data-pull-name') || '';
+        if (!model) return;
+        btn.disabled = true;
+        btn.textContent = 'Pulling...';
+        try {
+            const res = await fetch('/api/models/pull', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ model: model, source: 'huggingface', local_name: alias }),
+            });
+            if (res.status === 409) {
+                btn.textContent = 'Already downloading';
+                setPullStatus('That model is already being downloaded.');
+                return;
+            }
+            if (!res.ok) {
+                btn.disabled = false;
+                btn.textContent = 'Pull';
+                setPullStatus(`Pull failed (HTTP ${res.status}).`);
+                return;
+            }
+            btn.textContent = 'Pull started';
+            setPullStatus(`Pull started for ${model}.`);
+        } catch (err) {
+            btn.disabled = false;
+            btn.textContent = 'Pull';
+            setPullStatus('Pull failed: network error.');
+        }
     }
 
     function renderError(data) {
@@ -207,6 +278,12 @@
                 refreshWhatsNew();
             });
         }
+        // Delegated on the persistent root so pull buttons survive re-renders.
+        root.addEventListener('click', (event) => {
+            const target = event.target;
+            const btn = target && target.closest ? target.closest('.whats-new-pull-btn') : null;
+            if (btn) pullPick(btn);
+        });
         loadWhatsNew();
     }
 

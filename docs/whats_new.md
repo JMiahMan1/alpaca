@@ -4,18 +4,18 @@ The optional **What's New** tab surfaces recent change at a glance in the Alpaca
 
 ## Sections
 
-1. **Latest benchmarks** - the newest run per suite, its top models, score and pass-rate deltas against the previous run.
-2. **New models** - provider candidates that were not in the previous snapshot, plus local models newly pulled (first seen via the model tracker).
-3. **Hardware-fitting HF picks** - top Hugging Face GGUF repos by downloads/likes that plausibly fit local GPU or RAM, with `pull_model` hints.
+1. **Latest benchmarks** - the newest run per suite (general, SharedLLM, multistep), its top models, `overall_score`, letter, derived pass rate, tok/s, and the score delta against the same model's previous run in that suite.
+2. **New models** - provider candidates that were not in the persisted `seen` map, plus local models newly pulled (first seen via the model tracker). On the first refresh every provider model is recorded with `baseline: true` and only local pulls are listed, with a "Watching N provider models" note; afterwards genuinely new ids appear.
+3. **Hardware-fitting HF picks** - top Hugging Face GGUF repos by downloads/likes created in the last 60 days, filtered to text-generation/vision-language repos. File size comes from the repo blob listing (preferred `Q4_K_M` sibling), falling back to a parameter-count estimate; picks are classified `fits_gpu` (<= 0.85 of VRAM) or `fits_cpu_offload` (<= 0.7 of VRAM + RAM) and each carries a Pull button that POSTs to `/api/models/pull` exactly like the dashboard's HF browser.
 
 ## Configuration
 
 | Env var | Default | Purpose |
 |---|---|---|
 | `ALPACA_WHATS_NEW_ENABLED` | `1` | Kill switch. `0` (or `false`/`no`/`off`) skips blueprint registration, hides the nav tab, and skips frontend fetch. |
-| `ALPACA_WHATS_NEW_CACHE_DIR` | `data/whats_new` | Where the cached snapshot JSON is written. |
-| `ALPACA_WHATS_NEW_VRAM_GB` | `24` | Override GPU VRAM budget for the HF fit check. |
-| `ALPACA_WHATS_NEW_RAM_GB` | `32` | Override system RAM budget for the HF fit check. |
+| `ALPACA_WHATS_NEW_CACHE_DIR` | `data/whats_new` | Where the cached snapshot JSON (including the provider `seen` map) is written. |
+| `ALPACA_WHATS_NEW_VRAM_GB` | proxy probe, else `8` | Override GPU VRAM budget for the HF fit check. The proxy `/admin/system` GPU total is used when unset. |
+| `ALPACA_WHATS_NEW_RAM_GB` | proxy probe, `/proc/meminfo`, else `32` | Override system RAM budget for the HF fit check. |
 
 ## Data flow
 
