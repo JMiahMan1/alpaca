@@ -333,6 +333,94 @@ def test_general_benchmarks_match_dashboard_rows_and_skip_partial_runs(monkeypat
     assert ornith_row["delta"] is None
 
 
+def test_general_delta_skips_empty_previous_runs(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data" / "llm_benchmarks"
+    models_dir = data_dir / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+
+    alpha = "alpha:q4_k_m"
+    beta = "beta:q4_k_m"
+    old_alpha = _general_result(alpha, "run-old", (10, 6, 10.0), (10, 6, 10.0), 60.0, "2026-11-01T10:00:00")
+    empty_alpha = _general_result(alpha, "run-empty-alpha", (0, 0, 0.0), (0, 0, 0.0), 0.0, "2026-11-10T10:00:00")
+    current_alpha = _general_result(
+        alpha, "run-current", (10, 9, 30.0), (10, 7, 50.0), 80.0, "2026-11-15T10:00:00"
+    )
+    empty_beta = _general_result(beta, "run-empty-beta", (0, 0, 0.0), (0, 0, 0.0), 0.0, "2026-11-10T11:00:00")
+    current_beta = _general_result(
+        beta, "run-current", (10, 8, 20.0), (10, 8, 20.0), 80.0, "2026-11-15T11:00:00"
+    )
+
+    old_run = _general_aggregate("2026-11-01T10:00:00", "run-old", [old_alpha])
+    empty_run = _general_aggregate("2026-11-10T11:00:00", "run-empty", [empty_alpha, empty_beta])
+    current_run = _general_aggregate("2026-11-15T11:00:00", "run-current", [current_alpha, current_beta])
+    (data_dir / "benchmarks_20261101_100000_proxy.json").write_text(json.dumps(old_run), encoding="utf-8")
+    (data_dir / "benchmarks_20261110_110000_proxy.json").write_text(json.dumps(empty_run), encoding="utf-8")
+    (data_dir / "benchmarks_20261115_110000_proxy.json").write_text(json.dumps(current_run), encoding="utf-8")
+
+    monkeypatch.setattr(benchmark, "RESULTS_DIR", data_dir)
+    monkeypatch.setattr(benchmark, "MODELS_DIR", models_dir)
+
+    section = whats_new._build_benchmarks_section()
+    suite = next(s for s in section["suites"] if s["type"] == "general")
+    rows = {row["model"]: row for row in suite["top_models"]}
+
+    # 60% success at 10 tok/s scores 48, 80% success at 40 tok/s scores 65.
+    # The empty middle run scores 0 and must not become the baseline.
+    assert rows[alpha]["delta"] == 17
+    # beta has no earlier run that actually ran tests, so its delta is unknown.
+    assert rows[beta]["delta"] is None
+
+
+def test_winners_fall_back_to_latest_run_that_ran_tests(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data" / "llm_benchmarks"
+    models_dir = data_dir / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+
+    gamma = "gamma:q4_k_m"
+    epsilon = "epsilon:q4_k_m"
+    zeta = "zeta:q4_k_m"
+    old_gamma = _general_result(gamma, "run-gamma-old", (10, 8, 0.0), (10, 8, 0.0), 82.0, "2026-11-15T10:00:00")
+    empty_gamma = _general_result(
+        gamma, "run-gamma-empty", (0, 0, 0.0), (0, 0, 0.0), 0.0, "2026-11-20T10:00:00"
+    )
+    old_epsilon = _general_result(
+        epsilon, "run-epsilon-old", (10, 9, 0.0), (10, 9, 0.0), 90.0, "2026-11-15T11:00:00"
+    )
+    empty_epsilon = _general_result(
+        epsilon, "run-epsilon-empty", (0, 0, 0.0), (0, 0, 0.0), 0.0, "2026-11-21T11:00:00"
+    )
+    empty_zeta = _general_result(
+        zeta, "run-zeta-empty", (0, 0, 0.0), (0, 0, 0.0), 0.0, "2026-11-22T12:00:00"
+    )
+
+    old_run = _general_aggregate("2026-11-15T11:00:00", "run-old", [old_gamma, old_epsilon])
+    empty_run = _general_aggregate("2026-11-22T12:00:00", "run-empty", [empty_gamma, empty_zeta])
+    (data_dir / "benchmarks_20261115_110000_proxy.json").write_text(json.dumps(old_run), encoding="utf-8")
+    (data_dir / "benchmarks_20261122_120000_proxy.json").write_text(json.dumps(empty_run), encoding="utf-8")
+    (models_dir / "general_epsilon_q4_k_m.json").write_text(
+        json.dumps(_general_per_model(epsilon, "2026-11-21T11:00:00", empty_epsilon)), encoding="utf-8"
+    )
+
+    monkeypatch.setattr(benchmark, "RESULTS_DIR", data_dir)
+    monkeypatch.setattr(benchmark, "MODELS_DIR", models_dir)
+
+    section = whats_new._build_benchmarks_section()
+    suite = next(s for s in section["suites"] if s["type"] == "general")
+    rows = {row["model"]: row for row in suite["top_models"]}
+
+    # Gamma's newest aggregate run was empty, so the older run with tests wins.
+    assert rows[gamma]["score"] == 64
+    assert rows[gamma]["run_date"] == "2026-11-15T10:00:00"
+    # Epsilon's newest per-model file was empty, so the aggregate run with
+    # tests wins instead of being shadowed by the authoritative per-model file.
+    assert rows[epsilon]["score"] == 72
+    assert rows[epsilon]["run_date"] == "2026-11-15T11:00:00"
+    # A model whose only run is empty is not a winner at all.
+    assert zeta not in rows
+
+
 def test_shared_llm_and_multistep_use_task_pass_rate(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     shared_dir = tmp_path / "data" / "shared_llm_benchmarks"

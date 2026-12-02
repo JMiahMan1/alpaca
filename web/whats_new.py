@@ -410,6 +410,16 @@ def _entry_is_complete(entry: dict[str, Any], data: dict[str, Any], suite_type: 
     return isinstance(tasks, list) and bool(tasks)
 
 
+def _record_ran_tests(record: dict[str, Any], suite_type: str) -> bool:
+    """True only when the recorded run actually executed tests.
+
+    A failed or empty run can still write a complete-looking row with an
+    ``overall_score`` of 0. Such a row must never supply a delta baseline or
+    count as a winner candidate.
+    """
+    return float(_row_for(record["entry"], suite_type)["tests"]) > 0
+
+
 def _load_records(directory: Path, pattern: str, per_model: bool) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     if not directory.exists():
@@ -481,6 +491,8 @@ def _collect_suite(
         existing = seen.get(key)
         if existing is None or _stamp_sort(str(record["stamp"])) >= _stamp_sort(str(existing["stamp"])):
             seen[key] = record
+        if not _record_ran_tests(record, suite_type):
+            continue
         current_latest = latest_aggregate.get(model)
         if current_latest is None or _stamp_sort(str(record["stamp"])) >= _stamp_sort(str(current_latest["stamp"])):
             latest_aggregate[model] = record
@@ -494,6 +506,8 @@ def _collect_suite(
         entry = record["entry"]
         data = record["data"]
         if not _entry_is_complete(entry, data, suite_type, per_model=True):
+            continue
+        if not _record_ran_tests(record, suite_type):
             continue
         model = str(record["model"])
         current = latest_per_model.get(model)
@@ -510,6 +524,12 @@ def _record_score(record: dict[str, Any], suite_type: str) -> int:
 
 
 def _previous_score(model: str, record: dict[str, Any], history: dict[str, list[dict[str, Any]]], suite_type: str) -> int | None:
+    """Score from the latest earlier run for this model that actually ran tests.
+
+    Empty or failed runs (``tests == 0``) score 0 and would fake a large gain,
+    so they are skipped rather than used as a baseline. No such earlier run
+    means the delta is unknown.
+    """
     runs = history.get(model) or []
     if not runs:
         return None
@@ -519,16 +539,14 @@ def _previous_score(model: str, record: dict[str, Any], history: dict[str, list[
             index = position
             break
     if index is not None:
-        if index == 0:
-            return None
-        previous = runs[index - 1]
+        earlier = runs[:index]
     else:
         current_stamp = _stamp_sort(str(record["stamp"]))
         earlier = [candidate for candidate in runs if _stamp_sort(str(candidate["stamp"])) < current_stamp]
-        if not earlier:
-            return None
-        previous = earlier[-1]
-    return _record_score(previous, suite_type)
+    earlier = [candidate for candidate in earlier if _record_ran_tests(candidate, suite_type)]
+    if not earlier:
+        return None
+    return _record_score(earlier[-1], suite_type)
 
 
 def _build_benchmarks_section() -> dict[str, Any]:
