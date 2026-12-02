@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import threading
@@ -226,75 +227,232 @@ def _load_json(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _entry_score(entry: dict[str, Any]) -> float | None:
-    """Overall score from ``overall_score``; suites without one report None."""
-    value = entry.get("overall_score")
-    if value is None:
-        return None
+GENERAL_CATEGORIES = (
+    "coding",
+    "reasoning",
+    "instruction",
+    "creative",
+    "home_automation",
+    "gamedev",
+    "appdev",
+    "linux_admin",
+    "webdev",
+    "database",
+    "cpp",
+    "java",
+    "debugging",
+    "logic",
+    "retrogames",
+    "mobilegames",
+    "threedprint",
+    "languages",
+    "tvdev",
+    "uiux",
+    "office",
+    "life",
+    "biblical",
+    "metacog",
+)
+
+SUITE_LABELS = {
+    "general": "general benchmark",
+    "shared_llm": "SharedLLM benchmark",
+    "multistep": "multi-step benchmark",
+}
+
+INCOMPLETE_MODE_TOKENS = ("quick", "partial", "test", "smoke")
+
+
+def _as_float(value: Any, default: float = 0.0) -> float:
     try:
-        return float(value)
-    except Exception:
-        return None
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
 
 
-def _entry_pass_rate(entry: dict[str, Any]) -> float | None:
-    """Derive a pass percentage; None when nothing reliable is present."""
-    pass_rates = entry.get("pass_rates")
-    if isinstance(pass_rates, dict) and pass_rates:
-        rates: list[float] = []
-        for item in pass_rates.values():
-            if not isinstance(item, dict):
-                continue
-            rate = item.get("pass_rate")
-            if rate is None:
-                continue
-            try:
-                rates.append(float(rate))
-            except Exception:
-                continue
-        if rates:
-            return round(100.0 * sum(rates) / len(rates), 1)
-    tests_run = 0
-    tests_passed = 0
-    for key, value in entry.items():
-        if not key.startswith("category_") or not isinstance(value, dict):
+def _js_round(value: float) -> int:
+    """Match JavaScript's Math.round for the non-negative scores used here."""
+    return math.floor(value + 0.5)
+
+
+def _general_row(entry: dict[str, Any]) -> dict[str, Any]:
+    """Port of dashboard.js ``computeGeneralRow``.
+
+    The dashboard leaderboard does not read ``overall_score``. It recomputes a
+    row from the category test counts and per-category token rates, so the What's
+    New card uses the same inputs rather than a second scoring scheme.
+    """
+    passed = 0.0
+    run = 0.0
+    tps_sum = 0.0
+    tps_count = 0
+    ttft_sum = 0.0
+    ttft_count = 0
+    token_sum = 0.0
+    token_count = 0
+    for category in GENERAL_CATEGORIES:
+        block = entry.get(f"category_{category}")
+        if not isinstance(block, dict):
             continue
-        try:
-            tests_run += int(value.get("tests_run") or 0)
-            tests_passed += int(value.get("tests_passed") or 0)
-        except Exception:
-            continue
-    if tests_run > 0:
-        return round(100.0 * tests_passed / tests_run, 1)
+        passed += _as_float(block.get("tests_passed"))
+        run += _as_float(block.get("tests_run"))
+        tps = _as_float(block.get("avg_tokens_per_sec"))
+        if tps > 0:
+            tps_sum += tps
+            tps_count += 1
+        ttft = _as_float(block.get("avg_ttft_ms"))
+        if ttft > 0:
+            ttft_sum += ttft
+            ttft_count += 1
+        tokens = _as_float(block.get("avg_tokens_generated"))
+        if tokens > 0:
+            token_sum += tokens
+            token_count += 1
+    success = (passed / run) * 100 if run > 0 else 0.0
+    tps = tps_sum / tps_count if tps_count > 0 else 0.0
+    ttft = ttft_sum / ttft_count if ttft_count > 0 else 0.0
+    tokens = token_sum / token_count if token_count > 0 else 0.0
+    score = _js_round((success * 0.8) + (min(100.0, tps / 10) * 0.2))
+    return {
+        "model": str(entry.get("model") or ""),
+        "score": score,
+        "success": success,
+        "tps": tps,
+        "ttft": ttft,
+        "tokens": tokens,
+        "tests": run,
+    }
+
+
+def _shared_row(entry: dict[str, Any]) -> dict[str, Any]:
+    """Port of dashboard.js ``computeSharedRow`` for SharedLLM and multistep."""
     tasks = entry.get("tasks")
-    if isinstance(tasks, list) and tasks:
-        passed = sum(1 for task in tasks if isinstance(task, dict) and task.get("success"))
-        return round(100.0 * passed / len(tasks), 1)
-    return None
+    if not isinstance(tasks, list):
+        tasks = []
+    passed = 0
+    latency_sum = 0.0
+    latency_count = 0
+    token_sum = 0.0
+    token_count = 0
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        if task.get("success"):
+            passed += 1
+        latency = task.get("latency")
+        if isinstance(latency, (int, float)) and not isinstance(latency, bool):
+            latency_sum += float(latency)
+            latency_count += 1
+        tokens = _as_float(task.get("tokens_generated"))
+        if tokens > 0:
+            token_sum += tokens
+            token_count += 1
+    success = (passed / len(tasks)) * 100 if tasks else 0.0
+    return {
+        "model": str(entry.get("model") or ""),
+        "score": _js_round(success),
+        "success": success,
+        "latency": latency_sum / latency_count if latency_count > 0 else 0.0,
+        "tokens": token_sum / token_count if token_count > 0 else 0.0,
+        "tests": len(tasks),
+    }
 
 
-def _entry_tokens_per_sec(entry: dict[str, Any]) -> float | None:
-    metrics = entry.get("performance_metrics")
-    if isinstance(metrics, dict):
-        avg_tps = metrics.get("avg_tps")
-        if avg_tps is None:
-            return None
-        try:
-            return float(avg_tps)
-        except Exception:
-            return None
-    return None
+def _row_for(entry: dict[str, Any], suite_type: str) -> dict[str, Any]:
+    return _shared_row(entry) if suite_type in ("shared_llm", "multistep") else _general_row(entry)
 
 
-def _rank_key(entry: dict[str, Any]) -> tuple[float, float]:
-    return (_entry_score(entry) or -1.0, _entry_pass_rate(entry) or -1.0)
+def _mode_is_incomplete(data: dict[str, Any], entry: dict[str, Any]) -> bool:
+    for value in (data.get("benchmark_mode"), entry.get("benchmark_mode")):
+        mode = str(value or "").strip().lower()
+        if mode and any(token in mode for token in INCOMPLETE_MODE_TOKENS):
+            return True
+    return False
 
 
-def _collect_runs(aggregate_dir: Path, per_model_dir: Path, suite_type: str) -> dict[str, list[dict[str, Any]]]:
-    """Return model id -> run entries (oldest first) for one suite.
+def _provenance_limits(data: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
+    provenance = entry.get("provenance")
+    if not isinstance(provenance, dict):
+        provenance = data.get("provenance")
+    if not isinstance(provenance, dict):
+        return {}
+    limits = provenance.get("limits")
+    return limits if isinstance(limits, dict) else {}
 
-    Reads run snapshots plus per-model files and dedupes by (model, run_id),
-    keeping the entry with the newest timestamp.
+
+def _has_subset_limits(data: dict[str, Any], entry: dict[str, Any]) -> bool:
+    limits = _provenance_limits(data, entry)
+    groups = limits.get("groups")
+    if isinstance(groups, list) and any(
+        any(token in str(group).lower() for token in INCOMPLETE_MODE_TOKENS) for group in groups
+    ):
+        return True
+    test_ids = limits.get("test_ids")
+    return isinstance(test_ids, list) and bool(test_ids)
+
+
+def _entry_is_complete(entry: dict[str, Any], data: dict[str, Any], suite_type: str, per_model: bool) -> bool:
+    """Reject quick, partial, and smoke runs before they can become winners.
+
+    General runs also need the overall score that only a finished run writes.
+    Per-model files merge later partial runs into an earlier complete result and
+    are the dashboard's authoritative source, so their subset provenance does
+    not make the stored result partial.
+    """
+    if _mode_is_incomplete(data, entry):
+        return False
+    if suite_type == "general":
+        if not per_model and _has_subset_limits(data, entry):
+            return False
+        return entry.get("overall_score") is not None
+    tasks = entry.get("tasks")
+    return isinstance(tasks, list) and bool(tasks)
+
+
+def _load_records(directory: Path, pattern: str, per_model: bool) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    if not directory.exists():
+        return records
+    for path in sorted(p for p in directory.glob(pattern) if p.is_file()):
+        data = _load_json(path)
+        if not data:
+            continue
+        file_stamp = str(data.get("generated_at") or "")
+        results = data.get("results")
+        if isinstance(results, list):
+            entries = [entry for entry in results if isinstance(entry, dict)]
+        elif data.get("model"):
+            entries = [data]
+        else:
+            entries = []
+        for entry in entries:
+            model = str(entry.get("model") or data.get("model") or "")
+            if not model:
+                continue
+            stamp = str(entry.get("timestamp") or file_stamp)
+            run_id = str(entry.get("run_id") or data.get("run_id") or stamp)
+            records.append(
+                {
+                    "entry": entry,
+                    "data": data,
+                    "model": model,
+                    "stamp": stamp,
+                    "run_id": run_id,
+                    "per_model": per_model or bool(data.get("per_model")),
+                }
+            )
+    return records
+
+
+def _collect_suite(
+    aggregate_dir: Path, per_model_dir: Path, suite_type: str
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Return authoritative records and complete-run history for one suite.
+
+    This mirrors the dashboard history merge: run snapshots supply the newest
+    complete result for each model, while a per-model file is authoritative even
+    when a newer run snapshot exists. Incomplete runs never enter either map.
     """
     aggregate_globs = {
         "general": "benchmarks_*.json",
@@ -307,46 +465,74 @@ def _collect_runs(aggregate_dir: Path, per_model_dir: Path, suite_type: str) -> 
         "multistep": "multistep_*.json",
     }[suite_type]
 
-    files: list[Path] = []
-    if aggregate_dir.exists():
-        files.extend(sorted(p for p in aggregate_dir.glob(aggregate_globs) if p.is_file()))
-    if per_model_dir.exists():
-        files.extend(sorted(p for p in per_model_dir.glob(per_model_globs) if p.is_file()))
+    aggregates = _load_records(aggregate_dir, aggregate_globs, per_model=False)
+    per_models = _load_records(per_model_dir, per_model_globs, per_model=True)
 
-    keyed: dict[tuple[str, str], dict[str, Any]] = {}
-    for path in files:
-        data = _load_json(path)
-        if not data:
+    latest_aggregate: dict[str, dict[str, Any]] = {}
+    history: dict[str, list[dict[str, Any]]] = {}
+    seen: dict[tuple[str, str], dict[str, Any]] = {}
+    for record in aggregates:
+        entry = record["entry"]
+        data = record["data"]
+        if not _entry_is_complete(entry, data, suite_type, per_model=False):
             continue
-        file_generated_at = str(data.get("generated_at") or "")
-        entries: list[dict[str, Any]] = []
-        results = data.get("results")
-        if isinstance(results, list):
-            entries = [r for r in results if isinstance(r, dict) and r.get("model")]
-        elif data.get("model"):
-            entries = [data]
-        for entry in entries:
-            model = str(entry.get("model") or "")
-            if not model:
-                continue
-            stamp = str(entry.get("timestamp") or file_generated_at)
-            run_key = str(entry.get("run_id") or stamp)
-            dedupe_key = (model, run_key)
-            existing = keyed.get(dedupe_key)
-            if existing is not None and _stamp_sort(str(existing.get("_stamp") or "")) > _stamp_sort(stamp):
-                continue
-            keyed[dedupe_key] = {**entry, "_stamp": stamp}
+        model = str(record["model"])
+        key = (model, str(record["run_id"]))
+        existing = seen.get(key)
+        if existing is None or _stamp_sort(str(record["stamp"])) >= _stamp_sort(str(existing["stamp"])):
+            seen[key] = record
+        current_latest = latest_aggregate.get(model)
+        if current_latest is None or _stamp_sort(str(record["stamp"])) >= _stamp_sort(str(current_latest["stamp"])):
+            latest_aggregate[model] = record
+    for record in seen.values():
+        history.setdefault(str(record["model"]), []).append(record)
+    for model in history:
+        history[model].sort(key=lambda item: _stamp_sort(str(item["stamp"])))
 
-    runs: dict[str, list[dict[str, Any]]] = {}
-    for (model, _run_key), entry in keyed.items():
-        runs.setdefault(model, []).append(entry)
-    for model in runs:
-        runs[model].sort(key=lambda e: _stamp_sort(str(e.get("_stamp") or "")))
-    return runs
+    latest_per_model: dict[str, dict[str, Any]] = {}
+    for record in per_models:
+        entry = record["entry"]
+        data = record["data"]
+        if not _entry_is_complete(entry, data, suite_type, per_model=True):
+            continue
+        model = str(record["model"])
+        current = latest_per_model.get(model)
+        if current is None or _stamp_sort(str(record["stamp"])) >= _stamp_sort(str(current["stamp"])):
+            latest_per_model[model] = record
+
+    latest = dict(latest_aggregate)
+    latest.update(latest_per_model)
+    return latest, history
+
+
+def _record_score(record: dict[str, Any], suite_type: str) -> int:
+    return int(_row_for(record["entry"], suite_type)["score"])
+
+
+def _previous_score(model: str, record: dict[str, Any], history: dict[str, list[dict[str, Any]]], suite_type: str) -> int | None:
+    runs = history.get(model) or []
+    if not runs:
+        return None
+    index = None
+    for position, candidate in enumerate(runs):
+        if candidate["run_id"] == record["run_id"]:
+            index = position
+            break
+    if index is not None:
+        if index == 0:
+            return None
+        previous = runs[index - 1]
+    else:
+        current_stamp = _stamp_sort(str(record["stamp"]))
+        earlier = [candidate for candidate in runs if _stamp_sort(str(candidate["stamp"])) < current_stamp]
+        if not earlier:
+            return None
+        previous = earlier[-1]
+    return _record_score(previous, suite_type)
 
 
 def _build_benchmarks_section() -> dict[str, Any]:
-    """Latest run per suite plus top models and score deltas."""
+    """Latest complete run per suite, ranked with the dashboard's row helpers."""
     try:
         benchmark, shared_llm_benchmark, multistep_benchmark = _benchmark_instances()
         specs = (
@@ -358,44 +544,57 @@ def _build_benchmarks_section() -> dict[str, Any]:
         return {"generated_at": _now_iso(), "suites": [], "error": f"benchmarks: {exc}"}
 
     suites_out: list[dict[str, Any]] = []
+    errors: list[str] = []
     for suite_type, aggregate_dir, per_model_dir in specs:
-        runs = _collect_runs(aggregate_dir, per_model_dir, suite_type)
-        if not runs:
-            suites_out.append({"type": suite_type, "run_date": None, "top_models": []})
-            continue
-        ranked = sorted(runs, key=lambda m: _rank_key(runs[m][-1]), reverse=True)[:BENCH_TOP_MODELS]
-        top: list[dict[str, Any]] = []
-        newest_stamp = ""
-        for model in ranked:
-            history = runs[model]
-            latest = history[-1]
-            latest_score = _entry_score(latest)
-            previous_score = _entry_score(history[-2]) if len(history) > 1 else None
-            delta: float | None = None
-            if latest_score is not None and previous_score is not None:
-                delta = round(latest_score - previous_score, 3)
-            stamp = str(latest.get("_stamp") or "")
-            if _stamp_sort(stamp) > _stamp_sort(newest_stamp):
-                newest_stamp = stamp
-            top.append(
+        label = SUITE_LABELS[suite_type]
+        try:
+            latest, history = _collect_suite(aggregate_dir, per_model_dir, suite_type)
+            if not latest:
+                reason = f"No complete {label} runs found."
+                suites_out.append({"type": suite_type, "run_date": None, "top_models": [], "error": reason})
+                errors.append(f"{suite_type}: {reason}")
+                continue
+            models: list[dict[str, Any]] = []
+            newest_stamp = ""
+            for model, record in latest.items():
+                row = _row_for(record["entry"], suite_type)
+                score = int(row["score"])
+                previous = _previous_score(model, record, history, suite_type)
+                delta = round(score - previous, 3) if previous is not None else None
+                stamp = str(record["stamp"] or "")
+                if _stamp_sort(stamp) > _stamp_sort(newest_stamp):
+                    newest_stamp = stamp
+                tokens = None
+                if suite_type == "general" and float(row["tps"]) > 0:
+                    tokens = round(float(row["tps"]), 3)
+                models.append(
+                    {
+                        "model": model,
+                        "score": score,
+                        "pass_rate": round(float(row["success"]), 1),
+                        "tokens_per_sec": tokens,
+                        "delta": delta,
+                        "run_date": stamp or None,
+                    }
+                )
+            models.sort(key=lambda item: (-int(item["score"]), -(float(item["pass_rate"] or 0.0)), str(item["model"])))
+            suites_out.append(
                 {
-                    "model": model,
-                    "score": latest_score,
-                    "letter": str(latest.get("overall_letter") or "") or None,
-                    "pass_rate": _entry_pass_rate(latest),
-                    "tokens_per_sec": _entry_tokens_per_sec(latest),
-                    "delta": delta,
-                    "run_date": stamp or None,
+                    "type": suite_type,
+                    "run_date": newest_stamp or None,
+                    "top_models": models[:BENCH_TOP_MODELS],
+                    "error": None,
                 }
             )
-        suites_out.append(
-            {
-                "type": suite_type,
-                "run_date": newest_stamp or None,
-                "top_models": top,
-            }
-        )
-    return {"generated_at": _now_iso(), "suites": suites_out, "error": None}
+        except Exception as exc:
+            reason = f"{label}: {exc}"
+            suites_out.append({"type": suite_type, "run_date": None, "top_models": [], "error": reason})
+            errors.append(f"{suite_type}: {reason}")
+    return {
+        "generated_at": _now_iso(),
+        "suites": suites_out,
+        "error": "; ".join(errors) if errors else None,
+    }
 
 
 # ---------------------------------------------------------------------------

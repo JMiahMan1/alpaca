@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -18,7 +20,7 @@ import pytest
 from flask import Flask
 
 from web import whats_new
-from web.app import app, benchmark
+from web.app import app, benchmark, multistep_benchmark, shared_llm_benchmark
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -153,110 +155,270 @@ def test_parse_iso_timestamp_handles_z_suffix_and_naive_stamps():
 # ---------------------------------------------------------------------------
 
 
-def _bench_result(
+def _category(tests_run: int, tests_passed: int, tps: float = 0.0) -> dict:
+    return {
+        "tests_run": tests_run,
+        "tests_passed": tests_passed,
+        "score": 80,
+        "letter": "B",
+        "stars": 4,
+        "avg_tokens_per_sec": tps,
+        "avg_ttft_ms": 120.0,
+        "avg_tokens_generated": 200.0,
+        "tests": [],
+    }
+
+
+def _general_result(
     model: str,
-    timestamp: str,
     run_id: str,
-    overall_score: float,
-    coding: tuple[int, int],
-    reasoning: tuple[int, int],
-    avg_tps: float,
+    coding: tuple[int, int, float],
+    reasoning: tuple[int, int, float],
+    overall_score: float | None,
+    timestamp: str,
+    test_ids: list[str] | None = None,
 ) -> dict:
     return {
         "model": model,
         "timestamp": timestamp,
         "run_id": run_id,
-        "provenance": {"source": "proxy"},
+        "provenance": {"source": "proxy", "limits": {"groups": [], "test_ids": test_ids or []}},
         "overall_score": overall_score,
-        "overall_letter": "A" if overall_score >= 90 else "B",
+        "overall_letter": "A" if (overall_score or 0) >= 90 else "B",
         "group_scores": {},
-        "category_coding": {
-            "tests_run": coding[0],
-            "tests_passed": coding[1],
-            "score": 90,
-            "letter": "A",
-            "stars": 5,
-            "tests": [],
-        },
-        "category_reasoning": {
-            "tests_run": reasoning[0],
-            "tests_passed": reasoning[1],
-            "score": 90,
-            "letter": "A",
-            "stars": 5,
-            "tests": [],
-        },
-        "performance_metrics": {
-            "avg_tps": avg_tps,
-            "avg_ttft_ms": 120.0,
-            "peak_vram_mb": 6500,
-            "vram_total_mb": 8188,
-            "last_run": timestamp,
-        },
+        "category_coding": _category(coding[0], coding[1], coding[2]),
+        "category_reasoning": _category(reasoning[0], reasoning[1], reasoning[2]),
+        "performance_metrics": {"avg_tps": 0.0, "avg_ttft_ms": 120.0, "last_run": timestamp},
     }
 
 
-def _bench_aggregate(generated_at: str, run_id: str, results: list[dict]) -> dict:
+def _general_aggregate(generated_at: str, run_id: str, results: list[dict], mode: str = "all") -> dict:
     return {
-        "benchmark_version": 2,
+        "benchmark_version": "3.0.0",
         "generated_at": generated_at,
-        "benchmark_type": "general",
-        "benchmark_mode": "proxy",
+        "benchmark_type": "proxy",
+        "benchmark_mode": mode,
         "models_tested": len(results),
         "run_id": run_id,
-        "provenance": {"source": "proxy"},
+        "provenance": {"source": "alpaca", "limits": {"mode": mode, "groups": [], "test_ids": []}},
         "results": results,
     }
 
 
-def test_benchmarks_section_uses_overall_score_and_previous_run_delta(monkeypatch, tmp_path):
+def _general_per_model(model: str, generated_at: str, entry: dict) -> dict:
+    return {
+        "benchmark_version": "3.0.0",
+        "generated_at": generated_at,
+        "benchmark_type": "proxy",
+        "benchmark_mode": "all",
+        "models_tested": 1,
+        "per_model": True,
+        "model": model,
+        "run_id": entry.get("run_id"),
+        "provenance": entry.get("provenance"),
+        "results": [entry],
+        "last_updated": generated_at,
+        "first_generated_at": "2026-10-01T08:00:00",
+    }
+
+
+def _tasks(*rows: tuple[bool, float, int]) -> list[dict]:
+    return [
+        {"success": success, "latency": latency, "tokens_generated": tokens}
+        for success, latency, tokens in rows
+    ]
+
+
+def _suite_run(generated_at: str, run_id: str, models: list[dict]) -> dict:
+    return {
+        "benchmark_version": "SharedLLM-v3",
+        "generated_at": generated_at,
+        "benchmark_type": "proxy",
+        "models_tested": len(models),
+        "run_id": run_id,
+        "results": models,
+    }
+
+
+def _dashboard_rows(kind: str, entries: list[dict]) -> list[dict]:
+    """Run the shipped dashboard row helpers so scores cannot drift."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js required to compare against the dashboard helpers")
+    js = (ROOT / "web" / "static" / "js" / "dashboard.js").read_text(encoding="utf-8")
+    start = js.index("    function computeGeneralRow(m) {")
+    end = js.index("    function bindLeaderboardSorts(")
+    helpers = js[start:end]
+    script = (
+        "const input = JSON.parse(process.argv[1]);\n"
+        + helpers
+        + "\nconst row = input.kind === 'general' ? computeGeneralRow : computeSharedRow;"
+        + "\nprocess.stdout.write(JSON.stringify(input.entries.map(row)));"
+    )
+    result = subprocess.run(
+        [node, "-e", script, json.dumps({"kind": kind, "entries": entries})],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    rows = json.loads(result.stdout)
+    assert isinstance(rows, list)
+    return rows
+
+
+def test_general_benchmarks_match_dashboard_rows_and_skip_partial_runs(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     data_dir = tmp_path / "data" / "llm_benchmarks"
-    data_dir.mkdir(parents=True, exist_ok=True)
     models_dir = data_dir / "models"
-    models_dir.mkdir(exist_ok=True)
+    models_dir.mkdir(parents=True, exist_ok=True)
 
     qwen = "qwen3.6-35b-a3b:q4_k_m"
-    run_one = _bench_aggregate(
-        "2026-11-01T12:00:00",
-        "run-20261101",
+    kat = "kat-coder:q4_k_m"
+    ornith = "ornith:35b-q4_K_M"
+    old_qwen = _general_result(qwen, "run-old", (10, 6, 10.0), (10, 6, 10.0), 60.0, "2026-11-01T11:58:00")
+    old_kat = _general_result(kat, "run-old", (10, 5, 0.0), (10, 5, 0.0), 50.0, "2026-11-01T11:59:00")
+    current_qwen = _general_result(qwen, "run-current", (10, 9, 30.0), (10, 7, 50.0), 80.0, "2026-11-15T12:58:00")
+    current_kat = _general_result(kat, "run-current", (10, 9, 20.0), (10, 9, 20.0), 90.0, "2026-11-15T12:59:00")
+    current_ornith = _general_result(ornith, "run-current", (10, 8, 0.0), (10, 9, 0.0), 82.0, "2026-11-15T13:00:00")
+
+    old_run = _general_aggregate("2026-11-01T12:00:00", "run-old", [old_qwen, old_kat])
+    current_run = _general_aggregate("2026-11-15T13:01:00", "run-current", [current_qwen, current_kat])
+    # A newer quick run has perfect partial scores. The dashboard does not let it
+    # replace the per-model result, and the leaderboard must not show it either.
+    quick_run = _general_aggregate(
+        "2026-11-20T09:00:00",
+        "run-quick",
         [
-            _bench_result(qwen, "2026-11-01T11:58:00", "run-20261101", 80.0, (4, 4), (6, 4), 30.0),
-            _bench_result("llama3.1:8b", "2026-11-01T11:59:00", "run-20261101", 70.0, (4, 3), (6, 4), 20.0),
+            _general_result(qwen, "run-quick", (1, 1, 0.0), (0, 0, 0.0), 100.0, "2026-11-20T08:59:00", ["logic_knights"]),
+            _general_result("quick-only:7b", "run-quick", (1, 1, 0.0), (0, 0, 0.0), 100.0, "2026-11-20T09:00:00", ["logic_knights"]),
         ],
+        mode="quick",
     )
-    run_two = _bench_aggregate(
-        "2026-11-15T13:00:00",
-        "run-20261115",
-        [
-            _bench_result(qwen, "2026-11-15T12:58:00", "run-20261115", 90.0, (4, 4), (6, 5), 25.0),
-            _bench_result("llama3.1:8b", "2026-11-15T12:59:00", "run-20261115", 75.0, (4, 4), (6, 4), 22.0),
-        ],
+    partial = _general_result("test-model", "run-partial", (1, 1, 0.0), (0, 0, 0.0), None, "2026-11-20T10:00:00", ["bash_csv_sums"])
+    (data_dir / "benchmarks_20261101_120000_proxy.json").write_text(json.dumps(old_run), encoding="utf-8")
+    (data_dir / "benchmarks_20261115_130100_proxy.json").write_text(json.dumps(current_run), encoding="utf-8")
+    (data_dir / "benchmarks_20261120_090000_proxy.json").write_text(json.dumps(quick_run), encoding="utf-8")
+    (models_dir / "general_qwen3_6_35b_a3b_q4_k_m.json").write_text(
+        json.dumps(_general_per_model(qwen, "2026-11-15T12:58:00", current_qwen)), encoding="utf-8"
     )
-    (data_dir / "benchmarks_20261101_120000_direct.json").write_text(json.dumps(run_one), encoding="utf-8")
-    (data_dir / "benchmarks_20261115_130000_direct.json").write_text(json.dumps(run_two), encoding="utf-8")
-    # Same newest run duplicated in the per-model file: must dedupe by run_id.
-    (models_dir / "general_qwen3_6_35b_a3b_q4_k_m.json").write_text(json.dumps(run_two["results"][0]), encoding="utf-8")
+    (models_dir / "general_ornith_35b_q4_k_m.json").write_text(
+        json.dumps(_general_per_model(ornith, "2026-11-15T13:00:00", current_ornith)), encoding="utf-8"
+    )
+    (models_dir / "general_test_model.json").write_text(
+        json.dumps(_general_per_model("test-model", "2026-11-20T10:00:00", partial)), encoding="utf-8"
+    )
 
     monkeypatch.setattr(benchmark, "RESULTS_DIR", data_dir)
     monkeypatch.setattr(benchmark, "MODELS_DIR", models_dir)
 
     section = whats_new._build_benchmarks_section()
-    assert section["error"] is None
-    general = [s for s in section["suites"] if s["type"] == "general"]
-    assert len(general) == 1
-    suite = general[0]
-    assert suite["run_date"] == "2026-11-15T12:59:00"
+    suite = next(s for s in section["suites"] if s["type"] == "general")
     top = suite["top_models"]
-    assert len(top) == 2
-    assert top[0]["model"] == qwen
-    assert top[0]["score"] == 90.0
-    assert top[0]["letter"] == "A"
-    assert top[0]["delta"] == pytest.approx(10.0)
-    # Derived from category tests_passed/tests_run: (4 + 5) / (4 + 6) * 100.
-    assert top[0]["pass_rate"] == pytest.approx(90.0)
-    assert top[0]["tokens_per_sec"] == 25.0
-    assert top[1]["delta"] == pytest.approx(5.0)
+    assert [row["model"] for row in top] == [kat, ornith, qwen]
+    assert "quick-only:7b" not in [row["model"] for row in top]
+    assert "test-model" not in [row["model"] for row in top]
+
+    expected = _dashboard_rows("general", [current_kat, current_ornith, current_qwen])
+    expected.sort(key=lambda row: (-row["score"], -row["success"], row["model"]))
+    assert [(row["model"], row["score"]) for row in top] == [(row["model"], row["score"]) for row in expected]
+    by_model = {row["model"]: row for row in expected}
+    for row in top:
+        assert row["pass_rate"] == pytest.approx(by_model[row["model"]]["success"], abs=0.1)
+    qwen_row = next(row for row in top if row["model"] == qwen)
+    assert qwen_row["tokens_per_sec"] == pytest.approx(by_model[qwen]["tps"])
+    assert qwen_row["delta"] == pytest.approx(by_model[qwen]["score"] - 48)
+    ornith_row = next(row for row in top if row["model"] == ornith)
+    assert ornith_row["tokens_per_sec"] is None
+    assert ornith_row["delta"] is None
+
+
+def test_shared_llm_and_multistep_use_task_pass_rate(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    shared_dir = tmp_path / "data" / "shared_llm_benchmarks"
+    shared_models = shared_dir / "models"
+    shared_models.mkdir(parents=True, exist_ok=True)
+    multistep_dir = tmp_path / "data" / "multistep_benchmarks"
+    multistep_models = multistep_dir / "models"
+    multistep_models.mkdir(parents=True, exist_ok=True)
+
+    old_raven = {"model": "raven-a", "timestamp": "2026-11-01T10:00:00", "run_id": "shared-old", "tasks": _tasks((True, 100.0, 10), (False, 200.0, 0))}
+    current_raven = {"model": "raven-a", "timestamp": "2026-11-15T10:00:00", "run_id": "shared-current", "tasks": _tasks((True, 100.0, 10), (False, 200.0, 0), (True, 300.0, 20))}
+    aggregate_current_raven = {"model": "raven-a", "timestamp": "2026-11-15T10:00:00", "run_id": "shared-current", "tasks": _tasks((True, 100.0, 10), (False, 200.0, 0))}
+    (shared_dir / "shared_llm_benchmarks_20261101_100000_proxy.json").write_text(
+        json.dumps(_suite_run("2026-11-01T10:00:00", "shared-old", [old_raven])), encoding="utf-8"
+    )
+    (shared_dir / "shared_llm_benchmarks_20261115_100000_proxy.json").write_text(
+        json.dumps(_suite_run("2026-11-15T10:00:00", "shared-current", [aggregate_current_raven])), encoding="utf-8"
+    )
+    (shared_models / "shared_raven_a.json").write_text(
+        json.dumps(
+            {
+                "benchmark_version": "SharedLLM-v3",
+                "generated_at": "2026-11-15T10:00:00",
+                "benchmark_type": "proxy",
+                "models_tested": 1,
+                "per_model": True,
+                "model": "raven-a",
+                "run_id": "shared-current",
+                "provenance": {"source": "alpaca"},
+                "results": [current_raven],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    old_agent = {"model": "agent-a", "timestamp": "2026-11-01T11:00:00", "run_id": "step-old", "tasks": _tasks((True, 100.0, 10), (False, 100.0, 0), (True, 100.0, 10), (False, 100.0, 0))}
+    current_agent = {"model": "agent-a", "timestamp": "2026-11-15T11:00:00", "run_id": "step-current", "tasks": _tasks((True, 100.0, 10), (True, 100.0, 0), (True, 100.0, 10), (False, 100.0, 0))}
+    (multistep_dir / "multistep_benchmarks_20261101_110000_proxy.json").write_text(
+        json.dumps(_suite_run("2026-11-01T11:00:00", "step-old", [old_agent])), encoding="utf-8"
+    )
+    (multistep_dir / "multistep_benchmarks_20261115_110000_proxy.json").write_text(
+        json.dumps(_suite_run("2026-11-15T11:00:00", "step-current", [current_agent])), encoding="utf-8"
+    )
+
+    monkeypatch.setattr(shared_llm_benchmark, "RESULTS_DIR", shared_dir)
+    monkeypatch.setattr(shared_llm_benchmark, "MODELS_DIR", shared_models)
+    monkeypatch.setattr(multistep_benchmark, "RESULTS_DIR", multistep_dir)
+    monkeypatch.setattr(multistep_benchmark, "MODELS_DIR", multistep_models)
+
+    section = whats_new._build_benchmarks_section()
+    shared = next(s for s in section["suites"] if s["type"] == "shared_llm")
+    shared_top = shared["top_models"][0]
+    shared_expected = _dashboard_rows("shared", [current_raven])[0]
+    assert shared_top["model"] == "raven-a"
+    assert shared_top["score"] == shared_expected["score"] == 67
+    assert shared_top["pass_rate"] == pytest.approx(66.7)
+    assert shared_top["tokens_per_sec"] is None
+    assert shared_top["delta"] == pytest.approx(17)
+
+    multistep = next(s for s in section["suites"] if s["type"] == "multistep")
+    step_top = multistep["top_models"][0]
+    step_expected = _dashboard_rows("shared", [current_agent])[0]
+    assert step_top["model"] == "agent-a"
+    assert step_top["score"] == step_expected["score"] == 75
+    assert step_top["pass_rate"] == pytest.approx(75.0)
+    assert step_top["delta"] == pytest.approx(25)
+
+
+def test_benchmarks_section_reports_unavailable_suites(monkeypatch, tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setattr(benchmark, "RESULTS_DIR", empty)
+    monkeypatch.setattr(benchmark, "MODELS_DIR", empty)
+    monkeypatch.setattr(shared_llm_benchmark, "RESULTS_DIR", empty)
+    monkeypatch.setattr(shared_llm_benchmark, "MODELS_DIR", empty)
+    monkeypatch.setattr(multistep_benchmark, "RESULTS_DIR", empty)
+    monkeypatch.setattr(multistep_benchmark, "MODELS_DIR", empty)
+
+    section = whats_new._build_benchmarks_section()
+    assert section["error"]
+    for suite in section["suites"]:
+        assert suite["top_models"] == []
+        assert suite["error"]
+        assert suite["error"].startswith("No complete ")
+    general = next(s for s in section["suites"] if s["type"] == "general")
+    assert general["error"] == "No complete general benchmark runs found."
 
 
 # ---------------------------------------------------------------------------
