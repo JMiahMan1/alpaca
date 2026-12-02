@@ -1,0 +1,44 @@
+# Training-only compose file. Separate from docker-compose.yml on purpose:
+# the training dependencies must not bloat an existing image, and this project
+# is never started by `docker compose up`.
+#
+#   docker compose -f docker-compose.wakeword.yml run --rm wakeword positives --dry-run
+#   docker compose -f docker-compose.wakeword.yml run --rm wakeword train
+#
+# The data dir defaults to ./data/wakeword (gitignored) and must stay outside
+# any tracked path. The audio-server publishes 8082 on the host, so TTS is
+# reached through host.docker.internal and no extra network is joined.
+name: alpaca-wakeword
+
+services:
+  wakeword:
+    build:
+      context: .
+      dockerfile: wakeword/Dockerfile
+      args:
+        MWW_COMMIT: 4665173cd35f1cff9a61e06fc427f124766c488e
+    image: alpaca-wakeword:local
+    profiles: ["wakeword"]
+    mem_limit: 16g
+    environment:
+      - TZ=${TZ:-UTC}
+      - WAKEWORD_DATA_DIR=/data
+      - AUDIO_SERVER_URL=http://host.docker.internal:8082
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - HF_HOME=/data/hf-cache
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ${WAKEWORD_DATA_DIR:-./data/wakeword}:/data
+      - ./:/repo:ro
+    working_dir: /repo
+    deploy:
+      resources:
+        limits:
+          memory: 16G
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
