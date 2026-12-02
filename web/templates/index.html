@@ -62,6 +62,9 @@
                 <button id="tab-btn-audio" class="nav-tab" role="tab" aria-selected="false" data-tab="audio">🎵 Audio Studio</button>
                 <button id="tab-btn-podcast" class="nav-tab" role="tab" aria-selected="false" data-tab="podcast">🎙️ Podcast Studio</button>
                 <button id="tab-btn-docs" class="nav-tab" role="tab" aria-selected="false" data-tab="docs">📖 API Docs</button>
+                {% if whats_new_enabled %}
+                <button id="tab-btn-whats-new" class="nav-tab" role="tab" aria-selected="false" data-tab="whats-new">🆕 What's New</button>
+                {% endif %}
             </div>
         </div>
 
@@ -1424,6 +1427,32 @@
                               </div>
                           </div><!-- /card thermal -->
                   </div><!-- /view-profiles -->
+
+{% if whats_new_enabled %}
+                 <!-- VIEW 4.5: WHAT'S NEW (optional plugin tab) -->
+                 <div id="view-whats-new" class="tab-view d-none">
+                     <style>
+                         #view-whats-new .whats-new-header { display:flex; align-items:center; justify-content:space-between; gap:0.75rem; margin-bottom:0.75rem; }
+                         #view-whats-new .whats-new-title { color:#e2e8f0; font-size:1.2rem; font-weight:600; display:flex; align-items:center; gap:0.5rem; }
+                         #view-whats-new .whats-new-card { background:rgba(15,23,42,0.72); border:1px solid var(--border-color); border-left:4px solid var(--color-primary); border-radius:8px; padding:0.85rem 1rem; margin-bottom:0.9rem; }
+                         #view-whats-new .whats-new-card-title { color:#e2e8f0; font-size:0.95rem; font-weight:600; margin-bottom:0.4rem; }
+                         #view-whats-new .whats-new-card-body { color:var(--text-muted); font-size:0.8rem; }
+                         #view-whats-new .whats-new-list { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:0.35rem; }
+                         #view-whats-new .whats-new-row { display:flex; flex-wrap:wrap; gap:0.4rem 0.75rem; align-items:center; padding:0.35rem 0; border-bottom:1px solid rgba(148,163,184,0.12); }
+                         #view-whats-new .whats-new-row:last-child { border-bottom:none; }
+                         #view-whats-new .whats-new-model { color:#e2e8f0; font-family:monospace; font-size:0.78rem; word-break:break-all; }
+                         #view-whats-new .whats-new-metric { color:#94a3b8; font-size:0.75rem; }
+                         #view-whats-new .whats-new-when { margin-left:auto; color:#64748b; font-size:0.7rem; }
+                         #view-whats-new .whats-new-suites { display:flex; flex-direction:column; gap:0.75rem; }
+                         #view-whats-new .whats-new-suite-name { color:#7dd3fc; font-size:0.7rem; text-transform:uppercase; letter-spacing:0.05em; margin-bottom:0.25rem; }
+                         #view-whats-new .whats-new-empty { color:#64748b; font-size:0.78rem; padding:0.4rem 0; }
+                         #view-whats-new .whats-new-unavailable { color:#fbbf24; font-size:0.78rem; padding:0.4rem 0; }
+                         #view-whats-new .whats-new-error { color:#f87171; font-size:0.75rem; padding:0.4rem 0; }
+                         #view-whats-new .whats-new-error-item { padding:0.15rem 0; }
+                     </style>
+                     <div id="whats-new-root"></div>
+                 </div>
+{% endif %}
 
                  <!-- VIEW 4.5: IMAGE STUDIO (Stable Diffusion) -->
                  <div id="view-image-studio" class="tab-view d-none">
@@ -3653,6 +3682,9 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
             <button type="button" class="mobile-sheet-item" data-sheet-tab="audio"><span>🎵</span><span>Audio Studio</span></button>
             <button type="button" class="mobile-sheet-item" data-sheet-tab="podcast"><span>🎙️</span><span>Podcast Studio</span></button>
             <button type="button" class="mobile-sheet-item" data-sheet-tab="docs"><span>📖</span><span>API Docs</span></button>
+            {% if whats_new_enabled %}
+            <button type="button" class="mobile-sheet-item" data-sheet-tab="whats-new"><span>🆕</span><span>What's New</span></button>
+            {% endif %}
         </div>
         <div class="mobile-sheet-footer">
             <div class="mobile-sheet-quick-actions">
@@ -3669,6 +3701,9 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
     <script src="/static/vendor/socket.io.min.js"></script>
     <!-- Frontend logic script -->
     <script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
+    {% if whats_new_enabled %}
+    <script src="{{ url_for('static', filename='js/whats_new.js') }}"></script>
+    {% endif %}
     <script>
     // Responsive layout controller:
     // - Mobile & tablet (<=1024px): off-canvas slide-over controls drawer with quick shortcuts, backdrop, scroll lock & auto-close
@@ -3708,7 +3743,8 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
             sd: 'tab-btn-sd',
             audio: 'tab-btn-audio',
             podcast: 'tab-btn-podcast',
-            docs: 'tab-btn-docs'
+            docs: 'tab-btn-docs',
+            'whats-new': 'tab-btn-whats-new'
         };
         const TAB_TITLES = {
             monitor: 'System Monitor',
@@ -3720,7 +3756,8 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
             sd: 'Image Studio',
             audio: 'Audio Studio',
             podcast: 'Podcast Studio',
-            docs: 'API Docs'
+            docs: 'API Docs',
+            'whats-new': "What's New"
         };
         const SUBNAV_GROUPS = {
             bench: [

@@ -55,6 +55,7 @@ from sandbox_exec import (
     ui_screenshot,
     ui_status,
 )
+from web import whats_new
 from web.model_tracker import model_tracker
 from web.shared_llm_benchmark import SharedLLMModelBenchmark
 
@@ -93,6 +94,8 @@ app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 if Sockets is not None:
     sockets = Sockets(app)
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
+
+whats_new.register(app)
 
 
 @app.after_request

@@ -253,6 +253,10 @@ _CANONICAL_TOOLS = {
     "browserautomationrequest",
     "chorerequest",
     "mealplanrequest",
+    # Added downstream since: the night-light control surface and the workspace
+    # browse/exec dispatch routes joined the gateway's vocabulary.
+    "nightlightrequest",
+    "workspacebrowserequest",
     # Cross-harness delegation, mission control and household tools added in
     # SharedLLM v3. The voice assistant hands long work to Raven, Raven hands
     # research to subagents/lookup, and location/garden tools are first-class

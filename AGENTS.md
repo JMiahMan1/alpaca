@@ -175,3 +175,4 @@ python alpaca-puller.py migrate model_name --to vision
 | [docs/audio_voice_studio.md](docs/audio_voice_studio.md) | Podcast Studio, Piper voices, OpenVoice base-voice pairing, latent-draw seeding, speaker identification, Raven/SharedLLM audio tools, seamless loops, audio gotchas |
 | [docs/image_studio.md](docs/image_studio.md) | Image Studio / stable-diffusion.cpp prompt block, capabilities, seed/reuse/refine behavior |
 | [docs/family_games.md](docs/family_games.md) | Family Games hub, Checkers, Jubilee!, Party games/TV stage, gate/sync rules, mobile contract, robustness details |
+| [docs/whats_new.md](docs/whats_new.md) | Optional "What's New" dashboard tab: sections, env kill switch, cache/refresh, removal hooks |
