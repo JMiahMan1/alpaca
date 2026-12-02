@@ -296,17 +296,16 @@ def test_general_benchmarks_match_dashboard_rows_and_skip_partial_runs(monkeypat
         mode="quick",
     )
     partial = _general_result("test-model", "run-partial", (1, 1, 0.0), (0, 0, 0.0), None, "2026-11-20T10:00:00", ["bash_csv_sums"])
+    partial_run = _general_aggregate("2026-11-20T10:00:00", "run-partial", [partial])
     (data_dir / "benchmarks_20261101_120000_proxy.json").write_text(json.dumps(old_run), encoding="utf-8")
     (data_dir / "benchmarks_20261115_130100_proxy.json").write_text(json.dumps(current_run), encoding="utf-8")
     (data_dir / "benchmarks_20261120_090000_proxy.json").write_text(json.dumps(quick_run), encoding="utf-8")
+    (data_dir / "benchmarks_20261120_100000_proxy.json").write_text(json.dumps(partial_run), encoding="utf-8")
     (models_dir / "general_qwen3_6_35b_a3b_q4_k_m.json").write_text(
         json.dumps(_general_per_model(qwen, "2026-11-15T12:58:00", current_qwen)), encoding="utf-8"
     )
     (models_dir / "general_ornith_35b_q4_k_m.json").write_text(
         json.dumps(_general_per_model(ornith, "2026-11-15T13:00:00", current_ornith)), encoding="utf-8"
-    )
-    (models_dir / "general_test_model.json").write_text(
-        json.dumps(_general_per_model("test-model", "2026-11-20T10:00:00", partial)), encoding="utf-8"
     )
 
     monkeypatch.setattr(benchmark, "RESULTS_DIR", data_dir)
@@ -318,6 +317,8 @@ def test_general_benchmarks_match_dashboard_rows_and_skip_partial_runs(monkeypat
     assert [row["model"] for row in top] == [kat, ornith, qwen]
     assert "quick-only:7b" not in [row["model"] for row in top]
     assert "test-model" not in [row["model"] for row in top]
+    # The latest run date comes from run snapshots, not per-model writes.
+    assert suite["run_date"] == "2026-11-15T13:01:00"
 
     expected = _dashboard_rows("general", [current_kat, current_ornith, current_qwen])
     expected.sort(key=lambda row: (-row["score"], -row["success"], row["model"]))
@@ -327,49 +328,160 @@ def test_general_benchmarks_match_dashboard_rows_and_skip_partial_runs(monkeypat
         assert row["pass_rate"] == pytest.approx(by_model[row["model"]]["success"], abs=0.1)
     qwen_row = next(row for row in top if row["model"] == qwen)
     assert qwen_row["tokens_per_sec"] == pytest.approx(by_model[qwen]["tps"])
-    assert qwen_row["delta"] == pytest.approx(by_model[qwen]["score"] - 48)
+    # Delta is against the previous What's New refresh, so a first build has none.
+    assert qwen_row["delta"] is None
     ornith_row = next(row for row in top if row["model"] == ornith)
     assert ornith_row["tokens_per_sec"] is None
     assert ornith_row["delta"] is None
 
 
-def test_general_delta_skips_empty_previous_runs(monkeypatch, tmp_path):
+def _accumulated_general_per_model(model: str, generated_at: str, tests_run: int, tests_passed: int) -> dict:
+    """Real per-model file shape: merged category stats, no overall_score/timestamp."""
+    entry = {
+        "model": model,
+        "run_id": f"pm-{model}",
+        "category_coding": _category(tests_run, tests_passed),
+    }
+    return _general_per_model(model, generated_at, entry)
+
+
+def _shared_per_model(model: str, generated_at: str, tasks: list[dict]) -> dict:
+    """Real SharedLLM per-model file shape: a single merged result, no timestamp."""
+    return {
+        "benchmark_version": "SharedLLM-v3",
+        "generated_at": generated_at,
+        "benchmark_type": "proxy",
+        "models_tested": 1,
+        "per_model": True,
+        "model": model,
+        "run_id": f"pm-{model}",
+        "results": [{"model": model, "run_id": f"pm-{model}", "tasks": tasks}],
+    }
+
+
+def test_per_model_files_are_authoritative_over_later_run_snapshots(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
+    general_dir = tmp_path / "data" / "llm_benchmarks"
+    general_models = general_dir / "models"
+    general_models.mkdir(parents=True, exist_ok=True)
+    shared_dir = tmp_path / "data" / "shared_llm_benchmarks"
+    shared_models = shared_dir / "models"
+    shared_models.mkdir(parents=True, exist_ok=True)
+
+    kat = "kat-coder:q4_k_m"
+    # Accumulated record: 142 tests run, 119 passed (about 84%), written on the 10th.
+    (general_models / "general_kat_coder_q4_k_m.json").write_text(
+        json.dumps(_accumulated_general_per_model(kat, "2026-11-10T09:00:00", 142, 119)),
+        encoding="utf-8",
+    )
+    # A later 10/10 snapshot must not replace the authoritative per-model row.
+    perfect_snapshot = _general_result(
+        kat, "run-perfect", (10, 10, 0.0), (0, 0, 0.0), 100.0, "2026-11-20T09:00:00"
+    )
+    (general_dir / "benchmarks_20261120_090000_proxy.json").write_text(
+        json.dumps(_general_aggregate("2026-11-20T09:00:00", "run-perfect", [perfect_snapshot])),
+        encoding="utf-8",
+    )
+
+    raven = "raven-a"
+    (shared_models / "shared_raven_a.json").write_text(
+        json.dumps(
+            _shared_per_model(raven, "2026-11-10T10:00:00", _tasks((True, 100.0, 10), (False, 200.0, 0), (True, 300.0, 20), (True, 100.0, 10), (True, 100.0, 10)))
+        ),
+        encoding="utf-8",
+    )
+    perfect_raven = {
+        "model": raven,
+        "run_id": "shared-perfect",
+        "timestamp": "2026-11-20T10:00:00",
+        "tasks": _tasks(*[(True, 100.0, 10)] * 10),
+    }
+    (shared_dir / "shared_llm_benchmarks_20261120_100000_proxy.json").write_text(
+        json.dumps(_suite_run("2026-11-20T10:00:00", "shared-perfect", [perfect_raven])), encoding="utf-8"
+    )
+
+    monkeypatch.setattr(benchmark, "RESULTS_DIR", general_dir)
+    monkeypatch.setattr(benchmark, "MODELS_DIR", general_models)
+    monkeypatch.setattr(shared_llm_benchmark, "RESULTS_DIR", shared_dir)
+    monkeypatch.setattr(shared_llm_benchmark, "MODELS_DIR", shared_models)
+
+    section = whats_new._build_benchmarks_section()
+    general = next(s for s in section["suites"] if s["type"] == "general")
+    kat_row = general["top_models"][0]
+    assert kat_row["model"] == kat
+    assert kat_row["score"] == 67
+    assert kat_row["pass_rate"] == pytest.approx(83.8)
+    assert general["run_date"] == "2026-11-20T09:00:00"
+
+    shared = next(s for s in section["suites"] if s["type"] == "shared_llm")
+    raven_row = shared["top_models"][0]
+    assert raven_row["model"] == raven
+    assert raven_row["score"] == 80
+    assert raven_row["pass_rate"] == pytest.approx(80.0)
+    assert shared["run_date"] == "2026-11-20T10:00:00"
+
+
+def test_delta_is_since_previous_refresh_and_ignores_empty_runs(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ALPACA_WHATS_NEW_CACHE_DIR", str(tmp_path / "whats_new"))
     data_dir = tmp_path / "data" / "llm_benchmarks"
     models_dir = data_dir / "models"
     models_dir.mkdir(parents=True, exist_ok=True)
 
     alpha = "alpha:q4_k_m"
     beta = "beta:q4_k_m"
-    old_alpha = _general_result(alpha, "run-old", (10, 6, 10.0), (10, 6, 10.0), 60.0, "2026-11-01T10:00:00")
-    empty_alpha = _general_result(alpha, "run-empty-alpha", (0, 0, 0.0), (0, 0, 0.0), 0.0, "2026-11-10T10:00:00")
-    current_alpha = _general_result(
-        alpha, "run-current", (10, 9, 30.0), (10, 7, 50.0), 80.0, "2026-11-15T10:00:00"
+    (data_dir / "benchmarks_20261110_090000_proxy.json").write_text(
+        json.dumps(
+            _general_aggregate(
+                "2026-11-10T09:00:00",
+                "run-alpha",
+                [_general_result(alpha, "run-alpha", (10, 8, 0.0), (0, 0, 0.0), 64.0, "2026-11-10T09:00:00")],
+            )
+        ),
+        encoding="utf-8",
     )
-    empty_beta = _general_result(beta, "run-empty-beta", (0, 0, 0.0), (0, 0, 0.0), 0.0, "2026-11-10T11:00:00")
-    current_beta = _general_result(
-        beta, "run-current", (10, 8, 20.0), (10, 8, 20.0), 80.0, "2026-11-15T11:00:00"
+    (models_dir / "general_alpha_q4_k_m.json").write_text(
+        json.dumps(_accumulated_general_per_model(alpha, "2026-11-10T09:00:00", 142, 119)), encoding="utf-8"
     )
-
-    old_run = _general_aggregate("2026-11-01T10:00:00", "run-old", [old_alpha])
-    empty_run = _general_aggregate("2026-11-10T11:00:00", "run-empty", [empty_alpha, empty_beta])
-    current_run = _general_aggregate("2026-11-15T11:00:00", "run-current", [current_alpha, current_beta])
-    (data_dir / "benchmarks_20261101_100000_proxy.json").write_text(json.dumps(old_run), encoding="utf-8")
-    (data_dir / "benchmarks_20261110_110000_proxy.json").write_text(json.dumps(empty_run), encoding="utf-8")
-    (data_dir / "benchmarks_20261115_110000_proxy.json").write_text(json.dumps(current_run), encoding="utf-8")
+    # An empty per-model result must not become a zero baseline.
+    (models_dir / "general_beta_q4_k_m.json").write_text(
+        json.dumps(_accumulated_general_per_model(beta, "2026-11-11T09:00:00", 0, 0)), encoding="utf-8"
+    )
 
     monkeypatch.setattr(benchmark, "RESULTS_DIR", data_dir)
     monkeypatch.setattr(benchmark, "MODELS_DIR", models_dir)
+    monkeypatch.setattr(whats_new, "_build_hf_section", lambda: {"picks": [], "error": None})
+    monkeypatch.setattr(whats_new, "_tracker_new_entries", lambda: [])
 
-    section = whats_new._build_benchmarks_section()
-    suite = next(s for s in section["suites"] if s["type"] == "general")
-    rows = {row["model"]: row for row in suite["top_models"]}
+    async def _no_candidates(configured):
+        return [], {}
 
-    # 60% success at 10 tok/s scores 48, 80% success at 40 tok/s scores 65.
-    # The empty middle run scores 0 and must not become the baseline.
-    assert rows[alpha]["delta"] == 17
-    # beta has no earlier run that actually ran tests, so its delta is unknown.
+    monkeypatch.setattr(whats_new, "_fetch_provider_candidates", _no_candidates)
+
+    first = whats_new._refresh_once()
+    first_suite = next(s for s in first["benchmarks"]["suites"] if s["type"] == "general")
+    first_row = next(row for row in first_suite["top_models"] if row["model"] == alpha)
+    assert first_row["score"] == 67
+    assert first_row["delta"] is None
+    assert first["benchmarks"]["scores"]["general"] == {alpha: 67}
+
+    # Second refresh: alpha improved in its per-model file, beta gains its first
+    # real score. Alpha's delta tracks the stored 67; beta has no baseline.
+    (models_dir / "general_alpha_q4_k_m.json").write_text(
+        json.dumps(_accumulated_general_per_model(alpha, "2026-11-25T09:00:00", 142, 135)), encoding="utf-8"
+    )
+    (models_dir / "general_beta_q4_k_m.json").write_text(
+        json.dumps(_accumulated_general_per_model(beta, "2026-11-25T10:00:00", 100, 90)), encoding="utf-8"
+    )
+
+    second = whats_new._refresh_once()
+    second_suite = next(s for s in second["benchmarks"]["suites"] if s["type"] == "general")
+    rows = {row["model"]: row for row in second_suite["top_models"]}
+    assert rows[alpha]["score"] == 76
+    assert rows[alpha]["delta"] == 9
+    assert rows[beta]["score"] == 72
     assert rows[beta]["delta"] is None
+    assert second["benchmarks"]["scores"]["general"] == {alpha: 76, beta: 72}
 
 
 def test_winners_fall_back_to_latest_run_that_ran_tests(monkeypatch, tmp_path):
@@ -478,7 +590,7 @@ def test_shared_llm_and_multistep_use_task_pass_rate(monkeypatch, tmp_path):
     assert shared_top["score"] == shared_expected["score"] == 67
     assert shared_top["pass_rate"] == pytest.approx(66.7)
     assert shared_top["tokens_per_sec"] is None
-    assert shared_top["delta"] == pytest.approx(17)
+    assert shared_top["delta"] is None
 
     multistep = next(s for s in section["suites"] if s["type"] == "multistep")
     step_top = multistep["top_models"][0]
@@ -486,7 +598,7 @@ def test_shared_llm_and_multistep_use_task_pass_rate(monkeypatch, tmp_path):
     assert step_top["model"] == "agent-a"
     assert step_top["score"] == step_expected["score"] == 75
     assert step_top["pass_rate"] == pytest.approx(75.0)
-    assert step_top["delta"] == pytest.approx(25)
+    assert step_top["delta"] is None
 
 
 def test_benchmarks_section_reports_unavailable_suites(monkeypatch, tmp_path):
@@ -587,7 +699,7 @@ def test_baseline_refresh_records_providers_but_lists_only_local(monkeypatch, tm
 def test_seen_map_baseline_then_new_id_on_second_refresh(monkeypatch, tmp_path):
     monkeypatch.setenv("ALPACA_WHATS_NEW_CACHE_DIR", str(tmp_path / "whats_new"))
     monkeypatch.setattr(
-        whats_new, "_build_benchmarks_section", lambda: {"generated_at": None, "suites": [], "error": None}
+        whats_new, "_build_benchmarks_section", lambda *args, **kwargs: {"generated_at": None, "suites": [], "error": None}
     )
     monkeypatch.setattr(whats_new, "_build_hf_section", lambda: {"picks": [], "error": None})
     monkeypatch.setattr(

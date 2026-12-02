@@ -2,7 +2,8 @@
 
 Surfaces three compact sections in a single self-contained tab:
 
-1. The latest benchmark run summary (newest runs, top models, score deltas).
+1. The dashboard leaderboard's top models per suite (per-model files are
+   authoritative), with score deltas since the previous refresh.
 2. New models across configured providers plus newly pulled local models.
 3. Hugging Face GGUF repos that plausibly fit the local hardware.
 
@@ -178,7 +179,7 @@ def _refresh_once() -> dict[str, Any]:
     is_baseline = not previous_seen
     errors: dict[str, str] = {}
 
-    benchmarks_section = _build_benchmarks_section()
+    benchmarks_section = _build_benchmarks_section(_previous_scores(previous))
     if benchmarks_section.get("error"):
         errors["benchmarks"] = str(benchmarks_section.get("error"))
 
@@ -392,18 +393,18 @@ def _has_subset_limits(data: dict[str, Any], entry: dict[str, Any]) -> bool:
     return isinstance(test_ids, list) and bool(test_ids)
 
 
-def _entry_is_complete(entry: dict[str, Any], data: dict[str, Any], suite_type: str, per_model: bool) -> bool:
-    """Reject quick, partial, and smoke runs before they can become winners.
+def _entry_is_complete(entry: dict[str, Any], data: dict[str, Any], suite_type: str) -> bool:
+    """Reject quick, partial, and smoke run snapshots before they can become winners.
 
     General runs also need the overall score that only a finished run writes.
-    Per-model files merge later partial runs into an earlier complete result and
-    are the dashboard's authoritative source, so their subset provenance does
-    not make the stored result partial.
+    Per-model files are not checked here: they are the dashboard's authoritative
+    leaderboard source, they accumulate across runs, and their entries carry no
+    ``overall_score`` or ``timestamp`` (only the derived category stats).
     """
     if _mode_is_incomplete(data, entry):
         return False
     if suite_type == "general":
-        if not per_model and _has_subset_limits(data, entry):
+        if _has_subset_limits(data, entry):
             return False
         return entry.get("overall_score") is not None
     tasks = entry.get("tasks")
@@ -457,12 +458,16 @@ def _load_records(directory: Path, pattern: str, per_model: bool) -> list[dict[s
 
 def _collect_suite(
     aggregate_dir: Path, per_model_dir: Path, suite_type: str
-) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    """Return authoritative records and complete-run history for one suite.
+) -> tuple[dict[str, dict[str, Any]], str]:
+    """Return the dashboard's authoritative row per model and the newest run date.
 
-    This mirrors the dashboard history merge: run snapshots supply the newest
-    complete result for each model, while a per-model file is authoritative even
-    when a newer run snapshot exists. Incomplete runs never enter either map.
+    This mirrors the dashboard results loader: run snapshots supply a row only
+    when the model has no per-model file, while a per-model file always wins
+    because it accumulates every run for that model ("per-model files are
+    authoritative: overwrite stale run-file data"). Run snapshots also supply the
+    suite's latest run date; they never override a per-model row regardless of
+    which file sorts first. Incomplete run snapshots and empty results never
+    enter either side.
     """
     aggregate_globs = {
         "general": "benchmarks_*.json",
@@ -478,79 +483,70 @@ def _collect_suite(
     aggregates = _load_records(aggregate_dir, aggregate_globs, per_model=False)
     per_models = _load_records(per_model_dir, per_model_globs, per_model=True)
 
-    latest_aggregate: dict[str, dict[str, Any]] = {}
-    history: dict[str, list[dict[str, Any]]] = {}
-    seen: dict[tuple[str, str], dict[str, Any]] = {}
+    latest: dict[str, dict[str, Any]] = {}
+    newest_run_stamp = ""
     for record in aggregates:
         entry = record["entry"]
         data = record["data"]
-        if not _entry_is_complete(entry, data, suite_type, per_model=False):
-            continue
-        model = str(record["model"])
-        key = (model, str(record["run_id"]))
-        existing = seen.get(key)
-        if existing is None or _stamp_sort(str(record["stamp"])) >= _stamp_sort(str(existing["stamp"])):
-            seen[key] = record
-        if not _record_ran_tests(record, suite_type):
-            continue
-        current_latest = latest_aggregate.get(model)
-        if current_latest is None or _stamp_sort(str(record["stamp"])) >= _stamp_sort(str(current_latest["stamp"])):
-            latest_aggregate[model] = record
-    for record in seen.values():
-        history.setdefault(str(record["model"]), []).append(record)
-    for model in history:
-        history[model].sort(key=lambda item: _stamp_sort(str(item["stamp"])))
-
-    latest_per_model: dict[str, dict[str, Any]] = {}
-    for record in per_models:
-        entry = record["entry"]
-        data = record["data"]
-        if not _entry_is_complete(entry, data, suite_type, per_model=True):
+        if not _entry_is_complete(entry, data, suite_type):
             continue
         if not _record_ran_tests(record, suite_type):
             continue
         model = str(record["model"])
-        current = latest_per_model.get(model)
+        current = latest.get(model)
         if current is None or _stamp_sort(str(record["stamp"])) >= _stamp_sort(str(current["stamp"])):
-            latest_per_model[model] = record
+            latest[model] = record
+        run_stamp = str(data.get("generated_at") or record["stamp"] or "")
+        if _stamp_sort(run_stamp) > _stamp_sort(newest_run_stamp):
+            newest_run_stamp = run_stamp
 
-    latest = dict(latest_aggregate)
-    latest.update(latest_per_model)
-    return latest, history
+    for record in per_models:
+        # A per-model file is authoritative even when its last write was a
+        # partial or quick run; it still holds the accumulated category stats.
+        if not _record_ran_tests(record, suite_type):
+            continue
+        model = str(record["model"])
+        current = latest.get(model)
+        if (
+            current is None
+            or not current.get("per_model")
+            or _stamp_sort(str(record["stamp"])) >= _stamp_sort(str(current["stamp"]))
+        ):
+            latest[model] = record
+
+    return latest, newest_run_stamp
 
 
-def _record_score(record: dict[str, Any], suite_type: str) -> int:
-    return int(_row_for(record["entry"], suite_type)["score"])
+def _previous_scores(previous: dict[str, Any]) -> dict[str, dict[str, float]]:
+    """Scores captured by the previous What's New refresh, keyed by suite type."""
+    section = previous.get("benchmarks")
+    raw = section.get("scores") if isinstance(section, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    scores: dict[str, dict[str, float]] = {}
+    for suite_type, mapping in raw.items():
+        if not isinstance(mapping, dict):
+            continue
+        clean: dict[str, float] = {}
+        for model, value in mapping.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            number = float(value)
+            if math.isfinite(number):
+                clean[str(model)] = number
+        scores[str(suite_type)] = clean
+    return scores
 
 
-def _previous_score(model: str, record: dict[str, Any], history: dict[str, list[dict[str, Any]]], suite_type: str) -> int | None:
-    """Score from the latest earlier run for this model that actually ran tests.
+def _build_benchmarks_section(previous_scores: dict[str, dict[str, float]] | None = None) -> dict[str, Any]:
+    """Dashboard-authoritative leaderboard row per suite, plus refresh-to-refresh deltas.
 
-    Empty or failed runs (``tests == 0``) score 0 and would fake a large gain,
-    so they are skipped rather than used as a baseline. No such earlier run
-    means the delta is unknown.
+    A model's row comes from its per-model file exactly as the dashboard builds
+    it. Run snapshots only fill models without a per-model file and supply the
+    suite's latest run date. ``delta`` is the score change since the previous
+    What's New refresh (None on the first refresh or for a newly seen model).
     """
-    runs = history.get(model) or []
-    if not runs:
-        return None
-    index = None
-    for position, candidate in enumerate(runs):
-        if candidate["run_id"] == record["run_id"]:
-            index = position
-            break
-    if index is not None:
-        earlier = runs[:index]
-    else:
-        current_stamp = _stamp_sort(str(record["stamp"]))
-        earlier = [candidate for candidate in runs if _stamp_sort(str(candidate["stamp"])) < current_stamp]
-    earlier = [candidate for candidate in earlier if _record_ran_tests(candidate, suite_type)]
-    if not earlier:
-        return None
-    return _record_score(earlier[-1], suite_type)
-
-
-def _build_benchmarks_section() -> dict[str, Any]:
-    """Latest complete run per suite, ranked with the dashboard's row helpers."""
+    previous_scores = previous_scores or {}
     try:
         benchmark, shared_llm_benchmark, multistep_benchmark = _benchmark_instances()
         specs = (
@@ -559,29 +555,31 @@ def _build_benchmarks_section() -> dict[str, Any]:
             ("multistep", multistep_benchmark.RESULTS_DIR, multistep_benchmark.MODELS_DIR),
         )
     except Exception as exc:
-        return {"generated_at": _now_iso(), "suites": [], "error": f"benchmarks: {exc}"}
+        return {"generated_at": _now_iso(), "suites": [], "scores": {}, "error": f"benchmarks: {exc}"}
 
     suites_out: list[dict[str, Any]] = []
+    score_map: dict[str, dict[str, int]] = {}
     errors: list[str] = []
     for suite_type, aggregate_dir, per_model_dir in specs:
         label = SUITE_LABELS[suite_type]
         try:
-            latest, history = _collect_suite(aggregate_dir, per_model_dir, suite_type)
+            latest, newest_run_stamp = _collect_suite(aggregate_dir, per_model_dir, suite_type)
             if not latest:
                 reason = f"No complete {label} runs found."
-                suites_out.append({"type": suite_type, "run_date": None, "top_models": [], "error": reason})
+                suites_out.append(
+                    {"type": suite_type, "run_date": None, "top_models": [], "error": reason}
+                )
                 errors.append(f"{suite_type}: {reason}")
                 continue
+            prior = previous_scores.get(suite_type) or {}
+            current_scores: dict[str, int] = {}
             models: list[dict[str, Any]] = []
-            newest_stamp = ""
             for model, record in latest.items():
                 row = _row_for(record["entry"], suite_type)
                 score = int(row["score"])
-                previous = _previous_score(model, record, history, suite_type)
+                current_scores[model] = score
+                previous = prior.get(model)
                 delta = round(score - previous, 3) if previous is not None else None
-                stamp = str(record["stamp"] or "")
-                if _stamp_sort(stamp) > _stamp_sort(newest_stamp):
-                    newest_stamp = stamp
                 tokens = None
                 if suite_type == "general" and float(row["tps"]) > 0:
                     tokens = round(float(row["tps"]), 3)
@@ -592,14 +590,15 @@ def _build_benchmarks_section() -> dict[str, Any]:
                         "pass_rate": round(float(row["success"]), 1),
                         "tokens_per_sec": tokens,
                         "delta": delta,
-                        "run_date": stamp or None,
+                        "run_date": str(record["stamp"] or "") or None,
                     }
                 )
+            score_map[suite_type] = current_scores
             models.sort(key=lambda item: (-int(item["score"]), -(float(item["pass_rate"] or 0.0)), str(item["model"])))
             suites_out.append(
                 {
                     "type": suite_type,
-                    "run_date": newest_stamp or None,
+                    "run_date": newest_run_stamp or None,
                     "top_models": models[:BENCH_TOP_MODELS],
                     "error": None,
                 }
@@ -611,6 +610,7 @@ def _build_benchmarks_section() -> dict[str, Any]:
     return {
         "generated_at": _now_iso(),
         "suites": suites_out,
+        "scores": score_map,
         "error": "; ".join(errors) if errors else None,
     }
 

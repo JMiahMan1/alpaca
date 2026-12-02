@@ -95,7 +95,7 @@
                             <span class="whats-new-metric">score ${escapeHtml(score)}</span>
                             ${pass}
                             ${tps}
-                            <span class="whats-new-metric">delta ${delta}</span>
+                            <span class="whats-new-metric">since last refresh ${delta}</span>
                         </li>`;
                     })
                     .join('');
