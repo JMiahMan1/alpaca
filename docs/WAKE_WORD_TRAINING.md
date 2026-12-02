@@ -98,8 +98,9 @@ person in `--eval-only` is held out entirely.
 ```bash
 # pull the tar.gz over the LAN with a token from the environment
 export WAKEWORD_FAMILY_TOKEN="$(pass show jarvis/admin-token)"
+export JARVIS_URL="http://jarvis.lan"   # the SharedLLM gateway, not this box
 python -m wakeword import-family \
-  --source "http://jarvis.local/api/wake-voice/export?people=alice,bob,carol" \
+  --source "$JARVIS_URL/api/wake-voice/export?people=alice,bob,carol" \
   --eval-only alice
 
 # or import an archive already on disk
@@ -138,10 +139,12 @@ checkpoints every 1,000 steps, resumes by default, and stops at the window's
 end.
 
 First pause the household's home model so the proxy does not load it under the
-trainer (commands are printed by `train --dry-run`; nothing changes them here):
+trainer. Pause saves the current `PROXY_HOME_MODEL` line verbatim to
+`.env.wakeword-paused` and blanks it; resume restores exactly that line. No model
+name is hard-coded, and a second pause is refused.
 
 ```bash
-sed -i.bak 's|^PROXY_HOME_MODEL=.*|PROXY_HOME_MODEL=|' .env
+python -m wakeword proxy pause --env .env
 sudo docker compose up -d alpaca-proxy
 ```
 
@@ -155,11 +158,14 @@ python -m wakeword train
 python -m wakeword train --window 01:00-06:00
 ```
 
-Resume the home model afterwards:
+Resume the home model afterwards. Resume restores the saved line exactly; if
+the state file is missing it does nothing and says so.
 
 ```bash
-sed -i.bak 's|^PROXY_HOME_MODEL=.*|PROXY_HOME_MODEL=qwen3.6-35b-a3b:q4_k_m|' .env
+python -m wakeword proxy resume --env .env
 sudo docker compose up -d alpaca-proxy
+# check without changing anything:
+python -m wakeword proxy status --env .env
 ```
 
 In docker (does not touch any existing image):
@@ -192,9 +198,12 @@ model if you can, rather than trusting an estimate.
 
 The package step validates the TensorFlow Lite header and the 1 MiB cap, writes
 `<id>.json`, `<id>.tflite` and `<id>.tflite.sha256`, and prints the curl for the
-gateway upload. The cutoff and window come from the evaluation report.
+gateway upload. The cutoff and window come from the evaluation report. The
+gateway is not on this box, so set `JARVIS_URL` (or pass `--gateway-url`); the
+command fails if neither is set.
 
 ```bash
+export JARVIS_URL="http://jarvis.lan"
 python -m wakeword package \
   --tflite <data>/models/training/tflite_stream_state_internal_quant/stream_state_internal_quant.tflite \
   --from-report <data>/reports/evaluation.json \
@@ -205,7 +214,7 @@ Then upload as a Jarvis admin (the gateway proxies `POST /hub/wake_models/upload
 
 ```bash
 export JARVIS_TOKEN="$(pass show jarvis/admin-token)"
-curl -fsS -X POST http://localhost:5000/api/homehub/wake-models/upload \
+curl -fsS -X POST "$JARVIS_URL/api/homehub/wake-models/upload" \
   -H "Authorization: Bearer $JARVIS_TOKEN" \
   -F manifest=@<data>/models/package/hey_jarvis_family.json \
   -F model=@<data>/models/package/hey_jarvis_family.tflite \

@@ -29,6 +29,7 @@ from wakeword.family import import_family_clips
 from wakeword.features import feature_recipe, run_feature_generation, write_recipe
 from wakeword.negatives import NEAR_PHRASES, download_negative_features
 from wakeword.package import package_model
+from wakeword.proxy import COMPOSE_STEP, home_model_status, pause_home_model, resume_home_model
 from wakeword.train import (
     DEFAULT_CHECKPOINT_STEPS,
     DEFAULT_NEGATIVE_WEIGHT,
@@ -310,6 +311,25 @@ def cmd_package(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_proxy(args: argparse.Namespace) -> int:
+    env_path = args.env or ".env"
+    if args.proxy_command == "pause":
+        result = pause_home_model(env_path, args.state)
+        print(f"saved the home model line to {result['state']}: {result['saved']!r}")
+        print(f"Restart the proxy with: {COMPOSE_STEP}")
+    elif args.proxy_command == "resume":
+        result = resume_home_model(env_path, args.state)
+        if result["resumed"]:
+            print(f"restored the home model line from {result['state']}: {result['restored']!r}")
+            print(f"Restart the proxy with: {COMPOSE_STEP}")
+        else:
+            print(result["message"])
+    else:
+        result = home_model_status(env_path, args.state)
+        _print({key: result[key] for key in ("paused", "env", "state", "current", "saved")})
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m wakeword", description=__doc__)
     parser.add_argument("--data-dir", default=None, help="private data dir (env WAKEWORD_DATA_DIR)")
@@ -384,8 +404,24 @@ def build_parser() -> argparse.ArgumentParser:
     package.add_argument("--author", default="The household")
     package.add_argument("--website", default="")
     package.add_argument("--config", default=None)
-    package.add_argument("--gateway-url", default="http://localhost:5000")
+    package.add_argument("--gateway-url", default=None, help="Jarvis gateway base URL (env JARVIS_URL)")
     package.set_defaults(func=cmd_package)
+
+    proxy = sub.add_parser("proxy", help="pause, resume or inspect the household home model")
+    proxy_sub = proxy.add_subparsers(dest="proxy_command", required=True)
+    for name, help_text in (
+        ("pause", "save PROXY_HOME_MODEL and blank it"),
+        ("resume", "restore the saved PROXY_HOME_MODEL line"),
+        ("status", "show whether the pause is in effect"),
+    ):
+        action = proxy_sub.add_parser(name, help=help_text)
+        action.add_argument("--env", default=None, help="path to .env (default: ./.env)")
+        action.add_argument(
+            "--state",
+            default=None,
+            help="pause state file (default: <env dir>/<env name>.wakeword-paused)",
+        )
+    proxy.set_defaults(func=cmd_proxy)
 
     return parser
 

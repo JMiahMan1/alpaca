@@ -257,17 +257,20 @@ def training_command(microwakeword_dir: str | Path, config_path: str | Path, res
     ]
 
 
-def home_model_commands(model: str = "MODEL") -> dict[str, str]:
-    """Documented pause/resume commands. Nothing here is executed."""
-    pause = (
-        "sed -i.bak 's|^PROXY_HOME_MODEL=.*|PROXY_HOME_MODEL=|' .env && "
-        "sudo docker compose up -d alpaca-proxy"
-    )
-    resume = (
-        f"sed -i.bak 's|^PROXY_HOME_MODEL=.*|PROXY_HOME_MODEL={model}|' .env && "
-        "sudo docker compose up -d alpaca-proxy"
-    )
-    return {"pause": pause, "resume": resume}
+def home_model_commands(env_path: str = ".env") -> dict[str, str]:
+    """The reversible pause/resume commands printed by a dry run.
+
+    They call the real ``python -m wakeword proxy`` implementation, which saves
+    the current ``PROXY_HOME_MODEL`` line and restores it exactly. Nothing here
+    is executed.
+    """
+    base = "python -m wakeword proxy"
+    return {
+        "pause": f"{base} pause --env {env_path}",
+        "resume": f"{base} resume --env {env_path}",
+        "status": f"{base} status --env {env_path}",
+        "compose": "sudo docker compose up -d alpaca-proxy",
+    }
 
 
 def run_training(

@@ -97,9 +97,10 @@ def test_training_command_is_pinned_and_resumable(tmp_path) -> None:
     assert "--restore_checkpoint 0" in " ".join(no_resume)
 
 
-def test_home_model_commands_pause_and_resume_the_proxy() -> None:
-    commands = home_model_commands("qwen3.6-35b-a3b:q4_k_m")
-    assert "PROXY_HOME_MODEL=" in commands["pause"]
-    assert "alpaca-proxy" in commands["pause"]
-    assert "qwen3.6-35b-a3b:q4_k_m" in commands["resume"]
-    assert commands["pause"] != commands["resume"]
+def test_home_model_commands_call_the_reversible_cli() -> None:
+    commands = home_model_commands(".env")
+    assert commands["pause"] == "python -m wakeword proxy pause --env .env"
+    assert commands["resume"] == "python -m wakeword proxy resume --env .env"
+    assert commands["status"] == "python -m wakeword proxy status --env .env"
+    assert commands["compose"] == "sudo docker compose up -d alpaca-proxy"
+    assert "sed " not in commands["pause"]

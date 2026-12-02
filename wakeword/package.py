@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -21,10 +22,39 @@ MANIFEST_MAX_BYTES = 16 * 1024
 TFLITE_MAGIC = b"TFL3"
 DEFAULT_ESPHOME = "2024.7.0"
 DEFAULT_ARENA = 22860
+ENV_JARVIS_URL = "JARVIS_URL"
+CUTOFF_MIN = 0.0001
+CUTOFF_MAX = 0.9999
 
 
 class PackageError(ValueError):
     pass
+
+
+def cutoff_value(cutoff: float) -> float:
+    """The evaluated cutoff, at most 4 decimals, strictly inside (0, 1).
+
+    HomeHub's validator requires ``0 < cutoff < 1``, so rounding to 2 decimals
+    turns 0.996 into 1.0 and 0.004 into 0.0. Keep 4 decimals and clamp toward
+    the evaluated value instead of emitting an invalid manifest.
+    """
+    value = float(cutoff)
+    if not 0.0 < value < 1.0:
+        raise PackageError("probability_cutoff must be between 0 and 1")
+    return min(max(round(value, 4), CUTOFF_MIN), CUTOFF_MAX)
+
+
+def resolve_gateway_url(value: str | None = None) -> str:
+    """The Jarvis gateway base URL: the argument, then ``JARVIS_URL``.
+
+    The gateway is not on the alpaca box, so there is no usable default.
+    """
+    url = (value or os.getenv(ENV_JARVIS_URL) or "").strip()
+    if not url:
+        raise PackageError(
+            "no Jarvis gateway URL: pass --gateway-url or set the JARVIS_URL environment variable"
+        )
+    return url.rstrip("/")
 
 
 def sha256_file(path: str | Path) -> str:
@@ -69,7 +99,7 @@ def build_manifest(
         "trained_languages": ["en"],
         "version": 2,
         "micro": {
-            "probability_cutoff": round(float(cutoff), 2),
+            "probability_cutoff": cutoff_value(cutoff),
             "feature_step_size": 10,
             "sliding_window_size": int(window),
             "tensor_arena_size": int(tensor_arena_size),
@@ -88,10 +118,11 @@ def build_manifest(
     return manifest
 
 
-def upload_curl(out_dir: str | Path, model_id: str, gateway_url: str = "http://localhost:5000") -> str:
+def upload_curl(out_dir: str | Path, model_id: str, gateway: str | None = None) -> str:
     folder = Path(out_dir)
+    base = resolve_gateway_url(gateway)
     return (
-        f"curl -fsS -X POST {gateway_url.rstrip('/')}/api/homehub/wake-models/upload "
+        f"curl -fsS -X POST {base}/api/homehub/wake-models/upload "
         '-H "Authorization: Bearer $JARVIS_TOKEN" '
         f"-F manifest=@{folder / (model_id + '.json')} "
         f"-F model=@{folder / (model_id + '.tflite')} "
@@ -110,10 +141,11 @@ def package_model(
     website: str = "",
     tensor_arena_size: int = DEFAULT_ARENA,
     minimum_esphome_version: str = DEFAULT_ESPHOME,
-    gateway_url: str = "http://localhost:5000",
+    gateway_url: str | None = None,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Copy the tflite, write the manifest and sha256, and return the upload command."""
+    base = resolve_gateway_url(gateway_url)
     source = Path(tflite).expanduser()
     if not source.is_file():
         raise PackageError(f"no such tflite: {source}")
@@ -154,5 +186,5 @@ def package_model(
         "bytes": target.stat().st_size,
         "cutoff": manifest["micro"]["probability_cutoff"],
         "window": manifest["micro"]["sliding_window_size"],
-        "upload_curl": upload_curl(folder, model_id, gateway_url),
+        "upload_curl": upload_curl(folder, model_id, base),
     }
