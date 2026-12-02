@@ -60,21 +60,29 @@
         const section = (data && data.benchmarks) || {};
         const suites = Array.isArray(section.suites) ? section.suites : [];
         if (!suites.length) {
+            if (section.error) {
+                return card('Latest Benchmarks', `<div class="whats-new-unavailable">${escapeHtml(section.error)}</div>`);
+            }
             return card('Latest Benchmarks', '<div class="whats-new-empty">No benchmark runs yet.</div>');
         }
         const suiteBlocks = suites
             .map((suite) => {
+                if (suite.error) {
+                    return `<div class="whats-new-suite"><div class="whats-new-suite-name">${escapeHtml(suite.type)}</div><div class="whats-new-unavailable">${escapeHtml(suite.error)}</div></div>`;
+                }
                 const top = Array.isArray(suite.top_models) ? suite.top_models : [];
+                if (!top.length) {
+                    return `<div class="whats-new-suite"><div class="whats-new-suite-name">${escapeHtml(suite.type)}</div><div class="whats-new-empty">No complete runs yet.</div></div>`;
+                }
                 const rows = top
                     .map((m) => {
                         const score = m.score == null ? '-' : fmtNum(m.score);
-                        const letter = m.letter ? `<span class="whats-new-metric">${escapeHtml(m.letter)}</span>` : '';
                         const pass =
                             m.pass_rate == null
                                 ? ''
                                 : `<span class="whats-new-metric">pass ${escapeHtml(fmtNum(m.pass_rate))}%</span>`;
                         const tps =
-                            m.tokens_per_sec == null
+                            m.tokens_per_sec == null || Number(m.tokens_per_sec) <= 0
                                 ? ''
                                 : `<span class="whats-new-metric">${escapeHtml(fmtNum(m.tokens_per_sec))} tok/s</span>`;
                         const delta =
@@ -85,7 +93,6 @@
                         <li class="whats-new-row">
                             <span class="whats-new-model">${escapeHtml(m.model)}</span>
                             <span class="whats-new-metric">score ${escapeHtml(score)}</span>
-                            ${letter}
                             ${pass}
                             ${tps}
                             <span class="whats-new-metric">delta ${delta}</span>

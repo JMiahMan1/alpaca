@@ -4,7 +4,7 @@ The optional **What's New** tab surfaces recent change at a glance in the Alpaca
 
 ## Sections
 
-1. **Latest benchmarks** - the newest run per suite (general, SharedLLM, multistep), its top models, `overall_score`, letter, derived pass rate, tok/s, and the score delta against the same model's previous run in that suite.
+1. **Latest benchmarks** - the newest complete run per suite (general, SharedLLM, multistep), its top three models ranked with the same leaderboard row formulas the dashboard uses, derived pass rate, tok/s when available, and the score delta against the same model's previous complete run in that suite. Quick, partial, and test runs are excluded; a suite with no complete runs shows a readable reason instead of blank scores.
 2. **New models** - provider candidates that were not in the persisted `seen` map, plus local models newly pulled (first seen via the model tracker). On the first refresh every provider model is recorded with `baseline: true` and only local pulls are listed, with a "Watching N provider models" note; afterwards genuinely new ids appear.
 3. **Hardware-fitting HF picks** - top Hugging Face GGUF repos by downloads/likes created in the last 60 days, filtered to text-generation/vision-language repos. File size comes from the repo blob listing (preferred `Q4_K_M` sibling), falling back to a parameter-count estimate; picks are classified `fits_gpu` (<= 0.85 of VRAM) or `fits_cpu_offload` (<= 0.7 of VRAM + RAM) and each carries a Pull button that POSTs to `/api/models/pull` exactly like the dashboard's HF browser.
 
