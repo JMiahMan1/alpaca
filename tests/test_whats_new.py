@@ -535,6 +535,63 @@ def test_hf_section_falls_back_to_param_count_size(monkeypatch, tmp_path):
     assert tiny[0]["pull_model"] == "hf://org/tiny-7b-small/tiny-7b-small-Q4_K_M.gguf"
 
 
+def test_quant_pick_prefers_root_model_over_nested_draft_head():
+    siblings = [
+        {"rfilename": "DFlash2/GLM-5.3-Flash-DFlash2-Q4_K_M.gguf", "size": 0.6e9},
+        {"rfilename": "GLM-5.3-Flash-Maya-Q4_K_M.gguf", "size": 12.0e9},
+        {"rfilename": "mmproj-F16.gguf", "size": 0.9e9},
+    ]
+    selected = whats_new._select_quant_file(siblings)
+    assert selected is not None
+    assert selected["filename"] == "GLM-5.3-Flash-Maya-Q4_K_M.gguf"
+    assert selected["size_bytes"] == pytest.approx(12.0e9)
+    assert selected["size_estimated"] is False
+    assert whats_new._pick_quant_filename(siblings) == "GLM-5.3-Flash-Maya-Q4_K_M.gguf"
+
+
+def test_quant_pick_sums_split_shards_and_pulls_first_part():
+    siblings = [
+        {"rfilename": "Mega-Model-Q4_K_M-00002-of-00003.gguf", "size": 5.0e9},
+        {"rfilename": "Mega-Model-Q4_K_M-00003-of-00003.gguf", "size": 5.0e9},
+        {"rfilename": "Mega-Model-Q4_K_M-00001-of-00003.gguf", "size": 5.0e9},
+    ]
+    selected = whats_new._select_quant_file(siblings)
+    assert selected is not None
+    assert selected["filename"] == "Mega-Model-Q4_K_M-00001-of-00003.gguf"
+    assert selected["size_bytes"] == pytest.approx(15.0e9)
+    assert selected["size_estimated"] is False
+
+
+def test_hf_pick_without_quant_file_has_no_pull_and_estimated_size(monkeypatch, tmp_path):
+    monkeypatch.setenv("ALPACA_WHATS_NEW_CACHE_DIR", str(tmp_path / "whats_new"))
+    monkeypatch.setenv("ALPACA_WHATS_NEW_VRAM_GB", "8")
+    monkeypatch.setenv("ALPACA_WHATS_NEW_RAM_GB", "16")
+
+    async def _only_unmatched_repo(_params, _headers):
+        return [
+            _hf_repo(
+                "turintech/gemma-4-E2B-it-Artemis-GGUF",
+                downloads=90,
+                likes=12,
+                created_iso=_recent_iso(1),
+                filename="README.md",
+            )
+        ]
+
+    monkeypatch.setattr(whats_new, "_hf_query", _only_unmatched_repo)
+    monkeypatch.setattr(whats_new, "_fetch_repo_sizes", _empty_repo_sizes)
+    monkeypatch.setattr(whats_new, "_installed_ids", lambda: set())
+
+    picks = asyncio.run(whats_new._fetch_hf_candidates())
+    assert len(picks) == 1
+    pick = picks[0]
+    # No Q4_K_M file in the repo: never offer a pull with an empty filename.
+    assert pick["filename"] == ""
+    assert pick["pull_model"] is None
+    assert pick["size_estimated"] is True
+    assert pick["size_gb"] == pytest.approx(2.0 * 0.6, abs=0.1)
+
+
 def test_installed_match_uses_normalized_keys():
     keys = {whats_new._normalize_model_key("qwen3.6-35b-a3b:q4_k_m")}
     assert whats_new._is_installed("org/Qwen3.6-35B-A3B-GGUF", "Qwen3.6-35B-A3B.Q4_K_M.gguf", keys)
@@ -660,6 +717,12 @@ def test_index_styles_pull_buttons_and_mobile_overflow():
     html = (ROOT / "web" / "templates" / "index.html").read_text(encoding="utf-8")
     assert ".whats-new-pull-btn" in html
     assert "overflow-x: hidden" in html
+
+
+def test_whats_new_js_offers_choose_a_file_without_a_pull_model():
+    js = (ROOT / "web" / "static" / "js" / "whats_new.js").read_text(encoding="utf-8")
+    assert "Choose a file" in js
+    assert "size_estimated" in js
 
 
 def test_dashboard_switch_tab_handles_whats_new():

@@ -37,6 +37,21 @@ GPU_FIT_FRACTION = 0.85
 CPU_OFFLOAD_FIT_FRACTION = 0.7
 QUANT_NAME = "Q4_K_M"
 QUANT_MATCH = "q4_k_m"
+# Path or file tokens that mark auxiliary models shipped beside the real GGUF
+# (draft heads, projectors, embeddings vocab, calibration data). Pulling one of
+# these instead of the model is useless, so they never become a pick.
+HELPER_FILE_TOKENS = (
+    "mmproj",
+    "draft",
+    "dflash",
+    "mtp",
+    "eagle",
+    "speculative",
+    "projector",
+    "vocab",
+    "imatrix",
+)
+SPLIT_SUFFIX_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 PARAM_TO_GB = 0.6
 HF_LIMIT = 100
 HF_RECENT_DAYS = 60
@@ -660,18 +675,77 @@ def _is_llm_repo(repo: dict[str, Any]) -> bool:
     return True
 
 
-def _pick_quant_filename(siblings: Any) -> str:
-    """First .gguf sibling whose name mentions the preferred quant (case-insensitive)."""
+def _is_helper_file(filename: str) -> bool:
+    """True for auxiliary GGUF files (draft heads, projectors, imatrix, ...)."""
+    lowered = str(filename or "").lower()
+    return any(token in lowered for token in HELPER_FILE_TOKENS)
+
+
+def _split_group(filename: str) -> tuple[str, int] | None:
+    """Split a ``-00001-of-0000N.gguf`` name into (prefix, part count)."""
+    match = SPLIT_SUFFIX_RE.search(str(filename or ""))
+    if not match:
+        return None
+    return str(filename)[: match.start()], int(match.group(2))
+
+
+def _filter_quant_files(siblings: Any) -> list[tuple[str, float | None]]:
+    """Preferred-quant .gguf siblings as (filename, size), root files first.
+
+    Helper files are dropped: nested draft heads frequently also carry the
+    preferred quant name, so a plain first-match pick grabs the wrong file.
+    """
     if not isinstance(siblings, list):
-        return ""
+        return []
+    found: list[tuple[str, float | None]] = []
     for sibling in siblings:
         if not isinstance(sibling, dict):
             continue
         filename = str(sibling.get("rfilename") or "")
         lowered = filename.lower()
-        if lowered.endswith(".gguf") and QUANT_MATCH in lowered:
-            return filename
-    return ""
+        if not lowered.endswith(".gguf") or QUANT_MATCH not in lowered:
+            continue
+        if _is_helper_file(filename):
+            continue
+        raw_size = sibling.get("size")
+        try:
+            size_bytes: float | None = float(raw_size) if raw_size is not None else None
+        except (TypeError, ValueError):
+            size_bytes = None
+        found.append((filename, size_bytes))
+    found.sort(key=lambda item: (item[0].count("/"), item[0].lower()))
+    return found
+
+
+def _select_quant_file(siblings: Any) -> dict[str, Any] | None:
+    """Pick the preferred-quant model file, summing split shards for its size.
+
+    Returns ``filename`` (the first shard for split models, matching how
+    alpaca-puller downloads a single file), ``size_bytes`` (all shards summed
+    when the full split set is listed), and ``size_estimated`` (True when no
+    real size could be read).
+    """
+    candidates = _filter_quant_files(siblings)
+    if not candidates:
+        return None
+    filename, size_bytes = candidates[0]
+    split = _split_group(filename)
+    if split is None:
+        return {"filename": filename, "size_bytes": size_bytes, "size_estimated": size_bytes is None}
+    prefix, total_parts = split
+    parts = [item for item in candidates if (_split_group(item[0]) or ("", 0))[0] == prefix]
+    parts.sort(key=lambda item: item[0])
+    first_name, first_size = parts[0]
+    if len(parts) == total_parts and all(size is not None for _, size in parts):
+        total = sum(float(size) for _, size in parts if size is not None)
+        return {"filename": first_name, "size_bytes": total, "size_estimated": False}
+    return {"filename": first_name, "size_bytes": first_size, "size_estimated": True}
+
+
+def _pick_quant_filename(siblings: Any) -> str:
+    """First preferred-quant model filename, ignoring helper files."""
+    selected = _select_quant_file(siblings)
+    return str((selected or {}).get("filename") or "")
 
 
 async def _hf_query(params: dict[str, Any], headers: dict[str, str]) -> list[dict[str, Any]]:
@@ -731,13 +805,16 @@ async def _fetch_hf_candidates() -> list[dict[str, Any]]:
         size_info = sizes.get(repo_id)
         filename = ""
         size_bytes = 0.0
+        size_estimated = False
         if isinstance(size_info, dict):
             filename = str(size_info.get("filename") or "")
             size_bytes = float(size_info.get("size_bytes") or 0.0)
+            size_estimated = bool(size_info.get("size_estimated"))
         if not filename:
             filename = _pick_quant_filename(repo.get("siblings"))
         if size_bytes <= 0:
             size_bytes = _gb_to_bytes(_estimate_param_size_gb(repo_id))
+            size_estimated = True
         quant_gb = _bytes_to_gb(size_bytes)
         fits = _classify_fit(quant_gb, vram_gb, ram_gb)
         if fits == "drop":
@@ -749,6 +826,7 @@ async def _fetch_hf_candidates() -> list[dict[str, Any]]:
                 "filename": filename,
                 "size_bytes": size_bytes,
                 "size_gb": quant_gb,
+                "size_estimated": size_estimated,
                 "downloads": float(repo.get("downloads") or 0.0),
                 "likes": float(repo.get("likes") or 0.0),
                 "score": float(repo.get("downloads") or 0.0) + float(repo.get("likes") or 0.0),
@@ -784,21 +862,9 @@ async def _fetch_repo_sizes(repo_ids: list[str]) -> dict[str, dict[str, Any]]:
         siblings = payload.get("siblings") if isinstance(payload, dict) else None
         if not isinstance(siblings, list):
             continue
-        for sibling in siblings:
-            if not isinstance(sibling, dict):
-                continue
-            filename = str(sibling.get("rfilename") or "")
-            lowered = filename.lower()
-            if not lowered.endswith(".gguf") or QUANT_MATCH not in lowered:
-                continue
-            if sibling.get("size") is None:
-                continue
-            try:
-                size_bytes = float(sibling.get("size") or 0.0)
-            except Exception:
-                continue
-            sizes[repo_id] = {"filename": filename, "size_bytes": size_bytes}
-            break
+        selected = _select_quant_file(siblings)
+        if selected and selected.get("filename"):
+            sizes[repo_id] = selected
     return sizes
 
 

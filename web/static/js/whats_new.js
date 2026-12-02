@@ -135,21 +135,29 @@
         }
         const rows = picks
             .map((p) => {
-                const pull =
-                    !p.installed && p.pull_model
-                        ? `<button type="button" class="btn btn-primary btn-sm whats-new-pull-btn" data-pull-model="${escapeHtml(p.pull_model)}" data-pull-name="${escapeHtml(localName(p))}">Pull</button>`
-                        : '';
+                let action = '';
+                if (!p.installed) {
+                    if (p.pull_model) {
+                        action = `<button type="button" class="btn btn-primary btn-sm whats-new-pull-btn" data-pull-model="${escapeHtml(p.pull_model)}" data-pull-name="${escapeHtml(localName(p))}">Pull</button>`;
+                    } else {
+                        // No file could be resolved: never send an empty filename.
+                        // Send the user to the repo's file browser instead.
+                        const repoPage = `https://huggingface.co/${escapeHtml(p.repo)}/tree/main`;
+                        action = `<a class="btn btn-secondary btn-sm whats-new-choose-file" href="${repoPage}" target="_blank" rel="noopener noreferrer">Choose a file</a>`;
+                    }
+                }
                 const installed = p.installed ? '<span class="whats-new-metric">installed</span>' : '';
+                const sizeLabel = `${fmtNum(p.size_gb)} GB${p.size_estimated ? ' est.' : ''}`;
                 return `
                 <li class="whats-new-row">
                     <span class="whats-new-model">${escapeHtml(p.repo)}</span>
                     <span class="whats-new-metric">${escapeHtml(p.quant || '')}</span>
-                    <span class="whats-new-metric">${escapeHtml(fmtNum(p.size_gb))} GB</span>
+                    <span class="whats-new-metric">${escapeHtml(sizeLabel)}</span>
                     <span class="whats-new-metric">${escapeHtml(fmtNum(p.downloads))} dl</span>
                     <span class="whats-new-metric">${escapeHtml(fmtNum(p.likes))} likes</span>
                     <span class="whats-new-metric">${escapeHtml(p.fits || '')}</span>
                     ${installed}
-                    ${pull}
+                    ${action}
                 </li>`;
             })
             .join('');
