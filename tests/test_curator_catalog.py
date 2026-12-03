@@ -1,0 +1,181 @@
+"""Catalog: discovery union, exact native IDs, tombstones, local routes."""
+
+from __future__ import annotations
+
+import json
+
+from curator.catalog import (
+    Catalog,
+    discover_local,
+    is_paid,
+    parse_native_id,
+    route_from_native,
+)
+from curator.harness import CommandResult
+from curator.store import Store
+from tests.curator_fakes import FakeHarness, FakeHttpResponse, FakeOnlineProvider
+
+
+def test_native_id_prefix_maps_to_adapter_and_provider():
+    assert parse_native_id("opencode/deepseek-v4.1-flash-free") == ("opencode_cli", "opencode", "deepseek-v4.1-flash-free")
+    assert parse_native_id("nvidia/z-ai/glm-5.3-flash") == ("nvidia_nim", "nvidia", "z-ai/glm-5.3-flash")
+    assert parse_native_id("openrouter/recursive/flint-v1.0:free") == (
+        "openrouter_api",
+        "openrouter",
+        "recursive/flint-v1.0:free",
+    )
+    assert parse_native_id("cline-pass/cline-pass/deepseek-v4.1-flash-1017") == (
+        "cline_pass_api",
+        "cline_pass",
+        "cline-pass/deepseek-v4.1-flash-1017",
+    )
+
+
+def test_paid_test_matches_the_reference_runner():
+    assert is_paid("cline-pass/cline-pass/deepseek-v4.1-flash-1017")
+    assert is_paid("openrouter/deepseek/deepseek-v4.1-flash-1017")
+    assert not is_paid("openrouter/recursive/flint-v1.0:free")
+    assert not is_paid("opencode/deepseek-v4.1-flash-free")
+    assert not is_paid("nvidia/moonshotai/kimi-k3.1-pro")
+    assert not is_paid("orcarouter/z-ai/glm-5.3-flash-free")
+
+
+def test_route_ids_are_stable_and_opaque(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    catalog = Catalog(store)
+    first = route_from_native("opencode/flint-40b-free", context_tokens=131072, context_provenance="reported")
+    second = route_from_native("opencode/flint-40b-free", context_tokens=262144, context_provenance="reported")
+    assert first.route_id == second.route_id
+    counts = catalog.reconcile([first])
+    assert counts["inserted"] == 1
+    counts = catalog.reconcile([second])
+    assert counts["updated"] == 1 and counts["inserted"] == 0
+    rows = store.fetchall("SELECT context_tokens FROM routes WHERE native_id='opencode/flint-40b-free'")
+    assert rows[0]["context_tokens"] == 262144
+    store.close()
+
+
+def test_reconcile_tombstones_disappeared_routes_and_keeps_history(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    catalog = Catalog(store)
+    keep = route_from_native("opencode/deepseek-v4.1-flash-free", context_tokens=131072, context_provenance="reported")
+    gone = route_from_native("orcarouter/z-ai/glm-5.3-flash-free", context_tokens=131072, context_provenance="reported")
+    catalog.reconcile([keep, gone])
+    counts = catalog.reconcile([keep])
+    assert counts["tombstoned"] == 1
+    live = catalog.routes()
+    assert [row["native_id"] for row in live] == ["opencode/deepseek-v4.1-flash-free"]
+    history = catalog.routes(include_tombstoned=True)
+    assert len(history) == 2  # tombstoned, not deleted
+    store.close()
+
+
+def test_discover_opencode_keeps_exact_native_ids(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    harness = FakeHarness()
+    harness.api_data = {"data": [{"id": "opencode/deepseek-v4.1-flash-free", "context": 131072}]}
+    routes, source = _discover(harness)
+    assert source.count >= 1
+    native_ids = [route.native_id for route in routes]
+    assert "opencode/deepseek-v4.1-flash-free" in native_ids
+    assert routes[0].provider == "opencode" and routes[0].adapter == "opencode_cli"
+    store.close()
+
+
+def _discover(harness):
+    from curator.catalog import discover_opencode
+
+    return discover_opencode(harness, cwd="/tmp")
+
+
+def test_local_discovery_is_first_class_and_never_off_box(tmp_path, monkeypatch):
+    store = Store(tmp_path / "curator.db")
+    catalog = Catalog(store)
+
+    def http_get(url, headers=None, timeout=0.0):
+        if url.endswith("/v1/models"):
+            return FakeHttpResponse(200, json.dumps({"data": [{"id": "qwen3-30b--q4_k_m"}]}), {})
+        if url.endswith("/props"):
+            return FakeHttpResponse(200, json.dumps({"n_ctx": 32768}), {})
+        return FakeHttpResponse(0, "", {})
+
+    routes, report = discover_local(http_get, proxy_base_url="http://127.0.0.1:11434",
+                                    engines=(("main", "http://127.0.0.1:8080"),))
+    assert report.count == 1
+    route = routes[0]
+    assert route.native_id == "qwen3-30b--q4_k_m"  # the router ID keeps its -- separator
+    assert route.free and route.is_local and route.privacy_class == "local"
+    assert route.context_tokens == 32768 and route.context_provenance == "measured"
+    counts = catalog.reconcile(routes)
+    assert counts["inserted"] == 1
+    stored = catalog.routes()[0]
+    assert stored["privacy_class"] == "local" and stored["free"]
+    store.close()
+
+
+def test_local_discovery_reports_an_unreachable_proxy_without_losing_routes(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    catalog = Catalog(store)
+    hosted = route_from_native("opencode/flint-40b-free", context_tokens=131072, context_provenance="reported")
+    catalog.reconcile([hosted])
+
+    def http_get(url, headers=None, timeout=0.0):
+        return FakeHttpResponse(0, "connection refused", {})
+
+    routes, report = discover_local(http_get)
+    assert routes == []
+    assert any("proxy /v1/models returned 0" in error for error in report.errors)
+    live = catalog.routes()
+    assert [row["native_id"] for row in live] == ["opencode/flint-40b-free"]
+    # Discovery never tombstones on failure: only a reconcile without a route does.
+    store.close()
+
+
+def test_catalog_refresh_unions_every_source(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    catalog = Catalog(store)
+    harness = FakeHarness()
+
+    def online_factory():
+        return FakeOnlineProvider(
+            [{"name": "openrouter/recursive/flint-v1.0:free", "provider": "openrouter", "free": True,
+              "context_length": 65536}]
+        )
+
+    def http_get(url, headers=None, timeout=0.0):
+        if url.endswith("/v1/models"):
+            return FakeHttpResponse(200, json.dumps({"data": [{"id": "qwen3-30b--q4_k_m"}]}), {})
+        return FakeHttpResponse(200, json.dumps({"n_ctx": 32768}), {})
+
+
+    report = catalog.refresh(opencode_client=harness, opencode_cwd="/tmp",
+                             online_provider_factory=online_factory, http_get=http_get)
+    assert report.routes >= 3
+    native_ids = {row["native_id"] for row in catalog.routes()}
+    assert "opencode/deepseek-v4.1-flash-free" in native_ids
+    assert "openrouter/recursive/flint-v1.0:free" in native_ids
+    assert "qwen3-30b--q4_k_m" in native_ids
+    sources = {item.source for item in report.sources}
+    assert {"opencode", "online_providers", "local"} <= sources
+    store.close()
+
+
+def test_route_from_native_marks_paid_and_free():
+    free = route_from_native("opencode/deepseek-v4.1-flash-free", context_tokens=131072,
+                            context_provenance="reported")
+    paid = route_from_native("openrouter/deepseek/deepseek-v4.1-flash-1017",
+                             context_tokens=131072, context_provenance="reported")
+    assert free.free and not paid.free
+    assert free.provider == "opencode" and paid.provider == "openrouter"
+
+
+def test_vision_flag_from_native_id():
+    vision = route_from_native("nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b")
+    assert vision.vision
+    assert not route_from_native("opencode/flint-40b-free").vision
+
+
+def test_command_result_shape_used_by_probes():
+    result = CommandResult(["opencode", "run"], 0, "OK\n", "")
+    assert result.returncode == 0
+    assert "OK" in result.output
