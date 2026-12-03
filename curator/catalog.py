@@ -74,7 +74,7 @@ class DiscoveredRoute:
     price_out_microusd: int | None = None
     price_observed_at: str | None = None
     tool_support: bool = True
-    vision: bool = False
+    vision: bool | None = None
     modalities: tuple[str, ...] = ("text",)
     privacy_class: str = "hosted"
     engine: str = ""
@@ -144,7 +144,7 @@ def route_from_native(
     context_tokens: int | None = None,
     context_provenance: str = "unknown",
     output_tokens: int | None = None,
-    vision: bool = False,
+    vision: bool | None = None,
     tool_support: bool = True,
     display_name: str = "",
     price_in_microusd: int | None = None,
@@ -158,6 +158,10 @@ def route_from_native(
     free = not is_paid(native_id)
     if not family:
         family = bare.split(":")[0]
+    if vision is None:
+        # A VL/vision-looking native ID is the only signal a prefix gives us.
+        lowered = native_id.lower()
+        vision = "vision" in lowered or "vl" in lowered
     return DiscoveredRoute(
         adapter=adapter,
         provider=provider,

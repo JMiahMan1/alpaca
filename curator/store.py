@@ -440,6 +440,10 @@ class Store:
             row["payload"] = json.loads(row.pop("payload_json") or "{}")
         return rows
 
+    # --------------------------------------------------------------- jobs
+    def job(self, job_id: str) -> dict[str, Any] | None:
+        return self.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+
     # ------------------------------------------------------------- retention
     def retention_sweep(self, now_epoch: float | None = None) -> dict[str, int]:
         """Bounded housekeeping that never deletes a current data point.

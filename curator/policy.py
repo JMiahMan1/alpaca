@@ -210,12 +210,11 @@ def is_kimi_on_cline(native_id: str, provider: str) -> bool:
 
 def is_denied(native_id: str, provider: str, owner_scope: str = "", quota_group: str = "") -> str | None:
     """Deny rules keyed by route and credential scope; returns a reason or None."""
-    if is_kimi_on_cline(native_id, provider):
+    normalized = provider.replace("-", "_")
+    if is_kimi_on_cline(native_id, normalized):
         return "kimi_on_cline_denied"
-    if owner_scope == "agy" and provider == "google":
+    if owner_scope == "agy" and normalized == "google":
         return "google_one_scope_forbidden"
-    if provider == "cline_pass" and "kimi" in native_id.lower():
-        return "kimi_on_cline_denied"
     return None
 
 
@@ -471,17 +470,32 @@ def select(
         )
 
     disposition, detail = "not_requested", "free_only constraint"
-    if not constraints.free_only:
-        top_paid = paid_ranked[0] if paid_ranked else None
+    if not constraints.free_only and paid_ranked:
+        # The allowed paid last resorts are tried in the fixed table order,
+        # never in strength order: OpenRouter DeepSeek, then Cline DeepSeek.
+        ordered_paid = sorted(
+            paid_ranked,
+            key=lambda candidate: is_paid_last_resort(
+                str(candidate.route.get("native_id") or ""),
+                str(candidate.route.get("provider_id") or candidate.route.get("provider") or ""),
+            )
+            if is_paid_last_resort(
+                str(candidate.route.get("native_id") or ""),
+                str(candidate.route.get("provider_id") or candidate.route.get("provider") or ""),
+            )
+            is not None
+            else 99,
+        )
+        top_paid = ordered_paid[0]
         disposition, detail = paid_disposition(
             constraints,
             certificate,
             failed_free_attempts=failed_free_attempts,
             approvals=approvals,
             now_epoch=now_epoch,
-            route=top_paid.route if top_paid else None,
+            route=top_paid.route,
         )
-        if disposition == "allowed" and top_paid is not None:
+        if disposition == "allowed":
             ranked = [*free_ranked, top_paid]
         reasons.append(f"paid disposition {disposition}: {detail}")
         if disposition != "allowed":
