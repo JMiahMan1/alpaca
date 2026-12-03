@@ -1,0 +1,344 @@
+"""Per-call and per-job attempts, same-route transport retries, and fallthrough.
+
+Each attempt has one structured terminal result. The router examines that
+result and the exit code; it never greps a successful log for words such as
+``quota``, so a success log that mentions quota runs once and stops.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+
+from .probes import TERMINAL_FOR_REQUEST
+from .scheduler import Lease, LeaseManager
+from .store import utc_now_iso
+
+TRANSPORT_RETRIES = 3
+TRANSPORT_BACKOFF_S = 20.0
+BACKOFF_JITTER_S = 5.0
+
+# Fall through to the next eligible route on these terminal classes.
+FALLTHROUGH_STATES = frozenset(TERMINAL_FOR_REQUEST) | {"transport_error_exhausted", "verification_failed", "unknown"}
+# Retry the same route on these, before any fallthrough.
+TRANSPORT_STATES = frozenset({"transport_error"})
+# Stop the job for correction instead of churning providers.
+STOP_STATES = frozenset({"caller_error", "invalid_brief"})
+
+
+class Directive(Enum):
+    DONE = "done"
+    RETRY_SAME = "retry_same"
+    FALLTHROUGH = "fallthrough"
+    STOP = "stop"
+    RECHECK = "recheck"
+
+
+@dataclass
+class TerminalResult:
+    """The structured terminal result of one attempt."""
+
+    ok: bool
+    error_class: str | None = None
+    detail: str = ""
+    evidence: dict[str, Any] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"ok": self.ok, "error_class": self.error_class, "detail": self.detail, "evidence": self.evidence}
+
+
+@dataclass
+class AttemptOutcome:
+    """What the runner observed for one attempt."""
+
+    exit_code: int
+    terminal: TerminalResult
+    log_tail: str = ""
+
+    @property
+    def succeeded(self) -> bool:
+        return self.terminal.ok and self.exit_code == 0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "exit_code": self.exit_code,
+            "terminal": self.terminal.as_dict(),
+            "log_tail": self.log_tail[-500:],
+        }
+
+
+@dataclass
+class PlanEntry:
+    """One candidate route in a dispatch plan, with its retry bookkeeping."""
+
+    route: dict[str, Any]
+    provider: str
+    lease: Lease | None = None
+    transport_retries: int = 0
+    stall_restarts: int = 0
+    status: str = "pending"  # pending | leased | skipped_capacity | done | fallthrough | stopped
+    attempt_numbers: int = 0
+
+    @property
+    def route_id(self) -> str:
+        return str(self.route.get("id") or "")
+
+    @property
+    def native_id(self) -> str:
+        return str(self.route.get("native_id") or "")
+
+    @property
+    def concurrency_group(self) -> str:
+        return str(self.route.get("concurrency_group") or f"account:{self.provider}")
+
+
+@dataclass
+class JobResult:
+    """Final routing outcome for a job."""
+
+    status: str  # done | failed | stopped
+    route: dict[str, Any] | None = None
+    attempts: int = 0
+    fallthroughs: list[dict[str, Any]] = field(default_factory=list)
+    reason: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "native_id": (self.route or {}).get("native_id"),
+            "route_id": (self.route or {}).get("id"),
+            "attempts": self.attempts,
+            "fallthroughs": list(self.fallthroughs),
+            "reason": self.reason,
+        }
+
+
+class Router:
+    """Drives attempts across candidates with leases and retries."""
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
+        transport_retries: int = TRANSPORT_RETRIES,
+        backoff_s: float = TRANSPORT_BACKOFF_S,
+        interrupt: Callable[[PlanEntry], None] | None = None,
+        leases: LeaseManager | None = None,
+    ) -> None:
+        self.clock = clock
+        self.sleep = sleep
+        self.transport_retries = transport_retries
+        self.backoff_s = backoff_s
+        self.interrupt = interrupt
+        self.leases = leases
+
+    # ------------------------------------------------------------------ plan
+    def build_plan(
+        self,
+        selection: Any,
+        leases: LeaseManager | None = None,
+        owner_id: str = "",
+    ) -> list[PlanEntry]:
+        """Strength-ordered plan from a selection; capacity is acquired lazily."""
+        entries: list[PlanEntry] = []
+        for candidate in selection.ranked:
+            route = candidate.route
+            entries.append(PlanEntry(route=route, provider=str(route.get("provider_id") or route.get("provider") or "")))
+        return entries
+
+    def acquire(self, entry: PlanEntry, leases: LeaseManager | None, owner_id: str) -> bool:
+        """Per-provider concurrency lease. A route at its limit is skipped."""
+        if leases is None:
+            entry.status = "leased"
+            return True
+        lease = leases.acquire(entry.concurrency_group, owner_id or f"job:{entry.route_id}")
+        if lease is None:
+            entry.status = "skipped_capacity"
+            return False
+        entry.lease = lease
+        entry.status = "leased"
+        return True
+
+    # ------------------------------------------------------------- directives
+    def directive(self, outcome: AttemptOutcome, entry: PlanEntry) -> Directive:
+        """Classify one structured outcome into the next directive."""
+        terminal = outcome.terminal
+        if not terminal.ok:
+            error_class = terminal.error_class or "unknown"
+            if error_class in STOP_STATES:
+                return Directive.STOP
+            if error_class in TRANSPORT_STATES and entry.transport_retries < self.transport_retries:
+                return Directive.RETRY_SAME
+            if error_class in TRANSPORT_STATES:
+                return Directive.FALLTHROUGH
+            if error_class in FALLTHROUGH_STATES:
+                return Directive.FALLTHROUGH
+            return Directive.FALLTHROUGH
+        # A structured success with a nonzero exit is classified once, from the
+        # structured result: an inverted exit-code test re-ran finished jobs.
+        if outcome.exit_code == 0:
+            return Directive.DONE
+        return Directive.FALLTHROUGH
+
+    def evidence_class(self, outcome: AttemptOutcome) -> str:
+        if outcome.succeeded:
+            return "ok"
+        return outcome.terminal.error_class or "unknown"
+
+    # ------------------------------------------------------------------ drive
+    def run_job(
+        self,
+        selection: Any,
+        attempt_fn: Callable[[PlanEntry], AttemptOutcome],
+        *,
+        leases: LeaseManager | None = None,
+        owner_id: str = "",
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    ) -> JobResult:
+        """Run every candidate in order until one completes verified work.
+
+        Transport failures retry the same route with a bounded backoff, quota
+        and capacity failures fall through with evidence, and a caller error
+        stops the job for correction.
+        """
+        plan = self.build_plan(selection, leases, owner_id)
+        attempts = 0
+        fallthroughs: list[dict[str, Any]] = []
+        for entry in plan:
+            if not self.acquire(entry, leases, owner_id):
+                if on_event:
+                    on_event(
+                        "ROUTE_SKIPPED_CAPACITY",
+                        {"route_id": entry.route_id, "native_id": entry.native_id,
+                         "group": entry.concurrency_group},
+                    )
+                continue
+            try:
+                while True:
+                    entry.attempt_numbers += 1
+                    attempts += 1
+                    outcome = attempt_fn(entry)
+                    directive = self.directive(outcome, entry)
+                    if directive is Directive.DONE:
+                        entry.status = "done"
+                        if on_event:
+                            on_event(
+                                "ROUTE_DONE",
+                                {"route_id": entry.route_id, "native_id": entry.native_id,
+                                 "attempts": entry.attempt_numbers},
+                            )
+                        return JobResult(status="done", route=entry.route, attempts=attempts,
+                                         fallthroughs=fallthroughs)
+                    if directive is Directive.RETRY_SAME:
+                        entry.transport_retries += 1
+                        if on_event:
+                            on_event(
+                                "TRANSPORT_RETRY",
+                                {
+                                    "route_id": entry.route_id,
+                                    "native_id": entry.native_id,
+                                    "retry": entry.transport_retries,
+                                    "error_class": outcome.terminal.error_class,
+                                },
+                            )
+                        self.quiesce(entry)
+                        self.pause(entry.transport_retries)
+                        continue
+                    if directive is Directive.STOP:
+                        entry.status = "stopped"
+                        if on_event:
+                            on_event(
+                                "ROUTE_STOPPED",
+                                {"route_id": entry.route_id, "native_id": entry.native_id,
+                                 "detail": outcome.terminal.detail},
+                            )
+                        return JobResult(status="stopped", route=entry.route, attempts=attempts,
+                                         fallthroughs=fallthroughs,
+                                         reason=outcome.terminal.detail or "caller error")
+                    # FALLTHROUGH: record terminal evidence for this request.
+                    entry.status = "fallthrough"
+                    fallthroughs.append(
+                        {
+                            "route_id": entry.route_id,
+                            "native_id": entry.native_id,
+                            "provider": entry.provider,
+                            "classification": self.evidence_class(outcome),
+                            "evidence_at": utc_now_iso(),
+                            "exit_code": outcome.exit_code,
+                        }
+                    )
+                    if on_event:
+                        on_event(
+                            "ROUTE_FALLTHROUGH",
+                            {
+                                "route_id": entry.route_id,
+                                "native_id": entry.native_id,
+                                "classification": fallthroughs[-1]["classification"],
+                            },
+                        )
+                    break
+            finally:
+                self.release(entry)
+        return JobResult(
+            status="failed",
+            attempts=attempts,
+            fallthroughs=fallthroughs,
+            reason="every eligible route recorded a terminal outcome",
+        )
+
+    def quiesce(self, entry: PlanEntry) -> None:
+        """Interrupt any leftover session for this attempt before a retry."""
+        if self.interrupt is not None:
+            self.interrupt(entry)
+
+    def pause(self, retries: int) -> None:
+        """20 second initial backoff plus bounded jitter (section 6.3)."""
+        delay = self.backoff_s * retries + min(BACKOFF_JITTER_S, 1.0 * retries)
+        self.sleep(delay)
+
+    def release(self, entry: PlanEntry) -> None:
+        if entry.lease is not None and self.leases is not None:
+            self.leases.release(entry.lease)
+        entry.lease = None
+
+
+def certificate_from_fallthroughs(
+    result: JobResult,
+    *,
+    job_id: str,
+    kind: str,
+    free_routes: Sequence[dict[str, Any]],
+) -> Any:
+    """Build a free exhaustion certificate from recorded fallthrough evidence."""
+    from .policy import FreeEvidence, FreeExhaustionCertificate
+
+    known = {item["route_id"]: item for item in result.fallthroughs}
+    entries: list[FreeEvidence] = []
+    for route in free_routes:
+        route_id = str(route.get("id") or "")
+        item = known.get(route_id)
+        if item is None:
+            classification = "unknown"
+            evidence_at = ""
+            reset_at = None
+        else:
+            classification = str(item["classification"])
+            evidence_at = str(item["evidence_at"])
+            reset_at = None
+        entries.append(
+            FreeEvidence(
+                route_id=route_id,
+                native_id=str(route.get("native_id") or ""),
+                provider=str(route.get("provider_id") or route.get("provider") or ""),
+                probe_id="",
+                attempt_id="",
+                classification=classification,
+                evidence_at=evidence_at,
+                reset_at=reset_at,
+            )
+        )
+    return FreeExhaustionCertificate(job_id=job_id, kind=kind, entries=entries, created_at=utc_now_iso())

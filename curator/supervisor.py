@@ -1,0 +1,1066 @@
+"""Job supervisor: worktree ownership, stall diagnosis, completion verification.
+
+One branch, one canonical worktree, one attempt lease, and one active harness
+session per job. A fencing token rejects events from an older attempt. Every
+automatic action is logged with its evidence before it acts, so an interrupt
+that turns out to be wrong can still be reviewed afterwards.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .harness import (
+    CommandResult,
+    HarnessClient,
+    canonical,
+    message_diagnosis,
+    message_fingerprint,
+    running_shell_tool_secs,
+)
+from .probes import ProbeRunner, classify_output
+from .router import AttemptOutcome, Directive, PlanEntry, Router, TerminalResult
+from .scheduler import JobView, LaneScheduler, LeaseManager
+from .sessions import interrupt_active_in_worktree, list_sessions, verify_no_writer
+from .store import Store, epoch_to_iso, new_id, utc_now_iso
+
+# Watchdog defaults from the reference runner: five minutes quiet is a check,
+# a running shell tool is exempt up to 45 minutes.
+STALL_SECS = 300
+WATCHDOG_POLL_S = 60
+TOOL_MAX_SECS = 2700
+HEARTBEAT_S = 600
+IDLE_S = 900
+MAX_STALL_RESTARTS = 2
+LEASE_TTL_S = 900
+
+# Compatibility lines projected from persisted events. They are projections,
+# never the source of truth.
+EVENT_LINES = ("COMMIT", "IDLE15m", "STALL_CHECK", "STALLED", "RESTARTED", "DONE", "FAILED", "HEARTBEAT")
+
+REPORT_FILENAME = "report.json"
+
+# Banned weak-model artifacts (section 9.3 item 7).
+LINE_NUMBER_PREFIX = re.compile(r"^\s*\+\s*(\d{1,4}):\s+\S")
+CITATION_MARKUP = re.compile(r"</?co[:\s>]|<tool_output|tool citation", re.IGNORECASE)
+TRUNCATED_FENCE = re.compile(r"^\s*\+\s*```")
+
+
+class WatchDecision(Enum):
+    PROGRESS = "progress"
+    EXEMPT_TOOL = "exempt_tool"
+    CHECK = "check"
+    STALL = "stall"
+
+
+@dataclass
+class Diagnosis:
+    """What the supervisor saw before it decided."""
+
+    session_id: str
+    fingerprint: str
+    quiet_s: float
+    running_shell_tool_secs: int | None
+    running_task_age: float | None
+    evidence: dict[str, Any] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "fingerprint": self.fingerprint,
+            "quiet_s": round(self.quiet_s, 1),
+            "running_shell_tool_secs": self.running_shell_tool_secs,
+            "running_task_age": self.running_task_age,
+            "evidence": self.evidence,
+        }
+
+
+class StallWatchdog:
+    """Measures content growth, never the session's ``time.updated`` alone.
+
+    A long reasoning stream is healthy work: opencode does not advance
+    ``time.updated`` while a reasoning part streams, so the fingerprint counts
+    text, reasoning, tool input, and tool output sizes plus part count.
+    """
+
+    def __init__(
+        self,
+        client: HarnessClient,
+        clock: Callable[[], float] = time.time,
+        *,
+        stall_secs: int = STALL_SECS,
+        tool_max_secs: int = TOOL_MAX_SECS,
+    ) -> None:
+        self.client = client
+        self.clock = clock
+        self.stall_secs = stall_secs
+        self.tool_max_secs = tool_max_secs
+        self.last_fingerprint = ""
+        self.last_change = clock()
+        self.checked = False
+
+    def reset(self) -> None:
+        self.last_fingerprint = ""
+        self.last_change = self.clock()
+        self.checked = False
+
+    def read_message(self, session_id: str, cwd: str) -> dict[str, Any] | None:
+        return self.client.last_message(session_id, cwd=cwd)
+
+    def evaluate(self, session_id: str, cwd: str) -> WatchDecision:
+        """One watchdog evaluation, recording the diagnosis evidence it saw."""
+        now = self.clock()
+        message = self.read_message(session_id, cwd)
+        fingerprint = message_fingerprint(message)
+        if fingerprint and fingerprint != self.last_fingerprint:
+            self.last_fingerprint = fingerprint
+            self.last_change = now
+            self.checked = False
+            return WatchDecision.PROGRESS
+        quiet = now - self.last_change
+        if quiet < self.stall_secs:
+            return WatchDecision.PROGRESS
+        diagnosis = message_diagnosis(message, now)
+        tool_secs = running_shell_tool_secs(message, now)
+        diagnosis["quiet_s"] = quiet
+        diagnosis["running_shell_tool_secs"] = tool_secs
+        if tool_secs is not None and tool_secs < self.tool_max_secs:
+            # A test suite, a build, or a linter is healthy up to the ceiling.
+            return WatchDecision.EXEMPT_TOOL
+        # A running subagent stuck on 429s is a stall, not a long task.
+        self._last_diagnosis = Diagnosis(
+            session_id=session_id,
+            fingerprint=fingerprint,
+            quiet_s=quiet,
+            running_shell_tool_secs=tool_secs,
+            running_task_age=diagnosis.get("running_task_age"),
+            evidence=diagnosis,
+        )
+        if self.checked:
+            return WatchDecision.STALL
+        self.checked = True
+        return WatchDecision.CHECK
+
+    def diagnosis(self) -> Diagnosis | None:
+        return getattr(self, "_last_diagnosis", None)
+
+
+# ---------------------------------------------------------------------- git
+class GitRepo:
+    """Git access for one worktree, through an injected command runner."""
+
+    def __init__(self, worktree: str, runner: Callable[..., CommandResult]) -> None:
+        self.worktree = worktree
+        self.runner = runner
+
+    def _git(self, *args: str) -> CommandResult:
+        return self.runner(["git", *args], cwd=self.worktree, timeout=120.0)
+
+    def head(self) -> str | None:
+        result = self._git("rev-parse", "HEAD")
+        return result.stdout.strip() or None if result.returncode == 0 else None
+
+    def log_oneline(self, count: int = 5) -> list[str]:
+        result = self._git("log", "--oneline", f"-{count}")
+        return [line for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
+
+    def commits_since(self, base_sha: str | None) -> list[str]:
+        if not base_sha:
+            return []
+        result = self._git("rev-list", f"{base_sha}..HEAD")
+        if result.returncode != 0:
+            return []
+        return [line for line in result.stdout.splitlines() if line.strip()]
+
+    def status_porcelain(self) -> list[str]:
+        result = self._git("status", "--porcelain")
+        return [line for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
+
+    def untracked(self) -> list[str]:
+        return [line[3:] for line in self.status_porcelain() if line.startswith("??")]
+
+    def newest_change_mtime(self) -> float | None:
+        """Newest modification time of tracked and untracked non-ignored files."""
+        latest: float | None = None
+        for line in self.status_porcelain():
+            path = line[3:].strip()
+            candidate = Path(self.worktree) / path
+            try:
+                mtime = candidate.stat().st_mtime
+            except OSError:
+                continue
+            latest = mtime if latest is None else max(latest, mtime)
+        return latest
+
+    def diff_text(self, base_sha: str | None = None) -> str:
+        args = ["diff", base_sha] if base_sha else ["diff", "HEAD"]
+        result = self._git(*args)
+        if result.returncode != 0 and not result.stdout:
+            result = self._git("diff", "HEAD")
+        return result.stdout
+
+    def staged_diff(self) -> str:
+        return self._git("diff", "--cached").stdout
+
+    def commit(self, message: str, author: str) -> str | None:
+        result = self._git("add", "-A")
+        if result.returncode != 0:
+            return None
+        env_author = author or "Curator <curator@localhost>"
+        name, _, email = env_author.partition("<")
+        result = self._git(
+            "-c",
+            f"user.name={name.strip()}",
+            "-c",
+            f"user.email={email.strip('<> ') or 'curator@localhost'}",
+            "commit",
+            "-m",
+            message,
+        )
+        return self.head() if result.returncode == 0 else None
+
+
+# ------------------------------------------------------------------- report
+@dataclass
+class WorkerReport:
+    """The structured worker report required for DONE (section 9.3)."""
+
+    commit_sha: str | None = None
+    test_counts: dict[str, int] = field(default_factory=dict)
+    checklist: list[dict[str, Any]] = field(default_factory=list)
+    background_processes: list[str] = field(default_factory=list)
+    files_changed: list[str] = field(default_factory=list)
+    remaining_issues: list[str] = field(default_factory=list)
+    ended_because: str = "complete"
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def load(cls, path: str | Path | None) -> WorkerReport | None:
+        if not path:
+            return None
+        candidate = Path(path)
+        if not candidate.is_file():
+            return None
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        return cls(
+            commit_sha=data.get("commit_sha"),
+            test_counts=dict(data.get("test_counts") or {}),
+            checklist=list(data.get("checklist") or []),
+            background_processes=list(data.get("background_processes") or []),
+            files_changed=list(data.get("files_changed") or []),
+            remaining_issues=list(data.get("remaining_issues") or []),
+            ended_because=str(data.get("ended_because") or "complete"),
+            raw=data,
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "commit_sha": self.commit_sha,
+            "test_counts": self.test_counts,
+            "checklist": self.checklist,
+            "background_processes": self.background_processes,
+            "files_changed": self.files_changed,
+            "remaining_issues": self.remaining_issues,
+            "ended_because": self.ended_because,
+        }
+
+    def checklist_accounted(self) -> bool:
+        """Every checklist item is accounted for, with per-item evidence."""
+        if not self.checklist:
+            return False
+        return all(isinstance(item, dict) and item.get("status") for item in self.checklist)
+
+
+def detect_weak_model_artifacts(diff_text: str, report: WorkerReport | None = None) -> list[str]:
+    """Weak-model diff detectors, applied before any acceptance."""
+    findings: list[str] = []
+    added = [line for line in (diff_text or "").splitlines() if line.startswith("+")]
+    if any(LINE_NUMBER_PREFIX.match(line) for line in added):
+        findings.append("read_tool_line_numbers_copied_into_code")
+    if any(CITATION_MARKUP.search(line) for line in (diff_text or "").splitlines()):
+        findings.append("tool_citation_markup_left_in_diff")
+    fences = sum(1 for line in added if TRUNCATED_FENCE.match(line))
+    if fences % 2 == 1:
+        findings.append("half_copied_block_unbalanced_fence")
+    balance = 0
+    for line in added:
+        balance += line.count("(") - line.count(")")
+        balance += line.count("[") - line.count("]")
+        balance += line.count("{") - line.count("}")
+    if balance != 0:
+        findings.append("half_copied_block_unbalanced_brackets")
+    if report is not None:
+        only_tests = bool(report.test_counts) and not report.files_changed
+        if only_tests and not report.checklist_accounted():
+            findings.append("empty_report_claims_success_after_running_tests")
+        if not report.files_changed and report.ended_because == "complete":
+            findings.append("no_files_changed_claims_complete")
+    return findings
+
+
+@dataclass
+class SupervisorConfig:
+    stall_secs: int = STALL_SECS
+    poll_s: int = WATCHDOG_POLL_S
+    tool_max_secs: int = TOOL_MAX_SECS
+    heartbeat_s: int = HEARTBEAT_S
+    idle_s: int = IDLE_S
+    max_stall_restarts: int = MAX_STALL_RESTARTS
+    lease_ttl_s: int = LEASE_TTL_S
+    commit_message: str = "Curator: supervised job progress"
+
+
+def package_fingerprint() -> str:
+    """Immutable content hash of this package, recorded per job."""
+    digest = hashlib.sha256()
+    root = Path(__file__).resolve().parent
+    for path in sorted(root.glob("*.py")):
+        digest.update(path.name.encode())
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:32]
+
+
+@dataclass
+class AttemptState:
+    """One live attempt: its process, session, and watchdog bookkeeping."""
+
+    attempt_id: str
+    entry: PlanEntry
+    session_id: str = ""
+    handle: Any = None
+    started_at: float = 0.0
+    prompt: str = ""
+    log_path: str | None = None
+    transport_retries: int = 0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "attempt_id": self.attempt_id,
+            "route_id": self.entry.route_id,
+            "native_id": self.entry.native_id,
+            "session_id": self.session_id,
+            "started_at": epoch_to_iso(self.started_at),
+        }
+
+
+Launcher = Callable[[PlanEntry, str, bool, AttemptState], Any]
+
+
+class Supervisor:
+    """Runs one job: attempts, stalls, verification, events."""
+
+    def __init__(
+        self,
+        store: Store,
+        harness: HarnessClient,
+        launcher: Launcher,
+        *,
+        router: Router | None = None,
+        leases: LeaseManager | None = None,
+        clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
+        config: SupervisorConfig | None = None,
+        printer: Callable[[str], None] | None = None,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        probe_runner: ProbeRunner | None = None,
+        git_factory: Callable[[str], GitRepo] | None = None,
+    ) -> None:
+        self.store = store
+        self.harness = harness
+        self.launcher = launcher
+        self.router = router or Router()
+        self.leases = leases
+        self.clock = clock
+        self.sleep = sleep
+        self.config = config or SupervisorConfig()
+        self.printer = printer
+        self.on_event = on_event
+        self.probe_runner = probe_runner
+        self._git_factory = git_factory
+        self.lines: list[str] = []
+
+    # ------------------------------------------------------------------ git
+    def git(self, worktree: str) -> GitRepo:
+        if self._git_factory is not None:
+            return self._git_factory(worktree)
+        from .harness import subprocess_runner
+
+        return GitRepo(worktree, subprocess_runner)
+
+    # ----------------------------------------------------------------- events
+    def emit(self, job_id: str, event_type: str, payload: dict[str, Any] | None = None, *, dedupe: str | None = None) -> None:
+        """Persist the event, then project the compatibility line."""
+        self.store.append_event(job_id, event_type, payload or {}, dedupe_key=dedupe)
+        if event_type in EVENT_LINES:
+            line = self._compat_line(event_type, payload or {})
+        else:
+            line = json.dumps({"event": event_type, "job_id": job_id, **(payload or {})}, sort_keys=True)
+        self.lines.append(line)
+        if self.printer is not None:
+            self.printer(line)
+        if self.on_event is not None:
+            self.on_event(event_type, payload or {})
+
+    def _compat_line(self, event_type: str, payload: dict[str, Any]) -> str:
+        worktree = payload.get("worktree") or ""
+        model = payload.get("native_id") or payload.get("model") or ""
+        session = payload.get("session_id") or ""
+        if event_type == "COMMIT":
+            return f"COMMIT {Path(worktree).name if worktree else ''}: {payload.get('subject', '')}".rstrip(": ")
+        if event_type == "IDLE15m":
+            return f"IDLE15m {Path(worktree).name if worktree else ''} (uncommitted changes untouched 15 min)"
+        if event_type == "STALL_CHECK":
+            return f"STALL_CHECK {session} quiet {payload.get('quiet_s', 0):.0f}s, reading newest message"
+        if event_type == "STALLED":
+            return f"STALLED {session} on {model} after {payload.get('quiet_s', 0):.0f}s, interrupting"
+        if event_type == "RESTARTED":
+            return f"RESTARTED {model} fresh ({payload.get('restart', 0)}/{self.config.max_stall_restarts})"
+        if event_type == "DONE":
+            return f"DONE {payload.get('job_id', '')} on {model}"
+        if event_type == "FAILED":
+            return f"FAILED {payload.get('job_id', '')} {payload.get('reason', '')}"
+        if event_type == "HEARTBEAT":
+            return f"HEARTBEAT {payload.get('job_id', '')}"
+        return f"{event_type} {json.dumps(payload, sort_keys=True)}"
+
+    # ------------------------------------------------------------------ jobs
+    def create_job(
+        self,
+        *,
+        worktree: str,
+        brief_path: str,
+        kind: str = "backend_agentic",
+        lane: int = 3,
+        priority: int = 3,
+        privacy: str = "private",
+        branch: str | None = None,
+        requested_by: str = "cli",
+        base_sha: str | None = None,
+    ) -> str:
+        """Create a durable job row with its brief hash and supervisor identity."""
+        brief = Path(brief_path)
+        brief_sha = hashlib.sha256(brief.read_bytes()).hexdigest() if brief.is_file() else ""
+        job_id = new_id("job")
+        now = utc_now_iso()
+        self.store.execute(
+            "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
+            " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
+            " supervisor_version, supervisor_hash)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                job_id,
+                "local",
+                canonical(worktree),
+                branch or "",
+                1,
+                base_sha,
+                privacy,
+                kind,
+                priority,
+                lane,
+                0,
+                "requested",
+                str(brief),
+                brief_sha,
+                requested_by,
+                now,
+                now,
+                __version__,
+                package_fingerprint(),
+            ),
+        )
+        return job_id
+
+    def job(self, job_id: str) -> dict[str, Any] | None:
+        return self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+
+    def _set_state(self, job_id: str, state: str) -> None:
+        self.store.execute(
+            "UPDATE jobs SET state=?, updated_at=? WHERE id=?", (state, utc_now_iso(), job_id)
+        )
+
+    # ------------------------------------------------------------------ run
+    def run(self, job_id: str, selection: Any) -> dict[str, Any]:
+        """Supervise the job to a terminal state, projecting events as it goes."""
+        job = self.job(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        worktree = job["worktree"]
+        git = self.git(worktree)
+        base_sha = job.get("base_sha") or git.head()
+        if not job.get("base_sha"):
+            self.store.execute("UPDATE jobs SET base_sha=? WHERE id=?", (base_sha, job_id))
+            job["base_sha"] = base_sha
+        self._set_state(job_id, "running")
+        self.emit(job_id, "JOB_STARTED", {"worktree": worktree, "base_sha": base_sha, "kind": job.get("kind")})
+
+        # Ownership pre-flight: interrupt every active session in this worktree.
+        interrupt_active_in_worktree(
+            self.harness, worktree, now=self.clock(), log=self._log(job_id), store=self.store, job_id=job_id
+        )
+        if not verify_no_writer(self.harness, worktree, now=self.clock()):
+            self._set_state(job_id, "failed")
+            reason = "a writer is still active in the worktree"
+            self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
+            return {"status": "failed", "reason": reason}
+
+        plan = self.router.build_plan(selection)
+        fallthroughs: list[dict[str, Any]] = []
+        attempts = 0
+        for entry in plan:
+            if not self.router.acquire(entry, self.leases, job_id):
+                self.emit(
+                    job_id,
+                    "ROUTE_SKIPPED_CAPACITY",
+                    {"native_id": entry.native_id, "group": entry.concurrency_group},
+                )
+                continue
+            try:
+                while True:
+                    outcome = self._supervise_attempt(job, entry)
+                    attempts += entry.attempt_numbers
+                    directive = self.router.directive(outcome, entry)
+                    if directive is Directive.DONE:
+                        self._set_state(job_id, "awaiting_review")
+                        self.emit(
+                            job_id,
+                            "DONE",
+                            {"job_id": job_id, "native_id": entry.native_id, "worktree": worktree},
+                        )
+                        return {
+                            "status": "awaiting_review",
+                            "native_id": entry.native_id,
+                            "attempts": attempts,
+                            "fallthroughs": fallthroughs,
+                        }
+                    if directive is Directive.RETRY_SAME:
+                        entry.transport_retries += 1
+                        self.emit(
+                            job_id,
+                            "TRANSPORT_RETRY",
+                            {"native_id": entry.native_id, "retry": entry.transport_retries,
+                             "error_class": outcome.terminal.error_class},
+                        )
+                        self.router.quiesce(entry)
+                        self.router.pause(entry.transport_retries)
+                        continue
+                    if directive is Directive.STOP:
+                        self._set_state(job_id, "failed")
+                        self.emit(
+                            job_id,
+                            "FAILED",
+                            {"job_id": job_id, "reason": outcome.terminal.detail or "caller error"},
+                        )
+                        return {
+                            "status": "failed",
+                            "reason": outcome.terminal.detail or "caller error",
+                            "attempts": attempts,
+                            "fallthroughs": fallthroughs,
+                        }
+                    # FALLTHROUGH with evidence for the free exhaustion certificate.
+                    classification = self.router.evidence_class(outcome)
+                    fallthroughs.append(
+                        {
+                            "route_id": entry.route_id,
+                            "native_id": entry.native_id,
+                            "provider": entry.provider,
+                            "classification": classification,
+                            "detail": outcome.terminal.detail,
+                            "evidence_at": utc_now_iso(),
+                            "exit_code": outcome.exit_code,
+                        }
+                    )
+                    self.emit(
+                        job_id,
+                        "ROUTE_FALLTHROUGH",
+                        {"native_id": entry.native_id, "classification": classification},
+                    )
+                    break
+            finally:
+                self.router.release(entry)
+        self._set_state(job_id, "failed")
+        reason = "every eligible route recorded a terminal outcome"
+        self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
+        return {"status": "failed", "reason": reason, "attempts": attempts, "fallthroughs": fallthroughs}
+
+    # -------------------------------------------------------------- attempts
+    def _supervise_attempt(self, job: dict[str, Any], entry: PlanEntry) -> AttemptOutcome:
+        """Launch one attempt and watch it: stalls restart the same model fresh."""
+        brief_path = job.get("brief_path") or ""
+        report_path = Path("data/curator/jobs") / job["id"] / REPORT_FILENAME
+        watchdog = StallWatchdog(
+            self.harness,
+            self.clock,
+            stall_secs=self.config.stall_secs,
+            tool_max_secs=self.config.tool_max_secs,
+        )
+        while True:
+            resume = entry.stall_restarts > 0 or entry.transport_retries > 0
+            prompt = self._prompt(brief_path, resume=resume)
+            state = AttemptState(attempt_id=new_id("att"), entry=entry, started_at=self.clock(), prompt=prompt)
+            entry.attempt_numbers += 1
+            handle = self.launcher(entry, prompt, resume, state)
+            state.handle = handle
+            self._record_attempt(job, state)
+            self.emit(
+                job["id"],
+                "ATTEMPT_STARTED",
+                {
+                    "attempt_id": state.attempt_id,
+                    "native_id": entry.native_id,
+                    "resume": resume,
+                    "transport_retry": entry.transport_retries,
+                    "stall_restart": entry.stall_restarts,
+                },
+            )
+            restart, stall_exhausted = self._watch_attempt(job, state, watchdog)
+            exit_code = self._exit_code(handle)
+            outcome = self._terminal_result(job, state, exit_code, report_path)
+            error_class = outcome.terminal.error_class or ("ok" if outcome.terminal.ok else "unknown")
+            self._close_attempt(job, state, exit_code, error_class)
+            if restart:
+                watchdog.reset()
+                continue
+            if stall_exhausted:
+                # Two fresh restarts on this model already happened: fall
+                # through to the next route with evidence.
+                return AttemptOutcome(
+                    exit_code=exit_code,
+                    terminal=TerminalResult(
+                        ok=False,
+                        error_class="stalled_exhausted",
+                        detail="stall restarts exhausted on this route",
+                        evidence={"session_id": state.session_id},
+                    ),
+                )
+            return outcome
+
+    def _watch_attempt(
+        self,
+        job: dict[str, Any],
+        state: AttemptState,
+        watchdog: StallWatchdog,
+    ) -> tuple[bool, bool]:
+        """Poll watchdog iterations until the process exits or a stall is confirmed.
+
+        Returns ``(restart, stall_exhausted)``: a confirmed stall with restart
+        budget left relaunches the same model in a fresh session, a confirmed
+        stall after two fresh restarts falls through, and a finished process
+        returns to the caller for completion verification.
+        """
+        worktree = job["worktree"]
+        job_id = job["id"]
+        started = state.started_at
+        last_heartbeat = started
+        last_head = self.git(worktree).head()
+        idle_emitted = False
+        while True:
+            handle = state.handle
+            if handle is not None and handle.poll() is not None:
+                return False, False
+            now = self.clock()
+            if not state.session_id:
+                state.session_id = self._resolve_session(worktree)
+            if state.session_id:
+                decision = watchdog.evaluate(state.session_id, worktree)
+                if decision is WatchDecision.PROGRESS:
+                    pass
+                elif decision is WatchDecision.EXEMPT_TOOL:
+                    self._note_once(
+                        job_id,
+                        state.session_id,
+                        "long tool running, not a stall",
+                        {
+                            "quiet_s": now - watchdog.last_change,
+                            "tool_secs": running_shell_tool_secs(self._last_message(job_id, state), now),
+                        },
+                    )
+                elif decision is WatchDecision.CHECK:
+                    diagnosis = watchdog.diagnosis()
+                    self.emit(
+                        job_id,
+                        "STALL_CHECK",
+                        {
+                            "session_id": state.session_id,
+                            "quiet_s": diagnosis.quiet_s if diagnosis else watchdog.stall_secs,
+                            "fingerprint": diagnosis.fingerprint if diagnosis else "",
+                            "worktree": worktree,
+                            "evidence": diagnosis.as_dict() if diagnosis else {},
+                        },
+                        dedupe=f"stall_check:{job_id}:{state.session_id}:{int(started)}",
+                    )
+                elif decision is WatchDecision.STALL:
+                    diagnosis = watchdog.diagnosis()
+                    self.emit(
+                        job_id,
+                        "STALLED",
+                        {
+                            "session_id": state.session_id,
+                            "native_id": state.entry.native_id,
+                            "quiet_s": diagnosis.quiet_s if diagnosis else watchdog.stall_secs,
+                            "worktree": worktree,
+                            "evidence": diagnosis.as_dict() if diagnosis else {},
+                        },
+                        dedupe=f"stalled:{job_id}:{state.session_id}:{int(started)}",
+                    )
+                    # Interrupt the session by ID first, then the client:
+                    # killing the client alone leaves the server session alive.
+                    self.harness.interrupt_session(state.session_id, cwd=worktree)
+                    if handle is not None:
+                        handle.terminate()
+                    if state.entry.stall_restarts < self.config.max_stall_restarts:
+                        state.entry.stall_restarts += 1
+                        self.emit(
+                            job_id,
+                            "RESTARTED",
+                            {
+                                "native_id": state.entry.native_id,
+                                "restart": state.entry.stall_restarts,
+                                "session_id": state.session_id,
+                                "worktree": worktree,
+                            },
+                        )
+                        return True, False
+                    self.emit(
+                        job_id,
+                        "FALLTHROUGH_AFTER_STALL",
+                        {"native_id": state.entry.native_id, "session_id": state.session_id},
+                    )
+                    return False, True
+            head = self.git(worktree).head()
+            if head and head != last_head:
+                subject = self._head_subject(worktree)
+                self.emit(
+                    job_id,
+                    "COMMIT",
+                    {"worktree": worktree, "sha": head, "subject": subject, "ahead_of_base": True},
+                    dedupe=f"commit:{job_id}:{head}",
+                )
+                last_head = head
+                idle_emitted = False
+            mtime = self.git(worktree).newest_change_mtime()
+            if mtime is not None and (now - mtime) >= self.config.idle_s and not idle_emitted:
+                self.emit(
+                    job_id,
+                    "IDLE15m",
+                    {"worktree": worktree, "idle_s": int(now - mtime)},
+                    dedupe=f"idle:{job_id}:{int(now - mtime) // self.config.idle_s}",
+                )
+                idle_emitted = True
+            if (now - last_heartbeat) >= self.config.heartbeat_s:
+                self.emit(
+                    job_id,
+                    "HEARTBEAT",
+                    {"job_id": job_id, "native_id": state.entry.native_id,
+                     "session_id": state.session_id, "worktree": worktree},
+                    dedupe=f"heartbeat:{job_id}:{int(now) // self.config.heartbeat_s}",
+                )
+                last_heartbeat = now
+            self.sleep(self.config.poll_s)
+
+    def _prompt(self, brief_path: str, *, resume: bool) -> str:
+        if not brief_path:
+            return "Read the instructions in the brief and carry them out."
+        instruction = f"Read the instructions in {brief_path} and carry them out."
+        if resume:
+            instruction = (
+                f"{instruction} This is a FRESH session resuming after a stall: first run git status,"
+                " git log --oneline -5 and git diff --stat in this worktree to see what the previous session"
+                " already did, keep what is right, and continue from there. Commit after each working step."
+            )
+        return instruction
+
+    def _resolve_session(self, worktree: str) -> str:
+        """Newest session in the worktree, from the unsorted full list."""
+        sessions = list_sessions(self.harness, cwd=worktree)
+        candidates = [session for session in sessions if session.directory == canonical(worktree)]
+        if not candidates:
+            return ""
+        newest = max(
+            candidates,
+            key=lambda session: (session.updated_epoch if session.updated_epoch is not None else 0.0),
+        )
+        return newest.id
+
+    def _last_message(self, job_id: str, state: AttemptState) -> dict[str, Any] | None:
+        if not state.session_id:
+            return None
+        return self.harness.last_message(state.session_id, cwd=self._worktree(job_id))
+
+    def _worktree(self, job_id: str) -> str:
+        job = self.job(job_id)
+        return job["worktree"] if job else "."
+
+    def _exit_code(self, handle: Any) -> int:
+        if handle is None:
+            return -1
+        poll = getattr(handle, "poll", None)
+        if callable(poll):
+            code = poll()
+            if code is not None:
+                return int(code)
+        wait = getattr(handle, "wait", None)
+        if callable(wait):
+            return int(wait())
+        return -1
+
+    def _terminal_result(
+        self,
+        job: dict[str, Any],
+        state: AttemptState,
+        exit_code: int,
+        report_path: Path,
+    ) -> AttemptOutcome:
+        """Structured terminal result: classification plus completion verification.
+
+        A success log containing the word ``quota`` is not evidence of failure,
+        and a nonzero exit with success text is classified once from the
+        structured result.
+        """
+        report = WorkerReport.load(report_path)
+        log_tail = self._log_tail(state)
+        if exit_code != 0:
+            outcome = classify_output(log_tail, exit_code)
+            return AttemptOutcome(
+                exit_code=exit_code,
+                terminal=TerminalResult(ok=False, error_class=outcome.state, detail=outcome.sanitized_error),
+                log_tail=log_tail,
+            )
+        verified, reasons = self.verify_completion(job, report, log_tail, state.session_id)
+        if not verified:
+            return AttemptOutcome(
+                exit_code=exit_code,
+                terminal=TerminalResult(
+                    ok=False,
+                    error_class="verification_failed",
+                    detail="; ".join(reasons) or "completion verification failed",
+                    evidence={"reasons": reasons},
+                ),
+                log_tail=log_tail,
+            )
+        return AttemptOutcome(
+            exit_code=exit_code,
+            terminal=TerminalResult(
+                ok=True,
+                evidence={"report": report.as_dict() if report else {}, "worktree": job["worktree"]},
+            ),
+            log_tail=log_tail,
+        )
+
+    def _log_tail(self, state: AttemptState) -> str:
+        path = state.log_path
+        if not path:
+            return ""
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                handle.seek(0, os.SEEK_END)
+                size = handle.tell()
+                handle.seek(max(0, size - 8192))
+                return handle.read()
+        except OSError:
+            return ""
+
+    # ----------------------------------------------------------- verification
+    def verify_completion(
+        self,
+        job: dict[str, Any],
+        report: WorkerReport | None,
+        log_tail: str,
+        exclude_ids: str = "",
+    ) -> tuple[bool, list[str]]:
+        """Section 9.3: exit zero is not done.
+
+        Rejects exit zero without a new commit, with a dirty tree, with
+        background tests still running, with exhausted context, with an
+        unaccounted checklist, or when the diff carries weak-model artifacts.
+        """
+        reasons: list[str] = []
+        worktree = job["worktree"]
+        base_sha = job.get("base_sha")
+        git = self.git(worktree)
+
+        if report is None:
+            reasons.append("no structured worker report")
+        else:
+            if not report.commit_sha:
+                reasons.append("worker report names no commit")
+            if not report.test_counts:
+                reasons.append("worker report names no verification counts")
+            if not report.checklist_accounted():
+                reasons.append("brief checklist items are not all accounted for")
+            if report.background_processes:
+                reasons.append(f"background processes still reported: {report.background_processes}")
+            if report.ended_because not in ("complete", "checkpoint"):
+                reasons.append(f"worker ended because of {report.ended_because}")
+            if report.remaining_issues and not report.checklist_accounted():
+                reasons.append("remaining issues reported without per-item evidence")
+
+        commits = git.commits_since(base_sha)
+        head = git.head()
+        if not commits:
+            reasons.append("no new commit since base_sha: exit zero without a commit is not done")
+        elif report is not None and report.commit_sha and report.commit_sha != head:
+            reasons.append(f"reported commit {report.commit_sha[:12]} is not HEAD {str(head)[:12]}")
+
+        dirty = git.status_porcelain()
+        if dirty:
+            reasons.append(f"worktree is not clean: {len(dirty)} changed paths (explain or commit them)")
+
+        if not verify_no_writer(self.harness, worktree, now=self.clock(), exclude=self._job_session_ids(job, exclude_ids)):
+            reasons.append("a harness session is still active in the worktree")
+
+        findings = detect_weak_model_artifacts(git.diff_text(base_sha), report)
+        if findings:
+            reasons.append(f"weak-model diff artifacts: {', '.join(findings)}")
+
+        if "maximum context" in (log_tail or "").lower() or "compress" in (log_tail or "").lower():
+            reasons.append("worker stopped on a context limit or compression")
+        return (not reasons), reasons
+
+    # ----------------------------------------------------------- correct edit
+    def commit_a_correct_edit(
+        self,
+        job: dict[str, Any],
+        *,
+        message: str | None = None,
+        review_note: str = "",
+    ) -> dict[str, Any]:
+        """Bounded exception: a tiny job churning while a correct edit exists.
+
+        The supervisor reviews the edit, commits it with the prescribed message,
+        records the action with the diff hash and rationale, and continues to
+        the review gate. It is not a way to accept unfinished work.
+        """
+        job_id = job["id"]
+        git = self.git(job["worktree"])
+        diff = git.diff_text(job.get("base_sha"))
+        diff_sha = hashlib.sha256((diff or "").encode()).hexdigest()[:32]
+        findings = detect_weak_model_artifacts(diff)
+        if findings:
+            return {"committed": False, "reason": f"weak-model artifacts: {', '.join(findings)}", "diff_sha": diff_sha}
+        if not git.status_porcelain():
+            return {"committed": False, "reason": "no edit to commit", "diff_sha": diff_sha}
+        commit_message = message or self.config.commit_message
+        sha = git.commit(commit_message, job.get("requested_by") or "Curator")
+        if sha is None:
+            return {"committed": False, "reason": "git commit failed", "diff_sha": diff_sha}
+        self.emit(
+            job_id,
+            "supervisor_action",
+            {
+                "action": "commit_a_correct_edit",
+                "diff_sha": diff_sha,
+                "commit": sha,
+                "rationale": review_note or "tiny job churned between models with a correct edit present",
+                "message": commit_message,
+            },
+            dedupe=f"commit_correct:{job_id}:{sha}",
+        )
+        return {"committed": True, "commit": sha, "diff_sha": diff_sha, "message": commit_message}
+
+    # -------------------------------------------------------------- internals
+    def _record_attempt(self, job: dict[str, Any], state: AttemptState) -> None:
+        entry = state.entry
+        self.store.execute(
+            "INSERT INTO attempts (id, job_id, selection_id, route_id, account_id, org, attempt_number,"
+            " transport_retry, stall_restart, session_id, process_group, fencing_token, started_at, ended_at,"
+            " exit_code, error_class, result_class, cost_microusd)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                state.attempt_id,
+                job["id"],
+                None,
+                entry.route_id,
+                None,
+                None,
+                entry.attempt_numbers,
+                entry.transport_retries,
+                entry.stall_restarts,
+                state.session_id or None,
+                str(getattr(state.handle, "pgid", "") or ""),
+                entry.lease.fencing_token if entry.lease else None,
+                epoch_to_iso(state.started_at),
+                None,
+                None,
+                None,
+                "running",
+                0,
+            ),
+        )
+        if state.session_id:
+            self.store.execute(
+                "INSERT OR REPLACE INTO sessions (id, attempt_id, harness, harness_session_id, directory,"
+                " last_progress_at, progress_fingerprint, state, deleted_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    f"sess_{state.session_id}",
+                    state.attempt_id,
+                    "opencode",
+                    state.session_id,
+                    job["worktree"],
+                    utc_now_iso(),
+                    "",
+                    "active",
+                    None,
+                ),
+            )
+
+    def _job_session_ids(self, job: dict[str, Any], extra: str = "") -> list[str]:
+        """Session IDs this job's own attempts used, never counted as writers."""
+        rows = self.store.fetchall(
+            "SELECT session_id FROM attempts WHERE job_id=? AND session_id IS NOT NULL", (job["id"],)
+        )
+        ids = [str(row["session_id"]) for row in rows if row["session_id"]]
+        if extra:
+            ids.append(extra)
+        return ids
+
+    def _close_attempt(self, job: dict[str, Any], state: AttemptState, exit_code: int, error_class: str) -> None:
+        self.store.execute(
+            "UPDATE attempts SET ended_at=?, exit_code=?, error_class=?, result_class=? WHERE id=?",
+            (utc_now_iso(), exit_code, error_class, "finished", state.attempt_id),
+        )
+
+    def _note_once(self, job_id: str, session_id: str, note: str, payload: dict[str, Any]) -> None:
+        self.emit(
+            job_id,
+            "WATCH_NOTE",
+            {"session_id": session_id, "note": note, **payload},
+            dedupe=f"watch_note:{job_id}:{session_id}:{note}",
+        )
+
+    def _log(self, job_id: str) -> Callable[[str], None]:
+        def log(message: str) -> None:
+            self.store.append_event(job_id, "supervisor_action", {"action": "session_hygiene", "message": message})
+
+        return log
+
+    def _head_subject(self, worktree: str) -> str:
+        git = self.git(worktree)
+        lines = git.log_oneline(1)
+        return lines[0].split(" ", 1)[1] if lines and " " in lines[0] else (lines[0] if lines else "")
+
+
+def jobs_view(store: Store) -> list[JobView]:
+    """All jobs as scheduler views, for the CLI and dashboards."""
+    from .scheduler import job_from_row
+
+    return [job_from_row(row) for row in store.fetchall("SELECT * FROM jobs ORDER BY created_at")]
+
+
+def lane_scheduler() -> LaneScheduler:
+    return LaneScheduler()

@@ -1,0 +1,467 @@
+"""Versioned capability observations, normalization, decay, and ranking.
+
+Raw evidence is normalized within its own dated snapshot, so an Elo is never
+compared with a pass rate or another site's Elo. Missing evidence stays
+unknown, never zero. The ranker filters hard constraints first and then applies
+a versioned utility; cost is a hard ceiling and paid routes are a separate
+lower-priority tier, not a small penalty a strong model can overcome.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+from .store import Store, new_id, utc_now_iso
+
+SCORING_VERSION = 1
+PRIOR_WEIGHT = 2.0
+PRIOR_SCORE = 50.0
+SOURCE_WEIGHT_CAP = 0.5  # one source family may carry at most half the weight
+ESTABLISHED_CONFIDENCE = 0.5
+
+# The seven public kinds. ``small_fix`` is a routing feature, not an eighth kind.
+KINDS = (
+    "frontend_ui",
+    "backend_agentic",
+    "tests_ci",
+    "reasoning_planning",
+    "vision_research",
+    "long_context",
+    "writing",
+)
+
+# Source reliability and half-life in days, versioned configuration.
+SOURCES: dict[str, dict[str, Any]] = {
+    "public_leaderboard": {"reliability": 1.0, "half_life_days": 120, "required_samples": 1},
+    "alpaca_benchmark": {"reliability": 1.0, "half_life_days": 90, "required_samples": 1},
+    "job_outcome": {"reliability": 0.9, "half_life_days": 45, "required_samples": 3},
+}
+
+# Dated provisional priors from section 5.1 (2026-12-02). They are priors, not
+# permanent hard-coded ranks: an importer replaces them with verified snapshots.
+SEED_OBSERVATIONS: tuple[dict[str, Any], ...] = (
+    {"family": "deepseek-v4.1-flash", "kind": "frontend_ui", "source_type": "public_leaderboard",
+     "source_id": "webdev-arena", "source_date": "2026-12-02", "raw_value": 1664.0, "sample_size": 1},
+    {"family": "kimi-k3", "kind": "frontend_ui", "source_type": "public_leaderboard",
+     "source_id": "webdev-arena", "source_date": "2026-12-02", "raw_value": 1656.0, "sample_size": 1},
+    {"family": "glm-5.3", "kind": "frontend_ui", "source_type": "public_leaderboard",
+     "source_id": "webdev-arena", "source_date": "2026-12-02", "raw_value": 1622.0, "sample_size": 1},
+    {"family": "flint", "kind": "backend_agentic", "source_type": "public_leaderboard",
+     "source_id": "cursorbench", "source_date": "2026-12-02", "raw_value": 1640.0, "sample_size": 1},
+    {"family": "deepseek-v4.1-flash", "kind": "backend_agentic", "source_type": "public_leaderboard",
+     "source_id": "swe-bench-pro", "source_date": "2026-12-02", "raw_value": 1608.0, "sample_size": 1},
+    {"family": "flint", "kind": "tests_ci", "source_type": "public_leaderboard",
+     "source_id": "swe-bench-pro", "source_date": "2026-12-02", "raw_value": 1632.0, "sample_size": 1},
+    {"family": "nemotron-3-ultra", "kind": "reasoning_planning", "source_type": "public_leaderboard",
+     "source_id": "webdev-arena", "source_date": "2026-12-02", "raw_value": 1660.0, "sample_size": 1},
+    {"family": "nemotron-3-ultra", "kind": "long_context", "source_type": "public_leaderboard",
+     "source_id": "webdev-arena", "source_date": "2026-12-02", "raw_value": 1680.0, "sample_size": 1},
+)
+
+# Strength order per kind among the free routes, as family substrings. Position
+# zero is the strongest. Used for candidate ordering and for focus mode.
+STRENGTH_ORDER: dict[str, tuple[str, ...]] = {
+    "frontend_ui": ("deepseek-v4.1-flash", "kimi-k3", "glm-5.3", "gemini", "nemotron", "flint", "north-mini"),
+    "backend_agentic": ("flint", "deepseek-v4.1-flash", "glm-5.3", "kimi-k3", "north-mini", "gemini"),
+    "tests_ci": ("flint", "deepseek-v4.1-flash", "glm-5.3", "north-mini", "kimi-k3"),
+    "reasoning_planning": ("nemotron-3-ultra", "deepseek-v4.1-flash", "glm-5.3", "gemini"),
+    "long_context": ("nemotron-3-ultra", "deepseek-v4.1-flash", "gemini", "glm-5.3"),
+    "writing": ("deepseek-v4.1-flash", "gemini", "glm-5.3", "kimi-k3"),
+    "vision_research": ("nemotron-3.5-super-vl", "nemotron-3-super-vl", "vision", "vl"),
+}
+
+# Expected latency prior in seconds, used only as a tie-break and for focus
+# mode ordering. Slow steps are a health signal, not a success score.
+LATENCY_PRIOR_S = {
+    "north-mini": 45.0,
+    "flint": 180.0,
+    "deepseek-v4.1-flash": 240.0,
+    "glm-5.3": 300.0,
+    "kimi-k3": 300.0,
+    "nemotron": 300.0,
+    "gemini": 120.0,
+}
+
+
+@dataclass
+class Observation:
+    """One dated capability observation for one model."""
+
+    model_id: str
+    kind: str
+    source_type: str
+    source_id: str = ""
+    source_date: str = ""
+    raw_value: float | None = None
+    normalized_score: float | None = None
+    sample_size: int = 1
+    grader_version: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class Score:
+    model_id: str
+    kind: str
+    score: float
+    confidence: float
+    source_count: int
+    scoring_version: int
+    status: str  # provisional with one source family, established with two
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "model_id": self.model_id,
+            "kind": self.kind,
+            "score": round(self.score, 3),
+            "confidence": round(self.confidence, 3),
+            "source_count": self.source_count,
+            "scoring_version": self.scoring_version,
+            "status": self.status,
+        }
+
+
+def _parse_date(value: str) -> datetime | None:
+    for fmt in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(value[:19], fmt).replace(tzinfo=UTC)
+        except (ValueError, TypeError):
+            continue
+    return None
+
+
+def _family_of(native_id: str) -> str:
+    family = native_id.split(":")[0]
+    for prefix in ("opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/", "cohere/", "cline-pass/", "cloudflare-workers-ai/", "local/"):
+        family = family.removeprefix(prefix)
+    return family
+
+
+def seed_observations(store: Store, family_index: dict[str, str], scoring_version: int = SCORING_VERSION) -> int:
+    """Insert the dated provisional priors, once per model mapping."""
+    inserted = 0
+    for seed in SEED_OBSERVATIONS:
+        model_id = family_index.get(seed["family"])
+        if not model_id:
+            continue
+        existing = store.fetchone(
+            "SELECT id FROM observations WHERE model_id=? AND kind=? AND source_id=? AND source_date=?",
+            (model_id, seed["kind"], seed["source_id"], seed["source_date"]),
+        )
+        if existing:
+            continue
+        record_observation(
+            store,
+            model_id,
+            seed["kind"],
+            seed["source_type"],
+            source_id=seed["source_id"],
+            source_date=seed["source_date"],
+            raw_value=seed["raw_value"],
+            sample_size=seed["sample_size"],
+            metadata={"provisional": True, "seeded": True},
+        )
+        inserted += 1
+    return inserted
+
+
+def record_observation(
+    store: Store,
+    model_id: str,
+    kind: str,
+    source_type: str,
+    *,
+    source_id: str = "",
+    source_date: str = "",
+    raw_value: float | None = None,
+    normalized_score: float | None = None,
+    sample_size: int = 1,
+    grader_version: str = "",
+    metadata: dict[str, Any] | None = None,
+) -> str:
+    if source_type not in SOURCES:
+        raise ValueError(f"unknown source type: {source_type}")
+    observation_id = new_id("obs")
+    store.execute(
+        "INSERT INTO observations (id, model_id, kind, source_type, source_id, source_date, raw_value,"
+        " normalized_score, sample_size, grader_version, metadata_json, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            observation_id,
+            model_id,
+            kind,
+            source_type,
+            source_id,
+            source_date,
+            raw_value,
+            normalized_score,
+            sample_size,
+            grader_version,
+            json.dumps(metadata or {}, sort_keys=True),
+            utc_now_iso(),
+        ),
+    )
+    return observation_id
+
+
+def normalize_snapshot(values: Sequence[float], value: float, *, higher_is_better: bool = True) -> float:
+    """Percentile of one raw value against models in the same dated snapshot."""
+    if not values:
+        return PRIOR_SCORE
+    pool = sorted(values, reverse=higher_is_better)
+    better = sum(1 for other in pool if (other > value if higher_is_better else other < value))
+    percentile = 100.0 * (1.0 - better / len(pool))
+    if higher_is_better:
+        return percentile
+    return percentile
+
+
+def observation_weight(observation: Observation, now_epoch: float) -> float:
+    """w = source_reliability * recency * sample_confidence."""
+    config = SOURCES[observation.source_type]
+    source_date = _parse_date(observation.source_date)
+    age_days = 0.0
+    if source_date is not None:
+        age_days = max(0.0, (now_epoch - source_date.timestamp()) / 86400.0)
+    recency = 0.5 ** (age_days / config["half_life_days"])
+    sample_confidence = min(1.0, observation.sample_size / config["required_samples"])
+    return config["reliability"] * recency * sample_confidence
+
+
+def compute_scores(
+    store: Store,
+    *,
+    kind: str,
+    now_epoch: float | None = None,
+    scoring_version: int = SCORING_VERSION,
+    model_ids: Iterable[str] | None = None,
+) -> dict[str, Score]:
+    """Combine observations with a neutral prior of 50 and cap each source family.
+
+    Missing evidence remains unknown: a model with no observations for the kind
+    is absent from the result, never scored zero.
+    """
+    now = now_epoch if now_epoch is not None else time.time()
+    scoped = list(model_ids) if model_ids is not None else None
+    rows = store.fetchall(
+        "SELECT * FROM observations WHERE kind=? ORDER BY created_at", (kind,)
+    )
+    by_model: dict[str, list[Observation]] = {}
+    for row in rows:
+        observation = Observation(
+            model_id=row["model_id"],
+            kind=row["kind"],
+            source_type=row["source_type"],
+            source_id=row["source_id"] or "",
+            source_date=row["source_date"] or "",
+            raw_value=row["raw_value"],
+            normalized_score=row["normalized_score"],
+            sample_size=row["sample_size"] or 1,
+            grader_version=row["grader_version"] or "",
+            metadata=json.loads(row["metadata_json"] or "{}"),
+        )
+        if scoped is not None and observation.model_id not in scoped:
+            continue
+        by_model.setdefault(observation.model_id, []).append(observation)
+
+    scores: dict[str, Score] = {}
+    for model_id, observations in by_model.items():
+        # Per source family: winsorize the raw value and cap the family weight.
+        family_weights: dict[str, float] = {}
+        family_values: dict[str, float] = {}
+        for observation in observations:
+            weight = observation_weight(observation, now)
+            value = observation.normalized_score
+            if value is None:
+                value = observation.raw_value
+            if value is None:
+                continue
+            value = min(100.0, max(0.0, float(value)))
+            family = observation.source_type
+            family_weights[family] = family_weights.get(family, 0.0) + weight
+            family_values.setdefault(family, value)
+        if not family_weights:
+            continue
+        total = sum(family_weights.values())
+        numerator = 0.0
+        denominator = PRIOR_WEIGHT
+        for family, weight in family_weights.items():
+            capped = min(weight, SOURCE_WEIGHT_CAP * max(total, 1e-9))
+            numerator += capped * family_values[family]
+            denominator += capped
+        score = (PRIOR_WEIGHT * PRIOR_SCORE + numerator) / denominator
+        confidence = (denominator - PRIOR_WEIGHT) / denominator
+        status = "established" if len(family_weights) >= 2 and confidence >= ESTABLISHED_CONFIDENCE else "provisional"
+        scores[model_id] = Score(model_id, kind, score, confidence, len(family_weights), scoring_version, status)
+        store.execute(
+            "INSERT OR REPLACE INTO scores (model_id, kind, score, confidence, source_count, scoring_version,"
+            " computed_at) VALUES (?,?,?,?,?,?,?)",
+            (model_id, kind, score, confidence, len(family_weights), scoring_version, utc_now_iso()),
+        )
+    return scores
+
+
+@dataclass
+class Candidate:
+    """A route with its ranking inputs and the reasons for its position."""
+
+    route: dict[str, Any]
+    score: float
+    confidence: float
+    expected_latency_s: float
+    utility: float
+    tier: str  # free or paid
+    reasons: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "route_id": self.route.get("id"),
+            "provider": self.route.get("provider_id") or self.route.get("provider"),
+            "native_id": self.route.get("native_id"),
+            "family": self.route.get("family"),
+            "score": round(self.score, 3),
+            "confidence": round(self.confidence, 3),
+            "expected_latency_s": round(self.expected_latency_s, 1),
+            "utility": round(self.utility, 3),
+            "tier": self.tier,
+            "free": bool(self.route.get("free")),
+            "reasons": list(self.reasons),
+        }
+
+
+def family_of_route(route: dict[str, Any]) -> str:
+    family = route.get("family") or ""
+    if family:
+        return family
+    return _family_of(str(route.get("native_id") or ""))
+
+
+def strength_rank(kind: str, route: dict[str, Any]) -> int:
+    """Position of a route's family in the strength order for a kind."""
+    order = STRENGTH_ORDER.get(kind, ())
+    family = family_of_route(route).lower()
+    native = str(route.get("native_id") or "").lower()
+    for index, pattern in enumerate(order):
+        if pattern in family or pattern in native:
+            return index
+    return len(order)
+
+
+def expected_latency_s(kind: str, route: dict[str, Any], probe_latency_ms: int | None = None) -> float:
+    """Expected latency: a measured probe latency when present, else the prior.
+
+    Slow four-to-five minute steps are a health signal, not a success score, so
+    latency only ever breaks a tie.
+    """
+    if probe_latency_ms:
+        return probe_latency_ms / 1000.0
+    family = family_of_route(route).lower()
+    for pattern, prior in LATENCY_PRIOR_S.items():
+        if pattern in family:
+            return prior
+    return 180.0
+
+
+def utility_for(kind: str, route: dict[str, Any], score: float, confidence: float, *, small_fix: bool = False) -> float:
+    """Versioned deterministic utility: capability, confidence, strength order.
+
+    A small fix favors a fast adequate model; it never promotes a weak route
+    above a strong one for a large task (the small-fix gate lives in policy).
+    """
+    rank = strength_rank(kind, route)
+    order_length = max(1, len(STRENGTH_ORDER.get(kind, ())) + 1)
+    strength = 1.0 - (rank / order_length)
+    utility = 0.55 * score + 0.25 * (100.0 * confidence) + 20.0 * strength
+    if small_fix:
+        family = family_of_route(route).lower()
+        if "north-mini" in family or "mini" in family:
+            utility += 15.0
+    return utility
+
+
+def rank_candidates(
+    routes: Sequence[dict[str, Any]],
+    scores: dict[str, Score],
+    *,
+    kind: str,
+    small_fix: bool = False,
+    probe_latencies: dict[str, int] | None = None,
+    paid_allowed: bool = False,
+    scoring_version: int = SCORING_VERSION,
+) -> list[Candidate]:
+    """Rank routes for a kind. Free routes always rank above paid routes.
+
+    Ties prefer the lower expected latency, then the newest snapshot at the same
+    price, then the stable route ID.
+    """
+    latencies = probe_latencies or {}
+    candidates: list[Candidate] = []
+    for route in routes:
+        model_id = str(route.get("model_id") or "")
+        score = scores.get(model_id)
+        score_value = score.score if score else PRIOR_SCORE
+        confidence = score.confidence if score else 0.0
+        latency = expected_latency_s(kind, route, latencies.get(str(route.get("id") or "")))
+        utility = utility_for(kind, route, score_value, confidence, small_fix=small_fix)
+        free = bool(route.get("free"))
+        if not free and not paid_allowed:
+            continue
+        reasons = [
+            f"score {score_value:.1f} (confidence {confidence:.2f})" if score else "no evidence for kind",
+            f"strength rank {strength_rank(kind, route)} of {len(STRENGTH_ORDER.get(kind, ()))}",
+            f"expected latency {latency:.0f}s",
+            "free tier" if free else "paid tier",
+        ]
+        if score is not None:
+            reasons.append(f"score status {score.status}")
+        candidates.append(
+            Candidate(
+                route=route,
+                score=score_value,
+                confidence=confidence,
+                expected_latency_s=latency,
+                utility=utility,
+                tier="free" if free else "paid",
+                reasons=reasons,
+            )
+        )
+    candidates.sort(
+        key=lambda candidate: (
+            0 if candidate.tier == "free" else 1,
+            -candidate.utility,
+            candidate.expected_latency_s,
+            _snapshot_epoch(candidate.route),
+            str(candidate.route.get("id") or ""),
+        )
+    )
+    return candidates
+
+
+def _snapshot_epoch(route: dict[str, Any]) -> float:
+    observed = route.get("price_observed_at")
+    if not observed:
+        return 0.0
+    parsed = _parse_date(str(observed))
+    return parsed.timestamp() if parsed else 0.0
+
+
+def catalog_family_index(store: Store) -> dict[str, str]:
+    """Map route family to model ID, so priors attach to discovered models."""
+    index: dict[str, str] = {}
+    for row in store.fetchall("SELECT m.id AS model_id, m.family, r.native_id FROM models m LEFT JOIN routes r ON r.model_id=m.id"):
+        family = row.get("family") or _family_of(str(row.get("native_id") or ""))
+        if family:
+            index.setdefault(family, row["model_id"])
+    return index
+
+
+def math_round(value: float, digits: int = 3) -> float:
+    """Explicit rounding helper (kept for report parity)."""
+    factor = 10 ** digits
+    return math.floor(value * factor + 0.5) / factor
