@@ -185,7 +185,9 @@ class Router:
         return Directive.FALLTHROUGH
 
     def evidence_class(self, outcome: AttemptOutcome) -> str:
-        if outcome.succeeded:
+        """The structured verdict, never the exit code alone: the exit code is
+        combined with it so an inverted exit-code test cannot re-run a job."""
+        if outcome.terminal.ok:
             return "ok"
         return outcome.terminal.error_class or "unknown"
 
@@ -267,6 +269,7 @@ class Router:
                             "native_id": entry.native_id,
                             "provider": entry.provider,
                             "classification": self.evidence_class(outcome),
+                            "detail": outcome.terminal.detail,
                             "evidence_at": utc_now_iso(),
                             "exit_code": outcome.exit_code,
                         }

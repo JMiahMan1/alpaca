@@ -120,14 +120,13 @@ class LeaseManager:
         now = now_epoch if now_epoch is not None else self.clock()
         limit = self.capacity(group)
         live = self.live_leases(group, now)
+        for row in live:
+            # One owner never holds two slots of the same group: it keeps its own.
+            if row["owner_id"] == owner_id:
+                return Lease(row["resource_id"], row["owner_id"], row["fencing_token"],
+                             row["expires_at"], row["heartbeat_at"])
         if len(live) >= limit:
             return None
-        if any(row["owner_id"] == owner_id for row in live):
-            # One owner never holds two slots of the same group.
-            for row in live:
-                if row["owner_id"] == owner_id:
-                    return Lease(row["resource_id"], row["owner_id"], row["fencing_token"],
-                                 row["expires_at"], row["heartbeat_at"])
         taken = {row["resource_id"] for row in live}
         for slot in range(1, limit + 1):
             resource_id = f"slot:{group}:{slot}"
