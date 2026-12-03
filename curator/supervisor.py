@@ -404,15 +404,17 @@ class Supervisor:
 
     # ----------------------------------------------------------------- events
     def emit(self, job_id: str, event_type: str, payload: dict[str, Any] | None = None, *, dedupe: str | None = None) -> None:
-        """Persist the event, then project the compatibility line."""
+        """Persist the event, then project its compatibility line.
+
+        Structured events reach a consumer through ``on_event``, so the
+        compatibility line is never printed twice for one persisted event.
+        """
         self.store.append_event(job_id, event_type, payload or {}, dedupe_key=dedupe)
         if event_type in EVENT_LINES:
             line = self._compat_line(event_type, payload or {})
-        else:
-            line = json.dumps({"event": event_type, "job_id": job_id, **(payload or {})}, sort_keys=True)
-        self.lines.append(line)
-        if self.printer is not None:
-            self.printer(line)
+            self.lines.append(line)
+            if self.printer is not None:
+                self.printer(line)
         if self.on_event is not None:
             self.on_event(event_type, payload or {})
 
@@ -676,6 +678,29 @@ class Supervisor:
             now = self.clock()
             if not state.session_id:
                 state.session_id = self._resolve_session(worktree)
+                if state.session_id:
+                    # The attempt owns this session: record it for the
+                    # evidence trail and so its own sweep can find it.
+                    self.store.execute(
+                        "UPDATE attempts SET session_id=? WHERE id=?",
+                        (state.session_id, state.attempt_id),
+                    )
+                    self.store.execute(
+                        "INSERT OR REPLACE INTO sessions (id, attempt_id, harness, harness_session_id,"
+                        " directory, last_progress_at, progress_fingerprint, state, deleted_at)"
+                        " VALUES (?,?,?,?,?,?,?,?,?)",
+                        (
+                            f"sess_{state.session_id}",
+                            state.attempt_id,
+                            "opencode",
+                            state.session_id,
+                            worktree,
+                            utc_now_iso(),
+                            "",
+                            "active",
+                            None,
+                        ),
+                    )
             if state.session_id:
                 decision = watchdog.evaluate(state.session_id, worktree)
                 if decision is WatchDecision.PROGRESS:

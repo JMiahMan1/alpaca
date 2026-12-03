@@ -179,6 +179,21 @@ def seed_route(store: Any, route_id: str = "r1", provider_id: str = "opencode",
     return store.fetchone("SELECT * FROM routes WHERE id=?", (route_id,))
 
 
+def seed_probe_ok(store: Any, route_id: str) -> None:
+    """Record passing text and tool-call probes, so a route is job eligible."""
+    from curator.probes import PROBE_VERSION
+    from curator.store import new_id, utc_now_iso
+
+    stamp = utc_now_iso()
+    for tier in ("text", "tool_call"):
+        store.execute(
+            "INSERT INTO probes (id, route_id, tier, started_at, latency_ms, state, error_code,"
+            " sanitized_error, reset_at, request_class, probe_version) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (new_id("probe"), route_id, tier, stamp, 5, "ok", None, None, None,
+             "one_line_text", PROBE_VERSION),
+        )
+
+
 class FakeHttpResponse:
     """A stand-in for an HTTP response, so no test opens a socket."""
 
@@ -186,6 +201,14 @@ class FakeHttpResponse:
         self.status = status
         self.body = body
         self.headers = headers or {}
+
+
+class StubbornHarness(FakeHarness):
+    """A harness whose sessions ignore interrupts: a duplicate writer."""
+
+    def interrupt_session(self, session_id: str, *, cwd: str) -> bool:
+        self.interrupted.append(session_id)
+        return False
 
 
 class FakeOnlineProvider:

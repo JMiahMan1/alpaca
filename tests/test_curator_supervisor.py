@@ -1,0 +1,787 @@
+"""Supervisor: stall diagnosis, fresh restarts, and completion verification.
+
+Every rule here cost time or money in the manual runner: a stalled generation
+restarts fresh on the same model, long reasoning and long shell tools are
+healthy work that must not be killed, and exit zero is not done.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from curator.router import Router
+from curator.scheduler import LeaseManager
+from curator.store import Store
+from curator.supervisor import (
+    TOOL_MAX_SECS,
+    StallWatchdog,
+    Supervisor,
+    SupervisorConfig,
+    WatchDecision,
+    WorkerReport,
+    detect_weak_model_artifacts,
+    package_fingerprint,
+)
+from tests.curator_fakes import (
+    Clock,
+    FakeHandle,
+    FakeHarness,
+    StubbornHarness,
+    commit_file,
+    git_head,
+    init_worktree,
+    local_route_row,
+    scripted_launcher,
+    write_worker_report,
+)
+
+MODEL = "qwen3-30b--q4_k_m"
+
+
+class ScriptedHandle:
+    """A launched run driven by scripted poll callbacks.
+
+    ``poll`` is idempotent once the process has exited: the supervisor polls a
+    finished handle again when it reads the exit code.
+    """
+
+    def __init__(self, on_poll: Callable[[int], int | None], *, exit_code: int = 0) -> None:
+        self.on_poll = on_poll
+        self.exit_code = exit_code
+        self.polls = 0
+        self.terminated = False
+        self._final: int | None = None
+
+    def poll(self) -> int | None:
+        if self._final is not None:
+            return self._final
+        self.polls += 1
+        code = self.on_poll(self.polls)
+        if code is not None:
+            self._final = code
+        return code
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self._final if self._final is not None else self.exit_code
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+
+@pytest.fixture
+def store(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    yield store
+    store.close()
+
+
+@pytest.fixture
+def worktree(tmp_path):
+    return init_worktree(tmp_path / "wt")
+
+
+@pytest.fixture
+def harness(worktree):
+    return FakeHarness(worktree=worktree)
+
+
+def make_supervisor(
+    store: Store,
+    harness: FakeHarness,
+    launcher: Any,
+    clock: Clock,
+    *,
+    leases: LeaseManager | None = None,
+    **overrides: Any,
+) -> Supervisor:
+    config = SupervisorConfig(poll_s=60, **overrides)
+    return Supervisor(
+        store,
+        harness,
+        launcher,
+        router=Router(sleep=lambda _seconds: None, leases=leases),
+        leases=leases,
+        clock=clock,
+        sleep=lambda seconds: clock.advance(seconds),
+        config=config,
+    )
+
+
+def create_job(supervisor: Supervisor, worktree: str, brief: Path, *, base_sha: str | None = None) -> str:
+    return supervisor.create_job(
+        worktree=worktree,
+        brief_path=str(brief),
+        kind="backend_agentic",
+        base_sha=base_sha,
+    )
+
+
+def selection(route: dict[str, Any]) -> Any:
+    return SimpleNamespace(ranked=[SimpleNamespace(route=route)])
+
+
+def job_dir(tmp_path: Path, job_id: str) -> Path:
+    return tmp_path / "data" / "curator" / "jobs" / job_id
+
+
+def event_types(store: Store, job_id: str) -> list[str]:
+    return [event["type"] for event in store.events(job_id)]
+
+
+def write_brief(tmp_path: Path) -> Path:
+    brief = tmp_path / "brief.md"
+    brief.write_text("fix the parser\n", encoding="utf-8")
+    return brief
+
+
+def finishing_worker(worktree: str, report_dir: Path, *, background_processes: list[str] | None = None,
+                     ended_because: str = "complete", log_text: str = "") -> Callable[[Any], FakeHandle]:
+    """A scripted attempt that commits its fix and writes the worker report."""
+
+    def behavior(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        def on_poll(polls: int) -> int | None:
+            if polls < 2:
+                return None
+            sha = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+            write_worker_report(
+                report_dir,
+                commit_sha=sha,
+                background_processes=background_processes,
+                ended_because=ended_because,
+            )
+            if log_text and state.log_path:
+                Path(state.log_path).write_text(log_text, encoding="utf-8")
+            return 0
+
+        return ScriptedHandle(on_poll)
+
+    return behavior
+
+
+def stalling_worker(harness: FakeHarness, worktree: str, parts: list[dict[str, Any]],
+                    session_prefix: str) -> Callable[[Any], FakeHandle]:
+    """A scripted attempt whose generation never grows: a confirmed stall."""
+
+    def behavior(entry: Any, prompt: str, resume: bool, state: Any) -> FakeHandle:
+        session_id = f"{session_prefix}_{entry.stall_restarts}"
+        harness.add_session(session_id, worktree)
+        harness.set_message(session_id, parts)
+        return FakeHandle(exit_after=None)
+
+    return behavior
+
+
+STATIC_PARTS = [FakeHarness.text_part("half a thought")]
+
+
+# --------------------------------------------------------------- stall rules
+def test_a_stalled_generation_restarts_fresh_on_the_same_model(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    launcher = scripted_launcher(behaviors)
+    supervisor = make_supervisor(store, harness, launcher, clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    behaviors.append(stalling_worker(harness, worktree, STATIC_PARTS, "ses_stall"))
+    behaviors.append(finishing_worker(worktree, job_dir(tmp_path, job_id)))
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "awaiting_review"
+    assert result["native_id"] == MODEL
+    types = event_types(store, job_id)
+    assert types.count("STALL_CHECK") == 1
+    assert types.count("STALLED") == 1
+    assert types.count("RESTARTED") == 1
+    assert types[-1] == "DONE"
+    # The stalled session is interrupted by ID before the fresh restart.
+    assert harness.interrupted == ["ses_stall_0"]
+    # The fresh session resumes from git state on the same model.
+    calls = launcher.calls
+    assert len(calls) == 2
+    assert calls[0]["resume"] is False
+    assert calls[1]["resume"] is True
+    assert "git status" in calls[1]["prompt"]
+    assert {call["entry"].native_id for call in calls} == {MODEL}
+    restarted = next(event for event in store.events(job_id) if event["type"] == "RESTARTED")
+    assert restarted["payload"]["restart"] == 1
+    assert restarted["payload"]["native_id"] == MODEL
+    lines = supervisor.lines
+    assert any(line.startswith("STALLED ses_stall_0") for line in lines)
+    assert any(line.startswith(f"RESTARTED {MODEL} fresh (1/2)") for line in lines)
+    assert lines[-1] == f"DONE {job_id} on {MODEL}"
+
+
+def test_two_fresh_restarts_then_fall_through_with_evidence(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    behaviors.extend([stalling_worker(harness, worktree, STATIC_PARTS, "ses_stall")] * 3)
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "failed"
+    types = event_types(store, job_id)
+    assert types.count("STALLED") == 3
+    assert types.count("RESTARTED") == 2
+    assert types.count("FALLTHROUGH_AFTER_STALL") == 1
+    assert harness.interrupted == ["ses_stall_0", "ses_stall_1", "ses_stall_2"]
+    fallthroughs = result["fallthroughs"]
+    assert len(fallthroughs) == 1
+    assert fallthroughs[0]["classification"] == "stalled_exhausted"
+
+
+def test_long_reasoning_is_not_killed(store, worktree, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+
+    class ReasoningHarness(FakeHarness):
+        """A reasoning stream: every read shows more content."""
+
+        def __init__(self) -> None:
+            super().__init__(worktree=worktree)
+            self.reads = 0
+
+        def last_message(self, session_id: str, *, cwd: str) -> dict[str, Any] | None:
+            self.reads += 1
+            return {
+                "id": "msg_reasoning",
+                "parts": [{"type": "reasoning", "text": "r" * (4000 * self.reads)}],
+            }
+
+    harness = ReasoningHarness()
+    job_id_holder: dict[str, str] = {}
+
+    def attempt(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        harness.add_session("ses_reasoning", worktree)
+
+        def on_poll(polls: int) -> int | None:
+            if polls < 7:
+                return None
+            if polls == 7:
+                # The streamed work lands as a commit while the run continues.
+                sha = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+                write_worker_report(job_dir(tmp_path, job_id_holder["job_id"]), commit_sha=sha)
+                return None
+            return 0
+
+        return ScriptedHandle(on_poll)
+
+    supervisor = make_supervisor(store, harness, attempt, clock)
+    job_id_holder["job_id"] = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    result = supervisor.run(job_id_holder["job_id"], selection(local_route_row(MODEL)))
+
+    # Six plus minutes of simulated wall clock with 30,000+ characters of
+    # streamed reasoning is progress, never a stall.
+    assert harness.reads >= 7
+    assert result["status"] == "awaiting_review"
+    types = event_types(store, job_id_holder["job_id"])
+    assert "STALL_CHECK" not in types
+    assert "STALLED" not in types
+    assert harness.interrupted == []
+    assert "COMMIT" in types
+    assert types[-1] == "DONE"
+
+
+def test_a_long_shell_tool_is_not_killed(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+
+    def long_test_suite(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        # A real test suite has been running for 20 of its 45 allowed minutes.
+        harness.add_session("ses_suite", worktree)
+        harness.set_message(
+            "ses_suite",
+            [FakeHarness.text_part("running the suite"), FakeHarness.running_shell_tool(1200)],
+        )
+
+        def on_poll(polls: int) -> int | None:
+            if polls < 8:
+                return None
+            sha = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+            write_worker_report(job_dir(tmp_path, job_id), commit_sha=sha)
+            return 0
+
+        return ScriptedHandle(on_poll)
+
+    supervisor = make_supervisor(store, harness, long_test_suite, clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "awaiting_review"
+    types = event_types(store, job_id)
+    assert "STALL_CHECK" not in types
+    assert "STALLED" not in types
+    assert "WATCH_NOTE" in types  # recorded as exempt, with the evidence
+    assert harness.interrupted == []
+    assert types[-1] == "DONE"
+
+
+def test_a_shell_tool_over_the_ceiling_is_a_stall(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    def over_the_ceiling(entry: Any, prompt: str, resume: bool, state: Any) -> FakeHandle:
+        harness.add_session("ses_hung", worktree)
+        harness.set_message(
+            "ses_hung",
+            [FakeHarness.text_part("stuck"), FakeHarness.running_shell_tool(TOOL_MAX_SECS + 600)],
+        )
+        return FakeHandle(exit_after=None)
+
+    behaviors.append(over_the_ceiling)
+    behaviors.append(finishing_worker(worktree, job_dir(tmp_path, job_id)))
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "awaiting_review"
+    types = event_types(store, job_id)
+    assert types.count("STALLED") == 1
+    assert types.count("RESTARTED") == 1
+    stalled = next(event for event in store.events(job_id) if event["type"] == "STALLED")
+    assert stalled["payload"]["evidence"]["running_shell_tool_secs"] >= TOOL_MAX_SECS
+
+
+def test_a_stalled_subagent_is_a_stall_not_a_long_task(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    def stuck_subagent(entry: Any, prompt: str, resume: bool, state: Any) -> FakeHandle:
+        harness.add_session("ses_subagent", worktree)
+        harness.set_message(
+            "ses_subagent",
+            [FakeHarness.text_part("dispatching"), FakeHarness.running_task_tool(400)],
+        )
+        return FakeHandle(exit_after=None)
+
+    behaviors.append(stuck_subagent)
+    behaviors.append(finishing_worker(worktree, job_dir(tmp_path, job_id)))
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "awaiting_review"
+    types = event_types(store, job_id)
+    assert types.count("STALLED") == 1
+    assert "WATCH_NOTE" not in types  # a subagent is never exempt
+    stalled = next(event for event in store.events(job_id) if event["type"] == "STALLED")
+    assert stalled["payload"]["evidence"]["running_task_age"] >= 300
+
+
+# ------------------------------------------------- completion verification
+def test_exit_zero_without_a_commit_is_rejected(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "failed"
+    assert store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))["state"] == "failed"
+    attempt = store.fetchone("SELECT * FROM attempts WHERE job_id=?", (job_id,))
+    assert attempt["error_class"] == "verification_failed"
+    assert event_types(store, job_id)[-1] == "FAILED"
+    verified, reasons = supervisor.verify_completion(supervisor.job(job_id) or {}, None, "")
+    assert not verified
+    assert any("no new commit" in reason for reason in reasons)
+    assert "no structured worker report" in reasons
+
+
+def test_exit_zero_with_background_tests_is_rejected(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    behaviors.append(finishing_worker(
+        worktree, job_dir(tmp_path, job_id), background_processes=["pytest -q"]
+    ))
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "failed"
+    attempt = store.fetchone("SELECT * FROM attempts WHERE job_id=?", (job_id,))
+    assert attempt["error_class"] == "verification_failed"
+    job = supervisor.job(job_id) or {}
+    verified, _reasons = supervisor.verify_completion(job, None, "")
+    assert not verified
+
+
+def test_a_success_log_mentioning_quota_with_a_real_commit_runs_once(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    log_dir_holder: dict[str, Path] = {}
+
+    def attempt(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        if state.log_path:
+            Path(state.log_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(state.log_path).write_text(
+                "checked the quota of free requests, all fine\n", encoding="utf-8"
+            )
+
+        def on_poll(polls: int) -> int | None:
+            if polls < 2:
+                return None
+            sha = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+            write_worker_report(log_dir_holder["report_dir"], commit_sha=sha)
+            return 0
+
+        return ScriptedHandle(on_poll)
+
+    def launcher(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        state.log_path = str(log_dir_holder["log_dir"] / f"{state.attempt_id}.log")
+        return attempt(entry, prompt, resume, state)
+
+    supervisor = make_supervisor(store, harness, launcher, clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    log_dir_holder["log_dir"] = job_dir(tmp_path, job_id) / "attempts"
+    log_dir_holder["report_dir"] = job_dir(tmp_path, job_id)
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "awaiting_review"
+    assert result["attempts"] == 1
+    attempts = store.fetchall("SELECT * FROM attempts WHERE job_id=?", (job_id,))
+    assert len(attempts) == 1
+    assert attempts[0]["error_class"] == "ok"
+    assert event_types(store, job_id).count("ATTEMPT_STARTED") == 1
+
+
+def test_dirty_tree_and_max_context_block_done(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    job = supervisor.job(job_id) or {}
+
+    # A dirty tree with no new commit.
+    Path(worktree, "uncommitted.txt").write_text("half an edit\n", encoding="utf-8")
+    verified, reasons = supervisor.verify_completion(job, None, "")
+    assert not verified
+    assert any("worktree is not clean" in reason for reason in reasons)
+
+    # A worker that stopped on a context limit.
+    sha = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+    report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=sha, ended_because="max_context")
+    verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
+    assert not verified
+    assert any("max_context" in reason for reason in reasons)
+
+    # A log tail that mentions a context limit.
+    verified, reasons = supervisor.verify_completion(
+        job, WorkerReport.load(report), "stopped: maximum context reached"
+    )
+    assert not verified
+    assert any("context limit" in reason for reason in reasons)
+
+
+def test_verify_completion_rejects_a_reported_commit_that_is_not_head(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    job = supervisor.job(job_id) or {}
+    job["base_sha"] = git_head(worktree)
+    other = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+    head = git_head(worktree)
+    report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=other)
+    Path(worktree, "more.py").write_text("x = 1\n", encoding="utf-8")
+    supervisor.git(worktree).commit("second", "Curator")
+    assert git_head(worktree) != other
+    assert head == other  # the reported commit was HEAD once, but is not now
+    verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
+    assert not verified
+    assert any("is not HEAD" in reason for reason in reasons)
+
+
+# ------------------------------------------------------------- diff detectors
+def test_weak_model_diff_artifacts_are_detected():
+    line_numbers = "\n".join(
+        [
+            "diff --git a/parser.py b/parser.py",
+            "--- a/parser.py",
+            "+++ b/parser.py",
+            "@@ -95,2 +95,2 @@",
+            "+95: def parse(text):",
+        ]
+    )
+    findings = detect_weak_model_artifacts(line_numbers)
+    assert "read_tool_line_numbers_copied_into_code" in findings
+
+    citations = "\n".join(["+++ b/docs.md", "+# source <co: 6:[0]>"])
+    findings = detect_weak_model_artifacts(citations)
+    assert "tool_citation_markup_left_in_diff" in findings
+
+    half_block = "\n".join(["+++ b/docs.md", "+```python", "+print('cut off"])
+    findings = detect_weak_model_artifacts(half_block)
+    assert "half_copied_block_unbalanced_fence" in findings
+
+    unbalanced = "\n".join(["+++ b/app.py", "+def broken(:"])
+    findings = detect_weak_model_artifacts(unbalanced)
+    assert "half_copied_block_unbalanced_brackets" in findings
+
+    clean = "\n".join(["+++ b/app.py", "+def fixed():", "+    return 1"])
+    assert detect_weak_model_artifacts(clean) == []
+
+
+def test_a_report_that_only_ran_tests_claims_success():
+    report = WorkerReport(test_counts={"pytest": 42}, checklist=[], files_changed=[])
+    findings = detect_weak_model_artifacts("", report)
+    assert "empty_report_claims_success_after_running_tests" in findings
+
+
+def test_a_diff_with_line_numbers_blocks_completion(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    def pastes_line_numbers(entry: Any, prompt: str, resume: bool, state: Any) -> FakeHandle:
+        commit_file(worktree, "fix.py", "95: print('fixed')\n", "Curator: supervised fix")
+        write_worker_report(job_dir(tmp_path, job_id), commit_sha=git_head(worktree))
+        return FakeHandle(exit_after=1)
+
+    behaviors.append(pastes_line_numbers)
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "failed"
+    attempt = store.fetchone("SELECT * FROM attempts WHERE job_id=?", (job_id,))
+    assert attempt["error_class"] == "verification_failed"
+
+
+# ------------------------------------------------------- commit a correct edit
+def test_commit_a_correct_edit_commits_and_records_the_action(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    job = supervisor.job(job_id) or {}
+
+    # A tiny job churned between models while a correct edit sits in the tree.
+    Path(worktree, "fix.py").write_text("print('fixed')\n", encoding="utf-8")
+    result = supervisor.commit_a_correct_edit(job, review_note="worker bounced, edit is correct")
+
+    assert result["committed"] is True
+    assert result["commit"] == git_head(worktree)
+    assert git_head(worktree) != job["base_sha"]
+    actions = [event for event in store.events(job_id) if event["type"] == "supervisor_action"]
+    assert actions and actions[-1]["payload"]["action"] == "commit_a_correct_edit"
+    assert actions[-1]["payload"]["diff_sha"] == result["diff_sha"]
+    assert "edit is correct" in actions[-1]["payload"]["rationale"]
+
+
+def test_commit_a_correct_edit_refuses_weak_model_artifacts(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    job = supervisor.job(job_id) or {}
+
+    # A tracked file edited with a read-tool line number pasted into it.
+    head_before = git_head(worktree)
+    Path(worktree, "base.txt").write_text("95: print('fixed')\n", encoding="utf-8")
+    result = supervisor.commit_a_correct_edit(job)
+
+    assert result["committed"] is False
+    assert "weak-model artifacts" in result["reason"]
+    assert git_head(worktree) == head_before
+
+
+# --------------------------------------------------------------- worktree gate
+def test_a_second_writer_in_the_worktree_rejects_the_job(store, worktree, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    harness = StubbornHarness(worktree=worktree)
+    # A duplicate session from another run, active in the last 15 minutes,
+    # whose interrupt fails: two writers cannot edit one worktree.
+    harness.add_session("ses_duplicate", worktree, updated_epoch=clock.now - 60)
+    supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "failed"
+    assert result["reason"] == "a writer is still active in the worktree"
+    assert harness.interrupted == ["ses_duplicate"]
+    assert supervisor.lines[-1].startswith("FAILED")
+    assert store.fetchone("SELECT * FROM attempts WHERE job_id=?", (job_id,)) is None
+
+
+def test_the_jobs_own_session_is_recorded_on_the_attempt(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+
+    def attempt(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        # The harness session this attempt owns, still finishing up.
+        harness.add_session("ses_own", worktree)
+
+        def on_poll(polls: int) -> int | None:
+            if polls < 3:
+                return None
+            sha = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+            write_worker_report(job_dir(tmp_path, job_id), commit_sha=sha)
+            return 0
+
+        return ScriptedHandle(on_poll)
+
+    supervisor = make_supervisor(store, harness, attempt, clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "awaiting_review"
+    attempts = store.fetchall("SELECT * FROM attempts WHERE job_id=?", (job_id,))
+    assert len(attempts) == 1
+    assert attempts[0]["session_id"] == "ses_own"
+
+
+# ------------------------------------------------------------ progress events
+def test_commit_idle_and_heartbeat_lines_are_projected(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+
+    def attempt(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        def on_poll(polls: int) -> int | None:
+            if polls == 1:
+                # Uncommitted work, then silence.
+                path = Path(worktree, "wip.py")
+                path.write_text("half an edit\n", encoding="utf-8")
+                past = clock.now - 2000
+                os.utime(path, (past, past))
+            if polls == 3:
+                commit_file(worktree, "wip.py", "done\n", "Curator: supervised fix")
+                write_worker_report(job_dir(tmp_path, job_id), commit_sha=git_head(worktree),
+                                    files_changed=["wip.py"])
+            if polls < 4:
+                return None
+            return 0
+
+        return ScriptedHandle(on_poll)
+
+    supervisor = make_supervisor(store, harness, attempt, clock, idle_s=60, heartbeat_s=120)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "awaiting_review"
+    lines = supervisor.lines
+    assert any(line.startswith("IDLE15m wt ") for line in lines)
+    assert any(line.startswith("COMMIT wt: Curator: supervised fix") for line in lines)
+    assert any(line.startswith("HEARTBEAT ") for line in lines)
+    assert lines[-1] == f"DONE {job_id} on {MODEL}"
+    # The compatibility lines are projections of persisted events, in order.
+    types = event_types(store, job_id)
+    assert types.index("IDLE15m") < types.index("COMMIT") < types.index("DONE")
+    assert types.count("IDLE15m") == 1  # deduplicated for dashboards
+    assert types.count("HEARTBEAT") >= 1
+
+
+def test_a_failed_job_emits_the_failed_line(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "failed"
+    assert supervisor.lines[-1] == f"FAILED {job_id} every eligible route recorded a terminal outcome"
+
+
+# ------------------------------------------------------------ leases and hash
+def test_attempts_record_the_lease_fencing_token(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+
+    def attempt(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        def on_poll(polls: int) -> int | None:
+            if polls < 2:
+                return None
+            sha = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+            write_worker_report(job_dir(tmp_path, job_id), commit_sha=sha)
+            return 0
+
+        return ScriptedHandle(on_poll)
+
+    leases = LeaseManager(store, clock=clock)
+    supervisor = make_supervisor(store, harness, attempt, clock, leases=leases)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "awaiting_review"
+    attempts = store.fetchall("SELECT * FROM attempts WHERE job_id=?", (job_id,))
+    assert len(attempts) == 1
+    assert attempts[0]["fencing_token"]
+    # The lease was released for the next job.
+    assert store.fetchall("SELECT * FROM leases") == []
+
+
+def test_the_job_records_the_immutable_package_hash(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    job = supervisor.job(job_id) or {}
+    assert job["supervisor_hash"] == package_fingerprint()
+    assert job["brief_sha"]
+
+
+# ------------------------------------------------------------- watchdog units
+def test_the_watchdog_measures_content_growth_not_time_updated(worktree):
+    class Client:
+        def __init__(self) -> None:
+            self.size = 10
+
+        def last_message(self, session_id: str, *, cwd: str) -> dict[str, Any] | None:
+            self.size += 500
+            return {"id": "m1", "parts": [{"type": "reasoning", "text": "r" * self.size}]}
+
+    clock = Clock()
+    watchdog = StallWatchdog(Client(), clock, stall_secs=300)
+    decisions = []
+    for _ in range(20):  # twenty simulated minutes of streaming
+        clock.advance(60)
+        decisions.append(watchdog.evaluate("ses_1", worktree))
+    assert set(decisions) == {WatchDecision.PROGRESS}
+
+
+def test_the_watchdog_checks_before_it_calls_a_stall(worktree):
+    class Client:
+        def last_message(self, session_id: str, *, cwd: str) -> dict[str, Any] | None:
+            return {"id": "m1", "parts": [{"type": "text", "text": "static"}]}
+
+    clock = Clock()
+    watchdog = StallWatchdog(Client(), clock, stall_secs=300)
+    first = watchdog.evaluate("ses_1", worktree)
+    clock.advance(400)
+    second = watchdog.evaluate("ses_1", worktree)
+    clock.advance(400)
+    third = watchdog.evaluate("ses_1", worktree)
+    assert first is WatchDecision.PROGRESS
+    assert second is WatchDecision.CHECK  # read the newest message first
+    assert third is WatchDecision.STALL
+    diagnosis = watchdog.diagnosis()
+    assert diagnosis is not None
+    assert diagnosis.quiet_s >= 300
+    assert diagnosis.evidence["part_types"] == ["text"]

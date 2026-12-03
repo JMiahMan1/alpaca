@@ -18,7 +18,6 @@ from curator.scheduler import (
     load_jobs,
 )
 from curator.store import Store
-
 from tests.curator_fakes import route_row
 
 
@@ -52,7 +51,6 @@ def test_lanes_are_ordered_by_priority_and_run_one_job_at_a_time():
 
 
 def test_exact_job_identity_gating_ignores_a_round_two_job():
-    scheduler = LaneScheduler()
     round_one = job("fix-x", "/w/1", lane=2)
     round_two = job("fix-x-round-2", "/w/1", lane=2, generation=2)
     assert gate_key(round_one) == ("fix-x", "/w/1", 1)

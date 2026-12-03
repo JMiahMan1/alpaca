@@ -6,15 +6,12 @@ successful log for words such as ``quota``.
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
-from curator.policy import Constraints, select, bootstrap_scores
+from curator.policy import Constraints, bootstrap_scores, select
 from curator.router import AttemptOutcome, Directive, Router, TerminalResult
 from curator.scheduler import LeaseManager
 from curator.store import Store
-
 from tests.curator_fakes import (
     local_route_row,
     probe_states_for,

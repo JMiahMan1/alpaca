@@ -8,7 +8,6 @@ same methods to the HTTP service on 127.0.0.1:11436.
 
 from __future__ import annotations
 
-import json
 import os
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -17,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .catalog import Catalog, RefreshReport
+from .events import event_line
 from .harness import HarnessClient, OpenCodeClient
 from .policy import (
     Constraints,
@@ -328,10 +328,14 @@ class CuratorAPI:
             events = self.store.events(job_id, seen)
             for event in events:
                 seen = event["sequence"]
-                line = json.dumps(
-                    {"event": event["type"], "job_id": job_id, "sequence": event["sequence"],
-                     "payload": event["payload"], "created_at": event["created_at"]},
-                    sort_keys=True,
+                line = event_line(
+                    event["type"],
+                    {
+                        "job_id": job_id,
+                        "sequence": event["sequence"],
+                        "payload": event["payload"],
+                        "created_at": event["created_at"],
+                    },
                 )
                 if on_line is not None:
                     on_line(line)
@@ -343,9 +347,7 @@ class CuratorAPI:
             now = self.clock()
             if (now - last_beat) >= heartbeat_s:
                 last_beat = now
-                line = json.dumps(
-                    {"event": "HEARTBEAT", "job_id": job_id, "at": utc_now_iso()}, sort_keys=True
-                )
+                line = event_line("HEARTBEAT", {"job_id": job_id, "at": utc_now_iso()})
                 if on_line is not None:
                     on_line(line)
             sleep(poll_s)

@@ -19,7 +19,6 @@ from curator.sessions import (
     verify_no_writer,
 )
 from curator.store import Store
-
 from tests.curator_fakes import FakeHarness
 
 WORKTREE = "/repo/.worktrees/fix-raven"

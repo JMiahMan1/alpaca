@@ -13,9 +13,11 @@ Phase 1 commands::
 
 The run command is an API client, not a second database writer. It accepts a
 preferred free model and never a paid first model. Events are persisted first
-and then projected: structured JSON lines plus the compatibility lines
+and then projected: structured JSON lines, plus the compatibility lines
 (``COMMIT``, ``IDLE15m``, ``STALL_CHECK``, ``STALLED``, ``RESTARTED``,
 ``DONE``, ``FAILED``, ``HEARTBEAT``) that replace the old shell watchers.
+With ``--json`` only the structured events are printed, one per line, each
+starting with ``{"event"``.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from typing import Any
 
 from . import __version__
 from .api import CuratorAPI, RunRequest, job_artifact_dir
+from .events import event_line, event_payload
 from .harness import HarnessClient, OpenCodeClient
 from .store import Store
 
@@ -128,7 +131,7 @@ def _make_printer(json_only: bool) -> Callable[[str], None] | None:
 
 def _json_event_sink() -> Callable[[str, dict[str, Any]], None]:
     def on_event(event_type: str, payload: dict[str, Any]) -> None:
-        _print_json({"event": event_type, **payload})
+        print(event_line(event_type, payload), flush=True)
 
     return on_event
 
@@ -163,7 +166,8 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
     log_dir = str(job_artifact_dir(job_id) / "attempts")
     api.supervisor.launcher = make_harness_launcher(api.harness, worktree=args.worktree, log_dir=log_dir)
     outcome = api.run_job(request, job_id=job_id)
-    print(f"JOB {job_id} {outcome.status}", flush=True)
+    if not args.json:
+        print(f"JOB {job_id} {outcome.status}", flush=True)
     return 0 if outcome.status in {"awaiting_review", "done"} else 1
 
 
@@ -176,15 +180,14 @@ def cmd_watch(args: argparse.Namespace, store: Store) -> int:
     if args.once:
         for event in api.job_events(args.job_id):
             on_line(
-                json.dumps(
+                event_line(
+                    event["type"],
                     {
-                        "event": event["type"],
                         "job_id": args.job_id,
                         "sequence": event["sequence"],
                         "payload": event["payload"],
                         "created_at": event["created_at"],
                     },
-                    sort_keys=True,
                 )
             )
         job = api.job(args.job_id)
@@ -257,13 +260,15 @@ def cmd_events(args: argparse.Namespace, store: Store) -> int:
     api = build_api(args, store=store)
     for event in api.job_events(args.job_id):
         _print_json(
-            {
-                "event": event["type"],
-                "job_id": args.job_id,
-                "sequence": event["sequence"],
-                "payload": event["payload"],
-                "created_at": event["created_at"],
-            }
+            event_payload(
+                event["type"],
+                {
+                    "job_id": args.job_id,
+                    "sequence": event["sequence"],
+                    "payload": event["payload"],
+                    "created_at": event["created_at"],
+                },
+            )
         )
     return 0
 
