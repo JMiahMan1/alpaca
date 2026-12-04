@@ -1,0 +1,610 @@
+"""Route discovery and the merged catalog.
+
+Discovery unions three sources and never loses an exact native model ID:
+
+1. The native OpenCode catalog (``opencode api GET /api/model``), including
+   providers reachable only through OpenCode.
+2. Every configured adapter in ``online_providers.py``.
+3. Local models: alpaca's own OpenAI-compatible proxy at
+   ``127.0.0.1:11434`` ``/v1/models`` plus llama.cpp ``/api/tags`` and
+   ``/props`` for live context, and the local engines.
+
+A disappeared route is tombstoned, not deleted. Local routes are first-class:
+always eligible when their engine is up, preferred for ``privacy: private``
+work, and never sent off the box.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+from .harness import HarnessClient
+from .store import Store, utc_now_iso
+
+PROXY_BASE_URL = os.environ.get("PROXY_URL", "http://127.0.0.1:11434")
+LLAMA_SERVER_URL = os.environ.get("LLAMA_SERVER_URL", "http://127.0.0.1:8080")
+PRISM_LLAMA_SERVER_URL = os.environ.get("PRISM_LLAMA_SERVER_URL", "http://127.0.0.1:8082")
+VISION_LLAMA_SERVER_URL = os.environ.get("VISION_LLAMA_SERVER_URL", "http://127.0.0.1:8084")
+
+# Native-ID prefix to (adapter, provider). The adapter is how the curator
+# reaches the route; the provider is the account/quota grouping.
+PROVIDER_BY_PREFIX: dict[str, tuple[str, str]] = {
+    "opencode/": ("opencode_cli", "opencode"),
+    "openrouter/": ("openrouter_api", "openrouter"),
+    "nvidia/": ("nvidia_nim", "nvidia"),
+    "google/": ("google_api", "google"),
+    "orcarouter/": ("orcarouter_api", "orcarouter"),
+    "cohere/": ("cohere_api", "cohere"),
+    "cline-pass/": ("cline_pass_api", "cline_pass"),
+    "cline/": ("cline_pass_api", "cline_pass"),
+    "cloudflare-workers-ai/": ("cloudflare_api", "cloudflare"),
+    "groq/": ("groq_api", "groq"),
+    "huggingface/": ("huggingface_api", "huggingface"),
+    "opencode_zen/": ("opencode_zen_api", "opencode_zen"),
+}
+
+LOCAL_ADAPTER = "local_proxy"
+LOCAL_PROVIDER = "local_proxy"
+LOCAL_PRIVACY_CLASS = "local"
+USER_AGENT = "Alpaca-Curator/0.1"
+
+
+@dataclass(frozen=True)
+class DiscoveredRoute:
+    """One way to reach one model, exactly as its provider names it."""
+
+    adapter: str
+    provider: str
+    native_id: str
+    free: bool
+    access_type: str = "api"
+    display_name: str = ""
+    family: str = ""
+    snapshot: str = ""
+    context_tokens: int | None = None
+    context_provenance: str = "unknown"
+    output_tokens: int | None = None
+    price_in_microusd: int | None = None
+    price_out_microusd: int | None = None
+    price_observed_at: str | None = None
+    tool_support: bool = True
+    vision: bool | None = None
+    modalities: tuple[str, ...] = ("text",)
+    privacy_class: str = "hosted"
+    engine: str = ""
+
+    @property
+    def is_local(self) -> bool:
+        return self.privacy_class == LOCAL_PRIVACY_CLASS
+
+    @property
+    def route_id(self) -> str:
+        """Stable opaque route ID: same adapter and native ID, same route."""
+        digest = hashlib.sha1(f"{self.adapter}:{self.native_id}".encode()).hexdigest()[:16]
+        return f"route_{digest}"
+
+
+@dataclass
+class HttpResponse:
+    status: int
+    body: str
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+HttpGet = Callable[..., HttpResponse]
+
+
+def urllib_http_get(url: str, headers: dict[str, str] | None = None, timeout: float = 20.0) -> HttpResponse:
+    """Real HTTP GET with a descriptive User-Agent (section 12.2)."""
+    import urllib.error
+    import urllib.request
+
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return HttpResponse(response.status, response.read().decode("utf-8", "replace"), dict(response.headers))
+    except urllib.error.HTTPError as exc:  # a 4xx/5xx still carries headers and a body
+        body = exc.read().decode("utf-8", "replace") if exc.fp is not None else ""
+        return HttpResponse(exc.code, body, dict(exc.headers or {}))
+    except Exception as exc:  # transport failure before a response
+        return HttpResponse(0, str(exc), {})
+
+
+def is_paid(native_id: str) -> bool:
+    """The reference runner's paid test, kept exactly.
+
+    Cline Pass is paid, a non-``:free`` OpenRouter route is paid, and every
+    other provider route (OpenCode free, NIM free, Google free tier,
+    OrcaRouter free, Cohere trial) is free.
+    """
+    if native_id.startswith(("cline-pass/", "cline/")):
+        return True
+    if native_id.startswith("openrouter/"):
+        return ":free" not in native_id
+    return False
+
+
+def parse_native_id(native_id: str) -> tuple[str, str, str]:
+    """Split a native ID into (adapter, provider, bare model id)."""
+    for prefix, (adapter, provider) in PROVIDER_BY_PREFIX.items():
+        if native_id.startswith(prefix):
+            return adapter, provider, native_id[len(prefix) :]
+    return "opencode_cli", "opencode", native_id
+
+
+def route_from_native(
+    native_id: str,
+    *,
+    context_tokens: int | None = None,
+    context_provenance: str = "unknown",
+    output_tokens: int | None = None,
+    vision: bool | None = None,
+    tool_support: bool = True,
+    display_name: str = "",
+    price_in_microusd: int | None = None,
+    price_out_microusd: int | None = None,
+    price_observed_at: str | None = None,
+    family: str = "",
+    snapshot: str = "",
+) -> DiscoveredRoute:
+    """Build a route from a bare native ID, inferring adapter and provider."""
+    adapter, provider, bare = parse_native_id(native_id)
+    free = not is_paid(native_id)
+    if not family:
+        family = bare.split(":")[0]
+    if vision is None:
+        # A VL/vision-looking native ID is the only signal a prefix gives us.
+        lowered = native_id.lower()
+        vision = "vision" in lowered or "vl" in lowered
+    return DiscoveredRoute(
+        adapter=adapter,
+        provider=provider,
+        native_id=native_id,
+        free=free,
+        display_name=display_name or native_id,
+        family=family,
+        snapshot=snapshot,
+        context_tokens=context_tokens,
+        context_provenance=context_provenance,
+        output_tokens=output_tokens,
+        price_in_microusd=price_in_microusd,
+        price_out_microusd=price_out_microusd,
+        price_observed_at=price_observed_at,
+        tool_support=tool_support,
+        vision=vision,
+        privacy_class="hosted",
+    )
+
+
+# ---------------------------------------------------------------------- sources
+@dataclass
+class SourceReport:
+    source: str
+    count: int
+    errors: list[str] = field(default_factory=list)
+    observed_at: str = ""
+
+
+def discover_opencode(client: HarnessClient, *, cwd: str) -> tuple[list[DiscoveredRoute], SourceReport]:
+    """Every model the native OpenCode catalog exposes.
+
+    The API read is buffered to a temp file inside the client; a pipe
+    truncates the response.
+    """
+    report = SourceReport(source="opencode", count=0, observed_at=utc_now_iso())
+    routes: list[DiscoveredRoute] = []
+    data = client.api_get("/api/model", cwd=cwd)
+    models = _model_entries(data)
+    for entry in models:
+        native_id = str(entry.get("id") or entry.get("name") or "").strip()
+        if not native_id or "/" not in native_id:
+            continue
+        context = _int_or_none(entry.get("context") or entry.get("context_length"))
+        vision = bool(entry.get("attachment") or "vision" in native_id.lower() or "vl" in native_id.lower())
+        routes.append(
+            route_from_native(
+                native_id,
+                context_tokens=context,
+                context_provenance="reported" if context else "unknown",
+                output_tokens=_int_or_none(entry.get("output") or entry.get("max_output")),
+                vision=vision,
+                tool_support=bool(entry.get("tool_call", True)),
+                display_name=str(entry.get("name") or native_id),
+            )
+        )
+    report.count = len(routes)
+    if not routes:
+        report.errors.append("opencode api GET /api/model returned no models")
+    return routes, report
+
+
+def _model_entries(data: Any) -> list[dict[str, Any]]:
+    if isinstance(data, dict):
+        for key in ("data", "models", "body"):
+            if isinstance(data.get(key), list):
+                return [row for row in data[key] if isinstance(row, dict)]
+        return []
+    if isinstance(data, list):
+        return [row for row in data if isinstance(row, dict)]
+    return []
+
+
+def _int_or_none(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def discover_online_providers(
+    provider_factory: Callable[[], Any] | None = None,
+    *,
+    query: str = "",
+) -> tuple[list[DiscoveredRoute], SourceReport]:
+    """Every configured adapter in ``online_providers.py``.
+
+    ``provider_factory`` is injected so tests never construct the real
+    provider object (and so a missing key cannot become a network call).
+    """
+    report = SourceReport(source="online_providers", count=0, observed_at=utc_now_iso())
+    routes: list[DiscoveredRoute] = []
+    if provider_factory is None:
+        try:
+            from online_providers import OnlineModelProvider
+
+            provider_factory = OnlineModelProvider
+        except Exception as exc:  # optional dependency, keep discovery alive
+            report.errors.append(f"online_providers import failed: {exc}")
+            return routes, report
+    try:
+        provider = provider_factory()
+        models = provider.get_available_models()
+    except Exception as exc:
+        report.errors.append(f"online_providers discovery failed: {exc}")
+        return routes, report
+    for item in models or []:
+        native_id = str(item.get("name") or "").strip()
+        if not native_id:
+            continue
+        if query and query.lower() not in native_id.lower():
+            continue
+        context = _int_or_none(item.get("context_length"))
+        routes.append(
+            route_from_native(
+                native_id,
+                context_tokens=context,
+                context_provenance="reported" if context else "unknown",
+                vision="vision" in native_id.lower() or bool(item.get("supports_vision")),
+                tool_support=bool(item.get("supports_tools", True)),
+                display_name=str(item.get("description") or native_id),
+            )
+        )
+    report.count = len(routes)
+    return routes, report
+
+
+def discover_local(
+    http_get: HttpGet = urllib_http_get,
+    *,
+    proxy_base_url: str = PROXY_BASE_URL,
+    engines: Sequence[tuple[str, str]] = (("main", LLAMA_SERVER_URL),),
+) -> tuple[list[DiscoveredRoute], SourceReport]:
+    """Local models from alpaca's own proxy and llama.cpp engines.
+
+    Local routes carry the exact router model ID (with its ``--`` separator),
+    the proxy's reported context, and live context from ``/props`` when an
+    engine reports it. They are free, local-privacy, and never off the box.
+    """
+    report = SourceReport(source="local", count=0, observed_at=utc_now_iso())
+    routes: list[DiscoveredRoute] = []
+    response = http_get(proxy_base_url.rstrip("/") + "/v1/models", timeout=10.0)
+    if response.status != 200:
+        report.errors.append(f"proxy /v1/models returned {response.status}")
+        return routes, report
+    try:
+        payload = json.loads(response.body)
+    except json.JSONDecodeError as exc:
+        report.errors.append(f"proxy /v1/models was not JSON: {exc}")
+        return routes, report
+    engine_props = {}
+    for engine_name, engine_url in engines:
+        props = _engine_props(http_get, engine_url)
+        if props is not None:
+            engine_props[engine_name] = props
+    for item in payload.get("data") or []:
+        native_id = str(item.get("id") or "").strip()
+        if not native_id:
+            continue
+        live_ctx = None
+        provenance = "reported"
+        for props in engine_props.values():
+            ctx = _int_or_none(props.get("n_ctx"))
+            if ctx:
+                live_ctx = ctx
+                provenance = "measured"
+                break
+        routes.append(
+            DiscoveredRoute(
+                adapter=LOCAL_ADAPTER,
+                provider=LOCAL_PROVIDER,
+                native_id=native_id,
+                free=True,
+                access_type="local",
+                display_name=str(item.get("id") or native_id),
+                family=native_id.split("--")[0],
+                snapshot="",
+                context_tokens=live_ctx,
+                context_provenance=provenance,
+                tool_support=True,
+                vision=False,
+                modalities=("text",),
+                privacy_class=LOCAL_PRIVACY_CLASS,
+                engine=next(iter(engine_props), "") if engine_props else "",
+            )
+        )
+    report.count = len(routes)
+    return routes, report
+
+
+def _engine_props(http_get: HttpGet, engine_url: str) -> dict[str, Any] | None:
+    response = http_get(engine_url.rstrip("/") + "/props", timeout=5.0)
+    if response.status != 200:
+        return None
+    try:
+        payload = json.loads(response.body)
+    except json.JSONDecodeError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def discover_local_engines(
+    http_get: HttpGet = urllib_http_get,
+    *,
+    engines: Sequence[tuple[str, str]] = (
+        ("main", LLAMA_SERVER_URL),
+        ("prism", PRISM_LLAMA_SERVER_URL),
+        ("vision", VISION_LLAMA_SERVER_URL),
+    ),
+) -> dict[str, dict[str, Any]]:
+    """Engine health: name to live llama.cpp props (empty when unreachable)."""
+    health: dict[str, dict[str, Any]] = {}
+    for engine_name, engine_url in engines:
+        props = _engine_props(http_get, engine_url)
+        if props is not None:
+            health[engine_name] = props
+    return health
+
+
+# ---------------------------------------------------------------------- catalog
+@dataclass
+class RefreshReport:
+    inserted: int = 0
+    updated: int = 0
+    tombstoned: int = 0
+    routes: int = 0
+    sources: list[SourceReport] = field(default_factory=list)
+    observed_at: str = ""
+
+
+class Catalog:
+    """Merges discovery output into the store without losing a route."""
+
+    def __init__(self, store: Store, clock: Callable[[], float] = time.time) -> None:
+        self.store = store
+        self.clock = clock
+
+    def refresh(
+        self,
+        *,
+        opencode_client: HarnessClient | None = None,
+        opencode_cwd: str | None = None,
+        online_provider_factory: Callable[[], Any] | None = None,
+        http_get: HttpGet = urllib_http_get,
+        engines: Sequence[tuple[str, str]] = (("main", LLAMA_SERVER_URL),),
+    ) -> RefreshReport:
+        rows: list[DiscoveredRoute] = []
+        reports: list[SourceReport] = []
+        if opencode_client is not None:
+            routes, report = discover_opencode(opencode_client, cwd=opencode_cwd or os.getcwd())
+            rows.extend(routes)
+            reports.append(report)
+        else:
+            reports.append(SourceReport("opencode", 0, ["no harness client configured"]))
+        routes, report = discover_online_providers(online_provider_factory)
+        rows.extend(routes)
+        reports.append(report)
+        routes, report = discover_local(http_get, engines=engines)
+        rows.extend(routes)
+        reports.append(report)
+        counts = self.reconcile(rows)
+        return RefreshReport(
+            inserted=counts["inserted"],
+            updated=counts["updated"],
+            tombstoned=counts["tombstoned"],
+            routes=counts["routes"],
+            sources=reports,
+            observed_at=utc_now_iso(),
+        )
+
+    def reconcile(self, rows: Iterable[DiscoveredRoute], now: str | None = None) -> dict[str, int]:
+        """Upsert every discovered route and tombstone the disappeared ones.
+
+        Rows are keyed by ``(provider_id, native_id)``: a union never loses an
+        exact native ID, and a route that stops being discovered is tombstoned
+        so historical scores and job evidence stay reproducible.
+        """
+        stamp = now or utc_now_iso()
+        merged: dict[str, DiscoveredRoute] = {}
+        for row in rows:
+            merged[row.route_id] = row
+        inserted = updated = 0
+        seen: set[str] = set()
+        with self.store.transaction() as conn:
+            for route in merged.values():
+                seen.add(route.route_id)
+                existing = conn.execute(
+                    "SELECT id FROM routes WHERE provider_id=? AND native_id=?",
+                    (route.provider, route.native_id),
+                ).fetchone()
+                provider_id = self._upsert_provider(conn, route, stamp)
+                model_id = self._upsert_model(conn, route, stamp)
+                if existing is None:
+                    conn.execute(
+                        "INSERT INTO routes (id, provider_id, model_id, native_id, display_name, access_type, free,"
+                        " price_in_microusd, price_out_microusd, price_observed_at, quota_group, concurrency_group,"
+                        " privacy_class, context_tokens, context_provenance, tool_support, vision, modalities_json,"
+                        " enabled, tombstoned, first_seen_at, last_seen_at)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,?,?)",
+                        (
+                            route.route_id,
+                            provider_id,
+                            model_id,
+                            route.native_id,
+                            route.display_name,
+                            route.access_type,
+                            int(route.free),
+                            route.price_in_microusd,
+                            route.price_out_microusd,
+                            route.price_observed_at,
+                            quota_group(route),
+                            concurrency_group(route),
+                            route.privacy_class,
+                            route.context_tokens,
+                            route.context_provenance,
+                            int(route.tool_support),
+                            int(route.vision),
+                            json.dumps(list(route.modalities)),
+                            stamp,
+                            stamp,
+                        ),
+                    )
+                    inserted += 1
+                else:
+                    conn.execute(
+                        "UPDATE routes SET model_id=?, display_name=?, access_type=?, free=?, price_in_microusd=?,"
+                        " price_out_microusd=?, price_observed_at=?, quota_group=?, concurrency_group=?,"
+                        " privacy_class=?, context_tokens=?, context_provenance=?, tool_support=?, vision=?,"
+                        " modalities_json=?, tombstoned=0, last_seen_at=? WHERE id=?",
+                        (
+                            model_id,
+                            route.display_name,
+                            route.access_type,
+                            int(route.free),
+                            route.price_in_microusd,
+                            route.price_out_microusd,
+                            route.price_observed_at,
+                            quota_group(route),
+                            concurrency_group(route),
+                            route.privacy_class,
+                            route.context_tokens,
+                            route.context_provenance,
+                            int(route.tool_support),
+                            int(route.vision),
+                            json.dumps(list(route.modalities)),
+                            stamp,
+                            existing["id"],
+                        ),
+                    )
+                    updated += 1
+            tombstoned = 0
+            for row in conn.execute("SELECT id FROM routes WHERE tombstoned=0").fetchall():
+                if row["id"] not in seen:
+                    conn.execute(
+                        "UPDATE routes SET tombstoned=1, last_seen_at=? WHERE id=?", (stamp, row["id"])
+                    )
+                    tombstoned += 1
+        return {
+            "inserted": inserted,
+            "updated": updated,
+            "tombstoned": tombstoned,
+            "routes": len(merged),
+        }
+
+    def _upsert_provider(self, conn: Any, route: DiscoveredRoute, stamp: str) -> str:
+        existing = conn.execute("SELECT id FROM providers WHERE id=?", (route.provider,)).fetchone()
+        privacy = LOCAL_PRIVACY_CLASS if route.is_local else "hosted"
+        if existing is None:
+            conn.execute(
+                "INSERT INTO providers (id, adapter, account_group, enabled, privacy_class, config_version, created_at)"
+                " VALUES (?,?,?,1,?,1,?)",
+                (route.provider, route.adapter, f"account:{route.provider}", privacy, stamp),
+            )
+        return route.provider
+
+    def _upsert_model(self, conn: Any, route: DiscoveredRoute, stamp: str) -> str:
+        model_id = f"model_{hashlib.sha1(route.native_id.encode()).hexdigest()[:16]}"
+        existing = conn.execute("SELECT id FROM models WHERE id=?", (model_id,)).fetchone()
+        if existing is None:
+            conn.execute(
+                "INSERT INTO models (id, family, snapshot, modalities_json, context_tokens, output_tokens,"
+                " provenance_json, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    model_id,
+                    route.family,
+                    route.snapshot,
+                    json.dumps(list(route.modalities)),
+                    route.context_tokens,
+                    route.output_tokens,
+                    json.dumps({"context": route.context_provenance}),
+                    stamp,
+                ),
+            )
+        return model_id
+
+    def routes(self, include_tombstoned: bool = False) -> list[dict[str, Any]]:
+        sql = (
+            "SELECT r.*, p.adapter, p.account_group, m.family, m.snapshot AS model_snapshot, m.output_tokens,"
+            " m.provenance_json FROM routes r JOIN providers p ON p.id=r.provider_id"
+            " JOIN models m ON m.id=r.model_id"
+        )
+        if not include_tombstoned:
+            sql += " WHERE r.tombstoned=0"
+        return self.store.fetchall(sql + " ORDER BY r.native_id")
+
+
+def quota_group(route: DiscoveredRoute) -> str:
+    """Account/quota grouping a route shares with its siblings (section 3.3)."""
+    if route.is_local:
+        return "local:single-gpu"
+    return f"quota:{route.provider}"
+
+
+def concurrency_group(route: DiscoveredRoute) -> str:
+    """Concurrency/lease grouping. NVIDIA NIM models share one account."""
+    if route.is_local:
+        return "local:single-gpu"
+    if route.provider == "nvidia":
+        return "account:nvidia"
+    if route.provider == "openrouter":
+        return "account:openrouter-free-daily" if route.free else "account:openrouter-paid"
+    return f"account:{route.provider}"
+
+
+def tombstone_all(store: Store, except_ids: Iterable[str] = ()) -> int:
+    """Tombstone every route not in the keep set (used by discovery failures)."""
+    keep = set(except_ids)
+    rows = store.fetchall("SELECT id FROM routes WHERE tombstoned=0")
+    return _tombstone(store, [row["id"] for row in rows if row["id"] not in keep])
+
+
+def _tombstone(store: Store, ids: Sequence[str]) -> int:
+    if not ids:
+        return 0
+    stamp = utc_now_iso()
+    with store.transaction() as conn:
+        conn.executemany(
+            "UPDATE routes SET tombstoned=1, last_seen_at=? WHERE id=?",
+            [(stamp, route_id) for route_id in ids],
+        )
+    return len(ids)
+
+
+def with_updates(route: DiscoveredRoute, **changes: Any) -> DiscoveredRoute:
+    """Copy-on-write helper for callers that enrich a discovered route."""
+    return replace(route, **changes)

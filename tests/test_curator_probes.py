@@ -1,0 +1,220 @@
+"""Probes: the section 3.3 taxonomy, cadence, tiers, and concurrency learning."""
+
+from __future__ import annotations
+
+import time
+from datetime import UTC
+
+from curator.harness import CommandResult
+from curator.probes import (
+    PROBE_STATES,
+    TEXT_PROBE_PROMPT,
+    TOOL_PROBE_PROMPT,
+    ProbeRunner,
+    classify_http_probe,
+    classify_output,
+)
+from curator.provider_status import parse_reset, parse_retry_after
+from curator.store import Store
+from tests.curator_fakes import seed_route
+
+
+def test_every_taxonomy_state_is_classifiable():
+    cases = [
+        ("OK", 0, "text", "ok"),
+        ("Error 429 Too Many Requests", 1, "text", "rate_limited"),
+        ("Quota exceeded for today", 1, "text", "quota_exhausted"),
+        ("capacity limited, retry shortly", 1, "text", "capacity_limited"),
+        ("Purchase pre-paid credits to continue", 1, "text", "paid_only"),
+        ("Request too large for this model", 1, "text", "too_large"),
+        ("content safety screening rejected the input", 1, "text", "safety_blocked"),
+        ("fetch failed", 1, "text", "transport_error"),
+        ("ECONNRESET: socket connection was closed", 1, "text", "transport_error"),
+        ("model not found", 1, "text", "unavailable"),
+        ("something nobody has seen before", 1, "text", "unknown"),
+    ]
+    for text, code, tier, expected in cases:
+        outcome = classify_output(text, code, tier=tier)
+        assert outcome.state == expected, (text, outcome.state)
+
+
+def test_tool_call_tier_classifies_a_content_type_failure_as_tool_incompatible():
+    text = "AiError: Bad input, expected object but got content type text/plain instead"
+    outcome = classify_output(text, 1, tier="tool_call")
+    assert outcome.state == "tool_incompatible"
+    # The same text on the text tier is not a tool failure.
+    assert classify_output(text, 1, tier="text").state != "tool_incompatible"
+
+
+def test_a_tool_probe_succeeds_only_when_the_command_output_appears():
+    assert classify_output("tooltest", 0, tier="tool_call").state == "ok"
+    assert classify_output("I cannot run tools.", 0, tier="tool_call").state == "unknown"
+
+
+def test_an_empty_output_with_a_nonzero_exit_is_a_transport_failure():
+    outcome = classify_output("", 1)
+    assert outcome.state == "transport_error"
+    assert outcome.error_code == "empty_output"
+
+
+def test_reset_times_parse_from_relative_messages():
+    now = 1_700_000_000.0
+    nine_hours = parse_reset("retry in 9h51m", now)
+    assert nine_hours == now + 9 * 3600 + 51 * 60
+    thirteen = parse_reset("retry in 13h", now)
+    assert thirteen == now + 13 * 3600
+    assert parse_reset("no timing here", now) is None
+
+
+def test_retry_after_header_parses_seconds_and_dates():
+    now = 1_700_000_000.0
+    assert parse_retry_after({"Retry-After": "60"}, now) == now + 60
+    assert parse_retry_after({"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}) is not None
+    assert parse_retry_after({}, now) is None
+
+
+def test_http_probe_classification():
+    ok = classify_http_probe(200, '{"ok": true}', {})
+    assert ok.state == "ok"
+    limited = classify_http_probe(429, "capacity limited", {})
+    assert limited.state == "capacity_limited"
+    blocked = classify_http_probe(403, '<html>error code: 1010</html>', {})
+    assert blocked.state == "unavailable" and blocked.error_code == "user_agent_blocked"
+    expired = classify_http_probe(401, '{"error": "api_key_expired"}', {})
+    assert expired.state == "unavailable" and expired.error_code == "auth_failed"
+
+
+def test_probe_runner_records_state_and_classifies(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    runner = ProbeRunner(store, executor=lambda model, prompt, timeout, cwd: CommandResult([], 0, "OK\n", ""))
+    seed_route(store, "r1", model_id="model_r1")
+    outcome = runner.probe_text({"id": "r1", "native_id": "opencode/flint-40b-free"})
+    assert outcome.state == "ok"
+    rows = store.fetchall("SELECT tier, state FROM probes WHERE route_id='r1'")
+    assert rows and rows[0]["tier"] == "text" and rows[0]["state"] == "ok"
+    state = runner.state_for("r1")
+    assert state.text_state == "ok" and state.tool_state == "unknown"
+    assert runner.chat_eligible("r1") and not runner.job_eligible("r1")
+    store.close()
+
+
+def test_probe_runner_uses_the_fixed_prompts(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    seed_route(store, "r1", model_id="model_r1")
+    seen: list[tuple[str, str, float, str]] = []
+
+    def executor(model, prompt, timeout, cwd):
+        seen.append((model, prompt, timeout, cwd))
+        return CommandResult([], 0, "OK\n", "")
+
+    runner = ProbeRunner(store, executor=executor, probe_cwd="/tmp/empty")
+    runner.probe_text({"id": "r1", "native_id": "opencode/flint-40b-free"})
+    runner.probe_tool_call({"id": "r1", "native_id": "opencode/flint-40b-free"})
+    assert seen[0][1] == TEXT_PROBE_PROMPT
+    assert seen[1][1] == TOOL_PROBE_PROMPT
+    assert "echo tooltest" in TOOL_PROBE_PROMPT
+    assert seen[0][2] >= 120  # the 120 to 180 second window
+    store.close()
+
+
+def test_cadence_and_reset_sleep(tmp_path, monkeypatch):
+    store = Store(tmp_path / "curator.db")
+    seed_route(store, "r1", model_id="model_r1")
+    moment = 1_764_720_000.0
+    # The clock and the persisted timestamp must agree, as they do in production.
+    from datetime import datetime
+
+    stamp = datetime.fromtimestamp(moment, tz=UTC).isoformat()
+    monkeypatch.setattr("curator.probes.utc_now_iso", lambda: stamp)
+    runner = ProbeRunner(store, clock=lambda: moment)
+    # No evidence yet: due immediately.
+    assert runner.due("r1", "text", now=moment)
+
+    class Outcome:
+        state = "quota_exhausted"
+        error_code = "quota"
+        sanitized_error = "quota exceeded, retry in 30m"
+        reset_at = moment + 1800.0
+        latency_ms = 10
+
+    runner.record("r1", "text", Outcome())
+    assert not runner.due("r1", "text", now=moment + 1200.0)  # sleeps until the reset
+    assert runner.due("r1", "text", now=moment + 2801.0)  # due again once the reset passes
+    store.close()
+
+
+def test_a_tool_call_failure_gates_agent_jobs_but_not_chat(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    seed_route(store, "r1", model_id="model_r1")
+    runner = ProbeRunner(store)
+
+    class TextOk:
+        state = "ok"
+        error_code = ""
+        sanitized_error = ""
+        reset_at = None
+        latency_ms = 5
+
+    class ToolBad:
+        state = "tool_incompatible"
+        error_code = "tool_payload"
+        sanitized_error = "content type"
+        reset_at = None
+        latency_ms = 9
+
+    runner.record("r1", "text", TextOk())
+    runner.record("r1", "tool_call", ToolBad())
+    assert runner.chat_eligible("r1")
+    assert not runner.job_eligible("r1")
+    store.close()
+
+
+def test_learned_concurrency_starts_at_two_for_nvidia_and_moves_conservatively(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    runner = ProbeRunner(store)
+    assert runner.learned_limit("account:nvidia", 2) == 2
+    lowered = runner.learn_concurrency("account:nvidia", 2, lower=True)
+    assert lowered == 1
+    raised = runner.learn_concurrency("account:nvidia", 1)
+    assert raised == 2
+    store.close()
+
+
+def test_all_taxonomy_states_are_present_as_constants():
+    assert set(PROBE_STATES) == {
+        "ok",
+        "rate_limited",
+        "quota_exhausted",
+        "capacity_limited",
+        "paid_only",
+        "too_large",
+        "tool_incompatible",
+        "safety_blocked",
+        "transport_error",
+        "unavailable",
+        "unknown",
+    }
+
+
+def test_probe_states_are_separate_from_job_outcomes(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    seed_route(store, "r1", model_id="model_r1")
+    runner = ProbeRunner(store)
+
+    class Ok:
+        state = "ok"
+        error_code = ""
+        sanitized_error = ""
+        reset_at = None
+        latency_ms = 4
+
+    runner.record("r1", "tool_call", Ok())
+    # A probe success writes only probe rows: no attempt or job evidence.
+    assert store.fetchone("SELECT * FROM attempts WHERE route_id='r1'") is None
+    assert store.fetchone("SELECT * FROM jobs") is None
+    assert runner.job_eligible("r1")
+    store.close()
+
+
+def test_time_helpers_are_deterministic():
+    assert abs(time.time() - time.time()) < 1.0

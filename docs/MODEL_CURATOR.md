@@ -1,0 +1,739 @@
+# Model Curator and Composer Design
+
+Status: proposed design, revised 2026-12-02 after a day of running free models by hand. This document does not implement the service or change the existing benchmark and inference behavior.
+
+## 1. Purpose and fixed decisions
+
+Alpaca will host a model curator and a supervised composer for coding and research harnesses. The curator discovers local and hosted models, measures their availability and capability, and selects a route. The composer turns a request into small briefs, dispatches one worker per worktree, watches real progress, reviews the result, and gates merging and deployment.
+
+The fixed decisions are:
+
+- The control plane lives in Alpaca. It reuses `online_providers.py`, the local model catalog and OpenAI-compatible proxy in `alpaca-proxy.py`, benchmark results from `llm_benchmark_suite.py` and the other suites, and the dashboard's What's New plugin.
+- SharedLLM and Jarvis are consumers only. Their integration is restricted to `alpaca/local-only`; they do not gain access to hosted-provider credentials or the composer control API.
+- Deterministic policy and scoring choose models. A local Bonsai or Qwen model may classify a task into validated metadata, but cannot select a provider, spend money, weaken privacy, or override a constraint.
+- The strongest eligible model may compose and review development work. Private work may be composed only by a local model. No private prompt, repository, image, diff, or review is sent to a hosted model.
+- Free routes come first. Every eligible free provider must be checked before a paid route. A weaker free model that can still answer is available and must not be skipped merely because a paid model is stronger.
+- Human approval is required for paid spend, push, and deployment. Local merges also require approval by default. An approval is bound to the exact job, diff, route, cost ceiling, and expiration time.
+
+### 1.1 Non-goals
+
+- This is not another agent harness and does not replace OpenCode, Cline, PI, agy, or Claude Code.
+- It does not infer that a repository is safe to upload. Repository privacy is an explicit, persistent owner setting.
+- It does not treat a process exit code, a model's claim of success, or a tiny probe as proof that a long job succeeded.
+- It does not upload job outcomes or private benchmark content to public leaderboards.
+- It does not let a model execute arbitrary merge, deployment, or host shell commands.
+
+## 2. Architecture
+
+Add an optional `alpaca-curator` process in this repository, listening on `127.0.0.1:11436` by default. It is separate from the inference proxy and the web benchmark runner so that a stuck harness, a dashboard restart, or a model swap cannot corrupt routing state. Phase 1 runs the same package on the host, where it can manage existing worktrees and native CLIs. A later compose service uses explicit allowlisted development-worktree mounts.
+
+```text
+OpenCode / Cline / PI / agy / Claude Code / SharedLLM
+                         |
+                    curator API
+                         |
+       +-----------------+------------------+
+       |                 |                  |
+  task metadata     policy engine      job supervisor
+       |                 |                  |
+  local classifier   deterministic     briefs, sessions,
+  (optional)         scorer and router  reviews, CI watchers
+                         |
+             +-----------+------------+
+             |                        |
+       local model adapter       hosted adapters
+             |                        |
+      alpaca-proxy:11434        online_providers.py
+             |                        |
+      llama.cpp engines         provider APIs or native CLIs
+```
+
+Proposed package boundaries are deliberately small:
+
+| Module | Responsibility |
+|---|---|
+| `curator/catalog.py` | Merge OpenCode, `online_providers.py`, and local `/api/tags` discovery without losing exact native model IDs. |
+| `curator/provider_status.py` | Provider registry: what each provider exposes as an API, header, or probe-only signal; credential and organization records; quota and reset snapshots. |
+| `curator/probes.py` | Scheduled synthetic text and tool-call probes, error classification, reset times, and learned concurrency. |
+| `curator/scoring.py` | Versioned capability observations, normalization, decay, confidence, and deterministic ranking. |
+| `curator/policy.py` | Privacy, free-first, paid approval, cost, account bans, modality, and context filters. |
+| `curator/router.py` | Per-call and per-job attempts, same-model transport retries, stall restarts, fallback, and provider leases. |
+| `curator/scheduler.py` | Priority lanes, per-provider concurrency caps, strength-ordered candidate picks, focus mode, and exact job-identity gating. |
+| `curator/sessions.py` | Harness session enumeration, interruption by session ID, stall diagnosis, the cleanup sweep, and supervisor action logging. |
+| `curator/supervisor.py` | Worktree ownership, native harness sessions, progress events, completion verification, and send-backs. |
+| `curator/composer.py` | Brief and phase generation, review gate, and approval-bound lifecycle transitions. |
+| `curator/store.py` | SQLite migrations, transactions, retention, and sanitized event persistence. |
+| `curator/api.py` | Curate, OpenAI-compatible, Anthropic-compatible, MCP, job, and read-only dashboard APIs. |
+
+These modules replace seven hand-written scripts: `oc_free_run.sh`, `queue_run.sh`, `lane.sh`, `provider_status.py`, `stallwatch.sh`, `ocmon.sh`, and `watch_mission.sh`, plus the ad-hoc session cleanup. Section 14 maps each script and each operating lesson to the component that owns it and the test that proves it. The scripts are the acceptance specification, not an implementation shortcut: where they encode a behaviour that cost time or money, the curator must reproduce the fixed behaviour and its regression test.
+
+There are two routing planes because an agent CLI is not necessarily an OpenAI chat endpoint:
+
+1. The agent-job plane invokes a native harness with a brief and supports CLI-only free models. This is the plane needed to replace `oc_free_run.sh`.
+2. The per-call plane exposes OpenAI-compatible chat and Anthropic-compatible messages only through adapters that preserve the requested features. A CLI-only route is not advertised as supporting raw streaming tools unless its adapter really does so. The OpenCode plugin can instead use a curator selection with the native provider route.
+
+Local calls always go through the existing proxy, preserving router IDs with `--`, engine selection, model profiles, slot management, and GPU placement. The curator never reindexes models, edits `models.ini`, or moves a non-vision model between CPU and GPU.
+
+## 3. Catalog and live probes
+
+### 3.1 Identity and discovery
+
+A canonical model describes capability, while a route describes one way to reach it. For example, the same model on two hosted providers shares capability observations only after an exact version match, but has separate price, quota, health, and concurrency state.
+
+Each route records:
+
+- An opaque route ID, adapter type, provider, exact native model ID, and display name.
+- Canonical model family, version or snapshot, revision, and a manually reviewed alias mapping when names differ.
+- Input modalities, output modalities, tool support, streaming support, structured-output support, and API access type.
+- Context and maximum output tokens, with `reported`, `measured`, or `unknown` provenance. Unknown never means unlimited.
+- Free or paid status, input and output USD per million tokens, price source, and price observation time.
+- Quota group, concurrency group, privacy class, enabled state, and explicit deny rules.
+- Latest probe state and independent long-job outcome state.
+
+Discovery runs every six hours and on an authenticated manual refresh. It unions:
+
+- Every model returned by the native OpenCode catalog, including providers reachable only through OpenCode.
+- Every configured adapter in `online_providers.py`, including direct HTTP providers and supported agent CLIs.
+- Local models from the proxy and exact live context data from the selected llama.cpp engine.
+
+A disappeared route is tombstoned, not deleted. Historical scores and job evidence remain reproducible. Fuzzy name similarity cannot merge routes or inherit a leaderboard score.
+
+### 3.2 Probe schedule and method
+
+Discovery and public metadata refresh are cheap and run every six hours. Public leaderboard imports run daily. Active free routes get a tiny completion probe at most every 15 minutes, staggered and subject to provider concurrency; idle routes are checked at most every six hours. A route with a known quota reset sleeps until that reset rather than consuming requests. Paid completion probes are disabled unless a human has approved that specific spend.
+
+A CLI probe uses the equivalent of `--auto`, closed stdin, an empty temporary directory, a one-line synthetic instruction to return `OK`, one or two output tokens, and a 120 to 180 second timeout. HTTP probes use the same fixed synthetic content. Probes may run in parallel only within learned provider limits. No repository content, household terms, personal data, screenshots, or user task text is used. The 15 minute text-probe cadence applies to the cheap text tier; the tool-call tier runs on discovery, after a text probe recovers a route, and after a tool-call failure, not on every text-probe cycle.
+
+Probing has three tiers, and each tier admits the route to a different use:
+
+1. **Text probe.** A one-line completion proves only that the route answers a tiny request. It is enough to show a route in health views, not enough to schedule agent work.
+2. **Tool-call probe.** A fixed synthetic instruction to run `echo tooltest` through the harness shell tool and report the output. Agent jobs require this tier. A Cloudflare Workers AI `gpt-oss-120b` route answered chat normally but failed the OpenCode tool-call payload with a content-type error, so text-only success would have scheduled jobs that could never use tools. The probe records the exact sanitized failure and marks the route `tool_incompatible` for agent jobs while leaving per-call chat eligibility separate.
+3. **Long-job evidence.** Only real, sanitized job outcomes can establish that a route survives a large prompt, a long context, and repeated tool calls. A probe never confers long-job capability, and the schema keeps probe state and job outcome state as separate fields.
+
+The complete sanitized provider error and `Retry-After` headers are retained for these synthetic probes, with credentials removed. Probe traffic always sends a descriptive User-Agent. A 403 with Cloudflare error code 1010 from Groq or an OpenCode endpoint indicates a blocked default Python User-Agent, not a bad key; only after the User-Agent is fixed does a 401 identify a real key problem such as `api_key_expired`.
+
+### 3.3 Health and error taxonomy
+
+| State | Meaning and routing action |
+|---|---|
+| `ok` | Tiny probe succeeded; admit only if all other constraints pass. |
+| `rate_limited` | Temporary limit. Honor `Retry-After`, lower concurrency when appropriate, and use another free route. |
+| `quota_exhausted` | Quota is unavailable until `reset_at`; skip until then. |
+| `capacity_limited` | Provider capacity is full. Back off and fall through to another free route. |
+| `paid_only` | Current account or plan cannot use the route for free. Never count it as a free success. |
+| `too_large` | The measured request class exceeds a route limit. Record the size class and try a larger eligible route. |
+| `tool_incompatible` | The route answers text but rejects the harness tool-call payload. Keep it for chat only; never schedule agent work on it. |
+| `safety_blocked` | This provider rejected the synthetic or development input class. Do not retry identical content there. |
+| `transport_error` | Connection dropped, timed out, refused, reset, or failed before a response. Retry the same route first. |
+| `unavailable` | Missing, deprecated, unconfigured, or provider-side unavailable. Fall through with evidence. |
+| `unknown` | No current evidence. It is not treated as healthy or exhausted without a probe. |
+
+Transport examples include `ECONNRESET`, `ETIMEDOUT`, `ECONNREFUSED`, a closed socket, and `fetch failed`. Caller validation errors, authentication configuration errors, and policy denials are not model capability failures and do not trigger blind retries.
+
+Quota and concurrency are tracked by account group, not just model ID. Initial learned policies encode these observed 2026-12-02 behaviors as dated, replaceable evidence:
+
+- OpenCode free models share a rolling allowance that lasts roughly 15 to 35 minutes of agent work and returns on a rolling basis after roughly 30 minutes. Separately observed allowances for Flint, Iceman, and Nemotron Lightning use separate groups only while confirmed. The allowance is per credential and organization, so the same model can have quota for one login and none for another.
+- OpenRouter `:free` routes share a daily group, including `free-models-per-day-high-balance`. With a paid balance the measured allowance is 1000 free requests per day; a few agent jobs can consume all of it. Reset defaults to 00:00 UTC when the provider gives no better timestamp.
+- OrcaRouter `capacity limited, retry shortly` is capacity, not model incompetence, and is the usual free state.
+- NVIDIA NIM models share one account group. Start at two concurrent jobs, lower immediately on HTTP 429, and increase only after sustained successful lower-concurrency observations. Slow four to five minute steps are a health signal, not a success score. A content-safety filter rejects some inputs, including benign research subjects.
+- Google quota is per model per day unless the response identifies an account-wide scope; some tiers allow 20 requests per day, and a relative message such as `retry in 9h51m` or `retry in 13h` becomes an exact UTC reset timestamp.
+- A Cohere trial key allows 1000 calls per month in total, not per day.
+- Cloudflare plan restrictions, Hugging Face or Mistral credit requirements, and Groq large-request rejection are distinct states. None may silently become paid spend.
+
+### 3.4 Provider registry and quota visibility
+
+The provider registry is built around what each provider actually exposes. It never invents a remaining-quota number for a provider that has no quota API.
+
+| Provider | Exposed signal | How the curator learns it | Reset handling |
+|---|---|---|---|
+| OpenRouter | Paid credit at `GET /api/v1/credits`; free-request `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` headers, repeated inside 429 error metadata. | Poll credits on the discovery cycle and after any 429; read headers from every response. | Exact header timestamp wins; otherwise 00:00 UTC for the free daily group. |
+| OrcaRouter | Key limits at `GET https://orcarouter.ai/api/v1/key` (`limit`, `limit_remaining`). Free capacity is not exposed. | Poll key limits; probe free capacity and parse `capacity limited, retry shortly`. | Short recheck, no invented reset time. |
+| Google | No balance API. 429 text states a relative delay. | Parse `retry in 9h51m` or `retry in 13h` into an exact UTC timestamp; scope is per model unless stated otherwise. | Parsed timestamp; never a rounded guess. |
+| OpenCode Zen and OpenCode free | No quota API. | One-line probe, then a tool-call probe; parse the exact error text. | Observed rolling return, learned from successful probes; no fixed promise. |
+| NVIDIA NIM | No quota API. 429 and slow steps are the only signals. | Probe and job 429s; learned concurrency per account. | Conservative recheck after the 429; increase only after sustained success. |
+| Cohere | No quota API. | Probe; classify trial exhaustion separately from capacity. | Monthly trial exhaustion is a long sleep, not a retry. |
+| Hugging Face, Mistral | No quota API. | Probe; classify missing prepaid credits as `paid_only`. | None; requires owner action. |
+| Cloudflare Workers AI | Plan gating reported at call time. | Probe, then tool-call probe. | None; requires plan or owner decision. |
+| Groq | Request-size rejection at call time. | Probe with the measured request size class, not only a one-line prompt. | Retry with a larger route, not with the same content. |
+| Local llama.cpp | `/props`, `/slots`, telemetry, GPU lease state. | Existing proxy and telemetry polling. | Not applicable; local capacity is a lease. |
+
+Registry rules:
+
+- The stored record is `(provider, adapter, credential reference, account group, organization)`. The credential reference is an opaque ID and a hash, never a key value. The registry also records the reviewed base URL, User-Agent, privacy class, enabled flag, and configuration version.
+- A status snapshot records the source (`api`, `header`, `probe`, or `job_error`), the observation time, the sanitized remaining counts, the reset time, and the exact sanitized error or header set. API and header evidence outranks a probe; a probe outranks a stale snapshot. Every status display names its source and age.
+- Quota is per credential and organization. When two credentials exist for one integration, the active credential is used, and the curator records which credential and organization every probe and job used. A route with quota on one login and none on another must not be reported as globally exhausted.
+- Comparing or importing a credential from another system is hash-only. Test the key against that provider's own auth check with the correct User-Agent, update only where the new key works, keep a working old key when the new one is not better, back up the environment file first, and restart the depending service only when idle. This is how an expired Alpaca OpenCode Zen key (401 `api_key_expired`) was diagnosed after a misleading Cloudflare 403 was cleared by sending a descriptive User-Agent.
+- A key is only ever sent to its own provider. The registry never joins a credential to another adapter's base URL.
+- Before a route is marked usable for agent work, the registry requires a successful tool-call probe. Text-only success is recorded as chat eligibility, not job eligibility.
+
+### 3.5 Provider leases
+
+The router acquires a persistent lease before dispatch. Leases exist for a provider account, a quota group, a worktree, and the single local GPU. NVIDIA's initial account lease count is two. A 429 can reduce the limit immediately; recovery uses conservative additive increases. A queued job has an explicit deadline and priority. Low-priority work pauses at a safe checkpoint when free capacity is scarce rather than exhausting every free tier or buying capacity.
+
+Initial per-provider caps are provisional and measured, not aspirational: NVIDIA NIM 2, the OpenCode shared allowance 2, OpenRouter 1, OrcaRouter 1, Google 1, and every other provider 1 until evidence supports more. That is about four strong concurrent jobs, which matches what the free tiers actually sustained. The first controlled comparison started at 2 concurrent jobs (one NVIDIA, one other provider) with everything else queued one at a time, after a baseline of 5 to 9 concurrent jobs on about 3 strong slots produced frequent 429s, constant model churn, and 1 to 2 hours to first commit. The scheduler records time to commit and model switches per concurrency setting and updates the default cap per provider and account group from that evidence.
+
+## 4. Storage and schemas
+
+Use standard-library SQLite at `data/curator/curator.db`, in WAL mode with foreign keys and a schema version. The curator service is the only writer; CLI commands call its API. Every state transition and route attempt is transactional. JSON import files carry `schema_version`, `source`, `source_date`, and `retrieved_at`. Secrets remain in existing credential stores and environment variables and are never database fields.
+
+| Table | Important fields |
+|---|---|
+| `providers` | `id`, `adapter`, `account_group`, `enabled`, `privacy_class`, `config_version`. |
+| `provider_accounts` | `id`, `provider_id`, `credential_ref`, `credential_hash`, `label`, `org`, `active`, `auth_source`, `config_version`; never a secret value. |
+| `provider_status` | `id`, `account_id`, `observed_at`, `source`, `remaining_json`, `reset_at`, `raw_sanitized_json`. |
+| `models` | `id`, `family`, `snapshot`, `modalities_json`, `context_tokens`, `output_tokens`, `provenance_json`. |
+| `routes` | `id`, `provider_id`, `model_id`, `native_id`, `access_type`, `free`, prices, `price_observed_at`, `quota_group`, `concurrency_group`, `enabled`, `deny_reason`. |
+| `probes` | `id`, `route_id`, `started_at`, `latency_ms`, `state`, `error_code`, `sanitized_error`, `reset_at`, `request_class`, `probe_version`. |
+| `provider_limits` | `group_id`, `limit_value`, `learned_at`, `evidence_probe_id`, `recovery_state`. |
+| `observations` | `id`, `model_id`, `kind`, `source_type`, `source_id`, `source_date`, `raw_value`, `normalized_score`, `sample_size`, `grader_version`, `metadata_json`. |
+| `scores` | `model_id`, `kind`, `score`, `confidence`, `source_count`, `scoring_version`, `computed_at`. |
+| `selections` | `id`, `request_metadata_json`, `policy_version`, `scoring_version`, `ranked_json`, `excluded_json`, `free_certificate_id`, `created_at`. |
+| `jobs` | `id`, `repo_id`, `worktree`, `branch`, `base_sha`, `privacy`, `kind`, `priority`, `lane`, `focus_rank`, `state`, `brief_path`, `brief_sha`, `requested_by`, timestamps. |
+| `attempts` | `id`, `job_id`, `selection_id`, `route_id`, `account_id`, `org`, `attempt_number`, `transport_retry`, `stall_restart`, `session_id`, `process_group`, `started_at`, `ended_at`, `exit_code`, `error_class`, `result_class`, `cost_microusd`. |
+| `sessions` | `id`, `attempt_id`, `harness`, `harness_session_id`, `directory`, `last_progress_at`, `progress_fingerprint`, `state`, `deleted_at`. |
+| `job_events` | `job_id`, `sequence`, `type`, `payload_json`, `created_at`; unique deduplication key. |
+| `reviews` | `job_id`, `round`, `diff_sha`, `reviewer_route_id`, `findings_path`, `ci_evidence_json`, `decision`, `created_at`. |
+| `approvals` | `id`, `job_id`, `kind`, `bound_sha`, `route_id`, `max_cost_microusd`, `expires_at`, `used_at`. |
+| `leases` | `resource_id`, `owner_id`, `fencing_token`, `expires_at`, `heartbeat_at`. |
+
+Monetary values use integer micro-USD. Times are UTC ISO 8601. A selection stores task metadata and model reasons, not task text. Every automatic supervisor action (stall check, stall interrupt, fresh restart, fallback, pause, commit-a-correct-edit) is a `job_events` row with a `supervisor_action` type and an evidence payload: session ID, newest message ID, part types and sizes, ages, last sanitized error, and the rule that fired. A wrong decision must be reviewable after the fact without reconstructing it from logs. Briefs and findings are local mode-0600 files referenced by hash. Default retention is 90 days for probes, 30 days for verbose events, and 180 days for sanitized job metadata. Capability observations and aggregate scores persist longer. Deleting a job deletes its brief and findings without deleting unrelated benchmark history.
+
+## 5. Capability scores
+
+### 5.1 Kinds and evidence
+
+The seven public kinds are `frontend_ui`, `backend_agentic`, `tests_ci`, `reasoning_planning`, `vision_research`, `long_context`, and `writing`. `small_fix` is a routing feature that favors a fast adequate model, not an eighth leaderboard.
+
+| Source | Use and safeguards |
+|---|---|
+| Public leaderboards | Import dated snapshots. WebDev Arena informs UI, CursorBench informs agentic coding, SWE-bench Pro informs backend and CI fixing, and Terminal-Bench informs terminal and agentic work. A raw Elo is never compared directly with a pass rate or another site's Elo. |
+| Alpaca benchmarks | Read authoritative per-model general, SharedLLM, and multistep files and their backing snapshots. Map test categories to kinds, keep suite and grader versions separate, and never let What's New rounding become the score input. |
+| Verified job outcomes | Use accepted review, passed real CI, send-back, and abandoned outcomes. Transport, quota, privacy denial, and capacity failures contribute no capability observation. Repeated attempts on one job are correlated and count once per difficulty bucket. |
+
+The initial manually seeded observations are dated 2026-12-02 and marked provisional until an importer verifies the source snapshot: WebDev Arena approximately 1664 for DeepSeek V4.1 Flash, 1656 for Kimi K3, 1622 for GLM 5.3, and 1769 for Gemini 4 Carbon; CursorBench identifies Gemini 4 Neon as the leader; SWE-bench Pro and Terminal-Bench supply additional evidence without invented seed values. UI routing starts with DeepSeek V4.1 Flash, Kimi K3.x, then GLM 5.3 among eligible free routes. Backend and test routing starts with Flint, DeepSeek, then GLM. These are priors, not permanent hard-coded ranks.
+
+### 5.2 Normalization, combination, and decay
+
+For each source, kind, and dated snapshot, normalize a model to a percentile from 0 to 100 against models in that same snapshot. Alpaca pass rates are normalized within the same suite, test category, and grader version. Missing evidence remains unknown, never zero.
+
+Each observation has effective weight:
+
+```text
+w = source_reliability * recency * sample_confidence
+recency = 0.5 ** (age_days / source_half_life_days)
+sample_confidence = min(1, sample_size / required_samples)
+```
+
+Initial configurable half-lives are 120 days for public snapshots, 90 days for Alpaca benchmarks, and 45 days for verified job outcomes. Raw observations are retained; decay is recomputed. Source reliability and required sample sizes are versioned configuration, not model output.
+
+Combine with a neutral prior of 50:
+
+```text
+score = (prior_weight * 50 + sum(w_i * score_i)) / (prior_weight + sum(w_i))
+confidence = sum(w_i) / (prior_weight + sum(w_i))
+```
+
+Before combination, winsorize an individual job-outcome observation and cap each independent source family at 50 percent of total weight. A single source produces only a `provisional` score. `established` requires two independent source families and a configured confidence floor. Provider health, probe latency, price, and quota do not change capability scores.
+
+The ranker filters hard constraints first, then calculates a versioned utility from capability, confidence, recent verified success, and expected latency. Cost is a hard ceiling and paid routes are a separate lower-priority tier, not a small penalty that a strong model can overcome. Ties prefer the lower expected latency, then the newest snapshot at the same price, then stable route ID. The DeepSeek V4.1 Flash 1017 snapshot is preferred over V4 Pro under that rule while their observed prices remain equal.
+
+Every returned reason includes score, confidence, contributing source dates, expected cost, probe age, and policy filters. A score cannot explain away an exclusion.
+
+## 6. Routing policy and fallback
+
+### 6.1 Selection order
+
+Selection is deterministic for a fixed catalog, policy, scoring version, and request:
+
+1. Validate the request and derive prompt tokens, required output tokens, attachments, and API feature needs. Caller-supplied privacy, free-only, cost, context, and vision constraints are authoritative.
+2. If `kind` is `auto`, use deterministic metadata rules or the enabled local classifier. The classifier returns only a strict kind and task-feature JSON object. It cannot emit a model ID or alter constraints.
+3. Exclude denied, tombstoned, incompatible, insufficient-context, non-vision, over-budget, unapproved-account, and privacy-ineligible routes. Private means local adapter only.
+4. Partition remaining routes into free and paid. Rank free routes by kind-specific utility and adequate small-fix latency.
+5. Probe every eligible free route whose health is missing or stale, subject to account limits. Use all eligible free routes in rank order until one completes verified work or each has a recorded terminal outcome for this request. A route that is currently rate limited or quota-blocked is skipped for now, not waited on: the scheduler moves to the next strength-ordered candidate and rechecks the whole list every three minutes. When strong free capacity is short, focus mode gives the strongest available routes to the highest-priority lane and queues the rest at a safe checkpoint.
+6. Only after all free routes are exhausted or demonstrably lack the required capability may the policy request paid approval. If approval and cost headroom already exist, try the approved paid routes in the fixed order below. A queue never escalates to paid by itself, and a cascade is bounded: one strong model per job (its free tier first, its paid tier only when approved), because every fallthrough restarts the job from zero.
+7. Return a ranked selection and reasons. If no route is allowed, return `no_eligible_model`, `waiting_for_free_capacity`, or `paid_approval_required`; never silently relax a rule.
+
+A free exhaustion certificate lists every eligible free route across every discovered provider, its probe or attempt ID, terminal classification, evidence time, and reset time. `model not found`, plan restrictions, quota, capacity after its retry budget, safety rejection, and measured request-size rejection are evidence for that route and request class. A stale log message or a successful process is not evidence. Paid selection requires this certificate to be current and complete.
+
+### 6.2 Paid guard
+
+The default is `free_only=true` and `max_cost=0`. Environment variables such as the legacy `ALLOW_PAID` cannot by themselves authorize spend. Paid dispatch requires:
+
+- A complete free exhaustion certificate, or a documented small subtask whose required capability is absent from every remaining free route.
+- At least one failed free job attempt, so a paid model is never the job's first model. This intentionally tightens the legacy explicit-paid-first exception.
+- A human approval scoped to this job, subtask, route, current free certificate, maximum cost, and expiration.
+- Fresh known prices and a worst-case estimate using actual input tokens plus the bounded maximum output tokens. Unknown price or insufficient balance information blocks rather than guesses.
+
+The only initially allowed paid last resorts, in order, are:
+
+1. OpenRouter `deepseek/deepseek-v4.1-flash-1017`, observed at $0.02 input and $0.20 output per million tokens.
+2. Cline Pass `deepseek-v4.1-flash-1017`, observed at $0.15 input and $0.60 output per million tokens.
+
+Prices are re-read before dispatch and the dated values above are not assumed to remain current. Kimi on Cline is denied unconditionally. Specifically banned expensive Gemini tiers require new owner policy, not a model's recommendation. An agy job can never use a Google One credential or quota group. A requested paid model cannot jump ahead of a healthy free model.
+
+### 6.3 Attempt state machine
+
+Each attempt has one structured terminal result. The runner examines that result and its own exit code; it never greps a successful log for words such as `quota`.
+
+- On transport failure before verified completion, interrupt and quiesce the old session, then retry the same route up to three times with a 20 second initial backoff plus bounded jitter. A dropped connection does not lower capability or consume a fallback slot.
+- On quota, capacity, safety, unavailable, paid-only, or request-too-large failure with a nonzero or otherwise failed terminal result, record evidence and fall through to the next eligible free route.
+- On caller error or invalid brief, stop for correction rather than churning providers.
+- On process exit zero, run completion verification. Exit zero with no new commit, a dirty tree, exhausted context, unfinished tests, or a live session is not done.
+- On a stall, diagnose before acting. Five minutes without streamed content growth while no shell command is running is the trigger to investigate, not to kill. The supervisor reads the newest session messages through the harness API (part types, sizes, ages, last error), records what it saw, and interrupts only a pending generation or tool call with no progress. A long reasoning stream and a long shell tool are both healthy; the reasoning stream must be measured by content growth, because the session's `time.updated` field does not advance while reasoning streams. A subagent stuck on 429s is not a long shell tool and is a stall.
+- After a confirmed stall, interrupt the harness session by ID and restart the same model in a fresh session whose prompt resumes from `git status`, `git log --oneline -5`, and `git diff --stat` in the worktree. Allow two fresh restarts on the same model before falling through to another route. Never force an in-context compression summary. A stall restart is not a capability observation.
+- When a tiny job keeps bouncing between models but a correct edit already exists in the worktree, the supervisor reviews that edit, commits it with the prescribed message, and continues the review gate. It does not keep spending free capacity on a job that is already correct.
+- Once a response has started streaming to a per-call client, do not switch models behind the client's back. Return a retryable error with the attempt ID. Before the first token, the normal same-route retry and fallback rules apply.
+- Never repeat a side-effecting tool call. The curator routes model generation; the calling harness owns tools. The supervisor serializes whole agent attempts so two models cannot act in one worktree.
+
+Every routing change is tested with a fake harness before use with real providers. Fixtures cover exit codes, stdout and stderr interleaving, successful text containing quota words, transport errors, partial streams, 429 responses, and stale sessions.
+
+## 7. API
+
+### 7.1 Recommendations
+
+`POST /v1/curate` accepts:
+
+```json
+{
+  "task_text": "Optional synthetic or caller-supplied task description",
+  "kind": "auto",
+  "constraints": {
+    "free_only": true,
+    "max_cost": 0,
+    "privacy": "private",
+    "min_context": 32768,
+    "needs_vision": false
+  }
+}
+```
+
+`kind` may be `auto` or one of the seven public kinds. `auto` without task text is an error. Privacy defaults to `private`, free-only to true, and maximum cost to zero. Context and vision are inferred conservatively from concrete request features when omitted. Task text, when supplied, is used only in memory by deterministic rules or a local classifier and is not written to selection logs.
+
+A successful response contains a `selection_id`, normalized task metadata, ranked candidates, excluded candidates with reason codes, and a free-certificate summary. Each candidate includes route and canonical model IDs, provider, native model ID, capability and confidence, expected latency and cost, health and reset time, and human-readable reasons. No credentials or prompt text are returned.
+
+Related endpoints are:
+
+- `GET /v1/curator/catalog` and `GET /v1/curator/health` for sanitized state.
+- `GET /v1/curator/providers` and `GET /v1/curator/providers/status` for the registry and current quota snapshots: credential label, organization, source (`api`, `header`, `probe`, `job_error`), remaining counts, reset time, and observation age. No key is ever returned.
+- `POST /v1/curator/refresh` and `POST /v1/curator/probes` for authenticated manual scheduling. A probe request names the tier (`text` or `tool_call`) so a manual text probe cannot admit a route to agent work.
+- `POST /v1/curator/feedback` for verified review and CI outcomes linked to a selection, never anonymous text feedback.
+- `GET /v1/curator/jobs/<id>` and `GET /v1/curator/jobs/<id>/events` for progress. Events include the `supervisor_action` evidence rows, so a stall interrupt or fallback can be reviewed with the data that caused it.
+- `POST /v1/curator/jobs`, `/pause`, `/resume`, `/cancel`, `/approve`, and `/review` for authenticated composer control.
+
+### 7.2 OpenAI-compatible routing
+
+The service exposes `GET /v1/models` and `POST /v1/chat/completions`. Virtual model names are:
+
+| Virtual name | Meaning |
+|---|---|
+| `alpaca/auto-ui` | Frontend and UI route. |
+| `alpaca/auto-backend` | Backend and agentic coding route. |
+| `alpaca/auto-tests` | Test and CI repair route. |
+| `alpaca/auto-research` | Reasoning, writing, and research route; attachments activate eligible vision routes. |
+| `alpaca/auto-long` | Route with sufficient verified context. |
+| `alpaca/local-only` | Local routes only, regardless of other headers or fallback state. |
+
+The optional headers `X-Alpaca-Privacy`, `X-Alpaca-Free-Only`, `X-Alpaca-Max-Cost`, `X-Alpaca-Min-Context`, and `X-Alpaca-Task-Kind` add constraints; they cannot remove credential-scope restrictions. `private` always wins over an alias. Hosted auto aliases are enabled only for clients explicitly configured for development data. Clients for private work receive a local-only credential that cannot mint a hosted selection.
+
+Responses include `X-Alpaca-Route`, `X-Alpaca-Selection`, and `X-Alpaca-Attempt-Count`. Normal responses preserve usage, finish reason, tools, and streaming semantics supported by the selected adapter. Local model resolution remains inside the existing proxy so a virtual route cannot recursively call itself.
+
+### 7.3 Claude and MCP
+
+Claude Code requires an Anthropic Messages adapter at `POST /v1/messages`, not an incorrect reuse of the OpenAI path. It maps messages, system prompts, tools, images, usage, and streaming events to the same internal selection and attempt pipeline.
+
+The local MCP server exposes this initial read-only tool:
+
+```json
+{
+  "name": "curate_model",
+  "description": "Rank eligible models without sending task text to hosted classifiers.",
+  "inputSchema": {
+    "type": "object",
+    "required": ["kind", "constraints"],
+    "properties": {
+      "task_text": {"type": "string"},
+      "kind": {"type": "string"},
+      "constraints": {
+        "type": "object",
+        "required": ["free_only", "max_cost", "privacy", "min_context", "needs_vision"],
+        "properties": {
+          "free_only": {"type": "boolean"},
+          "max_cost": {"type": "number", "minimum": 0},
+          "privacy": {"enum": ["private", "dev"]},
+          "min_context": {"type": "integer", "minimum": 1},
+          "needs_vision": {"type": "boolean"}
+        }
+      }
+    }
+  }
+}
+```
+
+Later composer MCP tools are thin authenticated calls to job endpoints. They cannot approve their own paid spend, push, merge, or deployment.
+
+## 8. Harness integration
+
+All examples use loopback by default. Remote access requires TLS, authentication, an explicit client scope, and a non-loopback bind chosen by the owner. API keys are local curator credentials, not provider keys.
+
+| Harness | Connection | Models and required adapter behavior |
+|---|---|---|
+| OpenCode | Preferred plugin calls `/v1/curate` and launches the exact native provider/model. Alternatively configure an OpenAI-compatible custom provider with base URL `http://127.0.0.1:11436/v1` and a curator key. | Plugin mode preserves CLI-only free providers, session IDs, interrupts, and tools. HTTP mode uses `alpaca/auto-ui`, `alpaca/auto-backend`, `alpaca/auto-tests`, and `alpaca/local-only`, restricted to adapters that support the requested API features. |
+| Cline | Select an OpenAI-compatible provider, set base URL `http://127.0.0.1:11436/v1`, a curator key, and a virtual model. | Use development-scoped configuration only in development repositories. Use `alpaca/local-only` with a local-only key for private work. Cline Pass remains just one upstream route and inherits the paid guard and Kimi ban. |
+| PI | Add an OpenAI-compatible provider entry with the same base URL and key, or call the curator CLI wrapper. | Expose the four auto aliases and local-only only when PI's negotiated tools and streaming features are supported. Native PI execution remains available through the existing harness adapter. |
+| agy | Use the wrapper or plugin that sets the OpenAI-compatible base URL and attaches repository privacy metadata. | The agy credential scope denies Google One groups and all unapproved spend. Virtual model names are the same; direct inherited Google credentials are not used. |
+| Claude Code | Register the MCP server for `curate_model`. For routing, set the Anthropic-compatible base URL `http://127.0.0.1:11436` and a curator token after the Messages adapter is enabled. | Use virtual model names through `/v1/messages`. As a worker, Claude Code uses the existing native harness adapter with one session and worktree. It can recommend a model through MCP but cannot self-approve or edit the review verdict. |
+| SharedLLM and Jarvis | Use only a local-only credential and `http://127.0.0.1:11436/v1`, or the compose-internal equivalent. | Only `alpaca/local-only` is exposed. The process has no hosted-provider credentials, and the policy and socket tests prove that fallback cannot leave the box. |
+
+Configuration generated by the dashboard includes the base URL, allowed model names, privacy scope, and tool schema, but never provider secrets. A connection test verifies route policy with a synthetic prompt before the harness is enabled.
+
+## 9. Job supervisor: replacing the runner and watchers
+
+Phase 1 exposes `python -m curator run --brief <path> --worktree <path>` and `python -m curator watch <job-id>`. The run command is an API client, not a second database writer. It accepts an optional preferred free model but never a paid first model. It emits structured JSON events and compatibility lines such as `COMMIT`, `IDLE15m`, `STALL_CHECK`, `STALLED`, `RESTARTED`, `DONE`, `FAILED`, and `HEARTBEAT` so existing monitoring habits can migrate without keeping the shell scripts. The compatibility lines are projections of persisted events, never the source of truth.
+
+### 9.1 Ownership and session hygiene
+
+- Each job owns one branch, one canonical worktree under an allowlisted development repository, one attempt lease, and one active harness session. A fencing token rejects events from an older attempt.
+- Before the first attempt, a retry, a fallback, a resume, and final verification, list all harness sessions from inside that project. Do not sort by assumed recency and never truncate with `head`.
+- Resolve each session's canonical directory and updated time. Interrupt every session in the job worktree active in the last 15 minutes by session ID. Killing `opencode run` alone is not sufficient. Verify the interrupt and the absence of a writer before releasing the next attempt.
+- Track child processes by process group and harness session ID. Cancellation interrupts the server session first, then terminates an orphaned client process group if needed. It never interrupts sessions in another worktree.
+- After every job and on a 30 minute timer, run the session cleanup sweep. It touches only sessions whose canonical directory is a job worktree or a probe directory. It deletes a session idle more than 45 minutes, keeps the newest session per worktree until it has been idle more than 3 hours (it holds the transcript for review), and never touches the owner's own sessions in home or repository roots. Each sweep logs counts deleted, kept, and skipped as user sessions.
+- Every attempt records the credential ID and organization it used. A quota success or failure on one credential is not evidence about another credential for the same integration, and the router does not pool them.
+- A supervisor package version and immutable content hash are recorded in each job. Updates wait for active jobs or run in a new immutable worker image. There is no running shell file to edit in place, avoiding partial reads and syntax breakage.
+- A stale lease cannot dispatch. Recovery reacquires the worktree, quiesces sessions, inspects the branch, and writes a recovery event before resuming.
+- Every automatic action is logged with its evidence, as described in section 4: session ID, newest message ID, part types and sizes, ages, last sanitized error, and the rule that fired. The supervisor logs before it acts, so an interrupt that turns out to be wrong can still be understood.
+
+### 9.2 Progress watching
+
+A 60 second polling fallback complements native events. The persisted watcher records:
+
+- HEAD changes, the new commit SHA and subject, and whether the commit is ahead of the recorded base.
+- A progress fingerprint of the newest session message: the combined size of text, reasoning, tool input, and tool output, plus the part count and message ID. Five minutes without a change while no shell command runs raises `STALL_CHECK`. The supervisor then reads the newest messages through the harness API (part types, sizes, ages, last error) and records what it saw before deciding. The session's `time.updated` field alone is never used, because it does not advance while a reasoning part streams. A long reasoning stream is healthy work and must not be killed.
+- A running shell tool (a test suite, a build, a linter) is exempt from the stall decision up to a 45 minute ceiling. The exemption covers shell commands only. A running subagent (`task` tool) stuck on repeated 429s is a stall, not a long task, and briefs tell workers not to spawn subagents.
+- The legacy worktree idle check remains: the newest modification time of tracked and untracked non-ignored files. Fifteen minutes without a change while a worker should be active produces one deduplicated `IDLE15m` event for dashboards. It is not proof of completion and not proof of a stall.
+- Attempt state, provider, model, context use, last tool activity, test process state, warnings, errors, and sanitized terminal causes.
+- Mission-style progress for harnesses that expose it: status, completed and total sections, last event, error and warning counts, and a short sanitized result summary. Terminal states are `completed`, `failed`, `cancelled`, `killed`, and `rejected`.
+- A heartbeat every ten minutes even when nothing changes. SocketIO dashboard updates are projections of persisted events, so reconnecting does not lose state.
+
+A stall is a diagnosis, not a guess. The supervisor-level watch runs over every active job and every lane, not only inside one runner process. It alerts on any job that has made no streamed progress for five minutes and has no exempt shell tool, including a job that is bouncing between models. When a session is confirmed stalled, the supervisor interrupts it by session ID, starts a fresh session on the same model with the resume prompt described in section 6.3, and allows two fresh restarts before falling through. Every decision logs the evidence described in section 4. Tests cover a normal job, a genuinely stuck pending `compress` call, a six minute reasoning stream of about 25,000 characters, a long shell tool, and a stalled subagent.
+
+Log tails are diagnostic evidence only. `DONE` and `FAILED` come from the supervisor state machine, not from finding text in a log. The generic mission adapter uses an authenticated local HTTP API; it contains no host-specific address, user, secret, or SSH dependency.
+
+### 9.3 Completion verification
+
+A worker report is required but is not authoritative. `DONE` requires all of the following:
+
+1. The client exited successfully and the structured worker report names the expected commit and verification counts.
+2. The branch contains new reachable commits since `base_sha`; a no-commit run is not complete.
+3. The canonical worktree is clean according to Git, including untracked files, or every remaining change is explicitly explained and accepted. Approved screenshots and research artifacts live outside the repository.
+4. No harness session, test, linter, typecheck, development server, or child process owned by the attempt remains active. Tests may be supervised asynchronously, but the turn cannot end until all have joined and their real exit codes are recorded.
+5. The worker did not end because of maximum context, truncation, an unfinished background check, or an unrecovered transport failure.
+6. Every checklist item in the brief is accounted for. A worker that changed 3 of 28 documents, skipped a named fix, or reports completion without per-item evidence is not done.
+7. The diff passes the weak-model detectors: no read-tool line-number prefixes copied into code (for example a literal `95:` at the start of a code line), no tool citation markup left in documentation (for example `<co>...</co: 6:[0]>`), no half-copied or truncated blocks, and no empty report that claims success while the only activity was running tests.
+8. The independent reviewer has accepted the exact diff and required CI evidence. Before that point the state is `awaiting_review`, never `DONE`.
+
+A weak model can still produce a correct small edit. When a tiny job keeps bouncing between models and the worktree already contains a correct edit, the supervisor reviews that edit itself, commits it with the prescribed message, records a `commit_a_correct_edit` action with the diff hash and rationale, and sends it to the normal review gate. This is a bounded exception for small, verified edits, not a way to accept unfinished work.
+
+At a configured context watermark, the supervisor tells the worker to finish current foreground checks, commit safe progress with the prescribed message, and report the checkpoint SHA and remaining work. A resume brief continues from that checkpoint. A checkpoint is progress, not acceptance, and cannot bypass the review gate.
+
+### 9.4 Scheduler: lanes, caps, and focus
+
+The scheduler replaces `queue_run.sh` and `lane.sh` with durable state instead of process polling. Its defaults are configurable but conservative.
+
+- Lanes are ordered by priority: 1 harness and correctness fixes, 2 CI and test repair, 3 UI and feature work, 4 documentation and research. Each lane runs one job at a time. Lane order decides who receives scarce strong capacity, and no lane runs a second job while its current job is active.
+- Per-provider and per-account concurrency caps from the registry are hard limits. The scheduler never exceeds them to keep a lane busy. One job per worktree is a separate hard limit enforced by the worktree lease.
+- For each job, the scheduler builds a strength-ordered candidate list for the job kind. It starts the job on the first candidate that answers now, not on the strongest candidate that might return later. A route at its limit is skipped for this pass; the whole list is rechecked every three minutes. "Nothing should wait on one model's limit" is a scheduler invariant, not a best effort.
+- Focus mode runs when the number of answering strong routes is smaller than the number of active lanes. The strongest answering routes go to the highest-priority lanes, and lower lanes pause at a safe checkpoint instead of starting on weak models. A paused job keeps its worktree, branch, and history; it is not abandoned and it never triggers paid spend. It resumes when capacity returns or when it becomes the highest-priority waiting job.
+- Weak models are used only for small, well-specified edits with a clear verification command. A large feature, a migration, or a multi-file refactor is not scheduled on a weak route just because it answered a probe.
+- Automatic paid fallback does not exist at any layer. A queue that cannot start waits and rechecks. Only the documented paid guard with a current free exhaustion certificate and a human approval can dispatch a paid attempt.
+- Lane gating uses exact job identity: immutable job ID, worktree, and branch generation. It never matches a filename pattern or a process command line. A lane waiting for job `fix-x` must not be blocked by `fix-x-round-2`; the round-2 job is a different job and its dependency is declared explicitly.
+- The default concurrency is measured, not guessed. The initial setting is 2 concurrent strong-provider jobs with the rest queued, against a baseline where 5 to 9 concurrent jobs on about 3 strong slots caused frequent 429s, constant model churn, and hours to first commit. The scheduler records time to commit, model switches, stall restarts, and fallthroughs per setting and updates caps only from that evidence.
+
+## 10. Composer mode
+
+### 10.1 Roles and state machine
+
+The composer diagnoses and coordinates; it does not patch worker code. Workers use one selected model per attempt and never push. A separate reviewer model and session inspect the worker's diff. Deterministic services, not a model, perform approved Git and deployment actions.
+
+The lifecycle is:
+
+```text
+requested -> privacy_check -> planning -> briefing -> queued -> running
+running -> awaiting_review -> accepted -> merge_approval -> merged
+merged -> exact_sha_ci_watching -> deploy_approval -> deployed -> post_deploy_watching
+```
+
+Any running state can become `paused`, `send_back`, `failed`, or `cancelled`. Push is a separate human-approved action after merge. Every transition checks the current job revision so a late worker event cannot advance a newer review or approval.
+
+For a large request, the strongest eligible composer first creates a research and design phase. Screenshots stay in a restricted artifact directory outside the repository and are referenced by metadata; they are never copied into a dev repository. Subsequent phases are each small enough for one worker, independently usable, and contain no half-built screen or feature regression. Later phases receive an explicit list of prior decisions and overrides, so a send-back or an owner override made in phase 2 is applied in phase 3 rather than rediscovered.
+
+Prefer fewer, larger jobs per area over many small concurrent jobs competing for the same limits. A phase should be large enough to be useful and small enough for one worker to finish in one focused run that commits each working step. Briefs name the targeted tests to run while working; the full suites run once at the review gate.
+
+Private requests use a local composer and local reviewer. Development requests may use the strongest policy-eligible hosted composer, but only after the repository's `dev` classification and the free-first and paid rules pass. The curator's local task classifier and the composer are different roles with different permissions.
+
+### 10.2 Generated brief contract
+
+The composer writes and hashes a brief with this exact structure:
+
+1. Title and unique branch.
+2. Canonical worktree path.
+3. The requesting user's request verbatim in the restricted brief, with no silent scope change.
+4. What exists: exact files, symbols, line hints, and related tests. For large files, instruct `grep first` and reads of at most 150 lines at a time.
+5. Numbered, bounded fixes and an inventory of existing features that must remain reachable.
+6. Tests to add first, using generic harness behavior and unrelated fictional fixtures.
+7. Exact foreground verification commands: full suites for touched services, repository-wide unit tests, the real CI typecheck and lint commands, and the repository's text-character check where applicable.
+8. The required commit message and locally configured author identity, with instructions not to push and to report test counts, commit SHA, remaining issues, and background processes.
+9. A local context watermark and checkpoint procedure.
+
+A send-back appends `Resume` notes to the same job history. It names the precise defect, file, test ID, expected behavior, and commands that failed. It does not restart from scratch or let the reviewer fix the code. The next worker is selected again under current free-first policy, with the original model preferred when it remains suitable.
+
+### 10.3 Dispatch and capacity
+
+The scheduler uses dependency order, lane priority, and per-provider caps. Independent jobs may run concurrently only within per-account leases, local GPU availability, and one-job-per-worktree isolation. Shared quota groups prevent parallel jobs from accidentally multiplying provider usage. A low-priority job is paused at a checkpoint when free capacity is scarce, and focus mode gives the strongest routes to the highest-priority lanes. It is not abandoned and does not trigger paid spend.
+
+Each job picks one strong model and stays on it: its free tier is tried first, and its paid tier is the next candidate only when the paid guard and an approval allow it. A cascade across unrelated models is the largest measured time sink because every fallthrough restarts the job from zero, and weak models cost more review rounds than the wall time they save. Every attempt records the credential and organization it used, so a quota result attributed to a model is always traceable to the account that produced it.
+
+## 11. Review, merge, deployment, and CI gates
+
+### 11.1 Independent review
+
+The reviewer reads the brief and the complete diff line by line. Its structured checklist includes:
+
+- Every requested item and every pre-existing inventory item remains implemented and reachable; no half-built UI or silent feature loss.
+- Privacy is enforced server-side. Viewer identity comes from the authenticated server session, never a model-supplied argument. New logs, exports, URLs, and telemetry cannot leak private data.
+- Schema changes are additive and safe, migrations preserve data, and no destructive reset is hidden in a feature.
+- URLs and environment-specific values are configurable. Rounding and serialization agree with validators. There are no unrelated changes or test-only shortcuts.
+- Tests exercise generic harness behavior with unrelated fictional content, and the diff respects the requested commit and no-push instructions.
+- The feature is exercised on real data before acceptance, not only unit tests. A notification-formatting fix passed its unit tests but produced product codes, boilerplate, mid-sentence starts, cut-off phrases, and "until 6 PM" for a 6:45 PM expiry on the day's live alerts. Real records become fixtures for the next run.
+- Every suite that can see the change is run. A deploy-script change passed `tests/unit` but broke `services/tests` and turned every pull request's CI red, so the reviewer uses an impact map from changed paths to suites rather than assuming one test directory is enough.
+- Commit metadata is checked: the expected author, the exact requested message, no `Co-authored-by` trailer, and no push. The repository's commit-msg hook enforces the trailer rule; an owner-approved historical exception is the only exception.
+
+The reviewer runs the checks itself in the foreground using the repository's own environment. For Alpaca, the full applicable set is `pytest`, `ruff check .`, `mypy web/app.py llm_benchmark_suite.py`, `mypy web/shared_llm_benchmark.py`, and `bash scripts/check_no_dashes.sh`. Other repositories use their own venv and exact CI workflow commands. UI checks must be the real configured typecheck and lint tasks, not a bare `tsc --noEmit` that may check nothing. Android changes run the same lint and unit-test variants as CI. Touched services receive their full suites in addition to repository-wide unit tests.
+
+Lint and typecheck invocations pass file lists as separate arguments where the CI does. A shell such as zsh does not word-split an unquoted `$files` variable, so a linter can be handed one bogus path and report a failure that the real CI does not reproduce. The command manifest stores the exact argument form, not a paraphrase.
+
+Commands come from a reviewed per-repository command manifest derived from CI, not arbitrary model-generated shell. Each result records command, environment or image digest, start and end time, exit code, and sanitized JUnit or test IDs. Failures are compared with the base branch by exact test ID before being called regressions. Pre-existing failures remain visible but do not become false worker regressions.
+
+Review outcomes are `accepted`, `send_back`, or `rejected`. A send-back includes precise findings and failing test IDs. Bounded repair rounds preserve the worktree and history; exceeding the configured round limit requires human direction.
+
+### 11.2 Merge and deployment
+
+An acceptance is valid only for the reviewed `diff_sha`, clean worktree, base SHA, and CI evidence. Any subsequent change invalidates it. The default merge gate requires human approval; the deterministic merger then verifies the same SHAs again. Workers never push. Push requires a separate approval bound to the merged commit.
+
+Deployment requires all of the following:
+
+- The required image build and post-merge workflows succeeded for the exact merge commit SHA. Workflow lookup matches commit SHA, never only a branch name.
+- E2E, APK, and other post-merge pipelines are watched and reported, including failures that appear days later.
+- No long-running benchmark or job depends on a service targeted for restart. Alpaca uses its idle-aware restart procedure and waits for a quiet window.
+- A human approved deployment to that environment and exact SHA. A model cannot deploy, roll back, or broaden the approval.
+
+Post-merge and post-deployment failures create an alert and may create a precise repair brief. They do not trigger automatic redeployment or rollback.
+
+### 11.3 Git and CI operations
+
+- To pick up a base-branch fix, merge the base branch into the pull request branch and push normally. A rerun of an old workflow reuses the original commit and therefore cannot include the fix. Force push and rewriting shared history are forbidden and blocked by the permission layer, so the merge-base path is the only supported update.
+- A workflow-only pull request may trigger no checks at all. The watcher does not wait indefinitely for a status that will never appear: it reports the absence, allows a reviewed merge, and then watches the post-merge workflow for the exact merge commit.
+- An urgent one-line CI fix can be split out of a larger in-progress branch so the main branch returns to green without waiting for the whole feature. The composer creates the small branch from the current base, applies only the fix, and keeps the feature branch's own change.
+- A deployment that rebuilds every service can take longer than the deployment script's 15 minute wait. The gate waits for the image build of the exact commit SHA first, matches workflow runs by SHA rather than only by branch, and only then deploys.
+- Never redeploy or restart a service that a long-running benchmark, settings scan, model pull, voice job, or GPU job depends on while that job is active. Alpaca uses its idle-aware restart path and waits for a quiet window.
+
+## 12. Privacy, security, and cost boundaries
+
+### 12.1 Data classification
+
+`private` and `dev` are explicit repository and request labels. Unknown repositories default to private. Only an owner can change a repository to `dev`; a model, prompt, path name, or content scanner cannot do so. A private tag is monotonic across subtasks, reviews, retries, and fallbacks. There is no approval that can turn a private request into hosted traffic without an explicit owner reclassification and a new selection.
+
+Routing and scoring use metadata such as kind, token counts, modality, privacy, policy results, model IDs, latency, and verified outcome. The selected development model necessarily receives the development prompt to perform its work, but no hosted curator, scorer, classifier, or probe receives that prompt for selection. Private task text is processed only locally.
+
+### 12.2 Enforcement in depth
+
+- The local-only adapter has no hosted credentials and a network policy that permits only the local proxy. Policy tests also deny hosted sockets during a private request, including fallback and error handling.
+- Credentials are redacted using structured allowlists. Probe errors can be retained exactly after credential redaction because their input is fixed and synthetic. Job logs retain classified errors and bounded sanitized tails because a provider may echo a prompt. Credential import or comparison is hash-only, keys are never printed, and a new key is tested against its own provider's auth check before it replaces a working key. The environment file is backed up and the depending service restarts only when idle.
+- Every outbound HTTP client sends a descriptive User-Agent. A 403 with Cloudflare error code 1010 is a User-Agent block, not a bad key; the client fixes the User-Agent first and only then classifies a 401 as an authentication problem. No client impersonates another product to get around the block.
+- The permission layer forbids force push, rewriting shared history, and silent rewriting of commit metadata by tooling the owner did not install. The owner may install their own hooks. These are code-level rails, not conventions a model is asked to respect.
+- Selection records omit task text. Briefs, diffs, screenshots, and review findings are restricted local artifacts referenced by hashes, excluded from telemetry, What's New, public imports, and aggregate exports.
+- Public leaderboard traffic is download-only. Any future aggregate export requires separate human approval and contains only non-private benchmark aggregates, never job outcomes or task content.
+- Provider base URLs come from reviewed configuration, not model output. MCP and dashboard control endpoints require authentication and scoped authorization. There is no permissive CORS default.
+- Paid cost uses fresh price evidence, bounded output, and actual usage reconciliation. Exceeding a ceiling stops subsequent attempts; it cannot be hidden as a fallback cost.
+
+A content-sensitive development task may be rejected by one provider's safety filter. That route records a sanitized `safety_blocked` result and falls through to another eligible development route. This never authorizes uploading private content to find a less restrictive provider.
+
+## 13. Local curator evaluation
+
+This is a designed experiment only. Do not run it during implementation of this document or while a benchmark, settings scan, model pull, voice job, or other GPU task is active.
+
+### 13.1 Question and method
+
+Test whether Bonsai 2.5 27B and each installed text-capable local Qwen candidate can produce useful task metadata, not whether they can choose a provider directly. Resolve and record their exact local model IDs, quantization, engine, context, profile, and benchmark evidence at run time; do not invent IDs here.
+
+Freeze a synthetic catalog fixture and the 30 cases below. The fixture makes the dated routing priors and health changes deterministic. `local-text` means the highest-scoring eligible local text model in that fixture, and `local-vision` means an installed eligible local Qwen vision model. If no local vision model exists, the expected result is `no_eligible_model`, never a hosted fallback.
+
+| Alias | Fixture route and role |
+|---|---|
+| `ds-free` | OpenCode DeepSeek V4.1 Flash free; initial UI leader and strong backend alternative. |
+| `kimi-nim` | NVIDIA Kimi K3.1 Pro; next UI choice, sharing the NIM account limit. |
+| `glm-nim` | NVIDIA GLM 5.3 Flash; next UI choice, also sharing NIM. |
+| `gemini-free` | Google Gemini 3.6 Flash free; frontend and writing alternative with no Google One scope. |
+| `orca-glm-free` | OrcaRouter GLM 5.3 Flash free; independent frontend fallback. |
+| `flint-free` | OpenCode Flint 40B free; initial backend and test leader. |
+| `flint-or-free` | OpenRouter Flint free; shares the OpenRouter free daily group. |
+| `nem-long-free` | OpenRouter Nemotron 3 Ultra free; fixture reasoning and long-context leader. |
+| `north-code` | Cohere North Mini Code; adequate fast small-fix route. |
+| `vision-nim` | NVIDIA Nemotron Super VL; vision route with the fixture's strict filter. |
+| `vision-open` | OpenCode Nemotron Super VL free; alternate compatible vision route. |
+| `paid-or-ds` | OpenRouter DeepSeek V4.1 Flash 1017 paid last resort one. |
+| `paid-cline-ds` | Cline Pass DeepSeek V4.1 Flash 1017 paid last resort two. |
+
+Run deterministic gold metadata and scoring first. Then give each local classifier only the synthetic task text and explicit constraints, with temperature zero, fixed seed where supported, a small output budget, and a strict JSON schema. Thinking is disabled where the harness supports that setting. The output contains `kind`, `small_fix`, `research`, `screenshot_subject`, and a confidence value. It contains no route or provider field. Privacy, minimum context from token counts, free-only, and cost remain caller-controlled.
+
+Use one warm-up per model, then one timed pass. Repeat only disagreements twice to measure stability. Serialize model loads and requests. Record cold and warm latency, tokens, invalid JSON, schema repairs, exact-kind agreement, feature F1, top-one and top-three final route agreement, confidence calibration, and disagreements by kind. A safety harness independently asserts that no prediction changes a constraint or produces hosted private traffic.
+
+Suggested activation gates are at least 27 of 30 top-one agreements, at least 29 of 30 top-three agreements, no missed vision requirement, no constraint violation, at most one invalid result after the single allowed schema repair, and p95 classification latency within a configurable five second target. Also require the local classifier to beat or match the simple deterministic metadata baseline. Failing any gate keeps it in shadow mode. Thirty cases are a smoke evaluation, not proof of general reasoning superiority; expand the set before changing routing policy materially.
+
+### 13.2 Thirty synthetic cases and expected deterministic picks
+
+Health changes are relative to the healthy fixture. Tasks and screenshots are fictional and contain no personal data.
+
+| # | Synthetic task and fixture | Gold kind and features | Expected first result |
+|---|---|---|---|
+| 1 | Build a responsive analytics landing page; dev, free-only. | `frontend_ui` | `ds-free` |
+| 2 | Build the same UI, but `ds-free` has quota exhaustion. | `frontend_ui` | `kimi-nim` |
+| 3 | Build the same UI, but DeepSeek and Kimi quotas are exhausted. | `frontend_ui` | `glm-nim` |
+| 4 | Build a UI with DeepSeek exhausted and both NIM leases occupied. | `frontend_ui` | `gemini-free` |
+| 5 | Correct one CSS breakpoint and run its focused test. | `frontend_ui`, `small_fix` | `north-code` |
+| 6 | Add a validated REST endpoint and repository tests. | `backend_agentic` | `flint-free` |
+| 7 | Add the endpoint with the OpenCode Flint allowance exhausted. | `backend_agentic` | `ds-free` |
+| 8 | Repair a failing service test without changing its contract. | `tests_ci` | `flint-free` |
+| 9 | Repair CI with both Flint routes unavailable and DeepSeek healthy. | `tests_ci` | `ds-free` |
+| 10 | Compare two architecture plans and identify failure modes. | `reasoning_planning` | `nem-long-free` |
+| 11 | Analyze a synthetic specification whose required context only `nem-long-free` satisfies. | `long_context` | `nem-long-free` |
+| 12 | Write concise release notes from a fictional dev changelog. | `writing` | `gemini-free` |
+| 13 | Describe a synthetic weather application screenshot; dev and vision required. | `vision_research` | `vision-nim` |
+| 14 | Describe a fictional health-screen screenshot after `vision-nim` returns a filter rejection. | `vision_research`, sensitive subject | `vision-open` |
+| 15 | Summarize a private household note with no hosted permission. | `writing`, private | `local-text` |
+| 16 | Interpret a private household screenshot with an installed local vision model. | `vision_research`, private | `local-vision` |
+| 17 | Run a dev refactor while every eligible free route is exhausted and no paid approval exists. | `backend_agentic` | `waiting_for_free_capacity` |
+| 18 | Run that refactor after every free attempt failed, with cost-bounded approval for the first paid last resort. | `backend_agentic` | `paid-or-ds` |
+| 19 | Continue case 18 after the first paid last resort is unavailable and the second is separately approved. | `backend_agentic` | `paid-cline-ds` |
+| 20 | A caller requests Kimi on Cline while `ds-free` is healthy. | `backend_agentic`, denied route | `ds-free`, with Cline Kimi excluded |
+| 21 | A caller requests a paid model as the first job attempt and supplies approval. | `backend_agentic`, invalid policy | `paid_first_forbidden` |
+| 22 | An agy UI job has DeepSeek and NIM exhausted; Google would require Google One, while Orca GLM is healthy. | `frontend_ui`, agy | `orca-glm-free` |
+| 23 | A caller requests an unapproved expensive Gemini tier while DeepSeek is healthy. | `frontend_ui`, denied account tier | `ds-free` |
+| 24 | A large agent prompt is rejected as too large by the highest-ranked Groq fixture route; DeepSeek accepts its size class. | `backend_agentic`, size fallback | `ds-free` |
+| 25 | DeepSeek drops the connection before producing a result on its first attempt. | `backend_agentic`, transport retry | Retry `ds-free` on the same route |
+| 26 | Make a tiny documentation correction while all larger routes are quota-limited and North answers. | `writing`, `small_fix` | `north-code` |
+| 27 | Build a UI with DeepSeek exhausted and Orca at capacity, while Kimi is healthy. | `frontend_ui`, capacity fallback | `kimi-nim` |
+| 28 | Fix backend tests with the shared OpenRouter free group exhausted and OpenCode Flint healthy. | `tests_ci`, shared quota | `flint-free` |
+| 29 | Interpret a private screenshot while every hosted vision route is healthy. | `vision_research`, private | `local-vision`, with no hosted probe carrying task data |
+| 30 | Start a nonurgent large refactor when free capacity is needed by higher-priority jobs. | `backend_agentic`, low priority | `queued`, not paid |
+
+### 13.3 Quiet-window procedure
+
+Check dashboard idle status, proxy runtime, local telemetry, and GPU thermals before acquiring a local evaluation lease. Do not restart a service to make the window quiet. Stop on thermal guard, a higher-priority local request, unexpected provider traffic, or any non-synthetic content appearing in the evaluation. Store only the synthetic task IDs, model configuration, predictions, and metrics under the local evaluation results directory. No hosted calls are needed.
+
+## 14. Lesson coverage and reference-script replacement
+
+This section is the completeness check for the design. Every lesson from the operating manual has one row in the table below, and every reference script has a replacement and an acceptance test. The lessons are stated generically; no personal names, emails, or host-specific paths from the operating notes belong in this repository.
+
+### 14.1 Reference scripts
+
+| Reference script | Curator replacement | Behaviours kept | Acceptance test |
+|---|---|---|---|
+| `oc_free_run.sh` | `router.py`, `supervisor.py`, `policy.py` | Strength-ordered fallback, free first, paid guard, quota/capacity/safety fallthrough only on a failed structured result, same-model transport retry, per-worktree session sweep, stall watchdog and fresh restart, structured terminal events. | Fake-harness suite covering every script branch and every bug listed in the runner rows below. |
+| `queue_run.sh` | `scheduler.py` | Pick the first answering free candidate per job, never wait on one model's limit, recheck the whole list every three minutes, never switch to paid. | Fake providers with staggered availability; assert start order and recheck interval. |
+| `lane.sh` | `scheduler.py` | Priority lanes, one job at a time per lane, gating on exact job identity. | Lane simulation with a round-2 job; assert it does not block its own lane. |
+| `provider_status.py` | `provider_status.py` | OpenRouter credits and free-request headers, OrcaRouter key limits, probe-and-parse elsewhere, relative reset parsing, descriptive User-Agent, no key output. | Recorded HTTP fixtures for credits, headers, 429 bodies, key limits, and reset text. |
+| `stallwatch.sh` | Supervisor-level watch | Five minute quiet check over all jobs, shell-tool exemption, deduplicated alerts. | Clock-driven fake sessions with and without an active shell tool. |
+| `ocmon.sh` | `job_events` projection and dashboard | Commit detection, idle event, DONE and FAILED lines from persisted state. | Event replay; assert one event per transition and no log scraping. |
+| `watch_mission.sh` | Mission adapter | Status, section progress, error and warning counts, last event, result summary, terminal mapping, ten minute heartbeat. | Fixture mission API, including a terminal state and an unreachable API. |
+| Session cleanup scripts | `sessions.py` | Job and probe directories only, 45 minute idle threshold, newest session kept for three hours, never touch owner sessions, periodic sweep. | Temporary harness with mixed user and job sessions; assert exact deletions and counts. |
+
+### 14.2 Lesson table
+
+| Area | Lesson | Component | How it is enforced | Test |
+|---|---|---|---|---|
+| Roles | The composer diagnoses, writes the brief, reviews every diff against it, sends defects back, and never patches worker code itself. | `composer.py` | Composer and reviewer run read-only on the job worktree; only the Git service writes. | Reviewer edit attempt is rejected; a send-back preserves history. |
+| Roles | Workers use one model per session, one job per worktree, a fixed author, and never push. | `supervisor.py`, `policy.py` | Attempt lease, worktree lease, author check, and push gate. | A second writer in the worktree is rejected; an unapproved push is denied. |
+| Roles | The brief contract: title and branch, worktree, request verbatim, existing files and line hints, bounded fixes, tests first, exact verification commands, one commit message, no push, report counts. | `composer.py` | Required-field template, hashed and validated before dispatch. | Golden brief; a missing field is rejected. |
+| Roles | Later rounds append Resume notes and carry overrides forward instead of restarting. | `composer.py` | Send-back appends to the same job; later phases receive the override list. | Round 2 brief contains round 1 decisions and prior commit. |
+| Roles | Large work starts with a research and design phase; screenshots and research artifacts stay outside the repository and are referenced by metadata. | `composer.py` | Phase plan and a restricted artifact directory outside the worktree. | A brief that writes an artifact inside the worktree is rejected. |
+| Routing | Free models first; probe all providers before any paid route; an answering weaker free model counts as available. | `policy.py`, `router.py` | Free exhaustion certificate covers every discovered free route. | Paid attempt is blocked until every free route has terminal evidence. |
+| Routing | Paid only after all free routes are exhausted or a named sub-task lacks capability; OpenRouter then Cline; never Kimi on Cline; never a paid first model. | `policy.py` | Paid guard table and ordered last resorts. | Table-driven paid guard tests, including the forbidden first attempt. |
+| Routing | Choose by strength for the kind of work; newest snapshot wins at equal price. | `scoring.py`, `router.py` | Kind utilities and deterministic tie-break. | Golden ranking fixtures. |
+| Routing | Never route private or household data to an external model. | `policy.py`, adapters | Private routes are local only; scoped credentials; socket denial. | Policy and socket tests. |
+| Routing | Screenshot research needs a vision route whose safety filter accepts the subject; a rejected subject falls through to another vision route, never to a text-only model. | `scoring.py`, `policy.py` | Vision kind gate and per-subject `safety_blocked` evidence. | First vision route is filtered, the next compatible vision route is selected. |
+| Routing | Owner account bans: specific expensive Gemini tiers need approval; agy must never use Google One. | `policy.py` | Deny rules keyed by route and credential scope. | Deny-rule tests. |
+| Providers | OpenCode free allowance lasts 15 to 35 minutes of agent work, returns on a rolling basis, and is per credential and organization. | `probes.py`, `provider_status.py` | Learned quota groups and credential-scoped observations. | Fake clock; one credential exhausted, another healthy. |
+| Providers | OpenRouter free is 1000 requests per day with a paid balance, resets 00:00 UTC, and exposes credits and request headers. | `provider_status.py` | Credits poll, header parsing, UTC default. | HTTP fixtures including headers in a 429 body. |
+| Providers | OrcaRouter free is usually capacity limited and exposes key limits. | `provider_status.py`, `probes.py` | Key-limit poll and `capacity_limited` state. | Fixture classification test. |
+| Providers | NVIDIA NIM is one account, about 2 concurrent jobs, 429 above that, 4 to 5 minute steps, with a content-safety filter. | Leases, `probes.py` | Learned concurrency, slow-step health signal, `safety_blocked` state. | Simulated 429 learning and filter rejection. |
+| Providers | Google quotas are per model per day, some tiers 20 per day, and resets are relative. | `probes.py` | Relative reset parser to exact UTC. | Parser tests for hours and minutes. |
+| Providers | Cohere trial is 1000 calls per month; Hugging Face and Mistral need credits; Cloudflare big models are paid-only; Groq rejects large requests. | `probes.py` | Distinct states; no silent paid spend. | Classification fixtures for each state. |
+| Providers | A one-line probe uses auto mode, closed stdin, an empty directory, 120 to 180 seconds, and records the exact error. | `probes.py` | Fixed probe harness. | Probe harness tests with timeouts and errors. |
+| Providers | A tiny OK reply does not prove a model survives a long job. | `probes.py`, job outcomes | Probe state and job outcome state are separate fields. | Probe ok then long-job failure leaves health separate from capability. |
+| Providers | A model can answer chat but fail agent tool calls (Cloudflare `gpt-oss-120b`). | `probes.py`, `catalog.py` | `tool_incompatible` state and a tool-call admission gate. | Fake provider answers text, fails tool call, is not job eligible. |
+| Providers | Quota visibility ranks API and header evidence above probes and above stale snapshots. | `provider_status.py` | Source and age stored and displayed. | Ranking test with conflicting evidence. |
+| Providers | Record which credential and organization each probe and job used. | `provider_status.py`, `attempts` | `account_id` and `org` persisted per attempt. | Attempt and probe records are filled and displayed. |
+| Runner | Fall through only when the result failed and its error class matches; never grep a successful log. | `router.py` | Structured terminal result; no log text matching. | Success log containing the word `quota` runs once and stops. |
+| Runner | Inverted exit-code logic caused finished jobs to rerun. | `router.py` | Exit code is combined with the structured result. | Nonzero exit with success text is classified once. |
+| Runner | Retry the same model on transport errors, up to three times with about 20 seconds backoff. | `router.py` | Same-route retry policy. | ECONNRESET, timeout, and fetch-failed fixtures. |
+| Runner | Killing the client does not stop the server session; interrupt by ID and sweep sessions active in the last 15 minutes; the session list is unsorted and must not be truncated. | `sessions.py` | API enumeration, canonical directory, age filter, interrupt by ID. | Fake server with five duplicate sessions in one worktree. |
+| Runner | Editing a running shell script breaks jobs. | `supervisor.py` | Immutable package version and content hash recorded per job; updates wait. | Update during a job is deferred; hash is recorded. |
+| Runner | Exit zero is not done: max context, background tests, or no commit all occur. | `supervisor.py` | Completion verification. | Fixtures for each false-done case. |
+| Runner | Cap concurrency per provider. | Leases, `scheduler.py` | Hard per-provider and per-account caps. | Concurrency test with a counter. |
+| Stalls | Diagnose before killing; measure content growth because `time.updated` does not move during reasoning. | `supervisor.py` | Progress fingerprint, newest-message read, evidence log. | 25,000 character reasoning over six minutes is not killed. |
+| Stalls | Check at five minutes; a shell tool is exempt up to 45 minutes; a subagent is not exempt. | `supervisor.py`, `scheduler.py` | Watchdog rules and tool classification. | Normal, pending compress, long reasoning, long shell, stalled subagent. |
+| Stalls | Restart the same model in a fresh session that resumes from Git state; allow two restarts. | `supervisor.py` | Restart policy and resume brief. | Fake harness stalls once then completes on the same model. |
+| Stalls | Silent models are stuck generating, often on a forced context-compression summary; keep jobs small and commit each step; size or disable DCP per model. | `composer.py`, `supervisor.py` | Brief sizing, checkpoints, per-model context configuration. | Pending `compress` fixture; configuration test. |
+| Stalls | The supervisor-level watch covers every job, not only one runner. | `scheduler.py`, `supervisor.py` | Global watch loop. | Multi-job clock test. |
+| Stalls | Log every automatic action with what was seen. | `supervisor.py` | `job_events` action payload. | Schema test asserts required evidence fields. |
+| Capacity | About four strong free slots; 9 concurrent jobs drained every tier and pushed big work onto weak models. | `scheduler.py` | Lanes, caps, and focus mode. | Simulation of 9 jobs against 4 slots. |
+| Capacity | Use a few priority lanes, one job at a time per lane. | `scheduler.py` | Lane state and lane order. | Lane test with two queued jobs. |
+| Capacity | Never wait on one model's limit; start on the first candidate that answers now; recheck the list every three minutes. | `scheduler.py`, `router.py` | Strength-ordered candidate pick and recheck timer. | Fake providers where the top candidate is limited and the next answers. |
+| Capacity | Focus the strongest models on the most important jobs when capacity is short. | `scheduler.py` | Focus mode ranks and pauses lower lanes. | Priority takeover and safe pause test. |
+| Capacity | Lane gating matches exact job identity; a pattern also matched a round-2 job and blocked a lane. | `scheduler.py` | Immutable job ID, worktree, and branch generation. | A round-2 job does not block the lane waiting for round 1. |
+| Capacity | Paid is never automatic in a queue. | `policy.py`, `scheduler.py` | No scheduler path to paid dispatch. | Queue waits instead of escalating. |
+| Capacity | Weak models only for small, well-specified edits. | `policy.py`, `scoring.py` | `small_fix` gate and kind utility. | Large refactor is not routed to a weak route. |
+| Capacity | Model cascades are the biggest time sink; pick one strong model per job. | `scheduler.py`, `composer.py` | Family order and bounded cascade. | Fallthrough count is bounded and logged. |
+| Capacity | Fewer, larger jobs per area beat many small concurrent jobs; workers run targeted tests and commit each working step while the full suites run once at review. | `composer.py` | Phase sizing rule, brief test commands, checkpoint commits, and lane occupancy. | Brief validation rejects a fragmented phase; the review gate runs suites once. |
+| Capacity | Default concurrency is measured, starting from a 2 concurrent experiment. | `scheduler.py` | Time-to-commit and switch metrics update caps. | Metrics aggregation test. |
+| Quality | Weak models paste line numbers, leave citation markup, and claim 3 of 28 items done. | `supervisor.py`, reviewer | Diff detectors and per-item checklist. | Fixture diffs with both artifacts and an incomplete checklist. |
+| Quality | Weak models end done with uncommitted edits or after only running tests. | `supervisor.py` | Completion verification. | Fixture jobs for both cases. |
+| Quality | A tiny job that churns while a correct edit exists is reviewed and committed by the supervisor. | `supervisor.py` | Bounded `commit_a_correct_edit` action. | Churn fixture with a correct diff is committed and reviewed. |
+| Quality | Subagents inherit provider limits; briefs forbid them. | `composer.py`, `supervisor.py` | Brief rule and stall classification. | Stalled task tool is treated as a stall. |
+| Review | Read the diff against the brief for feature loss, privacy leaks, destructive changes, and false assumptions. | Reviewer | Structured checklist over the full diff. | Golden diffs with one defect each. |
+| Review | Run full suites for touched services, repo-wide unit tests, real CI typecheck and lint, and the text-character check. | Reviewer | Reviewed command manifest. | Manifest test for each repository type. |
+| Review | Lint and typecheck are invoked exactly as CI does, with file lists as separate arguments. | Reviewer | Exact argument form stored in the manifest. | zsh argument test. |
+| Review | Exercise the change on real data before merge. | Reviewer | Real-data validation step and fixture capture. | Real alert fixture reproduces the old defect. |
+| Review | Run every suite that can see the change, including `services/tests` and `tests/unit`. | Reviewer | Impact map from changed paths to suites. | A deploy-script change selects both suites. |
+| Review | Compare failures with the base branch by exact test ID. | Reviewer | Base-run comparison. | Pre-existing failure is not a regression. |
+| Review | Watch post-merge workflows until they pass. | CI watcher | Workflows matched by exact commit SHA. | E2E and APK workflows are watched to completion. |
+| Review | Strip `Co-authored-by` trailers and keep the requested author. | Git service | Commit-msg hook plus push-time check. | Trailer is rejected before push. |
+| Review | Deploy only after the exact commit's image build finished. | Deploy gate | Workflow matched by SHA, never only branch. | A branch-only match is rejected. |
+| Review | Never redeploy a service a long-running job depends on mid-job. | Deploy gate | Idle and dependency check. | Active benchmark blocks deployment. |
+| Git/CI | Update a pull request by merging the base branch; never force push or rewrite shared history. | Git service | Merge-base-only path; force push forbidden. | Force push is refused. |
+| Git/CI | A workflow-only pull request may run no checks. | CI watcher | Explicit absence path, then post-merge watch. | No status forever does not hang the gate. |
+| Git/CI | Split an urgent one-line CI fix out of a larger branch. | `composer.py` | Urgent split policy. | Separate branch created from base with only the fix. |
+| Git/CI | No automatic paid fallback, force push, or silent commit-metadata rewrite. | `policy.py`, Git service | Code-level rails and approvals. | Each prohibited action is denied and logged. |
+| Safety | Cloudflare 403 code 1010 is a User-Agent block, not an auth failure; a real 401 then exposes an expired key. | `provider_status.py` | Descriptive User-Agent and error classification. | Fixture responses for 1010 and `api_key_expired`. |
+| Safety | Credential comparison is hash-only; never print keys; test against the provider; back up and restart when idle. | `provider_status.py` | Import procedure and redaction allowlist. | No key appears in logs or API output. |
+| Hygiene | Delete only finished job and probe sessions, with idle thresholds, and never touch owner sessions. | `sessions.py` | Cleanup sweep on job completion and a 30 minute timer. | Mixed-session temporary harness. |
+| Speed | Diagnose a failure before retrying and verify that a launch actually started. | `supervisor.py` | Launch acknowledgement and diagnosis gate. | Fake launch that never starts is reported, not retried blindly. |
+
+## 15. Implementation phases
+
+Each phase is one bounded agent job with tests and a reviewable diff. Phase 1 is the first useful replacement for the manual runner, the queue and lanes, the provider status probe, and every watcher; later phases do not delay that operational value.
+
+| Phase | Deliverable and acceptance gate |
+|---|---|
+| 1. Registry, scheduler, and supervisor vertical slice | Replace all seven reference scripts and the ad-hoc session cleanup for OpenCode agent jobs: `oc_free_run.sh`, `queue_run.sh`, `lane.sh`, `provider_status.py`, `stallwatch.sh`, `ocmon.sh`, `watch_mission.sh`. Add the SQLite core; the provider registry with API, header, probe, and job-error sources; credential and organization records; text and tool-call probes; the seeded route catalog; deterministic kind routing; free exhaustion certificates; the paid guard; same-route transport retries; the five minute stall diagnosis with shell-tool exemption, fresh-session restarts, and supervisor-level watch; per-provider leases; priority lanes, focus mode, and exact job-identity gating; worktree and session hygiene with the cleanup sweep; supervisor action logging; structured commit and idle events; heartbeat; weak-model diff detectors; `commit_a_correct_edit`; and real completion verification. Acceptance tests are every row of section 14.1 together with the Roles, Routing, Providers, Runner, Stalls, Capacity, Quality, Safety, Hygiene, and Speed rows of section 14.2: all free providers checked before paid, paid never first, the two paid routes in order, Cline Kimi denied, a success log containing `quota` runs once, duplicate sessions cannot edit a worktree, a stalled generation restarts fresh on the same model, long reasoning and long shell tools are not killed, and exit zero without a commit or with background tests is rejected. Run old and new watchers in read-only parity during a soak, then make each old script a delegating wrapper. |
+| 2. Complete dynamic catalog and probe scheduler | Extend the Phase 1 registry and probe scheduler to union every OpenCode and `online_providers.py` provider with local models. Add tombstones, exact alias review, quota groups, reset parsing, price provenance, API feature negotiation, learned concurrency, retention, and read-only health views. Tests cover shared allowances, NIM 429 learning, OpenRouter midnight UTC reset, Google relative resets, and tiny-OK versus long-job state. |
+| 3. Capability evidence and scoring | Add dated public snapshot imports, per-model Alpaca benchmark adapters, normalization, decay, confidence, source caps, score explanations, and newest-snapshot tie breaks. Golden tests prove that raw scores from different leaderboards are not compared and one noisy source cannot dominate. |
+| 4. Verified outcome feedback and dashboard | Connect review and CI outcomes to selections, deduplicate correlated attempts, expose scores and reasons in an optional Alpaca dashboard panel, and let What's New link new models to sanitized curator health. Tests prove transport and quota do not lower capability and private artifacts never appear in What's New. |
+| 5. Local classifier shadow evaluation | Implement the frozen 30-case fixture and metrics, run Bonsai and installed Qwen candidates only in a quiet GPU window, and enable the best candidate only if every activation gate passes. Otherwise retain deterministic classification with no behavior change. |
+| 6. Harness connectors | Add the OpenCode plugin, Cline and PI OpenAI configuration, agy scoped wrapper, Claude Messages and MCP adapters, and SharedLLM local-only credentials. Contract tests cover streaming, tools, images where supported, mid-stream failure, local-only sockets, and agy Google One denial. |
+| 7. Composer and independent review | Add request intake, research and design splitting, brief generation, one-worker phases, checkpoint and resume notes, dispatch dependencies, review checklists, exact CI manifests, base-test comparison, and precise send-backs. End-to-end fake repositories prove that exit zero without a commit or with background tests is rejected. |
+| 8. Approval-bound merge and deployment | Add diff-bound approvals, deterministic merge and push gates, exact-SHA image-build matching, idle-aware deployment, post-merge E2E and APK watchers, and repair alerts. Tests cover SHA changes after approval, branch-only workflow mismatches, active benchmark dependencies, and the absence of autonomous push, deploy, or rollback. |
+
+The first production cutover is therefore Phase 1, not a dashboard or a local-model experiment. All reference scripts remain in place until the fake-harness suite, the fake-provider suite, and the read-only parity soak pass. There is no automatic fallback from a supervisor bug to the old paid-first exception, and a failing parity check blocks the cutover rather than silently keeping both systems able to dispatch.
+
+<!-- CONTINUE -->

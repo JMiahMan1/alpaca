@@ -1,0 +1,388 @@
+"""The native agent-harness transport (OpenCode in phase 1).
+
+Everything the supervisor, the probes, the session sweep, and the catalog need
+from a harness goes through :class:`HarnessClient`. The default implementation
+shells out to the ``opencode`` CLI and reads its local HTTP API through
+``opencode api``. Tests inject a fake client with the same surface, so no test
+opens a socket.
+
+Two reference-script behaviours are encoded here rather than in the callers:
+
+* ``opencode api GET /api/model`` and every other API read is buffered to a
+  temporary file and read back, never piped into another process: piping the
+  catalog truncated it.
+* The session list is returned whole and unsorted. Callers resolve the newest
+  message themselves and never truncate the list with ``head``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import signal
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+OPENCODE_BIN = os.environ.get("OPENCODE_BIN", "opencode")
+
+# Tool names that are long-running foreground shell work (a test suite, a
+# build, a linter). Only these get the long-tool stall exemption; a running
+# subagent (``task``) is not a long tool.
+SHELL_TOOL_NAMES = frozenset({"bash", "shell", "run", "execute", "exec"})
+
+STRIP_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+@dataclass
+class CommandResult:
+    """One finished subprocess call."""
+
+    command: list[str]
+    returncode: int
+    stdout: str
+    stderr: str
+
+    @property
+    def output(self) -> str:
+        return self.stdout + self.stderr
+
+
+CommandRunner = Callable[..., CommandResult]
+
+
+def subprocess_runner(
+    argv: list[str],
+    *,
+    cwd: str | None = None,
+    timeout: float | None = None,
+    stdin_text: str | None = None,
+    env: dict[str, str] | None = None,
+    to_file: bool = False,
+) -> CommandResult:
+    """Run a command in the foreground and capture its output.
+
+    ``to_file`` buffers stdout to a temporary file and reads it back, which is
+    how the OpenCode catalog must be read (a pipe truncates the response).
+    """
+    if to_file:
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as handle:
+            proc = subprocess.run(
+                argv,
+                cwd=cwd,
+                stdin=None if stdin_text is None else subprocess.DEVNULL,
+                stdout=handle,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout,
+                env=env,
+            )
+            handle.seek(0)
+            stdout = handle.read()
+        return CommandResult(list(argv), proc.returncode, stdout, proc.stderr or "")
+    proc = subprocess.run(
+        argv,
+        cwd=cwd,
+        input=stdin_text,
+        stdin=None if stdin_text is None else subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+    )
+    return CommandResult(list(argv), proc.returncode, proc.stdout, proc.stderr)
+
+
+class RunHandle:
+    """A launched harness run: the client process plus its server session."""
+
+    def __init__(self, proc: subprocess.Popen[str], log_path: str | None = None) -> None:
+        self.proc = proc
+        self.log_path = log_path
+        self.pgid: int | None = proc.pid
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            self.pgid = os.getpgid(proc.pid)
+
+    def poll(self) -> int | None:
+        return self.proc.poll()
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.proc.wait(timeout=timeout)
+
+    def terminate(self) -> None:
+        """Interrupt the whole process group, never just the client."""
+        if self.proc.poll() is not None:
+            return
+        try:
+            os.killpg(self.pgid or self.proc.pid, signal.SIGINT)
+        except (ProcessLookupError, PermissionError):
+            try:
+                self.proc.terminate()
+            except ProcessLookupError:
+                return
+
+
+class HarnessClient(Protocol):
+    """The transport the curator uses to drive one native harness."""
+
+    def api_get(self, path: str, *, cwd: str) -> Any: ...
+
+    def api_post(self, path: str, *, cwd: str) -> Any: ...
+
+    def list_sessions(self, *, cwd: str) -> list[dict[str, Any]]: ...
+
+    def session_detail(self, session_id: str, *, cwd: str) -> dict[str, Any] | None: ...
+
+    def last_message(self, session_id: str, *, cwd: str) -> dict[str, Any] | None: ...
+
+    def interrupt_session(self, session_id: str, *, cwd: str) -> bool: ...
+
+    def delete_session(self, session_id: str, *, cwd: str) -> bool: ...
+
+    def probe(self, model: str, prompt: str, *, cwd: str, timeout: float) -> CommandResult: ...
+
+    def run(
+        self, model: str, prompt: str, *, cwd: str, log_path: str | None = None
+    ) -> RunHandle: ...
+
+    def sessions_in_worktree(self, worktree: str, *, cwd: str | None = None) -> list[dict[str, Any]]: ...
+
+
+class OpenCodeClient:
+    """OpenCode CLI transport, as used by the reference runner."""
+
+    def __init__(self, runner: CommandRunner = subprocess_runner, binary: str = OPENCODE_BIN) -> None:
+        self.runner = runner
+        self.binary = binary
+
+    # ------------------------------------------------------------------ api io
+    def api_get(self, path: str, *, cwd: str) -> Any:
+        result = self.runner([self.binary, "api", "GET", path], cwd=cwd, to_file=True, timeout=60.0)
+        return parse_api_json(result.stdout)
+
+    def api_post(self, path: str, *, cwd: str) -> Any:
+        result = self.runner([self.binary, "api", "POST", path], cwd=cwd, timeout=60.0)
+        return parse_api_json(result.stdout)
+
+    def list_sessions(self, *, cwd: str) -> list[dict[str, Any]]:
+        data = self.api_get("/api/session", cwd=cwd)
+        if isinstance(data, dict):
+            data = data.get("data") or []
+        return [row for row in data if isinstance(row, dict)]
+
+    def session_detail(self, session_id: str, *, cwd: str) -> dict[str, Any] | None:
+        data = self.api_get(f"/api/session/{session_id}", cwd=cwd)
+        if isinstance(data, dict):
+            data = data.get("data") or data
+        return data if isinstance(data, dict) else None
+
+    def last_message(self, session_id: str, *, cwd: str) -> dict[str, Any] | None:
+        data = self.api_get(f"/api/session/{session_id}/message?limit=1", cwd=cwd)
+        return newest_message(data)
+
+    def interrupt_session(self, session_id: str, *, cwd: str) -> bool:
+        result = self.runner(
+            [self.binary, "api", "POST", f"/api/session/{session_id}/interrupt"], cwd=cwd, timeout=60.0
+        )
+        return result.returncode == 0
+
+    def delete_session(self, session_id: str, *, cwd: str) -> bool:
+        result = self.runner([self.binary, "session", "delete", session_id], cwd=cwd, timeout=60.0)
+        return result.returncode == 0
+
+    def probe(self, model: str, prompt: str, *, cwd: str, timeout: float) -> CommandResult:
+        return self.runner(
+            [self.binary, "run", "--auto", "-m", model, prompt],
+            cwd=cwd,
+            stdin_text="",
+            timeout=timeout,
+        )
+
+    def run(
+        self, model: str, prompt: str, *, cwd: str, log_path: str | None = None
+    ) -> RunHandle:
+        argv = [self.binary, "run", "--auto", "-m", model, prompt]
+        with open(log_path, "ab") if log_path else contextlib.nullcontext(subprocess.DEVNULL) as handle:
+            proc = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                text=True,
+                start_new_session=True,
+            )
+        return RunHandle(proc, log_path)
+
+    def sessions_in_worktree(self, worktree: str, *, cwd: str | None = None) -> list[dict[str, Any]]:
+        sessions = self.list_sessions(cwd=cwd or worktree)
+        return [row for row in sessions if session_directory(row) == canonical(worktree)]
+
+
+def parse_api_json(stdout: str) -> Any:
+    """Parse API output, ignoring the CLI's incidental banner lines."""
+    text = STRIP_ANSI.sub("", stdout or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        for line in reversed(text.splitlines()):
+            line = line.strip()
+            if line.startswith(("{", "[")):
+                try:
+                    return json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+    return None
+
+
+def canonical(path: str) -> str:
+    """Canonical directory form, matching the harness's ``pwd -P``."""
+    try:
+        return os.path.realpath(str(Path(path).expanduser()))
+    except OSError:
+        return str(path)
+
+
+def session_directory(raw: dict[str, Any]) -> str:
+    """Canonical directory of a session record, or empty when unknown."""
+    location = raw.get("location") or {}
+    directory = location.get("directory") or raw.get("directory") or ""
+    return canonical(directory) if directory else ""
+
+
+def session_updated(raw: dict[str, Any]) -> float | None:
+    """Session update time in epoch seconds (the API reports milliseconds)."""
+    moment = raw.get("time") or {}
+    updated = moment.get("updated") or moment.get("created") or 0
+    return float(updated) / 1000.0 if updated else None
+
+
+def session_id(raw: dict[str, Any]) -> str:
+    return str(raw.get("id") or "")
+
+
+def message_parts(message: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Parts of one message, from either the array or wrapped response shape."""
+    if not isinstance(message, dict):
+        return []
+    parts = message.get("parts")
+    if parts is None:
+        parts = message.get("content")
+    return [part for part in (parts or []) if isinstance(part, dict)]
+
+
+def newest_message(data: Any) -> dict[str, Any] | None:
+    """Newest message of a ``message?limit=1`` response."""
+    if isinstance(data, dict):
+        data = data.get("data") or []
+    if not isinstance(data, list) or not data:
+        return None
+    return data[-1] if isinstance(data[-1], dict) else None
+
+
+def part_text_size(part: dict[str, Any]) -> int:
+    """Combined size of one part's text, reasoning, and tool input/output."""
+    size = len(str(part.get("text") or ""))
+    size += len(str(part.get("reasoning") or ""))
+    state = part.get("state") or {}
+    size += len(json.dumps(state.get("input") or "", default=str))
+    size += len(json.dumps(state.get("output") or "", default=str))
+    return size
+
+
+def message_fingerprint(message: dict[str, Any] | None) -> str:
+    """Progress fingerprint: part count, content size, message id.
+
+    A reasoning part streams content but does not advance the session's
+    ``time.updated``, so content growth is the only honest progress signal.
+    """
+    parts = message_parts(message)
+    size = sum(part_text_size(part) for part in parts)
+    return f"{len(parts)}:{size}:{message.get('id', '') if isinstance(message, dict) else ''}"
+
+
+def running_shell_tool_secs(message: dict[str, Any] | None, now: float) -> int | None:
+    """Seconds the newest running shell tool has been executing, if any.
+
+    A running subagent (``task`` tool) is not a long tool and returns None so
+    the stall decision applies.
+    """
+    parts = message_parts(message)
+    for part in reversed(parts):
+        if part.get("type") != "tool":
+            continue
+        name = str(part.get("tool") or part.get("name") or "").lower()
+        state = part.get("state") or {}
+        if name in SHELL_TOOL_NAMES and str(state.get("status") or "") == "running":
+            timings = state.get("time") or {}
+            start = timings.get("start") or (part.get("time") or {}).get("created") or 0
+            if not start:
+                return 0
+            return max(0, int(now - float(start) / 1000.0))
+        if name == "task":
+            return None
+    return None
+
+
+def newest_running_task_age(message: dict[str, Any] | None, now: float) -> float | None:
+    """Age of a running subagent tool call, used to diagnose a stall."""
+    ages: list[float] = []
+    for part in message_parts(message):
+        if part.get("type") != "tool":
+            continue
+        name = str(part.get("tool") or part.get("name") or "").lower()
+        state = part.get("state") or {}
+        if name != "task" or str(state.get("status") or "") != "running":
+            continue
+        timings = state.get("time") or {}
+        start = timings.get("start") or (part.get("time") or {}).get("created") or 0
+        if start:
+            ages.append(max(0.0, now - float(start) / 1000.0))
+    return max(ages) if ages else None
+
+
+def message_diagnosis(message: dict[str, Any] | None, now: float) -> dict[str, Any]:
+    """Sanitized description of the newest message: evidence for a stall call."""
+    parts = message_parts(message)
+    part_types = [str(part.get("type") or "") for part in parts]
+    sizes = [part_text_size(part) for part in parts]
+    tool_secs = running_shell_tool_secs(message, now)
+    return {
+        "message_id": message.get("id") if isinstance(message, dict) else None,
+        "part_types": part_types,
+        "part_sizes": sizes,
+        "fingerprint": message_fingerprint(message),
+        "running_shell_tool_secs": tool_secs,
+        "running_task_age": newest_running_task_age(message, now),
+    }
+
+
+def iter_session_ids(sessions: Iterable[dict[str, Any]]) -> list[str]:
+    """Session IDs in list order. Never sorted, never truncated."""
+    return [session_id(row) for row in sessions if session_id(row)]
+
+
+def newest_session(sessions: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
+    """Newest session by canonical update time; ties keep list order."""
+    best: dict[str, Any] | None = None
+    best_updated = float("-inf")
+    for row in sessions:
+        updated = session_updated(row)
+        if updated is None:
+            continue
+        if updated >= best_updated:
+            best, best_updated = row, updated
+    return best
+
+
+def monotonic() -> float:
+    """Test seam for the wall clock."""
+    return time.time()

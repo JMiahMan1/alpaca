@@ -1,0 +1,157 @@
+"""Sessions: enumeration, interrupt by ID, and the cleanup sweep rules."""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from curator.sessions import (
+    IDLE_DELETE_MIN,
+    KEEP_NEWEST_MIN,
+    SweepResult,
+    active_in_worktree,
+    cleanup_sweep,
+    interrupt_active_in_worktree,
+    is_job_dir,
+    list_sessions,
+    normalize_session,
+    verify_no_writer,
+)
+from curator.store import Store
+from tests.curator_fakes import FakeHarness
+
+WORKTREE = "/repo/.worktrees/fix-raven"
+OTHER = "/repo/.worktrees/feat-ui"
+HOME = "/Users/someone"
+
+
+@pytest.fixture
+def harness():
+    return FakeHarness(worktree=WORKTREE)
+
+
+def test_the_session_list_is_never_sorted_or_truncated(harness):
+    for name in ("a", "b", "c", "d", "e"):
+        harness.add_session(f"ses_{name}", WORKTREE, updated_epoch=1000.0 + ord(name))
+    sessions = list_sessions(harness, cwd=WORKTREE)
+    assert [session.id for session in sessions] == ["ses_a", "ses_b", "ses_c", "ses_d", "ses_e"]
+    assert all(session.directory == WORKTREE for session in sessions)
+
+
+def test_interrupt_by_session_id_for_sessions_active_in_the_window(harness):
+    now = 2000.0
+    harness.add_session("ses_recent", WORKTREE, updated_epoch=now - 60)
+    harness.add_session("ses_stale", WORKTREE, updated_epoch=now - 4000)
+    harness.add_session("ses_other", OTHER, updated_epoch=now - 60)
+    interrupted = interrupt_active_in_worktree(harness, WORKTREE, now=now, window_s=900)
+    assert interrupted == ["ses_recent"]
+    assert harness.interrupted == ["ses_recent"]
+    # The other worktree and the stale session are untouched.
+    remaining = {session.id for session in list_sessions(harness, cwd=WORKTREE)}
+    assert remaining == {"ses_stale", "ses_other"}
+
+
+def test_five_duplicate_sessions_in_one_worktree_are_all_interrupted(harness):
+    now = 2000.0
+    for index in range(5):
+        harness.add_session(f"ses_dup_{index}", WORKTREE, updated_epoch=now - 10 * index)
+    interrupted = interrupt_active_in_worktree(harness, WORKTREE, now=now, window_s=900)
+    assert interrupted == [f"ses_dup_{index}" for index in range(5)]
+    assert len(harness.interrupted) == 5
+    assert verify_no_writer(harness, WORKTREE, now=now)
+
+
+def test_a_writer_in_another_worktree_does_not_block_this_job(harness):
+    now = 2000.0
+    harness.add_session("ses_elsewhere", OTHER, updated_epoch=now - 5)
+    assert verify_no_writer(harness, WORKTREE, now=now)
+
+
+def test_a_finished_attempt_session_is_not_a_writer(harness):
+    now = 2000.0
+    harness.add_session("ses_done", WORKTREE, updated_epoch=now - 30)
+    assert not verify_no_writer(harness, WORKTREE, now=now)
+    assert verify_no_writer(harness, WORKTREE, now=now, exclude=["ses_done"])
+
+
+def test_the_cleanup_sweep_deletes_idle_job_sessions_and_keeps_the_newest(harness):
+    now = 2000.0
+    harness.add_session("ses_old", WORKTREE, updated_epoch=now - IDLE_DELETE_MIN * 60 - 60)
+    harness.add_session("ses_fresh", WORKTREE, updated_epoch=now - 60)
+    harness.add_session("ses_second", WORKTREE, updated_epoch=now - 100 * 60)
+    harness.add_session("ses_newest_other", OTHER, updated_epoch=now - 30)
+    harness.add_session("ses_home", HOME, updated_epoch=now - 600 * 60)
+    result = cleanup_sweep(harness, job_dirs=[WORKTREE], now=now)
+    assert set(result.deleted) == {"ses_old", "ses_second"}
+    assert "ses_fresh" in result.kept and "ses_newest_other" in result.kept
+    assert result.skipped_user == 1
+    assert "deleted 2" in result.summary()
+
+
+def test_the_newest_session_of_a_worktree_is_kept_until_three_hours(harness):
+    now = 2000.0
+    harness.add_session("ses_only", WORKTREE, updated_epoch=now - (KEEP_NEWEST_MIN - 10) * 60)
+    result = cleanup_sweep(harness, job_dirs=[WORKTREE], now=now)
+    assert result.deleted == []
+    assert result.kept == ["ses_only"]
+    harness.sessions[0]["time"]["updated"] = int((now - (KEEP_NEWEST_MIN + 10) * 60) * 1000)
+    result = cleanup_sweep(harness, job_dirs=[WORKTREE], now=now)
+    assert result.deleted == ["ses_only"]
+
+
+def test_owner_sessions_are_never_touched(harness):
+    now = 2000.0
+    harness.add_session("ses_home", HOME, updated_epoch=now - 600 * 60)
+    harness.add_session("ses_repo_root", "/repo", updated_epoch=now - 600 * 60)
+    result = cleanup_sweep(harness, job_dirs=[WORKTREE], now=now)
+    assert result.deleted == []
+    assert result.skipped_user == 2
+    assert harness.deleted == []
+
+
+def test_probe_directories_count_as_ours(harness):
+    probe_dir = "/tmp/scratchpad/emptydir"
+    assert is_job_dir(WORKTREE)
+    assert is_job_dir(probe_dir, [probe_dir])
+    assert not is_job_dir(HOME)
+    assert not is_job_dir("/repo")
+
+
+def test_a_dry_run_reports_without_deleting(harness):
+    now = 2000.0
+    harness.add_session("ses_old", WORKTREE, updated_epoch=now - 5000)
+    harness.add_session("ses_newest", WORKTREE, updated_epoch=now - 30)
+    result = cleanup_sweep(harness, job_dirs=[WORKTREE], now=now, dry_run=True)
+    assert result.deleted == ["ses_old"]
+    assert harness.deleted == []
+    assert "would delete 1" in result.summary(True)
+
+
+def test_a_sweep_is_persisted_as_a_supervisor_action(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    store.execute(
+        "INSERT INTO jobs (id, worktree, state, created_at, updated_at) VALUES ('job_1', '/w', 'done', 't', 't')"
+    )
+    harness = FakeHarness(worktree="/w")
+    harness.add_session("ses_old", "/w", updated_epoch=time.time() - 5000)
+    result = cleanup_sweep(harness, job_dirs=["/w"])
+    from curator.sessions import record_sweep
+
+    record_sweep(store, result, job_id="job_1")
+    events = store.events("job_1")
+    assert events and events[-1]["type"] == "supervisor_action"
+    assert events[-1]["payload"]["action"] == "session_cleanup_sweep"
+    store.close()
+
+
+def test_active_in_worktree_uses_the_window():
+    now = 2000.0
+    session = normalize_session({"id": "s", "location": {"directory": WORKTREE}, "time": {"updated": (now - 100) * 1000}})
+    assert active_in_worktree([session], WORKTREE, now, window_s=900)
+    assert not active_in_worktree([session], WORKTREE, now, window_s=50)
+
+
+def test_sweep_result_summary_matches_the_reference_script():
+    result = SweepResult(deleted=["a"], kept=["b", "c"], skipped_user=5)
+    assert result.summary() == "deleted 1, kept 2 (active or newest), left 5 user sessions untouched"

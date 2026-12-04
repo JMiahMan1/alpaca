@@ -1,0 +1,379 @@
+"""Scheduled synthetic probes, error classification, and learned concurrency.
+
+Three tiers, each admitting a route to a different use:
+
+1. A text probe proves only that the route answers a tiny request. It is enough
+   for health views, not enough to schedule agent work.
+2. A tool-call probe runs a fixed synthetic instruction (``echo tooltest``
+   through the harness shell tool). Agent jobs require this tier.
+3. Long-job evidence comes only from real sanitized job outcomes; a probe never
+   confers it, and probe state and job outcome state stay separate fields.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import re
+import tempfile
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .harness import STRIP_ANSI, CommandResult, HarnessClient
+from .provider_status import classify_http_status, parse_reset
+from .store import Store, epoch_to_iso, new_id, utc_now_iso
+
+PROBE_VERSION = 1
+TEXT_PROBE_TIMEOUT_S = 150.0  # the 120 to 180 second window from section 3.2
+TOOL_PROBE_TIMEOUT_S = 240.0
+TEXT_CADENCE_S = 900  # 15 minutes between text probes of an active free route
+IDLE_CADENCE_S = 6 * 3600
+RECHECK_AFTER_RESET_S = 60
+
+TEXT_PROBE_PROMPT = "Reply with just the word OK."
+TOOL_PROBE_PROMPT = (
+    "Use your shell tool to run exactly `echo tooltest`, then reply with the command output only."
+)
+
+# Section 3.3 taxonomy, in probe-state order.
+PROBE_STATES = (
+    "ok",
+    "rate_limited",
+    "quota_exhausted",
+    "capacity_limited",
+    "paid_only",
+    "too_large",
+    "tool_incompatible",
+    "safety_blocked",
+    "transport_error",
+    "unavailable",
+    "unknown",
+)
+
+TERMINAL_FOR_REQUEST = frozenset(
+    {"quota_exhausted", "capacity_limited", "safety_blocked", "unavailable", "paid_only", "too_large"}
+)
+
+TRANSPORT_PATTERNS = re.compile(
+    r"ECONNRESET|ETIMEDOUT|ECONNREFUSED|socket connection was closed|fetch failed|network error|connection (?:dropped|reset|refused)",
+    re.IGNORECASE,
+)
+QUOTA_PATTERNS = re.compile(
+    r"usage limit|insufficient balance|free (?:usage )?limit|quota|exceeded your|daily limit|free-models-per-day|"
+    r"retry in \d|429|too many requests|rate limit",
+    re.IGNORECASE,
+)
+CAPACITY_PATTERNS = re.compile(r"capacity limited|retry shortly|overloaded|503|502", re.IGNORECASE)
+SAFETY_PATTERNS = re.compile(r"content safety|safety screening|content filter|safety system|flagged", re.IGNORECASE)
+PAID_PATTERNS = re.compile(
+    r"purchase pre-?paid credits|not available in your subscription|not available on the workers free|paid plan|"
+    r"requires a paid|upgrade",
+    re.IGNORECASE,
+)
+TOO_LARGE_PATTERNS = re.compile(
+    r"request too large|too large for|longer than the maximum|maximum context|context length|tokens exceed", re.IGNORECASE
+)
+TOOL_PATTERNS = re.compile(r"content[- ]type|tool call|tool_call|AiError|unsupported", re.IGNORECASE)
+UNAVAILABLE_PATTERNS = re.compile(
+    r"model not found|model is unavailable|deprecated|does not exist|no such model|unavailable|not enabled", re.IGNORECASE
+)
+
+
+@dataclass
+class ProbeOutcome:
+    """One classified synthetic probe."""
+
+    state: str
+    error_code: str = ""
+    sanitized_error: str = ""
+    reset_at: float | None = None
+    latency_ms: int = 0
+    answered: bool = False
+    raw_state: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.state == "ok"
+
+
+def classify_output(text: str, returncode: int = 0, *, tier: str = "text") -> ProbeOutcome:
+    """Classify probe output into the section 3.3 taxonomy.
+
+    The runner examines this structured result; it never greps a successful log
+    for words such as ``quota``.
+    """
+    cleaned = STRIP_ANSI.sub("", text or "").strip()
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    tail = "\n".join(lines[-3:]) if lines else ""
+    reset_at = parse_reset(tail)
+    error = sanitize_error(tail)
+
+    if returncode != 0 and not tail:
+        return ProbeOutcome("transport_error", "empty_output", "no output before exit", None)
+
+    if TRANSPORT_PATTERNS.search(cleaned):
+        return ProbeOutcome("transport_error", "transport", error, reset_at)
+    if SAFETY_PATTERNS.search(cleaned):
+        return ProbeOutcome("safety_blocked", "safety", error, reset_at)
+    if PAID_PATTERNS.search(cleaned):
+        return ProbeOutcome("paid_only", "paid_only", error, reset_at)
+    if TOO_LARGE_PATTERNS.search(cleaned):
+        return ProbeOutcome("too_large", "request_too_large", error, reset_at)
+    if QUOTA_PATTERNS.search(cleaned):
+        state = "quota_exhausted" if re.search(r"quota|usage limit|free (?:usage )?limit|exceeded", cleaned, re.I) else "rate_limited"
+        code = "quota" if state == "quota_exhausted" else "rate_limited"
+        return ProbeOutcome(state, code, error, reset_at)
+    if CAPACITY_PATTERNS.search(cleaned):
+        return ProbeOutcome("capacity_limited", "capacity", error, reset_at)
+    if UNAVAILABLE_PATTERNS.search(cleaned):
+        return ProbeOutcome("unavailable", "unavailable", error, reset_at)
+    if tier == "tool_call" and TOOL_PATTERNS.search(cleaned):
+        return ProbeOutcome("tool_incompatible", "tool_payload", error, reset_at)
+    if "OK" in tail:
+        return ProbeOutcome("ok", "", "", None, answered=True)
+    if tier == "tool_call" and "tooltest" in cleaned:
+        return ProbeOutcome("ok", "", "", None, answered=True)
+    return ProbeOutcome("unknown", "unrecognized", error, None)
+
+
+def sanitize_error(text: str) -> str:
+    """Bounded sanitized error tail. Probe inputs are fixed and synthetic."""
+    return re.sub(r"\s+", " ", text or "").strip()[:400]
+
+
+def classify_http_probe(status: int, body: str, headers: dict[str, str] | None, *, tier: str = "text") -> ProbeOutcome:
+    """Classify an HTTP probe response."""
+    state, code = classify_http_status(status, body, headers)
+    if state == "ok" and tier == "tool_call":
+        state = "ok"
+    return ProbeOutcome(state, code, sanitize_error(body), None, answered=state == "ok")
+
+
+@dataclass
+class RouteProbeState:
+    """Latest probe state per tier for one route."""
+
+    route_id: str
+    text_state: str = "unknown"
+    text_at: float | None = None
+    text_reset_at: float | None = None
+    tool_state: str = "unknown"
+    tool_at: float | None = None
+
+    def stale(self, tier: str, now: float, idle: bool = False) -> bool:
+        cadence = IDLE_CADENCE_S if idle else TEXT_CADENCE_S
+        when = self.text_at if tier == "text" else self.tool_at
+        if when is None:
+            return True
+        return (now - when) >= cadence
+
+    def blocked_until(self, tier: str) -> float | None:
+        reset = self.text_reset_at if tier == "text" else None
+        return reset
+
+
+class ProbeRunner:
+    """Runs synthetic probes and records them, honouring cadence and resets."""
+
+    def __init__(
+        self,
+        store: Store,
+        executor: Callable[[str, str, float, str], CommandResult] | None = None,
+        clock: Callable[[], float] = time.time,
+        *,
+        probe_cwd: str | None = None,
+    ) -> None:
+        self.store = store
+        self.executor = executor
+        self.clock = clock
+        self.probe_cwd = probe_cwd
+
+    # ------------------------------------------------------------- execution
+    def execute(self, native_id: str, prompt: str, timeout: float) -> CommandResult:
+        """Run one probe in an empty directory with closed stdin."""
+        if self.executor is not None:
+            return self.executor(native_id, prompt, timeout, self.probe_cwd or "")
+        if self.probe_cwd:
+            return _run_cli_probe(native_id, prompt, timeout, self.probe_cwd)
+        directory = tempfile.mkdtemp(prefix="curator-probe-")
+        try:
+            return _run_cli_probe(native_id, prompt, timeout, directory)
+        finally:
+            _rmtree(directory)
+
+    def probe_text(self, route: dict[str, Any] | Any, *, credential_id: str = "", org: str = "") -> ProbeOutcome:
+        return self._probe(route, tier="text", prompt=TEXT_PROBE_PROMPT, timeout=TEXT_PROBE_TIMEOUT_S,
+                           credential_id=credential_id, org=org)
+
+    def probe_tool_call(self, route: dict[str, Any] | Any, *, credential_id: str = "", org: str = "") -> ProbeOutcome:
+        return self._probe(route, tier="tool_call", prompt=TOOL_PROBE_PROMPT, timeout=TOOL_PROBE_TIMEOUT_S,
+                           credential_id=credential_id, org=org)
+
+    def _probe(
+        self,
+        route: dict[str, Any] | Any,
+        *,
+        tier: str,
+        prompt: str,
+        timeout: float,
+        credential_id: str,
+        org: str,
+    ) -> ProbeOutcome:
+        native_id = _native_id(route)
+        route_id = _route_row_id(route)
+        started = self.clock()
+        try:
+            result = self.execute(native_id, prompt, timeout)
+            outcome = classify_output(f"{result.stdout}\n{result.stderr}", result.returncode, tier=tier)
+        except Exception as exc:  # a launch failure is a transport failure
+            outcome = ProbeOutcome("transport_error", "launch_failed", sanitize_error(str(exc)))
+        latency = int((self.clock() - started) * 1000)
+        outcome.latency_ms = latency
+        self.record(route_id, tier, outcome, credential_id=credential_id, org=org)
+        return outcome
+
+    # ------------------------------------------------------------- recording
+    def record(
+        self,
+        route_id: str,
+        tier: str,
+        outcome: ProbeOutcome,
+        *,
+        credential_id: str = "",
+        org: str = "",
+        request_class: str = "one_line_text",
+    ) -> str:
+        probe_id = new_id("probe")
+        self.store.execute(
+            "INSERT INTO probes (id, route_id, tier, started_at, latency_ms, state, error_code, sanitized_error,"
+            " reset_at, request_class, probe_version, credential_id, org)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                probe_id,
+                route_id,
+                tier,
+                utc_now_iso(),
+                outcome.latency_ms,
+                outcome.state,
+                outcome.error_code,
+                outcome.sanitized_error,
+                epoch_to_iso(outcome.reset_at) if outcome.reset_at else None,
+                request_class,
+                PROBE_VERSION,
+                credential_id or None,
+                org or None,
+            ),
+        )
+        return probe_id
+
+    # ------------------------------------------------------------- state
+    def state_for(self, route_id: str) -> RouteProbeState:
+        state = RouteProbeState(route_id=route_id)
+        for row in self.store.fetchall(
+            "SELECT tier, state, started_at, reset_at FROM probes WHERE route_id=? ORDER BY started_at DESC",
+            (route_id,),
+        ):
+            when = _iso_epoch(row["started_at"])
+            reset = _iso_epoch(row["reset_at"])
+            if row["tier"] == "text" and state.text_at is None:
+                state.text_state, state.text_at, state.text_reset_at = row["state"], when, reset
+            elif row["tier"] == "tool_call" and state.tool_at is None:
+                state.tool_state, state.tool_at = row["state"], when
+            if state.text_at is not None and state.tool_at is not None:
+                break
+        return state
+
+    def due(self, route_id: str, tier: str, now: float | None = None, idle: bool = False) -> bool:
+        """Cadence gate: a route with a known reset sleeps until that reset."""
+        moment = now if now is not None else self.clock()
+        state = self.state_for(route_id)
+        blocked = state.blocked_until(tier)
+        if blocked is not None and moment < blocked:
+            return False
+        return state.stale(tier, moment, idle=idle)
+
+    def chat_eligible(self, route_id: str) -> bool:
+        """Text-tier success is chat eligibility, not job eligibility."""
+        return self.state_for(route_id).text_state == "ok"
+
+    def job_eligible(self, route_id: str) -> bool:
+        """Agent jobs require a successful tool-call probe."""
+        return self.state_for(route_id).tool_state == "ok"
+
+    def learn_concurrency(self, group: str, current: int, probe_id: str | None = None, *, lower: bool = False) -> int:
+        """Conservative concurrency learning for one account group.
+
+        A 429 lowers the limit immediately; recovery is a slow additive
+        increase that requires sustained successful observations.
+        """
+        next_value = max(1, current - 1) if lower else current + 1
+        existing = self.store.fetchone("SELECT limit_value FROM provider_limits WHERE group_id=?", (group,))
+        if existing is None:
+            self.store.execute(
+                "INSERT INTO provider_limits (group_id, limit_value, learned_at, evidence_probe_id, recovery_state)"
+                " VALUES (?,?,?,?,?)",
+                (group, next_value, utc_now_iso(), probe_id, "lowered" if lower else "raised"),
+            )
+            return next_value
+        self.store.execute(
+            "UPDATE provider_limits SET limit_value=?, learned_at=?, evidence_probe_id=?, recovery_state=?"
+            " WHERE group_id=?",
+            (next_value, utc_now_iso(), probe_id, "lowered" if lower else "raised", group),
+        )
+        return next_value
+
+    def learned_limit(self, group: str, default: int) -> int:
+        row = self.store.fetchone("SELECT limit_value FROM provider_limits WHERE group_id=?", (group,))
+        return int(row["limit_value"]) if row else default
+
+
+def _run_cli_probe(native_id: str, prompt: str, timeout: float, cwd: str) -> CommandResult:
+    """The reference one-line probe: ``opencode run --auto -m <id> <prompt>``."""
+    import subprocess
+
+    from .harness import OPENCODE_BIN
+
+    proc = subprocess.run(
+        [OPENCODE_BIN, "run", "--auto", "-m", native_id, prompt],
+        cwd=cwd or None,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    return CommandResult([OPENCODE_BIN, "run"], proc.returncode, proc.stdout, proc.stderr)
+
+
+def _rmtree(path: str) -> None:
+    with contextlib.suppress(OSError):
+        Path(path).rmdir()
+
+
+def _native_id(route: dict[str, Any] | Any) -> str:
+    if isinstance(route, dict):
+        return str(route.get("native_id") or "")
+    return str(getattr(route, "native_id", ""))
+
+
+def _route_row_id(route: dict[str, Any] | Any) -> str:
+    if isinstance(route, dict):
+        return str(route.get("id") or route.get("route_id") or "")
+    return str(getattr(route, "route_id", "") or getattr(route, "id", ""))
+
+
+def _iso_epoch(value: str | None) -> float | None:
+    from datetime import datetime
+
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def harness_executor(client: HarnessClient, cwd: str) -> Callable[[str, str, float, str], CommandResult]:
+    """Probe executor that runs through a real harness client."""
+    return lambda native_id, prompt, timeout, _cwd: client.probe(native_id, prompt, cwd=cwd, timeout=timeout)
