@@ -882,6 +882,20 @@ header {
     transform: none;
 }
 
+.btn-kill {
+    background: #5c0b0b;
+    border: 1px solid #8a1a1a;
+    color: #ffd7d7;
+}
+.btn-kill:hover:not(:disabled) {
+    background: #7a1010;
+    border-color: #b32626;
+}
+.btn-kill:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
 .btn-danger {
     background: rgba(239, 68, 68, 0.14);
     color: #fca5a5;
@@ -2719,6 +2733,7 @@ a.badge {
 .kind-badge.kind-image { background: rgba(244, 114, 182, 0.15); color: #f9a8d4; }
 .kind-badge.kind-html { background: rgba(52, 211, 153, 0.15); color: #6ee7b7; }
 .kind-badge.kind-node { background: rgba(250, 204, 21, 0.15); color: #fde047; }
+.kind-badge.kind-shared_llm { background: rgba(168, 85, 247, 0.15); color: #c4b5fd; }
 
 .test-card-att {
     font-size: 0.72rem;
@@ -2798,6 +2813,18 @@ a.badge {
 .test-card-run-btn:hover {
     background: rgba(56, 189, 248, 0.28);
     color: #e0f2fe;
+}
+
+.test-card-suite {
+    font-size: 0.72rem;
+    font-weight: 600;
+    padding: 0.2rem 0.6rem;
+    border-radius: 6px;
+    background: rgba(168, 85, 247, 0.14);
+    color: #c4b5fd;
+    border: 1px solid rgba(168, 85, 247, 0.35);
+    line-height: 1.3;
+    white-space: nowrap;
 }
 
 .test-card-outdated {

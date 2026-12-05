@@ -122,6 +122,7 @@ document.addEventListener('DOMContentLoaded', () => {
             .catch(() => {});
     }
     const btnCancel = document.getElementById('btn-cancel');
+    const btnKill = document.getElementById('btn-kill');
      const selectAllBtn = document.getElementById('btn-select-all');
     const deselectAllBtn = document.getElementById('btn-deselect-all');
     const testCheckboxes = document.getElementById('test-checkboxes');
@@ -4765,7 +4766,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let ALL_TESTS = [];
     let TEST_BROWSER_FILTER = { q: '', kind: 'all', status: 'all', model: '', date_from: '', date_to: '' };
 
-    const TEST_KIND_ICON = { text: '📝', image: '🖼️', html: '🌐', node: '⚡', multistep: '🕹️' };
+    const TEST_KIND_ICON = { text: '📝', image: '🖼️', html: '🌐', node: '⚡', multistep: '🕹️', shared_llm: '🧠' };
 
     // Effective last-run date (YYYY-MM-DD) for a test: per-model when a model
     // filter is active, otherwise the test's overall last run. '' when never run.
@@ -4837,6 +4838,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const lastRunHtml = lastRunDate
             ? `<div class="test-card-lastrun" title="Last run: ${escapeHtml(String(t.last_run))}">📅 ${escapeHtml(lastRunDate)}</div>`
             : '';
+        const runBtnHtml = kind === 'shared_llm'
+            ? `<span class="test-card-suite" title="SharedLLM suite task - open to view stats and rerun">🧠 Suite</span>`
+            : `<button class="test-card-run-btn" title="Run the winning model's code in an expanded window / terminal">▶ Run</button>`;
 
         return `<div class="test-card" data-test-id="${t.id}" role="button" tabindex="0">
             <div class="test-card-top">
@@ -4850,7 +4854,7 @@ document.addEventListener('DOMContentLoaded', () => {
             <div class="test-card-footer">
                 <div class="test-card-cat">${escapeHtml((t.category || '').toUpperCase())}</div>
                 ${runsBadge}
-                <button class="test-card-run-btn" title="Run the winning model's code in an expanded window / terminal">▶ Run</button>
+                ${runBtnHtml}
                 <button class="test-card-delete-btn history-delete-btn" title="Remove this test from the browser (does not delete files)">✕</button>
             </div>
         </div>`;
@@ -6363,10 +6367,17 @@ document.addEventListener('DOMContentLoaded', () => {
                         <ul>${gaps.map((g) => `<li class="${g.miss === g.total ? 'rubric-miss' : ''}"><strong>${escapeHtml(g.label)}</strong> - missed by ${g.miss}/${g.total} model${g.miss === 1 ? '' : 's'}</li>`).join('')}</ul>
                     </div>`
                     : '';
-                statsEl.innerHTML = `<div class="modal-section-title">Per-Model Stats <span style="color:var(--text-muted);font-size:0.72rem;font-weight:400;">(ranked by points - code score + 30/star bonus; tick models to rerun)</span>
-                    <button id="btn-rerun-stats" class="btn btn-secondary btn-sm" title="Re-run this benchmark for the models ticked above" style="float:right;margin-top:-0.2rem;">🔄 Rerun selected</button></div>
+                const rerunNote = kind === 'shared_llm'
+                    ? '(pass/fail per model; tick models then use the rerun button above)'
+                    : '(ranked by points - code score + 30/star bonus; tick models to rerun)';
+                const rerunStatsBtnHtml = kind === 'shared_llm'
+                    ? ''
+                    : `<button id="btn-rerun-stats" class="btn btn-secondary btn-sm" title="Re-run this benchmark for the models ticked above" style="float:right;margin-top:-0.2rem;">🔄 Rerun selected</button>`;
+                const scoreHeader = kind === 'shared_llm' ? 'Score' : 'Code Score';
+                statsEl.innerHTML = `<div class="modal-section-title">Per-Model Stats <span style="color:var(--text-muted);font-size:0.72rem;font-weight:400;">${rerunNote}</span>
+                    ${rerunStatsBtnHtml}</div>
                     <table class="test-stats-table">
-                        <thead><tr><th>Rerun</th><th>Model</th><th>Pass</th><th>Code Score</th><th>Points</th><th>Lint / Compile</th><th>Runs <span style="font-weight:400;color:var(--text-muted);">(fails)</span></th><th>Tokens</th><th>Time</th><th>Speed</th><th>Run Date</th></tr></thead>
+                        <thead><tr><th>Rerun</th><th>Model</th><th>Pass</th><th>${scoreHeader}</th><th>Points</th><th>Lint / Compile</th><th>Runs <span style="font-weight:400;color:var(--text-muted);">(fails)</span></th><th>Tokens</th><th>Time</th><th>Speed</th><th>Run Date</th></tr></thead>
                         <tbody>${rows}</tbody>
                     </table>
                     ${gapsHtml}`;
@@ -6375,7 +6386,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const rerunBtn = document.getElementById('btn-rerun-test');
         if (rerunBtn) {
-            rerunBtn.onclick = () => rerunTestFromBrowser(t.id);
+            if (kind === 'shared_llm') {
+                rerunBtn.textContent = '🧠 Rerun in SharedLLM';
+                rerunBtn.title = 'Run this task through the SharedLLM suite for the selected models';
+                rerunBtn.onclick = () => rerunSharedLLMTaskFromBrowser(t.id);
+            } else {
+                rerunBtn.textContent = '🔄 Rerun for selected models';
+                rerunBtn.title = 'Re-run this benchmark for the models currently selected in the sidebar';
+                rerunBtn.onclick = () => rerunTestFromBrowser(t.id);
+            }
         }
         const rerunStatsBtn = document.getElementById('btn-rerun-stats');
         if (rerunStatsBtn) {
@@ -6459,6 +6478,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     })
                     .catch((e) => { pre.textContent = `Failed to load ${a.name}: ${e.message}`; });
             });
+        } else if (kind === 'shared_llm') {
+            stage.innerHTML = `<div class="test-preview-note">🧠 SharedLLM suite task - use the rerun button below to run it for the selected models.</div>`;
         } else {
             stage.innerHTML = `<div class="empty-state">This test has no attachments to preview.</div>`;
         }
@@ -6626,6 +6647,61 @@ document.addEventListener('DOMContentLoaded', () => {
             if (btn) {
                 btn.disabled = false;
                 btn.innerHTML = '🔄 Rerun for selected models';
+            }
+        }
+    }
+
+    async function rerunSharedLLMTaskFromBrowser(testId) {
+        // Prefer models ticked in the card's stats table; fall back to the
+        // sidebar model checklist so the button also works without a prior run.
+        const checkedBoxes = document.querySelectorAll('#test-preview-stats .test-stats-rerun:checked');
+        const models = Array.from(checkedBoxes).map((cb) => cb.value);
+        if (models.length === 0) {
+            const sidebarModels = getSelectedModels();
+            if (sidebarModels.length === 0) {
+                showToast('Please tick at least one model in the stats panel, or select one in the sidebar.', 'error');
+                return;
+            }
+            models.push(...sidebarModels);
+        }
+        const btn = document.getElementById('btn-rerun-test');
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = `<span class="loader"></span> Starting...`;
+        }
+        try {
+            const payload = {
+                models: models,
+                use_proxy: (typeof benchmarkMode === 'undefined' ? true : benchmarkMode === 'proxy'),
+                test_ids: [testId],
+                repeats: 1,
+            };
+            const res = await fetch('/api/run/shared_llm', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            if (res.status === 409) {
+                const data = await res.json();
+                showToast(data.error, 'error');
+                return;
+            }
+            if (!res.ok) {
+                const errorText = await res.text();
+                throw new Error(errorText || 'Server error starting SharedLLM benchmark');
+            }
+            logToTerminal(`Re-running SharedLLM task "${testId}" for models: ${models.join(', ')}...`, 'info', 'shared');
+            showToast(`SharedLLM task "${testId}" started for ${models.length} model${models.length === 1 ? '' : 's'}.`, 'success');
+            closeTestPreview();
+            switchTab('shared');
+            setRunnerState('running');
+        } catch (err) {
+            logToTerminal(`Failed to start SharedLLM benchmark: ${err.message}`, 'error', 'shared');
+            showToast(`Failed to start SharedLLM benchmark: ${err.message}`, 'error');
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.textContent = '🧠 Rerun in SharedLLM';
             }
         }
     }
@@ -8830,6 +8906,40 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
+    // Force Kill Active Run
+    if (btnKill) {
+        btnKill.addEventListener('click', async () => {
+            if (!confirm('Force-kill the benchmark process? The current run stops immediately; partial results remain on disk.')) {
+                return;
+            }
+            btnKill.disabled = true;
+            btnKill.textContent = 'Killing...';
+            try {
+                logToTerminal('Sending force-kill request...', 'warn');
+                logToTerminal('Sending force-kill request...', 'warn', 'shared');
+                const res = await fetch('/api/benchmark/kill', { method: 'POST' });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    logToTerminal(`Kill failed: ${data.error || res.statusText}`, 'error');
+                    btnKill.disabled = false;
+                    btnKill.textContent = '☠ Kill';
+                    return;
+                }
+                if (data.container_killed === false) {
+                    logToTerminal('Worker container kill unavailable; kill marker sent.', 'warn');
+                }
+                logToTerminal(`Benchmark killed (run ${data.run_id}).`, 'warn');
+                logToTerminal(`Benchmark killed (run ${data.run_id}).`, 'warn', 'shared');
+                showToast('Benchmark process killed. Partial results remain on disk.', 'warning');
+                setRunnerState('idle');
+            } catch (err) {
+                logToTerminal(`Network error sending kill: ${err.message}`, 'error');
+                btnKill.disabled = false;
+                btnKill.textContent = '☠ Kill';
+            }
+        });
+    }
+
     function setRunnerState(state) {
         if (state === 'running') {
             runnerStatusBadge.className = 'badge badge-warning';
@@ -8841,6 +8951,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (btnRunFrontierAll) btnRunFrontierAll.disabled = true;
             [btnRunQuick, btnRunVision].forEach((b) => { if (b) b.disabled = true; });
             btnCancel.disabled = false;
+            if (btnKill) btnKill.disabled = false;
             progressCard.classList.remove('d-none');
 
             progressPercent.textContent = '0%';
@@ -8861,6 +8972,10 @@ document.addEventListener('DOMContentLoaded', () => {
             btnRunOutdated.innerHTML = 'Run Outdated';
             btnCancel.disabled = true;
             btnCancel.textContent = 'Cancel Run';
+            if (btnKill) {
+                btnKill.disabled = true;
+                btnKill.textContent = '☠ Kill';
+            }
             progressCard.classList.add('d-none');
         }
     }

@@ -39,6 +39,7 @@ SLICE_ESCAPE = _slice("    // Escape HTML helper for safe innerHTML interpolatio
 SLICE_ONLINE_MODEL = _slice("    // Online model prefix tester", "    // Socket initialization")
 SLICE_RESOLVE_SEED = _slice("    function resolveSdSeed(rawValue) {", "    // Advanced engine settings shared by the generation panels.")
 SLICE_GRADE_FILTER = _slice("    function gradeForScore(score) {", "    function _testCardHtml(t) {")
+SLICE_TEST_CARD = _slice("    function _testCardHtml(t) {", "    function _testCardRatingsHtml(t) {")
 SLICE_STARS = _slice("    const STAR_POINTS_PER_STAR = 30;", "    // Run the winning model's generated code from a Test Browser card directly,")
 SLICE_DETECT_LANG = _slice("    function detectLang(code) {", "    let _termBuilt = false;")
 SLICE_HTML_DOC = _slice("    function extractHtmlDocument(text) {", "    // Categories whose model responses typically contain runnable code/UI output.")
@@ -349,6 +350,68 @@ assert.equal(_testMatchesFilter(t), true);
 log.push('ok');
 """,
     )
+
+
+def test_the_shared_llm_kind_filter_matches_only_shared_llm_tasks():
+    _run_filter(
+        {"id": "fast_path_light", "label": "Fast Path", "category": "FastPath Intent", "kind": "shared_llm"},
+        {"q": "", "kind": "shared_llm", "status": "all", "model": "", "date_from": "", "date_to": ""},
+        """
+assert.equal(_testMatchesFilter(t), true);
+log.push('ok');
+""",
+    )
+    _run_filter(
+        {"id": "debug_fix", "label": "Debug Fix", "category": "coding", "kind": "text"},
+        {"q": "", "kind": "shared_llm", "status": "all", "model": "", "date_from": "", "date_to": ""},
+        """
+assert.equal(_testMatchesFilter(t), false);
+log.push('ok');
+""",
+    )
+
+
+def test_shared_llm_card_uses_a_suite_badge_instead_of_the_artifact_run_button():
+    out = run_js(
+        SLICE_TEST_CARD
+        + """
+const TEST_KIND_ICON = { shared_llm: '🧠' };
+function escapeHtml(s) { return String(s); }
+function _testCardRatingsHtml(t) { return ''; }
+const html = _testCardHtml({
+  id: 'fast_path_light', label: 'Fast Path', category: 'FastPath Intent',
+  kind: 'shared_llm', attachments: [], models_tested_count: 0,
+  models_tested: [], models_passed: [], is_out_of_date: false,
+});
+assert.ok(html.includes('test-card-suite'));
+assert.ok(!html.includes('test-card-run-btn'));
+assert.ok(html.includes('🧠 Suite'));
+log.push('ok');
+"""
+    )
+    assert "ok" in out
+
+
+def test_shared_llm_test_browser_rerun_uses_the_shared_llm_endpoint():
+    start = JS.index("async function rerunSharedLLMTaskFromBrowser")
+    end = JS.index("// Wire up Test Browser toolbar", start)
+    block = JS[start:end]
+    assert "/api/run/shared_llm" in block
+    assert "test_ids: [testId]" in block
+    assert "switchTab('shared')" in block
+
+
+def test_test_browser_template_exposes_the_shared_llm_kind_filter():
+    html = (ROOT / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert 'data-kind="shared_llm"' in html
+
+
+def test_runner_exposes_a_force_kill_button_and_endpoint():
+    html = (ROOT / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert 'id="btn-kill"' in html
+    assert "/api/benchmark/kill" in JS
+    assert "btnKill" in JS
+    assert "Force-kill the benchmark process?" in JS
 
 
 def test_a_kind_filter_excludes_other_kinds():

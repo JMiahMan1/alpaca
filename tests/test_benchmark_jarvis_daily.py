@@ -28,6 +28,7 @@ DAILY_IDS = [
     "daily_games_logic_checkers",
     "daily_games_room_reducer",
     "daily_games_html_fix",
+    "daily_games_space_invaders",
     "daily_games_host_line",
     "daily_sermon_outline",
     "daily_write_calendar",
@@ -215,6 +216,52 @@ function restart() { render(); }
 function restart() { location.reload(); }
 >>>REPLACE"""
 
+GOOD_SI_PATCH = """<<<SEARCH
+    function moveInvaders(dt) {
+      // BUG: the formation drifts off the right edge instead of reversing,
+      // dropping and speeding up. Fix this function only.
+      for (var i = 0; i < invaders.length; i++) {
+        invaders[i].x += invaders[i].vx * dt;
+      }
+    }
+===
+    function moveInvaders(dt) {
+      var edge = false;
+      for (var i = 0; i < invaders.length; i++) {
+        invaders[i].x += invaders[i].vx * dt;
+        if (invaders[i].x < 20 || invaders[i].x > W - 20) edge = true;
+      }
+      if (edge) {
+        for (var i = 0; i < invaders.length; i++) {
+          invaders[i].vx = -invaders[i].vx;
+          invaders[i].y += 12;
+        }
+        invaderSpeed *= 1.06;
+        for (var i = 0; i < invaders.length; i++) {
+          invaders[i].vx = Math.sign(invaders[i].vx) * invaderSpeed;
+        }
+      }
+    }
+>>>REPLACE"""
+
+# Drops a pixel per frame but never reverses or speeds up: still unplayable.
+BAD_SI_PATCH = """<<<SEARCH
+    function moveInvaders(dt) {
+      // BUG: the formation drifts off the right edge instead of reversing,
+      // dropping and speeding up. Fix this function only.
+      for (var i = 0; i < invaders.length; i++) {
+        invaders[i].x += invaders[i].vx * dt;
+      }
+    }
+===
+    function moveInvaders(dt) {
+      for (var i = 0; i < invaders.length; i++) {
+        invaders[i].x += invaders[i].vx * dt;
+        invaders[i].y += 1;
+      }
+    }
+>>>REPLACE"""
+
 GOOD_HOST = "Ada wins with 12 points, and Sam takes a close second with 9. Well played, Sam."
 BAD_HOST = "**Ada** wins with 12 points; Sam takes second with 9."
 
@@ -286,6 +333,7 @@ def test_daily_tier_is_registered_without_thinking_directives():
         ("daily_games_logic_checkers", "grade_functional_code", CHECKERS_SOLUTION, CHECKERS_BAD),
         ("daily_games_room_reducer", "grade_functional_code", REDUCER_SOLUTION, REDUCER_BAD),
         ("daily_games_html_fix", "grade_code_edit", GOOD_HTML_PATCH, BAD_HTML_PATCH),
+        ("daily_games_space_invaders", "grade_code_edit", GOOD_SI_PATCH, BAD_SI_PATCH),
         ("daily_games_host_line", "grade_voice_reply", GOOD_HOST, BAD_HOST),
         ("daily_sermon_outline", "grade_scripture_grounded", GOOD_SCRIPTURE, BAD_SCRIPTURE),
         ("daily_write_calendar", "grade_tool_request", GOOD_CALENDAR, BAD_CALENDAR),
@@ -552,7 +600,10 @@ async def test_a_skipped_todo_task_is_recorded_but_never_sent_to_the_model(tmp_p
     assert "daily_guardian_ocr" not in record["pass_rates"]
 
 
-def test_the_run_api_forwards_repeats_to_the_benchmark_thread():
+def test_the_run_api_forwards_repeats_to_the_benchmark_thread(monkeypatch):
+    # This test asserts the legacy in-process thread path; the production
+    # default is the out-of-process runner, which enqueues instead.
+    monkeypatch.setenv("BENCHMARK_RUNNER_MODE", "thread")
     captured: dict[str, object] = {}
 
     class FakeThread:

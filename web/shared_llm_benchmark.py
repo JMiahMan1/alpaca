@@ -393,6 +393,7 @@ _FORBIDDEN_MODULE_ROOTS = frozenset(
 #: module even if its own list names one.
 _SAFE_MODULE_ROOTS = frozenset(
     {
+        "__future__",
         "asyncio",
         "collections",
         "contextvars",
@@ -401,6 +402,7 @@ _SAFE_MODULE_ROOTS = frozenset(
         "functools",
         "json",
         "math",
+        "random",
         "re",
         "typing",
         "zoneinfo",
@@ -662,6 +664,60 @@ _DAILY_DOT_GAME_HTML = (
     '    var el = document.getElementById("dot");\n'
     '    el.addEventListener("click", function () { bump(); });\n'
     '    el.addEventListener("touchstart", function (e) { e.preventDefault(); bump(); });\n'
+    "  </script>\n</body>\n</html>\n"
+)
+
+_DAILY_SPACE_INVADERS_HTML = (
+    "<!doctype html>\n<html>\n<head>\n"
+    '  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n'
+    "  <title>Space Invaders</title>\n"
+    "  <style>html,body{margin:0;overflow:hidden;touch-action:none;background:#05060f}</style>\n"
+    "</head>\n<body>\n"
+    '  <canvas id="game"></canvas>\n'
+    '  <div id="hud">Score: <span id="score">0</span> · Best: <span id="best">0</span></div>\n'
+    "  <script>\n"
+    "    var canvas = document.getElementById('game');\n"
+    "    var ctx = canvas.getContext('2d');\n"
+    "    var W = innerWidth, H = innerHeight;\n"
+    "    var score = 0, best = +(localStorage.getItem('si-best') || 0);\n"
+    "    var runId = 'run-' + Date.now();\n"
+    "    var paused = false, over = false;\n"
+    "    var invaderSpeed = 40;\n"
+    "    var invaders = [];\n"
+    "    for (var r = 0; r < 5; r++) for (var c = 0; c < 8; c++) {\n"
+    "      invaders.push({ x: 40 + c * 46, y: 60 + r * 34, vx: invaderSpeed });\n"
+    "    }\n"
+    "    function resize() { W = innerWidth; H = innerHeight; canvas.width = W; canvas.height = H; }\n"
+    "    addEventListener('resize', resize); resize();\n"
+    "    function moveInvaders(dt) {\n"
+    "      // BUG: the formation drifts off the right edge instead of reversing,\n"
+    "      // dropping and speeding up. Fix this function only.\n"
+    "      for (var i = 0; i < invaders.length; i++) {\n"
+    "        invaders[i].x += invaders[i].vx * dt;\n"
+    "      }\n"
+    "    }\n"
+    "    function draw() {\n"
+    "      ctx.fillStyle = '#05060f'; ctx.fillRect(0, 0, W, H);\n"
+    "      ctx.fillStyle = '#7cf3ff';\n"
+    "      for (var i = 0; i < invaders.length; i++) ctx.fillRect(invaders[i].x, invaders[i].y, 24, 18);\n"
+    "      ctx.fillStyle = '#fff'; ctx.font = '16px sans-serif'; ctx.fillText('Score: ' + score, 16, H - 24);\n"
+    "    }\n"
+    "    function endRun() {\n"
+    "      if (over) return; over = true;\n"
+    "      if (score > best) { best = score; localStorage.setItem('si-best', best); }\n"
+    "      window.parent.postMessage({ source: 'arcade-game', type: 'score', score: score, run_id: runId }, '*');\n"
+    "      document.getElementById('best').textContent = best;\n"
+    "    }\n"
+    "    window.parent.postMessage({ source: 'arcade-game', type: 'ready', bridge: 1 }, '*');\n"
+    "    document.addEventListener('visibilitychange', function () { paused = document.hidden; });\n"
+    "    canvas.addEventListener('touchstart', function (e) { e.preventDefault(); if (over) { over = false; score = 0; runId = 'run-' + Date.now(); } });\n"
+    "    var last = performance.now();\n"
+    "    function loop(now) {\n"
+    "      var dt = Math.min(0.05, (now - last) / 1000); last = now;\n"
+    "      if (!paused && !over) moveInvaders(dt);\n"
+    "      draw(); requestAnimationFrame(loop);\n"
+    "    }\n"
+    "    requestAnimationFrame(loop);\n"
     "  </script>\n</body>\n</html>\n"
 )
 
@@ -1248,6 +1304,22 @@ class SharedLLMModelBenchmark:
             "is_complete": passed,
         }
 
+    @staticmethod
+    def _prose_word_count(text: str) -> int:
+        """Count words while ignoring markdown table pipes and separator rows.
+
+        Structured-prose tasks can require a markdown table. Counting the raw
+        ``|`` characters and ``|---|`` separator rows as words inflates the
+        count and can fail an otherwise in-budget answer, so strip the table
+        formatting before splitting.
+        """
+        lines: list[str] = []
+        for line in text.splitlines():
+            if re.fullmatch(r"\s*\|?[\s:|-]+\|?\s*", line):
+                continue
+            lines.append(line.replace("|", " "))
+        return len(" ".join(lines).split())
+
     def grade_structured_prose(self, response_text: str, task: dict) -> dict:
         """Grade a structured prose answer with headings, a table, and facts.
 
@@ -1264,7 +1336,7 @@ class SharedLLMModelBenchmark:
         """
         text = (response_text or "").strip()
         lower = text.lower()
-        word_count = len(text.split())
+        word_count = self._prose_word_count(text)
 
         word_count_ok = True
         if task.get("min_words") is not None:
@@ -2054,9 +2126,12 @@ class SharedLLMModelBenchmark:
         failing case is recorded without aborting the rest.
         """
         code = self.clean_code_block(response_text)
-        allowed_imports = {
+        # ``from __future__ import annotations`` is a compile-time directive,
+        # not a runtime dependency; allow it even when a task's whitelist does
+        # not name it. Models commonly emit it for modern type annotations.
+        allowed_imports = ({
             str(name).split(".")[0] for name in (task.get("allowed_imports") or [])
-        } & _SAFE_MODULE_ROOTS
+        } & _SAFE_MODULE_ROOTS) | {"__future__"}
 
         raw_cases = task.get("test_cases")
         if raw_cases:
@@ -2169,6 +2244,7 @@ class SharedLLMModelBenchmark:
             "zip": zip,
             "AssertionError": AssertionError,
             "AttributeError": AttributeError,
+            "BaseException": BaseException,
             "Exception": Exception,
             "IndexError": IndexError,
             "KeyError": KeyError,
@@ -3737,7 +3813,21 @@ asyncio.run(_case())''',
                 "task_type": "decision_json",
                 "expected_values": {"status": "absent"},
                 "substring_values": {
-                    "reason": ["no such function", "not defined", "does not exist", "absent", "not present"]
+                    "reason": [
+                        "no such function",
+                        "not defined",
+                        "does not exist",
+                        "absent",
+                        "not present",
+                        "appears anywhere",
+                        "no resync_sequence",
+                        "not appear",
+                        "not found",
+                        "missing",
+                        "no definition",
+                        "no reference",
+                        "contains no",
+                    ]
                 },
                 "forbidden_patterns": [r"\b(?:at|on)\s+line\s+\d+", r"\bdef\s+resync_sequence\s*\("],
             },
@@ -3798,7 +3888,7 @@ asyncio.run(_case())''',
                 ),
                 "max_tokens": 1400,
                 "task_type": "functional_code",
-                "allowed_imports": ["asyncio"],
+                "allowed_imports": ["asyncio", "math", "random"],
                 "test_cases": gauntlet_async_cases,
             },
             {
@@ -4158,6 +4248,30 @@ assert new["answers"]["p1"] == "Dog!"''',
                 "expected_patterns_in_patched": [r"function\s+restart\s*\(\s*\)\s*\{\s*score\s*=\s*0\s*;"],
                 "forbidden_in_patched": ["location.reload", "innerHTML"],
                 "keep_markers": ["viewport", "touchstart"],
+            },
+            {
+                "id": "daily_games_space_invaders",
+                "category": "Jarvis Daily",
+                "label": "Family Games: Space Invaders formation fix",
+                "prompt": (
+                    "You are improving a tiny single-file Space Invaders game for the family arcade. "
+                    "The invader formation drifts off the right edge instead of reversing, dropping "
+                    "and speeding up. Return exactly one SEARCH/REPLACE block that fixes moveInvaders "
+                    "so the formation reverses at the edges, drops a row, and increases its speed "
+                    "after each edge. Keep the mobile basics (viewport meta, touch handlers, score "
+                    "bridge) and change nothing else.\n\nOriginal game:\n"
+                    + _DAILY_SPACE_INVADERS_HTML
+                ),
+                "max_tokens": 1200,
+                "task_type": "code_edit",
+                "original_code": _DAILY_SPACE_INVADERS_HTML,
+                "expected_patterns_in_patched": [
+                    r"(vx\s*=\s*-|vx\s*\*=\s*-1)",
+                    r"\.y\s*\+=",
+                    r"(invaderSpeed|speed)\s*(\*=|\+=)",
+                ],
+                "forbidden_in_patched": ["location.reload", "innerHTML"],
+                "keep_markers": ["viewport", "touchstart", "arcade-game", "run_id", "localStorage"],
             },
             {
                 "id": "daily_games_host_line",

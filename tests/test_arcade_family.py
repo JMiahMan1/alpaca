@@ -311,11 +311,49 @@ def test_mobile_benchmark_grader_requires_the_contract_and_the_game():
     assert not bench._verify_functional_response({"id": "mobile_one_tap_flyer"}, GOOD_MOBILE)
 
 
+def test_space_invaders_benchmark_needs_the_full_campaign():
+    bench = LLMModelBenchmark.__new__(LLMModelBenchmark)
+    game = GOOD_MOBILE.replace(
+        "// bubble pop burst spiky combo",
+        "// invader alien enemy ship cannon player bullet laser shoot score reverse bounce edge "
+        "drop descend speed faster level boss power-up secret weapon final "
+        "// the final boss combines every skill learned in the previous levels",
+    )
+    assert bench._verify_functional_response({"id": "mobile_space_invaders"}, game)
+    assert not bench._verify_functional_response(
+        {"id": "mobile_space_invaders"}, game.replace("boss", "baddie").replace("secret", "hidden")
+    )
+    assert not bench._verify_functional_response(
+        {"id": "mobile_space_invaders"}, game.replace("visibilitychange", "focus")
+    )
+
+
+def test_property_trade_benchmark_needs_the_complete_game():
+    bench = LLMModelBenchmark.__new__(LLMModelBenchmark)
+    game = GOOD_MOBILE.replace(
+        "// bubble pop burst spiky combo",
+        "// property properties rent buy purchase dice roll turn player cash money balance "
+        "board tile square trade jail win winner bankrupt",
+    )
+    assert bench._verify_functional_response({"id": "mobile_property_trade"}, game)
+    assert not bench._verify_functional_response(
+        {"id": "mobile_property_trade"}, game.replace("rent", "fee")
+    )
+    assert not bench._verify_functional_response(
+        {"id": "mobile_property_trade"}, game.replace("trade", "swap")
+    )
+    assert not bench._verify_functional_response(
+        {"id": "mobile_property_trade"}, game.replace("visibilitychange", "focus")
+    )
+
+
 def test_mobile_benchmarks_are_registered_ui_html_tests():
     with open("benchmark_tests.json", encoding="utf-8") as f:
         tests = json.load(f)["mobilegames"]
     assert {t["id"] for t in tests} == {
         "mobile_one_tap_flyer",
+        "mobile_space_invaders",
+        "mobile_property_trade",
         "mobile_swipe_match3",
         "mobile_memory_pairs",
         "mobile_drag_catcher",

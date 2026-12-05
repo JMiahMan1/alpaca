@@ -7,6 +7,15 @@ from web.app import active_run, active_run_lock, app
 from web.model_tracker import ModelTracker
 
 
+@pytest.fixture(autouse=True)
+def _inprocess_runner(monkeypatch):
+    """Keep this module's route tests on the legacy in-process path.
+
+    External-runner enqueueing is covered in tests/test_benchmark_runner.py.
+    """
+    monkeypatch.setenv("BENCHMARK_RUNNER_MODE", "thread")
+
+
 @pytest.fixture
 def client():
     app.config["TESTING"] = True
@@ -25,6 +34,8 @@ def client():
             active_run["test_results"] = []
             active_run["start_time"] = None
             active_run["saved_as"] = None
+            active_run["run_id"] = None
+            active_run["error"] = None
         yield client
 
 
@@ -2376,6 +2387,99 @@ def test_get_tests_includes_multistep_workflows(client, tmp_path):
     assert g["models_failed_count"] == 0
     assert g["last_run"] == "2026-08-25T01:43:47"
     assert g["is_out_of_date"] is False
+
+
+def _write_shared_llm_model_file(models_dir, model="shared-model"):
+    from web.app import shared_llm_benchmark
+
+    task = next(t for t in shared_llm_benchmark.get_all_tasks() if t.get("id") == "fast_path_light")
+    payload = {
+        "model": model,
+        "generated_at": "2026-08-25T01:43:47",
+        "results": [
+            {
+                "model": model,
+                "timestamp": "2026-08-25T01:43:47",
+                "tasks": [
+                    {
+                        "test_id": task["id"],
+                        "test_category": task.get("category", ""),
+                        "test_label": task.get("label", ""),
+                        "success": True,
+                        "latency": 2.5,
+                        "tokens_generated": 100,
+                        "prompt": task.get("prompt", ""),
+                        "response": "ok",
+                        "validation": {"is_complete": True},
+                        "error": None,
+                    }
+                ],
+            }
+        ],
+    }
+    (models_dir / f"shared_{model}.json").write_text(json.dumps(payload))
+
+
+def test_get_tests_includes_shared_llm_tasks_with_stats(client, tmp_path):
+    """The Test Browser lists SharedLLM suite tasks with their run stats."""
+    shared_models_dir = tmp_path / "shared_models"
+    shared_models_dir.mkdir()
+    _write_shared_llm_model_file(shared_models_dir)
+    with patch("web.app.shared_llm_benchmark.MODELS_DIR", shared_models_dir):
+        res = client.get("/api/tests")
+    assert res.status_code == 200
+    tests = json.loads(res.data.decode("utf-8"))["tests"]
+    assert sum(1 for x in tests if x["id"] == "fast_path_light") == 1
+    t = next(x for x in tests if x["id"] == "fast_path_light")
+    assert t["type"] == "shared_llm"
+    assert t["kind"] == "shared_llm"
+    assert t["models_tested"] == ["shared-model"]
+    assert t["models_passed"] == ["shared-model"]
+    assert t["models_passed_count"] == 1
+    assert t["models_failed_count"] == 0
+    assert t["models_scores"]["shared-model"] == 100.0
+    assert t["models_lint"]["shared-model"] is True
+    assert t["models_breakdown"]["shared-model"]["score"] == 100.0
+    assert t["models_breakdown"]["shared-model"]["functional_pass"] is True
+    assert t["models_latency"]["shared-model"] == 2.5
+    assert t["models_tokens"]["shared-model"] == 100
+    assert t["models_speed"]["shared-model"] == 40.0
+    assert t["last_run"] == "2026-08-25T01:43:47"
+    assert t["is_out_of_date"] is False
+
+
+def test_get_tests_shared_llm_id_collision_keeps_file_test(client, tmp_path):
+    """A SharedLLM task must never shadow a file-based test with the same id."""
+    shared_models_dir = tmp_path / "shared_models"
+    shared_models_dir.mkdir()
+    fake_tasks = [
+        {
+            "id": "debug_fix",
+            "category": "Hard Coding & Reasoning",
+            "label": "Collision",
+            "prompt": "x",
+            "task_type": "functional_code",
+        },
+        {
+            "id": "shared_only_task",
+            "category": "Hard Coding & Reasoning",
+            "label": "Shared Only",
+            "prompt": "y",
+            "task_type": "functional_code",
+        },
+    ]
+    with patch("web.app.shared_llm_benchmark.MODELS_DIR", shared_models_dir), patch(
+        "web.shared_llm_benchmark.SharedLLMModelBenchmark.get_all_tasks",
+        return_value=fake_tasks,
+    ):
+        res = client.get("/api/tests")
+    assert res.status_code == 200
+    tests = json.loads(res.data.decode("utf-8"))["tests"]
+    by_id = {t["id"]: t for t in tests}
+    assert by_id["debug_fix"]["type"] != "shared_llm"
+    assert by_id["shared_only_task"]["type"] == "shared_llm"
+    assert sum(1 for t in tests if t["id"] == "shared_only_task") == 1
+    assert sum(1 for t in tests if t["id"] == "debug_fix") >= 1
 
 
 def test_multistep_success_normalization():

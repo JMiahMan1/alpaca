@@ -56,6 +56,7 @@ from sandbox_exec import (
     ui_status,
 )
 from web import whats_new
+from web.benchmark_jobs import BenchmarkRunStore
 from web.model_tracker import model_tracker
 from web.shared_llm_benchmark import SharedLLMModelBenchmark
 
@@ -139,6 +140,7 @@ def gzip_request_monitor(response):
 benchmark = LLMModelBenchmark()
 shared_llm_benchmark = SharedLLMModelBenchmark()
 multistep_benchmark = MultiStepBenchmark()
+benchmark_runs = BenchmarkRunStore()
 
 puller_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "alpaca-puller.py")
 PROXY_URL = os.environ.get("PROXY_URL", "http://host.docker.internal:11434")
@@ -466,11 +468,120 @@ active_run: dict[str, Any] = {
     "test_results": [],
     "start_time": None,
     "saved_as": None,
+    "run_id": None,
+    "error": None,
 }
 
 active_run_lock = threading.Lock()
 cancel_event = None
 benchmark_thread = None
+
+# Enqueue/cancel serialisation for the out-of-process runner.  The worker owns
+# execution; this lock only prevents two HTTP requests from enqueueing at once.
+_benchmark_enqueue_lock = threading.Lock()
+_benchmark_bridge_lock = threading.Lock()
+_benchmark_bridge_started = False
+
+
+def _use_external_runner() -> bool:
+    """Whether benchmark execution belongs to the separate runner container.
+
+    ``BENCHMARK_RUNNER_MODE=thread`` is the rollback path; the default is the
+    external worker so a web restart can never abort a run.
+    """
+    value = os.getenv("BENCHMARK_RUNNER_MODE", "external").strip().lower()
+    return value not in ("0", "false", "no", "thread", "inprocess", "in-process")
+
+
+def _external_run_active() -> bool:
+    return _use_external_runner() and benchmark_runs.has_pending_or_running()
+
+
+def _kill_benchmark_runner_container() -> bool:
+    """Force-kill the worker container; Docker restarts it for the next job."""
+    try:
+        client = docker.from_env()
+        container = client.containers.get(
+            os.getenv("BENCHMARK_RUNNER_CONTAINER", "benchmark-runner")
+        )
+        container.kill()
+        return True
+    except Exception as exc:
+        print(f"[benchmark] could not kill benchmark-runner container: {exc}")
+        return False
+
+
+def _hydrate_external_run() -> None:
+    """Load durable runner status into ``active_run`` after a web restart."""
+    if not _use_external_runner():
+        return
+    ext = benchmark_runs.read_active()
+    if not ext:
+        return
+    with active_run_lock:
+        # Never clobber a live legacy in-process run.
+        if active_run.get("status") == "running" and not active_run.get("run_id"):
+            return
+        benchmark_runs.hydrate_active_run(active_run)
+
+
+def start_benchmark_event_bridge() -> None:
+    """Tail the runner's event log and feed the existing SocketIO callback."""
+    global _benchmark_bridge_started
+    if not _use_external_runner():
+        return
+    with _benchmark_bridge_lock:
+        if _benchmark_bridge_started:
+            return
+        _benchmark_bridge_started = True
+    threading.Thread(
+        target=_benchmark_event_bridge,
+        name="benchmark-event-bridge",
+        daemon=True,
+    ).start()
+
+
+def _benchmark_event_bridge() -> None:
+    """Relay runner events into the same progress callback used in-process.
+
+    A freshly enqueued run is read from offset 0 so the UI receives
+    ``benchmark_start``.  When attaching to a run already in progress (e.g. the
+    web process restarted), the log is read from its current end and
+    ``active_run`` is hydrated from ``active.json`` instead.
+    """
+    current_run_id: str | None = None
+    current_callback = None
+    offset = 0
+    while True:
+        try:
+            ext = benchmark_runs.read_active()
+            run_id = str(ext.get("run_id")) if ext and ext.get("run_id") else None
+            if ext and run_id:
+                if run_id != current_run_id:
+                    current_run_id = run_id
+                    current_callback = get_progress_callback(ext.get("type") or "shared_llm")
+                    event_path = benchmark_runs.events_dir / f"{run_id}.jsonl"
+                    if int(ext.get("tests_completed") or 0) == 0 and ext.get("status") == "running":
+                        offset = 0
+                    else:
+                        offset = event_path.stat().st_size if event_path.exists() else 0
+                    _hydrate_external_run()
+                events, offset = benchmark_runs.read_events(run_id, offset)
+                for record in events:
+                    event = record.get("event")
+                    data = record.get("data") or {}
+                    if event and current_callback:
+                        try:
+                            current_callback(event, data)
+                        except Exception as exc:
+                            print(f"[benchmark-bridge] callback {event} failed: {exc}")
+            else:
+                current_run_id = None
+                current_callback = None
+                offset = 0
+        except Exception as exc:
+            print(f"[benchmark-bridge] {exc}")
+        time.sleep(1.0)
 
 # Per-run scratch that is only meaningful while the run is still going. Both grow
 # one entry per model / per test, and every result record carries the model's
@@ -913,6 +1024,7 @@ def ui_launcher_page(container_id: str):
 @app.route("/api/status")
 def get_status():
     """Return the current active benchmark status"""
+    _hydrate_external_run()
     with active_run_lock:
         return jsonify(dict(active_run))
 
@@ -1301,6 +1413,179 @@ def _get_multistep_stats() -> dict[str, dict]:
     return stats
 
 
+def _get_shared_llm_stats(current_tasks: dict[str, dict] | None = None) -> dict[str, dict]:
+    """Aggregate per-task run stats from SharedLLM per-model result files.
+
+    SharedLLM tasks live in code, not ``benchmark_tests.json``, so the Test
+    Browser needs this scan to show the same tested/passed/latency badges as
+    file-based tests. Returns the same stat shape as
+    :func:`_get_test_benchmark_stats`.
+    """
+    stats: dict[str, dict] = {}
+    try:
+        models_dir = shared_llm_benchmark.MODELS_DIR
+    except Exception:
+        return stats
+    if not models_dir.exists():
+        return stats
+    if current_tasks is None:
+        try:
+            current_tasks = {
+                t["id"]: t
+                for t in shared_llm_benchmark.get_all_tasks()
+                if isinstance(t, dict) and t.get("id")
+            }
+        except Exception:
+            current_tasks = {}
+
+    for fp in sorted(models_dir.glob("shared_*.json")):
+        try:
+            with open(fp, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        for run in data.get("results") or []:
+            if not isinstance(run, dict):
+                continue
+            run_time = run.get("timestamp") or data.get("generated_at")
+            model_name = run.get("model") or data.get("model") or fp.stem.replace("shared_", "")
+            for t in run.get("tasks") or []:
+                if not isinstance(t, dict):
+                    continue
+                tid = t.get("test_id") or t.get("id")
+                if not tid:
+                    continue
+                if tid not in stats:
+                    stats[tid] = {
+                        "models_tested": [],
+                        "models_passed": [],
+                        "models_failed": [],
+                        "models_tested_count": 0,
+                        "models_passed_count": 0,
+                        "models_failed_count": 0,
+                        "is_out_of_date": False,
+                        "out_of_date_count": 0,
+                        "out_of_date_models": [],
+                        "last_run": None,
+                        "models_scores": {},
+                        "models_lint": {},
+                        "models_breakdown": {},
+                        "models_last_run": {},
+                        "models_run_count": {},
+                        "models_fail_count": {},
+                        "models_latency": {},
+                        "models_tokens": {},
+                        "models_speed": {},
+                    }
+                st = stats[tid]
+                passed = _multistep_success(t.get("success"))
+                score = 100.0 if passed else 0.0
+                if model_name not in st["models_tested"]:
+                    st["models_tested"].append(model_name)
+                    st["models_tested_count"] += 1
+                if passed:
+                    if model_name not in st["models_passed"]:
+                        st["models_passed"].append(model_name)
+                        st["models_passed_count"] += 1
+                    if model_name in st["models_failed"]:
+                        st["models_failed"].remove(model_name)
+                        st["models_failed_count"] -= 1
+                elif model_name not in st["models_passed"] and model_name not in st["models_failed"]:
+                    st["models_failed"].append(model_name)
+                    st["models_failed_count"] += 1
+                try:
+                    prev_score = float(st["models_scores"].get(model_name, 0.0))
+                except (TypeError, ValueError):
+                    prev_score = 0.0
+                st["models_scores"][model_name] = max(prev_score, score)
+                st["models_lint"][model_name] = passed
+
+                validation = t.get("validation") if isinstance(t.get("validation"), dict) else {}
+                error = t.get("error") or validation.get("error") or ""
+                if not error and isinstance(validation.get("failed_cases"), list):
+                    failed_cases = validation["failed_cases"]
+                    if failed_cases:
+                        error = "failed: " + ", ".join(str(x) for x in failed_cases[:4])
+                st["models_breakdown"][model_name] = {
+                    "score": score,
+                    "functional_pass": passed,
+                    "code_ran": passed,
+                    "code_score": score,
+                    "lint_passed": passed,
+                    "code_quality": None,
+                    "code_quality_notes": [],
+                    "code_quality_lang": None,
+                    "watermark": None,
+                    "watermark_flags": [],
+                    "rubric": None,
+                    "error": error,
+                    "last_run": run_time,
+                }
+
+                if run_time and (not st["last_run"] or run_time > st["last_run"]):
+                    st["last_run"] = run_time
+                if run_time:
+                    prev_run = st["models_last_run"].get(model_name)
+                    if not prev_run or run_time > prev_run:
+                        st["models_last_run"][model_name] = run_time
+                st["models_run_count"][model_name] = st["models_run_count"].get(model_name, 0) + 1
+                if not passed:
+                    st["models_fail_count"][model_name] = st["models_fail_count"].get(model_name, 0) + 1
+                else:
+                    st["models_fail_count"].setdefault(model_name, 0)
+
+                try:
+                    latency = float(t.get("latency") or 0.0)
+                except (TypeError, ValueError):
+                    latency = 0.0
+                st["models_latency"][model_name] = latency
+                try:
+                    tokens = int(t.get("tokens_generated") or 0)
+                except (TypeError, ValueError):
+                    tokens = 0
+                st["models_tokens"][model_name] = tokens
+                st["models_speed"][model_name] = round(tokens / latency, 2) if latency else 0.0
+
+                cur_test = current_tasks.get(tid)
+                if cur_test:
+                    rec_prompt = (t.get("prompt") or "").strip()
+                    cur_prompt = (cur_test.get("prompt") or "").strip()
+                    if rec_prompt and cur_prompt and not (
+                        rec_prompt.startswith(cur_prompt) or rec_prompt == cur_prompt
+                    ):
+                        st["is_out_of_date"] = True
+                        if model_name not in st["out_of_date_models"]:
+                            st["out_of_date_models"].append(model_name)
+                            st["out_of_date_count"] = len(st["out_of_date_models"])
+    return stats
+
+
+def _test_browser_stats(st: dict) -> dict:
+    """Common Test Browser stat fields shared by file and code-registered tests."""
+    return {
+        "models_tested_count": st.get("models_tested_count", 0),
+        "models_passed_count": st.get("models_passed_count", 0),
+        "models_failed_count": st.get("models_failed_count", 0),
+        "models_tested": st.get("models_tested", []),
+        "models_passed": st.get("models_passed", []),
+        "models_scores": st.get("models_scores", {}),
+        "models_lint": st.get("models_lint", {}),
+        "models_breakdown": st.get("models_breakdown", {}),
+        "models_last_run": st.get("models_last_run", {}),
+        "models_run_count": st.get("models_run_count", {}),
+        "models_fail_count": st.get("models_fail_count", {}),
+        "models_latency": st.get("models_latency", {}),
+        "models_tokens": st.get("models_tokens", {}),
+        "models_speed": st.get("models_speed", {}),
+        "is_out_of_date": st.get("is_out_of_date", False),
+        "out_of_date_count": st.get("out_of_date_count", 0),
+        "out_of_date_models": st.get("out_of_date_models", []),
+        "last_run": st.get("last_run"),
+    }
+
+
 def _outdated_test_ids(models: list[str]) -> list[str]:
     """Return the test IDs whose definitions have changed for any of the given
     models. Used by ``outdated_only`` runs so a model can redo just the
@@ -1332,6 +1617,21 @@ def get_tests():
         # tests. File-based stats win on the (unexpected) id collision.
         for _ms_tid, _ms_st in _get_multistep_stats().items():
             run_stats.setdefault(_ms_tid, _ms_st)
+
+        # SharedLLM tasks are registered in code, not benchmark_tests.json.
+        # Fetch them once so stats currency and the card list agree, and let
+        # file-based/multistep stats win on an (unexpected) id collision.
+        try:
+            _shared_tasks = shared_llm_benchmark.get_all_tasks()
+        except Exception:
+            _shared_tasks = []
+        _shared_by_id = {
+            t["id"]: t
+            for t in _shared_tasks
+            if isinstance(t, dict) and t.get("id")
+        }
+        for _sl_tid, _sl_st in _get_shared_llm_stats(_shared_by_id).items():
+            run_stats.setdefault(_sl_tid, _sl_st)
 
         for cat, t in _iter_all_tests():
             tid = t["id"]
@@ -1449,6 +1749,32 @@ def get_tests():
                     "last_run": st.get("last_run"),
                 }
             )
+
+        # SharedLLM suite tasks are registered in code, not benchmark_tests.json.
+        # Add them last and skip collisions so a file-based test always wins.
+        _seen_ids = {t["id"] for t in all_tests}
+        for _task in _shared_tasks:
+            if not isinstance(_task, dict) or not _task.get("id"):
+                continue
+            _tid = _task["id"]
+            if _tid in _seen_ids:
+                continue
+            _seen_ids.add(_tid)
+            _st = run_stats.get(_tid, {})
+            all_tests.append(
+                {
+                    "id": _tid,
+                    "category": _task.get("category", "shared_llm"),
+                    "label": _task.get("label", _tid),
+                    "type": "shared_llm",
+                    "kind": "shared_llm",
+                    "prompt": _task.get("prompt", ""),
+                    "expected": _task.get("expected", ""),
+                    "attachments": _test_attachment_meta(_task),
+                    "test_hash": _compute_test_hash(_task),
+                    **_test_browser_stats(_st),
+                }
+            )
         return jsonify({"tests": all_tests})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -1485,6 +1811,17 @@ def _find_test(test_id):
                     "kind": "multistep",
                     "prompt": (w.get("description") or "").strip(),
                 }
+                return entry["category"], entry
+    except Exception:
+        pass
+    # SharedLLM tasks are registered in code, not benchmark_tests.json.
+    try:
+        for t in shared_llm_benchmark.get_all_tasks():
+            if isinstance(t, dict) and t.get("id") == test_id:
+                entry = dict(t)
+                entry["type"] = "shared_llm"
+                entry["kind"] = "shared_llm"
+                entry.setdefault("category", "shared_llm")
                 return entry["category"], entry
     except Exception:
         pass
@@ -1621,6 +1958,10 @@ def get_test_responses(test_id):
         if not test:
             return jsonify({"error": "test not found"}), 404
         out = []
+        # SharedLLM tasks are prompt/validation benchmarks; they have no
+        # generated artifact to replay in the Test Browser.
+        if (test.get("type") or "") == "shared_llm":
+            return jsonify({"test_id": test_id, "responses": []})
         # Multi-step tasks store the game HTML in task records, not in
         # general_* files - scan the multistep per-model results instead.
         if (test.get("type") or "") == "multistep":
@@ -4440,7 +4781,7 @@ def start_benchmark():
     """Start standard benchmarking process"""
     global cancel_event, benchmark_thread, active_run
     with active_run_lock:
-        if active_run["status"] == "running":
+        if active_run["status"] == "running" or _external_run_active():
             return jsonify({"error": "Benchmark is already running"}), 409
 
     data = request.get_json() or {}
@@ -4481,6 +4822,52 @@ def start_benchmark():
                 "error": "No benchmarks matched the combination of selected groups and target tests.",
             }
         ), 400
+
+    if _use_external_runner():
+        with _benchmark_enqueue_lock:
+            if _external_run_active() or active_run["status"] == "running":
+                return jsonify({"error": "Benchmark is already running"}), 409
+            job = benchmark_runs.enqueue(
+                "general",
+                {
+                    "models": models,
+                    "use_proxy": use_proxy,
+                    "test_ids": test_ids,
+                    "resume": resume,
+                    "groups": groups,
+                    "tiers": tiers,
+                },
+            )
+            with active_run_lock:
+                active_run.update(
+                    {
+                        "status": "running",
+                        "type": "general",
+                        "run_id": job["run_id"],
+                        "models": models,
+                        "use_proxy": use_proxy,
+                        "tests_completed": 0,
+                        "total_tests": 0,
+                        "current_model": None,
+                        "current_test": None,
+                        "current_category": None,
+                        "results": [],
+                        "test_results": [],
+                        "start_time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "saved_as": None,
+                        "error": None,
+                        "groups": requested_groups,
+                        "tiers": tiers,
+                    }
+                )
+                snapshot = dict(active_run)
+            return jsonify(
+                {
+                    "status": "Benchmark queued",
+                    "run_id": job["run_id"],
+                    "active_run": snapshot,
+                }
+            )
 
     with active_run_lock:
         cancel_event = threading.Event()
@@ -5008,7 +5395,7 @@ def start_shared_llm_benchmark():
     """Start SharedLLM task validation benchmarking process"""
     global cancel_event, benchmark_thread, active_run
     with active_run_lock:
-        if active_run["status"] == "running":
+        if active_run["status"] == "running" or _external_run_active():
             return jsonify({"error": "Benchmark is already running"}), 409
 
     data = request.get_json() or {}
@@ -5020,6 +5407,49 @@ def start_shared_llm_benchmark():
 
     if not models:
         return jsonify({"error": "No models specified"}), 400
+
+    if _use_external_runner():
+        with _benchmark_enqueue_lock:
+            if _external_run_active() or active_run["status"] == "running":
+                return jsonify({"error": "Benchmark is already running"}), 409
+            job = benchmark_runs.enqueue(
+                "shared_llm",
+                {
+                    "models": models,
+                    "use_proxy": use_proxy,
+                    "test_ids": test_ids,
+                    "custom_keys": custom_keys,
+                    "repeats": repeats,
+                },
+            )
+            with active_run_lock:
+                active_run.update(
+                    {
+                        "status": "running",
+                        "type": "shared_llm",
+                        "run_id": job["run_id"],
+                        "models": models,
+                        "use_proxy": use_proxy,
+                        "tests_completed": 0,
+                        "total_tests": 0,
+                        "current_model": None,
+                        "current_test": None,
+                        "current_category": None,
+                        "results": [],
+                        "test_results": [],
+                        "start_time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "saved_as": None,
+                        "error": None,
+                    }
+                )
+                snapshot = dict(active_run)
+            return jsonify(
+                {
+                    "status": "SharedLLM Benchmark queued",
+                    "run_id": job["run_id"],
+                    "active_run": snapshot,
+                }
+            )
 
     with active_run_lock:
         cancel_event = threading.Event()
@@ -5134,7 +5564,7 @@ def start_multistep_benchmark():
     """Start a multi-step agentic benchmark run (long multi-turn workflows)"""
     global cancel_event, benchmark_thread, active_run
     with active_run_lock:
-        if active_run["status"] == "running":
+        if active_run["status"] == "running" or _external_run_active():
             return jsonify({"error": "Benchmark is already running"}), 409
 
     data = request.get_json() or {}
@@ -5145,6 +5575,48 @@ def start_multistep_benchmark():
 
     if not models:
         return jsonify({"error": "No models specified"}), 400
+
+    if _use_external_runner():
+        with _benchmark_enqueue_lock:
+            if _external_run_active() or active_run["status"] == "running":
+                return jsonify({"error": "Benchmark is already running"}), 409
+            job = benchmark_runs.enqueue(
+                "multistep",
+                {
+                    "models": models,
+                    "use_proxy": use_proxy,
+                    "workflow_ids": workflow_ids,
+                    "custom_keys": custom_keys,
+                },
+            )
+            with active_run_lock:
+                active_run.update(
+                    {
+                        "status": "running",
+                        "type": "multistep",
+                        "run_id": job["run_id"],
+                        "models": models,
+                        "use_proxy": use_proxy,
+                        "tests_completed": 0,
+                        "total_tests": 0,
+                        "current_model": None,
+                        "current_test": None,
+                        "current_category": None,
+                        "results": [],
+                        "test_results": [],
+                        "start_time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "saved_as": None,
+                        "error": None,
+                    }
+                )
+                snapshot = dict(active_run)
+            return jsonify(
+                {
+                    "status": "MultiStep Benchmark queued",
+                    "run_id": job["run_id"],
+                    "active_run": snapshot,
+                }
+            )
 
     with active_run_lock:
         cancel_event = threading.Event()
@@ -5170,10 +5642,81 @@ def start_multistep_benchmark():
     return jsonify({"status": "MultiStep Benchmark started", "active_run": dict(active_run)})
 
 
+@app.route("/api/benchmark/kill", methods=["POST"])
+def kill_benchmark():
+    """Force-kill the out-of-process benchmark worker and finalize the job.
+
+    The normal Cancel Run button is cooperative: the benchmark checks a cancel
+    event between tests/models.  This endpoint is the escape hatch for a stuck
+    or runaway run: it kills the worker container (Docker restarts it) and marks
+    the job as killed.  The marker file also lets the worker exit itself if the
+    Docker kill is unavailable.
+    """
+    if not _use_external_runner():
+        return jsonify({"error": "Force kill requires the external benchmark runner"}), 400
+    with _benchmark_enqueue_lock:
+        ext = benchmark_runs.read_active() or {}
+        run_id = str(ext.get("run_id") or "")
+        status = str(ext.get("status") or "")
+        if not run_id:
+            pending = benchmark_runs.pending_jobs()
+            if pending:
+                try:
+                    job = json.loads(pending[0].read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    job = {}
+                run_id = str(job.get("run_id") or pending[0].stem)
+                status = "queued"
+        if not run_id or status not in ("running", "queued"):
+            return jsonify({"error": "No active benchmark is running"}), 400
+        benchmark_runs.request_kill(run_id)
+        container_killed = False
+        if status == "running":
+            container_killed = _kill_benchmark_runner_container()
+        benchmark_runs.finalize_killed(run_id, "Killed by user")
+        with active_run_lock:
+            active_run.update(
+                {
+                    "status": "killed",
+                    "error": "Killed by user",
+                    "current_model": None,
+                    "current_test": None,
+                    "current_category": None,
+                }
+            )
+        socketio.emit("benchmark_cancelled", {"message": "Benchmark killed by user"})
+        return jsonify(
+            {
+                "status": "killed",
+                "run_id": run_id,
+                "container_killed": container_killed,
+            }
+        )
+
+
 @app.route("/api/cancel", methods=["POST"])
 def cancel_benchmark():
     """Cancel currently running benchmark"""
     global cancel_event, active_run
+    if _use_external_runner():
+        with _benchmark_enqueue_lock:
+            ext = benchmark_runs.read_active() or {}
+            run_id = str(ext.get("run_id") or "")
+            cancelled = False
+            if run_id and ext.get("status") in ("running", "queued"):
+                benchmark_runs.request_cancel(run_id)
+                cancelled = True
+            if benchmark_runs.cancel_pending():
+                cancelled = True
+            if cancelled:
+                with active_run_lock:
+                    active_run["status"] = "cancelled"
+                    active_run["current_model"] = None
+                    active_run["current_test"] = None
+                    active_run["current_category"] = None
+                socketio.emit("benchmark_cancelled", {"message": "Cancellation requested by user"})
+                return jsonify({"status": "Cancellation requested"})
+
     with active_run_lock:
         if active_run["status"] != "running" or cancel_event is None:
             return jsonify({"error": "No active benchmark is running"}), 400
@@ -8502,6 +9045,7 @@ def cancel_pull(model_id):
 @socketio.on("connect")
 def handle_connect():
     print("Client connected")
+    _hydrate_external_run()
     with active_run_lock:
         socketio.emit("sync_status", dict(active_run))
 
@@ -8704,7 +9248,10 @@ def handle_disconnect():
 
 
 if __name__ == "__main__":
+    # In external-runner mode the benchmark lives in its own container, so the
+    # web process can be restarted freely.  The bridge only tails its event log.
+    start_benchmark_event_bridge()
     # debug/use_reloader MUST stay off: the reloader restarts the process whenever a
-    # watched .py file changes, which would kill the in-process benchmark thread mid-run.
-    # Long-running benchmarks are protected by per-model incremental saves + resume instead.
+    # watched .py file changes, which would kill any legacy in-process benchmark thread
+    # mid-run.  Long-running benchmarks are protected by per-model incremental saves.
     socketio.run(app, host="0.0.0.0", port=5000, debug=False, use_reloader=False, allow_unsafe_werkzeug=True)

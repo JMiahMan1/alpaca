@@ -61,9 +61,14 @@ services:
       - ./.slots-cache:/slots-cache
       - ./llama-server-flags.py:/scripts/llama-server-flags.py:ro
       - ./llama-server-entrypoint.sh:/scripts/llama-server-entrypoint.sh:ro
+      - /opt/nvidia-580.196.07:/opt/nvidia-580.196.07
     environment:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
       CUDA_DEVICE_ORDER: PCI_BUS_ID
+      # Use the host nvdriver-matched 580.196.07 userspace (libcuda/libnvidia-ml
+      # from /opt/nvidia-580.196.07/lib64) instead of the container image's
+      # CUDA 12.8 libcuda, which cannot init against the 580.196.07 kernel.
+      LD_LIBRARY_PATH: /opt/nvidia-580.196.07/lib64:/usr/local/nvidia/lib64:/usr/local/nvidia/lib:/usr/local/cuda/lib64
       # Reasoning defaults for every model on this engine. These are NOT command
       # line flags any more: the puller writes them into the [*] defaults of
       # models.ini, so a model's own reasoning-budget / reasoning-format in its
@@ -123,8 +128,10 @@ services:
       # separate from the main server's ./.slots-cache: saved slot files must
       # never be shared between the two engines.
       - ./.slots-cache-prism:/slots-cache
+      - /opt/nvidia-580.196.07:/opt/nvidia-580.196.07
     environment:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
+      LD_LIBRARY_PATH: /opt/nvidia-580.196.07/lib64:/prism
       CUDA_DEVICE_ORDER: PCI_BUS_ID
       GGML_CUDA_DISABLE_GRAPHS: "1"
       # Unified (managed) memory lets the fork overcommit the 8 GB card on Linux, the way the Windows driver spills to shared memory: Bonsai PTQ1_0 runs 64K q8_0 KV this way (full speed until the context fills past ~56K, then slower).
@@ -198,8 +205,10 @@ services:
       # Keep this engine's checkpoints in their own directory so a vision
       # save can never restore into a GPU engine's slot.
       - ./.slots-cache-vision:/slots-cache
+      - /opt/nvidia-580.196.07:/opt/nvidia-580.196.07
     environment:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
+      LD_LIBRARY_PATH: /opt/nvidia-580.196.07/lib64:/usr/local/nvidia/lib64:/usr/local/nvidia/lib:/usr/local/cuda/lib64
       VISION_GPU_MODE: "${VISION_GPU_MODE:-auto}"
       LLAMA_REASONING_BUDGET: "${LLAMA_REASONING_BUDGET:?set LLAMA_REASONING_BUDGET in .env via the Settings UI}"
       LLAMA_REASONING_FORMAT: "${LLAMA_REASONING_FORMAT:?set LLAMA_REASONING_FORMAT in .env via the Settings UI}"
@@ -406,6 +415,65 @@ services:
       alpaca-proxy:
         condition: service_started
       llama-server:
+        condition: service_started
+
+  benchmark-runner:
+    # Out-of-process benchmark worker.  It owns the job queue under
+    # ./data/benchmark_runs, so restarting/recreating alpaca-web cannot kill a
+    # running benchmark.  It shares the web image but runs as the alpaca uid
+    # directly (no entrypoint chown) and needs the Docker socket only for the
+    # general suite's UI sandboxes.
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    container_name: benchmark-runner
+    restart: unless-stopped
+    user: "1000:1000"
+    entrypoint: []
+    command: ["python", "web/benchmark_runner.py"]
+    mem_limit: 8g
+    group_add:
+      - "${DOCKER_GID}"
+    volumes:
+      - ./data:/app/data
+      - ./web:/app/web:ro
+      - ./llm_benchmark_suite.py:/app/llm_benchmark_suite.py:ro
+      - ./manuscript_rubric.py:/app/manuscript_rubric.py:ro
+      - ./benchmark_tests.json:/app/benchmark_tests.json:ro
+      - ./online_providers.py:/app/online_providers.py:ro
+      - ./imageops.py:/app/imageops.py:ro
+      - ./imageanim.py:/app/imageanim.py:ro
+      - ./sandbox_exec.py:/app/sandbox_exec.py:ro
+      - ./multistep_benchmark.py:/app/multistep_benchmark.py:ro
+      - ./context_awareness.py:/app/context_awareness.py:ro
+      - ./.alpaca-router:/router-models:ro
+      - ./.alpaca-router-prism:/router-models-prism:ro
+      - ./.alpaca-router-vision:/router-models-vision:ro
+      - /usr/share/ollama/.ollama/models:/models:ro
+      - "${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock"
+    env_file:
+      - ./.env
+    environment:
+      TZ: ${TZ:-UTC}
+      HOME: /home/alpaca
+      OLLAMA_SERVER_URLS: "http://llama-server:8080"
+      PROXY_SERVER_URLS: "http://host.docker.internal:11434"
+      AUDIO_SERVER_URL: "http://audio-server:8082"
+      ROUTER_MODELS_DIR: "/router-models"
+      MODELS_DIR: "/models"
+      MODELS_INI_PATH: "/router-models/models.ini"
+      PRISM_ROUTER_MODELS_DIR: "/router-models-prism"
+      VISION_ROUTER_MODELS_DIR: "/router-models-vision"
+      LLAMA_REASONING_BUDGET: "${LLAMA_REASONING_BUDGET:?set LLAMA_REASONING_BUDGET in .env via the Settings UI}"
+      LLAMA_REASONING_FORMAT: "${LLAMA_REASONING_FORMAT:?set LLAMA_REASONING_FORMAT in .env via the Settings UI}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      alpaca-proxy:
+        condition: service_started
+      llama-server:
+        condition: service_started
+      audio-server:
         condition: service_started
 
   alpaca-arcade:

@@ -2723,6 +2723,43 @@ class LLMModelBenchmark:
                 and any(x in cleaned for x in ["obstacle", "cloud", "kite", "collid", "hit"])
                 and self._has_mobile_contract(cleaned)
             )
+        elif test_id == "mobile_space_invaders":
+            # A five-level campaign: a marching formation that reverses, drops
+            # and accelerates; a player cannon; a boss on every level; power-ups;
+            # secret weapons earned from bosses; and a final boss. Plus the full
+            # phone contract (touch, pause, score bridge).
+            return (
+                any(x in cleaned for x in ["invader", "alien", "enemy", "enemies"])
+                and any(x in cleaned for x in ["ship", "cannon", "player"])
+                and any(x in cleaned for x in ["bullet", "laser", "shoot", "shot", "fire", "projectile"])
+                and any(x in cleaned for x in ["score", "points"])
+                and any(x in cleaned for x in ["reverse", "bounce", "edge", "direction", "dir", "turn"])
+                and any(x in cleaned for x in ["drop", "descend", "step down", "y +=", "y+="])
+                and any(x in cleaned for x in ["speed", "faster", "accelerat"])
+                and any(x in cleaned for x in ["level", "stage", "wave"])
+                and "boss" in cleaned
+                and any(x in cleaned for x in ["power-up", "powerup", "power up", "powerups"])
+                and "secret" in cleaned
+                and any(x in cleaned for x in ["weapon", "ability", "special", "skill"])
+                and any(x in cleaned for x in ["final", "last"])
+                and self._has_mobile_contract(cleaned)
+            )
+        elif test_id == "mobile_property_trade":
+            # A Monopoly-style family board game: a 20-tile property board,
+            # dice and turns, buying and rent, cash, trading, jail, and a
+            # winner/bankruptcy ending. Plus the full phone contract.
+            return (
+                any(x in cleaned for x in ["property", "properties", "estate"])
+                and bool(re.search(r"\brent\b", cleaned))
+                and any(x in cleaned for x in ["buy", "purchase"])
+                and bool(re.search(r"\b(dice|roll)\b", cleaned))
+                and bool(re.search(r"\bturn\b", cleaned))
+                and any(x in cleaned for x in ["cash", "money", "balance"])
+                and bool(re.search(r"\b(board|tile|square)\b", cleaned))
+                and "trade" in cleaned
+                and any(x in cleaned for x in ["jail", "bankrupt", "winner", "wins", "you win"])
+                and self._has_mobile_contract(cleaned)
+            )
         elif test_id == "mobile_swipe_match3":
             return (
                 any(x in cleaned for x in ["board", "grid"])

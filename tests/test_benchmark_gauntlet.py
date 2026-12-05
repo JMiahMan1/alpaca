@@ -384,3 +384,83 @@ def test_tool_chain_prompt_names_the_tool_and_its_arguments():
     for argument in ("action", "note_id", "text"):
         assert argument in prompt
 
+
+def test_functional_code_allows_future_annotations():
+    task = {"allowed_imports": [], "test_cases": [("future_annotations", "assert f(2) == 4")]}
+    code = "from __future__ import annotations\n\ndef f(x: int) -> int:\n    return x * 2\n"
+    result = BENCH.grade_functional_code(code, task)
+    assert result["safe_ast"] is True
+    assert result["is_complete"] is True
+
+
+def test_functional_code_allows_base_exception_handlers():
+    task = {"allowed_imports": [], "test_cases": [("base_exception_handler", "assert f() == 'caught'")]}
+    code = (
+        "def f():\n"
+        "    try:\n"
+        "        raise BaseException('boom')\n"
+        "    except BaseException:\n"
+        "        return 'caught'\n"
+    )
+    result = BENCH.grade_functional_code(code, task)
+    assert result["is_complete"] is True
+
+
+def test_structured_prose_word_count_ignores_markdown_table_markup():
+    task = {"min_words": 1, "max_words": 395, "require_table": True}
+    text = "word " * 390 + "\n| a | b |\n|---|---|\n| c | d |\n"
+    result = BENCH.grade_structured_prose(text, task)
+    assert result["word_count"] == 394
+    assert result["word_count_ok"] is True
+    assert result["is_complete"] is True
+
+
+def test_absent_symbol_reason_accepts_plain_absence_phrasing():
+    task = _task("gauntlet_code_absent_symbol")
+    answer = json.dumps(
+        {
+            "status": "absent",
+            "reason": (
+                "The file defines only the RelayClient dataclass with configure, describe, "
+                "and _padding_00–_padding_47 helpers; no resync_sequence appears anywhere."
+            ),
+        }
+    )
+    result = BENCH.grade_decision_json(answer, task)
+    assert result["is_complete"] is True
+
+
+def test_functional_code_allows_safe_async_helper_imports():
+    task = {
+        "allowed_imports": ["asyncio", "math", "random"],
+        "test_cases": [("imports", "assert f() == 1")],
+    }
+    code = (
+        "import asyncio\n"
+        "import math\n"
+        "import random\n"
+        "\n"
+        "def f():\n"
+        "    return 1\n"
+    )
+    result = BENCH.grade_functional_code(code, task)
+    assert result["safe_ast"] is True
+    assert result["is_complete"] is True
+
+
+def test_async_retry_task_allows_safe_helper_modules():
+    task = _task("gauntlet_async_retry_budget")
+    assert {"asyncio", "math", "random"} <= set(task.get("allowed_imports") or [])
+
+
+def test_absent_symbol_reason_accepts_no_definition_phrasing():
+    task = _task("gauntlet_code_absent_symbol")
+    answer = json.dumps(
+        {
+            "status": "absent",
+            "reason": "The file contains no definition or reference named resync_sequence.",
+        }
+    )
+    result = BENCH.grade_decision_json(answer, task)
+    assert result["is_complete"] is True
+

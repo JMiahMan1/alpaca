@@ -1410,6 +1410,7 @@ def test_shared_llm_v3_task_inventory():
         "daily_games_logic_checkers",
         "daily_games_room_reducer",
         "daily_games_html_fix",
+        "daily_games_space_invaders",
         "daily_games_host_line",
         "daily_sermon_outline",
         "daily_write_calendar",
@@ -1425,8 +1426,8 @@ def test_shared_llm_v3_task_inventory():
     assert len(hard_ids) == 5
     assert len(new_ids) == 4
     assert len(gauntlet_ids) == 12
-    assert len(daily_ids) == 15
-    assert len(tasks) == 98
+    assert len(daily_ids) == 16
+    assert len(tasks) == 99
     assert set(ids) == original_ids | v3_ids | hard_ids | new_ids | gauntlet_ids | daily_ids
 
     by_id = {t["id"]: t for t in tasks}
