@@ -5674,6 +5674,10 @@ def kill_benchmark():
         if status == "running":
             container_killed = _kill_benchmark_runner_container()
         benchmark_runs.finalize_killed(run_id, "Killed by user")
+        if status == "running" and not container_killed:
+            # finish() clears the markers; re-arm the fallback when Docker could
+            # not kill the worker so the worker still exits itself.
+            benchmark_runs.request_kill(run_id)
         with active_run_lock:
             active_run.update(
                 {

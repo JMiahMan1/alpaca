@@ -377,6 +377,28 @@ def test_kill_endpoint_force_finalizes_a_running_external_job(external_client, s
     assert store.kill_requested(run_id) is False
 
 
+def test_kill_endpoint_rearms_the_marker_when_docker_kill_fails(external_client, store, monkeypatch):
+    import web.app as web_app
+
+    monkeypatch.setattr(web_app, "_kill_benchmark_runner_container", lambda: False)
+    response = external_client.post(
+        "/api/run/shared_llm",
+        json={"models": ["m"], "use_proxy": True, "test_ids": ["t1"]},
+    )
+    assert response.status_code == 200
+    run_id = response.get_json()["run_id"]
+    claimed = store.claim_next()
+    assert claimed is not None
+    store.write_active({"run_id": run_id, "status": "running", "pid": 0})
+
+    killed = external_client.post("/api/benchmark/kill")
+    assert killed.status_code == 200
+    assert killed.get_json()["container_killed"] is False
+    assert store.kill_requested(run_id) is True
+    assert store.read_active()["status"] == "killed"
+    assert not store.running_jobs()
+
+
 def test_kill_endpoint_cancels_a_queued_job_without_killing_the_worker(external_client, store, monkeypatch):
     import web.app as web_app
 
