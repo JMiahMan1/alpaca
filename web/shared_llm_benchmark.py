@@ -2029,12 +2029,29 @@ class SharedLLMModelBenchmark:
         if isinstance(expected, int):
             return not isinstance(actual, bool) and isinstance(actual, int) and actual == expected
         if isinstance(expected, str):
-            allowed = {expected.strip().lower()}
-        elif isinstance(expected, (list, tuple, set)):
+            actual_str = str(actual).strip().lower()
+            if actual_str == expected.strip().lower():
+                return True
+            return SharedLLMModelBenchmark._percent_value_matches(actual_str, expected)
+        if isinstance(expected, (list, tuple, set)):
             allowed = {str(value).strip().lower() for value in expected}
         else:
             return actual == expected
         return str(actual).strip().lower() in allowed
+
+    @staticmethod
+    def _percent_value_matches(actual: str, expected: str) -> bool:
+        """Accept ``55%`` for a bare numeric expectation like ``55``."""
+        try:
+            expected_value = float(expected.strip())
+        except ValueError:
+            return False
+        if not actual.endswith("%"):
+            return False
+        try:
+            return float(actual[:-1].strip()) == expected_value
+        except ValueError:
+            return False
 
     def grade_decision_json(self, response_text: str, task: dict) -> dict:
         """Grade a multi-key deduction answer against exact expected values.

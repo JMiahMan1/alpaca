@@ -454,6 +454,17 @@ def test_chat_memory_tasks_supply_a_message_history_not_a_single_prompt():
     assert correction["messages"][2]["content"] == "Actually set it to 55 percent."
 
 
+def test_chat_memory_correction_accepts_a_percent_suffixed_answer():
+    task = _task("daily_chat_memory_correction")
+    assert BENCH.grade_decision_json(json.dumps({"light_level": "55%"}), task)["is_complete"] is True
+    assert BENCH.grade_decision_json(json.dumps({"light_level": "40%"}), task)["is_complete"] is False
+
+
+def test_decision_value_accepts_a_percent_suffix_only_for_numeric_expectations():
+    assert BENCH._decision_value_matches("55%", "55") is True
+    assert BENCH._decision_value_matches("55%", "absent") is False
+
+
 def test_messages_to_prompt_flattens_the_whole_conversation():
     messages = [
         {"role": "system", "content": "You are Jarvis."},
