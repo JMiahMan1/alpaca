@@ -912,6 +912,257 @@ def profile_thinking_off_effort(model_name: str | None):
     return profile_value_for_model(model_name, "thinking-off-effort")
 
 
+_OFF_EFFORT_NAMES = frozenset({"none", "off", "disabled"})
+_EFFORT_LEVEL_ORDER = {
+    "none": 0,
+    "off": 0,
+    "disabled": 0,
+    "minimal": 1,
+    "low": 2,
+    "medium": 3,
+    "med": 3,
+    "high": 4,
+    "xhigh": 5,
+    "max": 6,
+}
+_EFFORT_MEMBERSHIP_RE = re.compile(
+    r"\b\w*reasoning_effort\b\s+(?:not\s+)?in\s*[\(\[]\s*([^\)\]]+)[\)\]]"
+)
+_QUOTED_LITERAL_RE = re.compile(r"""['"]([^'"]+)['"]""")
+_TEMPLATE_NUMERIC_EFFORT_RE = re.compile(r"\|\s*float\b|\bis\s+(?:number|float|integer)\b")
+_TEMPLATE_CONFLICT_OFF_RE = re.compile(
+    r"enable_thinking\s*=\s*false\b.{0,80}reasoning_effort", re.IGNORECASE | re.DOTALL
+)
+_TEMPLATE_STRICT_OFF_CHECK_RE = re.compile(r"reasoning_effort\s*!=\s*['\"](?:off|none)['\"]")
+
+# Cache GGUF/override chat-template reasoning inspection by (path, mtime_ns),
+# matching _profile_value_cache so edits and re-pulls take effect immediately.
+_template_reasoning_cache: dict[tuple[str, int], dict | None] = {}
+
+
+def _read_gguf_chat_template(path: str) -> str | None:
+    """Read only ``tokenizer.chat_template`` from a GGUF header (fast)."""
+    import struct
+
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"GGUF":
+                return None
+            struct.unpack("<I", f.read(4))
+            struct.unpack("<Q", f.read(8))
+            kv_count = struct.unpack("<Q", f.read(8))[0]
+
+            def _skip_val(val_type: int) -> bool:
+                if val_type == 8:
+                    sl = struct.unpack("<Q", f.read(8))[0]
+                    f.seek(sl, 1)
+                    return True
+                if val_type in sizes:
+                    f.seek(sizes[val_type], 1)
+                    return True
+                if val_type == 9:
+                    arr_type = struct.unpack("<I", f.read(4))[0]
+                    arr_len = struct.unpack("<Q", f.read(8))[0]
+                    if arr_type in sizes:
+                        f.seek(sizes[arr_type] * arr_len, 1)
+                        return True
+                    return all(_skip_val(arr_type) for _ in range(arr_len))
+                return False
+
+            for _ in range(kv_count):
+                key_len = struct.unpack("<Q", f.read(8))[0]
+                key = f.read(key_len).decode("utf-8", errors="replace")
+                val_type = struct.unpack("<I", f.read(4))[0]
+                if key == "tokenizer.chat_template" and val_type == 8:
+                    str_len = struct.unpack("<Q", f.read(8))[0]
+                    return f.read(str_len).decode("utf-8", errors="replace")
+                if not _skip_val(val_type):
+                    break
+    except Exception:
+        return None
+    return None
+
+
+def _inspect_chat_template_reasoning(template: str | None) -> dict | None:
+    """Infer reasoning_effort capabilities from a Jinja chat template string.
+
+    Pure metadata inspection (no hardcoded model names): detects whether the
+    template validates ``reasoning_effort`` against a fixed set of named
+    levels (such as Qwen4's ``('xhigh', 'high', 'low', 'off')`` or Bonsai's
+    ``('xhigh', 'medium', 'low')``), whether it declares an off-effort value
+    like ``"off"``, and whether it rejects ``enable_thinking=false`` paired
+    with a non-off ``reasoning_effort``.
+    """
+    if not template or not isinstance(template, str):
+        return None
+    uses_enable_thinking = "enable_thinking" in template
+    uses_reasoning_effort = "reasoning_effort" in template
+    accepts_numeric = bool(uses_reasoning_effort and _TEMPLATE_NUMERIC_EFFORT_RE.search(template))
+
+    found: list[str] = []
+    seen: set[str] = set()
+    if uses_reasoning_effort:
+        for match in _EFFORT_MEMBERSHIP_RE.finditer(template):
+            for literal in _QUOTED_LITERAL_RE.findall(match.group(1)):
+                cleaned = literal.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    found.append(cleaned)
+
+    allowed_efforts: list[str] | None = None
+    if found:
+        allowed_efforts = [
+            val
+            for _, val in sorted(
+                enumerate(found),
+                key=lambda item: (_EFFORT_LEVEL_ORDER.get(item[1].lower(), 50), item[0]),
+            )
+        ]
+
+    off_effort = (
+        next((lv for lv in allowed_efforts if lv.lower() in _OFF_EFFORT_NAMES), None)
+        if allowed_efforts
+        else None
+    )
+    forbids_effort_when_thinking_off = bool(
+        uses_enable_thinking
+        and uses_reasoning_effort
+        and (
+            _TEMPLATE_CONFLICT_OFF_RE.search(template)
+            or _TEMPLATE_STRICT_OFF_CHECK_RE.search(template)
+        )
+    )
+    named_levels = allowed_efforts if (allowed_efforts and not accepts_numeric) else None
+    return {
+        "uses_enable_thinking": uses_enable_thinking,
+        "uses_reasoning_effort": uses_reasoning_effort,
+        "accepts_numeric": accepts_numeric,
+        "allowed_efforts": allowed_efforts,
+        "named_levels": named_levels,
+        "off_effort": off_effort,
+        "forbids_effort_when_thinking_off": forbids_effort_when_thinking_off,
+    }
+
+
+def _resolve_model_template_source(model_name: str | None) -> tuple[str, bool] | None:
+    """Return ``(path, is_gguf)`` for a model's chat template, if available."""
+    if not model_name:
+        return None
+    try:
+        name = str(model_name)
+        engine = engine_for_model(name)
+        router_dir = router_dir_for_engine(engine)
+        stems = _profile_stems(name, public_model_name(name), router_filename_for_model_name(name))
+
+        # 1. Explicit chat-template-file override in profile or models.ini.
+        tmpl_override = profile_value_for_model(name, "chat-template-file")
+        if not tmpl_override:
+            for stem in stems:
+                val = _read_ini_section_setting(stem, "chat-template-file", engine=engine).strip()
+                if val:
+                    tmpl_override = val
+                    break
+        if isinstance(tmpl_override, str) and tmpl_override.strip():
+            cand = tmpl_override.strip()
+            for candidate in (cand, os.path.join(router_dir, os.path.basename(cand))):
+                if os.path.isfile(candidate):
+                    return candidate, False
+
+        # 2. GGUF path from models.ini (handles split GGUFs like *-00001-of-00002.gguf).
+        for stem in stems:
+            ini_model = _read_ini_section_setting(stem, "model", engine=engine).strip()
+            if ini_model:
+                for candidate in (ini_model, os.path.join(router_dir, os.path.basename(ini_model))):
+                    if os.path.isfile(candidate):
+                        return candidate, True
+
+        # 3. Direct router symlink/file fallback.
+        for stem in stems:
+            candidate = os.path.join(router_dir, stem if stem.endswith(".gguf") else f"{stem}.gguf")
+            if os.path.isfile(candidate):
+                return candidate, True
+    except Exception:
+        return None
+    return None
+
+
+def _model_template_reasoning_info(model_name: str | None) -> dict | None:
+    """Read and cache chat-template reasoning capabilities for ``model_name``."""
+    source = _resolve_model_template_source(model_name)
+    if source is None:
+        return None
+    path, is_gguf = source
+    try:
+        mtime = os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+    cache_key = (path, mtime)
+    if cache_key in _template_reasoning_cache:
+        return _template_reasoning_cache[cache_key]
+    try:
+        if is_gguf:
+            template = _read_gguf_chat_template(path)
+        else:
+            with open(path, encoding="utf-8", errors="replace") as tf:
+                template = tf.read()
+        info = _inspect_chat_template_reasoning(template)
+    except Exception:
+        info = None
+    if len(_template_reasoning_cache) > 256:
+        _template_reasoning_cache.clear()
+    _template_reasoning_cache[cache_key] = info
+    return info
+
+
+def _split_effort_levels(
+    levels: list[str] | None,
+) -> tuple[list[str] | None, list[str] | None, str | None]:
+    """Return ``(all_levels, active_levels, off_effort)`` for a levels list.
+
+    Off-level names (``"off"``, ``"none"``, ``"disabled"``) stay accepted as
+    explicit named levels, while numeric efforts (0..0.99) map across the
+    active reasoning levels so a low numeric effort never disables thinking.
+    """
+    if not levels:
+        return None, None, None
+    off_effort = next((lv for lv in levels if lv.lower() in _OFF_EFFORT_NAMES), None)
+    active = [lv for lv in levels if lv.lower() not in _OFF_EFFORT_NAMES]
+    return list(levels), (active or list(levels)), off_effort
+
+
+def _model_effort_policy(model_name: str | None, fallback_model: str | None = None) -> dict:
+    """Resolve effective effort-level rules from profile overlay + chat template."""
+    profile_levels = profile_reasoning_effort_levels(model_name)
+    if profile_levels is None and fallback_model and fallback_model != model_name:
+        profile_levels = profile_reasoning_effort_levels(fallback_model)
+
+    template_info = _model_template_reasoning_info(model_name)
+    if template_info is None and fallback_model and fallback_model != model_name:
+        template_info = _model_template_reasoning_info(fallback_model)
+
+    if profile_levels:
+        all_levels, active_levels, off_effort = _split_effort_levels(profile_levels)
+        if off_effort is None and template_info and template_info.get("off_effort"):
+            off_effort = template_info["off_effort"]
+            if all_levels is not None and off_effort not in all_levels:
+                all_levels = [off_effort, *all_levels]
+    elif template_info and template_info.get("named_levels"):
+        all_levels, active_levels, off_effort = _split_effort_levels(template_info["named_levels"])
+    else:
+        all_levels, active_levels, off_effort = None, None, None
+
+    forbids_effort_when_thinking_off = bool(
+        template_info and template_info.get("forbids_effort_when_thinking_off")
+    )
+    return {
+        "levels": all_levels,
+        "active_levels": active_levels,
+        "off_effort": off_effort,
+        "forbids_effort_when_thinking_off": forbids_effort_when_thinking_off,
+    }
+
+
 def gguf_file_size_mib(model_path: str) -> float:
     """GGUF size on disk in MiB; 0.0 when missing or unreadable."""
     try:
@@ -2718,16 +2969,22 @@ def _warn_unsupported_effort(model, effort, levels):
     )
 
 
-def _effort_for_levels(effort, levels, model=None):
+def _effort_for_levels(effort, levels, model=None, *, active_levels=None, off_effort=None):
     """Coerce an effort to one of ``levels``, or None when unsupported.
 
-    Numeric values (including numeric strings) choose an index by
-    ``min(int(effort * len(levels)), len(levels) - 1)``, clamped from below.
-    A named level passes through unchanged; anything else is dropped so a
-    template that only knows named levels is never handed a bad value.
+    Numeric values (including numeric strings) choose an index across
+    ``active_levels`` (or ``levels`` when omitted) by
+    ``min(int(effort * len(bucket)), len(bucket) - 1)``, clamped from below.
+    A named level in ``levels`` passes through unchanged; an off-effort alias
+    (``"none"``, ``"off"``, ``"disabled"``) maps to ``off_effort`` when the
+    model declares one. Anything else is dropped so a template that only knows
+    named levels is never handed a bad value.
     """
-    if isinstance(effort, str) and effort in levels:
-        return effort
+    if isinstance(effort, str):
+        if effort in levels:
+            return effort
+        if off_effort is not None and effort.strip().lower() in _OFF_EFFORT_NAMES:
+            return off_effort
     try:
         numeric = float(effort)
     except (TypeError, ValueError, OverflowError):
@@ -2735,11 +2992,24 @@ def _effort_for_levels(effort, levels, model=None):
     if numeric is None or not math.isfinite(numeric):
         _warn_unsupported_effort(model, effort, levels)
         return None
-    index = min(int(numeric * len(levels)), len(levels) - 1)
-    return levels[max(0, index)]
+    bucket = active_levels if active_levels else levels
+    index = min(int(numeric * len(bucket)), len(bucket) - 1)
+    return bucket[max(0, index)]
 
 
-def effective_reasoning_effort(body, model=None):
+def _sync_top_level_reasoning_effort(target, effort, levels):
+    """Keep any caller-supplied top-level ``reasoning_effort`` aligned with ``levels``."""
+    if not levels:
+        return
+    for key in ("reasoning_effort", "reasoning-effort"):
+        if key in target:
+            if effort is None:
+                target.pop(key, None)
+            else:
+                target[key] = effort
+
+
+def effective_reasoning_effort(body, model=None, *, fallback_model=None):
     """Resolve the effort to send upstream: caller first, then the model profile.
 
     A caller-supplied effort always wins. With none supplied, a model whose
@@ -2748,40 +3018,56 @@ def effective_reasoning_effort(body, model=None):
     which preserves every existing path, including models whose profiles use
     ``thinking-off-effort`` to keep a reasoning channel active on think=False.
 
-    A profile that declares ``reasoning-effort-levels`` maps numeric efforts
-    (from the caller or the profile default) onto those named levels. An
-    unsupported string is dropped in favour of the profile default, if any.
+    A profile declaring ``reasoning-effort-levels`` (or a GGUF chat template
+    declaring named effort levels) maps numeric efforts onto those named
+    levels. An unsupported string is dropped in favour of the profile default,
+    if any.
     """
     explicit = resolve_reasoning_effort(body)
     model_name = model if model is not None else body.get("model")
-    levels = profile_reasoning_effort_levels(model_name)
+    policy = _model_effort_policy(model_name, fallback_model=fallback_model)
+    levels = policy["levels"]
+    active_levels = policy["active_levels"]
+    off_effort = policy["off_effort"]
     default = profile_reasoning_effort(model_name)
+    if default is None and fallback_model and fallback_model != model_name:
+        default = profile_reasoning_effort(fallback_model)
     if levels:
         if explicit is not None:
-            mapped = _effort_for_levels(explicit, levels, model_name)
+            mapped = _effort_for_levels(
+                explicit,
+                levels,
+                model_name,
+                active_levels=active_levels,
+                off_effort=off_effort,
+            )
             if mapped is not None:
                 return mapped
             # Unsupported caller value: log (above) and use the profile default.
         if default is not None:
-            return _effort_for_levels(default, levels, model_name)
+            return _effort_for_levels(
+                default,
+                levels,
+                model_name,
+                active_levels=active_levels,
+                off_effort=off_effort,
+            )
         return None
     return explicit if explicit is not None else default
 
 
-def _merge_thinking_fields(target, think_val, reasoning_effort=None, model=None):
+def _merge_thinking_fields(target, think_val, reasoning_effort=None, model=None, *, fallback_model=None):
     """Merge the upstream thinking controls into ``target``.
 
-    With thinking disabled we set the ``thinking`` field, the
-    ``chat_template_kwargs.enable_thinking`` kwarg and the
-    ``chat_template_kwargs.reasoning_effort`` kwarg: the field alone is not
-    honoured by every llama.cpp build, ``enable_thinking`` is not read by every
-    chat template, and a template that only knows ``reasoning_effort`` reasons
-    whenever it is omitted. A caller-supplied ``reasoning_effort`` is forwarded
-    as-is, even when thinking is not disabled. ``apply_thinking_override`` also
-    passes the model profile's harness-only ``reasoning-effort`` default here
-    when the caller gave none; an effort alone never turns thinking off. A
-    profile declaring ``reasoning-effort-levels`` maps numeric efforts onto the
-    template's named levels and drops unsupported values.
+    With thinking disabled we set the ``thinking`` field and
+    ``chat_template_kwargs.enable_thinking``; models that also declare an
+    explicit off-effort (such as ``"off"``) or forbid ``enable_thinking=false``
+    paired with an active effort receive their off-effort (or have
+    ``reasoning_effort`` omitted) so strict Jinja templates never raise a
+    conflicting-settings 500. A caller-supplied ``reasoning_effort`` is
+    forwarded as-is otherwise, mapped through ``reasoning-effort-levels`` (or
+    named levels auto-detected from the model's GGUF chat template) when
+    present.
 
     ``thinking-off-effort`` is the exception: a model whose chat template leaks
     reasoning into ``content`` when thinking is disabled can set that
@@ -2791,24 +3077,43 @@ def _merge_thinking_fields(target, think_val, reasoning_effort=None, model=None)
     mapping applies.
     """
     model_name = model if model is not None else target.get("model")
-    levels = profile_reasoning_effort_levels(model_name)
+    policy = _model_effort_policy(model_name, fallback_model=fallback_model)
+    levels = policy["levels"]
+    active_levels = policy["active_levels"]
+    off_effort = policy["off_effort"]
+    forbids_effort_when_thinking_off = policy["forbids_effort_when_thinking_off"]
+
     if levels:
         # An effort can also arrive already nested in options'
         # chat_template_kwargs: clean it too, so a value the template cannot
         # parse never reaches llama-server.
         ct_kwargs = target.get("chat_template_kwargs")
         if isinstance(ct_kwargs, dict) and "reasoning_effort" in ct_kwargs:
-            mapped = _effort_for_levels(ct_kwargs["reasoning_effort"], levels, model_name)
+            mapped = _effort_for_levels(
+                ct_kwargs["reasoning_effort"],
+                levels,
+                model_name,
+                active_levels=active_levels,
+                off_effort=off_effort,
+            )
             if mapped is None:
                 ct_kwargs.pop("reasoning_effort", None)
             else:
                 ct_kwargs["reasoning_effort"] = mapped
         if reasoning_effort is not None:
-            mapped = _effort_for_levels(reasoning_effort, levels, model_name)
+            mapped = _effort_for_levels(
+                reasoning_effort,
+                levels,
+                model_name,
+                active_levels=active_levels,
+                off_effort=off_effort,
+            )
             reasoning_effort = mapped  # None means "omit" on every path below
 
     if think_val is False:
         thinking_off_effort = profile_thinking_off_effort(model_name)
+        if thinking_off_effort is None and fallback_model and fallback_model != model_name:
+            thinking_off_effort = profile_thinking_off_effort(fallback_model)
         if thinking_off_effort is not None:
             # Keep the reasoning channel open but trim it: the template cannot
             # have thinking disabled cleanly. An explicit caller/profile effort
@@ -2816,13 +3121,20 @@ def _merge_thinking_fields(target, think_val, reasoning_effort=None, model=None)
             target["thinking"] = True
             effort = reasoning_effort if reasoning_effort is not None else thinking_off_effort
             if levels and effort is not None:
-                effort = _effort_for_levels(effort, levels, model_name)
+                effort = _effort_for_levels(
+                    effort,
+                    levels,
+                    model_name,
+                    active_levels=active_levels,
+                    off_effort=off_effort,
+                )
             if effort is not None:
                 ct_kwargs = target.get("chat_template_kwargs")
                 if not isinstance(ct_kwargs, dict):
                     ct_kwargs = {}
                 ct_kwargs["reasoning_effort"] = effort
                 target["chat_template_kwargs"] = ct_kwargs
+            _sync_top_level_reasoning_effort(target, effort, levels)
             return target
 
         target["thinking"] = False
@@ -2830,22 +3142,40 @@ def _merge_thinking_fields(target, think_val, reasoning_effort=None, model=None)
         if not isinstance(ct_kwargs, dict):
             ct_kwargs = {}
         ct_kwargs["enable_thinking"] = False
-        if reasoning_effort is not None:
+        if forbids_effort_when_thinking_off or off_effort is not None:
+            # Templates that declare an explicit off effort (such as Qwen4's
+            # "off") or forbid enable_thinking=false with an active effort must
+            # receive that off effort (or omit reasoning_effort), never a
+            # conflicting active level like "high" or an unsupported "none".
+            if off_effort is not None:
+                ct_kwargs["reasoning_effort"] = off_effort
+                _sync_top_level_reasoning_effort(target, off_effort, levels)
+            else:
+                ct_kwargs.pop("reasoning_effort", None)
+                _sync_top_level_reasoning_effort(target, None, levels)
+        elif reasoning_effort is not None:
             ct_kwargs["reasoning_effort"] = reasoning_effort
-        elif not levels:
-            # "none" is not a named level; omit it for templates that only
-            # understand the levels list (thinking is already off here).
-            ct_kwargs.setdefault("reasoning_effort", "none")
+            _sync_top_level_reasoning_effort(target, reasoning_effort, levels)
         target["chat_template_kwargs"] = ct_kwargs
     else:
         # Keep thinking enabled downstream so reasoning models do not crash.
         target["thinking"] = True
+        ct_kwargs = target.get("chat_template_kwargs")
+        if (
+            think_val is True
+            and isinstance(ct_kwargs, dict)
+            and ct_kwargs.get("enable_thinking") is True
+            and isinstance(reasoning_effort, str)
+            and reasoning_effort.lower() in _OFF_EFFORT_NAMES
+        ):
+            ct_kwargs.pop("reasoning_effort", None)
+            reasoning_effort = None
         if reasoning_effort is not None:
-            ct_kwargs = target.get("chat_template_kwargs")
             if not isinstance(ct_kwargs, dict):
                 ct_kwargs = {}
             ct_kwargs["reasoning_effort"] = reasoning_effort
             target["chat_template_kwargs"] = ct_kwargs
+        _sync_top_level_reasoning_effort(target, reasoning_effort, levels)
     return target
 
 
@@ -2854,14 +3184,17 @@ def apply_thinking_to_body(body, request_source=None):
     in place.
 
     The raw-passthrough OpenAI endpoint does not go through
-    apply_thinking_override, so it needs this to honour ``think=False`` upstream.
-    Returns the body unchanged when the caller expressed no preference.
+    apply_thinking_override, so it needs this to honour ``think=False`` upstream
+    and sanitize unsupported ``reasoning_effort`` values. Returns the body
+    unchanged when the caller expressed no preference and no profile default
+    applies.
     """
     think_val = resolve_think_value(body)
+    explicit_effort = resolve_reasoning_effort(body)
     reasoning_effort = effective_reasoning_effort(body)
     if think_val is None and request_source == "voice/assistant":
         think_val = False
-    if think_val is None and reasoning_effort is None:
+    if think_val is None and reasoning_effort is None and explicit_effort is None:
         return body
     return _merge_thinking_fields(body, think_val, reasoning_effort, model=body.get("model"))
 
@@ -2872,11 +3205,24 @@ def apply_thinking_override(payload, body, request_source=None):
     # budget on the thinking phase and returning empty content).
     think_val = resolve_think_value(body)
     model_name = body.get("model") or payload.get("model")
-    reasoning_effort = effective_reasoning_effort(body, model=model_name)
+    fallback_model = (
+        payload.get("model")
+        if body.get("model") and payload.get("model") and payload.get("model") != body.get("model")
+        else None
+    )
+    reasoning_effort = effective_reasoning_effort(
+        body, model=model_name, fallback_model=fallback_model
+    )
     if think_val is None and request_source == "voice/assistant":
         think_val = False
 
-    _merge_thinking_fields(payload, think_val, reasoning_effort, model=model_name)
+    _merge_thinking_fields(
+        payload,
+        think_val,
+        reasoning_effort,
+        model=model_name,
+        fallback_model=fallback_model,
+    )
 
     # Forward an explicit reasoning-budget cap when the caller supplied one.
     # llama.cpp's --reasoning-budget N (-1 unrestricted, 0 immediate end)
@@ -9355,6 +9701,29 @@ def _record_restart_time_for_engine(engine: str, when: float) -> None:
         last_llama_server_restart_time = when
 
 
+async def _is_non_retryable_upstream_error(exc: BaseException) -> bool:
+    """Return True for upstream HTTP errors that restarting llama-server cannot fix.
+
+    4xx responses (prompt > n_ctx, malformed request) and 500 responses caused
+    by a deterministic Jinja chat-template exception fail identically on retry,
+    so restarting the engine only causes an unnecessary reload outage.
+    """
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return False
+    status = exc.response.status_code
+    if 400 <= status < 500:
+        return True
+    if status == 500:
+        try:
+            await exc.response.aread()
+            text = exc.response.text.lower()
+            if "jinja exception" in text or ("chat template" in text and "exception" in text):
+                return True
+        except Exception:
+            pass
+    return False
+
+
 async def _restart_engine(engine: str):
     if engine == ENGINE_MAIN:
         return await restart_llama_server()
@@ -12692,8 +13061,8 @@ async def chat(request: Request):
                         record_active_request_error(request_id, "Interrupted for a voice request; retry later.")
                         yield json.dumps(_preempt_error_ollama()) + "\n"
                         return
-                    # Never restart llama-server on HTTP 4xx client errors (e.g. prompt > n_ctx).
-                    if isinstance(e, httpx.HTTPStatusError) and 400 <= e.response.status_code < 500:
+                    # Never restart llama-server on HTTP 4xx client errors or deterministic Jinja 500s.
+                    if await _is_non_retryable_upstream_error(e):
                         raise
                     attempt += 1
                     if attempt >= max_attempts:
@@ -12707,6 +13076,7 @@ async def chat(request: Request):
                     is_model_loading_error = False
                     if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 500:
                         try:
+                            await e.response.aread()
                             err_text = e.response.text.lower()
                             if "waiting for model" in err_text or "loading" in err_text:
                                 is_model_loading_error = True
@@ -12847,7 +13217,7 @@ async def chat(request: Request):
                 resp.raise_for_status()
                 break
             except (httpx.RequestError, httpx.HTTPStatusError) as e:
-                if isinstance(e, httpx.HTTPStatusError) and 400 <= e.response.status_code < 500:
+                if await _is_non_retryable_upstream_error(e):
                     raise
                 attempt += 1
                 if attempt >= max_attempts:
@@ -13125,8 +13495,8 @@ async def generate(request: Request):
                     httpx.HTTPStatusError,
                     httpx.RequestError,
                 ) as e:
-                    # Never restart llama-server on HTTP 4xx client errors (e.g. prompt > n_ctx).
-                    if isinstance(e, httpx.HTTPStatusError) and 400 <= e.response.status_code < 500:
+                    # Never restart llama-server on HTTP 4xx client errors or deterministic Jinja 500s.
+                    if await _is_non_retryable_upstream_error(e):
                         raise
                     attempt += 1
                     if attempt >= max_attempts:
@@ -13273,7 +13643,7 @@ async def generate(request: Request):
                 resp.raise_for_status()
                 break
             except (httpx.RequestError, httpx.HTTPStatusError) as e:
-                if isinstance(e, httpx.HTTPStatusError) and 400 <= e.response.status_code < 500:
+                if await _is_non_retryable_upstream_error(e):
                     raise
                 attempt += 1
                 if attempt >= max_attempts:

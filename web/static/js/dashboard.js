@@ -9424,6 +9424,11 @@ document.addEventListener('DOMContentLoaded', () => {
             setNumberInput('ubatch-size', 'ubatch-size', '512 (Default)');
             setNumberInput('cache-reuse', 'cache-reuse', '0 (Disabled)');
             setSelectInput('reasoning-effort', 'reasoning-effort', '');
+            const levelsEl = profileEditForm.elements['reasoning-effort-levels'];
+            if (levelsEl) {
+                const rawLevels = settings['reasoning-effort-levels'];
+                levelsEl.value = Array.isArray(rawLevels) ? rawLevels.join(', ') : (rawLevels || '');
+            }
             setSelectInput('swa-full', 'swa-full', '');
             setSelectInput('split-mode', 'split-mode', '');
 
@@ -9542,6 +9547,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     'ubatch-size': elVal('ubatch-size'),
                     'cache-reuse': elVal('cache-reuse'),
                     'reasoning-effort': profileEditForm.elements['reasoning-effort'].value,
+                    'reasoning-effort-levels': (() => {
+                        const raw = elVal('reasoning-effort-levels');
+                        if (!raw) return null;
+                        const parts = raw.split(',').map(s => s.trim()).filter(Boolean);
+                        return parts.length ? parts : null;
+                    })(),
                     'swa-full': profileEditForm.elements['swa-full'].value,
                     'split-mode': profileEditForm.elements['split-mode'].value,
                     'temperature': elVal('temperature'),

@@ -3239,21 +3239,20 @@ def test_apply_thinking_to_body_normalizes_openai_passthrough():
     assert "chat_template_kwargs" not in body
 
 
-def test_apply_thinking_override_disables_reasoning_effort_too(monkeypatch):
-    # Templates that only read reasoning_effort (ignoring enable_thinking)
-    # default to reasoning on when the effort is omitted. think=False must
-    # therefore set BOTH fields.
+def test_apply_thinking_override_disables_thinking_without_effort_default(monkeypatch):
+    # think=False turns thinking off. llama-server templates only accept the
+    # named levels, so no "none" effort is sent unless one is explicit.
     monkeypatch.delenv("LLAMA_REASONING_BUDGET", raising=False)
     payload = {"model": "x"}
     alpaca_proxy.apply_thinking_override(payload, {"think": False})
     assert payload["thinking"] is False
     assert payload["chat_template_kwargs"]["enable_thinking"] is False
-    assert payload["chat_template_kwargs"]["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in payload["chat_template_kwargs"]
 
 
 def test_apply_thinking_override_forwards_explicit_reasoning_effort():
-    # An explicit effort is forwarded into the template kwargs, and it wins over
-    # the "none" default that think=False would otherwise set.
+    # An explicit effort is forwarded into the template kwargs and wins over
+    # the implicit off state of thinking.
     payload = {"model": "x"}
     alpaca_proxy.apply_thinking_override(
         payload, {"think": False, "reasoning_effort": "low"}
@@ -3293,14 +3292,14 @@ def test_resolve_reasoning_effort_precedence():
     assert alpaca_proxy.resolve_reasoning_effort({"chat_template_kwargs": {}}) is None
 
 
-def test_apply_thinking_override_voice_origin_sets_reasoning_effort_none():
-    # The voice default disables thinking; the effort must follow it so a
-    # reasoning_effort-only template stops reasoning too.
+def test_apply_thinking_override_voice_origin_omits_effort_default():
+    # The voice default disables thinking. No "none" effort is sent:
+    # llama-server templates only accept the named levels.
     payload = {"model": "x", "n_predict": 120}
     alpaca_proxy.apply_thinking_override(payload, {}, request_source="voice/assistant")
     assert payload["thinking"] is False
     assert payload["chat_template_kwargs"]["enable_thinking"] is False
-    assert payload["chat_template_kwargs"]["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in payload["chat_template_kwargs"]
 
     # A caller's explicit effort still wins over the voice default.
     payload = {"model": "x"}
@@ -3392,7 +3391,7 @@ def test_thinking_off_effort_model_without_key_disables_thinking(monkeypatch, tm
     )
     assert payload["thinking"] is False
     assert payload["chat_template_kwargs"]["enable_thinking"] is False
-    assert payload["chat_template_kwargs"]["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in payload["chat_template_kwargs"]
 
 
 def test_inkling_named_model_without_key_treated_like_any_other(monkeypatch, tmp_path):
@@ -3406,7 +3405,7 @@ def test_inkling_named_model_without_key_treated_like_any_other(monkeypatch, tmp
     )
     assert payload["thinking"] is False
     assert payload["chat_template_kwargs"]["enable_thinking"] is False
-    assert payload["chat_template_kwargs"]["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in payload["chat_template_kwargs"]
 
 
 # ---------------------------------------------------------------------------

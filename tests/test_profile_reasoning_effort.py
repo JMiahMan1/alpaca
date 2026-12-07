@@ -94,7 +94,7 @@ def test_model_without_profile_key_is_unchanged(routers):
     alpaca_proxy.apply_thinking_override(payload, {"model": "demo:latest", "think": False})
     assert payload["thinking"] is False
     assert payload["chat_template_kwargs"]["enable_thinking"] is False
-    assert payload["chat_template_kwargs"]["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in payload["chat_template_kwargs"]
 
     # The OpenAI passthrough path (apply_thinking_to_body) stays untouched too.
     body = {"model": "demo:latest"}

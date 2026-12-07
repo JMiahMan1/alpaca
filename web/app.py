@@ -7109,7 +7109,18 @@ def save_profile():
                         pass
 
                 for k, v in settings.items():
-                    if v is None or v == "":
+                    if k == "reasoning-effort-levels":
+                        if isinstance(v, str):
+                            parsed_levels = [p.strip() for p in v.split(",") if p.strip()]
+                        elif isinstance(v, list):
+                            parsed_levels = [str(p).strip() for p in v if str(p).strip()]
+                        else:
+                            parsed_levels = []
+                        if parsed_levels:
+                            existing_profile[k] = parsed_levels
+                        else:
+                            existing_profile.pop(k, None)
+                    elif v is None or v == "":
                         existing_profile.pop(k, None)
                     else:
                         existing_profile[k] = v

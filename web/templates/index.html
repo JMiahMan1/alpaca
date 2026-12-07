@@ -1191,6 +1191,7 @@
                                              <label class="control-label" style="display:block; margin-bottom:0.25rem; font-size:0.75rem;">Reasoning Effort (reasoning-effort)</label>
                                              <select name="reasoning-effort" class="form-control" style="width:100%; background:#0f172a; color:white; border:1px solid var(--border-color); padding:0.4rem; border-radius:6px; font-size:0.8rem;">
                                                  <option value="">default (model decides)</option>
+                                                 <option value="off">off</option>
                                                  <option value="minimal">minimal</option>
                                                  <option value="low">low</option>
                                                  <option value="medium">medium</option>
@@ -1198,8 +1199,14 @@
                                                  <option value="xhigh">xhigh</option>
                                                  <option value="max">max</option>
                                              </select>
-                                             <div style="font-size:0.65rem; color:var(--text-muted); margin-top:0.25rem;">For models whose chat template takes an effort level (GPT-OSS, Qwen3). Ignored by models that do not.</div>
+                                             <div style="font-size:0.65rem; color:var(--text-muted); margin-top:0.25rem;">For models whose chat template takes an effort level (Qwen4, GPT-OSS, Bonsai). Ignored by models that do not.</div>
                                          </div>
+                                     </div>
+
+                                     <div>
+                                         <label class="control-label" style="display:block; margin-bottom:0.25rem; font-size:0.75rem;">Reasoning Effort Levels (reasoning-effort-levels)</label>
+                                         <input type="text" name="reasoning-effort-levels" class="form-control" style="width:100%; background:#0f172a; color:white; border:1px solid var(--border-color); padding:0.4rem; border-radius:6px; font-size:0.8rem;" placeholder="Auto-detected from GGUF template (or e.g. off, low, high, xhigh)">
+                                         <div style="font-size:0.65rem; color:var(--text-muted); margin-top:0.25rem;">Comma-separated named levels lowest to highest. Leave blank to auto-detect from the model's GGUF chat template.</div>
                                      </div>
 
                                      <div class="grid-2" style="display:grid; grid-template-columns:1fr 1fr; gap:1rem;">
