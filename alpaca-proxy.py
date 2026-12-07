@@ -1045,7 +1045,13 @@ PROXY_PREEMPT_RETRY_AFTER_S = max(1, int(os.getenv("PROXY_PREEMPT_RETRY_AFTER_S"
 # inference is either told the proxy is busy (voice, HIGH) or made to wait for the
 # run to finish (background, NORMAL/LOW) instead of contending for a slot or swapping
 # the benchmark's model out mid-run. CRITICAL (emergency) always passes through.
-PROXY_BENCHMARK_BUSY_WAIT_S = max(0, int(os.getenv("PROXY_BENCHMARK_BUSY_WAIT_S", "7200")))
+#
+# The background wait is deliberately short. A client that polls every couple of
+# minutes (the Guardian does) would otherwise stack one queued request per poll for
+# the whole run, and the proxy would release the whole pile at once when the run
+# ended. A short grace covers requests that arrive just before the finish; the rest
+# are rejected as busy and retried by the client.
+PROXY_BENCHMARK_BUSY_WAIT_S = max(0, int(os.getenv("PROXY_BENCHMARK_BUSY_WAIT_S", "30")))
 PROXY_BENCHMARK_BUSY_RETRY_AFTER_S = max(1, int(os.getenv("PROXY_BENCHMARK_BUSY_RETRY_AFTER_S", "120")))
 PROXY_BENCHMARK_STALE_S = max(60, int(os.getenv("PROXY_BENCHMARK_STALE_S", "1800")))
 PROXY_BENCHMARK_POLL_S = max(0.05, float(os.getenv("PROXY_BENCHMARK_POLL_S", "2.0")))
@@ -2404,6 +2410,31 @@ def router_entry_values(entry):
 def router_entry_matches(entry, candidates):
     entry_values = router_entry_values(entry)
     return any(candidate in entry_values for candidate in candidates)
+
+
+def model_name_lookup_variants(model_name):
+    """All name forms used for router-entry lookups.
+
+    Public names use ``family:tag`` while router ids use ``family--tag``
+    (and may carry a ``:latest`` default). Return every plausible spelling
+    so an unload/switch request matches regardless of which form the caller
+    used.
+    """
+    variants = []
+
+    def add(value):
+        value = str(value).strip()
+        if value and value not in variants:
+            variants.append(value)
+
+    add(model_name)
+    add(with_default_tag(model_name))
+    raw = str(model_name).strip()
+    if ":" in raw:
+        add(raw.replace(":", "--"))
+    elif "--" in raw:
+        add(raw.replace("--", ":"))
+    return variants
 
 
 OLLAMA_OPTION_MAP = {
@@ -8547,12 +8578,22 @@ async def admin_model_unload(request: Request):
     if not model:
         raise HTTPException(status_code=400, detail="model is required")
 
+    requested_model = model
     model = with_default_tag(model)
 
-    # Find the backend_model for this model
+    # Find the backend_model for this model. Search every engine so models
+    # owned by the vision (or Prism) engine are found too.
     try:
-        router_models = await fetch_router_models(reload=False)
-        candidates = [model, with_default_tag(model)]
+        router_models: list = []
+        for eng in VALID_ENGINES:
+            try:
+                if eng == ENGINE_MAIN:
+                    router_models.extend(await fetch_router_models(reload=False))
+                else:
+                    router_models.extend(await _fetch_router_models_best_effort(eng))
+            except Exception:
+                pass
+        candidates = model_name_lookup_variants(requested_model)
         for entry in router_models:
             if router_entry_matches(entry, candidates):
                 current_status = router_entry_status(entry)
@@ -8574,6 +8615,8 @@ async def admin_model_unload(request: Request):
 
                     await post_router_model_action("unload", backend_model)
                     public = public_model_name(model)
+                    model_expires_at.pop(public_model_name(model), None)
+                    forget_vision_variant(backend_model)
                     await record_model_unloaded(model)
                     # Counters describe one loaded lifetime; a reload starts clean.
                     peak_active_requests.pop(backend_model, None)
