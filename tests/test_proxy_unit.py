@@ -4430,6 +4430,36 @@ async def test_a_swap_waits_for_router_unloaded_and_vram_drop_before_loading(swa
 
 
 @pytest.mark.asyncio
+async def test_a_swap_waits_for_a_loading_peer_to_settle_before_unloading_it(monkeypatch, swap_env):
+    events, script = swap_env["events"], swap_env["script"]
+    resolved = _swap_resolved()
+    resolved["router_models"] = [
+        {"id": "vl--7b", "status": {"value": "loading"}},
+        {"id": "tiny--latest", "status": {"value": "unloaded"}},
+    ]
+    monkeypatch.setattr(alpaca_proxy, "resolve_router_model", AsyncMock(return_value=resolved))
+    # The peer is mid-load when the swap starts; its load must settle (loading ->
+    # loaded) before the swap unloads it.
+    script["states"]["vl--7b"] = ["loading", "loaded", "unloaded"]
+    # VRAM still held at the first release poll, then back near the idle baseline.
+    script["vram"] = [7000, 1300]
+    monkeypatch.setattr(alpaca_proxy, "_idle_vram_used_mib", 1000)
+
+    await alpaca_proxy.ensure_model("tiny:latest")
+
+    unload_at = events.index(("unload", "vl--7b"))
+    peer_states = [e for e in events[:unload_at] if e[0] == "state" and e[1] == "vl--7b"]
+    assert [e[2] for e in peer_states] == ["loading", "loaded"]
+    first_load = _load_calls(events)[0]
+    assert unload_at < first_load
+    # the router dropped the model and VRAM came back near idle before the new load
+    assert ("state", "vl--7b", "unloaded") in events[unload_at:first_load]
+    vram_reads = [i for i, e in enumerate(events) if e[0] == "vram"]
+    assert vram_reads and events[vram_reads[-1]] == ("vram", 1300)
+    assert vram_reads[-1] < first_load
+
+
+@pytest.mark.asyncio
 async def test_a_known_idle_baseline_releases_as_soon_as_vram_is_back_near_it(monkeypatch, swap_env):
     events, script = swap_env["events"], swap_env["script"]
     monkeypatch.setattr(alpaca_proxy, "_idle_vram_used_mib", 1000)

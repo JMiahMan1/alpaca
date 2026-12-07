@@ -11139,7 +11139,7 @@ async def _other_engine_loaded_models(engine: str) -> list:
             result.extend(
                 dict(entry, _engine=other_engine)
                 for entry in data
-                if router_entry_status(entry) == "loaded"
+                if router_entry_status(entry) in ("loaded", "loading")
             )
         except Exception as exc:
             logger.debug(f"No loaded models readable from the {other_engine} engine: {exc}")
@@ -11237,10 +11237,10 @@ async def _ensure_model_impl(
         # The probe is deliberately short: an unavailable peer has nothing
         # loaded and must not gate this engine's requests.
         peer_models = await _other_engine_loaded_models(engine)
-        same_engine_loaded = any(
-            o.get("id") != backend_model and router_entry_status(o) == "loaded" for o in router_models
+        same_engine_resident = any(
+            o.get("id") != backend_model and router_entry_status(o) in ("loaded", "loading") for o in router_models
         )
-        if engine_uses_gpu(engine) and (peer_models or same_engine_loaded):
+        if engine_uses_gpu(engine) and (peer_models or same_engine_resident):
             # Preserve the historical call shape for main (tests patch this
             # helper with a zero-argument scripted fake).
             vram_before_swap = (
@@ -11259,6 +11259,15 @@ async def _ensure_model_impl(
             # An engine kept on the CPU never holds GPU memory: even a stale
             # or hand-injected peer entry must never make a GPU load evict it.
             if not engine_uses_gpu(other_engine):
+                continue
+            # A peer that is still loading holds its engine's VRAM; wait for
+            # that load to settle before evicting it.
+            peer_status = router_entry_status(other)
+            if peer_status == "loading":
+                peer_status = await await_load_settled(
+                    other_id, 360.0 if is_model_over_9b(other_id) else 120.0
+                )
+            if peer_status not in ("loaded", "loading"):
                 continue
             await _wait_for_requests_to_finish(other_id, priority)
             logger.info(
@@ -11287,27 +11296,35 @@ async def _ensure_model_impl(
         for other in router_models:
             other_id = other.get("id")
             other_status = router_entry_status(other)
-            if other_id != backend_model and other_status == "loaded":
-                # Skip active request wait for crashed models - they're dead and
-                # need to be force-unloaded immediately (not wait forever)
-                await _wait_for_requests_to_finish(other_id, priority)
+            if other_id != backend_model and other_status in ("loaded", "loading"):
+                # A peer that is still loading holds the slot and its VRAM;
+                # wait for that load to settle before evicting it, otherwise
+                # the new load starts while the old one still holds VRAM.
+                if other_status == "loading":
+                    other_status = await await_load_settled(
+                        other_id, 360.0 if is_model_over_9b(other_id) else 120.0
+                    )
+                if other_status in ("loaded", "loading"):
+                    # Skip active request wait for crashed models - they're dead and
+                    # need to be force-unloaded immediately (not wait forever)
+                    await _wait_for_requests_to_finish(other_id, priority)
 
-                logger.info(f"Unloading backend model {other_id} before loading {backend_model}")
-                _slot_capacity_cache.pop(other_id, None)
-                try:
-                    await post_router_model_action("unload", other_id)
-                    await record_model_unloaded_by_backend_id(other_id)
-                    swapped_out.append(other_id)
-                except RouterManagementUnsupported:
-                    logger.warning("Router unload endpoint unavailable; relying on router autoload behavior.")
-                    break
-                except httpx.HTTPStatusError as exc:
-                    if is_ignorable_router_unload_error(exc) or not await router_model_is_still_resident(other_id, engine):
-                        logger.info(f"Router ignored unload for {other_id}: {exc}")
+                    logger.info(f"Unloading backend model {other_id} before loading {backend_model}")
+                    _slot_capacity_cache.pop(other_id, None)
+                    try:
+                        await post_router_model_action("unload", other_id)
                         await record_model_unloaded_by_backend_id(other_id)
                         swapped_out.append(other_id)
-                        continue
-                    raise
+                    except RouterManagementUnsupported:
+                        logger.warning("Router unload endpoint unavailable; relying on router autoload behavior.")
+                        break
+                    except httpx.HTTPStatusError as exc:
+                        if is_ignorable_router_unload_error(exc) or not await router_model_is_still_resident(other_id, engine):
+                            logger.info(f"Router ignored unload for {other_id}: {exc}")
+                            await record_model_unloaded_by_backend_id(other_id)
+                            swapped_out.append(other_id)
+                            continue
+                        raise
         if swapped_out:
             logger.info(f"Waiting for {', '.join(swapped_out)} to release GPU memory before loading {backend_model}")
             release_incomplete = not await _wait_release_for_engine(engine, swapped_out, vram_before_swap)

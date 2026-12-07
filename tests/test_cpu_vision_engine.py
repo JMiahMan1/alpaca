@@ -292,6 +292,18 @@ async def test_main_peer_probe_only_touches_gpu_engines(proxy_env):
 
 
 @pytest.mark.asyncio
+async def test_main_peer_probe_includes_loading_entries(proxy_env):
+    http = MockHTTPClient(
+        get_payload={"data": [resident_entry("prism--q4", proxy.ENGINE_PRISM), {"id": "prism--q3", "status": {"value": "loading"}}]}
+    )
+    proxy.client_httpx = http
+
+    peers = await proxy._other_engine_loaded_models(proxy.ENGINE_MAIN)
+
+    assert [p["id"] for p in peers] == ["prism--q4", "prism--q3"]
+
+
+@pytest.mark.asyncio
 async def test_vram_eviction_never_touches_vision(proxy_env, monkeypatch):
     async def main_models(reload=False):
         assert reload is True
