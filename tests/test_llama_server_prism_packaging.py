@@ -152,7 +152,7 @@ def test_prism_mounts_its_own_models_and_router_dirs(services):
 
 
 def test_prism_mounts_a_slot_cache_separate_from_the_main_server(services):
-    """The fork inherits slot-save-path = /slots-cache, so no mount means no model loads."""
+    """Models that opt into slot-save-path = /slots-cache need this mount."""
 
     def mounts_at(volume: str, target: str) -> bool:
         return volume.split(":")[1:2] == [target]

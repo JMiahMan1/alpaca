@@ -90,13 +90,27 @@ PRISM_INI_DEFAULT_KEYS = {
     "spec-draft-p-min",
     "jinja",
     "load-mode",
-    "slot-save-path",
     # Server-level reasoning defaults are real llama-server preset options.
     # The fork applies them at load time, so they belong in [*] and in a
     # model's section (a profile's reasoning-budget is copied through below).
     "reasoning-budget",
     "reasoning-format",
 }
+# slot-save-path is a per-model opt-in, not a [*] default: a fork inherited
+# it from [*] and then saved checkpoints into its own mount while the proxy
+# looked in the main engine's dir. Models whose alias carries one of these
+# tokens opt back in with slot-save-path = /slots-cache; every other model
+# (Inkling, for instance) lets the writing engine pick its own dir.
+SLOT_SAVE_PATH_TOKENS = ("qwen4", "qwen3.5", "qwen3.6", "qwen3-6", "kwaipilot", "bonsai")
+SLOT_SAVE_PATH_VALUE = "/slots-cache"
+
+
+def _uses_main_slot_save_path(alias: str) -> bool:
+    """True when a router alias opts into the main engine's slot cache dir."""
+    name = alias.lower()
+    return any(token in name for token in SLOT_SAVE_PATH_TOKENS)
+
+
 # Router paths llama-server itself sees, per engine (models.ini entries are
 # written from the container's point of view, never the host's).
 _ENGINE_CONTAINER_DIRS = {
@@ -704,7 +718,6 @@ def update_models_ini():
 
     default_lines = [
         "load-mode = mmap",
-        "slot-save-path = /slots-cache",
         "batch-size = 1024",
         "ubatch-size = 1024",
         "parallel = 2",
@@ -959,6 +972,12 @@ def update_models_ini():
                     if unpin and "load-mode" not in model_settings:
                         # Old mlock=false/no-mmap=false meant plain mmap.
                         model_settings["load-mode"] = "mmap"
+
+                if "slot-save-path" not in model_settings and _uses_main_slot_save_path(alias):
+                    # These models keep their checkpoints in the main engine's
+                    # slot cache dir; every other model (Inkling, ...) lets
+                    # the writing engine choose its own dir.
+                    model_settings["slot-save-path"] = SLOT_SAVE_PATH_VALUE
 
                 if get_engine() == ENGINE_VISION:
                     # A migrated profile may carry settings from its old engine.

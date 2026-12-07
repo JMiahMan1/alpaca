@@ -176,9 +176,37 @@ def test_prism_defaults_drop_main_only_preset_keys(engines):
     ini = (prism_router / "models.ini").read_text(encoding="utf-8")
     defaults = ini.split("[*]", 1)[1].split("[", 1)[0]
     assert "kv-unified" not in defaults
-    assert "slot-save-path" in defaults
+    assert "slot-save-path" not in defaults
     assert "temperature = 0.6" in defaults
     assert "ctx-size = 65536" in ini
+
+
+def test_slot_save_path_is_opt_in_per_model_section(engines):
+    _models, main_router, _prism_router = engines
+    blob = main_router / "blob.bin"
+    blob.write_bytes(b"GGUF" + b"\x00" * 64)
+    opt_in = [
+        "Qwen4-35B-A3B-UD-Q4_K_XL--latest",
+        "kwaipilot-kat-coder-v2-5-dev-iq4-nl--latest",
+        "qwen3.5--9b",
+        "qwen3.6-35b-a3b--q4_k_m",
+        "bonsai--ptq1_0",
+    ]
+    opt_out = ["inkling-2-mini--iq3core-q4outer"]
+    for alias in opt_in + opt_out:
+        (main_router / f"{alias}.gguf").symlink_to("blob.bin")
+
+    alpaca_puller.update_models_ini()
+    ini = (main_router / "models.ini").read_text(encoding="utf-8")
+    cp = configparser.ConfigParser(delimiters=("=",))
+    cp.read_string(ini)
+    assert "slot-save-path" not in dict(cp["*"])
+    for alias in opt_in:
+        assert cp.has_section(alias), alias
+        assert cp[alias].get("slot-save-path") == "/slots-cache", alias
+    for alias in opt_out:
+        assert cp.has_section(alias), alias
+        assert "slot-save-path" not in cp[alias], alias
 
 
 def test_reindex_writes_profile_reasoning_preset_into_main_section(engines):
