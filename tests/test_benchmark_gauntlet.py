@@ -453,6 +453,32 @@ def test_async_retry_task_allows_safe_helper_modules():
     assert {"asyncio", "math", "random"} <= set(task.get("allowed_imports") or [])
 
 
+def test_concurrent_cache_bug_prompt_keeps_the_async_signature():
+    task = _task("hard_reason_concurrent_cache_bug")
+    last_line = [line for line in task["prompt"].strip().splitlines() if line.strip()][-1]
+    assert last_line.startswith("async def safe_dispatch")
+
+    solution = """```python
+async def safe_dispatch(cache, key, base_payload, user, harness, run_fn, active_harness_var):
+    if key in cache:
+        return cache[key]
+    payload = dict(base_payload)
+    payload["user"] = user
+    token = active_harness_var.set(harness)
+    try:
+        result = await run_fn(payload)
+    finally:
+        active_harness_var.reset(token)
+    text = str(result)
+    if not (text.startswith("That tool is not available") or text.startswith("Error:")):
+        cache[key] = result
+    return result
+```"""
+    result = BENCH.grade_functional_code(solution, task)
+    assert result["passed_cases"] == result["total_cases"] == 3
+    assert result["is_complete"] is True
+
+
 def test_absent_symbol_reason_accepts_no_definition_phrasing():
     task = _task("gauntlet_code_absent_symbol")
     answer = json.dumps(
@@ -498,6 +524,29 @@ def test_multi_file_patch_accepts_replace_marker_as_the_separator():
         ">>>REPLACE\n"
         "    return window == expected\n"
         "<<<END>>>"
+    )
+    result = BENCH.grade_multi_file_patch(response, task)
+    assert result["verify_passed"] is True
+    assert result["is_complete"] is True
+
+
+def test_multi_file_patch_accepts_separator_with_redundant_replace_marker():
+    task = _task("gauntlet_multi_file_patch")
+    response = (
+        "<<<FILE: windows.py>>>\n"
+        "<<<SEARCH\n"
+        '    return start[11:16] + " to " + end[11:16]\n'
+        "===\n"
+        ">>>REPLACE\n"
+        '    return start[11:16] + "-" + end[11:16]\n'
+        ">>>\n"
+        "<<<FILE: alerts.py>>>\n"
+        "<<<SEARCH\n"
+        "    return window != expected\n"
+        "===\n"
+        ">>>REPLACE\n"
+        "    return window == expected\n"
+        ">>>"
     )
     result = BENCH.grade_multi_file_patch(response, task)
     assert result["verify_passed"] is True

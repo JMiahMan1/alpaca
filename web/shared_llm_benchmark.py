@@ -378,13 +378,34 @@ _SEARCH_REPLACE_BLOCK_ALT = re.compile(
     re.DOTALL,
 )
 
+# Another common shape keeps the ``===`` separator, repeats a ``>>>REPLACE``
+# marker on the next line, and closes the block with a bare ``>>>`` line.
+_SEARCH_REPLACE_BLOCK_SEP_AND_MARKER = re.compile(
+    r"<<<SEARCH[ \t]*\r?\n(.*?)\r?\n===[ \t]*\r?\n>>>REPLACE[ \t]*\r?\n(.*?)\r?\n>>>[ \t]*(?=\r?\n|$)",
+    re.DOTALL,
+)
+
+# Another common shape keeps the ``===`` separator but closes the block with a
+# bare ``>>>`` line instead of ``>>>REPLACE``. The intent is unambiguous and the
+# patched file is still syntax-checked and behaviorally verified, so accept it.
+_SEARCH_REPLACE_BLOCK_BARE_END = re.compile(
+    r"<<<SEARCH[ \t]*\r?\n(.*?)\r?\n===[ \t]*\r?\n(.*?)\r?\n>>>[ \t]*(?=\r?\n|$)",
+    re.DOTALL,
+)
+
 
 def _extract_patch_blocks(section: str) -> list[tuple[str, str]]:
     """Return SEARCH/REPLACE pairs from a section, canonical form first."""
+    matches = _SEARCH_REPLACE_BLOCK_SEP_AND_MARKER.findall(section)
+    if matches:
+        return matches
     matches = _SEARCH_REPLACE_BLOCK.findall(section)
     if matches:
         return matches
-    return _SEARCH_REPLACE_BLOCK_ALT.findall(section)
+    matches = _SEARCH_REPLACE_BLOCK_ALT.findall(section)
+    if matches:
+        return matches
+    return _SEARCH_REPLACE_BLOCK_BARE_END.findall(section)
 
 
 # Functional-code grading executes model-written code, so it is restricted to a
@@ -3580,7 +3601,7 @@ asyncio.run(_case())''',
                 "id": "hard_reason_concurrent_cache_bug",
                 "category": "Hard Coding & Reasoning",
                 "label": "Reasoning: fix three concurrency bugs in async dispatch",
-                "prompt": '/no_think The following SharedLLM async dispatcher has three subtle bugs:\n\nasync def safe_dispatch(cache, key, base_payload, user, harness, run_fn, active_harness_var):\n    if key in cache:\n        return cache[key]\n    base_payload["user"] = user\n    token = active_harness_var.set(harness)\n    result = await run_fn(base_payload)\n    active_harness_var.reset(token)\n    if not (str(result).startswith("That tool is not available") or str(result).startswith("Error:")):\n        cache[key] = result\n    return result\n\nBugs:\n1. Tool refusals ("That tool is not available...") and error results ("Error:...") must never be cached; successful results must still be cached.\n2. base_payload is shared by concurrent asyncio.gather callers, so mutating it in place leaks one user\'s identity into another caller\'s request.\n3. The ContextVar is reset after the await but not in a finally block, so a raised exception leaks the harness into subsequent calls.\n\nReturn ONLY the corrected Python code for this function (signature unchanged).\n\ndef safe_dispatch(cache: dict, key: str, base_payload: dict, user: str, harness: str, run_fn, active_harness_var):',
+                "prompt": '/no_think The following SharedLLM async dispatcher has three subtle bugs:\n\nasync def safe_dispatch(cache, key, base_payload, user, harness, run_fn, active_harness_var):\n    if key in cache:\n        return cache[key]\n    base_payload["user"] = user\n    token = active_harness_var.set(harness)\n    result = await run_fn(base_payload)\n    active_harness_var.reset(token)\n    if not (str(result).startswith("That tool is not available") or str(result).startswith("Error:")):\n        cache[key] = result\n    return result\n\nBugs:\n1. Tool refusals ("That tool is not available...") and error results ("Error:...") must never be cached; successful results must still be cached.\n2. base_payload is shared by concurrent asyncio.gather callers, so mutating it in place leaks one user\'s identity into another caller\'s request.\n3. The ContextVar is reset after the await but not in a finally block, so a raised exception leaks the harness into subsequent calls.\n\nReturn ONLY the corrected Python code for this function, keeping the async signature unchanged.\n\nasync def safe_dispatch(cache: dict, key: str, base_payload: dict, user: str, harness: str, run_fn, active_harness_var):',
                 "max_tokens": 1100,
                 "task_type": "functional_code",
                 "allowed_imports": ["asyncio", "contextvars", "typing"],
