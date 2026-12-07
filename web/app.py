@@ -511,6 +511,32 @@ def _kill_benchmark_runner_container() -> bool:
         return False
 
 
+def _kill_inprocess_benchmark():
+    """Force-kill the in-process (thread) benchmark run.
+
+    A thread cannot be killed outright, so the run's cancel event stops the
+    benchmark at its next test/model boundary, and the run is marked killed.
+    There is no worker container to kill in this mode.
+    """
+    with active_run_lock:
+        if active_run["status"] != "running":
+            return jsonify({"error": "No active benchmark is running"}), 400
+        run_id = active_run.get("run_id")
+        if cancel_event is not None:
+            cancel_event.set()
+        active_run.update(
+            {
+                "status": "killed",
+                "error": "Killed by user",
+                "current_model": None,
+                "current_test": None,
+                "current_category": None,
+            }
+        )
+    socketio.emit("benchmark_cancelled", {"message": "Benchmark killed by user"})
+    return jsonify({"status": "killed", "run_id": run_id, "container_killed": False})
+
+
 def _hydrate_external_run() -> None:
     """Load durable runner status into ``active_run`` after a web restart."""
     if not _use_external_runner():
@@ -5644,7 +5670,7 @@ def start_multistep_benchmark():
 
 @app.route("/api/benchmark/kill", methods=["POST"])
 def kill_benchmark():
-    """Force-kill the out-of-process benchmark worker and finalize the job.
+    """Force-kill the benchmark worker and finalize the job.
 
     The normal Cancel Run button is cooperative: the benchmark checks a cancel
     event between tests/models.  This endpoint is the escape hatch for a stuck
@@ -5653,7 +5679,8 @@ def kill_benchmark():
     Docker kill is unavailable.
     """
     if not _use_external_runner():
-        return jsonify({"error": "Force kill requires the external benchmark runner"}), 400
+        # Thread mode has no worker container; kill the in-process run.
+        return _kill_inprocess_benchmark()
     with _benchmark_enqueue_lock:
         ext = benchmark_runs.read_active() or {}
         run_id = str(ext.get("run_id") or "")

@@ -425,3 +425,31 @@ def test_kill_endpoint_rejects_when_no_run_is_active(external_client):
     response = external_client.post("/api/benchmark/kill")
     assert response.status_code == 400
     assert "No active benchmark" in response.get_json()["error"]
+
+
+def test_kill_endpoint_kills_an_inprocess_run(client, monkeypatch):
+    import threading as threading_mod
+
+    import web.app as web_app
+
+    monkeypatch.setenv("BENCHMARK_RUNNER_MODE", "thread")
+    with web_app.active_run_lock:
+        web_app.active_run["status"] = "running"
+    cancel = threading_mod.Event()
+    monkeypatch.setattr(web_app, "cancel_event", cancel)
+
+    killed = client.post("/api/benchmark/kill")
+    assert killed.status_code == 200, killed.get_data(as_text=True)
+    payload = killed.get_json()
+    assert payload["status"] == "killed"
+    assert payload["container_killed"] is False
+    assert web_app.active_run["status"] == "killed"
+    assert web_app.active_run["error"] == "Killed by user"
+    assert cancel.is_set()
+
+
+def test_kill_endpoint_in_thread_mode_without_a_run(client, monkeypatch):
+    monkeypatch.setenv("BENCHMARK_RUNNER_MODE", "thread")
+    response = client.post("/api/benchmark/kill")
+    assert response.status_code == 400
+    assert "No active benchmark" in response.get_json()["error"]
