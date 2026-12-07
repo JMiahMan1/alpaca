@@ -792,10 +792,39 @@ def update_models_ini():
             content.append(f"{k} = {v}")
         content.append("")
 
+    split_alias_for_shard: dict[str, str] = {}
+    split_canonical_aliases: set[str] = set()
+    if router_dir.exists():
+        for model_name, _manifest_path, manifest in iter_local_models():
+            if not model_eligible_for_engine(model_name):
+                continue
+            layer = model_layer(manifest)
+            digest = layer.get("digest")
+            if not digest:
+                continue
+            split_first = _find_split_first_shard(router_dir, blob_path_for_digest(digest))
+            if split_first is not None:
+                canonical_alias = Path(router_filename_for_model_name(model_name)).stem
+                split_alias_for_shard[split_first.stem] = canonical_alias
+                split_canonical_aliases.add(canonical_alias)
+
     if router_dir.exists():
         for entry in sorted(router_dir.iterdir()):
             if entry.suffix == ".gguf":
-                declared_engine = declared_engine_for_stem(entry.stem)
+                split_parts = _split_gguf_parts(entry.stem)
+                if split_parts is not None and split_parts[1] > 1:
+                    # Secondary shards (00002-of-0000N ..) are discovered by
+                    # llama.cpp from shard 1 and are never standalone models.
+                    continue
+                if split_parts is None and entry.stem in split_canonical_aliases:
+                    # A stale non-split symlink (e.g. Model--latest.gguf) next
+                    # to split shards would fail llama-server with "invalid
+                    # split file name"; the first shard represents this alias.
+                    continue
+                alias = split_alias_for_shard.get(entry.stem, entry.stem)
+                declared_engine = declared_engine_for_stem(alias)
+                if declared_engine is None and alias != entry.stem:
+                    declared_engine = declared_engine_for_stem(entry.stem)
                 if declared_engine is not None and declared_engine != get_engine():
                     # Each router dir only holds its own engine's models,
                     # including one whose profile is written just after the
@@ -809,18 +838,17 @@ def update_models_ini():
                     # them dangles, and dropping their sections wiped models.ini
                     # down to the one model whose link happened to resolve. A
                     # link we cannot follow from here keeps its existing section.
-                    if existing_ini.has_section(entry.stem):
-                        content.append(f"[{entry.stem}]")
+                    if existing_ini.has_section(alias):
+                        content.append(f"[{alias}]")
                         content.extend(
                             f"{k} = {v}"
-                            for k, v in existing_ini[entry.stem].items()
+                            for k, v in existing_ini[alias].items()
                             if not _is_harness_only_profile_key(k)
                         )
                         content.append("")
-                        kept_unresolved.append(entry.stem)
+                        kept_unresolved.append(alias)
                     continue
 
-                alias = entry.stem
                 if "projector" in alias.lower() or "mmproj" in alias.lower():
                     continue
 
@@ -1123,6 +1151,49 @@ def is_model_complete(manifest):
     return True
 
 
+_SPLIT_GGUF_RE = re.compile(r"^(.+)-(\d{5})-of-(\d{5})$")
+
+
+def _split_gguf_parts(stem: str) -> tuple[str, int, int] | None:
+    """Return ``(prefix, shard_index, shard_total)`` for a split GGUF stem."""
+    match = _SPLIT_GGUF_RE.match(stem)
+    if not match:
+        return None
+    shard_index = int(match.group(2))
+    shard_total = int(match.group(3))
+    if shard_total < 2 or shard_index < 1 or shard_index > shard_total:
+        return None
+    return match.group(1), shard_index, shard_total
+
+
+def _find_split_first_shard(router_dir: Path, blob_path: Path) -> Path | None:
+    """Find an existing ``*-00001-of-NNNNN.gguf`` router link pointing to ``blob_path``."""
+    if not router_dir.exists():
+        return None
+    target_name = blob_path.name
+    try:
+        resolved_blob = blob_path.resolve() if blob_path.exists() else None
+    except OSError:
+        resolved_blob = None
+    for entry in sorted(router_dir.iterdir()):
+        if entry.suffix != ".gguf":
+            continue
+        parts = _split_gguf_parts(entry.stem)
+        if parts is None or parts[1] != 1:
+            continue
+        if entry.is_symlink():
+            try:
+                if Path(os.readlink(entry)).name == target_name:
+                    return entry
+            except OSError:
+                pass
+        if resolved_blob is not None:
+            resolved_entry = _resolve_router_link(entry)
+            if resolved_entry is not None and resolved_entry == resolved_blob:
+                return entry
+    return None
+
+
 def ensure_router_symlink(model_name, manifest):
     layer = model_layer(manifest)
     digest = layer.get("digest")
@@ -1135,6 +1206,15 @@ def ensure_router_symlink(model_name, manifest):
 
     router_path = router_model_path_for_name(model_name)
     router_path.parent.mkdir(parents=True, exist_ok=True)
+    split_first = _find_split_first_shard(router_path.parent, blob_path)
+    if split_first is not None:
+        # llama.cpp requires split GGUFs to be loaded via their
+        # *-00001-of-NNNNN.gguf filename; a non-split --latest.gguf symlink
+        # triggers "invalid split file name" on load.
+        if router_path != split_first and (router_path.exists() or router_path.is_symlink()):
+            router_path.unlink()
+        return split_first
+
     relative_target = os.path.relpath(blob_path, start=router_path.parent)
 
     if router_path.exists() or router_path.is_symlink():
@@ -1979,6 +2059,9 @@ def reindex_models():
     if router_dir.exists():
         for entry in sorted(router_dir.iterdir()):
             if entry.suffix != ".gguf" or entry.stem in indexed_stems:
+                continue
+            split_parts = _split_gguf_parts(entry.stem)
+            if split_parts is not None and split_parts[1] > 1:
                 continue
             alias = entry.stem
             if "projector" in alias.lower() or "mmproj" in alias.lower():
