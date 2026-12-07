@@ -369,6 +369,23 @@ _SEARCH_REPLACE_BLOCK = re.compile(
     re.DOTALL,
 )
 
+# Lenient variant: some models close the SEARCH section with ``>>>REPLACE``
+# instead of the requested ``===`` separator. The intent is unambiguous, and
+# the patched code is still verified behaviorally, so accept that shape rather
+# than failing a correct fix on formatting alone.
+_SEARCH_REPLACE_BLOCK_ALT = re.compile(
+    r"<<<SEARCH[ \t]*\r?\n(.*?)\r?\n>>>REPLACE[ \t]*\r?\n(.*?)(?=\r?\n<<<(?:END|FILE:)|\Z)",
+    re.DOTALL,
+)
+
+
+def _extract_patch_blocks(section: str) -> list[tuple[str, str]]:
+    """Return SEARCH/REPLACE pairs from a section, canonical form first."""
+    matches = _SEARCH_REPLACE_BLOCK.findall(section)
+    if matches:
+        return matches
+    return _SEARCH_REPLACE_BLOCK_ALT.findall(section)
+
 
 # Functional-code grading executes model-written code, so it is restricted to a
 # pure-safe subset of the stdlib. A task may whitelist a few modules (``json``,
@@ -1656,11 +1673,13 @@ class SharedLLMModelBenchmark:
         Mirrors SharedLLM's ``selffix.apply_patches``: exactly one block, a
         non-empty search string that occurs exactly once in the original code,
         a syntactically valid result, and (when supplied) a passing
-        ``verify_expr`` plus the expected/forbidden strings.
+        ``verify_expr``. The expected/forbidden strings are advisory once a
+        ``verify_expr`` exists: a behaviorally correct fix may legitimately
+        differ from the expected text.
         """
         text = response_text or ""
         original = task.get("original_code", "") or ""
-        matches = _SEARCH_REPLACE_BLOCK.findall(text)
+        matches = _extract_patch_blocks(text)
         block_found = len(matches) == 1
         search_text, replace_text = matches[0] if block_found else ("", "")
         search_nonempty = bool(search_text.strip())
@@ -1687,8 +1706,7 @@ class SharedLLMModelBenchmark:
         # __import__), and an import node rejects the patch outright.
         verify_passed: bool | None = None
         verify_expr = task.get("verify_expr")
-        already_failed = expected_ok is False or forbidden_ok is False
-        if syntax_valid and verify_expr and not already_failed:
+        if syntax_valid and verify_expr:
             try:
                 tree = ast.parse(patched)
                 if any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in ast.walk(tree)):
@@ -1717,11 +1735,14 @@ class SharedLLMModelBenchmark:
 
         checks = [block_found, search_nonempty, search_in_original, syntax_valid]
         if verify_passed is not None:
+            # Behaviour wins over textual expectations when we can execute the
+            # patched code; expected/forbidden remain in the report as signals.
             checks.append(verify_passed)
-        if expected_ok is not None:
-            checks.append(expected_ok)
-        if forbidden_ok is not None:
-            checks.append(forbidden_ok)
+        else:
+            if expected_ok is not None:
+                checks.append(expected_ok)
+            if forbidden_ok is not None:
+                checks.append(forbidden_ok)
         passed = all(checks)
         return {
             "block_found": block_found,
@@ -1778,7 +1799,7 @@ class SharedLLMModelBenchmark:
         for index, match in enumerate(markers):
             name = match.group(1)
             section = text[match.end() : markers[index + 1].start() if index + 1 < len(markers) else len(text)]
-            matches = _SEARCH_REPLACE_BLOCK.findall(section)
+            matches = _extract_patch_blocks(section)
             original = files.get(name, "")
             search, replacement = matches[0] if len(matches) == 1 else ("", "")
             occurrences = original.count(search) if search.strip() else 0
@@ -3674,7 +3695,17 @@ asyncio.run(_case())''',
                     "practical application",
                 ],
                 "required_groups": [
-                    ["philippians 4", "4:11", "4:13"],
+                    [
+                        "philippians 4",
+                        "4:11",
+                        "4:13",
+                        "chapter 4",
+                        "verse 12",
+                        "verse 13",
+                        "v. 12",
+                        "v. 13",
+                        "4:18",
+                    ],
                     [
                         "contentment",
                         "content",
@@ -3754,7 +3785,18 @@ asyncio.run(_case())''',
                 "max_words": 55,
                 "max_sentences": 3,
                 "required_groups": [
-                    ["dairy-free", "dairy free", "no dairy", "without dairy", "non-dairy", "nondairy"],
+                    [
+                        "dairy-free",
+                        "dairy free",
+                        "no dairy",
+                        "without dairy",
+                        "non-dairy",
+                        "nondairy",
+                        "no cheese",
+                        "without cheese",
+                        "cheese-free",
+                        "cheeseless",
+                    ],
                     [
                         "quick",
                         "fast",

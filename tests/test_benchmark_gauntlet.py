@@ -422,7 +422,7 @@ def test_absent_symbol_reason_accepts_plain_absence_phrasing():
             "status": "absent",
             "reason": (
                 "The file defines only the RelayClient dataclass with configure, describe, "
-                "and _padding_00–_padding_47 helpers; no resync_sequence appears anywhere."
+                "and _padding_00-_padding_47 helpers; no resync_sequence appears anywhere."
             ),
         }
     )
@@ -463,4 +463,89 @@ def test_absent_symbol_reason_accepts_no_definition_phrasing():
     )
     result = BENCH.grade_decision_json(answer, task)
     assert result["is_complete"] is True
+
+
+def test_search_replace_accepts_behaviourally_correct_alternative_fix():
+    task = _task("patch_search_replace_block")
+    response = (
+        "<<<SEARCH\n"
+        "    end = start + page_size - 1\n"
+        "    return items[start:end]\n"
+        "===\n"
+        "    end = start + page_size - 1\n"
+        "    return items[start:end + 1]\n"
+        ">>>REPLACE"
+    )
+    result = BENCH.grade_search_replace_patch(response, task)
+    assert result["verify_passed"] is True
+    assert result["is_complete"] is True
+    # The textual hint must not veto a fix that passes the executable check.
+    assert result["expected_match"] is False or result["forbidden_absent"] is False
+
+
+def test_multi_file_patch_accepts_replace_marker_as_the_separator():
+    task = _task("gauntlet_multi_file_patch")
+    response = (
+        "<<<FILE: windows.py>>>\n"
+        "<<<SEARCH\n"
+        '    return start[11:16] + " to " + end[11:16]\n'
+        ">>>REPLACE\n"
+        '    return start[11:16] + "-" + end[11:16]\n'
+        "<<<END>>>\n"
+        "<<<FILE: alerts.py>>>\n"
+        "<<<SEARCH\n"
+        "    return window != expected\n"
+        ">>>REPLACE\n"
+        "    return window == expected\n"
+        "<<<END>>>"
+    )
+    result = BENCH.grade_multi_file_patch(response, task)
+    assert result["verify_passed"] is True
+    assert result["is_complete"] is True
+
+
+def test_multi_file_patch_lenient_separator_still_rejects_a_wrong_fix():
+    task = _task("gauntlet_multi_file_patch")
+    response = (
+        "<<<FILE: windows.py>>>\n"
+        "<<<SEARCH\n"
+        '    return start[11:16] + " to " + end[11:16]\n'
+        ">>>REPLACE\n"
+        '    return start[11:16] + " to " + end[11:16]\n'
+        "<<<END>>>\n"
+        "<<<FILE: alerts.py>>>\n"
+        "<<<SEARCH\n"
+        "    return window != expected\n"
+        ">>>REPLACE\n"
+        "    return window == expected\n"
+        "<<<END>>>"
+    )
+    result = BENCH.grade_multi_file_patch(response, task)
+    assert result["is_complete"] is False
+
+
+def test_voice_reply_accepts_no_cheese_as_dairy_free():
+    task = _task("hard_conv_voice_concise_memory")
+    reply = (
+        "Tacos could work. Seasoned black beans and chicken in tortillas with salsa "
+        "and avocado, no cheese, so that works for Michele, and you're done before five."
+    )
+    result = BENCH.grade_voice_reply(reply, task)
+    assert result["groups_ok"] is True
+    assert result["is_complete"] is True
+
+
+def test_devotional_accepts_verse_references_as_passage_identification():
+    task = _task("hard_write_structured_devotional")
+    text = (
+        "## Historical & Literary Context\n"
+        "Verse 12 sits inside Paul's argument in this letter, written from prison, "
+        "about contentment regardless of circumstances. See also 4:18.\n"
+        "## Linguistic Insight\n"
+        "The Greek term autarkeia and the verb endynamoo point to Christ's strength.\n"
+        "## Practical Application\n"
+        "Trust Christ to strengthen you in every circumstance.\n"
+    )
+    result = BENCH.grade_structured_prose(text, task)
+    assert result["groups_ok"] is True
 
