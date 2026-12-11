@@ -148,7 +148,7 @@ class HarnessClient(Protocol):
     def probe(self, model: str, prompt: str, *, cwd: str, timeout: float) -> CommandResult: ...
 
     def run(
-        self, model: str, prompt: str, *, cwd: str, log_path: str | None = None
+        self, model: str, prompt: str, *, cwd: str, log_path: str | None = None, session_id: str | None = None
     ) -> RunHandle: ...
 
     def sessions_in_worktree(self, worktree: str, *, cwd: str | None = None) -> list[dict[str, Any]]: ...
@@ -205,9 +205,13 @@ class OpenCodeClient:
         )
 
     def run(
-        self, model: str, prompt: str, *, cwd: str, log_path: str | None = None
+        self, model: str, prompt: str, *, cwd: str, log_path: str | None = None, session_id: str | None = None
     ) -> RunHandle:
-        argv = [self.binary, "run", "--auto", "-m", model, prompt]
+        argv = [self.binary, "run", "--auto", "-m", model]
+        if session_id:
+            # Continue an existing session on this model (throttle rotation).
+            argv += ["-s", session_id]
+        argv.append(prompt)
         with open(log_path, "ab") if log_path else contextlib.nullcontext(subprocess.DEVNULL) as handle:
             proc = subprocess.Popen(
                 argv,

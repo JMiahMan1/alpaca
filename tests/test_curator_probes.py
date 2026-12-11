@@ -218,3 +218,20 @@ def test_probe_states_are_separate_from_job_outcomes(tmp_path):
 
 def test_time_helpers_are_deterministic():
     assert abs(time.time() - time.time()) < 1.0
+
+
+def test_real_free_provider_throttle_messages_are_classified():
+    from curator.probes import classify_output
+
+    orca = (
+        "Error: Free model capacity is limited right now. Retry shortly, or add credits for higher,"
+        " more stable limits: https://www.orcarouter.ai/console/billing"
+    )
+    assert classify_output(orca, 1).state == "capacity_limited"
+    zen = (
+        "Error: Free usage limit reached. Free models work in OpenCode (https://opencode.ai);"
+        " subscribe to OpenCode Go to keep going"
+    )
+    assert classify_output(zen, 1).state == "quota_exhausted"
+    scope = "Error: This API key does not have access to model tencent/hy3-free. Manage this API key's access"
+    assert classify_output(scope, 1).state == "unavailable"

@@ -65,7 +65,9 @@ QUOTA_PATTERNS = re.compile(
     r"retry in \d|429|too many requests|rate limit",
     re.IGNORECASE,
 )
-CAPACITY_PATTERNS = re.compile(r"capacity limited|retry shortly|overloaded|503|502", re.IGNORECASE)
+CAPACITY_PATTERNS = re.compile(
+    r"capacity limited|capacity is limited|retry shortly|overloaded|503|502", re.IGNORECASE
+)
 SAFETY_PATTERNS = re.compile(r"content safety|safety screening|content filter|safety system|flagged", re.IGNORECASE)
 PAID_PATTERNS = re.compile(
     r"purchase pre-?paid credits|not available in your subscription|not available on the workers free|paid plan|"
@@ -77,7 +79,9 @@ TOO_LARGE_PATTERNS = re.compile(
 )
 TOOL_PATTERNS = re.compile(r"content[- ]type|tool call|tool_call|AiError|unsupported", re.IGNORECASE)
 UNAVAILABLE_PATTERNS = re.compile(
-    r"model not found|model is unavailable|deprecated|does not exist|no such model|unavailable|not enabled", re.IGNORECASE
+    r"model not found|model is unavailable|deprecated|does not exist|no such model|unavailable|not enabled|"
+    r"does not have access to model",
+    re.IGNORECASE,
 )
 
 

@@ -96,8 +96,11 @@ def make_harness_launcher(
         log_path = str(Path(log_dir) / f"{state.attempt_id}.log")
         state.log_path = log_path
         Path(log_dir).mkdir(parents=True, exist_ok=True)
-        handle = harness.run(entry.native_id, prompt, cwd=worktree, log_path=log_path)
-        state.session_id = ""
+        carried = str(getattr(state, "continue_session_id", "") or "")
+        # A throttled route's session continues on this model, so the work
+        # already done in it is kept; otherwise a new session starts.
+        handle = harness.run(entry.native_id, prompt, cwd=worktree, log_path=log_path, session_id=carried or None)
+        state.session_id = carried
         return handle
 
     return launcher

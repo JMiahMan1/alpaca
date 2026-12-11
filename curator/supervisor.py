@@ -29,7 +29,17 @@ from .harness import (
     running_shell_tool_secs,
 )
 from .probes import ProbeRunner, classify_output
-from .router import AttemptOutcome, Directive, PlanEntry, Router, TerminalResult
+from .router import (
+    THROTTLE_COOLDOWN_S,
+    THROTTLE_STATES,
+    AttemptOutcome,
+    Directive,
+    PlanEntry,
+    Router,
+    TerminalResult,
+    group_spent_evidence,
+    rotate_after_throttle,
+)
 from .scheduler import JobView, LaneScheduler, LeaseManager
 from .sessions import interrupt_active_in_worktree, list_sessions, verify_no_writer
 from .store import Store, epoch_to_iso, new_id, utc_now_iso
@@ -347,6 +357,9 @@ class AttemptState:
     prompt: str = ""
     log_path: str | None = None
     transport_retries: int = 0
+    # The harness session a throttled route left behind; the launcher
+    # continues it on this attempt's model instead of starting from zero.
+    continue_session_id: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -521,10 +534,23 @@ class Supervisor:
             self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
             return {"status": "failed", "reason": reason}
 
-        plan = self.router.build_plan(selection)
+        remaining = self.router.build_plan(selection)
         fallthroughs: list[dict[str, Any]] = []
         attempts = 0
-        for entry in plan:
+        # Throttle rotation: a provider "not now" hands the session to the next
+        # account group and defers the throttled group behind a cooldown.
+        throttled_groups: set[str] = set()
+        carry_session = ""
+        while remaining:
+            entry = remaining.pop(0)
+            if entry.concurrency_group in throttled_groups:
+                self.emit(
+                    job_id,
+                    "THROTTLE_COOLDOWN",
+                    {"native_id": entry.native_id, "group": entry.concurrency_group,
+                     "cooldown_s": THROTTLE_COOLDOWN_S},
+                )
+                self.sleep(THROTTLE_COOLDOWN_S)
             if not self.router.acquire(entry, self.leases, job_id):
                 self.emit(
                     job_id,
@@ -534,7 +560,8 @@ class Supervisor:
                 continue
             try:
                 while True:
-                    outcome = self._supervise_attempt(job, entry)
+                    outcome = self._supervise_attempt(job, entry, continue_session=carry_session)
+                    carry_session = ""
                     attempts += entry.attempt_numbers
                     directive = self.router.directive(outcome, entry)
                     if directive is Directive.DONE:
@@ -592,6 +619,24 @@ class Supervisor:
                         "ROUTE_FALLTHROUGH",
                         {"native_id": entry.native_id, "classification": classification},
                     )
+                    if classification in THROTTLE_STATES:
+                        remaining, skipped = rotate_after_throttle(remaining, entry, classification)
+                        throttled_groups.add(entry.concurrency_group)
+                        for item in skipped:
+                            fallthroughs.append(group_spent_evidence(item, entry))
+                        carry_session = str(outcome.terminal.evidence.get("session_id") or "")
+                        self.emit(
+                            job_id,
+                            "THROTTLE_ROTATE",
+                            {
+                                "native_id": entry.native_id,
+                                "group": entry.concurrency_group,
+                                "classification": classification,
+                                "session_id": carry_session,
+                                "next_native_id": remaining[0].native_id if remaining else "",
+                                "skipped": [item.native_id for item in skipped],
+                            },
+                        )
                     break
             finally:
                 self.router.release(entry)
@@ -601,8 +646,15 @@ class Supervisor:
         return {"status": "failed", "reason": reason, "attempts": attempts, "fallthroughs": fallthroughs}
 
     # -------------------------------------------------------------- attempts
-    def _supervise_attempt(self, job: dict[str, Any], entry: PlanEntry) -> AttemptOutcome:
-        """Launch one attempt and watch it: stalls restart the same model fresh."""
+    def _supervise_attempt(
+        self, job: dict[str, Any], entry: PlanEntry, *, continue_session: str = ""
+    ) -> AttemptOutcome:
+        """Launch one attempt and watch it: stalls restart the same model fresh.
+
+        ``continue_session`` is the session a throttled route left behind: the
+        first launch continues it on this route's model, so the work done so
+        far is kept. A stall restart after that is fresh, as always.
+        """
         brief_path = job.get("brief_path") or ""
         report_path = Path("data/curator/jobs") / job["id"] / REPORT_FILENAME
         watchdog = StallWatchdog(
@@ -613,8 +665,11 @@ class Supervisor:
         )
         while True:
             resume = entry.stall_restarts > 0 or entry.transport_retries > 0
-            prompt = self._prompt(brief_path, resume=resume)
-            state = AttemptState(attempt_id=new_id("att"), entry=entry, started_at=self.clock(), prompt=prompt)
+            carried = continue_session if not resume else ""
+            continue_session = ""
+            prompt = self._prompt(brief_path, resume=resume, continued=bool(carried))
+            state = AttemptState(attempt_id=new_id("att"), entry=entry, started_at=self.clock(), prompt=prompt,
+                                 continue_session_id=carried)
             entry.attempt_numbers += 1
             handle = self.launcher(entry, prompt, resume, state)
             state.handle = handle
@@ -626,6 +681,7 @@ class Supervisor:
                     "attempt_id": state.attempt_id,
                     "native_id": entry.native_id,
                     "resume": resume,
+                    "continued_session": carried,
                     "transport_retry": entry.transport_retries,
                     "stall_restart": entry.stall_restarts,
                 },
@@ -798,10 +854,17 @@ class Supervisor:
                 last_heartbeat = now
             self.sleep(self.config.poll_s)
 
-    def _prompt(self, brief_path: str, *, resume: bool) -> str:
+    def _prompt(self, brief_path: str, *, resume: bool, continued: bool = False) -> str:
         if not brief_path:
             return "Read the instructions in the brief and carry them out."
         instruction = f"Read the instructions in {brief_path} and carry them out."
+        if continued:
+            return (
+                f"Continue carrying out the instructions in {brief_path} from where this session stopped:"
+                " the previous model was throttled by its provider. First run git status and"
+                " git log --oneline -5 in this worktree, keep what is right, do not redo finished steps,"
+                " and commit after each working step."
+            )
         if resume:
             instruction = (
                 f"{instruction} This is a FRESH session resuming after a stall: first run git status,"
@@ -863,7 +926,13 @@ class Supervisor:
             outcome = classify_output(log_tail, exit_code)
             return AttemptOutcome(
                 exit_code=exit_code,
-                terminal=TerminalResult(ok=False, error_class=outcome.state, detail=outcome.sanitized_error),
+                terminal=TerminalResult(
+                    ok=False,
+                    error_class=outcome.state,
+                    detail=outcome.sanitized_error,
+                    # A throttled route hands this session to the next route.
+                    evidence={"session_id": state.session_id} if state.session_id else {},
+                ),
                 log_tail=log_tail,
             )
         verified, reasons = self.verify_completion(job, report, log_tail, state.session_id)

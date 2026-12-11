@@ -113,10 +113,15 @@ def test_quota_and_capacity_failures_fall_through_with_evidence(store, routes):
         selection_for(store, routes, kind="frontend_ui"), attempt, on_event=lambda kind, payload: events.append((kind, payload))
     )
     assert result.status == "done"
-    assert calls[:3] == [DS, KIMI, FLINT]
+    # DS spent the opencode free quota, so FLINT (same account group) is not
+    # tried: it would hit the same "Free usage limit reached".
+    assert FLINT not in calls
+    assert calls[:2] == [DS, KIMI]
     classifications = [item["classification"] for item in result.fallthroughs]
-    assert classifications[:2] == ["quota_exhausted", "capacity_limited"]
+    assert classifications[:3] == ["quota_exhausted", "quota_exhausted", "capacity_limited"]
     assert result.fallthroughs[0]["detail"] == "usage limit reached"
+    assert result.fallthroughs[1]["native_id"] == FLINT
+    assert "quota spent" in result.fallthroughs[1]["detail"]
     kinds = [kind for kind, _payload in events]
     assert kinds.count("ROUTE_FALLTHROUGH") == 2
 
@@ -222,3 +227,62 @@ def test_worktree_lease_allows_one_job_per_worktree(store, tmp_path):
     assert leases.acquire_worktree(worktree, "job_1") is not None
     assert leases.acquire_worktree(worktree, "job_2") is None
     assert leases.acquire_worktree(str(tmp_path / "other"), "job_2") is not None
+
+
+# ------------------------------------------------------------ throttle rotation
+def _plan(*native_ids: str, groups: dict[str, str] | None = None):
+    from types import SimpleNamespace
+
+    groups = groups or {}
+    ranked = [
+        SimpleNamespace(route=route_row(native, **({"concurrency_group": groups[native]} if native in groups else {})))
+        for native in native_ids
+    ]
+    return SimpleNamespace(ranked=ranked)
+
+
+ORCA_DS = "orcarouter/deepseek/deepseek-v4-flash-free"
+ORCA_GLM = "orcarouter/z-ai/glm-5.3-flash-free"
+OR_NEM = "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"
+
+
+def test_a_capacity_throttle_rotates_to_another_group_before_the_same_group():
+    sleeps: list[float] = []
+    router = Router(sleep=sleeps.append)
+    calls: list[str] = []
+
+    def attempt(entry):
+        calls.append(entry.native_id)
+        if entry.native_id == ORCA_DS:
+            return failed_outcome("capacity_limited", detail="Free model capacity is limited right now")
+        if entry.native_id == OR_NEM:
+            return failed_outcome("rate_limited", detail="429")
+        return ok_outcome()
+
+    result = router.run_job(_plan(ORCA_DS, ORCA_GLM, OR_NEM), attempt)
+    assert result.status == "done"
+    # GLM shares OrcaRouter's free capacity, so Nemotron (OpenRouter) goes first.
+    assert calls == [ORCA_DS, OR_NEM, ORCA_GLM]
+    # Coming back to the throttled group waits out a cooldown first.
+    from curator.router import THROTTLE_COOLDOWN_S
+
+    assert sleeps == [THROTTLE_COOLDOWN_S]
+
+
+def test_rotate_after_throttle_defers_or_drops_the_throttled_group():
+    from curator.router import PlanEntry, rotate_after_throttle
+
+    def entry(native):
+        return PlanEntry(route=route_row(native), provider=native.split("/")[0])
+
+    throttled = entry(ORCA_DS)
+    rest = [entry(ORCA_GLM), entry(OR_NEM)]
+    deferred, skipped = rotate_after_throttle(rest, throttled, "capacity_limited")
+    assert [item.native_id for item in deferred] == [OR_NEM, ORCA_GLM]
+    assert skipped == []
+
+    rest = [entry(ORCA_GLM), entry(OR_NEM)]
+    kept, skipped = rotate_after_throttle(rest, throttled, "quota_exhausted")
+    assert [item.native_id for item in kept] == [OR_NEM]
+    assert [item.native_id for item in skipped] == [ORCA_GLM]
+    assert skipped[0].status == "skipped_group_spent"

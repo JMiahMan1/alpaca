@@ -785,3 +785,119 @@ def test_the_watchdog_checks_before_it_calls_a_stall(worktree):
     assert diagnosis is not None
     assert diagnosis.quiet_s >= 300
     assert diagnosis.evidence["part_types"] == ["text"]
+
+
+# ------------------------------------------------------------ throttle rotation
+def throttled_worker(harness: FakeHarness, worktree: str, session_id: str, message: str) -> Callable[..., Any]:
+    """An attempt that does some work in a session, then its provider throttles it."""
+
+    def behavior(entry: Any, prompt: str, resume: bool, state: Any) -> FakeHandle:
+        harness.add_session(session_id, worktree)
+        harness.set_message(session_id, [FakeHarness.text_part("working")])
+        state.log_path = str(Path(worktree).parent / f"{state.attempt_id}.log")
+        Path(state.log_path).write_text(f"> build\nError: {message}\n", encoding="utf-8")
+        return FakeHandle(exit_after=2, exit_code=1)
+
+    return behavior
+
+
+def test_a_throttled_route_hands_its_session_to_the_next_group(store, worktree, harness, tmp_path, monkeypatch):
+    from curator.router import THROTTLE_COOLDOWN_S
+    from tests.curator_fakes import route_row
+
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    launcher = scripted_launcher(behaviors)
+    supervisor = make_supervisor(store, harness, launcher, clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    behaviors.append(throttled_worker(harness, worktree, "ses_orca",
+                                      "Free model capacity is limited right now. Retry shortly"))
+    behaviors.append(finishing_worker(worktree, job_dir(tmp_path, job_id)))
+
+    orca_ds = route_row("orcarouter/deepseek/deepseek-v4-flash-free")
+    orca_glm = route_row("orcarouter/z-ai/glm-5.3-flash-free")
+    nemotron = route_row("openrouter/nvidia/nemotron-3-ultra-550b-a55b:free")
+    plan = SimpleNamespace(ranked=[SimpleNamespace(route=r) for r in (orca_ds, orca_glm, nemotron)])
+
+    result = supervisor.run(job_id, plan)
+
+    assert result["status"] == "awaiting_review"
+    calls = launcher.calls
+    # Rotation skips GLM (same OrcaRouter capacity) and goes to OpenRouter.
+    assert [call["entry"].native_id for call in calls] == [orca_ds["native_id"], nemotron["native_id"]]
+    # The second model continues the throttled session instead of starting over.
+    assert calls[0]["state"].continue_session_id == ""
+    assert calls[1]["state"].continue_session_id == "ses_orca"
+    assert calls[1]["resume"] is False
+    assert "Continue carrying out" in calls[1]["prompt"]
+    assert "throttled" in calls[1]["prompt"]
+    rotate = next(e for e in store.events(job_id) if e["type"] == "THROTTLE_ROTATE")
+    assert rotate["payload"]["classification"] == "capacity_limited"
+    assert rotate["payload"]["session_id"] == "ses_orca"
+    assert rotate["payload"]["next_native_id"] == nemotron["native_id"]
+    assert "THROTTLE_COOLDOWN" not in event_types(store, job_id)
+    assert THROTTLE_COOLDOWN_S > 0
+
+
+def test_a_spent_group_quota_skips_its_other_routes(store, worktree, harness, tmp_path, monkeypatch):
+    from tests.curator_fakes import route_row
+
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    launcher = scripted_launcher(behaviors)
+    supervisor = make_supervisor(store, harness, launcher, clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    behaviors.append(throttled_worker(harness, worktree, "ses_zen", "Free usage limit reached."))
+    behaviors.append(finishing_worker(worktree, job_dir(tmp_path, job_id)))
+
+    zen_ds = route_row("opencode/deepseek-v4.1-flash-free")
+    zen_mimo = route_row("opencode/mimo-v2.6-flash-free")
+    nemotron = route_row("openrouter/nvidia/nemotron-3-ultra-550b-a55b:free")
+    plan = SimpleNamespace(ranked=[SimpleNamespace(route=r) for r in (zen_ds, zen_mimo, nemotron)])
+
+    result = supervisor.run(job_id, plan)
+
+    assert result["status"] == "awaiting_review"
+    assert [c["entry"].native_id for c in launcher.calls] == [zen_ds["native_id"], nemotron["native_id"]]
+    assert launcher.calls[1]["state"].continue_session_id == "ses_zen"
+    rotate = next(e for e in store.events(job_id) if e["type"] == "THROTTLE_ROTATE")
+    assert rotate["payload"]["skipped"] == [zen_mimo["native_id"]]
+
+
+def test_the_harness_launcher_continues_a_carried_session(tmp_path):
+    from curator.__main__ import make_harness_launcher
+
+    harness = FakeHarness(worktree=str(tmp_path))
+    launcher = make_harness_launcher(harness, worktree=str(tmp_path), log_dir=str(tmp_path / "logs"))
+    entry = SimpleNamespace(native_id="openrouter/nvidia/nemotron-3-ultra-550b-a55b:free")
+    state = SimpleNamespace(attempt_id="att_1", log_path=None, session_id="", continue_session_id="ses_orca")
+    launcher(entry, "continue", False, state)
+    assert harness.runs[-1] == {"model": entry.native_id, "session_id": "ses_orca"}
+    assert state.session_id == "ses_orca"
+
+    fresh = SimpleNamespace(attempt_id="att_2", log_path=None, session_id="", continue_session_id="")
+    launcher(entry, "start", False, fresh)
+    assert harness.runs[-1]["session_id"] is None
+    assert fresh.session_id == ""
+
+
+def test_opencode_run_passes_the_session_to_continue(monkeypatch, tmp_path):
+    import subprocess as sp
+
+    from curator.harness import OpenCodeClient
+
+    seen: dict[str, Any] = {}
+
+    class P:
+        pid = os.getpid()
+
+        def __init__(self, argv, **_kw):
+            seen["argv"] = argv
+
+    monkeypatch.setattr(sp, "Popen", P)
+    OpenCodeClient(binary="opencode").run("m/x", "go", cwd=str(tmp_path), session_id="ses_1")
+    assert seen["argv"] == ["opencode", "run", "--auto", "-m", "m/x", "-s", "ses_1", "go"]
+    OpenCodeClient(binary="opencode").run("m/x", "go", cwd=str(tmp_path))
+    assert seen["argv"] == ["opencode", "run", "--auto", "-m", "m/x", "go"]

@@ -27,6 +27,14 @@ FALLTHROUGH_STATES = frozenset(TERMINAL_FOR_REQUEST) | {"transport_error_exhaust
 TRANSPORT_STATES = frozenset({"transport_error"})
 # Stop the job for correction instead of churning providers.
 STOP_STATES = frozenset({"caller_error", "invalid_brief"})
+# A provider throttle: the route answered "not now", not "cannot do it". The
+# job rotates to another account group, carries the harness session over, and
+# comes back to the throttled group last, after a cooldown.
+THROTTLE_STATES = frozenset({"rate_limited", "capacity_limited", "quota_exhausted"})
+# A quota is spent for the whole account group, so its other routes are skipped
+# for this request; capacity and rate limits only defer them.
+GROUP_SPENT_STATES = frozenset({"quota_exhausted"})
+THROTTLE_COOLDOWN_S = 60.0
 
 
 class Directive(Enum):
@@ -114,6 +122,28 @@ class JobResult:
             "fallthroughs": list(self.fallthroughs),
             "reason": self.reason,
         }
+
+
+def rotate_after_throttle(
+    remaining: Sequence[PlanEntry],
+    throttled: PlanEntry,
+    error_class: str,
+) -> tuple[list[PlanEntry], list[PlanEntry]]:
+    """Reorder the rest of a plan after a provider throttle.
+
+    Routes in the throttled account group share its limit, so trying them next
+    only repeats the throttle. They move behind every other group in strength
+    order; when the group's quota is spent they are dropped for this request.
+    Returns ``(new_remaining, skipped)``.
+    """
+    group = throttled.concurrency_group
+    same = [entry for entry in remaining if entry.concurrency_group == group]
+    other = [entry for entry in remaining if entry.concurrency_group != group]
+    if error_class in GROUP_SPENT_STATES:
+        for entry in same:
+            entry.status = "skipped_group_spent"
+        return other, same
+    return other + same, []
 
 
 class Router:
@@ -207,10 +237,14 @@ class Router:
         and capacity failures fall through with evidence, and a caller error
         stops the job for correction.
         """
-        plan = self.build_plan(selection, leases, owner_id)
+        remaining = self.build_plan(selection, leases, owner_id)
         attempts = 0
         fallthroughs: list[dict[str, Any]] = []
-        for entry in plan:
+        throttled_groups: set[str] = set()
+        while remaining:
+            entry = remaining.pop(0)
+            if entry.concurrency_group in throttled_groups:
+                self.sleep(THROTTLE_COOLDOWN_S)
             if not self.acquire(entry, leases, owner_id):
                 if on_event:
                     on_event(
@@ -283,6 +317,12 @@ class Router:
                                 "classification": fallthroughs[-1]["classification"],
                             },
                         )
+                    classification = fallthroughs[-1]["classification"]
+                    if classification in THROTTLE_STATES:
+                        throttled_groups.add(entry.concurrency_group)
+                        remaining, skipped = rotate_after_throttle(remaining, entry, classification)
+                        for item in skipped:
+                            fallthroughs.append(group_spent_evidence(item, entry))
                     break
             finally:
                 self.release(entry)
@@ -307,6 +347,19 @@ class Router:
         if entry.lease is not None and self.leases is not None:
             self.leases.release(entry.lease)
         entry.lease = None
+
+
+def group_spent_evidence(entry: PlanEntry, spent_by: PlanEntry) -> dict[str, Any]:
+    """Terminal evidence for a route skipped because its group's quota is spent."""
+    return {
+        "route_id": entry.route_id,
+        "native_id": entry.native_id,
+        "provider": entry.provider,
+        "classification": "quota_exhausted",
+        "detail": f"account group {entry.concurrency_group} quota spent (seen on {spent_by.native_id})",
+        "evidence_at": utc_now_iso(),
+        "exit_code": None,
+    }
 
 
 def certificate_from_fallthroughs(

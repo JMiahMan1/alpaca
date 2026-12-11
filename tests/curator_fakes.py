@@ -143,7 +143,10 @@ class FakeHarness:
         self.probes.append((model, prompt))
         return CommandResult(["probe"], 0, "OK\n", "")
 
-    def run(self, model: str, prompt: str, *, cwd: str, log_path: str | None = None) -> FakeHandle:
+    def run(self, model: str, prompt: str, *, cwd: str, log_path: str | None = None,
+            session_id: str | None = None) -> FakeHandle:
+        self.runs = getattr(self, "runs", [])
+        self.runs.append({"model": model, "session_id": session_id})
         return FakeHandle(exit_after=1)
 
 
