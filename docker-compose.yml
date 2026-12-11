@@ -555,11 +555,13 @@ services:
       # The SQLite store lives at data/curator/curator.db, beside job artifacts.
       - ./data:/app/data
       # The image carries its own OpenCode 2.x (Dockerfile.curator); the host
-      # lends only its auth and config. Catalog discovery and probes go through
-      # the real CLI (free Zen only accepts it). OpenCode's session database
-      # lives in a volume so a restart keeps the sessions of running jobs.
+      # lends only its auth and config, read-only, and curator/opencode_setup.py
+      # copies them in at start with OPENCODE_ZEN_API_KEY (.env) as the Zen key.
+      # Catalog discovery and probes go through the real CLI (free Zen only
+      # accepts it). OpenCode's session database lives in a volume so a restart
+      # keeps the sessions of running jobs.
       - curator-opencode:/home/alpaca/.local/share/opencode
-      - /home/jeremiah/.local/share/opencode/auth.json:/home/alpaca/.local/share/opencode/auth.json:ro
+      - /home/jeremiah/.local/share/opencode/auth.json:/opt/opencode-auth.json:ro
       - /home/jeremiah/.config/opencode:/opt/opencode-config:ro
     env_file:
       - ./.env

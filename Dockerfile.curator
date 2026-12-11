@@ -19,9 +19,9 @@ COPY online_providers.py .
 # OpenCode writes to its config, data, state and cache directories. Create
 # them here, owned by the runtime user: otherwise the auth.json bind mount
 # makes Docker create ~/.local/share/opencode as root and every opencode call
-# fails. The host config is mounted read-only at /opt/opencode-config and
-# copied into the writable ~/.config/opencode at start (OpenCode 2.x writes
-# service.json there).
+# fails. The host config and auth are mounted read-only under /opt and
+# copied into the writable home at start (curator/opencode_setup.py), with
+# OPENCODE_ZEN_API_KEY from .env as the Zen key.
 RUN useradd -u 1000 -m -s /bin/bash alpaca \
     && mkdir -p /home/alpaca/.config/opencode /home/alpaca/.local/share/opencode \
         /home/alpaca/.local/state /home/alpaca/.cache \
@@ -29,4 +29,4 @@ RUN useradd -u 1000 -m -s /bin/bash alpaca \
 USER alpaca
 ENV CURATOR_HOST=0.0.0.0 CURATOR_PORT=11436
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD curl -fsS http://127.0.0.1:11436/health || exit 1
-CMD ["sh", "-c", "if [ -d /opt/opencode-config ]; then cp -a /opt/opencode-config/. \"$HOME/.config/opencode/\"; fi; exec python -m curator serve"]
+CMD ["sh", "-c", "python -m curator.opencode_setup && exec python -m curator serve"]
