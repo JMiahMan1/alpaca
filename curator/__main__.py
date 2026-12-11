@@ -10,6 +10,7 @@ Phase 1 commands::
     python -m curator jobs
     python -m curator events <job-id>
     python -m curator sweep [--dry-run]
+    python -m curator serve [--host 127.0.0.1] [--port 11436]
 
 The run command is an API client, not a second database writer. It accepts a
 preferred free model and never a paid first model. Events are persisted first
@@ -81,6 +82,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sweep = sub.add_parser("sweep", help="session cleanup sweep")
     sweep.add_argument("--dry-run", action="store_true")
+
+    serve = sub.add_parser("serve", help="run the curator HTTP service (default 127.0.0.1:11436)")
+    serve.add_argument("--host", default=None, help="bind address (default $CURATOR_HOST or 127.0.0.1)")
+    serve.add_argument("--port", type=int, default=None, help="port (default $CURATOR_PORT or 11436)")
     return parser
 
 
@@ -287,6 +292,13 @@ def cmd_sweep(args: argparse.Namespace, store: Store) -> int:
     return 0
 
 
+def cmd_serve(args: argparse.Namespace, store: Store) -> int:
+    from .server import serve
+
+    serve(args.host, args.port, store=store)
+    return 0
+
+
 COMMANDS = {
     "run": cmd_run,
     "watch": cmd_watch,
@@ -296,6 +308,7 @@ COMMANDS = {
     "jobs": cmd_jobs,
     "events": cmd_events,
     "sweep": cmd_sweep,
+    "serve": cmd_serve,
 }
 
 

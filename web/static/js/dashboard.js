@@ -79,6 +79,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const tabBtnAudio = document.getElementById('tab-btn-audio');
     const tabBtnPodcast = document.getElementById('tab-btn-podcast');
     const tabBtnWhatsNew = document.getElementById('tab-btn-whats-new');
+    const tabBtnCurator = document.getElementById('tab-btn-curator');
     const viewMonitor = document.getElementById('view-monitor');
     const viewGeneral = document.getElementById('view-general');
     const viewShared = document.getElementById('view-shared');
@@ -90,6 +91,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const viewAudio = document.getElementById('view-audio');
     const viewPodcast = document.getElementById('view-podcast');
     const viewWhatsNew = document.getElementById('view-whats-new');
+    const viewCurator = document.getElementById('view-curator');
 
 
     // Controls Elements
@@ -301,6 +303,7 @@ document.addEventListener('DOMContentLoaded', () => {
         tabBtnAudio.classList.remove('active');
         tabBtnPodcast.classList.remove('active');
         if (tabBtnWhatsNew) tabBtnWhatsNew.classList.remove('active');
+        if (tabBtnCurator) tabBtnCurator.classList.remove('active');
         document.querySelectorAll('.main-tabs .nav-tab').forEach(btn => btn.setAttribute('aria-selected', 'false'));
 
         // Hide views
@@ -315,6 +318,7 @@ document.addEventListener('DOMContentLoaded', () => {
         viewAudio.classList.add('d-none');
         viewPodcast.classList.add('d-none');
         if (viewWhatsNew) viewWhatsNew.classList.add('d-none');
+        if (viewCurator) viewCurator.classList.add('d-none');
         
         // Stop both polls to start clean
         stopMonitorPolling();
@@ -367,6 +371,10 @@ document.addEventListener('DOMContentLoaded', () => {
         } else if (tabName === 'whats-new') {
             if (tabBtnWhatsNew) tabBtnWhatsNew.classList.add('active');
             if (viewWhatsNew) viewWhatsNew.classList.remove('d-none');
+        } else if (tabName === 'curator') {
+            // curator.js loads its data on the tabChanged event below.
+            if (tabBtnCurator) tabBtnCurator.classList.add('active');
+            if (viewCurator) viewCurator.classList.remove('d-none');
         }
         const activeBtn = document.querySelector('.main-tabs .nav-tab.active');
         if (activeBtn) {
@@ -393,6 +401,7 @@ document.addEventListener('DOMContentLoaded', () => {
     tabBtnAudio.addEventListener('click', () => switchTab('audio'));
     tabBtnPodcast.addEventListener('click', () => switchTab('podcast'));
     if (tabBtnWhatsNew) tabBtnWhatsNew.addEventListener('click', () => switchTab('whats-new'));
+    if (tabBtnCurator) tabBtnCurator.addEventListener('click', () => switchTab('curator'));
 
     // Image Studio (Stable Diffusion)
 

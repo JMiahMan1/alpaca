@@ -394,6 +394,9 @@ services:
       OLLAMA_SERVER_URLS: "http://llama-server:8080"
       PROXY_SERVER_URLS: "http://host.docker.internal:11434"
       AUDIO_SERVER_URL: "http://audio-server:8082"
+      # The model curator service (alpaca-curator), for the Curator tab.
+      CURATOR_URL: "http://alpaca-curator:11436"
+      CURATOR_TOKEN: "${CURATOR_TOKEN:-}"
       ROUTER_MODELS_DIR: "/router-models"
       MODELS_DIR: "/models"
       MODELS_INI_PATH: "/router-models/models.ini"
@@ -530,6 +533,47 @@ services:
       - "host.docker.internal:host-gateway"
     depends_on:
       llama-server:
+        condition: service_started
+
+  alpaca-curator:
+    # Model curator (docs/MODEL_CURATOR.md): route catalog, probe health,
+    # curated selections, and supervised jobs, over HTTP for the dashboard and
+    # other Alpaca services. Published on the host loopback only; the dashboard
+    # reaches it by name on the compose network. Set CURATOR_TOKEN in .env to
+    # require a bearer token (alpaca-web forwards it).
+    build:
+      context: .
+      dockerfile: Dockerfile.curator
+    container_name: alpaca-curator
+    restart: always
+    mem_limit: 512m
+    ports:
+      - "127.0.0.1:11436:11436"
+    volumes:
+      - ./curator:/app/curator:ro
+      - ./online_providers.py:/app/online_providers.py:ro
+      # The SQLite store lives at data/curator/curator.db, beside job artifacts.
+      - ./data:/app/data
+      # Host OpenCode CLI + auth/config, as in alpaca-web: catalog discovery and
+      # probes go through the real CLI (free Zen only accepts it).
+      - /home/jeremiah/.opencode/bin/opencode:/usr/local/bin/opencode:ro
+      - /home/jeremiah/.local/share/opencode/auth.json:/home/alpaca/.local/share/opencode/auth.json:ro
+      - /home/jeremiah/.config/opencode:/home/alpaca/.config/opencode:ro
+    env_file:
+      - ./.env
+    environment:
+      TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
+      CURATOR_HOST: 0.0.0.0
+      CURATOR_PORT: "11436"
+      CURATOR_TOKEN: "${CURATOR_TOKEN:-}"
+      PROXY_URL: "http://host.docker.internal:11434"
+      LLAMA_SERVER_URL: "http://llama-server:8080"
+      PRISM_LLAMA_SERVER_URL: "http://llama-server-prism:8082"
+      VISION_LLAMA_SERVER_URL: "http://llama-server-vision:8084"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      alpaca-proxy:
         condition: service_started
 
   sd-server:

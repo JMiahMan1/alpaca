@@ -22,10 +22,11 @@ Alpaca is an LLM model management, benchmarking, and telemetry dashboard for loc
 | `alpaca-proxy` | `Dockerfile.proxy` (FastAPI/Uvicorn) | Model router, proxy, slot management | **host** | 11434 |
 | `alpaca-web` | `Dockerfile.web` (Flask/SocketIO) | Dashboard, benchmark runner, podcast mixing | Compose | 5000 |
 | `alpaca-telemetry` | `Dockerfile.proxy` (async daemon) | Polls metrics, writes telemetry logs | Compose | - |
+| `alpaca-curator` | `Dockerfile.curator` (FastAPI/Uvicorn) | Model curator: route catalog, probe health, curated selections, supervised jobs ([docs/MODEL_CURATOR.md](docs/MODEL_CURATOR.md)); the dashboard's Curator tab relays to it | Compose | `127.0.0.1:11436` host |
 | `alpaca-indexer` | `Dockerfile.proxy` (one-shot) | Model reindexing at startup | Compose | - |
 | `whisper` | `rhasspy/wyoming-whisper` (CPU) | Speech-to-text for Jarvis voice | Compose | 10300 |
 
-**Rebuild vs restart:** `web/`, `llm_benchmark_suite.py`, `online_providers.py`, `analyzer.py`, `sandbox_exec.py`, `benchmark_tests.json`, `manuscript_rubric.py`, `alpaca-puller.py`, `data/` are bind-mounted (restart only). `alpaca-proxy.py`, `audio_server.py`, `tts_text.py`, `voice_clone.py`, `audio_loops.py` are COPYed into images and need `sudo docker compose up -d --build <service>` (`audio_loops.py` is also in `alpaca-arcade`).
+**Rebuild vs restart:** `curator/` (bind-mounted into `alpaca-curator`), `web/`, `llm_benchmark_suite.py`, `online_providers.py`, `analyzer.py`, `sandbox_exec.py`, `benchmark_tests.json`, `manuscript_rubric.py`, `alpaca-puller.py`, `data/` are bind-mounted (restart only). `alpaca-proxy.py`, `audio_server.py`, `tts_text.py`, `voice_clone.py`, `audio_loops.py` are COPYed into images and need `sudo docker compose up -d --build <service>` (`audio_loops.py` is also in `alpaca-arcade`).
 
 **Time zone:** containers default to UTC; set `TZ=` in `.env` to host zone. Changing TZ requires recreating containers (`docker compose up -d`), not restart; recreating `alpaca-web` kills a running benchmark, so wait until idle.
 

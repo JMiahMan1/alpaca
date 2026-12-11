@@ -3976,6 +3976,41 @@ def save_thermal_watchdog_api():
         return jsonify({"error": str(e)}), 500
 
 
+#: The model curator service (docker-compose.yml alpaca-curator). The dashboard
+#: reaches it by name on the compose network and forwards CURATOR_TOKEN.
+CURATOR_URL = os.environ.get("CURATOR_URL", "http://alpaca-curator:11436").rstrip("/")
+CURATOR_TOKEN = os.environ.get("CURATOR_TOKEN", "").strip()
+#: Curator paths the dashboard may call, by method. Anything else is a 404, so
+#: the web app never becomes an open relay to the curator.
+_CURATOR_GET = re.compile(r"^(health|routes|route-health|jobs|jobs/[A-Za-z0-9_-]+|jobs/[A-Za-z0-9_-]+/events)$")
+_CURATOR_POST = re.compile(r"^(curate|catalog/refresh)$")
+
+
+@app.route("/api/curator/<path:sub>", methods=["GET", "POST"])
+def curator_proxy_api(sub: str):
+    """Relay the Curator tab's calls to the alpaca-curator service."""
+    allowed = _CURATOR_GET if request.method == "GET" else _CURATOR_POST
+    if not allowed.match(sub):
+        return jsonify({"error": "unknown curator endpoint"}), 404
+    target = f"{CURATOR_URL}/health" if sub == "health" else f"{CURATOR_URL}/api/{sub}"
+    headers = {"Authorization": f"Bearer {CURATOR_TOKEN}"} if CURATOR_TOKEN else {}
+    # A catalog refresh walks every provider; give it room, keep reads snappy.
+    timeout = 120.0 if sub == "catalog/refresh" else 15.0
+    try:
+        if request.method == "GET":
+            params = {"after": request.args["after"]} if "after" in request.args else None
+            resp = httpx.get(target, headers=headers, params=params, timeout=timeout)
+        else:
+            resp = httpx.post(target, headers=headers, json=request.get_json(silent=True) or {}, timeout=timeout)
+    except httpx.HTTPError as exc:
+        return jsonify({"error": "curator service unreachable", "detail": type(exc).__name__}), 502
+    try:
+        body = resp.json()
+    except ValueError:
+        body = {"error": "curator returned a non-JSON response"}
+    return jsonify(body), resp.status_code
+
+
 @app.route("/api/online/providers", methods=["GET"])
 def get_online_providers_credentials_api():
     """Return configured status and masked keys for all online providers."""

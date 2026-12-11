@@ -1,0 +1,16 @@
+# Alpaca model curator service (python -m curator serve).
+# The curator package and online_providers.py are bind-mounted by
+# docker-compose.yml, so a git pull plus a restart picks up changes; the copies
+# below only make the image runnable on its own.
+FROM python:3.13-slim
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir fastapi uvicorn httpx
+COPY curator ./curator
+COPY online_providers.py .
+RUN useradd -u 1000 -m -s /bin/bash alpaca && chown -R alpaca:alpaca /app
+USER alpaca
+ENV CURATOR_HOST=0.0.0.0 CURATOR_PORT=11436
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD curl -fsS http://127.0.0.1:11436/health || exit 1
+CMD ["python", "-m", "curator", "serve"]

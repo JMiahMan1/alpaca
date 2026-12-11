@@ -65,6 +65,20 @@ Proposed package boundaries are deliberately small:
 | `curator/store.py` | SQLite migrations, transactions, retention, and sanitized event persistence. |
 | `curator/api.py` | Curate, OpenAI-compatible, Anthropic-compatible, MCP, job, and read-only dashboard APIs. |
 
+### 2.1 Running as an Alpaca service
+
+The curator runs as the `alpaca-curator` compose service (`Dockerfile.curator`, `python -m curator serve`). It is published on the host loopback only (`127.0.0.1:11436`); `alpaca-web` reaches it by name (`CURATOR_URL=http://alpaca-curator:11436`) and relays a fixed allowlist of calls under `/api/curator/*` for the dashboard's Curator tab, behind the dashboard's own auth. Setting `CURATOR_TOKEN` in `.env` makes every endpoint except `/health` require `Authorization: Bearer <token>`; `alpaca-web` forwards it. The `curator/` package and `online_providers.py` are bind-mounted, so a pull plus a restart picks up changes. The store is `data/curator/curator.db`, shared with the CLI.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /health` | Liveness, version, whether a token is required, store path. |
+| `GET /api/routes` | The persisted catalog. |
+| `GET /api/route-health` | Sanitized text and tool-call probe state per route, with reset time. |
+| `POST /api/catalog/refresh` | Rediscover OpenCode, online-provider, and local routes. |
+| `POST /api/curate` | A ranked selection for a `Constraints` body; unknown fields are rejected. Never launches a harness or spends. |
+| `GET /api/jobs`, `GET /api/jobs/{id}` | Jobs and one job. |
+| `GET /api/jobs/{id}/events?after=<sequence>` | Persisted job events, including `THROTTLE_ROTATE`. |
+
 These modules replace seven hand-written scripts: `oc_free_run.sh`, `queue_run.sh`, `lane.sh`, `provider_status.py`, `stallwatch.sh`, `ocmon.sh`, and `watch_mission.sh`, plus the ad-hoc session cleanup. Section 14 maps each script and each operating lesson to the component that owns it and the test that proves it. The scripts are the acceptance specification, not an implementation shortcut: where they encode a behaviour that cost time or money, the curator must reproduce the fixed behaviour and its regression test.
 
 There are two routing planes because an agent CLI is not necessarily an OpenAI chat endpoint:
