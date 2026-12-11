@@ -554,11 +554,13 @@ services:
       - ./online_providers.py:/app/online_providers.py:ro
       # The SQLite store lives at data/curator/curator.db, beside job artifacts.
       - ./data:/app/data
-      # Host OpenCode CLI + auth/config, as in alpaca-web: catalog discovery and
-      # probes go through the real CLI (free Zen only accepts it).
-      - /home/jeremiah/.opencode/bin/opencode:/usr/local/bin/opencode:ro
+      # The image carries its own OpenCode 2.x (Dockerfile.curator); the host
+      # lends only its auth and config. Catalog discovery and probes go through
+      # the real CLI (free Zen only accepts it). OpenCode's session database
+      # lives in a volume so a restart keeps the sessions of running jobs.
+      - curator-opencode:/home/alpaca/.local/share/opencode
       - /home/jeremiah/.local/share/opencode/auth.json:/home/alpaca/.local/share/opencode/auth.json:ro
-      - /home/jeremiah/.config/opencode:/home/alpaca/.config/opencode:ro
+      - /home/jeremiah/.config/opencode:/opt/opencode-config:ro
     env_file:
       - ./.env
     environment:
@@ -569,6 +571,8 @@ services:
       # Where POST /api/jobs may run an agent: the host's data/curator/worktrees
       # by default. Mount more directories and list them here to widen it.
       CURATOR_WORKTREE_ROOTS: "${CURATOR_WORKTREE_ROOTS:-/app/data/curator/worktrees}"
+      # OpenCode providers that are the household's own servers: never a route.
+      CURATOR_OPENCODE_SKIP_PROVIDERS: "${CURATOR_OPENCODE_SKIP_PROVIDERS:-jarvis-server}"
       PROXY_URL: "http://host.docker.internal:11434"
       LLAMA_SERVER_URL: "http://llama-server:8080"
       PRISM_LLAMA_SERVER_URL: "http://llama-server-prism:8082"
@@ -746,5 +750,6 @@ volumes:
   audio-models:
   audio-voices:
   alpaca-tls-data:
+  curator-opencode:
 
 

@@ -111,7 +111,8 @@ class FakeHarness:
                     return {"data": session}
             return None
         if path == "/api/model":
-            return {"data": [{"id": "opencode/deepseek-v4.1-flash-free", "context": 131072}]}
+            default = {"data": [{"id": "opencode/deepseek-v4.1-flash-free", "context": 131072}]}
+            return getattr(self, "api_data", default)
         return None
 
     def api_post(self, path: str, *, cwd: str) -> Any:

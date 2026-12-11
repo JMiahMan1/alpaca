@@ -85,7 +85,69 @@ def test_discover_opencode_keeps_exact_native_ids(tmp_path):
 def _discover(harness):
     from curator.catalog import discover_opencode
 
-    return discover_opencode(harness, cwd="/tmp")
+    return discover_opencode(harness, cwd="/tmp", retry_delay=0)
+
+
+def _v2_row(
+    provider, model, *, cost_in=0, cost_out=0, context=131072, inputs=("text",), tools=True, enabled=True, base_url=""
+):
+    return {
+        "settings": {"baseURL": base_url} if base_url else {},
+        "id": model,
+        "modelID": model,
+        "providerID": provider,
+        "name": model,
+        "enabled": enabled,
+        "capabilities": {"tools": tools, "input": list(inputs), "output": ["text"]},
+        "cost": [{"input": cost_in, "output": cost_out, "cache": {"read": 0, "write": 0}}],
+        "limit": {"context": context, "output": 8192},
+    }
+
+
+def test_discover_opencode_reads_the_v2_catalog_shape():
+    harness = FakeHarness()
+    harness.api_data = {
+        "data": [
+            _v2_row("opencode", "deepseek-v4.1-flash-free", context=1048576, inputs=("text", "image")),
+            _v2_row("openrouter", "deepseek/deepseek-v4:free"),
+            _v2_row("opencode", "old-model", enabled=False),
+        ]
+    }
+    routes, source = _discover(harness)
+    by_id = {route.native_id: route for route in routes}
+    assert set(by_id) == {"opencode/deepseek-v4.1-flash-free", "openrouter/deepseek/deepseek-v4:free"}
+    zen = by_id["opencode/deepseek-v4.1-flash-free"]
+    assert zen.provider == "opencode" and zen.free
+    assert zen.context_tokens == 1048576 and zen.output_tokens == 8192 and zen.vision
+    assert by_id["openrouter/deepseek/deepseek-v4:free"].provider == "openrouter"
+    assert source.count == 2
+
+
+def test_a_priced_opencode_model_is_never_free():
+    harness = FakeHarness()
+    harness.api_data = {
+        "data": [
+            _v2_row("opencode", "claude-opus-5-5", cost_in=5, cost_out=25),
+            _v2_row("nvidia", "some-model", cost_in=0.1),
+            _v2_row("opencode", "big-pickle"),
+        ]
+    }
+    routes, _ = _discover(harness)
+    free = {route.native_id: route.free for route in routes}
+    assert free == {"opencode/claude-opus-5-5": False, "nvidia/some-model": False, "opencode/big-pickle": True}
+
+
+def test_discover_opencode_reads_again_when_a_cold_service_answers_empty():
+    from curator.catalog import discover_opencode
+
+    harness = FakeHarness()
+    answers = [{"location": {}, "data": []}, {"data": [_v2_row("opencode", "big-pickle")]}]
+    harness.api_get = lambda path, *, cwd: answers.pop(0)
+    slept = []
+    routes, source = discover_opencode(harness, cwd="/tmp", retry_delay=5.0, sleep=slept.append)
+    assert slept == [5.0]
+    assert [route.native_id for route in routes] == ["opencode/big-pickle"]
+    assert source.errors == []
 
 
 def test_local_discovery_is_first_class_and_never_off_box(tmp_path, monkeypatch):
@@ -179,3 +241,19 @@ def test_command_result_shape_used_by_probes():
     result = CommandResult(["opencode", "run"], 0, "OK\n", "")
     assert result.returncode == 0
     assert "OK" in result.output
+
+
+def test_opencode_providers_on_the_lan_are_not_hosted_routes():
+    from curator.catalog import _route_from_opencode_entry
+
+    lan = [
+        _v2_row("local-server", "qwen3", base_url="http://localhost:11434/v1"),
+        _v2_row("box", "qwen3", base_url="http://192.168.2.43:11434/v1"),
+        _v2_row("nas", "qwen3", base_url="http://nas.local:8080/v1"),
+    ]
+    assert [_route_from_opencode_entry(row) for row in lan] == [None, None, None]
+    home = _v2_row("jarvis-server", "qwen3", base_url="https://jarvis.example.com:11435/v1")
+    assert _route_from_opencode_entry(home, skip_providers=frozenset({"jarvis-server"})) is None
+    assert _route_from_opencode_entry(home, skip_providers=frozenset()) is not None
+    hosted = _v2_row("opencode", "big-pickle", base_url="https://opencode.ai/inference/openai/v1")
+    assert _route_from_opencode_entry(hosted).native_id == "opencode/big-pickle"

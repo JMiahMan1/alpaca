@@ -7,10 +7,26 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir fastapi uvicorn httpx
+# The curator drives OpenCode through "opencode api", which OpenCode 2.x added.
+# Pin it here rather than borrow the host binary, so the host's OpenCode (and
+# the benchmark harness that uses it) can stay on its own version.
+ARG OPENCODE_VERSION=2.5.1
+RUN curl -fsSL "https://github.com/sst/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-x64.tar.gz" \
+        | tar -xz -C /usr/local/bin opencode \
+    && chmod 755 /usr/local/bin/opencode
 COPY curator ./curator
 COPY online_providers.py .
-RUN useradd -u 1000 -m -s /bin/bash alpaca && chown -R alpaca:alpaca /app
+# OpenCode writes to its config, data, state and cache directories. Create
+# them here, owned by the runtime user: otherwise the auth.json bind mount
+# makes Docker create ~/.local/share/opencode as root and every opencode call
+# fails. The host config is mounted read-only at /opt/opencode-config and
+# copied into the writable ~/.config/opencode at start (OpenCode 2.x writes
+# service.json there).
+RUN useradd -u 1000 -m -s /bin/bash alpaca \
+    && mkdir -p /home/alpaca/.config/opencode /home/alpaca/.local/share/opencode \
+        /home/alpaca/.local/state /home/alpaca/.cache \
+    && chown -R alpaca:alpaca /app /home/alpaca
 USER alpaca
 ENV CURATOR_HOST=0.0.0.0 CURATOR_PORT=11436
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD curl -fsS http://127.0.0.1:11436/health || exit 1
-CMD ["python", "-m", "curator", "serve"]
+CMD ["sh", "-c", "if [ -d /opt/opencode-config ]; then cp -a /opt/opencode-config/. \"$HOME/.config/opencode/\"; fi; exec python -m curator serve"]

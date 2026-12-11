@@ -17,12 +17,14 @@ work, and never sent off the box.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
+from urllib.parse import urlparse
 
 from .harness import HarnessClient
 from .store import Store, utc_now_iso
@@ -191,37 +193,117 @@ class SourceReport:
     observed_at: str = ""
 
 
-def discover_opencode(client: HarnessClient, *, cwd: str) -> tuple[list[DiscoveredRoute], SourceReport]:
+def discover_opencode(
+    client: HarnessClient, *, cwd: str, retry_delay: float = 5.0, sleep: Callable[[float], None] = time.sleep
+) -> tuple[list[DiscoveredRoute], SourceReport]:
     """Every model the native OpenCode catalog exposes.
 
     The API read is buffered to a temp file inside the client; a pipe
-    truncates the response.
+    truncates the response. A freshly started OpenCode service can answer
+    with an empty list while it loads its providers, so an empty answer is
+    read once more after ``retry_delay`` seconds.
     """
     report = SourceReport(source="opencode", count=0, observed_at=utc_now_iso())
     routes: list[DiscoveredRoute] = []
-    data = client.api_get("/api/model", cwd=cwd)
-    models = _model_entries(data)
+    models = _model_entries(client.api_get("/api/model", cwd=cwd))
+    if not models and retry_delay > 0:
+        sleep(retry_delay)
+        models = _model_entries(client.api_get("/api/model", cwd=cwd))
     for entry in models:
-        native_id = str(entry.get("id") or entry.get("name") or "").strip()
-        if not native_id or "/" not in native_id:
-            continue
-        context = _int_or_none(entry.get("context") or entry.get("context_length"))
-        vision = bool(entry.get("attachment") or "vision" in native_id.lower() or "vl" in native_id.lower())
-        routes.append(
-            route_from_native(
-                native_id,
-                context_tokens=context,
-                context_provenance="reported" if context else "unknown",
-                output_tokens=_int_or_none(entry.get("output") or entry.get("max_output")),
-                vision=vision,
-                tool_support=bool(entry.get("tool_call", True)),
-                display_name=str(entry.get("name") or native_id),
-            )
-        )
+        route = _route_from_opencode_entry(entry)
+        if route is not None:
+            routes.append(route)
     report.count = len(routes)
     if not routes:
         report.errors.append("opencode api GET /api/model returned no models")
     return routes, report
+
+
+#: OpenCode providers the curator never routes to, comma separated: the
+#: household's own servers, which a background job must not load.
+OPENCODE_SKIP_PROVIDERS = frozenset(
+    name.strip() for name in os.environ.get("CURATOR_OPENCODE_SKIP_PROVIDERS", "").split(",") if name.strip()
+)
+
+
+def _points_at_the_lan(base_url: Any) -> bool:
+    """True for a loopback, private or .local provider address.
+
+    Those are machines on this network: this box's own engines come from local
+    discovery (with the right privacy class), and from inside the container a
+    loopback address is not the host anyway.
+    """
+    if not isinstance(base_url, str) or not base_url:
+        return False
+    host = (urlparse(base_url).hostname or "").lower()
+    if host in ("localhost", "host.docker.internal") or host.endswith((".local", ".lan", ".internal")):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_private or address.is_loopback or address.is_link_local
+
+
+def _route_from_opencode_entry(
+    entry: dict[str, Any], skip_providers: frozenset[str] = OPENCODE_SKIP_PROVIDERS
+) -> DiscoveredRoute | None:
+    """One catalog row as a route, for both OpenCode API shapes.
+
+    OpenCode 1.x gives ``id`` as ``provider/model``. OpenCode 2.x gives the
+    bare model in ``id`` (or ``modelID``) and the provider in ``providerID``,
+    with ``limit``, ``capabilities`` and ``cost`` beside it. A 2.x row that
+    reports a non-zero price is paid whatever its provider, so the free-only
+    guard never lets a paid OpenCode model through as free.
+    """
+    if entry.get("enabled") is False:
+        return None
+    provider_id = str(entry.get("providerID") or "").strip()
+    settings = entry.get("settings") if isinstance(entry.get("settings"), dict) else {}
+    if provider_id in skip_providers or _points_at_the_lan(settings.get("baseURL")):
+        return None
+    model_id = str(entry.get("modelID") or entry.get("id") or entry.get("name") or "").strip()
+    if provider_id and model_id:
+        native_id = f"{provider_id}/{model_id}"
+    else:
+        native_id = str(entry.get("id") or entry.get("name") or "").strip()
+    if not native_id or "/" not in native_id:
+        return None
+    limit = entry.get("limit") if isinstance(entry.get("limit"), dict) else {}
+    caps = entry.get("capabilities") if isinstance(entry.get("capabilities"), dict) else {}
+    context = _int_or_none(limit.get("context") or entry.get("context") or entry.get("context_length"))
+    output = _int_or_none(limit.get("output") or entry.get("output") or entry.get("max_output"))
+    inputs = caps.get("input") if isinstance(caps.get("input"), list) else []
+    lowered = native_id.lower()
+    vision = bool("image" in inputs or entry.get("attachment") or "vision" in lowered or "vl" in lowered)
+    tool_support = bool(caps.get("tools")) if "tools" in caps else bool(entry.get("tool_call", True))
+    route = route_from_native(
+        native_id,
+        context_tokens=context,
+        context_provenance="reported" if context else "unknown",
+        output_tokens=output,
+        vision=vision,
+        tool_support=tool_support,
+        display_name=str(entry.get("name") or native_id),
+    )
+    if route.free and _reports_a_price(entry.get("cost")):
+        route = replace(route, free=False)
+    return route
+
+
+def _reports_a_price(cost: Any) -> bool:
+    """True when an OpenCode cost field charges anything for input or output."""
+    rows = cost if isinstance(cost, list) else [cost] if isinstance(cost, dict) else []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for key in ("input", "output"):
+            try:
+                if float(row.get(key) or 0) > 0:
+                    return True
+            except (TypeError, ValueError):
+                return True
+    return False
 
 
 def _model_entries(data: Any) -> list[dict[str, Any]]:
