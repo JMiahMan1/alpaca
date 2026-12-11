@@ -102,6 +102,28 @@ def job_artifact_dir(job_id: str, root: str = "data/curator/jobs") -> Path:
     return path
 
 
+def make_harness_launcher(
+    harness: HarnessClient,
+    *,
+    worktree: str,
+    log_dir: str,
+) -> Callable[..., Any]:
+    """Launch one harness run for an attempt, logging to the artifact dir."""
+
+    def launcher(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
+        log_path = str(Path(log_dir) / f"{state.attempt_id}.log")
+        state.log_path = log_path
+        Path(log_dir).mkdir(parents=True, exist_ok=True)
+        carried = str(getattr(state, "continue_session_id", "") or "")
+        # A throttled route's session continues on this model, so the work
+        # already done in it is kept; otherwise a new session starts.
+        handle = harness.run(entry.native_id, prompt, cwd=worktree, log_path=log_path, session_id=carried or None)
+        state.session_id = carried
+        return handle
+
+    return launcher
+
+
 class CuratorAPI:
     """One facade over discovery, probing, policy, and supervision."""
 

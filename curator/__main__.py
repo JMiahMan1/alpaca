@@ -26,13 +26,12 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Callable, Sequence
-from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .api import CuratorAPI, RunRequest, job_artifact_dir
+from .api import CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
 from .events import event_line, event_payload
-from .harness import HarnessClient, OpenCodeClient
+from .harness import OpenCodeClient
 from .store import Store
 
 
@@ -87,28 +86,6 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--host", default=None, help="bind address (default $CURATOR_HOST or 127.0.0.1)")
     serve.add_argument("--port", type=int, default=None, help="port (default $CURATOR_PORT or 11436)")
     return parser
-
-
-def make_harness_launcher(
-    harness: HarnessClient,
-    *,
-    worktree: str,
-    log_dir: str,
-) -> Callable[..., Any]:
-    """Launch one harness run for an attempt, logging to the artifact dir."""
-
-    def launcher(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
-        log_path = str(Path(log_dir) / f"{state.attempt_id}.log")
-        state.log_path = log_path
-        Path(log_dir).mkdir(parents=True, exist_ok=True)
-        carried = str(getattr(state, "continue_session_id", "") or "")
-        # A throttled route's session continues on this model, so the work
-        # already done in it is kept; otherwise a new session starts.
-        handle = harness.run(entry.native_id, prompt, cwd=worktree, log_path=log_path, session_id=carried or None)
-        state.session_id = carried
-        return handle
-
-    return launcher
 
 
 def build_api(

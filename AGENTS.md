@@ -22,7 +22,7 @@ Alpaca is an LLM model management, benchmarking, and telemetry dashboard for loc
 | `alpaca-proxy` | `Dockerfile.proxy` (FastAPI/Uvicorn) | Model router, proxy, slot management | **host** | 11434 |
 | `alpaca-web` | `Dockerfile.web` (Flask/SocketIO) | Dashboard, benchmark runner, podcast mixing | Compose | 5000 |
 | `alpaca-telemetry` | `Dockerfile.proxy` (async daemon) | Polls metrics, writes telemetry logs | Compose | - |
-| `alpaca-curator` | `Dockerfile.curator` (FastAPI/Uvicorn) | Model curator: route catalog, probe health, curated selections, supervised jobs ([docs/MODEL_CURATOR.md](docs/MODEL_CURATOR.md)); the dashboard's Curator tab relays to it | Compose | `127.0.0.1:11436` host |
+| `alpaca-curator` | `Dockerfile.curator` (FastAPI/Uvicorn) | Model curator: route catalog, probe health, curated selections, supervised jobs, and `POST /api/jobs` to run a brief on free models ([docs/MODEL_CURATOR.md](docs/MODEL_CURATOR.md)); the dashboard's Curator tab relays its reads | Compose | `127.0.0.1:11436` host |
 | `alpaca-indexer` | `Dockerfile.proxy` (one-shot) | Model reindexing at startup | Compose | - |
 | `whisper` | `rhasspy/wyoming-whisper` (CPU) | Speech-to-text for Jarvis voice | Compose | 10300 |
 

@@ -76,8 +76,18 @@ The curator runs as the `alpaca-curator` compose service (`Dockerfile.curator`, 
 | `GET /api/route-health` | Sanitized text and tool-call probe state per route, with reset time. |
 | `POST /api/catalog/refresh` | Rediscover OpenCode, online-provider, and local routes. |
 | `POST /api/curate` | A ranked selection for a `Constraints` body; unknown fields are rejected. Never launches a harness or spends. |
+| `POST /api/jobs` | Run a brief on free models in the background (202); see below. |
 | `GET /api/jobs`, `GET /api/jobs/{id}` | Jobs and one job. |
 | `GET /api/jobs/{id}/events?after=<sequence>` | Persisted job events, including `THROTTLE_ROTATE`. |
+
+`POST /api/jobs` is the HTTP form of `python -m curator run`: OpenCode runs the brief with `--auto` in the given worktree, on free models only, and the supervisor rotates to another provider when one throttles, continuing the same session. The body takes `worktree` and exactly one of `brief` (the brief text, saved under `data/curator/briefs/`) or `brief_path` (a file inside the worktree), plus the optional `kind`, `lane`, `priority`, `privacy` (`private` means local models only; `dev` allows free hosted ones), `model`, `min_context`, `needs_vision`, `small_fix`, `owner_scope`, and `requested_by`. `free_only`, `allow_paid`, and `max_cost_microusd` are refused: a paid run stays a deliberate CLI call. A job's worktree must sit under one of the `CURATOR_WORKTREE_ROOTS` directories (`os.pathsep`-separated); with none set the endpoint answers 403. In the container the default root is `/app/data/curator/worktrees` (the host's `data/curator/worktrees`); mount another directory and add it to the variable to run jobs elsewhere. Jobs run one at a time in submission order (`jobs_ahead` in the reply). `alpaca-web` does not relay job submission, because its LAN clients need no login and a job runs an agent with `--auto`; call the service on the host loopback:
+
+```bash
+curl -s -X POST http://127.0.0.1:11436/api/jobs \
+  -H "Authorization: Bearer $CURATOR_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"worktree": "/app/data/curator/worktrees/myrepo", "brief": "Fix the failing tests.", "privacy": "dev"}'
+curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/events?after=0" -H "Authorization: Bearer $CURATOR_TOKEN"
+```
 
 These modules replace seven hand-written scripts: `oc_free_run.sh`, `queue_run.sh`, `lane.sh`, `provider_status.py`, `stallwatch.sh`, `ocmon.sh`, and `watch_mission.sh`, plus the ad-hoc session cleanup. Section 14 maps each script and each operating lesson to the component that owns it and the test that proves it. The scripts are the acceptance specification, not an implementation shortcut: where they encode a behaviour that cost time or money, the curator must reproduce the fixed behaviour and its regression test.
 

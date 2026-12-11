@@ -127,3 +127,172 @@ def test_the_cli_has_a_serve_command(monkeypatch, tmp_path):
     db = tmp_path / "c.db"
     assert cli.main(["--db", str(db), "serve", "--host", "0.0.0.0", "--port", "11999"]) == 0
     assert called == {"host": "0.0.0.0", "port": 11999, "db": str(Path(db))}
+
+
+# --- POST /api/jobs: run a brief on free models --------------------------------
+
+import threading  # noqa: E402
+import time  # noqa: E402
+
+
+def wait_for(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+@pytest.fixture
+def worktree(tmp_path, monkeypatch):
+    root = tmp_path / "worktrees"
+    (root / "repo").mkdir(parents=True)
+    monkeypatch.setenv("CURATOR_WORKTREE_ROOTS", str(root))
+    return root / "repo"
+
+
+def job_client(api, tmp_path, runner):
+    return TestClient(create_app(api, job_runner=runner, brief_dir=tmp_path / "briefs"))
+
+
+def test_job_submission_is_off_until_worktree_roots_are_set(api, tmp_path, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    monkeypatch.delenv("CURATOR_WORKTREE_ROOTS", raising=False)
+    client = job_client(api, tmp_path, lambda *_a: None)
+    resp = client.post("/api/jobs", json={"worktree": str(tmp_path), "brief": "do it"})
+    assert resp.status_code == 403
+    assert "CURATOR_WORKTREE_ROOTS" in resp.json()["detail"]
+
+
+def test_a_brief_is_queued_and_run_on_free_models_only(api, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    seen = []
+    done = threading.Event()
+
+    def runner(curator, request, job_id):
+        seen.append((request, job_id))
+        done.set()
+
+    monkeypatch.chdir(tmp_path)  # the service's default brief dir is relative to its cwd
+    client = TestClient(create_app(api, job_runner=runner, brief_dir="data/curator/briefs"))
+    resp = client.post("/api/jobs", json={"worktree": str(worktree), "brief": "Fix the tests.", "privacy": "dev"})
+    assert resp.status_code == 202
+    body = resp.json()
+    assert body["links"]["events"] == f"/api/jobs/{body['job_id']}/events"
+    assert done.wait(5)
+    request, job_id = seen[0]
+    assert job_id == body["job_id"]
+    assert request.free_only is True and request.max_cost_microusd == 0
+    assert request.worktree == str(worktree.resolve())
+    assert request.requested_by == "http"
+    assert Path(request.brief_path).is_absolute()  # the agent runs in the worktree
+    assert Path(request.brief_path).read_text(encoding="utf-8") == "Fix the tests."
+    assert client.get(f"/api/jobs/{job_id}").json()["worktree"] == str(worktree.resolve())
+
+
+def test_a_brief_path_must_be_a_file_inside_the_worktree(api, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    (worktree / "BRIEF.md").write_text("brief", encoding="utf-8")
+    (tmp_path / "outside.md").write_text("secret", encoding="utf-8")
+    ran = threading.Event()
+    client = job_client(api, tmp_path, lambda *_a: ran.set())
+    ok = client.post("/api/jobs", json={"worktree": str(worktree), "brief_path": "BRIEF.md"})
+    assert ok.status_code == 202 and ok.json()["brief_path"] == str((worktree / "BRIEF.md").resolve())
+    assert ran.wait(5)
+    for bad in ("../../outside.md", str(tmp_path / "outside.md"), "missing.md"):
+        resp = client.post("/api/jobs", json={"worktree": str(worktree), "brief_path": bad})
+        assert resp.status_code == 422, bad
+
+
+@pytest.mark.parametrize(
+    ("patch", "status", "fragment"),
+    [
+        ({"allow_paid": True}, 422, "CLI-only"),
+        ({"free_only": False}, 422, "CLI-only"),
+        ({"max_cost_microusd": 5}, 422, "CLI-only"),
+        ({"shell": "rm -rf /"}, 422, "unknown job fields"),
+        ({"brief": None}, 422, "exactly one"),
+        ({"brief_path": "x.md"}, 422, "exactly one"),
+        ({"kind": "nope"}, 422, "kind must be"),
+        ({"privacy": "public"}, 422, "privacy"),
+        ({"lane": "fast"}, 422, "lane"),
+        ({"small_fix": "yes"}, 422, "small_fix"),
+    ],
+)
+def test_job_submissions_are_validated(api, tmp_path, worktree, monkeypatch, patch, status, fragment):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    client = job_client(api, tmp_path, lambda *_a: None)
+    body = {"worktree": str(worktree), "brief": "Fix the tests.", **patch}
+    body = {k: v for k, v in body.items() if not (k == "brief" and v is None)}
+    resp = client.post("/api/jobs", json=body)
+    assert resp.status_code == status
+    assert fragment in resp.json()["detail"]
+
+
+def test_a_worktree_outside_the_roots_is_refused(api, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    client = job_client(api, tmp_path, lambda *_a: None)
+    resp = client.post("/api/jobs", json={"worktree": str(tmp_path), "brief": "x"})
+    assert resp.status_code == 403
+    escape = client.post("/api/jobs", json={"worktree": str(worktree / ".." / ".."), "brief": "x"})
+    assert escape.status_code == 403
+
+
+def test_jobs_run_one_at_a_time_in_order(api, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    release = threading.Event()
+    order, running, peak = [], [0], [0]
+    lock = threading.Lock()
+
+    def runner(_curator, _request, job_id):
+        with lock:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        order.append(job_id)
+        release.wait(5)
+        with lock:
+            running[0] -= 1
+
+    client = job_client(api, tmp_path, runner)
+    first = client.post("/api/jobs", json={"worktree": str(worktree), "brief": "one"}).json()
+    second = client.post("/api/jobs", json={"worktree": str(worktree), "brief": "two"}).json()
+    assert second["jobs_ahead"] == 1
+    release.set()
+    assert wait_for(lambda: len(order) == 2)
+    assert order == [first["job_id"], second["job_id"]]
+    assert peak[0] == 1
+
+
+def test_a_crashed_run_ends_failed_not_queued(api, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+
+    def runner(*_a):
+        raise RuntimeError("harness vanished")
+
+    client = job_client(api, tmp_path, runner)
+    job_id = client.post("/api/jobs", json={"worktree": str(worktree), "brief": "x"}).json()["job_id"]
+    assert wait_for(lambda: client.get(f"/api/jobs/{job_id}").json()["state"] == "failed")
+    events = client.get(f"/api/jobs/{job_id}/events").json()["events"]
+    assert events[-1]["type"] == "FAILED" and events[-1]["payload"]["reason"] == "crashed"
+
+
+def test_the_default_runner_goes_through_policy_selection(api, tmp_path, worktree, monkeypatch):
+    # No routes in the catalog: the real runner selects, finds nothing free,
+    # and fails without launching anything.
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    client = TestClient(create_app(api, brief_dir=tmp_path / "briefs"))
+    job_id = client.post("/api/jobs", json={"worktree": str(worktree), "brief": "x"}).json()["job_id"]
+    assert wait_for(lambda: client.get(f"/api/jobs/{job_id}").json()["state"] == "failed")
+    types = [e["type"] for e in client.get(f"/api/jobs/{job_id}/events").json()["events"]]
+    assert "SELECTION" in types and types[-1] == "FAILED"
+    assert getattr(api.harness, "runs", []) == []  # nothing was launched
+
+
+def test_job_submission_needs_the_token_when_one_is_set(api, tmp_path, worktree, monkeypatch):
+    monkeypatch.setenv("CURATOR_TOKEN", "s3cret")
+    client = job_client(api, tmp_path, lambda *_a: None)
+    assert client.post("/api/jobs", json={"worktree": str(worktree), "brief": "x"}).status_code == 401
+    ok = client.post("/api/jobs", json={"worktree": str(worktree), "brief": "x"},
+                     headers={"Authorization": "Bearer s3cret"})
+    assert ok.status_code == 202

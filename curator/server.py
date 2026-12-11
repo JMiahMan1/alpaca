@@ -16,25 +16,42 @@ Endpoints::
     GET  /api/route-health            sanitized probe state per route
     POST /api/catalog/refresh         rediscover OpenCode, online and local routes
     POST /api/curate                  ranked selection for a set of constraints
+    POST /api/jobs                    run a brief on free models (202, background)
     GET  /api/jobs                    jobs, newest first
     GET  /api/jobs/{job_id}           one job
     GET  /api/jobs/{job_id}/events    persisted events, ?after=<sequence>
 
 Curating never spends money and never launches a harness: it only ranks.
+
+``POST /api/jobs`` does launch one: OpenCode runs the brief with ``--auto``
+inside the worktree, on free models only, rotating to another provider when
+one throttles (the same supervised run as ``python -m curator run``). It is
+off until ``CURATOR_WORKTREE_ROOTS`` names the directories a job may work in
+(``os.pathsep``-separated), and a job's worktree must be inside one of them.
+Jobs run one at a time in submission order; follow one with
+``GET /api/jobs/{job_id}/events``.
 """
 
 from __future__ import annotations
 
 import hmac
+import logging
 import os
+import threading
+import uuid
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import asdict, fields
+from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from . import __version__
-from .api import CuratorAPI
+from .api import CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
+from .harness import OpenCodeClient
 from .policy import Constraints
 from .store import Store
 
@@ -44,6 +61,116 @@ DEFAULT_PORT = 11436
 # Constraint fields a caller may set. task_text stays in memory only and is
 # never written to a selection, so it is accepted like the others.
 CONSTRAINT_FIELDS = {field.name for field in fields(Constraints)}
+
+log = logging.getLogger("curator.server")
+
+# What a caller may set on a submitted job. Paid models are never reachable
+# over HTTP: free_only, allow_paid and max_cost_microusd are refused, so a
+# paid run stays a deliberate `python -m curator run --allow-paid`.
+JOB_FIELDS = {
+    "brief", "brief_path", "worktree", "kind", "lane", "priority", "privacy", "model",
+    "min_context", "needs_vision", "small_fix", "owner_scope", "requested_by",
+}
+PAID_FIELDS = {"free_only", "allow_paid", "max_cost_microusd"}
+PRIVACY_VALUES = ("private", "dev")
+MAX_BRIEF_CHARS = 200_000
+JobRunner = Callable[[CuratorAPI, RunRequest, str], Any]
+
+
+def worktree_roots() -> list[Path]:
+    """Directories a submitted job may work in (CURATOR_WORKTREE_ROOTS)."""
+    raw = os.environ.get("CURATOR_WORKTREE_ROOTS", "")
+    return [Path(part).expanduser().resolve() for part in raw.split(os.pathsep) if part.strip()]
+
+
+def _inside(path: Path, roots: list[Path]) -> bool:
+    return any(path == root or root in path.parents for root in roots)
+
+
+def _int_field(body: dict[str, Any], name: str, default: int | None, low: int, high: int) -> int | None:
+    value = body.get(name, default)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise HTTPException(status_code=422, detail=f"{name} must be an integer from {low} to {high}")
+    return value
+
+
+def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) -> RunRequest:
+    """Validate a job submission; an inline brief is written under brief_dir."""
+    paid = sorted(set(body) & PAID_FIELDS)
+    if paid:
+        raise HTTPException(status_code=422, detail=f"paid runs are CLI-only; remove: {', '.join(paid)}")
+    unknown = sorted(set(body) - JOB_FIELDS)
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"unknown job fields: {', '.join(unknown)}")
+    roots = worktree_roots()
+    if not roots:
+        raise HTTPException(status_code=403, detail="job submission is off: set CURATOR_WORKTREE_ROOTS")
+    worktree_raw = body.get("worktree")
+    if not isinstance(worktree_raw, str) or not worktree_raw.strip():
+        raise HTTPException(status_code=422, detail="worktree is required")
+    worktree = Path(worktree_raw).expanduser().resolve()
+    if not worktree.is_dir():
+        raise HTTPException(status_code=422, detail="worktree is not a directory the curator can see")
+    if not _inside(worktree, roots):
+        raise HTTPException(status_code=403, detail="worktree is outside CURATOR_WORKTREE_ROOTS")
+
+    brief, brief_path = body.get("brief"), body.get("brief_path")
+    if (brief is None) == (brief_path is None):
+        raise HTTPException(status_code=422, detail="give exactly one of brief (text) or brief_path")
+    if brief is not None:
+        if not isinstance(brief, str) or not brief.strip() or len(brief) > MAX_BRIEF_CHARS:
+            raise HTTPException(status_code=422, detail=f"brief must be text of 1 to {MAX_BRIEF_CHARS} characters")
+        brief_dir.mkdir(parents=True, exist_ok=True)
+        # Absolute: OpenCode runs in the worktree, so a relative path would
+        # point the agent at a file that is not there.
+        path = (brief_dir / f"{uuid.uuid4().hex}.md").resolve()
+        path.write_text(brief, encoding="utf-8")
+    else:
+        if not isinstance(brief_path, str) or not brief_path.strip():
+            raise HTTPException(status_code=422, detail="brief_path must be a path")
+        path = Path(brief_path).expanduser()
+        path = (path if path.is_absolute() else worktree / path).resolve()
+        if not _inside(path, [worktree, *roots]) or not path.is_file():
+            raise HTTPException(status_code=422, detail="brief_path must be a file inside the worktree")
+
+    kind = body.get("kind", "backend_agentic")
+    if kind not in kinds:
+        raise HTTPException(status_code=422, detail=f"kind must be one of: {', '.join(kinds)}")
+    privacy = body.get("privacy", "private")
+    if privacy not in PRIVACY_VALUES:
+        raise HTTPException(status_code=422, detail="privacy must be private (local models) or dev")
+    model = body.get("model")
+    if model is not None and (not isinstance(model, str) or not model.strip()):
+        raise HTTPException(status_code=422, detail="model must be a model id")
+    for flag in ("needs_vision", "small_fix"):
+        if not isinstance(body.get(flag, False), bool):
+            raise HTTPException(status_code=422, detail=f"{flag} must be true or false")
+    return RunRequest(
+        brief_path=str(path),
+        worktree=str(worktree),
+        kind=kind,
+        lane=_int_field(body, "lane", 3, 0, 9) or 0,
+        priority=_int_field(body, "priority", 3, 0, 9) or 0,
+        privacy=privacy,
+        model=model,
+        free_only=True,
+        max_cost_microusd=0,
+        min_context=_int_field(body, "min_context", None, 1, 10_000_000),
+        needs_vision=bool(body.get("needs_vision", False)),
+        small_fix=bool(body.get("small_fix", False)),
+        owner_scope=str(body.get("owner_scope") or ""),
+        requested_by=str(body.get("requested_by") or "http")[:64],
+    )
+
+
+def harness_job_runner(curator: CuratorAPI, request: RunRequest, job_id: str) -> Any:
+    """Run one submitted job the way ``python -m curator run`` does."""
+    log_dir = str(job_artifact_dir(job_id) / "attempts")
+    harness = curator.harness or curator.supervisor.harness
+    curator.supervisor.launcher = make_harness_launcher(harness, worktree=request.worktree, log_dir=log_dir)
+    return curator.run_job(request, job_id=job_id)
 
 
 def _token() -> str:
@@ -72,11 +199,47 @@ def constraints_from(body: dict[str, Any]) -> Constraints:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-def create_app(api: CuratorAPI | None = None, *, store: Store | None = None) -> FastAPI:
-    """The FastAPI app. Tests pass an API built on a temporary store."""
-    curator = api or CuratorAPI(store or Store())
-    app = FastAPI(title="Alpaca curator", version=__version__)
+def create_app(
+    api: CuratorAPI | None = None,
+    *,
+    store: Store | None = None,
+    job_runner: JobRunner | None = None,
+    brief_dir: str | Path | None = None,
+) -> FastAPI:
+    """The FastAPI app. Tests pass an API built on a temporary store and a fake runner."""
+    curator = api or CuratorAPI(store or Store(), harness=OpenCodeClient())
+    runner = job_runner or harness_job_runner
+    briefs = Path(brief_dir or os.environ.get("CURATOR_BRIEF_DIR", "data/curator/briefs"))
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        jobs_pool.shutdown(wait=False, cancel_futures=True)
+
+    app = FastAPI(title="Alpaca curator", version=__version__, lifespan=lifespan)
     app.state.curator = curator
+    # One job at a time: the supervisor's launcher is per run, and a second
+    # run would replace it mid-job. Later submissions wait their turn.
+    jobs_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="curator-job")
+    app.state.jobs_pool = jobs_pool
+    pending: set[str] = set()
+    pending_lock = threading.Lock()
+
+    def run_submitted(request: RunRequest, job_id: str) -> None:
+        try:
+            runner(curator, request, job_id)
+        except Exception as exc:  # a crashed run must still end as failed, never stay queued
+            log.exception("curator job %s crashed", job_id)
+            curator.supervisor.emit(job_id, "FAILED", {"job_id": job_id, "reason": "crashed", "error": str(exc)[:300]})
+            from .store import utc_now_iso
+
+            curator.store.execute(
+                "UPDATE jobs SET state='failed', updated_at=? WHERE id=? AND state NOT IN ('done','failed','awaiting_review','cancelled')",
+                (utc_now_iso(), job_id),
+            )
+        finally:
+            with pending_lock:
+                pending.discard(job_id)
+
     auth = [Depends(require_token)]
 
     @app.get("/health")
@@ -108,6 +271,37 @@ def create_app(api: CuratorAPI | None = None, *, store: Store | None = None) -> 
             raise HTTPException(status_code=422, detail="body must be a JSON object")
         selection = curator.curate(constraints_from(body))
         return selection.as_dict()
+
+    @app.post("/api/jobs", dependencies=auth, status_code=202)
+    async def submit_job(request: Request) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="body must be a JSON object") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="body must be a JSON object")
+        run = run_request_from(body, curator.known_kinds(), briefs)
+        job_id = curator.supervisor.create_job(
+            worktree=run.worktree,
+            brief_path=run.brief_path,
+            kind=run.kind,
+            lane=run.lane,
+            priority=run.priority,
+            privacy=run.privacy,
+            requested_by=run.requested_by,
+        )
+        with pending_lock:
+            ahead = len(pending)
+            pending.add(job_id)
+        jobs_pool.submit(run_submitted, run, job_id)
+        job = curator.job(job_id) or {}
+        return {
+            "job_id": job_id,
+            "state": job.get("state", "queued"),
+            "jobs_ahead": ahead,
+            "brief_path": run.brief_path,
+            "links": {"job": f"/api/jobs/{job_id}", "events": f"/api/jobs/{job_id}/events"},
+        }
 
     @app.get("/api/jobs", dependencies=auth)
     def jobs() -> dict[str, Any]:
