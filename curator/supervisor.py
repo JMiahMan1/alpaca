@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -59,6 +60,49 @@ LEASE_TTL_S = 900
 EVENT_LINES = ("COMMIT", "IDLE15m", "STALL_CHECK", "STALLED", "RESTARTED", "DONE", "FAILED", "HEARTBEAT")
 
 REPORT_FILENAME = "report.json"
+#: Where in its worktree a worker writes its report: inside the worktree,
+#: because OpenCode asks before writing anywhere else and an unattended
+#: worker cannot answer. Kept out of git (``.git/info/exclude``).
+REPORT_DIR = ".curator-reports"
+
+
+def worker_report_path(job: dict[str, Any]) -> Path:
+    """The job's report file: in its worktree when it has one."""
+    worktree = job.get("worktree") or ""
+    if worktree:
+        return Path(worktree) / REPORT_DIR / f"{job['id']}.json"
+    return Path("data/curator/jobs") / job["id"] / REPORT_FILENAME
+
+
+def report_instructions(report_path: str) -> str:
+    """What the worker must write when it finishes, so the supervisor can verify it."""
+    if not report_path:
+        return ""
+    return (
+        "\n\nWhen you finish (or must stop), write your report as JSON to "
+        f"{report_path} (create the folder; do not commit it). Keys: "
+        '"commit_sha" (the commit with your work, from git rev-parse HEAD), '
+        '"test_counts" (each verification command you ran, mapped to the number of tests that passed), '
+        '"checklist" (one {"item", "status": "done" or "not done", "evidence"} per item in the brief), '
+        '"files_changed", "remaining_issues", "background_processes" (anything you left running; normally []), '
+        'and "ended_because" ("complete", or "checkpoint" if you stopped part way). Do not push.'
+    )
+
+
+def _exclude_from_git(worktree: str, name: str) -> None:
+    """Add ``name`` to the worktree's git exclude file, so ``git add -A`` skips it."""
+    if not worktree:
+        return
+    try:
+        out = subprocess.run(["git", "-C", worktree, "rev-parse", "--git-path", "info/exclude"],
+                             capture_output=True, text=True, timeout=10, check=True).stdout.strip()
+        exclude = Path(out if Path(out).is_absolute() else Path(worktree) / out)
+        lines = exclude.read_text(encoding="utf-8").splitlines() if exclude.exists() else []
+        if f"/{name}/" not in lines:
+            exclude.parent.mkdir(parents=True, exist_ok=True)
+            exclude.write_text("\n".join([*lines, f"/{name}/"]) + "\n", encoding="utf-8")
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 # Banned weak-model artifacts (section 9.3 item 7).
 LINE_NUMBER_PREFIX = re.compile(r"^\s*\+\s*(\d{1,4}):\s+\S")
@@ -656,7 +700,8 @@ class Supervisor:
         far is kept. A stall restart after that is fresh, as always.
         """
         brief_path = job.get("brief_path") or ""
-        report_path = Path("data/curator/jobs") / job["id"] / REPORT_FILENAME
+        report_path = worker_report_path(job)
+        _exclude_from_git(job.get("worktree") or "", REPORT_DIR)
         watchdog = StallWatchdog(
             self.harness,
             self.clock,
@@ -667,7 +712,7 @@ class Supervisor:
             resume = entry.stall_restarts > 0 or entry.transport_retries > 0
             carried = continue_session if not resume else ""
             continue_session = ""
-            prompt = self._prompt(brief_path, resume=resume, continued=bool(carried))
+            prompt = self._prompt(brief_path, resume=resume, continued=bool(carried), report_path=str(report_path))
             state = AttemptState(attempt_id=new_id("att"), entry=entry, started_at=self.clock(), prompt=prompt,
                                  continue_session_id=carried)
             entry.attempt_numbers += 1
@@ -854,9 +899,10 @@ class Supervisor:
                 last_heartbeat = now
             self.sleep(self.config.poll_s)
 
-    def _prompt(self, brief_path: str, *, resume: bool, continued: bool = False) -> str:
+    def _prompt(self, brief_path: str, *, resume: bool, continued: bool = False, report_path: str = "") -> str:
+        report = report_instructions(report_path)
         if not brief_path:
-            return "Read the instructions in the brief and carry them out."
+            return "Read the instructions in the brief and carry them out." + report
         instruction = f"Read the instructions in {brief_path} and carry them out."
         if continued:
             return (
@@ -864,14 +910,14 @@ class Supervisor:
                 " the previous model was throttled by its provider. First run git status and"
                 " git log --oneline -5 in this worktree, keep what is right, do not redo finished steps,"
                 " and commit after each working step."
-            )
+            ) + report
         if resume:
             instruction = (
                 f"{instruction} This is a FRESH session resuming after a stall: first run git status,"
                 " git log --oneline -5 and git diff --stat in this worktree to see what the previous session"
                 " already did, keep what is right, and continue from there. Commit after each working step."
             )
-        return instruction
+        return instruction + report
 
     def _resolve_session(self, worktree: str) -> str:
         """Newest session in the worktree, from the unsorted full list."""
@@ -921,6 +967,9 @@ class Supervisor:
         structured result.
         """
         report = WorkerReport.load(report_path)
+        if report is None:
+            # A worker following an older brief writes to the job's artifact folder.
+            report = WorkerReport.load(Path("data/curator/jobs") / job["id"] / REPORT_FILENAME)
         log_tail = self._log_tail(state)
         if exit_code != 0:
             outcome = classify_output(log_tail, exit_code)

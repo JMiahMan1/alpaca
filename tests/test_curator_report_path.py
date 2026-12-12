@@ -1,0 +1,38 @@
+"""A worker is told where its report goes, inside its worktree and out of git."""
+import subprocess
+
+from curator.supervisor import REPORT_DIR, WorkerReport, _exclude_from_git, report_instructions, worker_report_path
+
+
+def test_the_report_lives_in_the_worktree():
+    job = {"id": "job_abc", "worktree": "/w/SharedLLM"}
+    assert str(worker_report_path(job)) == f"/w/SharedLLM/{REPORT_DIR}/job_abc.json"
+    assert str(worker_report_path({"id": "job_abc"})).endswith("data/curator/jobs/job_abc/report.json")
+
+
+def test_the_prompt_names_the_report_path_and_every_key_verification_reads():
+    text = report_instructions("/w/x/.curator-reports/job_abc.json")
+    assert "/w/x/.curator-reports/job_abc.json" in text
+    for key in ("commit_sha", "test_counts", "checklist", "background_processes", "ended_because", "Do not push"):
+        assert key in text
+    assert report_instructions("") == ""
+
+
+def test_a_report_written_as_told_passes_loading(tmp_path):
+    path = tmp_path / "r.json"
+    path.write_text('{"commit_sha": "abc", "test_counts": {"pytest": 3}, '
+                    '"checklist": [{"item": "a", "status": "done", "evidence": "t"}], '
+                    '"background_processes": [], "ended_because": "complete"}')
+    report = WorkerReport.load(path)
+    assert report.commit_sha == "abc" and report.checklist_accounted()
+
+
+def test_the_report_folder_is_kept_out_of_git(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    _exclude_from_git(str(tmp_path), REPORT_DIR)
+    _exclude_from_git(str(tmp_path), REPORT_DIR)
+    (tmp_path / REPORT_DIR).mkdir()
+    (tmp_path / REPORT_DIR / "job.json").write_text("{}")
+    status = subprocess.run(["git", "-C", str(tmp_path), "status", "--porcelain"], capture_output=True, text=True).stdout
+    assert status == ""
+    assert (tmp_path / ".git/info/exclude").read_text().count(f"/{REPORT_DIR}/") == 1
