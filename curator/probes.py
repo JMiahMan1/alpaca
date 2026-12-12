@@ -74,13 +74,18 @@ PAID_PATTERNS = re.compile(
     r"requires a paid|upgrade",
     re.IGNORECASE,
 )
+TRIAL_KEY_PATTERNS = re.compile(r"trial key", re.IGNORECASE)
+TRIAL_LIMIT_PATTERNS = re.compile(
+    r"api calls / month|monthly limit|limited to \d+ API calls", re.IGNORECASE
+)
+TRIAL_QUOTA_KEYWORDS = re.compile(r"quota|usage limit|free (?:usage )?limit|exceeded", re.IGNORECASE)
 TOO_LARGE_PATTERNS = re.compile(
     r"request too large|too large for|longer than the maximum|maximum context|context length|tokens exceed", re.IGNORECASE
 )
 TOOL_PATTERNS = re.compile(r"content[- ]type|tool call|tool_call|AiError|unsupported", re.IGNORECASE)
 UNAVAILABLE_PATTERNS = re.compile(
     r"model not found|model is unavailable|deprecated|does not exist|no such model|unavailable|not enabled|"
-    r"does not have access to model",
+    r"no longer available|does not have access to model",
     re.IGNORECASE,
 )
 
@@ -121,6 +126,14 @@ def classify_output(text: str, returncode: int = 0, *, tier: str = "text") -> Pr
         return ProbeOutcome("transport_error", "transport", error, reset_at)
     if SAFETY_PATTERNS.search(cleaned):
         return ProbeOutcome("safety_blocked", "safety", error, reset_at)
+    if TRIAL_KEY_PATTERNS.search(cleaned) and (TRIAL_LIMIT_PATTERNS.search(cleaned) or QUOTA_PATTERNS.search(cleaned)):
+        # A trial key that has hit its limit is quota or rate limited, never
+        # paid_only: the message may still offer an upgrade path, and the
+        # route must come back when the limit resets.
+        monthly = bool(TRIAL_LIMIT_PATTERNS.search(cleaned) or TRIAL_QUOTA_KEYWORDS.search(cleaned))
+        state = "quota_exhausted" if monthly else "rate_limited"
+        code = "quota" if state == "quota_exhausted" else "rate_limited"
+        return ProbeOutcome(state, code, error, reset_at)
     if PAID_PATTERNS.search(cleaned):
         return ProbeOutcome("paid_only", "paid_only", error, reset_at)
     if TOO_LARGE_PATTERNS.search(cleaned):

@@ -235,3 +235,30 @@ def test_real_free_provider_throttle_messages_are_classified():
     assert classify_output(zen, 1).state == "quota_exhausted"
     scope = "Error: This API key does not have access to model tencent/hy3-free. Manage this API key's access"
     assert classify_output(scope, 1).state == "unavailable"
+
+
+TRIAL_KEY_LIMIT_TEXT = (
+    "You are using a Trial key, which is limited to 1000 API calls / month. "
+    "You can continue to use the Trial key for free or upgrade to a Production key with higher rate limits"
+)
+WITHDRAWN_MODEL_TEXT = (
+    "Error: cohere/north-mini-code:free is no longer available on OpenRouter: "
+    "no provider serves this model anymore"
+)
+
+
+def test_a_trial_key_that_hit_its_monthly_limit_is_never_paid_only():
+    outcome = classify_output(TRIAL_KEY_LIMIT_TEXT, 1)
+    assert outcome.state in ("quota_exhausted", "rate_limited")
+    assert outcome.state != "paid_only"
+
+
+def test_a_trial_key_limit_keeps_any_reset_time():
+    outcome = classify_output(TRIAL_KEY_LIMIT_TEXT + "\nretry in 9h51m", 1)
+    assert outcome.reset_at is not None
+    assert outcome.reset_at > time.time()
+
+
+def test_a_withdrawn_model_is_unavailable_not_unknown():
+    outcome = classify_output(WITHDRAWN_MODEL_TEXT, 1)
+    assert outcome.state == "unavailable"
