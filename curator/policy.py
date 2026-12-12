@@ -7,6 +7,8 @@ constraints are authoritative; nothing here can relax one.
 
 from __future__ import annotations
 
+import re
+
 import json
 import time
 from collections.abc import Sequence
@@ -246,6 +248,12 @@ def over_budget(route: dict[str, Any], max_cost_microusd: int) -> bool:
     return cost > max_cost_microusd
 
 
+# Models that classify, embed or score text rather than answer: safety and
+# guard classifiers, embedders, rerankers and reward models. One picked for a
+# coding job (2026-12-11: nemotron-3.5-content-safety) only wastes an attempt.
+NOT_A_CHAT_MODEL = re.compile(r"(content-safety|safety-guard|safeguard|guard-|-guard|embed|rerank|reward)", re.IGNORECASE)
+
+
 def health_of(probe_states: dict[str, RouteProbeState], route_id: str) -> RouteProbeState:
     return probe_states.get(route_id, RouteProbeState(route_id=route_id))
 
@@ -279,6 +287,11 @@ def eligible_free_routes(
             continue
         if route.get("tombstoned"):
             excluded.append(Excluded(route_id, native, provider, "tombstoned", "route disappeared from discovery"))
+            continue
+        if NOT_A_CHAT_MODEL.search(native):
+            excluded.append(
+                Excluded(route_id, native, provider, "not_a_chat_model", "a classifier or embedding model, not an assistant")
+            )
             continue
         if not route.get("enabled", 1):
             excluded.append(Excluded(route_id, native, provider, "disabled", "route disabled"))
@@ -433,6 +446,7 @@ def select(
     ranked = rank_candidates(
         eligible,
         scores,
+        proven={route_id for route_id, state in probe_states.items() if state.tool_state == "ok"},
         kind=constraints.kind if constraints.kind != "auto" else "backend_agentic",
         small_fix=constraints.small_fix,
         probe_latencies=probe_latencies,

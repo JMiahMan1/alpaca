@@ -368,13 +368,28 @@ def expected_latency_s(kind: str, route: dict[str, Any], probe_latency_ms: int |
     return 180.0
 
 
-def utility_for(kind: str, route: dict[str, Any], score: float, confidence: float, *, small_fix: bool = False) -> float:
+# Where a free model that has passed a tool-call probe ranks when its family
+# is not in the strength order (a new release or a stealth model): right after
+# the strongest known families, instead of below every known one.
+PROVEN_NEW_FAMILY_RANK = 3
+
+
+def utility_for(
+    kind: str,
+    route: dict[str, Any],
+    score: float,
+    confidence: float,
+    *,
+    small_fix: bool = False,
+    rank: int | None = None,
+) -> float:
     """Versioned deterministic utility: capability, confidence, strength order.
 
     A small fix favors a fast adequate model; it never promotes a weak route
     above a strong one for a large task (the small-fix gate lives in policy).
     """
-    rank = strength_rank(kind, route)
+    if rank is None:
+        rank = strength_rank(kind, route)
     order_length = max(1, len(STRENGTH_ORDER.get(kind, ())) + 1)
     strength = 1.0 - (rank / order_length)
     utility = 0.55 * score + 0.25 * (100.0 * confidence) + 20.0 * strength
@@ -394,27 +409,38 @@ def rank_candidates(
     probe_latencies: dict[str, int] | None = None,
     paid_allowed: bool = False,
     scoring_version: int = SCORING_VERSION,
+    proven: frozenset[str] | set[str] = frozenset(),
 ) -> list[Candidate]:
     """Rank routes for a kind. Free routes always rank above paid routes.
+
+    ``proven`` holds the route IDs whose latest tool-call probe passed: they
+    rank above routes never shown to work with tools, and a proven model from
+    a family the strength order does not know yet ranks with the strong ones.
 
     Ties prefer the lower expected latency, then the newest snapshot at the same
     price, then the stable route ID.
     """
     latencies = probe_latencies or {}
     candidates: list[Candidate] = []
+    proven_of: dict[int, bool] = {}
     for route in routes:
         model_id = str(route.get("model_id") or "")
         score = scores.get(model_id)
         score_value = score.score if score else PRIOR_SCORE
         confidence = score.confidence if score else 0.0
         latency = expected_latency_s(kind, route, latencies.get(str(route.get("id") or "")))
-        utility = utility_for(kind, route, score_value, confidence, small_fix=small_fix)
+        is_proven = str(route.get("id") or "") in proven
+        rank = strength_rank(kind, route)
+        if is_proven and rank == len(STRENGTH_ORDER.get(kind, ())):
+            rank = min(rank, PROVEN_NEW_FAMILY_RANK)
+        utility = utility_for(kind, route, score_value, confidence, small_fix=small_fix, rank=rank)
         free = bool(route.get("free"))
         if not free and not paid_allowed:
             continue
         reasons = [
             f"score {score_value:.1f} (confidence {confidence:.2f})" if score else "no evidence for kind",
-            f"strength rank {strength_rank(kind, route)} of {len(STRENGTH_ORDER.get(kind, ()))}",
+            f"strength rank {rank} of {len(STRENGTH_ORDER.get(kind, ()))}",
+            "tool calls proven" if is_proven else "tool calls not yet probed",
             f"expected latency {latency:.0f}s",
             "free tier" if free else "paid tier",
         ]
@@ -431,9 +457,11 @@ def rank_candidates(
                 reasons=reasons,
             )
         )
+        proven_of[id(candidates[-1])] = is_proven
     candidates.sort(
         key=lambda candidate: (
             0 if candidate.tier == "free" else 1,
+            0 if proven_of[id(candidate)] else 1,
             -candidate.utility,
             candidate.expected_latency_s,
             _snapshot_epoch(candidate.route),

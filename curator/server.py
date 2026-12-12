@@ -52,7 +52,7 @@ from fastapi.responses import JSONResponse
 from . import __version__
 from .api import CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
 from .harness import OpenCodeClient
-from .policy import Constraints
+from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied
 from .store import Store
 
 DEFAULT_HOST = "127.0.0.1"
@@ -199,6 +199,11 @@ def constraints_from(body: dict[str, Any]) -> Constraints:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+# One sweep probes at most this many routes (each is a short tool-call request
+# on a free tier); the rest wait for the next sweep.
+SWEEP_MAX_PROBES = 40
+
+
 def create_app(
     api: CuratorAPI | None = None,
     *,
@@ -213,7 +218,14 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         resume_interrupted()
+        stop_sweep = threading.Event()
+        interval = int(os.environ.get("CURATOR_SWEEP_S") or 0)
+        if interval > 0:
+            threading.Thread(
+                target=sweep_loop, args=(stop_sweep, interval), name="curator-sweep", daemon=True
+            ).start()
         yield
+        stop_sweep.set()
         jobs_pool.shutdown(wait=False, cancel_futures=True)
 
     app = FastAPI(title="Alpaca curator", version=__version__, lifespan=lifespan)
@@ -281,6 +293,54 @@ def create_app(
         return resumed
 
     app.state.resume_interrupted = resume_interrupted
+
+    def sweep_once(max_probes: int = SWEEP_MAX_PROBES) -> dict[str, Any]:
+        """Rediscover the catalog, then tool-probe the free models nobody has tried.
+
+        Free and stealth models come and go every few weeks. A model the
+        catalog lists but never probed ranks below every proven one, so a new
+        model is only used once a probe shows it can call tools. Never-probed
+        routes go first, then routes whose last tool probe is due again.
+        """
+        report = curator.refresh_catalog()
+        candidates: list[tuple[int, dict[str, Any]]] = []
+        for route in curator.catalog.routes():
+            native = str(route.get("native_id") or "")
+            provider = str(route.get("provider_id") or "")
+            if not route.get("free") or str(route.get("privacy_class") or "") == "local":
+                continue
+            if not route.get("enabled", 1) or NOT_A_CHAT_MODEL.search(native):
+                continue
+            if is_denied(native, provider, "", str(route.get("quota_group") or "")):
+                continue
+            state = curator.probes.state_for(str(route["id"]))
+            if state.tool_state == "unknown":
+                candidates.append((0, route))
+            elif curator.probes.due(str(route["id"]), "tool_call", idle=True):
+                candidates.append((1, route))
+        candidates.sort(key=lambda item: item[0])
+        probed: dict[str, str] = {}
+        for _, route in candidates[:max_probes]:
+            try:
+                probed[str(route["native_id"])] = curator.probe_route(str(route["id"]), "tool_call")["state"]
+            except Exception as exc:  # one broken route must not end the sweep
+                log.warning("probe of %s failed: %s", route.get("native_id"), str(exc)[:200])
+        log.info("curator sweep: %d routes, probed %d: %s", report.routes, len(probed), probed)
+        return {"routes": report.routes, "probed": probed, "waiting": max(0, len(candidates) - max_probes)}
+
+    def sweep_loop(stop: threading.Event, interval: int) -> None:
+        # A first pass soon after start, so a restart picks up new models.
+        if stop.wait(60):
+            return
+        while True:
+            try:
+                sweep_once()
+            except Exception:
+                log.exception("curator sweep failed")
+            if stop.wait(interval):
+                return
+
+    app.state.sweep_once = sweep_once
 
     auth = [Depends(require_token)]
 

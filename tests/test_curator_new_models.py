@@ -1,0 +1,92 @@
+"""New and stealth free models: found by the sweep, used once they prove tool calls."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from curator.api import CuratorAPI
+from curator.policy import NOT_A_CHAT_MODEL
+from curator.probes import RouteProbeState
+from curator.scoring import rank_candidates
+from curator.server import create_app
+from curator.store import Store
+from tests.curator_fakes import FakeHarness, seed_route
+
+
+def route(route_id: str, native_id: str) -> dict:
+    return {"id": route_id, "model_id": f"m_{route_id}", "native_id": native_id, "free": 1}
+
+
+def test_a_proven_new_model_ranks_with_the_strong_ones():
+    routes = [
+        route("strong", "opencode/deepseek-v4.1-flash-free"),
+        route("weak_known", "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b"),
+        route("stealth", "opencode/seaglass-alpha-free"),
+        route("untested", "opencode/brand-new-free"),
+    ]
+    proven = {"strong", "weak_known", "stealth"}
+    ranked = [c.route["id"] for c in rank_candidates(routes, {}, kind="frontend_ui", proven=proven)]
+    # Proven first; the stealth model, unknown to the strength order, ranks
+    # above a weak known family; a never-probed model comes last.
+    assert ranked == ["strong", "stealth", "weak_known", "untested"]
+
+
+def test_without_probe_evidence_the_order_is_unchanged():
+    routes = [route("a", "opencode/seaglass-alpha-free"), route("b", "opencode/deepseek-v4.1-flash-free")]
+    ranked = [c.route["id"] for c in rank_candidates(routes, {}, kind="frontend_ui")]
+    assert ranked == ["b", "a"]
+
+
+@pytest.mark.parametrize(
+    "native, excluded",
+    [
+        ("nvidia/nvidia/nemotron-3.5-content-safety", True),
+        ("nvidia/nvidia/llama-3.1-nemotron-safety-guard-8b-v3", True),
+        ("openrouter/meta/llama-guard-4-12b:free", True),
+        ("nvidia/nvidia/nv-embedqa-e5-v5", True),
+        ("nvidia/nvidia/llama-3.2-nv-rerankqa-1b-v2", True),
+        ("opencode/seaglass-alpha-free", False),
+        ("opencode/deepseek-v4.1-flash-free", False),
+        ("nvidia/nvidia/nemotron-3.5-lightning-30b-a3b", False),
+    ],
+)
+def test_classifiers_and_embedders_are_never_coding_models(native, excluded):
+    assert bool(NOT_A_CHAT_MODEL.search(native)) is excluded
+
+
+@pytest.fixture
+def store(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    yield store
+    store.close()
+
+
+def test_the_sweep_probes_untried_free_models_first(store, tmp_path, monkeypatch):
+    monkeypatch.delenv("CURATOR_SWEEP_S", raising=False)
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path)))
+    seed_route(store, "new", native_id="opencode/tinsel-alpha-free", free=1)
+    seed_route(store, "tried", native_id="opencode/deepseek-v4.1-flash-free", free=1)
+    seed_route(store, "safety", native_id="nvidia/nvidia/nemotron-3.5-content-safety", provider_id="nvidia", free=1)
+    seed_route(store, "paid", native_id="openrouter/vendor/big-model", provider_id="openrouter", free=0)
+    seed_route(store, "off", native_id="opencode/retired-free", free=1, enabled=0)
+    states = {"tried": RouteProbeState("tried", tool_state="ok", tool_at=1.0)}
+    monkeypatch.setattr(api.probes, "state_for", lambda rid: states.get(rid, RouteProbeState(rid)))
+    monkeypatch.setattr(api.probes, "due", lambda rid, tier, now=None, idle=False: False)
+    monkeypatch.setattr(api, "refresh_catalog", lambda: SimpleNamespace(routes=5))
+    probed: list[str] = []
+
+    def fake_probe(route_id, tier):
+        assert tier == "tool_call"
+        probed.append(route_id)
+        return {"state": "ok"}
+
+    monkeypatch.setattr(api, "probe_route", fake_probe)
+    app = create_app(api, brief_dir=tmp_path / "briefs")
+    with TestClient(app):
+        result = app.state.sweep_once()
+    assert probed == ["new"]
+    assert result["probed"] == {"opencode/tinsel-alpha-free": "ok"}

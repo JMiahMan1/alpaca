@@ -577,6 +577,9 @@ services:
       # Where POST /api/jobs may run an agent: the host's data/curator/worktrees
       # by default. Mount more directories and list them here to widen it.
       CURATOR_WORKTREE_ROOTS: "${CURATOR_WORKTREE_ROOTS:-/app/data/curator/worktrees}"
+      # Every 6 hours: rediscover models and tool-probe the free ones not yet
+      # tried, so new and stealth models are found and used without a person.
+      CURATOR_SWEEP_S: "${CURATOR_SWEEP_S:-21600}"
       # OpenCode providers that are the household's own servers: never a route.
       CURATOR_OPENCODE_SKIP_PROVIDERS: "${CURATOR_OPENCODE_SKIP_PROVIDERS:-jarvis-server}"
       PROXY_URL: "http://host.docker.internal:11434"
