@@ -251,7 +251,16 @@ def over_budget(route: dict[str, Any], max_cost_microusd: int) -> bool:
 # Models that classify, embed or score text rather than answer: safety and
 # guard classifiers, embedders, rerankers and reward models. One picked for a
 # coding job (2026-12-11: nemotron-3.5-content-safety) only wastes an attempt.
-NOT_A_CHAT_MODEL = re.compile(r"(content-safety|safety-guard|safeguard|guard-|-guard|embed|rerank|reward)", re.IGNORECASE)
+# Also models built for one other task, all picked for coding jobs on
+# 2026-12-12: image generators and editors (qwen-image, qwen-image-edit),
+# translators (riva-translate, north-small-translate), image captioners
+# (paligemma, aya-vision) and instrument calibration (ising-calibration).
+# Chat models that also read images (the -vl ones) are not excluded.
+NOT_A_CHAT_MODEL = re.compile(
+    r"(content-safety|safety-guard|safeguard|guard-|-guard|embed|rerank|reward"
+    r"|[-_/]image\b|image[-_]edit|image[-_][0-9]|translate|paligemma|aya-vision|calibration)",
+    re.IGNORECASE,
+)
 
 
 def health_of(probe_states: dict[str, RouteProbeState], route_id: str) -> RouteProbeState:

@@ -51,6 +51,18 @@ def test_without_probe_evidence_the_order_is_unchanged():
         ("opencode/seaglass-alpha-free", False),
         ("opencode/deepseek-v4.1-flash-free", False),
         ("nvidia/nvidia/nemotron-3.5-lightning-30b-a3b", False),
+        ("qwen-image-edit-2511:q3_k_s", True),
+        ("qwen-image-edit-rapid-aio:q4_k", True),
+        ("Qwen-Image-2.1-GGUF/qwen_image_2.1-Q4_K", True),
+        ("nvidia/nvidia/riva-translate-4b-instruct-v2", True),
+        ("cohere/north-small-translate-1.0", True),
+        ("nvidia/google/google-paligemma", True),
+        ("cohere/c4ai-aya-vision-32b", True),
+        ("nvidia/nvidia/ising-calibration-1.5-31b", True),
+        ("nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", False),
+        ("qwen2.5-vl:7b", False),
+        ("nvidia/z-ai/glm-5.3-flash", False),
+        ("cohere/north-mini-code-1.0", False),
     ],
 )
 def test_classifiers_and_embedders_are_never_coding_models(native, excluded):
