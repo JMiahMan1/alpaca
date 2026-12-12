@@ -27,6 +27,7 @@ from .harness import (
     canonical,
     message_diagnosis,
     message_fingerprint,
+    background_shell_secs,
     running_shell_tool_secs,
 )
 from .probes import ProbeRunner, classify_output
@@ -162,6 +163,7 @@ class StallWatchdog:
         self.last_fingerprint = ""
         self.last_change = clock()
         self.checked = False
+        self.last_background_secs: int | None = None
 
     def reset(self) -> None:
         self.last_fingerprint = ""
@@ -170,6 +172,10 @@ class StallWatchdog:
 
     def read_message(self, session_id: str, cwd: str) -> dict[str, Any] | None:
         return self.client.last_message(session_id, cwd=cwd)
+
+    def _background_shells(self, session_id: str, cwd: str) -> list[dict[str, Any]]:
+        reader = getattr(self.client, "running_background_shells", None)
+        return reader(session_id, cwd=cwd) if reader else []
 
     def evaluate(self, session_id: str, cwd: str) -> WatchDecision:
         """One watchdog evaluation, recording the diagnosis evidence it saw."""
@@ -186,11 +192,22 @@ class StallWatchdog:
             return WatchDecision.PROGRESS
         diagnosis = message_diagnosis(message, now)
         tool_secs = running_shell_tool_secs(message, now)
+        self.last_background_secs = None
         diagnosis["quiet_s"] = quiet
         diagnosis["running_shell_tool_secs"] = tool_secs
         if tool_secs is not None and tool_secs < self.tool_max_secs:
             # A test suite, a build, or a linter is healthy up to the ceiling.
             return WatchDecision.EXEMPT_TOOL
+        if tool_secs is None:
+            # OpenCode 2.x runs long commands as background jobs and the worker
+            # waits for them with its turn ended: no tool part, no new content.
+            # Interrupting it then kills the job, and the resumed worker starts
+            # the same suite again, six minutes at a time (Dec 2026).
+            background = background_shell_secs(self._background_shells(session_id, cwd), now)
+            diagnosis["background_shell_secs"] = background
+            if background is not None and background < self.tool_max_secs:
+                self.last_background_secs = background
+                return WatchDecision.EXEMPT_TOOL
         # A running subagent stuck on 429s is a stall, not a long task.
         self._last_diagnosis = Diagnosis(
             session_id=session_id,
@@ -817,6 +834,7 @@ class Supervisor:
                         {
                             "quiet_s": now - watchdog.last_change,
                             "tool_secs": running_shell_tool_secs(self._last_message(job_id, state), now),
+                            "background_shell_secs": watchdog.last_background_secs,
                         },
                     )
                 elif decision is WatchDecision.CHECK:

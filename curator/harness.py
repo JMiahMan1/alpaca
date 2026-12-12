@@ -141,6 +141,8 @@ class HarnessClient(Protocol):
 
     def last_message(self, session_id: str, *, cwd: str) -> dict[str, Any] | None: ...
 
+    def running_background_shells(self, session_id: str, *, cwd: str) -> list[dict[str, Any]]: ...
+
     def interrupt_session(self, session_id: str, *, cwd: str) -> bool: ...
 
     def delete_session(self, session_id: str, *, cwd: str) -> bool: ...
@@ -185,6 +187,30 @@ class OpenCodeClient:
     def last_message(self, session_id: str, *, cwd: str) -> dict[str, Any] | None:
         data = self.api_get(f"/api/session/{session_id}/message?limit=1", cwd=cwd)
         return newest_message(data)
+
+    def running_background_shells(self, session_id: str, *, cwd: str) -> list[dict[str, Any]]:
+        """Background shell jobs still running for this session (and its subagents).
+
+        OpenCode 2.x runs a long command (a test suite, a build) as a background
+        job: the worker ends its turn and waits for the result, so the session
+        shows no running tool part and no new content while the job runs. An
+        older OpenCode without the jobs API answers with an error: no jobs.
+        """
+        try:
+            data = self.api_get(
+                f"/api/experimental/job?sessionID={session_id}&kind=shell&status=running&descendants=true",
+                cwd=cwd,
+            )
+        except Exception:  # noqa: BLE001 - evidence only; never fail the watchdog
+            return []
+        if isinstance(data, dict):
+            data = data.get("data") or []
+        if not isinstance(data, list):
+            return []
+        return [
+            job for job in data
+            if isinstance(job, dict) and job.get("kind", "shell") == "shell" and job.get("status") == "running"
+        ]
 
     def interrupt_session(self, session_id: str, *, cwd: str) -> bool:
         result = self.runner(
@@ -334,6 +360,19 @@ def running_shell_tool_secs(message: dict[str, Any] | None, now: float) -> int |
         if name == "task":
             return None
     return None
+
+
+def background_shell_secs(jobs: list[dict[str, Any]], now: float) -> int | None:
+    """Seconds the oldest running background shell job has run, or None if none run.
+
+    The oldest one, so the long-tool ceiling still catches a job that hangs
+    while newer ones come and go.
+    """
+    ages = []
+    for job in jobs:
+        started = (job.get("time") or {}).get("started") or 0
+        ages.append(max(0, int(now - float(started) / 1000.0)) if started else 0)
+    return max(ages) if ages else None
 
 
 def newest_running_task_age(message: dict[str, Any] | None, now: float) -> float | None:

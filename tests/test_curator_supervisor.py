@@ -819,6 +819,82 @@ def test_the_watchdog_checks_before_it_calls_a_stall(worktree):
     assert diagnosis.evidence["part_types"] == ["text"]
 
 
+def _idle_waiting_client(job_age_s: float | None, clock: "Clock") -> Any:
+    """An OpenCode 2.x session whose worker ended its turn to wait for a
+    background test run: the newest message never changes."""
+
+    class Client:
+        def last_message(self, session_id: str, *, cwd: str) -> dict[str, Any] | None:
+            return {"id": "m_idle", "parts": []}
+
+        def running_background_shells(self, session_id: str, *, cwd: str) -> list[dict[str, Any]]:
+            if job_age_s is None:
+                return []
+            started_ms = (clock() - job_age_s) * 1000.0
+            return [{"kind": "shell", "id": "job_1", "sessionID": session_id, "status": "running",
+                     "time": {"started": started_ms}, "shellID": "sh_1", "command": "npx playwright test"}]
+
+    return Client()
+
+
+def test_a_worker_waiting_on_a_background_test_run_is_not_a_stall(worktree):
+    clock = Clock()
+    watchdog = StallWatchdog(_idle_waiting_client(600, clock), clock, stall_secs=300)
+    watchdog.evaluate("ses_1", worktree)
+    decisions = []
+    for _ in range(4):
+        clock.advance(400)
+        decisions.append(watchdog.evaluate("ses_1", worktree))
+    assert set(decisions) == {WatchDecision.EXEMPT_TOOL}
+    assert watchdog.last_background_secs is not None
+
+
+def test_a_background_job_over_the_ceiling_is_still_a_stall(worktree):
+    clock = Clock()
+    watchdog = StallWatchdog(_idle_waiting_client(TOOL_MAX_SECS + 600, clock), clock, stall_secs=300)
+    watchdog.evaluate("ses_1", worktree)
+    clock.advance(400)
+    assert watchdog.evaluate("ses_1", worktree) is WatchDecision.CHECK
+    clock.advance(400)
+    assert watchdog.evaluate("ses_1", worktree) is WatchDecision.STALL
+    diagnosis = watchdog.diagnosis()
+    assert diagnosis is not None
+    assert diagnosis.evidence["background_shell_secs"] >= TOOL_MAX_SECS
+
+
+def test_an_idle_session_with_no_background_job_is_still_a_stall(worktree):
+    clock = Clock()
+    watchdog = StallWatchdog(_idle_waiting_client(None, clock), clock, stall_secs=300)
+    watchdog.evaluate("ses_1", worktree)
+    clock.advance(400)
+    assert watchdog.evaluate("ses_1", worktree) is WatchDecision.CHECK
+    clock.advance(400)
+    assert watchdog.evaluate("ses_1", worktree) is WatchDecision.STALL
+
+
+def test_the_client_reads_running_background_shells_and_survives_errors():
+    from curator.harness import OpenCodeClient
+
+    class Client(OpenCodeClient):
+        def __init__(self, reply: Any) -> None:
+            self.reply = reply
+            self.paths: list[str] = []
+
+        def api_get(self, path: str, *, cwd: str) -> Any:
+            self.paths.append(path)
+            if isinstance(self.reply, Exception):
+                raise self.reply
+            return self.reply
+
+    running = {"kind": "shell", "id": "job_1", "status": "running", "time": {"started": 1}}
+    done = {"kind": "shell", "id": "job_2", "status": "completed", "time": {"started": 1}}
+    client = Client({"data": [running, done]})
+    assert client.running_background_shells("ses_1", cwd="/tmp") == [running]
+    assert "sessionID=ses_1" in client.paths[0] and "status=running" in client.paths[0]
+    assert Client(RuntimeError("404")).running_background_shells("ses_1", cwd="/tmp") == []
+    assert Client("not json").running_background_shells("ses_1", cwd="/tmp") == []
+
+
 # ------------------------------------------------------------ throttle rotation
 def throttled_worker(harness: FakeHarness, worktree: str, session_id: str, message: str) -> Callable[..., Any]:
     """An attempt that does some work in a session, then its provider throttles it."""
