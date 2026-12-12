@@ -370,3 +370,25 @@ def _iso(epoch: float) -> str:
     from datetime import datetime
 
     return datetime.fromtimestamp(epoch, tz=UTC).isoformat(timespec="seconds")
+
+
+def test_a_withdrawn_route_is_not_selected(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    withdrawn = route_row("openrouter/cohere/north-mini-code:free", family="north-mini-code")
+    healthy = route_row(DS_FREE, family="deepseek-v4.1-flash")
+    routes = [withdrawn, healthy]
+    seed_catalog(store, routes)
+    states = probe_states_for([healthy, withdrawn])
+    withdrawn_state = states[str(withdrawn["id"])]
+    withdrawn_state.text_state = "unavailable"
+    withdrawn_state.tool_state = "unavailable"
+    scores = bootstrap_scores(store, routes)
+    selection = select(
+        store, Constraints(kind="frontend_ui", privacy="dev"), routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=routes,
+    )
+    ranked = [candidate.route["native_id"] for candidate in selection.ranked]
+    assert ranked == [DS_FREE]
+    reasons = {item.native_id: item.reason for item in selection.excluded}
+    assert reasons[withdrawn["native_id"]] == "not_healthy"
+    store.close()

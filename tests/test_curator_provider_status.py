@@ -158,3 +158,20 @@ def _iso(epoch: float) -> str:
     from datetime import datetime
 
     return datetime.fromtimestamp(epoch, tz=UTC).isoformat(timespec="seconds")
+
+
+def test_probe_output_classification_reads_the_curator_error_texts():
+    from curator.probes import classify_output
+
+    trial = (
+        "You are using a Trial key, which is limited to 1000 API calls / month. "
+        "You can continue to use the Trial key for free or upgrade to a Production key with higher rate limits"
+    )
+    outcome = classify_output(trial, 1)
+    assert outcome.state in ("quota_exhausted", "rate_limited")
+    assert outcome.state != "paid_only"
+    withdrawn = (
+        "Error: cohere/north-mini-code:free is no longer available on OpenRouter: "
+        "no provider serves this model anymore"
+    )
+    assert classify_output(withdrawn, 1).state == "unavailable"
