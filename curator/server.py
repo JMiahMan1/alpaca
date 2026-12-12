@@ -212,6 +212,7 @@ def create_app(
     briefs = Path(brief_dir or os.environ.get("CURATOR_BRIEF_DIR", "data/curator/briefs"))
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        resume_interrupted()
         yield
         jobs_pool.shutdown(wait=False, cancel_futures=True)
 
@@ -239,6 +240,47 @@ def create_app(
         finally:
             with pending_lock:
                 pending.discard(job_id)
+
+    def resume_interrupted() -> list[str]:
+        """Queue again the jobs a restart cut off.
+
+        Jobs run in this process only, so after a restart no job is running:
+        a job still marked requested or running was interrupted and would stay
+        that way forever, and its route leases would block the next job until
+        they expired. The leases are dropped and each job runs again, oldest
+        first, in its worktree as the interrupted run left it.
+        """
+        curator.store.execute("DELETE FROM leases")
+        rows = curator.store.fetchall(
+            "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by FROM jobs"
+            " WHERE state IN ('requested', 'running') ORDER BY created_at"
+        )
+        resumed = []
+        for row in rows:
+            job_id = row["id"]
+            if not Path(row["worktree"]).is_dir() or not Path(row["brief_path"]).is_file():
+                curator.supervisor.emit(job_id, "FAILED", {"job_id": job_id, "reason": "worktree or brief gone after a restart"})
+                curator.store.execute("UPDATE jobs SET state='failed' WHERE id=?", (job_id,))
+                continue
+            run = RunRequest(
+                brief_path=row["brief_path"],
+                worktree=row["worktree"],
+                kind=row["kind"],
+                lane=int(row["lane"]),
+                priority=int(row["priority"]),
+                privacy=row["privacy"],
+                requested_by=row["requested_by"],
+            )
+            curator.supervisor.emit(job_id, "RESUMED", {"job_id": job_id, "reason": "curator restarted"})
+            with pending_lock:
+                pending.add(job_id)
+            jobs_pool.submit(run_submitted, run, job_id)
+            resumed.append(job_id)
+        if resumed:
+            log.info("resumed %d interrupted curator jobs: %s", len(resumed), ", ".join(resumed))
+        return resumed
+
+    app.state.resume_interrupted = resume_interrupted
 
     auth = [Depends(require_token)]
 

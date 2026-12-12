@@ -296,3 +296,34 @@ def test_job_submission_needs_the_token_when_one_is_set(api, tmp_path, worktree,
     ok = client.post("/api/jobs", json={"worktree": str(worktree), "brief": "x"},
                      headers={"Authorization": "Bearer s3cret"})
     assert ok.status_code == 202
+
+
+def test_jobs_a_restart_cut_off_run_again(api, store, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    brief = tmp_path / "brief.md"
+    brief.write_text("do the thing", encoding="utf-8")
+    ids = {}
+    for name in ("running", "requested", "done", "gone"):
+        tree = worktree if name != "gone" else tmp_path / "missing"
+        ids[name] = api.supervisor.create_job(
+            worktree=str(tree), brief_path=str(brief), kind="backend_agentic",
+            lane=3, priority=3, privacy="dev", requested_by="test",
+        )
+    store.execute("UPDATE jobs SET state='running' WHERE id IN (?, ?)", (ids["running"], ids["gone"]))
+    store.execute("UPDATE jobs SET state='done' WHERE id=?", (ids["done"],))
+    store.execute(
+        "INSERT INTO leases (resource_id, owner_id, fencing_token, expires_at, heartbeat_at) VALUES (?, ?, ?, ?, ?)",
+        ("slot:account:free:1", ids["running"], "t", "2999-01-01T00:00:00+00:00", "2999-01-01T00:00:00+00:00"),
+    )
+    ran: list[str] = []
+
+    def runner(_api, request, job_id):
+        assert request.worktree == str(worktree) and request.kind == "backend_agentic"
+        ran.append(job_id)
+
+    with TestClient(create_app(api, job_runner=runner, brief_dir=tmp_path / "briefs")):
+        assert wait_for(lambda: len(ran) == 2)
+    assert ran == [ids["running"], ids["requested"]]
+    assert store.fetchall("SELECT * FROM leases") == []
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (ids["gone"],))["state"] == "failed"
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (ids["done"],))["state"] == "done"
