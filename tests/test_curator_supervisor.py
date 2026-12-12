@@ -626,6 +626,38 @@ def test_a_second_writer_in_the_worktree_rejects_the_job(store, worktree, tmp_pa
     assert store.fetchone("SELECT * FROM attempts WHERE job_id=?", (job_id,)) is None
 
 
+class TouchingHarness(FakeHarness):
+    """OpenCode's behaviour: an interrupted session stays listed, just updated."""
+
+    def __init__(self, *args, clock, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.clock = clock
+
+    def interrupt_session(self, session_id: str, *, cwd: str) -> bool:
+        self.interrupted.append(session_id)
+        for session in self.sessions:
+            if session["id"] == session_id:
+                session["time"] = {"updated": int(self.clock.now * 1000)}
+        return True
+
+
+def test_a_session_the_preflight_stopped_does_not_block_the_job(store, worktree, tmp_path, monkeypatch):
+    # A job run again after a restart: its earlier session is still in the
+    # worktree. The pre-flight interrupts it, which marks it updated now; it is
+    # stopped, so the job goes on instead of failing as a second writer.
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    harness = TouchingHarness(worktree=worktree, clock=clock)
+    harness.add_session("ses_earlier_run", worktree, updated_epoch=clock.now - 60)
+    supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert harness.interrupted[0] == "ses_earlier_run"
+    assert result.get("reason") != "a writer is still active in the worktree"
+
+
 def test_the_jobs_own_session_is_recorded_on_the_attempt(store, worktree, harness, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     clock = Clock()

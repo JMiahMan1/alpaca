@@ -569,10 +569,13 @@ class Supervisor:
         self.emit(job_id, "JOB_STARTED", {"worktree": worktree, "base_sha": base_sha, "kind": job.get("kind")})
 
         # Ownership pre-flight: interrupt every active session in this worktree.
-        interrupt_active_in_worktree(
+        stopped = interrupt_active_in_worktree(
             self.harness, worktree, now=self.clock(), log=self._log(job_id), store=self.store, job_id=job_id
         )
-        if not verify_no_writer(self.harness, worktree, now=self.clock()):
+        # The sessions just interrupted are stopped, not writers; interrupting
+        # them made them look recent, which failed every job run again after
+        # a restart (its own earlier sessions were still in the worktree).
+        if not verify_no_writer(self.harness, worktree, now=self.clock(), exclude=stopped):
             self._set_state(job_id, "failed")
             reason = "a writer is still active in the worktree"
             self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
