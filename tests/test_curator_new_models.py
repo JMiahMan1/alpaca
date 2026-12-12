@@ -69,6 +69,7 @@ def test_the_sweep_probes_untried_free_models_first(store, tmp_path, monkeypatch
     monkeypatch.delenv("CURATOR_TOKEN", raising=False)
     api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path)))
     seed_route(store, "new", native_id="opencode/tinsel-alpha-free", free=1)
+    seed_route(store, "strong", native_id="openrouter/deepseek/deepseek-v4.1-flash:free", provider_id="openrouter", free=1)
     seed_route(store, "tried", native_id="opencode/deepseek-v4.1-flash-free", free=1)
     seed_route(store, "safety", native_id="nvidia/nvidia/nemotron-3.5-content-safety", provider_id="nvidia", free=1)
     seed_route(store, "paid", native_id="openrouter/vendor/big-model", provider_id="openrouter", free=0)
@@ -88,5 +89,6 @@ def test_the_sweep_probes_untried_free_models_first(store, tmp_path, monkeypatch
     app = create_app(api, brief_dir=tmp_path / "briefs")
     with TestClient(app):
         result = app.state.sweep_once()
-    assert probed == ["new"]
-    assert result["probed"] == {"opencode/tinsel-alpha-free": "ok"}
+    # The strongest known family is probed before an unknown new one.
+    assert probed == ["strong", "new"]
+    assert result["probed"]["opencode/tinsel-alpha-free"] == "ok"

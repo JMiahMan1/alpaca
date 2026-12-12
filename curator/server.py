@@ -53,6 +53,7 @@ from . import __version__
 from .api import CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
 from .harness import OpenCodeClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied
+from .scoring import strength_rank
 from .store import Store
 
 DEFAULT_HOST = "127.0.0.1"
@@ -318,7 +319,9 @@ def create_app(
                 candidates.append((0, route))
             elif curator.probes.due(str(route["id"]), "tool_call", idle=True):
                 candidates.append((1, route))
-        candidates.sort(key=lambda item: item[0])
+        # Strongest known families first, so the models jobs lean on most are
+        # proven before the sweep's probe budget runs out.
+        candidates.sort(key=lambda item: (item[0], strength_rank("backend_agentic", item[1])))
         probed: dict[str, str] = {}
         for _, route in candidates[:max_probes]:
             try:
