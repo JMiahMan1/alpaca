@@ -546,7 +546,11 @@ services:
       dockerfile: Dockerfile.curator
     container_name: alpaca-curator
     restart: always
-    mem_limit: 512m
+    # Each job runs OpenCode here plus the worker's own checks (type checks,
+    # unit tests, a headless browser). At 512m the kernel killed OpenCode 46
+    # times in one evening (2026-12-11) and every attempt failed at once with
+    # "ECONNRESET", which read like a network fault. 6g leaves room for one job.
+    mem_limit: 6g
     ports:
       - "127.0.0.1:11436:11436"
     volumes:
