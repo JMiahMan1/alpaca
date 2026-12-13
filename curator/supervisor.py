@@ -27,6 +27,7 @@ from .harness import (
     canonical,
     message_diagnosis,
     message_fingerprint,
+    message_parts,
     background_shell_secs,
     running_shell_tool_secs,
 )
@@ -61,6 +62,10 @@ LEASE_TTL_S = 900
 EVENT_LINES = ("COMMIT", "IDLE15m", "STALL_CHECK", "STALLED", "RESTARTED", "DONE", "FAILED", "HEARTBEAT")
 
 REPORT_FILENAME = "report.json"
+#: How many times a route that committed work is told why its finish was not
+#: accepted and asked to fix just that, in the same session, before the job
+#: moves to another route.
+MAX_VERIFY_FIXUPS = 2
 #: Where in its worktree a worker writes its report: inside the worktree,
 #: because OpenCode asks before writing anywhere else and an unattended
 #: worker cannot answer. Kept out of git (``.git/info/exclude``).
@@ -87,6 +92,28 @@ def report_instructions(report_path: str) -> str:
         '"checklist" (one {"item", "status": "done" or "not done", "evidence"} per item in the brief), '
         '"files_changed", "remaining_issues", "background_processes" (anything you left running; normally []), '
         'and "ended_because" ("complete", or "checkpoint" if you stopped part way). Do not push.'
+    )
+
+
+def fixup_prompt(brief_path: str, reasons: list[str], *, in_session: bool) -> str:
+    """Why the supervisor did not accept the finish, and what to fix: only that."""
+    listed = "\n".join(f"- {reason}" for reason in reasons) or "- completion verification failed"
+    brief = f" in {brief_path}" if brief_path else ""
+    if in_session:
+        opening = "The supervisor checked your finish and could not accept it yet. Your commits are kept."
+    else:
+        opening = (
+            f"A previous model already carried out the instructions{brief} and committed its work, but the"
+            " supervisor could not accept its finish. First run git status, git log --oneline -10 and"
+            " git diff --stat against the branch base, and check the work against the brief."
+        )
+    return (
+        f"{opening} Fix only these, then write the report again:\n{listed}\n"
+        "The report rules: ended_because is exactly \"complete\" (or \"checkpoint\" if work is left);"
+        " checklist is a list of objects, one per brief item, each with item, status (\"done\" or"
+        " \"not done\") and evidence; commit_sha is the output of git rev-parse HEAD; test_counts maps each"
+        " command you ran to the number of tests that passed. Commit or remove every changed file, so git"
+        " status is clean. Do not redo finished work."
     )
 
 
@@ -164,11 +191,16 @@ class StallWatchdog:
         self.last_change = clock()
         self.checked = False
         self.last_background_secs: int | None = None
+        #: Whether this attempt's model has produced any content at all. A
+        #: model that never answers is not stuck on a step: restarting it
+        #: only waits out the stall window again.
+        self.saw_output = False
 
     def reset(self) -> None:
         self.last_fingerprint = ""
         self.last_change = self.clock()
         self.checked = False
+        self.saw_output = False
 
     def read_message(self, session_id: str, cwd: str) -> dict[str, Any] | None:
         return self.client.last_message(session_id, cwd=cwd)
@@ -182,6 +214,8 @@ class StallWatchdog:
         now = self.clock()
         message = self.read_message(session_id, cwd)
         fingerprint = message_fingerprint(message)
+        if message_parts(message):
+            self.saw_output = True
         if fingerprint and fingerprint != self.last_fingerprint:
             self.last_fingerprint = fingerprint
             self.last_change = now
@@ -335,7 +369,7 @@ class WorkerReport:
             background_processes=list(data.get("background_processes") or []),
             files_changed=list(data.get("files_changed") or []),
             remaining_issues=list(data.get("remaining_issues") or []),
-            ended_because=str(data.get("ended_because") or "complete"),
+            ended_because=str(data.get("ended_because") or "complete").strip().lower(),
             raw=data,
         )
 
@@ -357,6 +391,16 @@ class WorkerReport:
         return all(isinstance(item, dict) and item.get("status") for item in self.checklist)
 
 
+def _bracket_balance(lines: list[str]) -> int:
+    """Opening minus closing brackets over ``lines``."""
+    balance = 0
+    for line in lines:
+        balance += line.count("(") - line.count(")")
+        balance += line.count("[") - line.count("]")
+        balance += line.count("{") - line.count("}")
+    return balance
+
+
 def detect_weak_model_artifacts(diff_text: str, report: WorkerReport | None = None) -> list[str]:
     """Weak-model diff detectors, applied before any acceptance."""
     findings: list[str] = []
@@ -368,12 +412,14 @@ def detect_weak_model_artifacts(diff_text: str, report: WorkerReport | None = No
     fences = sum(1 for line in added if TRUNCATED_FENCE.match(line))
     if fences % 2 == 1:
         findings.append("half_copied_block_unbalanced_fence")
-    balance = 0
-    for line in added:
-        balance += line.count("(") - line.count(")")
-        balance += line.count("[") - line.count("]")
-        balance += line.count("{") - line.count("}")
-    if balance != 0:
+    # Net of what the diff removes: a rewrite that moves a bracket from one
+    # line to another (a call split over lines, a JSX block re-nested) adds
+    # lines that do not balance on their own, though every file does. Counting
+    # the added lines alone rejected all three Wander jobs (Dec 2026).
+    removed = [line for line in (diff_text or "").splitlines()
+               if line.startswith("-") and not line.startswith("---")]
+    code_added = [line for line in added if not line.startswith("+++")]
+    if _bracket_balance(code_added) != _bracket_balance(removed):
         findings.append("half_copied_block_unbalanced_brackets")
     if report is not None:
         only_tests = bool(report.test_counts) and not report.files_changed
@@ -605,6 +651,7 @@ class Supervisor:
         # account group and defers the throttled group behind a cooldown.
         throttled_groups: set[str] = set()
         carry_session = ""
+        carry_fixup: list[str] | None = None
         while remaining:
             entry = remaining.pop(0)
             if entry.concurrency_group in throttled_groups:
@@ -624,8 +671,11 @@ class Supervisor:
                 continue
             try:
                 while True:
-                    outcome = self._supervise_attempt(job, entry, continue_session=carry_session)
+                    outcome = self._supervise_attempt(
+                        job, entry, continue_session=carry_session, fixup_reasons=carry_fixup
+                    )
                     carry_session = ""
+                    carry_fixup = None
                     attempts += entry.attempt_numbers
                     directive = self.router.directive(outcome, entry)
                     if directive is Directive.DONE:
@@ -683,6 +733,10 @@ class Supervisor:
                         "ROUTE_FALLTHROUGH",
                         {"native_id": entry.native_id, "classification": classification},
                     )
+                    if classification == "verification_failed" and self.git(worktree).commits_since(base_sha):
+                        # The next route starts from the committed work and
+                        # the reasons, not from the top of the brief.
+                        carry_fixup = list(outcome.terminal.evidence.get("reasons") or []) or None
                     if classification in THROTTLE_STATES:
                         remaining, skipped = rotate_after_throttle(remaining, entry, classification)
                         throttled_groups.add(entry.concurrency_group)
@@ -711,7 +765,12 @@ class Supervisor:
 
     # -------------------------------------------------------------- attempts
     def _supervise_attempt(
-        self, job: dict[str, Any], entry: PlanEntry, *, continue_session: str = ""
+        self,
+        job: dict[str, Any],
+        entry: PlanEntry,
+        *,
+        continue_session: str = "",
+        fixup_reasons: list[str] | None = None,
     ) -> AttemptOutcome:
         """Launch one attempt and watch it: stalls restart the same model fresh.
 
@@ -728,11 +787,16 @@ class Supervisor:
             stall_secs=self.config.stall_secs,
             tool_max_secs=self.config.tool_max_secs,
         )
+        verify_fixups = 0
         while True:
             resume = entry.stall_restarts > 0 or entry.transport_retries > 0
-            carried = continue_session if not resume else ""
+            # A fix-up turn continues the session that did the work even after
+            # a stall restart: that session knows what it committed.
+            carried = continue_session if (fixup_reasons or not resume) else ""
             continue_session = ""
-            prompt = self._prompt(brief_path, resume=resume, continued=bool(carried), report_path=str(report_path))
+            prompt = self._prompt(brief_path, resume=resume, continued=bool(carried), report_path=str(report_path),
+                                  fixup_reasons=fixup_reasons, fixup_in_session=bool(carried))
+            fixup_reasons = None
             state = AttemptState(attempt_id=new_id("att"), entry=entry, started_at=self.clock(), prompt=prompt,
                                  continue_session_id=carried)
             entry.attempt_numbers += 1
@@ -757,6 +821,28 @@ class Supervisor:
             error_class = outcome.terminal.error_class or ("ok" if outcome.terminal.ok else "unknown")
             self._close_attempt(job, state, exit_code, error_class)
             if restart:
+                watchdog.reset()
+                continue
+            reasons = list(outcome.terminal.evidence.get("reasons") or [])
+            if (
+                not stall_exhausted
+                and outcome.terminal.error_class == "verification_failed"
+                and verify_fixups < MAX_VERIFY_FIXUPS
+                and state.session_id
+                and self.git(job["worktree"]).commits_since(job.get("base_sha"))
+            ):
+                # The work is committed and only the finish was rejected. Say
+                # why to the model that did it, instead of starting the whole
+                # brief over on the next route (Dec 2026: a finished job was
+                # rejected 13 times in 5 hours, never told why).
+                verify_fixups += 1
+                self.emit(
+                    job["id"],
+                    "VERIFY_FIXUP",
+                    {"native_id": entry.native_id, "fixup": verify_fixups, "reasons": reasons},
+                )
+                continue_session = state.session_id
+                fixup_reasons = reasons
                 watchdog.reset()
                 continue
             if stall_exhausted:
@@ -870,6 +956,17 @@ class Supervisor:
                     self.harness.interrupt_session(state.session_id, cwd=worktree)
                     if handle is not None:
                         handle.terminate()
+                    if not watchdog.saw_output:
+                        # The model never produced a word: a provider that
+                        # accepts the request and never streams. A restart
+                        # waits out the same window again, twice (Dec 2026:
+                        # 18 minutes per dead route), so move on now.
+                        self.emit(
+                            job_id,
+                            "SILENT_ROUTE",
+                            {"native_id": state.entry.native_id, "session_id": state.session_id},
+                        )
+                        return False, True
                     if state.entry.stall_restarts < self.config.max_stall_restarts:
                         state.entry.stall_restarts += 1
                         self.emit(
@@ -920,8 +1017,19 @@ class Supervisor:
                 last_heartbeat = now
             self.sleep(self.config.poll_s)
 
-    def _prompt(self, brief_path: str, *, resume: bool, continued: bool = False, report_path: str = "") -> str:
+    def _prompt(
+        self,
+        brief_path: str,
+        *,
+        resume: bool,
+        continued: bool = False,
+        report_path: str = "",
+        fixup_reasons: list[str] | None = None,
+        fixup_in_session: bool = False,
+    ) -> str:
         report = report_instructions(report_path)
+        if fixup_reasons:
+            return fixup_prompt(brief_path, fixup_reasons, in_session=fixup_in_session) + report
         if not brief_path:
             return "Read the instructions in the brief and carry them out." + report
         instruction = f"Read the instructions in {brief_path} and carry them out."

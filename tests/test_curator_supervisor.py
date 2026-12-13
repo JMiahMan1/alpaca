@@ -1009,3 +1009,125 @@ def test_opencode_run_passes_the_session_to_continue(monkeypatch, tmp_path):
     assert seen["argv"] == ["opencode", "run", "--auto", "-m", "m/x", "-s", "ses_1", "go"]
     OpenCodeClient(binary="opencode").run("m/x", "go", cwd=str(tmp_path))
     assert seen["argv"] == ["opencode", "run", "--auto", "-m", "m/x", "go"]
+
+
+# ------------------------------------------------- rejected finishes, silence
+def test_a_rewrite_that_moves_brackets_between_lines_is_not_half_copied():
+    # A call split over lines: neither side balances alone, the file does.
+    moved = "\n".join([
+        "--- a/app.tsx",
+        "+++ b/app.tsx",
+        "-  return render(<Panel a={1} b={2} />);",
+        "+  return render(",
+        "+    <Panel a={1} b={2} />",
+        "+  );",
+        "-const x = [1,",
+        "-  2];",
+        "+const x = [",
+        "+  1,",
+        "+  2,",
+        "+];",
+    ])
+    assert detect_weak_model_artifacts(moved) == []
+    # Removing a closing bracket and not adding it back is still caught.
+    cut = "\n".join(["--- a/app.py", "+++ b/app.py", "-print(f(x))", "+print(f(x)"])
+    assert "half_copied_block_unbalanced_brackets" in detect_weak_model_artifacts(cut)
+
+
+def test_a_route_that_never_answers_falls_through_without_restarts(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    behaviors.extend([stalling_worker(harness, worktree, [], "ses_silent")] * 3)
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "failed"
+    types = event_types(store, job_id)
+    assert types.count("STALLED") == 1
+    assert types.count("SILENT_ROUTE") == 1
+    assert "RESTARTED" not in types
+    assert result["fallthroughs"][0]["classification"] == "stalled_exhausted"
+
+
+def test_a_rejected_finish_is_sent_back_with_its_reasons_in_the_same_session(
+    store, worktree, harness, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    launcher = scripted_launcher(behaviors)
+    supervisor = make_supervisor(store, harness, launcher, clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path), base_sha=git_head(worktree))
+    report_dir = job_dir(tmp_path, job_id)
+
+    def sloppy(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        harness.add_session("ses_work", worktree)
+
+        def on_poll(polls: int) -> int | None:
+            if polls < 2:
+                return None
+            sha = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+            write_worker_report(report_dir, commit_sha=sha, ended_because="All brief items are done and tested.")
+            return 0
+
+        return ScriptedHandle(on_poll)
+
+    def fixes_the_report(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        def on_poll(polls: int) -> int | None:
+            write_worker_report(report_dir, commit_sha=git_head(worktree), ended_because="complete")
+            return 0
+
+        return ScriptedHandle(on_poll)
+
+    behaviors.extend([sloppy, fixes_the_report])
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "awaiting_review"
+    assert event_types(store, job_id).count("VERIFY_FIXUP") == 1
+    calls = launcher.calls
+    assert len(calls) == 2
+    # The model that did the work is told why, in its own session.
+    assert calls[1]["state"].continue_session_id == "ses_work"
+    assert "worker ended because of all brief items are done and tested." in calls[1]["prompt"]
+    assert 'ended_because is exactly "complete"' in calls[1]["prompt"]
+
+
+def test_the_next_route_starts_from_the_committed_work_and_the_reasons(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    launcher = scripted_launcher(behaviors)
+    supervisor = make_supervisor(store, harness, launcher, clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path), base_sha=git_head(worktree))
+    report_dir = job_dir(tmp_path, job_id)
+
+    def never_fixes(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        harness.add_session(f"ses_{len(launcher.calls)}", worktree)
+
+        def on_poll(polls: int) -> int | None:
+            if polls < 2:
+                return None
+            if not (Path(worktree) / "fix.py").exists():
+                commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+            write_worker_report(report_dir, commit_sha=git_head(worktree), ended_because="done, I think")
+            return 0
+
+        return ScriptedHandle(on_poll)
+
+    behaviors.extend([never_fixes] * 3)
+    second = local_route_row("other-model")
+    plan = SimpleNamespace(ranked=[SimpleNamespace(route=local_route_row(MODEL)), SimpleNamespace(route=second)])
+
+    supervisor.run(job_id, plan)
+
+    calls = launcher.calls
+    # Two fix-up turns on the first route, then the second route is told.
+    assert event_types(store, job_id).count("VERIFY_FIXUP") == 2
+    assert calls[3]["entry"].native_id == "other-model"
+    assert "A previous model already carried out the instructions" in calls[3]["prompt"]
+    assert "worker ended because of done, i think" in calls[3]["prompt"]
+    assert calls[3]["state"].continue_session_id == ""
