@@ -132,6 +132,15 @@ def fixup_prompt(brief_path: str, reasons: list[str], *, in_session: bool) -> st
     )
 
 
+def _session_created(raw: dict[str, Any]) -> float | None:
+    """When a harness session was created, in epoch seconds, if it says."""
+    created = (raw.get("time") or {}).get("created")
+    try:
+        return float(created) / 1000.0 if created else None
+    except (TypeError, ValueError):
+        return None
+
+
 def nudge_prompt(brief_path: str, why: str) -> str:
     """What to tell a session the supervisor stopped for making no progress."""
     brief = f" in {brief_path}" if brief_path else ""
@@ -993,7 +1002,7 @@ class Supervisor:
                 return False, False
             now = self.clock()
             if not state.session_id:
-                state.session_id = self._resolve_session(worktree)
+                state.session_id = self._resolve_session(worktree, state)
                 if state.session_id:
                     # The attempt owns this session: record it for the
                     # evidence trail and so its own sweep can find it.
@@ -1199,10 +1208,24 @@ class Supervisor:
             )
         return instruction + report
 
-    def _resolve_session(self, worktree: str) -> str:
-        """Newest session in the worktree, from the unsorted full list."""
+    def _resolve_session(self, worktree: str, state: AttemptState | None = None) -> str:
+        """This attempt's session: the one it continues, else the newest in the
+        worktree that was created after the attempt started.
+
+        Picking only by update time took the previous attempt's session: the
+        interrupt that ended it bumps its update time, and the new session does
+        not exist yet at the first poll. Every model after a fallthrough was
+        then watched on a dead session and dropped as silent (Dec 2026: five
+        working models in a row)."""
+        if state is not None and state.continue_session_id:
+            return state.continue_session_id
         sessions = list_sessions(self.harness, cwd=worktree)
         candidates = [session for session in sessions if session.directory == canonical(worktree)]
+        if state is not None:
+            candidates = [
+                session for session in candidates
+                if (created := _session_created(session.raw)) is None or created >= state.started_at - 2.0
+            ]
         if not candidates:
             return ""
         newest = max(

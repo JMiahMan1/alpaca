@@ -1325,3 +1325,28 @@ def test_a_running_test_suite_is_not_a_lack_of_progress(store, worktree, tmp_pat
 
     assert result["status"] == "awaiting_review"
     assert "NO_PROGRESS" not in event_types(store, job_id)
+
+
+def test_an_attempt_watches_its_own_session_not_the_one_just_interrupted(store, worktree, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    harness = FakeHarness(worktree=worktree)
+    # The previous attempt's session: created long ago, its update time
+    # bumped by the interrupt that ended it, so it looks newest.
+    harness.sessions.append({"id": "ses_old", "location": {"directory": worktree},
+                             "time": {"created": int((clock() - 900) * 1000), "updated": int((clock() + 30) * 1000)}})
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    finish = finishing_worker(worktree, job_dir(tmp_path, job_id))
+
+    def new_session(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
+        harness.sessions.append({"id": "ses_new", "location": {"directory": worktree},
+                                 "time": {"created": int(clock() * 1000), "updated": int(clock() * 1000)}})
+        return finish(entry, prompt, resume, state)
+
+    behaviors.append(new_session)
+    supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    sessions = [row["session_id"] for row in store.fetchall("SELECT session_id FROM attempts WHERE job_id=?", (job_id,))]
+    assert sessions == ["ses_new"]
