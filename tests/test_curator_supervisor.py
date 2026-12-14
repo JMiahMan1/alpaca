@@ -1152,3 +1152,105 @@ def test_a_route_silent_on_a_recent_job_is_tried_last(store, worktree, harness, 
     assert launcher.calls[0]["entry"].native_id == "other-model"
     demoted = next(e for e in store.events(job_id) if e["type"] == "ROUTES_DEMOTED")
     assert demoted["payload"]["native_ids"] == [MODEL]
+
+
+# ------------------------------------------------------------ loop detection
+from curator.harness import detect_tool_loop  # noqa: E402
+
+
+def bash_part(command: str, output: str, start_s: float) -> dict[str, Any]:
+    return {"type": "tool", "tool": "bash",
+            "state": {"status": "completed", "input": {"command": command}, "output": output,
+                      "time": {"start": int(start_s * 1000), "end": int(start_s * 1000) + 500}}}
+
+
+def test_the_same_command_with_the_same_result_three_times_is_a_loop():
+    npm = "npm ci --no-audit 2>&1 | tail -6"
+    messages = [{"parts": [bash_part(npm, "npm ERR! network timeout", 100 + i)]} for i in range(3)]
+    assert detect_tool_loop(messages) == (f"shell: {npm}", 3)
+    # Tests run again after edits give a different result: not a loop.
+    runs = [{"parts": [bash_part("pytest -q", f"{i} failed", 100 + i)]} for i in range(5)]
+    assert detect_tool_loop(runs) is None
+    # Checking git or where it is, however often, is not a loop.
+    status = [{"parts": [bash_part("git status --short", "", 100 + i)]} for i in range(6)]
+    assert detect_tool_loop(status) is None
+    # Calls before the attempt started do not count.
+    assert detect_tool_loop(messages, since=101.5) is None
+    # OpenCode 2.x: tool "shell", the result as content parts, the time on the part.
+    v2 = [{"content": [{"type": "tool", "name": "shell", "time": {"created": (200 + i) * 1000},
+                        "state": {"status": "completed", "input": {"command": npm},
+                                  "content": [{"type": "text", "text": "npm ERR! EACCES"}]}}]}
+          for i in range(3)]
+    assert detect_tool_loop(v2, since=150) == (f"shell: {npm}", 3)
+
+
+class LoopingHarness(FakeHarness):
+    """A harness whose session keeps repeating one command while ``looping`` is set."""
+
+    def __init__(self, worktree: str, clock: Clock) -> None:
+        super().__init__(worktree=worktree)
+        self.clock = clock
+        self.looping = True
+
+    def recent_messages(self, session_id: str, *, cwd: str, limit: int = 40) -> list[dict[str, Any]]:
+        if not self.looping:
+            return []
+        start = self.clock() - 30
+        return [{"parts": [bash_part("npm ci", "npm ERR! EACCES", start + i)]} for i in range(4)]
+
+
+def looping_worker(harness: LoopingHarness, worktree: str) -> Callable[..., FakeHandle]:
+    def behavior(entry: Any, prompt: str, resume: bool, state: Any) -> FakeHandle:
+        session_id = state.continue_session_id or "ses_loop"
+        harness.add_session(session_id, worktree)
+        harness.grow_message(session_id, [FakeHarness.text_part(f"working {len(prompt)}")])
+        return FakeHandle(exit_after=None)
+
+    return behavior
+
+
+def test_a_looping_worker_is_told_what_it_repeats_in_its_own_session(store, worktree, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    harness = LoopingHarness(worktree, clock)
+    behaviors: list[Any] = []
+    launcher = scripted_launcher(behaviors)
+    supervisor = make_supervisor(store, harness, launcher, clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    finish = finishing_worker(worktree, job_dir(tmp_path, job_id))
+
+    def stops_looping(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
+        harness.looping = False
+        return finish(entry, prompt, resume, state)
+
+    behaviors.extend([looping_worker(harness, worktree), stops_looping])
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "awaiting_review"
+    types = event_types(store, job_id)
+    assert types.count("LOOP_DETECTED") == 1
+    assert types.count("LOOP_STEERED") == 1
+    assert "STALLED" not in types
+    assert harness.interrupted == ["ses_loop"]
+    second = launcher.calls[1]
+    assert second["state"].continue_session_id == "ses_loop"
+    assert "shell: npm ci" in second["prompt"]
+    assert "Do not run it again" in second["prompt"]
+
+
+def test_a_worker_still_looping_after_two_warnings_falls_through(store, worktree, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    harness = LoopingHarness(worktree, clock)
+    behaviors: list[Any] = [looping_worker(harness, worktree)] * 3
+    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "failed"
+    types = event_types(store, job_id)
+    assert types.count("LOOP_DETECTED") == 3
+    assert types.count("LOOP_STEERED") == 2
+    assert result["fallthroughs"][0]["classification"] == "looping"

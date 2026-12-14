@@ -18,6 +18,7 @@ Two reference-script behaviours are encoded here rather than in the callers:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -188,6 +189,16 @@ class OpenCodeClient:
         data = self.api_get(f"/api/session/{session_id}/message?limit=1", cwd=cwd)
         return newest_message(data)
 
+    def recent_messages(self, session_id: str, *, cwd: str, limit: int = 40) -> list[dict[str, Any]]:
+        """The session's newest ``limit`` messages (OpenCode allows at most 200): evidence for loop detection."""
+        try:
+            data = self.api_get(f"/api/session/{session_id}/message?limit={int(limit)}", cwd=cwd)
+        except Exception:  # evidence only; never fail the watchdog
+            return []
+        if isinstance(data, dict):
+            data = data.get("data") or []
+        return [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
+
     def running_background_shells(self, session_id: str, *, cwd: str) -> list[dict[str, Any]]:
         """Background shell jobs still running for this session (and its subagents).
 
@@ -337,6 +348,76 @@ def message_fingerprint(message: dict[str, Any] | None) -> str:
     parts = message_parts(message)
     size = sum(part_text_size(part) for part in parts)
     return f"{len(parts)}:{size}:{message.get('id', '') if isinstance(message, dict) else ''}"
+
+
+#: Quick read-only commands a worker repeats as a matter of course: checking
+#: where it is or what git says is not a loop, however often it happens.
+LOOP_EXEMPT_COMMANDS = re.compile(
+    r"^\s*(pwd|ls\b|git (status|log|diff|show|branch|rev-parse)\b|cat \S+$|echo\b)"
+)
+#: The same call with the same result this many times in one attempt is a loop.
+LOOP_REPEATS = 3
+
+
+def _tool_signature(part: dict[str, Any]) -> tuple[str, str] | None:
+    """(call, result digest) of a completed tool part; None for parts that are not loops."""
+    if part.get("type") != "tool":
+        return None
+    state = part.get("state") or {}
+    if str(state.get("status") or "") not in ("completed", "error"):
+        return None
+    tool = str(part.get("tool") or part.get("name") or "")
+    raw_input = state.get("input") or {}
+    # OpenCode 1.x names the shell tool "bash"; 2.x names it "shell".
+    if tool in ("bash", "shell"):
+        command = str(raw_input.get("command") or "") if isinstance(raw_input, dict) else str(raw_input)
+        command = " ".join(command.split())
+        if not command or LOOP_EXEMPT_COMMANDS.match(command):
+            return None
+        call = f"shell: {command}"
+    else:
+        call = f"{tool}: {json.dumps(raw_input, sort_keys=True, default=str)}"
+    output = str(state.get("output") or state.get("error") or "")
+    if not output and isinstance(state.get("content"), list):
+        # OpenCode 2.x keeps a tool's result as content parts.
+        output = "".join(str(item.get("text") or "") for item in state["content"] if isinstance(item, dict))
+    digest = hashlib.sha256(output[-4000:].encode("utf-8", "replace")).hexdigest()[:16]
+    return call, digest
+
+
+def _tool_started_ms(part: dict[str, Any]) -> float | None:
+    """When a tool call started, in ms: ``state.time.start`` (1.x) or ``time.ran``/``created`` (2.x)."""
+    started = ((part.get("state") or {}).get("time") or {}).get("start")
+    if started is None:
+        timings = part.get("time") or {}
+        started = timings.get("ran") or timings.get("created")
+    try:
+        return float(started) if started is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def detect_tool_loop(messages: list[dict[str, Any]], *, since: float = 0.0) -> tuple[str, int] | None:
+    """The call a worker keeps repeating with the same result, and how often.
+
+    Only tool calls started at or after ``since`` (epoch seconds) count, so a
+    loop already answered is not found again. Running the tests again after
+    an edit is not a loop: the result differs. Running ``npm ci`` ten times
+    into the same failure is (Dec 2026: 45 minutes of one job)."""
+    counts: dict[tuple[str, str], int] = {}
+    for message in messages:
+        for part in message_parts(message):
+            started = _tool_started_ms(part)
+            if since and started and float(started) / 1000.0 < since:
+                continue
+            signature = _tool_signature(part)
+            if signature is None:
+                continue
+            counts[signature] = counts.get(signature, 0) + 1
+    worst = max(counts.items(), key=lambda item: item[1], default=None)
+    if worst is None or worst[1] < LOOP_REPEATS:
+        return None
+    return worst[0][0], worst[1]
 
 
 def running_shell_tool_secs(message: dict[str, Any] | None, now: float) -> int | None:

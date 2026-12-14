@@ -89,6 +89,7 @@ class PlanEntry:
     stall_restarts: int = 0
     status: str = "pending"  # pending | leased | skipped_capacity | done | fallthrough | stopped
     attempt_numbers: int = 0
+    loop_steers: int = 0
 
     @property
     def route_id(self) -> str:

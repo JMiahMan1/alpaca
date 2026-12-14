@@ -29,6 +29,7 @@ from .harness import (
     message_fingerprint,
     message_parts,
     background_shell_secs,
+    detect_tool_loop,
     running_shell_tool_secs,
 )
 from .probes import ProbeRunner, classify_output
@@ -70,6 +71,10 @@ MAX_VERIFY_FIXUPS = 2
 #: this window is tried after every other route. Some free routes are silent
 #: on every job for days; each one costs a stall window per job.
 SILENT_MEMORY_S = 24 * 3600
+#: How often a running attempt's tool calls are checked for a loop.
+LOOP_CHECK_S = 120
+#: How many times one route is told it is looping before the job moves on.
+MAX_LOOP_STEERS = 2
 #: Where in its worktree a worker writes its report: inside the worktree,
 #: because OpenCode asks before writing anywhere else and an unattended
 #: worker cannot answer. Kept out of git (``.git/info/exclude``).
@@ -118,6 +123,20 @@ def fixup_prompt(brief_path: str, reasons: list[str], *, in_session: bool) -> st
         " \"not done\") and evidence; commit_sha is the output of git rev-parse HEAD; test_counts maps each"
         " command you ran to the number of tests that passed. Commit or remove every changed file, so git"
         " status is clean. Do not redo finished work."
+    )
+
+
+def loop_prompt(brief_path: str, call: str) -> str:
+    """What to tell a session the supervisor stopped for repeating itself."""
+    brief = f" in {brief_path}" if brief_path else ""
+    return (
+        "The supervisor stopped you because you are repeating the same step and getting the same result:\n"
+        f"- {call}\n"
+        "Doing it again will not change the result. Do not run it again. Work out why it is not working"
+        " (read the output once more, check the tool or file it depends on), then take a different approach."
+        " If the step cannot work in this environment (a missing tool, network or install), skip it, note it"
+        " in remaining_issues with the reason, and carry on with the rest of the instructions"
+        f"{brief}. Run git status first; your commits are kept."
     )
 
 
@@ -471,6 +490,8 @@ class AttemptState:
     # The harness session a throttled route left behind; the launcher
     # continues it on this attempt's model instead of starting from zero.
     continue_session_id: str = ""
+    #: Set when the watch loop stops the attempt for repeating itself.
+    loop_note: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -821,15 +842,18 @@ class Supervisor:
             tool_max_secs=self.config.tool_max_secs,
         )
         verify_fixups = 0
+        loop_steer = ""
         while True:
             resume = entry.stall_restarts > 0 or entry.transport_retries > 0
-            # A fix-up turn continues the session that did the work even after
-            # a stall restart: that session knows what it committed.
-            carried = continue_session if (fixup_reasons or not resume) else ""
+            # A fix-up or loop turn continues the session that did the work even
+            # after a stall restart: that session knows what it committed.
+            carried = continue_session if (fixup_reasons or loop_steer or not resume) else ""
             continue_session = ""
             prompt = self._prompt(brief_path, resume=resume, continued=bool(carried), report_path=str(report_path),
-                                  fixup_reasons=fixup_reasons, fixup_in_session=bool(carried))
+                                  fixup_reasons=fixup_reasons, fixup_in_session=bool(carried),
+                                  loop_steer=loop_steer)
             fixup_reasons = None
+            loop_steer = ""
             state = AttemptState(attempt_id=new_id("att"), entry=entry, started_at=self.clock(), prompt=prompt,
                                  continue_session_id=carried)
             entry.attempt_numbers += 1
@@ -853,6 +877,25 @@ class Supervisor:
             outcome = self._terminal_result(job, state, exit_code, report_path)
             error_class = outcome.terminal.error_class or ("ok" if outcome.terminal.ok else "unknown")
             self._close_attempt(job, state, exit_code, error_class)
+            if restart and state.loop_note:
+                if entry.loop_steers < MAX_LOOP_STEERS:
+                    # Tell the same session what it keeps doing, and go on there.
+                    entry.loop_steers += 1
+                    self.emit(job["id"], "LOOP_STEERED",
+                              {"native_id": entry.native_id, "steer": entry.loop_steers, "call": state.loop_note})
+                    continue_session = state.session_id
+                    loop_steer = state.loop_note
+                    watchdog.reset()
+                    continue
+                return AttemptOutcome(
+                    exit_code=exit_code,
+                    terminal=TerminalResult(
+                        ok=False,
+                        error_class="looping",
+                        detail=f"still looping after {MAX_LOOP_STEERS} warnings: {state.loop_note}",
+                        evidence={"session_id": state.session_id},
+                    ),
+                )
             if restart:
                 watchdog.reset()
                 continue
@@ -911,6 +954,7 @@ class Supervisor:
         last_heartbeat = started
         last_head = self.git(worktree).head()
         idle_emitted = False
+        last_loop_check = started
         while True:
             handle = state.handle
             if handle is not None and handle.poll() is not None:
@@ -1019,6 +1063,22 @@ class Supervisor:
                         {"native_id": state.entry.native_id, "session_id": state.session_id},
                     )
                     return False, True
+            if state.session_id and now - last_loop_check >= LOOP_CHECK_S:
+                last_loop_check = now
+                loop = self._find_loop(job_id, state)
+                if loop is not None:
+                    call, count = loop
+                    self.emit(
+                        job_id,
+                        "LOOP_DETECTED",
+                        {"native_id": state.entry.native_id, "session_id": state.session_id,
+                         "call": call[:300], "count": count},
+                    )
+                    self.harness.interrupt_session(state.session_id, cwd=worktree)
+                    if handle is not None:
+                        handle.terminate()
+                    state.loop_note = f"{call[:300]} (run {count} times with the same result)"
+                    return True, False
             head = self.git(worktree).head()
             if head and head != last_head:
                 subject = self._head_subject(worktree)
@@ -1059,8 +1119,11 @@ class Supervisor:
         report_path: str = "",
         fixup_reasons: list[str] | None = None,
         fixup_in_session: bool = False,
+        loop_steer: str = "",
     ) -> str:
         report = report_instructions(report_path)
+        if loop_steer:
+            return loop_prompt(brief_path, loop_steer) + report
         if fixup_reasons:
             return fixup_prompt(brief_path, fixup_reasons, in_session=fixup_in_session) + report
         if not brief_path:
@@ -1092,6 +1155,17 @@ class Supervisor:
             key=lambda session: (session.updated_epoch if session.updated_epoch is not None else 0.0),
         )
         return newest.id
+
+    def _find_loop(self, job_id: str, state: AttemptState) -> tuple[str, int] | None:
+        """The call this attempt keeps repeating, if any (harness permitting)."""
+        reader = getattr(self.harness, "recent_messages", None)
+        if reader is None:
+            return None
+        try:
+            messages = reader(state.session_id, cwd=self._worktree(job_id))
+        except Exception:  # evidence only; never fail the watch
+            return None
+        return detect_tool_loop(messages, since=state.started_at)
 
     def _last_message(self, job_id: str, state: AttemptState) -> dict[str, Any] | None:
         if not state.session_id:
