@@ -1131,3 +1131,24 @@ def test_the_next_route_starts_from_the_committed_work_and_the_reasons(store, wo
     assert "A previous model already carried out the instructions" in calls[3]["prompt"]
     assert "worker ended because of done, i think" in calls[3]["prompt"]
     assert calls[3]["state"].continue_session_id == ""
+
+
+def test_a_route_silent_on_a_recent_job_is_tried_last(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    launcher = scripted_launcher(behaviors)
+    supervisor = make_supervisor(store, harness, launcher, clock)
+    earlier = create_job(supervisor, worktree, write_brief(tmp_path))
+    supervisor.emit(earlier, "SILENT_ROUTE", {"native_id": MODEL, "session_id": "ses_old"})
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    behaviors.append(finishing_worker(worktree, job_dir(tmp_path, job_id)))
+    plan = SimpleNamespace(ranked=[SimpleNamespace(route=local_route_row(MODEL)),
+                                   SimpleNamespace(route=local_route_row("other-model"))])
+
+    result = supervisor.run(job_id, plan)
+
+    assert result["status"] == "awaiting_review"
+    assert launcher.calls[0]["entry"].native_id == "other-model"
+    demoted = next(e for e in store.events(job_id) if e["type"] == "ROUTES_DEMOTED")
+    assert demoted["payload"]["native_ids"] == [MODEL]

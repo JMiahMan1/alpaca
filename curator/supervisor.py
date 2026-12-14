@@ -66,6 +66,10 @@ REPORT_FILENAME = "report.json"
 #: accepted and asked to fix just that, in the same session, before the job
 #: moves to another route.
 MAX_VERIFY_FIXUPS = 2
+#: A route that went silent (accepted a job and never produced a word) within
+#: this window is tried after every other route. Some free routes are silent
+#: on every job for days; each one costs a stall window per job.
+SILENT_MEMORY_S = 24 * 3600
 #: Where in its worktree a worker writes its report: inside the worktree,
 #: because OpenCode asks before writing anywhere else and an unattended
 #: worker cannot answer. Kept out of git (``.git/info/exclude``).
@@ -644,7 +648,7 @@ class Supervisor:
             self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
             return {"status": "failed", "reason": reason}
 
-        remaining = self.router.build_plan(selection)
+        remaining = self._demote_silent_routes(job_id, self.router.build_plan(selection))
         fallthroughs: list[dict[str, Any]] = []
         attempts = 0
         # Throttle rotation: a provider "not now" hands the session to the next
@@ -762,6 +766,35 @@ class Supervisor:
         reason = "every eligible route recorded a terminal outcome"
         self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
         return {"status": "failed", "reason": reason, "attempts": attempts, "fallthroughs": fallthroughs}
+
+    def _recently_silent(self) -> set[str]:
+        """Models that went silent on any job within ``SILENT_MEMORY_S``."""
+        # Event stamps are wall-clock (Store.append_event), so the window is too.
+        since = epoch_to_iso(time.time() - SILENT_MEMORY_S)
+        rows = self.store.fetchall(
+            "SELECT payload_json FROM job_events WHERE type='SILENT_ROUTE' AND created_at>=?", (since,)
+        )
+        silent: set[str] = set()
+        for row in rows:
+            try:
+                native_id = json.loads(row["payload_json"] or "{}").get("native_id")
+            except (TypeError, ValueError):
+                continue
+            if native_id:
+                silent.add(str(native_id))
+        return silent
+
+    def _demote_silent_routes(self, job_id: str, plan: list[PlanEntry]) -> list[PlanEntry]:
+        """The plan with recently silent routes moved last, order otherwise kept."""
+        silent = self._recently_silent()
+        if not silent:
+            return plan
+        late = [entry for entry in plan if entry.native_id in silent]
+        if not late:
+            return plan
+        self.emit(job_id, "ROUTES_DEMOTED", {"native_ids": [entry.native_id for entry in late],
+                                              "reason": "silent on a recent job"})
+        return [entry for entry in plan if entry.native_id not in silent] + late
 
     # -------------------------------------------------------------- attempts
     def _supervise_attempt(
