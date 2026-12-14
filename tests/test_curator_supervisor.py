@@ -1504,3 +1504,58 @@ def test_a_resumed_job_whose_session_is_gone_starts_fresh(store, worktree, tmp_p
     supervisor.run(job_id, selection(local_route_row(MODEL)))
 
     assert launcher.calls[0]["state"].continue_session_id == ""
+
+
+# ------------------------------------------------------------------ cancel
+def test_cancelling_a_running_job_stops_its_attempt(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    launcher = scripted_launcher(behaviors)
+    supervisor = make_supervisor(store, harness, launcher, clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    handles: list[ScriptedHandle] = []
+
+    def long_worker(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        harness.add_session("ses_long", worktree)
+        harness.set_message("ses_long", [FakeHarness.reasoning_part("planning")])
+
+        def on_poll(polls: int) -> int | None:
+            harness.grow_message("ses_long", [FakeHarness.reasoning_part("planning" * (polls + 1))])
+            if polls == 3:
+                assert supervisor.cancel(job_id) == "cancelling"
+            return None
+
+        handles.append(ScriptedHandle(on_poll))
+        return handles[-1]
+
+    behaviors.append(long_worker)
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "cancelled"
+    assert supervisor.job(job_id)["state"] == "cancelled"
+    assert harness.interrupted == ["ses_long"]
+    assert handles[0].terminated
+    assert len(launcher.calls) == 1
+    types = event_types(store, job_id)
+    assert "CANCEL_REQUESTED" in types and types[-1] == "CANCELLED"
+
+
+def test_a_job_cancelled_in_the_queue_never_launches(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    launcher = scripted_launcher([])
+    supervisor = make_supervisor(store, harness, launcher, Clock())
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    assert supervisor.cancel(job_id) == "cancelled"
+    assert supervisor.run(job_id, selection(local_route_row(MODEL)))["status"] == "cancelled"
+    assert launcher.calls == []
+    assert supervisor.job(job_id)["state"] == "cancelled"
+
+
+def test_cancel_leaves_a_finished_job_alone(store, worktree, harness, tmp_path):
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    store.execute("UPDATE jobs SET state='awaiting_review' WHERE id=?", (job_id,))
+    assert supervisor.cancel(job_id) == "awaiting_review"
+    assert "CANCELLED" not in event_types(store, job_id)

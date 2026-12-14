@@ -264,6 +264,8 @@ def create_app(
         first, in its worktree as the interrupted run left it.
         """
         curator.store.execute("DELETE FROM leases")
+        # A cancel that a restart cut off: its process died with the restart.
+        curator.store.execute("UPDATE jobs SET state='cancelled' WHERE state='cancelling'")
         rows = curator.store.fetchall(
             "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by FROM jobs"
             " WHERE state IN ('requested', 'running') ORDER BY created_at"
@@ -419,6 +421,12 @@ def create_app(
         if row is None:
             raise HTTPException(status_code=404, detail="no such job")
         return row
+
+    @app.post("/api/jobs/{job_id}/cancel", dependencies=auth)
+    def cancel_job(job_id: str) -> dict[str, Any]:
+        if curator.job(job_id) is None:
+            raise HTTPException(status_code=404, detail="no such job")
+        return {"job_id": job_id, "state": curator.supervisor.cancel(job_id)}
 
     @app.get("/api/jobs/{job_id}/events", dependencies=auth)
     def job_events(job_id: str, after: int = 0) -> dict[str, Any]:

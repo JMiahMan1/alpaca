@@ -562,6 +562,14 @@ class AttemptState:
 Launcher = Callable[[PlanEntry, str, bool, AttemptState], Any]
 
 
+# A job in one of these states is over; cancelling it changes nothing.
+TERMINAL_STATES = frozenset({"done", "failed", "awaiting_review", "cancelled", "rejected"})
+
+
+class JobCancelled(Exception):
+    """Raised inside a run when someone cancelled the job; run() ends it as cancelled."""
+
+
 class Supervisor:
     """Runs one job: attempts, stalls, verification, events."""
 
@@ -698,18 +706,62 @@ class Supervisor:
         )
 
     # ------------------------------------------------------------------ run
-    def run(self, job_id: str, selection: Any) -> dict[str, Any]:
-        """Supervise the job to a terminal state, projecting events as it goes."""
+    def cancel(self, job_id: str) -> str:
+        """Cancel a job and return its state afterwards.
+
+        A job that has not started is cancelled at once. A running job is
+        marked ``cancelling``: its attempt sees that at the next poll,
+        interrupts its session and stops the process. A finished job is left
+        as it is. Without this, an oversized job could only be stopped by
+        editing the database and restarting the curator.
+        """
         job = self.job(job_id)
         if job is None:
             raise KeyError(job_id)
+        state = job["state"]
+        if state in TERMINAL_STATES or state == "cancelling":
+            return state
+        if state == "running":
+            self._set_state(job_id, "cancelling")
+            self.emit(job_id, "CANCEL_REQUESTED", {"job_id": job_id})
+            return "cancelling"
+        self._set_state(job_id, "cancelled")
+        self.emit(job_id, "CANCELLED", {"job_id": job_id, "was": state})
+        return "cancelled"
+
+    def _cancel_requested(self, job_id: str) -> bool:
+        row = self.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+        return bool(row) and row["state"] in ("cancelling", "cancelled")
+
+    def run(self, job_id: str, selection: Any) -> dict[str, Any]:
+        """Supervise the job to a terminal state, projecting events as it goes."""
+        try:
+            return self._run(job_id, selection)
+        except JobCancelled:
+            self._set_state(job_id, "cancelled")
+            self.emit(job_id, "CANCELLED", {"job_id": job_id, "was": "running"})
+            return {"status": "cancelled"}
+
+    def _run(self, job_id: str, selection: Any) -> dict[str, Any]:
+        job = self.job(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        if job["state"] in ("cancelled", "cancelling"):
+            # Cancelled while it waited in the queue.
+            return {"status": "cancelled"}
         worktree = job["worktree"]
         git = self.git(worktree)
         base_sha = job.get("base_sha") or git.head()
         if not job.get("base_sha"):
             self.store.execute("UPDATE jobs SET base_sha=? WHERE id=?", (base_sha, job_id))
             job["base_sha"] = base_sha
-        self._set_state(job_id, "running")
+        # Conditional, so a cancel that lands right now is not overwritten.
+        self.store.execute(
+            "UPDATE jobs SET state='running', updated_at=? WHERE id=? AND state NOT IN ('cancelled', 'cancelling')",
+            (utc_now_iso(), job_id),
+        )
+        if self._cancel_requested(job_id):
+            raise JobCancelled(job_id)
         self.emit(job_id, "JOB_STARTED", {"worktree": worktree, "base_sha": base_sha, "kind": job.get("kind")})
 
         # A restart cut this job off mid-attempt: continue its newest session,
@@ -758,6 +810,8 @@ class Supervisor:
                 continue
             try:
                 while True:
+                    if self._cancel_requested(job_id):
+                        raise JobCancelled(job_id)
                     outcome = self._supervise_attempt(
                         job, entry, continue_session=carry_session, fixup_reasons=carry_fixup,
                         continue_why=carry_why,
@@ -1035,6 +1089,13 @@ class Supervisor:
         last_progress = started
         while True:
             handle = state.handle
+            if self._cancel_requested(job_id):
+                if state.session_id:
+                    self.harness.interrupt_session(state.session_id, cwd=worktree)
+                if handle is not None:
+                    handle.terminate()
+                self._close_attempt(job, state, -1, "cancelled")
+                raise JobCancelled(job_id)
             if handle is not None and handle.poll() is not None:
                 return False, False
             now = self.clock()

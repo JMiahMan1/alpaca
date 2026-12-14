@@ -327,3 +327,38 @@ def test_jobs_a_restart_cut_off_run_again(api, store, tmp_path, worktree, monkey
     assert store.fetchall("SELECT * FROM leases") == []
     assert store.fetchone("SELECT state FROM jobs WHERE id=?", (ids["gone"],))["state"] == "failed"
     assert store.fetchone("SELECT state FROM jobs WHERE id=?", (ids["done"],))["state"] == "done"
+
+
+def test_a_job_can_be_cancelled_over_http(api, store, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    brief = tmp_path / "brief.md"
+    brief.write_text("do the thing", encoding="utf-8")
+    queued = api.supervisor.create_job(
+        worktree=str(worktree), brief_path=str(brief), kind="backend_agentic",
+        lane=3, priority=3, privacy="dev", requested_by="test",
+    )
+    running = api.supervisor.create_job(
+        worktree=str(worktree), brief_path=str(brief), kind="backend_agentic",
+        lane=3, priority=3, privacy="dev", requested_by="test",
+    )
+    store.execute("UPDATE jobs SET state='running' WHERE id=?", (running,))
+    client = job_client(api, tmp_path, lambda *_a: None)
+    assert client.post(f"/api/jobs/{queued}/cancel").json() == {"job_id": queued, "state": "cancelled"}
+    assert client.post(f"/api/jobs/{running}/cancel").json()["state"] == "cancelling"
+    assert client.post("/api/jobs/job_nope/cancel").status_code == 404
+
+
+def test_a_cancel_cut_off_by_a_restart_ends_cancelled(api, store, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    brief = tmp_path / "brief.md"
+    brief.write_text("do the thing", encoding="utf-8")
+    job_id = api.supervisor.create_job(
+        worktree=str(worktree), brief_path=str(brief), kind="backend_agentic",
+        lane=3, priority=3, privacy="dev", requested_by="test",
+    )
+    store.execute("UPDATE jobs SET state='cancelling' WHERE id=?", (job_id,))
+    ran: list[str] = []
+    with TestClient(create_app(api, job_runner=lambda _a, _r, jid: ran.append(jid), brief_dir=tmp_path / "briefs")):
+        time.sleep(0.2)
+    assert ran == []
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "cancelled"
