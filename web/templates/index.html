@@ -1475,45 +1475,66 @@
                          #view-curator .curator-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.75rem; margin-bottom:0.75rem; }
                          #view-curator .curator-title { color:#e2e8f0; font-size:1.2rem; font-weight:600; }
                          #view-curator .curator-actions { display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center; }
+                         #view-curator .curator-live-dot { display:inline-block; width:10px; height:10px; border-radius:50%; background:#475569; border:1px solid rgba(148,163,184,0.35); vertical-align:middle; margin-right:0.35rem; }
+                         #view-curator .curator-live-dot.curator-live-on { background:#4ade80; box-shadow:0 0 0 3px rgba(74,222,128,0.15); }
                          #view-curator .curator-card { background:rgba(15,23,42,0.72); border:1px solid var(--border-color); border-left:4px solid var(--color-primary); border-radius:8px; padding:0.85rem 1rem; margin-bottom:0.9rem; }
                          #view-curator .curator-card-title { color:#e2e8f0; font-size:0.95rem; font-weight:600; margin-bottom:0.5rem; }
                          #view-curator .curator-meta, #view-curator .curator-muted { color:#94a3b8; font-size:0.75rem; }
                          #view-curator .curator-meta code { font-size:0.72rem; word-break:break-all; }
-                         #view-curator .curator-table-wrap { overflow-x:auto; }
-                         #view-curator .curator-table { width:100%; border-collapse:collapse; font-size:0.75rem; color:#cbd5e1; }
-                         #view-curator .curator-table th { text-align:left; color:#64748b; font-weight:500; padding:0.3rem 0.5rem; border-bottom:1px solid rgba(148,163,184,0.2); }
-                         #view-curator .curator-table td { padding:0.3rem 0.5rem; border-bottom:1px solid rgba(148,163,184,0.08); white-space:nowrap; }
+                         #view-curator .curator-table-wrap { overflow-x:auto; -webkit-overflow-scrolling:touch; }
+                         #view-curator .curator-table { width:100%; border-collapse:collapse; font-size:0.75rem; color:#cbd5e1; min-width:520px; }
+                         #view-curator .curator-table th { text-align:left; color:#64748b; font-weight:500; padding:0.45rem 0.5rem; border-bottom:1px solid rgba(148,163,184,0.2); white-space:nowrap; }
+                         #view-curator .curator-table td { padding:0.45rem 0.5rem; border-bottom:1px solid rgba(148,163,184,0.08); white-space:nowrap; min-height:44px; }
                          #view-curator .curator-model { color:#e2e8f0; font-family:monospace; font-size:0.75rem; word-break:break-all; white-space:normal; }
-                         #view-curator .curator-pill { display:inline-block; padding:0.05rem 0.45rem; border-radius:10px; font-size:0.68rem; border:1px solid transparent; }
+                         #view-curator .curator-pill { display:inline-block; padding:0.15rem 0.5rem; border-radius:10px; font-size:0.68rem; border:1px solid transparent; line-height:1.4; }
                          #view-curator .curator-ok { background:rgba(34,197,94,0.15); color:#4ade80; border-color:rgba(34,197,94,0.3); }
                          #view-curator .curator-throttled { background:rgba(251,191,36,0.15); color:#fbbf24; border-color:rgba(251,191,36,0.3); }
                          #view-curator .curator-bad { background:rgba(248,113,113,0.15); color:#f87171; border-color:rgba(248,113,113,0.3); }
                          #view-curator .curator-unknown { background:rgba(148,163,184,0.12); color:#94a3b8; border-color:rgba(148,163,184,0.25); }
-                         #view-curator .curator-job { display:flex; flex-wrap:wrap; gap:0.4rem 0.75rem; align-items:center; width:100%; text-align:left; background:none; border:none; border-bottom:1px solid rgba(148,163,184,0.12); padding:0.45rem 0; cursor:pointer; color:inherit; }
+                         #view-curator .curator-fixup { background:rgba(96,165,250,0.12); color:#93c5fd; border-color:rgba(96,165,250,0.25); }
+                         #view-curator .curator-now-item { display:flex; flex-wrap:wrap; gap:0.75rem; align-items:flex-start; justify-content:space-between; padding:0.6rem 0; border-bottom:1px solid rgba(148,163,184,0.12); min-height:44px; }
+                         #view-curator .curator-now-main { flex:1 1 220px; min-width:0; }
+                         #view-curator .curator-now-title { color:#e2e8f0; font-size:0.85rem; font-weight:500; margin-bottom:0.2rem; word-break:break-word; }
+                         #view-curator .curator-now-meta { display:flex; flex-wrap:wrap; gap:0.35rem 0.6rem; align-items:center; }
+                         #view-curator .curator-now-commit { margin-top:0.25rem; word-break:break-word; }
+                         #view-curator .curator-now-actions { display:flex; align-items:center; }
+                         #view-curator .curator-job { display:flex; flex-wrap:wrap; gap:0.25rem 0.75rem; align-items:flex-start; width:100%; text-align:left; background:none; border:none; border-bottom:1px solid rgba(148,163,184,0.12); padding:0.6rem 0; cursor:pointer; color:inherit; min-height:44px; }
+                         #view-curator .curator-job-line1 { display:flex; flex-wrap:wrap; gap:0.4rem 0.6rem; align-items:center; min-width:0; flex:1 1 220px; }
+                         #view-curator .curator-job-line2 { display:flex; flex-wrap:wrap; gap:0.35rem 0.6rem; align-items:center; }
+                         #view-curator .curator-job-title { color:#e2e8f0; font-size:0.82rem; word-break:break-word; }
                          #view-curator .curator-path { word-break:break-all; }
                          #view-curator .curator-when { margin-left:auto; color:#64748b; font-size:0.7rem; }
-                         #view-curator .curator-events { padding:0.35rem 0 0.6rem 1rem; }
+                         #view-curator .curator-events { padding:0.35rem 0 0.7rem 0.5rem; border-bottom:1px solid rgba(148,163,184,0.08); }
+                         #view-curator .curator-detail-block { margin-bottom:0.5rem; }
+                         #view-curator .curator-detail-label { color:#7dd3fc; font-size:0.7rem; margin-bottom:0.2rem; text-transform:uppercase; letter-spacing:0.02em; }
+                         #view-curator .curator-note { color:#cbd5e1; font-size:0.75rem; white-space:pre-wrap; word-break:break-word; }
+                         #view-curator .curator-fixup-list { margin:0.2rem 0 0 1rem; padding:0; color:#cbd5e1; font-size:0.75rem; }
                          #view-curator .curator-event { display:flex; flex-wrap:wrap; gap:0.3rem 0.6rem; font-size:0.72rem; padding:0.15rem 0; }
                          #view-curator .curator-event-type { color:#7dd3fc; font-family:monospace; }
-                         #view-curator .curator-empty { color:#64748b; font-size:0.78rem; }
+                         #view-curator .curator-empty { color:#64748b; font-size:0.78rem; padding:0.25rem 0; }
                          #view-curator .curator-error { color:#f87171; font-size:0.78rem; }
-                         #view-curator .curator-actions .btn { width:auto; padding:0.4rem 0.9rem; font-size:0.8rem; }
+                         #view-curator .curator-actions .btn { width:auto; padding:0.4rem 0.9rem; font-size:0.8rem; min-height:44px; }
+                         #view-curator .curator-cancel-btn { min-height:44px; min-width:110px; }
+                         #view-curator .curator-cancel-btn.curator-cancel-confirm { color:#f87171; border-color:rgba(248,113,113,0.5); }
+                         #view-curator .curator-details { padding:0; }
+                         #view-curator .curator-summary { cursor:pointer; color:#e2e8f0; font-size:0.95rem; font-weight:600; padding:0.85rem 1rem; min-height:44px; display:flex; align-items:center; }
+                         #view-curator .curator-details-body { padding:0 1rem 0.85rem 1rem; }
+                         #view-curator .curator-card-inner { margin-bottom:0.75rem; }
+                         #view-curator .curator-card-inner:last-child { margin-bottom:0; }
                          @media (max-width: 640px) {
                              #view-curator .curator-actions { width:100%; }
                              #view-curator .curator-actions .btn { flex:1 1 0; }
-                             #view-curator #curator-status { flex-basis:100%; }
-                             /* Each route becomes a small card: model on top, facts below. */
-                             #view-curator .curator-table thead { display:none; }
-                             #view-curator .curator-table, #view-curator .curator-table tbody { display:block; }
-                             #view-curator .curator-table tr { display:flex; flex-wrap:wrap; gap:0.25rem 0.6rem; align-items:center; padding:0.5rem 0; border-bottom:1px solid rgba(148,163,184,0.12); }
-                             #view-curator .curator-table td { display:block; padding:0; border:none; white-space:normal; }
-                             #view-curator .curator-table td.curator-model { flex-basis:100%; }
+                             #view-curator #curator-status-wrap { flex-basis:100%; }
+                             #view-curator .curator-job { flex-direction:column; align-items:flex-start; }
+                             #view-curator .curator-job-line1, #view-curator .curator-job-line2 { width:100%; }
+                             #view-curator .curator-now-actions { width:100%; }
+                             #view-curator .curator-now-actions .btn { width:100%; }
                          }
                      </style>
                      <div class="curator-header">
-                         <div class="curator-title">🧭 Model Curator</div>
+                         <div class="curator-title">Model Curator</div>
                          <div class="curator-actions">
-                             <span id="curator-status" class="curator-muted"></span>
+                             <span id="curator-status-wrap" class="curator-muted"><span id="curator-live" class="curator-live-dot" title="Live"></span><span id="curator-status"></span></span>
                              <button id="curator-reload" type="button" class="btn btn-secondary">Reload</button>
                              <button id="curator-refresh-catalog" type="button" class="btn btn-primary">Refresh catalog</button>
                          </div>
