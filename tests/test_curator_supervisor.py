@@ -26,6 +26,7 @@ from curator.supervisor import (
     WatchDecision,
     WorkerReport,
     detect_weak_model_artifacts,
+    files_half_copied,
     package_fingerprint,
 )
 from tests.curator_fakes import (
@@ -1625,3 +1626,44 @@ def test_a_session_the_preflight_stopped_does_not_fail_verification(store, workt
     assert result["status"] == "awaiting_review"
     assert "ses_cancelled_job" in harness.interrupted
     assert "VERIFY_FIXUP" not in event_types(store, job_id)
+
+
+
+# ------------------------------------------------------- whole-file brackets
+def test_a_bracket_inside_a_string_is_not_a_half_copied_block():
+    # The Dec 2026 false alarm: a test asserting on SQL text added a line
+    # with an opening bracket inside a string.
+    old = "def test_sql():\n    sql = build()\n"
+    new = 'def test_sql():\n    sql = build()\n    assert "AND class IN (" in sql\n'
+    diff = "\n".join(["--- a/t.py", "+++ b/t.py", '+    assert "AND class IN (" in sql'])
+    # The diff-only check gets this wrong; the whole-file check does not.
+    assert "half_copied_block_unbalanced_brackets" in detect_weak_model_artifacts(diff)
+    assert detect_weak_model_artifacts(diff, files={"t.py": (old, new)}) == []
+    ts_old = "export const a = 1;\n"
+    ts_new = "export const a = 1;\nconst label = '(draft';  // a ( in a comment\n"
+    assert files_half_copied({"a.ts": (ts_old, ts_new)}) == []
+
+
+def test_a_python_file_left_unparseable_is_flagged():
+    new = "def f(x):\n    return g(x\n"
+    assert files_half_copied({"m.py": ("def f(x):\n    return g(x)\n", new)}) == ["m.py"]
+    assert files_half_copied({"m.py": (None, "x = [1, 2]\n")}) == []
+
+
+def test_a_script_file_whose_braces_no_longer_balance_is_flagged():
+    old = "export function a() {\n  return [1, 2];\n}\n"
+    cut = "export function a() {\n  return [1, 2];\n"
+    moved = "export function a() {\n  return [\n    1,\n    2,\n  ];\n}\n"
+    assert files_half_copied({"a.ts": (old, cut)}) == ["a.ts"]
+    assert files_half_copied({"a.ts": (old, moved)}) == []
+    assert files_half_copied({"gone.ts": (old, None)}) == []
+
+
+def test_git_gives_each_changed_file_before_and_after(worktree):
+    base = git_head(worktree)
+    commit_file(worktree, "fix.py", "print('fixed')\n", "add fix")
+    from curator.harness import subprocess_runner
+    from curator.supervisor import GitRepo
+
+    texts = GitRepo(worktree, subprocess_runner).changed_file_texts(base)
+    assert texts == {"fix.py": (None, "print('fixed')\n")}

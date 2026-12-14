@@ -8,6 +8,7 @@ that turns out to be wrong can still be reviewed afterwards.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -383,6 +384,33 @@ class GitRepo:
             latest = mtime if latest is None else max(latest, mtime)
         return latest
 
+    def changed_file_texts(self, base_sha: str | None) -> dict[str, tuple[str | None, str | None]]:
+        """Each changed text file as (text at ``base_sha``, text in the worktree).
+
+        ``None`` for a side that does not exist (an added or deleted file).
+        Files over 1 MB or not UTF-8 are left out: they are not hand-written code.
+        """
+        if not base_sha:
+            return {}
+        result = self._git("diff", "--name-only", base_sha)
+        if result.returncode != 0:
+            return {}
+        texts: dict[str, tuple[str | None, str | None]] = {}
+        for path in (line.strip() for line in result.stdout.splitlines()):
+            if not path:
+                continue
+            before = self._git("show", f"{base_sha}:{path}")
+            old = before.stdout if before.returncode == 0 else None
+            new: str | None = None
+            candidate = Path(self.worktree) / path
+            try:
+                if candidate.is_file() and candidate.stat().st_size <= 1_000_000:
+                    new = candidate.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            texts[path] = (old, new)
+        return texts
+
     def diff_text(self, base_sha: str | None = None) -> str:
         args = ["diff", base_sha] if base_sha else ["diff", "HEAD"]
         result = self._git(*args)
@@ -477,8 +505,46 @@ def _bracket_balance(lines: list[str]) -> int:
     return balance
 
 
-def detect_weak_model_artifacts(diff_text: str, report: WorkerReport | None = None) -> list[str]:
-    """Weak-model diff detectors, applied before any acceptance."""
+def files_half_copied(files: dict[str, tuple[str | None, str | None]]) -> list[str]:
+    """Changed files whose brackets a change left broken, judged per whole file.
+
+    Python is parsed, which settles it. Other files compare the whole file's
+    bracket balance before and after, so a valid change can never trip it:
+    counting only the diff's lines flagged correct code whenever a bracket's
+    partner sat on an unchanged line (Dec 2026: a multi-line SQL string and
+    a wrapped docstring cost a finished job a fix-up turn).
+    """
+    broken: list[str] = []
+    for path, (old, new) in sorted(files.items()):
+        if new is None:
+            continue
+        if path.endswith(".py"):
+            try:
+                ast.parse(new)
+            except SyntaxError:
+                broken.append(path)
+            continue
+        if _bracket_balance(_code_lines(new)) != _bracket_balance(_code_lines(old or "")):
+            broken.append(path)
+    return broken
+
+
+#: Single-line string literals and line comments, whose brackets are text.
+_STRING_OR_COMMENT = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|//.*$')
+
+
+def _code_lines(text: str) -> list[str]:
+    """Lines with quoted strings and // comments blanked, so only code brackets count."""
+    return [_STRING_OR_COMMENT.sub("", line) for line in text.splitlines()]
+
+
+def detect_weak_model_artifacts(diff_text: str, report: WorkerReport | None = None,
+                                files: dict[str, tuple[str | None, str | None]] | None = None) -> list[str]:
+    """Weak-model diff detectors, applied before any acceptance.
+
+    ``files`` (path to text before and after) lets the bracket check judge
+    whole files; without it the check falls back to the diff's own lines.
+    """
     findings: list[str] = []
     added = [line for line in (diff_text or "").splitlines() if line.startswith("+")]
     if any(LINE_NUMBER_PREFIX.match(line) for line in added):
@@ -492,11 +558,15 @@ def detect_weak_model_artifacts(diff_text: str, report: WorkerReport | None = No
     # line to another (a call split over lines, a JSX block re-nested) adds
     # lines that do not balance on their own, though every file does. Counting
     # the added lines alone rejected all three Wander jobs (Dec 2026).
-    removed = [line for line in (diff_text or "").splitlines()
-               if line.startswith("-") and not line.startswith("---")]
-    code_added = [line for line in added if not line.startswith("+++")]
-    if _bracket_balance(code_added) != _bracket_balance(removed):
-        findings.append("half_copied_block_unbalanced_brackets")
+    if files is not None:
+        if files_half_copied(files):
+            findings.append("half_copied_block_unbalanced_brackets")
+    else:
+        removed = [line for line in (diff_text or "").splitlines()
+                   if line.startswith("-") and not line.startswith("---")]
+        code_added = [line for line in added if not line.startswith("+++")]
+        if _bracket_balance(code_added) != _bracket_balance(removed):
+            findings.append("half_copied_block_unbalanced_brackets")
     if report is not None:
         only_tests = bool(report.test_counts) and not report.files_changed
         if only_tests and not report.checklist_accounted():
@@ -1523,7 +1593,8 @@ class Supervisor:
         if not verify_no_writer(self.harness, worktree, now=self.clock(), exclude=exclude):
             reasons.append("a harness session is still active in the worktree")
 
-        findings = detect_weak_model_artifacts(git.diff_text(base_sha), report)
+        findings = detect_weak_model_artifacts(git.diff_text(base_sha), report,
+                                               files=git.changed_file_texts(base_sha))
         if findings:
             reasons.append(f"weak-model diff artifacts: {', '.join(findings)}")
 
