@@ -6,7 +6,26 @@ FROM python:3.13-slim
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+# Workers run a repo's browser tests (Playwright Chromium, installed per user
+# under ~/.cache/ms-playwright). Without these the headless shell fails at
+# launch on libglib-2.0.so.0 and no e2e test can run (Dec 2026).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libglib2.0-0t64 libnss3 libnspr4 libdbus-1-3 libatk1.0-0t64 libatk-bridge2.0-0t64 \
+        libcups2t64 libdrm2 libxkbcommon0 libatspi2.0-0t64 libx11-6 libxcomposite1 \
+        libxdamage1 libxext6 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 \
+        libasound2t64 libxcb1 libxshmfence1 fonts-liberation fonts-noto-color-emoji \
+    && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir fastapi uvicorn httpx
+# Node for workers that build and test web code. It used to be unpacked by hand
+# into the container home, which a rebuild wipes; bake it in, and keep the old
+# path working for briefs that name it.
+ARG NODE_VERSION=22.14.0
+RUN curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" \
+        | tar -xz -C /opt \
+    && ln -s "/opt/node-v${NODE_VERSION}-linux-x64" /opt/node \
+    && ln -s /opt/node/bin/node /opt/node/bin/npm /opt/node/bin/npx /usr/local/bin/
+# Playwright browsers live on the data volume so a rebuild keeps them.
+ENV PLAYWRIGHT_BROWSERS_PATH=/app/data/curator/ms-playwright
 # The curator drives OpenCode through "opencode api", which OpenCode 2.x added.
 # Pin it here rather than borrow the host binary, so the host's OpenCode (and
 # the benchmark harness that uses it) can stay on its own version.
@@ -25,6 +44,7 @@ COPY online_providers.py .
 RUN useradd -u 1000 -m -s /bin/bash alpaca \
     && mkdir -p /home/alpaca/.config/opencode /home/alpaca/.local/share/opencode \
         /home/alpaca/.local/state /home/alpaca/.cache \
+    && ln -s "/opt/node-v${NODE_VERSION}-linux-x64" "/home/alpaca/.local/node-v${NODE_VERSION}-linux-x64" \
     && chown -R alpaca:alpaca /app /home/alpaca
 USER alpaca
 ENV CURATOR_HOST=0.0.0.0 CURATOR_PORT=11436
