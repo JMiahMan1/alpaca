@@ -133,3 +133,63 @@ def test_old_mobile_nav_state_names_are_gone():
     assert 'SUBNAV_GROUPS' not in html
     assert 'lastStudioTab' not in html
     assert 'lastBenchTab' not in html
+
+def test_filter_views_empty_query_returns_all_in_group_order():
+    run_node(
+        """
+const views = [
+  { tab: 'monitor', title: 'System Monitor', group: 'Models' },
+  { tab: 'requests', title: 'Request Monitor', group: 'Models' },
+  { tab: 'profiles', title: 'Model Profiles', group: 'Models' },
+  { tab: 'curator', title: 'Curator', group: 'Models' },
+  { tab: 'general', title: 'General Benchmarks', group: 'Benchmarks' },
+  { tab: 'shared', title: 'SharedLLM Benchmarks', group: 'Benchmarks' },
+  { tab: 'tests', title: 'Test Browser', group: 'Benchmarks' },
+  { tab: 'sd', title: 'Image Studio', group: 'Studios' },
+  { tab: 'audio', title: 'Audio Studio', group: 'Studios' },
+  { tab: 'podcast', title: 'Podcast Studio', group: 'Studios' },
+  { tab: 'docs', title: 'API Docs', group: 'Help' },
+  { tab: 'whats-new', title: "What's New", group: 'Help' }
+];
+const out = nav.filterViews('', views);
+assert.deepEqual(out.map(v => v.tab), views.map(v => v.tab));
+assert.equal(out.length, 12);
+"""
+    )
+
+
+def test_filter_views_matches_title_tab_or_group_label_and_empty_result():
+    run_node(
+        """
+const views = [
+  { tab: 'monitor', title: 'System Monitor', group: 'Models' },
+  { tab: 'requests', title: 'Request Monitor', group: 'Models' },
+  { tab: 'profiles', title: 'Model Profiles', group: 'Models' },
+  { tab: 'curator', title: 'Curator', group: 'Models' },
+  { tab: 'general', title: 'General Benchmarks', group: 'Benchmarks' },
+  { tab: 'shared', title: 'SharedLLM Benchmarks', group: 'Benchmarks' },
+  { tab: 'tests', title: 'Test Browser', group: 'Benchmarks' },
+  { tab: 'sd', title: 'Image Studio', group: 'Studios' },
+  { tab: 'audio', title: 'Audio Studio', group: 'Studios' },
+  { tab: 'podcast', title: 'Podcast Studio', group: 'Studios' },
+  { tab: 'docs', title: 'API Docs', group: 'Help' },
+  { tab: 'whats-new', title: "What's New", group: 'Help' }
+];
+
+const aud = nav.filterViews('aud', views);
+assert.deepEqual(aud.map(v => v.tab), ['audio']);
+assert.equal(aud[0].title, 'Audio Studio');
+
+const benchShared = nav.filterViews('bench shared', views);
+assert.deepEqual(benchShared.map(v => v.tab), ['shared']);
+
+const none = nav.filterViews('zzzz-no-match', views);
+assert.deepEqual(none, []);
+"""
+    )
+
+
+def test_index_html_keeps_mobile_sheet_controls():
+    html = INDEX_HTML.read_text()
+    assert 'id="mobile-dock-more-btn"' in html
+    assert 'id="mobile-sheet-open-controls"' in html

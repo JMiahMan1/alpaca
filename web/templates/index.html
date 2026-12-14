@@ -4046,7 +4046,13 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
                 });
             });
         }
-        if (dockMoreBtn) dockMoreBtn.addEventListener('click', () => setSheetOpen(!(sheet && sheet.classList.contains('open'))));
+        if (dockMoreBtn) dockMoreBtn.addEventListener('click', () => {
+            if (window.alpacaNav && typeof window.alpacaNav.openQuickSwitcher === 'function') {
+                window.alpacaNav.openQuickSwitcher();
+            } else {
+                setSheetOpen(!(sheet && sheet.classList.contains('open')));
+            }
+        });
         if (closeSheetBtn) closeSheetBtn.addEventListener('click', () => setSheetOpen(false));
         if (sheetBackdrop) sheetBackdrop.addEventListener('click', () => setSheetOpen(false));
         if (sheet) {
