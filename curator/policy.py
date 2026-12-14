@@ -22,6 +22,7 @@ from .scoring import (
     Candidate,
     Score,
     catalog_family_index,
+    job_track_record,
     rank_candidates,
     seed_observations,
 )
@@ -459,6 +460,7 @@ def select(
         small_fix=constraints.small_fix,
         probe_latencies=probe_latencies,
         paid_allowed=not constraints.free_only,
+        track=job_track_record(store, now_epoch=now_epoch),
     )
     free_ranked = [candidate for candidate in ranked if candidate.tier == "free"]
     paid_ranked = [candidate for candidate in ranked if candidate.tier == "paid"]

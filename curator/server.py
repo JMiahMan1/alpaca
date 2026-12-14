@@ -16,6 +16,7 @@ Endpoints::
     GET  /api/route-health            sanitized probe state per route
     POST /api/catalog/refresh         rediscover OpenCode, online and local routes
     POST /api/curate                  ranked selection for a set of constraints
+    GET  /api/track-record            each model's record on our own jobs
     POST /api/jobs                    run a brief on free models (202, background)
     GET  /api/jobs                    jobs, newest first
     GET  /api/jobs/{job_id}           one job
@@ -53,7 +54,7 @@ from . import __version__
 from .api import CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
 from .harness import OpenCodeClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied
-from .scoring import strength_rank
+from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
 from .store import Store
 
 DEFAULT_HOST = "127.0.0.1"
@@ -367,6 +368,16 @@ def create_app(
     @app.post("/api/catalog/refresh", dependencies=auth)
     def refresh() -> dict[str, Any]:
         return asdict(curator.refresh_catalog())
+
+    @app.get("/api/track-record", dependencies=auth)
+    def track_record() -> dict[str, Any]:
+        """Real-world results: minutes and finished jobs per model, slowest last."""
+        track = job_track_record(curator.store)
+        reference = track_reference(track)
+        rows = sorted((record.as_dict(reference) for record in track.values()),
+                      key=lambda row: row["expected_minutes_per_finished_job"])
+        return {"window_days": TRACK_WINDOW_DAYS, "typical_minutes_per_finished_job": round(reference, 1),
+                "count": len(rows), "models": rows}
 
     @app.post("/api/curate", dependencies=auth)
     async def curate(request: Request) -> dict[str, Any]:

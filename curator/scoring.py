@@ -89,6 +89,111 @@ LATENCY_PRIOR_S = {
 }
 
 
+# Real-world evidence: how our own jobs went on each model. Public scores
+# ranked a model first that thought for 30 minutes per small job while another
+# finished jobs in 5 to 24 (Dec 2026); only our own attempts show that.
+TRACK_WINDOW_DAYS = 30
+#: Attempts ended by the provider, not the model: they say nothing about it.
+TRACK_PROVIDER_CLASSES = frozenset({"paid_only", "capacity_limited", "rate_limited", "quota_exhausted", "unavailable"})
+#: Expected minutes per finished job for a model with no finished jobs anywhere.
+TRACK_DEFAULT_REFERENCE_MIN = 60.0
+#: Utility points per minute faster or slower than the reference, and bounds.
+TRACK_POINTS_PER_MIN = 0.2
+TRACK_MIN_POINTS = -30.0
+TRACK_MAX_POINTS = 15.0
+
+
+def track_key(native_id: str) -> str:
+    """One name for a model across providers: last path part, no free suffix.
+
+    ``openrouter/recursive/flint-v1.1:free`` and ``opencode/flint-v1.1-free``
+    are the same model and share one record.
+    """
+    name = str(native_id or "").split(":")[0].rsplit("/", 1)[-1].lower()
+    return name.removesuffix("-free")
+
+
+@dataclass
+class TrackRecord:
+    """Minutes our jobs spent on one model and how many it finished."""
+
+    key: str
+    minutes: float = 0.0
+    jobs: int = 0
+    finished: int = 0
+
+    def expected_minutes(self, reference: float) -> float:
+        """Minutes per finished job, smoothed toward ``reference`` like one more finish.
+
+        A model that spent 30 minutes and finished nothing is not "30 minutes
+        per job": the prior keeps one lucky or unlucky job from deciding.
+        """
+        return (self.minutes + reference) / (self.finished + 1)
+
+    def as_dict(self, reference: float) -> dict[str, Any]:
+        return {
+            "model": self.key,
+            "minutes": round(self.minutes, 1),
+            "jobs": self.jobs,
+            "finished": self.finished,
+            "expected_minutes_per_finished_job": round(self.expected_minutes(reference), 1),
+            "points": round(track_points(self, reference), 1),
+        }
+
+
+def job_track_record(store: Store, *, now_epoch: float | None = None,
+                     window_days: int = TRACK_WINDOW_DAYS) -> dict[str, TrackRecord]:
+    """Each model's record over finished attempts in the window, keyed by ``track_key``.
+
+    An attempt that ended ``ok`` finished its job; every other ended attempt
+    (stalled, looping, cancelled, failed verification) counts its minutes
+    with no finish. Running attempts and provider refusals are left out.
+    """
+    now = now_epoch if now_epoch is not None else time.time()
+    since = datetime.fromtimestamp(now - window_days * 86400, UTC).isoformat()
+    rows = store.fetchall(
+        "SELECT a.job_id, a.started_at, a.ended_at, a.error_class, r.native_id FROM attempts a"
+        " JOIN routes r ON r.id = a.route_id WHERE a.started_at >= ? AND a.ended_at IS NOT NULL",
+        (since,),
+    )
+    records: dict[str, TrackRecord] = {}
+    jobs: dict[str, set[str]] = {}
+    finished: dict[str, set[str]] = {}
+    for row in rows:
+        if row["error_class"] in TRACK_PROVIDER_CLASSES:
+            continue
+        start, end = _parse_date(row["started_at"]), _parse_date(row["ended_at"])
+        if start is None or end is None:
+            continue
+        key = track_key(row["native_id"])
+        record = records.setdefault(key, TrackRecord(key))
+        record.minutes += max(0.0, (end - start).total_seconds() / 60.0)
+        jobs.setdefault(key, set()).add(row["job_id"])
+        if row["error_class"] == "ok":
+            finished.setdefault(key, set()).add(row["job_id"])
+    for key, record in records.items():
+        record.jobs = len(jobs.get(key, ()))
+        record.finished = len(finished.get(key, ()))
+    return records
+
+
+def track_reference(track: dict[str, TrackRecord]) -> float:
+    """The typical minutes per finished job: the median over models that finished any."""
+    values = sorted(record.minutes / record.finished for record in track.values() if record.finished)
+    if not values:
+        return TRACK_DEFAULT_REFERENCE_MIN
+    middle = len(values) // 2
+    return values[middle] if len(values) % 2 else (values[middle - 1] + values[middle]) / 2
+
+
+def track_points(record: TrackRecord | None, reference: float) -> float:
+    """Utility points for a model's record: faster than typical gains, slower loses."""
+    if record is None:
+        return 0.0
+    points = TRACK_POINTS_PER_MIN * (reference - record.expected_minutes(reference))
+    return min(TRACK_MAX_POINTS, max(TRACK_MIN_POINTS, points))
+
+
 @dataclass
 class Observation:
     """One dated capability observation for one model."""
@@ -410,6 +515,7 @@ def rank_candidates(
     paid_allowed: bool = False,
     scoring_version: int = SCORING_VERSION,
     proven: frozenset[str] | set[str] = frozenset(),
+    track: dict[str, TrackRecord] | None = None,
 ) -> list[Candidate]:
     """Rank routes for a kind. Free routes always rank above paid routes.
 
@@ -421,6 +527,8 @@ def rank_candidates(
     price, then the stable route ID.
     """
     latencies = probe_latencies or {}
+    track = track or {}
+    reference = track_reference(track)
     candidates: list[Candidate] = []
     proven_of: dict[int, bool] = {}
     for route in routes:
@@ -434,6 +542,8 @@ def rank_candidates(
         if is_proven and rank == len(STRENGTH_ORDER.get(kind, ())):
             rank = min(rank, PROVEN_NEW_FAMILY_RANK)
         utility = utility_for(kind, route, score_value, confidence, small_fix=small_fix, rank=rank)
+        record = track.get(track_key(str(route.get("native_id") or "")))
+        utility += track_points(record, reference)
         free = bool(route.get("free"))
         if not free and not paid_allowed:
             continue
@@ -446,6 +556,12 @@ def rank_candidates(
         ]
         if score is not None:
             reasons.append(f"score status {score.status}")
+        if record is not None:
+            reasons.append(
+                f"our jobs: {record.finished} of {record.jobs} finished, about"
+                f" {record.expected_minutes(reference):.0f} min per finished job"
+                f" (typical {reference:.0f}), {track_points(record, reference):+.1f} points"
+            )
         candidates.append(
             Candidate(
                 route=route,
