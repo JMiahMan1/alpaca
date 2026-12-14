@@ -3999,7 +3999,16 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
         if (closeDrawerBtn) closeDrawerBtn.addEventListener('click', () => setMobileDrawerOpen(false));
         if (backdrop) backdrop.addEventListener('click', () => setMobileDrawerOpen(false));
         if (desktopBtn) desktopBtn.addEventListener('click', () => setDesktopHidden(!(grid && grid.classList.contains('sidebar-hidden'))));
-        if (viewTitleBtn) viewTitleBtn.addEventListener('click', () => setSheetOpen(!(sheet && sheet.classList.contains('open'))));
+        // The view title and the All Views dock button both open the quick switcher
+        // (the old sheet stays as the fallback when nav.js is not loaded).
+        function openViewPicker() {
+            if (window.alpacaNav && typeof window.alpacaNav.openQuickSwitcher === 'function') {
+                window.alpacaNav.openQuickSwitcher();
+            } else {
+                setSheetOpen(!(sheet && sheet.classList.contains('open')));
+            }
+        }
+        if (viewTitleBtn) viewTitleBtn.addEventListener('click', openViewPicker);
 
         // Quick-jump chips inside the mobile/tablet Controls Drawer
         sidebar.querySelectorAll('.drawer-quick-chip[data-drawer-action]').forEach(chip => {
@@ -4046,13 +4055,7 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
                 });
             });
         }
-        if (dockMoreBtn) dockMoreBtn.addEventListener('click', () => {
-            if (window.alpacaNav && typeof window.alpacaNav.openQuickSwitcher === 'function') {
-                window.alpacaNav.openQuickSwitcher();
-            } else {
-                setSheetOpen(!(sheet && sheet.classList.contains('open')));
-            }
-        });
+        if (dockMoreBtn) dockMoreBtn.addEventListener('click', openViewPicker);
         if (closeSheetBtn) closeSheetBtn.addEventListener('click', () => setSheetOpen(false));
         if (sheetBackdrop) sheetBackdrop.addEventListener('click', () => setSheetOpen(false));
         if (sheet) {

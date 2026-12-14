@@ -5053,10 +5053,16 @@ a.badge {
 .main-tabs[data-active-group="studios"] .nav-tab:not([data-group="studios"]) { display: none; }
 .main-tabs[data-active-group="help"] .nav-tab:not([data-group="help"]) { display: none; }
 
+.nav-groups-row {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    margin-bottom: 0.35rem;
+}
+
 .nav-groups {
     display: flex;
     gap: 0.35rem;
-    margin-bottom: 0.35rem;
 }
 
 .nav-group {
@@ -5089,7 +5095,7 @@ a.badge {
 }
 
 @media (max-width: 640px) {
-    .nav-groups,
+    .nav-groups-row,
     .main-tabs {
         display: none;
     }
