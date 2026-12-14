@@ -987,11 +987,19 @@ class Supervisor:
         return {"status": "failed", "reason": reason, "attempts": attempts, "fallthroughs": fallthroughs}
 
     def _recently_silent(self) -> set[str]:
-        """Models that went silent on any job within ``SILENT_MEMORY_S``."""
+        """Models that went silent on a job within ``SILENT_MEMORY_S`` and have
+        not finished one since.
+
+        A later finished job (``DONE``) clears the mark: the silence was a bad
+        hour, not the model. Without this a model that finished three jobs in
+        a row was still tried last all day (Dec 2026).
+        """
         # Event stamps are wall-clock (Store.append_event), so the window is too.
         since = epoch_to_iso(time.time() - SILENT_MEMORY_S)
         rows = self.store.fetchall(
-            "SELECT payload_json FROM job_events WHERE type='SILENT_ROUTE' AND created_at>=?", (since,)
+            "SELECT type, payload_json FROM job_events WHERE type IN ('SILENT_ROUTE', 'DONE') "
+            "AND created_at>=? ORDER BY created_at, rowid",
+            (since,),
         )
         silent: set[str] = set()
         for row in rows:
@@ -999,8 +1007,12 @@ class Supervisor:
                 native_id = json.loads(row["payload_json"] or "{}").get("native_id")
             except (TypeError, ValueError):
                 continue
-            if native_id:
+            if not native_id:
+                continue
+            if row["type"] == "SILENT_ROUTE":
                 silent.add(str(native_id))
+            else:
+                silent.discard(str(native_id))
         return silent
 
     def _demote_silent_routes(self, job_id: str, plan: list[PlanEntry], keep: str | None = None) -> list[PlanEntry]:

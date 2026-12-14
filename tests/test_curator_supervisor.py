@@ -1175,6 +1175,26 @@ def test_a_requested_route_stays_first_even_if_it_went_silent(store, worktree, h
     assert launcher.calls[0]["entry"].native_id == MODEL
     assert "ROUTES_DEMOTED" not in event_types(store, job_id)
 
+def test_a_route_that_finished_a_job_after_going_silent_is_not_demoted(store, worktree, harness, tmp_path,
+                                                                      monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    launcher = scripted_launcher(behaviors)
+    supervisor = make_supervisor(store, harness, launcher, clock)
+    earlier = create_job(supervisor, worktree, write_brief(tmp_path))
+    supervisor.emit(earlier, "SILENT_ROUTE", {"native_id": MODEL, "session_id": "ses_old"})
+    later = create_job(supervisor, worktree, write_brief(tmp_path))
+    supervisor.emit(later, "DONE", {"job_id": later, "native_id": MODEL})
+    assert supervisor._recently_silent() == set()
+    # Silent again after that finish: demoted again.
+    supervisor.emit(later, "SILENT_ROUTE", {"native_id": MODEL, "session_id": "ses_new"})
+    assert supervisor._recently_silent() == {MODEL}
+    # Another model finishing clears nothing.
+    supervisor.emit(later, "DONE", {"job_id": later, "native_id": "other-model"})
+    assert supervisor._recently_silent() == {MODEL}
+
+
 # ------------------------------------------------------------ loop detection
 from curator.harness import detect_tool_loop  # noqa: E402
 
