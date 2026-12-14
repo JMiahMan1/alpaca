@@ -3772,12 +3772,12 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
     <script src="{{ url_for('static', filename='js/nav.js') }}"></script>
     {% if whats_new_enabled %}
     <script src="{{ url_for('static', filename='js/whats_new.js') }}"></script>
-    <script src="{{ url_for('static', filename='js/curator.js') }}"></script>
     {% endif %}
+    <script src="{{ url_for('static', filename='js/curator.js') }}"></script>
     <script>
     // Responsive layout controller:
     // - Mobile & tablet (<=1024px): off-canvas slide-over controls drawer with quick shortcuts, backdrop, scroll lock & auto-close
-    // - Phone (<=640px): slim single-row top bar with view switcher, contextual sub-nav for Bench/Studios, bottom dock & All Views sheet
+    // - Phone (<=640px): slim single-row top bar with view switcher, sub-nav for the current group, a dock of the four groups & All Views sheet
     // - Desktop (>1024px): collapsible sticky sidebar persisted in localStorage
     (function() {
         const mobileBtn = document.getElementById('mobile-controls-toggle');
@@ -4125,7 +4125,8 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
         const orderedTabs = Object.keys(TAB_BTN_MAP);
         if (mainTabsBar) {
             mainTabsBar.addEventListener('keydown', (e) => {
-                const tabs = Array.from(mainTabsBar.querySelectorAll('.nav-tab'));
+                // Only the current group's tabs are shown; step through those.
+                const tabs = Array.from(mainTabsBar.querySelectorAll('.nav-tab')).filter((t) => t.offsetParent !== null);
                 const idx = tabs.indexOf(document.activeElement);
                 if (idx === -1) return;
                 let next = -1;
