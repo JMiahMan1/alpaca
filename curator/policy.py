@@ -7,9 +7,8 @@ constraints are authoritative; nothing here can relax one.
 
 from __future__ import annotations
 
-import re
-
 import json
+import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field

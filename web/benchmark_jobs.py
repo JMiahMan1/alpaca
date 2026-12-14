@@ -22,6 +22,7 @@ network RPC.  A single worker owns the queue; the web app is a reader/writer.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import time
@@ -286,9 +287,7 @@ class BenchmarkRunStore:
         if active.get("status") in ACTIVE_STATUSES:
             # A "running" status with a dead pid is stale; let the worker recover
             # it rather than blocking the UI forever.
-            if active.get("status") == "running" and not _pid_alive(active.get("pid")):
-                return False
-            return True
+            return active.get("status") != "running" or _pid_alive(active.get("pid"))
         return False
 
     def claim_next(self) -> tuple[dict[str, Any], Path] | None:
@@ -300,10 +299,8 @@ class BenchmarkRunStore:
                 run_id = job.get("run_id") or path.stem
                 if self.kill_requested(run_id):
                     self._move(path, self.failed_dir, job, status="killed")
-                    try:
+                    with contextlib.suppress(FileNotFoundError):
                         (self.kill_dir / run_id).unlink()
-                    except FileNotFoundError:
-                        pass
                     continue
                 if self.cancel_requested(run_id):
                     self._move(path, self.done_dir, job, status="cancelled")
@@ -358,10 +355,8 @@ class BenchmarkRunStore:
             extra={"saved_as": saved_as, "error": error, "finished_at": utc_now()},
         )
         for marker in (self.cancel_dir / run_id, self.kill_dir / run_id):
-            try:
+            with contextlib.suppress(FileNotFoundError):
                 marker.unlink()
-            except FileNotFoundError:
-                pass
         return history
 
     def _move(
@@ -378,10 +373,8 @@ class BenchmarkRunStore:
         if extra:
             job.update(extra)
         _atomic_write_json(target_dir / path.name, job)
-        try:
+        with contextlib.suppress(FileNotFoundError):
             path.unlink()
-        except FileNotFoundError:
-            pass
 
     def append_event(self, run_id: str, event: str, data: dict[str, Any]) -> dict[str, Any]:
         self.events_dir.mkdir(parents=True, exist_ok=True)
@@ -460,10 +453,8 @@ class BenchmarkRunStore:
                 if (job.get("run_id") or path.stem) == run_id:
                     self._move(path, self.failed_dir, job, status="killed")
                     for marker in (self.cancel_dir / run_id, self.kill_dir / run_id):
-                        try:
+                        with contextlib.suppress(FileNotFoundError):
                             marker.unlink()
-                        except FileNotFoundError:
-                            pass
                     finished = True
                     break
         active = self.read_active() or {}

@@ -14,6 +14,7 @@ container therefore cannot interrupt a run.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sys
 import threading
@@ -31,10 +32,11 @@ for path in (str(ROOT), str(ROOT / "web")):
     if path not in sys.path:
         sys.path.insert(0, path)
 
-from llm_benchmark_suite import LLMModelBenchmark
-from multistep_benchmark import MultiStepBenchmark
-from web.benchmark_jobs import BenchmarkRunStore, apply_event, utc_now
-from web.shared_llm_benchmark import SharedLLMModelBenchmark
+# These resolve only after the path setup above.
+from llm_benchmark_suite import LLMModelBenchmark  # noqa: E402
+from multistep_benchmark import MultiStepBenchmark  # noqa: E402
+from web.benchmark_jobs import BenchmarkRunStore, apply_event, utc_now  # noqa: E402
+from web.shared_llm_benchmark import SharedLLMModelBenchmark  # noqa: E402
 
 STORE = BenchmarkRunStore()
 SHARED_BENCHMARK = SharedLLMModelBenchmark()
@@ -154,10 +156,8 @@ class JobRunner:
             STORE.finish(self.job_path, "killed", error="Killed by user")
         except Exception as exc:
             log(f"could not finalize killed job {self.run_id}: {exc}")
-        try:
+        with contextlib.suppress(Exception):
             _signal_proxy(False, models=self.status.get("models"), run_id=self.run_id)
-        except Exception:
-            pass
         # os._exit bypasses the JobRunner finally block, so the cleanup above
         # is deliberately explicit.  Docker's restart policy brings the worker
         # back for the next queued job.
@@ -239,13 +239,11 @@ class JobRunner:
             STORE.write_active(self.status)
             STORE.finish(self.job_path, status, saved_as=saved_as)
             log(f"job {self.run_id} finished: {status} ({saved_as or 'no saved file'})")
-        except BaseException as exc:  # noqa: BLE001 - worker must record every failure
+        except BaseException as exc:
             detail = traceback.format_exc()
             log(f"job {self.run_id} failed: {exc}\n{detail}")
-            try:
+            with contextlib.suppress(Exception):
                 self.emit("benchmark_error", {"error": str(exc), "traceback": detail[:4000]})
-            except Exception:
-                pass
             self.status.update(
                 {
                     "status": "failed",
@@ -255,10 +253,8 @@ class JobRunner:
                     "current_category": None,
                 }
             )
-            try:
+            with contextlib.suppress(Exception):
                 STORE.write_active(self.status)
-            except Exception:
-                pass
             try:
                 STORE.finish(self.job_path, "failed", error=str(exc))
             except Exception as finish_exc:

@@ -24,12 +24,12 @@ from . import __version__
 from .harness import (
     CommandResult,
     HarnessClient,
+    background_shell_secs,
     canonical,
+    detect_tool_loop,
     message_diagnosis,
     message_fingerprint,
     message_parts,
-    background_shell_secs,
-    detect_tool_loop,
     running_shell_tool_secs,
 )
 from .probes import ProbeRunner, classify_output

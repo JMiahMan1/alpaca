@@ -819,7 +819,7 @@ def test_the_watchdog_checks_before_it_calls_a_stall(worktree):
     assert diagnosis.evidence["part_types"] == ["text"]
 
 
-def _idle_waiting_client(job_age_s: float | None, clock: "Clock") -> Any:
+def _idle_waiting_client(job_age_s: float | None, clock: Clock) -> Any:
     """An OpenCode 2.x session whose worker ended its turn to wait for a
     background test run: the newest message never changes."""
 

@@ -295,7 +295,7 @@ class OpenCodeClient:
                 f"/api/experimental/job?sessionID={session_id}&kind=shell&status=running&descendants=true",
                 cwd=cwd,
             )
-        except Exception:  # noqa: BLE001 - evidence only; never fail the watchdog
+        except Exception:
             return []
         if isinstance(data, dict):
             data = data.get("data") or []

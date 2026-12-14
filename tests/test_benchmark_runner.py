@@ -321,7 +321,7 @@ def test_job_runner_force_exit_finalizes_and_stops_the_process(store, monkeypatc
 
     monkeypatch.setattr(runner, "STORE", store)
     monkeypatch.setattr(runner, "_signal_proxy", lambda *args, **kwargs: None)
-    job = store.enqueue("shared_llm", {"models": ["m"]})
+    store.enqueue("shared_llm", {"models": ["m"]})
     claimed = store.claim_next()
     assert claimed is not None
     job_runner = runner.JobRunner(claimed[0], claimed[1])
