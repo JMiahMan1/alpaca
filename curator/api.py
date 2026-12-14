@@ -8,10 +8,12 @@ same methods to the HTTP service on 127.0.0.1:11436.
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +38,36 @@ API_VERSION = 1
 DEFAULT_KIND = "backend_agentic"
 DEFAULT_LANE = 3
 DEFAULT_PRIORITY = 3
+
+# States that have not finished yet, and the events that mark the end of one.
+# NEEDS_HUMAN rides alongside DONE, FAILED and CANCELLED for forward
+# compatibility; the supervisor does not emit it yet.
+ACTIVE_JOB_STATES = frozenset({"requested", "queued", "running"})
+TERMINAL_EVENT_TYPES = ("DONE", "FAILED", "CANCELLED", "NEEDS_HUMAN")
+TITLE_MAX_CHARS = 120
+
+
+def _parse_iso(value: str) -> datetime:
+    """Parse an ISO timestamp; a naive value is read as UTC."""
+    stamp = datetime.fromisoformat(value)
+    if stamp.tzinfo is None:
+        return stamp.replace(tzinfo=UTC)
+    return stamp
+
+
+def _brief_title(brief_path: str) -> str | None:
+    """First '# ' heading of the brief file, cut to 120 characters.
+
+    ``None`` when the file cannot be read or carries no top heading.
+    """
+    try:
+        with open(brief_path, encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("# "):
+                    return line[2:].strip()[:TITLE_MAX_CHARS]
+    except OSError:
+        return None
+    return None
 
 
 @dataclass
@@ -211,14 +243,160 @@ class CuratorAPI:
             raise ValueError(f"unknown probe tier: {tier}")
         return {"route_id": route_id, "tier": tier, "state": outcome.state, "error": outcome.sanitized_error}
 
-    def jobs(self) -> list[dict[str, Any]]:
-        return self.store.fetchall("SELECT * FROM jobs ORDER BY created_at DESC")
+    def jobs(self, limit: int = 100) -> list[dict[str, Any]]:
+        return self._enrich_jobs(
+            self.store.fetchall("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,))
+        )
 
     def job(self, job_id: str) -> dict[str, Any] | None:
-        return self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+        row = self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+        if row is None:
+            return None
+        return self._enrich_jobs([row])[0]
 
     def job_events(self, job_id: str, after_sequence: int = 0) -> list[dict[str, Any]]:
         return self.store.events(job_id, after_sequence)
+
+    def _enrich_jobs(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Add per-job summaries with a few set-based queries, not per-field loops.
+
+        Every existing column is kept; ``model``, ``attempts``, ``started_at``,
+        ``ended_at``, ``run_seconds``, ``fixups``, ``commits``, ``last_commit``,
+        ``title`` and ``review`` are added.
+        """
+        if not rows:
+            return []
+        job_ids = [row["id"] for row in rows]
+        marks = ", ".join("?" for _ in job_ids)
+
+        attempts = self.store.fetchall(
+            "SELECT job_id, route_id, attempt_number, started_at, ended_at"
+            f" FROM attempts WHERE job_id IN ({marks})",
+            job_ids,
+        )
+        attempts_by_job: dict[str, list[dict[str, Any]]] = {}
+        for attempt in attempts:
+            attempts_by_job.setdefault(attempt["job_id"], []).append(attempt)
+
+        route_ids = sorted({attempt["route_id"] for attempt in attempts if attempt["route_id"]})
+        models: dict[str, str] = {}
+        if route_ids:
+            route_marks = ", ".join("?" for _ in route_ids)
+            models = {
+                route["id"]: route["native_id"]
+                for route in self.store.fetchall(
+                    f"SELECT id, native_id FROM routes WHERE id IN ({route_marks})", route_ids
+                )
+            }
+
+        events = self.store.fetchall(
+            "SELECT job_id, type, payload_json, created_at"
+            f" FROM job_events WHERE job_id IN ({marks}) ORDER BY job_id, sequence",
+            job_ids,
+        )
+        events_by_job: dict[str, list[dict[str, Any]]] = {}
+        for event in events:
+            events_by_job.setdefault(event["job_id"], []).append(event)
+
+        reviews = self.store.fetchall(
+            "SELECT job_id, round, decision, ci_evidence_json, created_at"
+            f" FROM reviews WHERE job_id IN ({marks}) ORDER BY job_id, round",
+            job_ids,
+        )
+        latest_reviews = {review["job_id"]: review for review in reviews}
+
+        titles: dict[str, str | None] = {}
+
+        for row in rows:
+            job_id = row["id"]
+            job_attempts = attempts_by_job.get(job_id, [])
+            latest = max(
+                job_attempts,
+                key=lambda attempt: (attempt["attempt_number"], attempt["started_at"]),
+                default=None,
+            )
+            started_at = min((attempt["started_at"] for attempt in job_attempts), default=None)
+
+            state = row.get("state")
+            ended_at = None
+            if state not in ACTIVE_JOB_STATES:
+                terminal = [
+                    event
+                    for event in events_by_job.get(job_id, [])
+                    if event["type"] in TERMINAL_EVENT_TYPES
+                ]
+                if terminal:
+                    ended_at = terminal[-1]["created_at"]
+                elif latest is not None:
+                    ended_at = latest["ended_at"]
+
+            run_seconds = None
+            if started_at is not None:
+                start = _parse_iso(started_at)
+                if ended_at is not None:
+                    run_seconds = int((_parse_iso(ended_at) - start).total_seconds())
+                elif state == "running":
+                    run_seconds = int((datetime.now(UTC) - start).total_seconds())
+
+            fixups: list[str] = []
+            commits = 0
+            last_commit = None
+            for event in events_by_job.get(job_id, []):
+                payload = json.loads(event["payload_json"] or "{}")
+                if event["type"] == "VERIFY_FIXUP":
+                    fixups.extend(payload.get("reasons") or [])
+                elif event["type"] == "COMMIT":
+                    commits += 1
+                    last_commit = payload.get("subject")
+
+            brief_path = row.get("brief_path")
+            if brief_path and brief_path not in titles:
+                titles[brief_path] = _brief_title(brief_path)
+
+            review_row = latest_reviews.get(job_id)
+            review = None
+            if review_row is not None:
+                evidence = json.loads(review_row["ci_evidence_json"] or "{}")
+                review = {
+                    "decision": review_row["decision"],
+                    "note": evidence.get("note"),
+                    "round": review_row["round"],
+                    "created_at": review_row["created_at"],
+                }
+
+            row.update(
+                {
+                    "model": models.get(latest["route_id"]) if latest is not None else None,
+                    "attempts": len(job_attempts),
+                    "started_at": started_at,
+                    "ended_at": ended_at,
+                    "run_seconds": run_seconds,
+                    "fixups": fixups,
+                    "commits": commits,
+                    "last_commit": last_commit,
+                    "title": titles.get(brief_path) if brief_path else None,
+                    "review": review,
+                }
+            )
+        return rows
+
+    def record_review(self, job_id: str, decision: str, note: str) -> dict[str, Any]:
+        """Persist a human review verdict as a reviews row plus a REVIEWED event."""
+        if self.store.fetchone("SELECT id FROM jobs WHERE id=?", (job_id,)) is None:
+            raise KeyError(job_id)
+        row = self.store.fetchone(
+            "SELECT COALESCE(MAX(round), 0) AS top_round FROM reviews WHERE job_id=?", (job_id,)
+        )
+        round_number = int(row["top_round"]) + 1
+        self.store.execute(
+            "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (job_id, round_number, decision, json.dumps({"note": note}), utc_now_iso()),
+        )
+        self.store.append_event(
+            job_id, "REVIEWED", {"decision": decision, "note": note, "round": round_number}
+        )
+        return {"job_id": job_id, "round": round_number, "decision": decision}
 
     # ---------------------------------------------------------------- curate
     def curate(

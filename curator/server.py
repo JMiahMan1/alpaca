@@ -18,9 +18,10 @@ Endpoints::
     POST /api/curate                  ranked selection for a set of constraints
     GET  /api/track-record            each model's record on our own jobs
     POST /api/jobs                    run a brief on free models (202, background)
-    GET  /api/jobs                    jobs, newest first
+    GET  /api/jobs                    jobs, newest first, ?limit=<1..500>
     GET  /api/jobs/{job_id}           one job
     GET  /api/jobs/{job_id}/events    persisted events, ?after=<sequence>
+    POST /api/jobs/{job_id}/review   record a review verdict (round, decision)
 
 Curating never spends money and never launches a harness: it only ranks.
 
@@ -45,10 +46,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import asdict, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 from . import __version__
 from .api import CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
@@ -77,6 +79,12 @@ PAID_FIELDS = {"free_only", "allow_paid", "max_cost_microusd"}
 PRIVACY_VALUES = ("private", "dev")
 MAX_BRIEF_CHARS = 200_000
 JobRunner = Callable[[CuratorAPI, RunRequest, str], Any]
+
+# Body of POST /api/jobs/{job_id}/review. Pydantic refuses other decisions and
+# notes longer than 500 characters with a 422.
+class ReviewRequest(BaseModel):
+    decision: Literal["accepted", "accepted_with_fixes", "rejected"]
+    note: str = Field(default="", max_length=500)
 
 
 def worktree_roots() -> list[Path]:
@@ -424,8 +432,8 @@ def create_app(
         }
 
     @app.get("/api/jobs", dependencies=auth)
-    def jobs() -> dict[str, Any]:
-        rows = curator.jobs()
+    def jobs(limit: int = 100) -> dict[str, Any]:
+        rows = curator.jobs(limit=max(1, min(500, limit)))
         return {"count": len(rows), "jobs": rows}
 
     @app.get("/api/jobs/{job_id}", dependencies=auth)
@@ -447,6 +455,12 @@ def create_app(
             raise HTTPException(status_code=404, detail="no such job")
         events = curator.job_events(job_id, after)
         return {"job_id": job_id, "count": len(events), "events": events}
+
+    @app.post("/api/jobs/{job_id}/review", dependencies=auth)
+    def review_job(job_id: str, body: ReviewRequest) -> dict[str, Any]:
+        if curator.job(job_id) is None:
+            raise HTTPException(status_code=404, detail="no such job")
+        return curator.record_review(job_id, body.decision, body.note)
 
     @app.exception_handler(KeyError)
     async def missing(_request: Request, exc: KeyError) -> JSONResponse:
