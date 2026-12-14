@@ -47,7 +47,7 @@
                 </div>
             </header>
 
-            <!-- Contextual Mobile Sub-Navigation (<=640px, shown for Bench & Studios groups) -->
+            <!-- Contextual Mobile Sub-Navigation (<=640px, shown for every group with more than one view) -->
             <div id="mobile-subnav" class="mobile-subnav d-none" role="navigation" aria-label="Section views"></div>
 
             <!-- Main Navigation Tabs -->
@@ -3708,21 +3708,21 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
 
     <!-- Mobile Bottom Navigation Dock (visible <=640px via CSS) -->
     <nav id="mobile-bottom-nav" class="mobile-bottom-nav" aria-label="Mobile quick navigation">
-        <button type="button" class="mobile-dock-btn active" data-dock-tab="monitor" aria-current="page">
+        <button type="button" class="mobile-dock-btn active" data-dock-group="models" aria-current="page">
             <span class="mobile-dock-icon">⚡</span>
-            <span class="mobile-dock-label">Monitor</span>
+            <span class="mobile-dock-label">Models</span>
         </button>
-        <button type="button" class="mobile-dock-btn" data-dock-tab="general" data-dock-group="general,shared,tests">
+        <button type="button" class="mobile-dock-btn" data-dock-group="bench">
             <span class="mobile-dock-icon">🎯</span>
             <span class="mobile-dock-label">Bench</span>
         </button>
-        <button type="button" class="mobile-dock-btn" data-dock-tab="requests">
-            <span class="mobile-dock-icon">🔍</span>
-            <span class="mobile-dock-label">Requests</span>
-        </button>
-        <button type="button" class="mobile-dock-btn" data-dock-tab="sd" data-dock-group="sd,audio,podcast">
+        <button type="button" class="mobile-dock-btn" data-dock-group="studios">
             <span class="mobile-dock-icon">🎨</span>
             <span class="mobile-dock-label">Studios</span>
+        </button>
+        <button type="button" class="mobile-dock-btn" data-dock-group="help">
+            <span class="mobile-dock-icon">📖</span>
+            <span class="mobile-dock-label">Help</span>
         </button>
         <button type="button" id="mobile-dock-more-btn" class="mobile-dock-btn" aria-expanded="false" aria-controls="mobile-views-sheet">
             <span class="mobile-dock-icon">☰</span>
@@ -3769,6 +3769,7 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
     <script src="/static/vendor/socket.io.min.js"></script>
     <!-- Frontend logic script -->
     <script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/nav.js') }}"></script>
     {% if whats_new_enabled %}
     <script src="{{ url_for('static', filename='js/whats_new.js') }}"></script>
     <script src="{{ url_for('static', filename='js/curator.js') }}"></script>
@@ -3830,20 +3831,6 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
             curator: 'Curator',
             'whats-new': "What's New"
         };
-        const SUBNAV_GROUPS = {
-            bench: [
-                { tab: 'general', label: '🎯 General' },
-                { tab: 'shared', label: '⚙️ SharedLLM' },
-                { tab: 'tests', label: '🧪 Tests' }
-            ],
-            studios: [
-                { tab: 'sd', label: '🎨 Image' },
-                { tab: 'audio', label: '🎵 Audio' },
-                { tab: 'podcast', label: '🎙️ Podcast' }
-            ]
-        };
-        let lastStudioTab = 'sd';
-        let lastBenchTab = 'general';
 
         function syncBodyLock() {
             const drawerOpen = sidebar.classList.contains('drawer-open');
@@ -3895,27 +3882,25 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
 
         function renderMobileSubnav(tabName) {
             if (!subnav) return;
-            let items = null;
-            if (tabName === 'general' || tabName === 'shared' || tabName === 'tests') {
-                items = SUBNAV_GROUPS.bench;
-            } else if (tabName === 'sd' || tabName === 'audio' || tabName === 'podcast') {
-                items = SUBNAV_GROUPS.studios;
-            }
-            if (!items) {
+            const nav = window.alpacaNav;
+            const activeGroup = nav && typeof nav.groupOf === 'function' ? nav.groupOf(tabName) : null;
+            const available = Array.from(document.querySelectorAll('.main-tabs .nav-tab[data-tab]')).map(b => b.getAttribute('data-tab'));
+            const items = (activeGroup && nav && typeof nav.tabsIn === 'function') ? nav.tabsIn(activeGroup, available) : [];
+            if (items.length <= 1) {
                 subnav.classList.add('d-none');
                 subnav.innerHTML = '';
                 return;
             }
             subnav.classList.remove('d-none');
             subnav.innerHTML = '';
-            items.forEach(item => {
+            items.forEach(tab => {
                 const b = document.createElement('button');
                 b.type = 'button';
-                b.className = 'mobile-subnav-btn' + (item.tab === tabName ? ' active' : '');
-                b.textContent = item.label;
-                b.setAttribute('data-subnav-tab', item.tab);
+                b.className = 'mobile-subnav-btn' + (tab === tabName ? ' active' : '');
+                b.textContent = TAB_TITLES[tab] || tab;
+                b.setAttribute('data-subnav-tab', tab);
                 b.addEventListener('click', () => {
-                    activateTab(item.tab);
+                    activateTab(tab);
                     window.scrollTo({ top: 0, behavior: 'smooth' });
                 });
                 subnav.appendChild(b);
@@ -3923,22 +3908,18 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
         }
 
         function syncDockActive(tabName) {
-            if (tabName === 'sd' || tabName === 'audio' || tabName === 'podcast') {
-                lastStudioTab = tabName;
-            }
-            if (tabName === 'general' || tabName === 'shared' || tabName === 'tests') {
-                lastBenchTab = tabName;
-            }
             if (viewTitleText && TAB_TITLES[tabName]) {
                 viewTitleText.textContent = TAB_TITLES[tabName];
             }
             renderMobileSubnav(tabName);
+            const activeGroup = (window.alpacaNav && typeof window.alpacaNav.groupOf === 'function')
+                ? window.alpacaNav.groupOf(tabName)
+                : null;
             if (dock) {
-                const dockBtns = dock.querySelectorAll('.mobile-dock-btn[data-dock-tab]');
+                const dockBtns = dock.querySelectorAll('.mobile-dock-btn[data-dock-group]');
                 let matched = false;
                 dockBtns.forEach(btn => {
-                    const group = (btn.getAttribute('data-dock-group') || btn.getAttribute('data-dock-tab') || '').split(',');
-                    const isMatch = group.includes(tabName);
+                    const isMatch = btn.getAttribute('data-dock-group') === activeGroup;
                     btn.classList.toggle('active', isMatch);
                     if (isMatch) {
                         btn.setAttribute('aria-current', 'page');
@@ -4029,14 +4010,17 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
 
         // Mobile bottom navigation dock handlers
         if (dock) {
-            dock.querySelectorAll('.mobile-dock-btn[data-dock-tab]').forEach(btn => {
+            dock.querySelectorAll('.mobile-dock-btn[data-dock-group]').forEach(btn => {
                 btn.addEventListener('click', () => {
                     setSheetOpen(false);
-                    const group = btn.getAttribute('data-dock-group') || '';
-                    let target = btn.getAttribute('data-dock-tab');
-                    if (group.includes('sd')) target = lastStudioTab;
-                    else if (group.includes('general')) target = lastBenchTab;
-                    activateTab(target);
+                    const groupId = btn.getAttribute('data-dock-group');
+                    const nav = window.alpacaNav;
+                    const available = Array.from(document.querySelectorAll('.main-tabs .nav-tab[data-tab]')).map(b => b.getAttribute('data-tab'));
+                    let target = (nav && nav.store && typeof nav.store.get === 'function') ? nav.store.get(groupId) : null;
+                    if (!target || available.indexOf(target) === -1) {
+                        target = (nav && typeof nav.tabsIn === 'function') ? (nav.tabsIn(groupId, available)[0] || null) : null;
+                    }
+                    if (target) activateTab(target);
                     window.scrollTo({ top: 0, behavior: 'smooth' });
                 });
             });

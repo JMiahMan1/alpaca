@@ -12008,8 +12008,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Initial tab routing based on URL hash
     const initialHash = window.location.hash.substring(1);
-    const validTabs = ['monitor', 'general', 'shared', 'tests', 'profiles', 'requests', 'docs', 'sd', 'audio'];
-    if (validTabs.includes(initialHash)) {
+    const validTabs = Array.from(document.querySelectorAll('.main-tabs .nav-tab')).map(b => b.dataset.tab);
+    if (window.alpacaNav && typeof window.alpacaNav.initialTab === 'function') {
+        switchTab(window.alpacaNav.initialTab(initialHash, validTabs, window.alpacaNav.store));
+    } else if (validTabs.includes(initialHash)) {
         switchTab(initialHash);
     } else {
         switchTab('monitor'); // Start on System Monitor
