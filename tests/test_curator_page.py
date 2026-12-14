@@ -119,6 +119,30 @@ assert.deepEqual(rows[2], {model: 'no-reviews', jobs: 1, finished: 1, expected_m
     )
 
 
+def test_model_rows_leave_out_models_without_our_jobs():
+    run_node(
+        """
+const track = {models: [
+  {model: 'iceman', jobs: 3, finished: 3, points: 2},
+  {model: 'never-used', jobs: 0, finished: 0, points: 5},
+  {model: 'reviewed-only', jobs: 0, finished: 0, points: 0},
+]};
+const jobs = [{model: 'opencode/reviewed-only-free', review: {decision: 'rejected'}}];
+assert.deepEqual(c.modelRows(track, jobs).map(r => r.model), ['iceman', 'reviewed-only']);
+"""
+    )
+
+
+def test_helpers_do_not_leak_onto_the_page():
+    run_node(
+        """
+for (const name of ['shortModel', 'formatDuration', 'isActive', 'modelRows', 'splitJobs']) {
+  assert.equal(typeof globalThis[name], 'undefined', name);
+}
+"""
+    )
+
+
 def test_split_jobs():
     run_node(
         """

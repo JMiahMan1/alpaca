@@ -1,5 +1,8 @@
 // Curator tab: live view of jobs, models and code quality. The dashboard relays
-// /api/curator/* to the alpaca-curator service.
+// /api/curator/* to the alpaca-curator service. Everything lives in one closure
+// so none of these names leak onto window; the pure helpers are exported for
+// the node tests only.
+(function () {
 
 function shortModel(nativeId) {
     const raw = String(nativeId == null ? '' : nativeId);
@@ -46,7 +49,10 @@ function qualityByModel(jobs) {
 function modelRows(trackRecord, jobs) {
     const quality = qualityByModel(jobs || []);
     const models = (trackRecord && trackRecord.models) || [];
-    return models.map((row) => {
+    return models.filter((row) => {
+        const q = quality[String(row.model || '').toLowerCase()];
+        return (Number(row.jobs) || 0) > 0 || (q && (q.accepted + q.with_fixes + q.rejected) > 0);
+    }).map((row) => {
         const key = String(row.model || '').toLowerCase();
         const q = quality[key] || { accepted: 0, with_fixes: 0, rejected: 0, unreviewed: 0 };
         const points = Number(row.points);
@@ -78,7 +84,7 @@ function nextPollDelay(activeTab, visible) {
     return activeTab === 'curator' && visible ? 10000 : null;
 }
 
-if (typeof module !== 'undefined') module.exports = {
+if (typeof module !== 'undefined' && module.exports) module.exports = {
     shortModel,
     formatDuration,
     isActive,
@@ -99,6 +105,8 @@ if (typeof document !== 'undefined') {
         let tickTimer = null;
         let lastPayload = null;
         const pendingCancels = new Map();
+        const eventsHtml = new Map();
+        let routesOpen = false;
 
         function escapeHtml(value) {
             return String(value == null ? '' : value)
@@ -161,6 +169,16 @@ if (typeof document !== 'undefined') {
             return formatDuration(Math.max(0, Math.floor((Date.now() - then) / 1000)));
         }
 
+        function relTime(iso) {
+            const then = new Date(iso).getTime();
+            if (!iso || Number.isNaN(then)) return '';
+            const secs = Math.max(0, Math.round((Date.now() - then) / 1000));
+            if (secs < 60) return `${secs}s ago`;
+            if (secs < 3600) return `${Math.round(secs / 60)}m ago`;
+            if (secs < 86400) return `${Math.round(secs / 3600)}h ago`;
+            return `${Math.round(secs / 86400)}d ago`;
+        }
+
         function setLiveDot(on) {
             const dot = document.getElementById('curator-live');
             if (dot) dot.classList.toggle('curator-live-on', !!on);
@@ -169,12 +187,6 @@ if (typeof document !== 'undefined') {
         function setStatus(text) {
             const status = document.getElementById('curator-status');
             if (status) status.textContent = text;
-        }
-
-        function renderHealth(health) {
-            const auth = health.auth ? 'token required' : 'loopback only';
-            return `<div class="curator-card"><div class="curator-card-title">Service</div>
-                <div class="curator-meta">alpaca-curator ${escapeHtml(health.version)} &middot; ${escapeHtml(auth)} &middot; store <code>${escapeHtml(health.db)}</code></div></div>`;
         }
 
         function renderNow(nowJobs) {
@@ -217,7 +229,7 @@ if (typeof document !== 'undefined') {
             const rows = recentJobs.map((job) => {
                 const title = (job.title || '').trim() || job.id || '';
                 const model = shortModel(job.model) || (job.model || '');
-                const runTime = formatDuration(job.run_seconds);
+                const runTime = job.run_seconds == null ? '-' : formatDuration(job.run_seconds);
                 const fixups = Array.isArray(job.fixups) ? job.fixups : [];
                 const fixupPill = fixups.length > 0 ? `<span class="curator-pill curator-fixup">Fix-ups ${fixups.length}</span>` : '';
                 const review = reviewLabel(job.review);
@@ -225,16 +237,16 @@ if (typeof document !== 'undefined') {
                     : (review === 'Accepted with fixes' ? 'curator-throttled'
                         : (review === 'Rejected' ? 'curator-bad' : 'curator-unknown'));
                 return `<button type="button" class="curator-job" data-job="${escapeHtml(job.id)}">
-                        <div class="curator-job-line1">
+                        <span class="curator-job-line1">
                             <span class="curator-pill ${jobStateClass(job.state)}">${escapeHtml(job.state || 'unknown')}</span>
                             <span class="curator-job-title">${escapeHtml(title)}</span>
-                        </div>
-                        <div class="curator-job-line2">
+                        </span>
+                        <span class="curator-job-line2">
                             <span class="curator-muted curator-model">${escapeHtml(model)}</span>
                             <span class="curator-muted">${escapeHtml(runTime)}</span>
                             ${fixupPill}
                             <span class="curator-pill ${reviewPillClass}">${escapeHtml(review)}</span>
-                        </div>
+                        </span>
                     </button>
                     <div class="curator-events d-none" id="curator-events-${escapeHtml(job.id)}"></div>`;
             }).join('');
@@ -275,7 +287,7 @@ if (typeof document !== 'undefined') {
             return events.map((event) => `<div class="curator-event">
                     <span class="curator-event-type">${escapeHtml(event.type)}</span>
                     <span class="curator-muted">${escapeHtml(eventSummary(event))}</span>
-                    <span class="curator-when">${escapeHtml(event.created_at || '')}</span>
+                    <span class="curator-when" title="${escapeHtml(event.created_at || '')}">${escapeHtml(relTime(event.created_at))}</span>
                 </div>`).join('');
         }
 
@@ -291,14 +303,17 @@ if (typeof document !== 'undefined') {
             openJob = jobId;
             box.classList.remove('d-none');
             const job = (lastPayload && lastPayload.jobs || []).find((item) => item.id === jobId) || {};
+            const previous = eventsHtml.get(jobId) || '<div class="curator-muted">Loading events...</div>';
             box.innerHTML = `${renderFixupReasons(job)}${renderReviewNote(job)}${renderLastCommit(job)}
-                <div class="curator-detail-block"><div class="curator-detail-label">Events</div><div class="curator-muted">Loading events...</div></div>`;
+                <div class="curator-detail-block"><div class="curator-detail-label">Events</div>${previous}</div>`;
             try {
                 const data = await getJson(`jobs/${encodeURIComponent(jobId)}/events`);
                 const events = (data && data.events) || [];
                 const eventsBlock = box.querySelector('.curator-detail-block:last-child');
+                const html = renderEventList(events);
+                eventsHtml.set(jobId, html);
                 if (eventsBlock) {
-                    eventsBlock.innerHTML = `<div class="curator-detail-label">Events</div>${renderEventList(events)}`;
+                    eventsBlock.innerHTML = `<div class="curator-detail-label">Events</div>${html}`;
                 }
             } catch (err) {
                 const eventsBlock = box.querySelector('.curator-detail-block:last-child');
@@ -378,7 +393,7 @@ if (typeof document !== 'undefined') {
             const db = health && health.db ? health.db : '';
             const healthCard = `<div class="curator-card curator-card-inner"><div class="curator-card-title">Service</div>
                 <div class="curator-meta">alpaca-curator ${escapeHtml(version)} &middot; ${escapeHtml(auth)} &middot; store <code>${escapeHtml(db)}</code></div></div>`;
-            return `<details class="curator-card curator-details">
+            return `<details class="curator-card curator-details"${routesOpen ? ' open' : ''}>
                 <summary class="curator-summary">Routes and service</summary>
                 <div class="curator-details-body">
                     ${healthCard}
@@ -451,15 +466,18 @@ if (typeof document !== 'undefined') {
 
         async function doCancel(jobId) {
             clearPendingCancel(jobId);
+            let failure = '';
             try {
                 await getJson(`jobs/${encodeURIComponent(jobId)}/cancel`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: '{}',
                 });
-            } finally {
-                await load(true);
+            } catch (err) {
+                failure = `Cancel failed: ${err.message}`;
             }
+            await load(true);
+            if (failure) setStatus(failure);
         }
 
         function bindEvents() {
@@ -509,6 +527,8 @@ if (typeof document !== 'undefined') {
                     getJson('track-record'),
                 ]);
                 lastPayload = { health, routes, jobs, trackRecord };
+                const details = root.querySelector('details.curator-details');
+                if (details) routesOpen = details.open;
                 root.innerHTML = renderAll(lastPayload);
                 bindEvents();
                 await restoreOpenJob();
@@ -541,16 +561,6 @@ if (typeof document !== 'undefined') {
             }
         }
 
-        function syncPolling() {
-            const delay = nextPollDelay(activeTab, document.visibilityState === 'visible');
-            if (delay == null) {
-                stopPolling();
-            } else {
-                setLiveDot(true);
-                if (!pollTimer) schedulePoll();
-            }
-        }
-
         document.addEventListener('DOMContentLoaded', () => {
             const reload = document.getElementById('curator-reload');
             if (reload) reload.addEventListener('click', () => load(true));
@@ -565,6 +575,7 @@ if (typeof document !== 'undefined') {
                 schedulePoll();
             } else {
                 stopPolling();
+                stopTick();
             }
         });
 
@@ -582,3 +593,4 @@ if (typeof document !== 'undefined') {
         window.alpacaCurator = { load };
     }());
 }
+}());
