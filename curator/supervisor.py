@@ -75,6 +75,12 @@ SILENT_MEMORY_S = 24 * 3600
 LOOP_CHECK_S = 120
 #: How many times one route is told it is looping before the job moves on.
 MAX_LOOP_STEERS = 2
+#: An attempt that changes no file and makes no commit for this long while it
+#: keeps reading is told to stop exploring and write (Dec 2026: two Wander
+#: jobs spent 40+ minutes re-reading the same files between commits).
+NO_PROGRESS_S = 25 * 60
+#: How many such nudges one route gets; after that it is left to work.
+MAX_NUDGES = 2
 #: Where in its worktree a worker writes its report: inside the worktree,
 #: because OpenCode asks before writing anywhere else and an unattended
 #: worker cannot answer. Kept out of git (``.git/info/exclude``).
@@ -123,6 +129,18 @@ def fixup_prompt(brief_path: str, reasons: list[str], *, in_session: bool) -> st
         " \"not done\") and evidence; commit_sha is the output of git rev-parse HEAD; test_counts maps each"
         " command you ran to the number of tests that passed. Commit or remove every changed file, so git"
         " status is clean. Do not redo finished work."
+    )
+
+
+def nudge_prompt(brief_path: str, why: str) -> str:
+    """What to tell a session the supervisor stopped for making no progress."""
+    brief = f" in {brief_path}" if brief_path else ""
+    return (
+        f"The supervisor paused you: {why}. You have read enough to act."
+        " Stop exploring. Run git status, pick the next unfinished item of the instructions"
+        f"{brief}, write it now, run its tests, and commit it when they pass. Read a file again only"
+        " to edit it. If an item is blocked, note why in remaining_issues and move to the next one."
+        " When everything is done, write the report."
     )
 
 
@@ -460,6 +478,7 @@ class SupervisorConfig:
     tool_max_secs: int = TOOL_MAX_SECS
     heartbeat_s: int = HEARTBEAT_S
     idle_s: int = IDLE_S
+    no_progress_s: int = NO_PROGRESS_S
     max_stall_restarts: int = MAX_STALL_RESTARTS
     lease_ttl_s: int = LEASE_TTL_S
     commit_message: str = "Curator: supervised job progress"
@@ -492,6 +511,8 @@ class AttemptState:
     continue_session_id: str = ""
     #: Set when the watch loop stops the attempt for repeating itself.
     loop_note: str = ""
+    #: Set when the watch loop stops the attempt for making no progress.
+    nudge_note: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -843,17 +864,19 @@ class Supervisor:
         )
         verify_fixups = 0
         loop_steer = ""
+        nudge = ""
         while True:
             resume = entry.stall_restarts > 0 or entry.transport_retries > 0
             # A fix-up or loop turn continues the session that did the work even
             # after a stall restart: that session knows what it committed.
-            carried = continue_session if (fixup_reasons or loop_steer or not resume) else ""
+            carried = continue_session if (fixup_reasons or loop_steer or nudge or not resume) else ""
             continue_session = ""
             prompt = self._prompt(brief_path, resume=resume, continued=bool(carried), report_path=str(report_path),
                                   fixup_reasons=fixup_reasons, fixup_in_session=bool(carried),
-                                  loop_steer=loop_steer)
+                                  loop_steer=loop_steer, nudge=nudge)
             fixup_reasons = None
             loop_steer = ""
+            nudge = ""
             state = AttemptState(attempt_id=new_id("att"), entry=entry, started_at=self.clock(), prompt=prompt,
                                  continue_session_id=carried)
             entry.attempt_numbers += 1
@@ -877,6 +900,14 @@ class Supervisor:
             outcome = self._terminal_result(job, state, exit_code, report_path)
             error_class = outcome.terminal.error_class or ("ok" if outcome.terminal.ok else "unknown")
             self._close_attempt(job, state, exit_code, error_class)
+            if restart and state.nudge_note:
+                entry.nudges += 1
+                self.emit(job["id"], "NUDGED",
+                          {"native_id": entry.native_id, "nudge": entry.nudges, "why": state.nudge_note})
+                continue_session = state.session_id
+                nudge = state.nudge_note
+                watchdog.reset()
+                continue
             if restart and state.loop_note:
                 if entry.loop_steers < MAX_LOOP_STEERS:
                     # Tell the same session what it keeps doing, and go on there.
@@ -955,6 +986,7 @@ class Supervisor:
         last_head = self.git(worktree).head()
         idle_emitted = False
         last_loop_check = started
+        last_progress = started
         while True:
             handle = state.handle
             if handle is not None and handle.poll() is not None:
@@ -1090,7 +1122,27 @@ class Supervisor:
                 )
                 last_head = head
                 idle_emitted = False
+                last_progress = now
             mtime = self.git(worktree).newest_change_mtime()
+            if mtime is not None and mtime > last_progress:
+                last_progress = mtime
+            if (
+                state.session_id
+                and now - last_progress >= self.config.no_progress_s
+                and state.entry.nudges < MAX_NUDGES
+                and not self._busy_with_tool(job_id, state, now)
+            ):
+                minutes = int((now - last_progress) // 60)
+                self.emit(
+                    job_id,
+                    "NO_PROGRESS",
+                    {"native_id": state.entry.native_id, "session_id": state.session_id, "minutes": minutes},
+                )
+                self.harness.interrupt_session(state.session_id, cwd=worktree)
+                if handle is not None:
+                    handle.terminate()
+                state.nudge_note = f"{minutes} minutes without changing a file or making a commit"
+                return True, False
             if mtime is not None and (now - mtime) >= self.config.idle_s and not idle_emitted:
                 self.emit(
                     job_id,
@@ -1120,8 +1172,11 @@ class Supervisor:
         fixup_reasons: list[str] | None = None,
         fixup_in_session: bool = False,
         loop_steer: str = "",
+        nudge: str = "",
     ) -> str:
         report = report_instructions(report_path)
+        if nudge:
+            return nudge_prompt(brief_path, nudge) + report
         if loop_steer:
             return loop_prompt(brief_path, loop_steer) + report
         if fixup_reasons:
@@ -1155,6 +1210,18 @@ class Supervisor:
             key=lambda session: (session.updated_epoch if session.updated_epoch is not None else 0.0),
         )
         return newest.id
+
+    def _busy_with_tool(self, job_id: str, state: AttemptState, now: float) -> bool:
+        """True while a shell command (a test run, a build) is still running."""
+        if running_shell_tool_secs(self._last_message(job_id, state), now) is not None:
+            return True
+        reader = getattr(self.harness, "running_background_shells", None)
+        if reader is None:
+            return False
+        try:
+            return bool(reader(state.session_id, cwd=self._worktree(job_id)))
+        except Exception:  # evidence only; never fail the watch
+            return False
 
     def _find_loop(self, job_id: str, state: AttemptState) -> tuple[str, int] | None:
         """The call this attempt keeps repeating, if any (harness permitting)."""

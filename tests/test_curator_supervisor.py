@@ -1254,3 +1254,74 @@ def test_a_worker_still_looping_after_two_warnings_falls_through(store, worktree
     assert types.count("LOOP_DETECTED") == 3
     assert types.count("LOOP_STEERED") == 2
     assert result["fallthroughs"][0]["classification"] == "looping"
+
+
+# ------------------------------------------------------------ no-progress nudge
+class ReadingHarness(FakeHarness):
+    """A session that keeps streaming (so never stalls) but changes no file."""
+
+    def last_message(self, session_id: str, *, cwd: str) -> dict[str, Any] | None:
+        self.next_message_id += 1
+        return {"id": f"msg_{self.next_message_id}", "parts": [self.text_part("reading " * self.next_message_id)]}
+
+
+def reading_worker(harness: FakeHarness, worktree: str) -> Callable[..., FakeHandle]:
+    def behavior(entry: Any, prompt: str, resume: bool, state: Any) -> FakeHandle:
+        harness.add_session(state.continue_session_id or "ses_read", worktree)
+        return FakeHandle(exit_after=None)
+
+    return behavior
+
+
+def test_a_worker_reading_without_writing_is_told_to_write_in_its_own_session(store, worktree, tmp_path,
+                                                                              monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    harness = ReadingHarness(worktree=worktree)
+    behaviors: list[Any] = []
+    launcher = scripted_launcher(behaviors)
+    supervisor = make_supervisor(store, harness, launcher, clock, no_progress_s=600)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    behaviors.extend([reading_worker(harness, worktree), finishing_worker(worktree, job_dir(tmp_path, job_id))])
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "awaiting_review"
+    types = event_types(store, job_id)
+    assert types.count("NO_PROGRESS") == 1
+    assert types.count("NUDGED") == 1
+    assert "STALLED" not in types
+    second = launcher.calls[1]
+    assert second["state"].continue_session_id == "ses_read"
+    assert "Stop exploring" in second["prompt"]
+
+
+def test_a_running_test_suite_is_not_a_lack_of_progress(store, worktree, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    harness = FakeHarness(worktree=worktree)
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock, no_progress_s=600)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    finish = finishing_worker(worktree, job_dir(tmp_path, job_id))
+
+    def testing(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
+        harness.add_session("ses_test", worktree)
+        harness.set_message("ses_test", [{"type": "tool", "tool": "bash", "state": {
+            "status": "running", "input": {"command": "pytest -q"}, "time": {"start": int(clock() * 1000)}}}])
+        inner = finish(entry, prompt, resume, state)
+        inner_poll = inner.poll
+        polls = {"n": 0}
+
+        def poll() -> int | None:
+            polls["n"] += 1
+            return None if polls["n"] < 15 else inner_poll()
+
+        inner.poll = poll
+        return inner
+
+    behaviors.append(testing)
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "awaiting_review"
+    assert "NO_PROGRESS" not in event_types(store, job_id)
