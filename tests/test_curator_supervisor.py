@@ -1403,3 +1403,61 @@ def test_event_activity_counts_output_events_only():
     events.feed_line(": heartbeat")
     events.feed_line("data: not json")
     assert events._seen == {"ses_b": clock()}
+
+
+class PlanningHarness(ReadingHarness):
+    """A worker in one long planning step: the stored message never changes
+    (OpenCode keeps the reasoning part empty until the step ends) while the
+    event stream shows it streaming."""
+
+    def __init__(self, clock: Clock, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.clock = clock
+
+    def last_message(self, session_id: str, *, cwd: str) -> dict[str, Any] | None:
+        return {"id": "msg_plan", "parts": [{"type": "reasoning", "text": ""}]}
+
+    def last_activity(self, session_id: str) -> float | None:
+        return self.clock()
+
+
+def _planning_run(store: Any, worktree: str, tmp_path: Any, polls: int) -> list[str]:
+    clock = Clock()
+    harness = PlanningHarness(clock, worktree=worktree)
+    behaviors: list[Any] = []
+    launcher = scripted_launcher(behaviors)
+    supervisor = make_supervisor(store, harness, launcher, clock, no_progress_s=600)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    finish = finishing_worker(worktree, job_dir(tmp_path, job_id))
+
+    def planning(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
+        harness.add_session("ses_plan", worktree)
+        inner = finish(entry, prompt, resume, state)
+        inner_poll = inner.poll
+        count = {"n": 0}
+
+        def poll() -> int | None:
+            count["n"] += 1
+            return None if count["n"] < polls else inner_poll()
+
+        inner.poll = poll
+        return inner
+
+    behaviors.extend([planning, finish])
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+    assert result["status"] == "awaiting_review"
+    return event_types(store, job_id)
+
+
+def test_a_worker_still_streaming_its_plan_is_not_nudged(store, worktree, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    types = _planning_run(store, worktree, tmp_path, polls=25)  # 25 minutes, past no_progress_s
+    assert "NO_PROGRESS" not in types
+    assert "STALLED" not in types
+
+
+def test_a_worker_streaming_past_the_grace_is_nudged(store, worktree, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("curator.supervisor.NUDGE_STREAMING_GRACE_S", 5 * 60)
+    types = _planning_run(store, worktree, tmp_path, polls=25)
+    assert types.count("NO_PROGRESS") == 1

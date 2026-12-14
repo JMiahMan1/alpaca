@@ -81,6 +81,13 @@ MAX_LOOP_STEERS = 2
 NO_PROGRESS_S = 25 * 60
 #: How many such nudges one route gets; after that it is left to work.
 MAX_NUDGES = 2
+#: A model still streaming (a long planning step, stored empty until it ends)
+#: is not nudged for up to this much longer: a nudge interrupts the step and
+#: throws the plan away (Dec 2026: a 13 minute plan cut off just before it
+#: would have written the files). Past it, the nudge comes anyway.
+NUDGE_STREAMING_GRACE_S = 20 * 60
+#: Output within this many seconds counts as streaming now.
+STREAMING_RECENT_S = 90
 #: Where in its worktree a worker writes its report: inside the worktree,
 #: because OpenCode asks before writing anywhere else and an unattended
 #: worker cannot answer. Kept out of git (``.git/info/exclude``).
@@ -1157,6 +1164,10 @@ class Supervisor:
                 and now - last_progress >= self.config.no_progress_s
                 and state.entry.nudges < MAX_NUDGES
                 and not self._busy_with_tool(job_id, state, now)
+                and not (
+                    self._streaming(state, now)
+                    and now - last_progress < self.config.no_progress_s + NUDGE_STREAMING_GRACE_S
+                )
             ):
                 minutes = int((now - last_progress) // 60)
                 self.emit(
@@ -1250,6 +1261,17 @@ class Supervisor:
             key=lambda session: (session.updated_epoch if session.updated_epoch is not None else 0.0),
         )
         return newest.id
+
+    def _streaming(self, state: AttemptState, now: float) -> bool:
+        """True while the session streamed output (reasoning, text, a tool) moments ago."""
+        reader = getattr(self.harness, "last_activity", None)
+        if reader is None or not state.session_id:
+            return False
+        try:
+            last = reader(state.session_id)
+        except Exception:  # evidence only; never fail the watch
+            return False
+        return last is not None and now - last <= STREAMING_RECENT_S
 
     def _busy_with_tool(self, job_id: str, state: AttemptState, now: float) -> bool:
         """True while a shell command (a test run, a build) is still running."""
