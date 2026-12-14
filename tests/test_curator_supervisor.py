@@ -1579,3 +1579,49 @@ def test_cancel_leaves_a_finished_job_alone(store, worktree, harness, tmp_path):
     store.execute("UPDATE jobs SET state='awaiting_review' WHERE id=?", (job_id,))
     assert supervisor.cancel(job_id) == "awaiting_review"
     assert "CANCELLED" not in event_types(store, job_id)
+
+
+
+
+class BumpingHarness(FakeHarness):
+    """Like OpenCode: an interrupted session stays listed and looks just updated."""
+
+    def __init__(self, worktree: str, clock: Clock) -> None:
+        super().__init__(worktree=worktree)
+        self.clock = clock
+
+    def interrupt_session(self, session_id: str, *, cwd: str) -> bool:
+        self.interrupted.append(session_id)
+        for session in self.sessions:
+            if session["id"] == session_id:
+                session["time"]["updated"] = int(self.clock() * 1000)
+        return True
+
+
+def test_a_session_the_preflight_stopped_does_not_fail_verification(store, worktree, tmp_path, monkeypatch):
+    # A cancelled job left its session in the worktree; this job's pre-flight
+    # interrupts it, and that interrupt must not count as a live writer when
+    # the finished work is verified.
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    harness = BumpingHarness(worktree, clock)
+    harness.add_session("ses_cancelled_job", worktree, updated_epoch=clock())
+    harness.set_message("ses_cancelled_job", [FakeHarness.text_part("half done")])
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    finish = finishing_worker(worktree, job_dir(tmp_path, job_id))
+
+    def own_session_worker(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        # The worker opens its own session, as a real attempt does.
+        harness.add_session("ses_worker", worktree, updated_epoch=clock() + 1)
+        harness.set_message("ses_worker", [FakeHarness.text_part("working")])
+        return finish(entry, prompt, resume, state)
+
+    behaviors.append(own_session_worker)
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "awaiting_review"
+    assert "ses_cancelled_job" in harness.interrupted
+    assert "VERIFY_FIXUP" not in event_types(store, job_id)

@@ -592,6 +592,11 @@ class Supervisor:
         self.store = store
         self.harness = harness
         self.launcher = launcher
+        # Per job: sessions its pre-flight interrupted. They belong to earlier
+        # runs (a cancelled job, a restart); interrupting them made them look
+        # recent, and verification then rejected finished work as having
+        # "a harness session still active" (Dec 2026).
+        self._preflight_stopped: dict[str, set[str]] = {}
         self.router = router or Router()
         self.leases = leases
         self.clock = clock
@@ -662,6 +667,7 @@ class Supervisor:
         branch: str | None = None,
         requested_by: str = "cli",
         base_sha: str | None = None,
+        requested_model: str | None = None,
     ) -> str:
         """Create a durable job row with its brief hash and supervisor identity."""
         brief = Path(brief_path)
@@ -671,8 +677,8 @@ class Supervisor:
         self.store.execute(
             "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
             " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
-            " supervisor_version, supervisor_hash)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " supervisor_version, supervisor_hash, requested_model)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 job_id,
                 "local",
@@ -693,6 +699,7 @@ class Supervisor:
                 now,
                 __version__,
                 package_fingerprint(),
+                requested_model or None,
             ),
         )
         return job_id
@@ -775,6 +782,7 @@ class Supervisor:
         stopped = interrupt_active_in_worktree(
             self.harness, worktree, now=self.clock(), log=self._log(job_id), store=self.store, job_id=job_id
         )
+        self._preflight_stopped[job_id] = set(stopped)
         # The sessions just interrupted are stopped, not writers; interrupting
         # them made them look recent, which failed every job run again after
         # a restart (its own earlier sessions were still in the worktree).
@@ -1511,7 +1519,8 @@ class Supervisor:
         if dirty:
             reasons.append(f"worktree is not clean: {len(dirty)} changed paths (explain or commit them)")
 
-        if not verify_no_writer(self.harness, worktree, now=self.clock(), exclude=self._job_session_ids(job, exclude_ids)):
+        exclude = [*self._job_session_ids(job, exclude_ids), *self._preflight_stopped.get(job["id"], ())]
+        if not verify_no_writer(self.harness, worktree, now=self.clock(), exclude=exclude):
             reasons.append("a harness session is still active in the worktree")
 
         findings = detect_weak_model_artifacts(git.diff_text(base_sha), report)

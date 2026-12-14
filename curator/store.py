@@ -305,7 +305,13 @@ def _migration_004(conn: sqlite3.Connection) -> None:
     )
 
 
-_MIGRATIONS: Sequence = (_migration_001, _migration_002, _migration_003, _migration_004)
+def _migration_005(conn: sqlite3.Connection) -> None:
+    # The model a job asked for by name, so a run resumed after a restart asks
+    # for it again instead of falling back to the general ranking.
+    conn.executescript("ALTER TABLE jobs ADD COLUMN requested_model TEXT;")
+
+
+_MIGRATIONS: Sequence = (_migration_001, _migration_002, _migration_003, _migration_004, _migration_005)
 
 
 class Store:

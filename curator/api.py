@@ -269,6 +269,7 @@ class CuratorAPI:
                 priority=request.priority,
                 privacy=request.privacy,
                 requested_by=request.requested_by,
+                requested_model=request.model,
             )
         artifact = job_artifact_dir(job_id)
         report_path = artifact / "report.json"

@@ -362,3 +362,19 @@ def test_a_cancel_cut_off_by_a_restart_ends_cancelled(api, store, tmp_path, work
         time.sleep(0.2)
     assert ran == []
     assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "cancelled"
+
+
+def test_a_resumed_job_asks_for_the_model_it_asked_for(api, store, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    brief = tmp_path / "brief.md"
+    brief.write_text("do the thing", encoding="utf-8")
+    job_id = api.supervisor.create_job(
+        worktree=str(worktree), brief_path=str(brief), kind="backend_agentic",
+        lane=3, priority=3, privacy="dev", requested_by="test", requested_model="nvidia/z-ai/glm-5.3-flash",
+    )
+    store.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+    models: list = []
+    with TestClient(create_app(api, job_runner=lambda _a, request, _j: models.append(request.model),
+                               brief_dir=tmp_path / "briefs")):
+        assert wait_for(lambda: models)
+    assert models == ["nvidia/z-ai/glm-5.3-flash"]

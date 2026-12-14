@@ -268,7 +268,7 @@ def create_app(
         # A cancel that a restart cut off: its process died with the restart.
         curator.store.execute("UPDATE jobs SET state='cancelled' WHERE state='cancelling'")
         rows = curator.store.fetchall(
-            "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by FROM jobs"
+            "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by, requested_model FROM jobs"
             " WHERE state IN ('requested', 'running') ORDER BY created_at"
         )
         resumed = []
@@ -286,6 +286,7 @@ def create_app(
                 priority=int(row["priority"]),
                 privacy=row["privacy"],
                 requested_by=row["requested_by"],
+                model=row["requested_model"] or None,
             )
             curator.supervisor.emit(job_id, "RESUMED", {"job_id": job_id, "reason": "curator restarted"})
             with pending_lock:
@@ -407,6 +408,7 @@ def create_app(
             priority=run.priority,
             privacy=run.privacy,
             requested_by=run.requested_by,
+            requested_model=run.model,
         )
         with pending_lock:
             ahead = len(pending)
