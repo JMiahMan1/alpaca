@@ -784,7 +784,8 @@ class Supervisor:
             self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
             return {"status": "failed", "reason": reason}
 
-        remaining = self._demote_silent_routes(job_id, self.router.build_plan(selection))
+        requested = getattr(getattr(selection, "constraints", None), "requested_native_id", None)
+        remaining = self._demote_silent_routes(job_id, self.router.build_plan(selection), keep=requested)
         fallthroughs: list[dict[str, Any]] = []
         attempts = 0
         # Throttle rotation: a provider "not now" hands the session to the next
@@ -924,9 +925,15 @@ class Supervisor:
                 silent.add(str(native_id))
         return silent
 
-    def _demote_silent_routes(self, job_id: str, plan: list[PlanEntry]) -> list[PlanEntry]:
-        """The plan with recently silent routes moved last, order otherwise kept."""
-        silent = self._recently_silent()
+    def _demote_silent_routes(self, job_id: str, plan: list[PlanEntry], keep: str | None = None) -> list[PlanEntry]:
+        """The plan with recently silent routes moved last, order otherwise kept.
+
+        ``keep`` is the model the job asked for by name: that is a deliberate
+        choice and stays first. Demoting it put a job on the slowest route
+        instead (Dec 2026: a model silent once 19 hours earlier lost a job
+        that then sat 30 minutes on a slow one).
+        """
+        silent = self._recently_silent() - {keep}
         if not silent:
             return plan
         late = [entry for entry in plan if entry.native_id in silent]
