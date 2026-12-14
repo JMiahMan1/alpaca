@@ -31,7 +31,9 @@ from .harness import (
     message_fingerprint,
     message_parts,
     running_shell_tool_secs,
+    session_directory,
 )
+from .harness import session_id as raw_session_id
 from .probes import ProbeRunner, classify_output
 from .router import (
     THROTTLE_COOLDOWN_S,
@@ -710,6 +712,13 @@ class Supervisor:
         self._set_state(job_id, "running")
         self.emit(job_id, "JOB_STARTED", {"worktree": worktree, "base_sha": base_sha, "kind": job.get("kind")})
 
+        # A restart cut this job off mid-attempt: continue its newest session,
+        # which holds everything the worker read and planned. A fresh session
+        # re-read the whole codebase first (Dec 2026: 25 minutes, twice).
+        # Looked up before the pre-flight below interrupts it.
+        carry_session = self._resumable_session(job)
+        carry_why = "the curator restarted" if carry_session else ""
+
         # Ownership pre-flight: interrupt every active session in this worktree.
         stopped = interrupt_active_in_worktree(
             self.harness, worktree, now=self.clock(), log=self._log(job_id), store=self.store, job_id=job_id
@@ -729,7 +738,6 @@ class Supervisor:
         # Throttle rotation: a provider "not now" hands the session to the next
         # account group and defers the throttled group behind a cooldown.
         throttled_groups: set[str] = set()
-        carry_session = ""
         carry_fixup: list[str] | None = None
         while remaining:
             entry = remaining.pop(0)
@@ -751,9 +759,11 @@ class Supervisor:
             try:
                 while True:
                     outcome = self._supervise_attempt(
-                        job, entry, continue_session=carry_session, fixup_reasons=carry_fixup
+                        job, entry, continue_session=carry_session, fixup_reasons=carry_fixup,
+                        continue_why=carry_why,
                     )
                     carry_session = ""
+                    carry_why = ""
                     carry_fixup = None
                     attempts += entry.attempt_numbers
                     directive = self.router.directive(outcome, entry)
@@ -822,6 +832,7 @@ class Supervisor:
                         for item in skipped:
                             fallthroughs.append(group_spent_evidence(item, entry))
                         carry_session = str(outcome.terminal.evidence.get("session_id") or "")
+                        carry_why = "the previous model was throttled by its provider"
                         self.emit(
                             job_id,
                             "THROTTLE_ROTATE",
@@ -879,6 +890,7 @@ class Supervisor:
         *,
         continue_session: str = "",
         fixup_reasons: list[str] | None = None,
+        continue_why: str = "",
     ) -> AttemptOutcome:
         """Launch one attempt and watch it: stalls restart the same model fresh.
 
@@ -906,7 +918,8 @@ class Supervisor:
             continue_session = ""
             prompt = self._prompt(brief_path, resume=resume, continued=bool(carried), report_path=str(report_path),
                                   fixup_reasons=fixup_reasons, fixup_in_session=bool(carried),
-                                  loop_steer=loop_steer, nudge=nudge)
+                                  loop_steer=loop_steer, nudge=nudge, continued_why=continue_why)
+            continue_why = ""
             fixup_reasons = None
             loop_steer = ""
             nudge = ""
@@ -1205,6 +1218,7 @@ class Supervisor:
         *,
         resume: bool,
         continued: bool = False,
+        continued_why: str = "",
         report_path: str = "",
         fixup_reasons: list[str] | None = None,
         fixup_in_session: bool = False,
@@ -1224,7 +1238,7 @@ class Supervisor:
         if continued:
             return (
                 f"Continue carrying out the instructions in {brief_path} from where this session stopped:"
-                " the previous model was throttled by its provider. First run git status and"
+                f" {continued_why or 'the previous model was throttled by its provider'}. First run git status and"
                 " git log --oneline -5 in this worktree, keep what is right, do not redo finished steps,"
                 " and commit after each working step."
             ) + report
@@ -1526,6 +1540,24 @@ class Supervisor:
                     None,
                 ),
             )
+
+    def _resumable_session(self, job: dict[str, Any]) -> str:
+        """The newest session this job's attempts used, if it is still in the worktree."""
+        row = self.store.fetchone(
+            "SELECT session_id FROM attempts WHERE job_id=? AND session_id IS NOT NULL"
+            " ORDER BY started_at DESC LIMIT 1",
+            (job["id"],),
+        )
+        session = str(row["session_id"]) if row and row["session_id"] else ""
+        if not session:
+            return ""
+        try:
+            sessions = self.harness.list_sessions(cwd=job["worktree"])
+            alive = {raw_session_id(raw) for raw in sessions
+                     if session_directory(raw) == canonical(job["worktree"])}
+        except Exception:  # a session we cannot see is one we cannot continue
+            return ""
+        return session if session in alive else ""
 
     def _job_session_ids(self, job: dict[str, Any], extra: str = "") -> list[str]:
         """Session IDs this job's own attempts used, never counted as writers."""

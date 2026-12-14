@@ -1461,3 +1461,46 @@ def test_a_worker_streaming_past_the_grace_is_nudged(store, worktree, tmp_path, 
     monkeypatch.setattr("curator.supervisor.NUDGE_STREAMING_GRACE_S", 5 * 60)
     types = _planning_run(store, worktree, tmp_path, polls=25)
     assert types.count("NO_PROGRESS") == 1
+
+
+def test_a_job_resumed_after_a_restart_continues_its_own_session(store, worktree, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    harness = FakeHarness(worktree=worktree)
+    behaviors: list[Any] = []
+    launcher = scripted_launcher(behaviors)
+    supervisor = make_supervisor(store, harness, launcher, clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    # The run a restart cut off: one attempt whose session is still in the worktree.
+    store.execute(
+        "INSERT INTO attempts (id, job_id, attempt_number, session_id, started_at) VALUES (?,?,?,?,?)",
+        ("att_before", job_id, 1, "ses_before", "2026-12-14T15:00:00+00:00"),
+    )
+    harness.add_session("ses_before", worktree)
+    behaviors.append(finishing_worker(worktree, job_dir(tmp_path, job_id)))
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "awaiting_review"
+    first = launcher.calls[0]
+    assert first["state"].continue_session_id == "ses_before"
+    assert "the curator restarted" in first["prompt"]
+
+
+def test_a_resumed_job_whose_session_is_gone_starts_fresh(store, worktree, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    harness = FakeHarness(worktree=worktree)
+    behaviors: list[Any] = []
+    launcher = scripted_launcher(behaviors)
+    supervisor = make_supervisor(store, harness, launcher, clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    store.execute(
+        "INSERT INTO attempts (id, job_id, attempt_number, session_id, started_at) VALUES (?,?,?,?,?)",
+        ("att_before", job_id, 1, "ses_deleted", "2026-12-14T15:00:00+00:00"),
+    )
+    behaviors.append(finishing_worker(worktree, job_dir(tmp_path, job_id)))
+
+    supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert launcher.calls[0]["state"].continue_session_id == ""
