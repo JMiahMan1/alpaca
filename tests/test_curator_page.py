@@ -119,13 +119,14 @@ assert.deepEqual(rows[2], {model: 'no-reviews', jobs: 1, finished: 1, expected_m
     )
 
 
-def test_model_rows_leave_out_models_without_our_jobs():
+def test_model_rows_keep_models_that_finished_or_were_reviewed():
     run_node(
         """
 const track = {models: [
   {model: 'iceman', jobs: 3, finished: 3, points: 2},
   {model: 'never-used', jobs: 0, finished: 0, points: 5},
-  {model: 'reviewed-only', jobs: 0, finished: 0, points: 0},
+  {model: 'tried-never-finished', jobs: 4, finished: 0, points: -3},
+  {model: 'reviewed-only', jobs: 1, finished: 0, points: 0},
 ]};
 const jobs = [{model: 'opencode/reviewed-only-free', review: {decision: 'rejected'}}];
 assert.deepEqual(c.modelRows(track, jobs).map(r => r.model), ['iceman', 'reviewed-only']);

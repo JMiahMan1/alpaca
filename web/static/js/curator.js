@@ -51,7 +51,7 @@ function modelRows(trackRecord, jobs) {
     const models = (trackRecord && trackRecord.models) || [];
     return models.filter((row) => {
         const q = quality[String(row.model || '').toLowerCase()];
-        return (Number(row.jobs) || 0) > 0 || (q && (q.accepted + q.with_fixes + q.rejected) > 0);
+        return (Number(row.finished) || 0) > 0 || (q && (q.accepted + q.with_fixes + q.rejected) > 0);
     }).map((row) => {
         const key = String(row.model || '').toLowerCase();
         const q = quality[key] || { accepted: 0, with_fixes: 0, rejected: 0, unreviewed: 0 };
@@ -147,7 +147,7 @@ if (typeof document !== 'undefined') {
         function jobStateClass(state) {
             if (isActive(state)) return 'curator-throttled';
             if (state === 'failed') return 'curator-bad';
-            if (!state || state === 'unknown') return 'curator-unknown';
+            if (!state || state === 'unknown' || state === 'cancelled') return 'curator-unknown';
             return 'curator-ok';
         }
 
@@ -302,7 +302,7 @@ if (typeof document !== 'undefined') {
             }
             openJob = jobId;
             box.classList.remove('d-none');
-            const job = (lastPayload && lastPayload.jobs || []).find((item) => item.id === jobId) || {};
+            const job = ((lastPayload && lastPayload.jobs && lastPayload.jobs.jobs) || []).find((item) => item.id === jobId) || {};
             const previous = eventsHtml.get(jobId) || '<div class="curator-muted">Loading events...</div>';
             box.innerHTML = `${renderFixupReasons(job)}${renderReviewNote(job)}${renderLastCommit(job)}
                 <div class="curator-detail-block"><div class="curator-detail-label">Events</div>${previous}</div>`;
@@ -337,6 +337,11 @@ if (typeof document !== 'undefined') {
 
         function renderModels(trackRecord, jobs) {
             const rows = modelRows(trackRecord, jobs);
+            const shown = new Set(rows.map((row) => row.model));
+            const others = ((trackRecord && trackRecord.models) || []).filter((row) => !shown.has(row.model) && (Number(row.jobs) || 0) > 0);
+            const othersLine = others.length
+                ? `<div class="curator-muted" style="margin-top:0.5rem">${others.length} other model${others.length === 1 ? '' : 's'} tried on our jobs without finishing one.</div>`
+                : '';
             if (!rows.length) {
                 return `<div class="curator-card"><div class="curator-card-title">Models on our jobs</div><div class="curator-empty">No model track record yet.</div></div>`;
             }
@@ -353,7 +358,7 @@ if (typeof document !== 'undefined') {
             return `<div class="curator-card"><div class="curator-card-title">Models on our jobs (${rows.length})</div>
                 <div class="curator-table-wrap"><table class="curator-table curator-models-table">
                 <thead><tr><th>Model</th><th>Jobs</th><th>Finished</th><th>Minutes per finished job (expected)</th><th>Accepted</th><th>With fixes</th><th>Rejected</th><th>Ranking points</th></tr></thead>
-                <tbody>${body}</tbody></table></div></div>`;
+                <tbody>${body}</tbody></table></div>${othersLine}</div>`;
         }
 
         function renderAll(payload) {
@@ -511,7 +516,11 @@ if (typeof document !== 'undefined') {
             }
             const jobId = openJob;
             openJob = null;
-            await toggleJob(jobId);
+            try {
+                await toggleJob(jobId);
+            } catch (_err) {
+                openJob = null;
+            }
         }
 
         async function load(manual) {
