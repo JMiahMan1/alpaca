@@ -15,7 +15,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libxdamage1 libxext6 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 \
         libasound2t64 libxcb1 libxshmfence1 fonts-liberation fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir fastapi uvicorn httpx
+# pytest and ruff: workers and reviews run the test suites here; a rebuild
+# wiped hand-installed copies (Dec 2026).
+RUN pip install --no-cache-dir fastapi uvicorn httpx pytest ruff
 # Node for workers that build and test web code. It used to be unpacked by hand
 # into the container home, which a rebuild wipes; bake it in, and keep the old
 # path working for briefs that name it.

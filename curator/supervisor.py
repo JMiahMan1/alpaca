@@ -255,6 +255,15 @@ class StallWatchdog:
     def read_message(self, session_id: str, cwd: str) -> dict[str, Any] | None:
         return self.client.last_message(session_id, cwd=cwd)
 
+    def _live_activity(self, session_id: str) -> float | None:
+        reader = getattr(self.client, "last_activity", None)
+        if reader is None:
+            return None
+        try:
+            return reader(session_id)
+        except Exception:  # evidence only; never fail the watchdog
+            return None
+
     def _background_shells(self, session_id: str, cwd: str) -> list[dict[str, Any]]:
         reader = getattr(self.client, "running_background_shells", None)
         return reader(session_id, cwd=cwd) if reader else []
@@ -270,6 +279,14 @@ class StallWatchdog:
             self.last_fingerprint = fingerprint
             self.last_change = now
             self.checked = False
+            return WatchDecision.PROGRESS
+        live = self._live_activity(session_id)
+        if live is not None and live > self.last_change:
+            # Streaming output the stored message does not show yet (a long
+            # reasoning step is stored empty until it ends).
+            self.last_change = min(live, now)
+            self.checked = False
+            self.saw_output = True
             return WatchDecision.PROGRESS
         quiet = now - self.last_change
         if quiet < self.stall_secs:

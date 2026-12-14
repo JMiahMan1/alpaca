@@ -25,6 +25,7 @@ import re
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -157,12 +158,94 @@ class HarnessClient(Protocol):
     def sessions_in_worktree(self, worktree: str, *, cwd: str | None = None) -> list[dict[str, Any]]: ...
 
 
+#: Event types that carry the model's own output. A step starting is not
+#: output: a provider that never streams still starts steps.
+_OUTPUT_EVENT_SUFFIXES = (".delta", ".ended", ".called", ".success", ".failed", ".progress")
+
+
+def event_activity(event: dict[str, Any]) -> str | None:
+    """The session a streamed event shows output for, else None."""
+    kind = str(event.get("type") or "")
+    if not kind.startswith("session.") or not kind.endswith(_OUTPUT_EVENT_SUFFIXES):
+        return None
+    data = event.get("data")
+    if not isinstance(data, dict):
+        return None
+    sid = data.get("sessionID")
+    return str(sid) if sid else None
+
+
+class EventActivity:
+    """When each session last streamed output, from ``opencode api GET /api/event``.
+
+    OpenCode 2.x stores a reasoning part as empty text until the step ends,
+    so a model thinking for minutes looks idle to anything reading stored
+    messages. The watchdog interrupted such a worker mid-thought twice in a
+    row (Dec 2026). The event stream carries every reasoning delta live.
+    """
+
+    def __init__(self, binary: str, clock: Callable[[], float] = time.time) -> None:
+        self.binary = binary
+        self.clock = clock
+        self._seen: dict[str, float] = {}
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def feed_line(self, line: str) -> None:
+        if not line.startswith("data:"):
+            return
+        try:
+            event = json.loads(line[5:])
+        except ValueError:
+            return
+        if isinstance(event, dict):
+            sid = event_activity(event)
+            if sid:
+                with self._lock:
+                    self._seen[sid] = self.clock()
+
+    def last(self, session_id: str) -> float | None:
+        self._ensure_running()
+        with self._lock:
+            return self._seen.get(session_id)
+
+    def _ensure_running(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._read, name="opencode-events", daemon=True)
+        self._thread.start()
+
+    def _read(self) -> None:
+        try:
+            proc = subprocess.Popen(
+                [self.binary, "api", "GET", "/api/event"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, bufsize=1,
+            )
+        except OSError:
+            time.sleep(30)  # evidence only; the next read starts it again
+            return
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                self.feed_line(line.strip())
+        finally:
+            with contextlib.suppress(Exception):
+                proc.kill()
+            time.sleep(5)  # the stream ended: do not spin while the server restarts
+
+
 class OpenCodeClient:
     """OpenCode CLI transport, as used by the reference runner."""
 
     def __init__(self, runner: CommandRunner = subprocess_runner, binary: str = OPENCODE_BIN) -> None:
         self.runner = runner
         self.binary = binary
+        self.events = EventActivity(binary)
+
+    def last_activity(self, session_id: str) -> float | None:
+        """When the session last streamed output (reasoning, text or a tool), if seen."""
+        return self.events.last(session_id)
 
     # ------------------------------------------------------------------ api io
     def api_get(self, path: str, *, cwd: str) -> Any:

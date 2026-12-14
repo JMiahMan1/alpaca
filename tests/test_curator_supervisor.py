@@ -1352,3 +1352,54 @@ def test_an_attempt_watches_its_own_session_not_the_one_just_interrupted(store, 
 
     first = store.fetchone("SELECT session_id FROM attempts WHERE job_id=? ORDER BY started_at LIMIT 1", (job_id,))
     assert first["session_id"] == "ses_new"
+
+
+def _thinking_client(clock: Clock, streaming: dict[str, bool]) -> Any:
+    """A long reasoning step: OpenCode stores the part empty until the step
+    ends, while the event stream carries every delta (Dec 2026)."""
+
+    class Client:
+        def last_message(self, session_id: str, *, cwd: str) -> dict[str, Any] | None:
+            return {"id": "m_think", "parts": [{"type": "reasoning", "text": ""}]}
+
+        def last_activity(self, session_id: str) -> float | None:
+            return clock() if streaming["on"] else None
+
+    return Client()
+
+
+def test_a_model_still_streaming_reasoning_is_not_a_stall(worktree):
+    clock = Clock()
+    streaming = {"on": True}
+    watchdog = StallWatchdog(_thinking_client(clock, streaming), clock, stall_secs=300)
+    watchdog.evaluate("ses_1", worktree)
+    decisions = []
+    for _ in range(10):
+        clock.advance(120)
+        decisions.append(watchdog.evaluate("ses_1", worktree))
+    assert set(decisions) == {WatchDecision.PROGRESS}
+    assert watchdog.saw_output
+
+    # When the deltas stop, the usual check then stall follows.
+    streaming["on"] = False
+    clock.advance(400)
+    assert watchdog.evaluate("ses_1", worktree) is WatchDecision.CHECK
+    clock.advance(400)
+    assert watchdog.evaluate("ses_1", worktree) is WatchDecision.STALL
+
+
+def test_event_activity_counts_output_events_only():
+    from curator.harness import EventActivity, event_activity
+
+    assert event_activity({"type": "session.reasoning.delta", "data": {"sessionID": "ses_a"}}) == "ses_a"
+    assert event_activity({"type": "session.tool.success", "data": {"sessionID": "ses_a"}}) == "ses_a"
+    # A step starting is not output: a provider that never streams starts steps too.
+    assert event_activity({"type": "session.step.started", "data": {"sessionID": "ses_a"}}) is None
+    assert event_activity({"type": "shell.created", "data": {"sessionID": "ses_a"}}) is None
+
+    clock = Clock()
+    events = EventActivity("opencode", clock)
+    events.feed_line('data: {"type":"session.reasoning.delta","data":{"sessionID":"ses_b","delta":"x"}}')
+    events.feed_line(": heartbeat")
+    events.feed_line("data: not json")
+    assert events._seen == {"ses_b": clock()}
