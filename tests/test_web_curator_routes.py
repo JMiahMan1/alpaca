@@ -65,6 +65,8 @@ def test_unknown_paths_and_wrong_methods_are_refused(client):
         assert client.get("/api/curator/curate").status_code == 404
         assert client.post("/api/curator/jobs").status_code == 404
         assert client.get("/api/curator/jobs/../../etc").status_code == 404
+        assert client.post("/api/curator/jobs/../x/cancel").status_code == 404
+        assert client.post("/api/curator/jobs/abc/delete").status_code == 404
     get.assert_not_called()
     post.assert_not_called()
 
@@ -81,3 +83,40 @@ def test_an_unreachable_curator_is_a_502_and_status_passes_through(client):
         res = client.get("/api/curator/routes")
     assert res.status_code == 500
     assert "non-JSON" in res.get_json()["error"]
+
+
+def test_track_record_is_relayed(client, monkeypatch):
+    monkeypatch.setattr(web_app, "CURATOR_URL", "http://curator.test:11436")
+    monkeypatch.setattr(web_app, "CURATOR_TOKEN", "")
+    with patch("web.app.httpx.get", return_value=_Resp(body={"wins": 3, "losses": 1})) as get:
+        res = client.get("/api/curator/track-record")
+    assert res.status_code == 200
+    assert res.get_json() == {"wins": 3, "losses": 1}
+    assert get.call_args.args[0] == "http://curator.test:11436/api/track-record"
+
+
+def test_jobs_forwards_a_numeric_limit_and_ignores_anything_else(client, monkeypatch):
+    monkeypatch.setattr(web_app, "CURATOR_URL", "http://curator.test:11436")
+    with patch("web.app.httpx.get", return_value=_Resp()) as get:
+        client.get("/api/curator/jobs?limit=50")
+        assert get.call_args.kwargs["params"] == {"limit": "50"}
+        client.get("/api/curator/jobs?after=7&limit=50")
+        assert get.call_args.kwargs["params"] == {"after": "7", "limit": "50"}
+        client.get("/api/curator/jobs?limit=abc")
+        assert get.call_args.kwargs["params"] is None
+
+
+def test_job_cancel_and_review_are_relayed_with_their_body(client, monkeypatch):
+    monkeypatch.setattr(web_app, "CURATOR_URL", "http://curator.test:11436")
+    monkeypatch.setattr(web_app, "CURATOR_TOKEN", "")
+    with patch("web.app.httpx.post", return_value=_Resp(body={"cancelled": True})) as post:
+        res = client.post("/api/curator/jobs/job_42/cancel", json={"reason": "superseded"})
+    assert res.status_code == 200
+    assert res.get_json() == {"cancelled": True}
+    assert post.call_args.args[0] == "http://curator.test:11436/api/jobs/job_42/cancel"
+    assert post.call_args.kwargs["json"] == {"reason": "superseded"}
+    with patch("web.app.httpx.post", return_value=_Resp(body={"reviewed": True})) as post:
+        res = client.post("/api/curator/jobs/job_42/review", json={"verdict": "keep"})
+    assert res.status_code == 200
+    assert post.call_args.args[0] == "http://curator.test:11436/api/jobs/job_42/review"
+    assert post.call_args.kwargs["json"] == {"verdict": "keep"}

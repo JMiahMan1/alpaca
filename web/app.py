@@ -3982,8 +3982,10 @@ CURATOR_URL = os.environ.get("CURATOR_URL", "http://alpaca-curator:11436").rstri
 CURATOR_TOKEN = os.environ.get("CURATOR_TOKEN", "").strip()
 #: Curator paths the dashboard may call, by method. Anything else is a 404, so
 #: the web app never becomes an open relay to the curator.
-_CURATOR_GET = re.compile(r"^(health|routes|route-health|jobs|jobs/[A-Za-z0-9_-]+|jobs/[A-Za-z0-9_-]+/events)$")
-_CURATOR_POST = re.compile(r"^(curate|catalog/refresh)$")
+_CURATOR_GET = re.compile(
+    r"^(health|routes|route-health|track-record|jobs|jobs/[A-Za-z0-9_-]+|jobs/[A-Za-z0-9_-]+/events)$"
+)
+_CURATOR_POST = re.compile(r"^(curate|catalog/refresh|jobs/[A-Za-z0-9_-]+/cancel|jobs/[A-Za-z0-9_-]+/review)$")
 
 
 @app.route("/api/curator/<path:sub>", methods=["GET", "POST"])
@@ -3998,8 +4000,12 @@ def curator_proxy_api(sub: str):
     timeout = 120.0 if sub == "catalog/refresh" else 15.0
     try:
         if request.method == "GET":
-            params = {"after": request.args["after"]} if "after" in request.args else None
-            resp = httpx.get(target, headers=headers, params=params, timeout=timeout)
+            # Relay the paging args the Curator tab sends; a limit that is not
+            # digits only is ignored rather than forwarded.
+            params = {key: request.args[key] for key in ("after", "limit") if key in request.args}
+            if "limit" in params and not params["limit"].isdigit():
+                del params["limit"]
+            resp = httpx.get(target, headers=headers, params=params or None, timeout=timeout)
         else:
             resp = httpx.post(target, headers=headers, json=request.get_json(silent=True) or {}, timeout=timeout)
     except httpx.HTTPError as exc:
