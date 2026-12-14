@@ -42,7 +42,7 @@ DEFAULT_PRIORITY = 3
 # States that have not finished yet, and the events that mark the end of one.
 # NEEDS_HUMAN rides alongside DONE, FAILED and CANCELLED for forward
 # compatibility; the supervisor does not emit it yet.
-ACTIVE_JOB_STATES = frozenset({"requested", "queued", "running"})
+ACTIVE_JOB_STATES = frozenset({"requested", "queued", "running", "cancelling"})
 TERMINAL_EVENT_TYPES = ("DONE", "FAILED", "CANCELLED", "NEEDS_HUMAN")
 TITLE_MAX_CHARS = 120
 
@@ -289,10 +289,15 @@ class CuratorAPI:
                 )
             }
 
+        # Only the event types summarised here: a job's HEARTBEAT and SELECTION
+        # events run to thousands, and the page asks for up to 500 jobs.
+        wanted = ("VERIFY_FIXUP", "COMMIT", *TERMINAL_EVENT_TYPES)
+        type_marks = ", ".join("?" for _ in wanted)
         events = self.store.fetchall(
             "SELECT job_id, type, payload_json, created_at"
-            f" FROM job_events WHERE job_id IN ({marks}) ORDER BY job_id, sequence",
-            job_ids,
+            f" FROM job_events WHERE job_id IN ({marks}) AND type IN ({type_marks})"
+            " ORDER BY job_id, sequence",
+            [*job_ids, *wanted],
         )
         events_by_job: dict[str, list[dict[str, Any]]] = {}
         for event in events:
@@ -335,7 +340,7 @@ class CuratorAPI:
                 start = _parse_iso(started_at)
                 if ended_at is not None:
                     run_seconds = int((_parse_iso(ended_at) - start).total_seconds())
-                elif state == "running":
+                elif state in ("running", "cancelling"):
                     run_seconds = int((datetime.now(UTC) - start).total_seconds())
 
             fixups: list[str] = []
