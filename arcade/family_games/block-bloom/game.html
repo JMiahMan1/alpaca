@@ -35,7 +35,11 @@
     to { opacity: 0; transform: scale(0.6) translateY(6px); }
   }
   @media (max-width: 560px) { .bb-mode-name { display: none; } }
-  @media (max-width: 430px) { .bb-mode { display: none; } }
+  /* Narrow phones drop the mode icon, so the pill shows only while a streak runs. */
+  @media (max-width: 430px) {
+    .bb-mode { display: none; }
+    #fk-hud .fk-extra:not(:has(.bb-streak)) { display: none; }
+  }
   @media (max-width: 350px) {
     #fk-hud { gap: 5px; }
     #fk-hud [data-fk="score"] { padding: 6px 7px; }
@@ -55,14 +59,14 @@
   .bb-garden-head { display: flex; align-items: center; justify-content: space-between; margin: 0 2px 8px; }
   .bb-garden-head b { font-size: 18px; }
   .bb-garden-close { min-width: 44px; min-height: 44px; border: none; border-radius: 12px;
-    background: rgba(124, 92, 255, 0.12); color: var(--fk-ink, "#243b53"); font-size: 18px; font-weight: 900; }
+    background: rgba(124, 92, 255, 0.12); color: var(--fk-ink, #243b53); font-size: 18px; font-weight: 900; }
   .bb-garden-body { overflow-y: auto; touch-action: pan-y; -webkit-overflow-scrolling: touch;
     display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
   .bb-garden-sec { font-size: 12px; font-weight: 900; text-transform: uppercase; letter-spacing: 0.06em;
     opacity: 0.65; margin-top: 4px; }
   .bb-garden-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
     min-height: 48px; padding: 8px 12px; border: 1px solid rgba(124, 92, 255, 0.25); border-radius: 14px;
-    background: rgba(124, 92, 255, 0.06); color: var(--fk-ink, "#243b53"); font-size: 15px; font-weight: 700;
+    background: rgba(124, 92, 255, 0.06); color: var(--fk-ink, #243b53); font-size: 15px; font-weight: 700;
     text-align: left; }
   .bb-garden-row.bb-on { border-color: #43b05c; background: rgba(67, 176, 92, 0.14); }
   .bb-garden-row[disabled] { opacity: 0.62; }
@@ -930,15 +934,10 @@
     ctx.fillStyle = "rgba(255,255,255,0.35)";
     roundRect(ctx, x + s * 0.18, y + s * 0.14, s * 0.4, s * 0.12, s * 0.06);
     ctx.fill();
-    const style = currentFlower();
-    if (style.id === "daisy") {
-      // Daisy keeps the per-colour glyph marks, so colour-blind play is
-      // untouched by default.
-      ctx.fillStyle = "rgba(255,255,255,0.45)";
-      glyph(col.glyph, x + s / 2, y + s * 0.52, s * 0.3);
-    } else {
-      flowerShape(style.id, x + s / 2, y + s * 0.52, s * 0.3, "rgba(255,255,255,0.45)", "rgba(255,255,255,0.75)");
-    }
+    // Every flower style keeps the per-colour glyph marks, so colour-blind
+    // players can always tell the blocks apart; the style shows in the bloom.
+    ctx.fillStyle = "rgba(255,255,255,0.45)";
+    glyph(col.glyph, x + s / 2, y + s * 0.52, s * 0.3);
     ctx.globalAlpha = 1;
   }
 
@@ -961,8 +960,8 @@
     ctx.restore();
   }
 
-  // One flower drawing shared by the placed-block mark and the bloom, per
-  // the chosen flower style. petal and centre are fill/stroke colors.
+  // The bloom drawing of each flower style other than daisy. petal and
+  // centre are fill/stroke colors.
   function flowerShape(kind, x, y, s, petal, centre) {
     if (kind === "tulip") {
       // A tulip cup: two side petals leaning out around a tall middle one.
