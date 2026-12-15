@@ -11,6 +11,14 @@
     padding: var(--fk-safe-top) var(--fk-safe-right) var(--fk-safe-bottom) var(--fk-safe-left); }
   #fk-hud .fk-pill { white-space: nowrap; flex: 0 1 auto; min-width: 0; }
   .bb-line { margin-top: 6px; font-size: 13px; opacity: 0.8; }
+  #fk-hud [data-fk="best"] { display: none; }
+  #bb-best { position: absolute; pointer-events: none; display: inline-flex; align-items: baseline; gap: 4px;
+    padding: 2px 8px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, 0.22);
+    background: rgba(20, 12, 60, 0.46); color: #fff; font-size: 11px; font-weight: 800; line-height: 1.2;
+    white-space: nowrap; font-variant-numeric: tabular-nums; opacity: 0; visibility: hidden; transition: opacity 0.15s; }
+  #bb-best small { font-size: 9px; font-weight: 800; text-transform: uppercase; opacity: 0.75; }
+  #bb-best.bb-show { opacity: 1; visibility: visible; }
+  #bb-best.bb-gold, #bb-best.bb-gold small { color: #ffd166; border-color: rgba(255, 209, 102, 0.65); text-shadow: 0 0 8px rgba(255, 209, 102, 0.5); }
   #fk-hud .fk-extra { gap: 6px; align-items: center; }
   .bb-mode { display: inline-flex; align-items: center; white-space: nowrap; }
   .bb-streak { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
@@ -185,10 +193,25 @@
   let seedOverride = null; // tests: newClassic(seed) pins the deal stream
   const SAVE_KEY = (mode) => `fk:family-block-bloom:save:${mode}`;
   const DAILY_BEST = "fk:family-block-bloom:daily";
+  const CLASSIC_BEST = "fk:family-block-bloom:best:classic";
 
   function today() {
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+  // Best score for the current mode: today's best for the Daily Puzzle, the
+  // all-time classic best otherwise. null when there is none to chase yet.
+  function readModeBest(mode) {
+    try {
+      if (mode === "daily") {
+        const b = JSON.parse(localStorage.getItem(DAILY_BEST) || "null");
+        return b && b.day === today() && Number.isFinite(b.score) ? b.score : null;
+      }
+      const v = Number(localStorage.getItem(CLASSIC_BEST));
+      return Number.isFinite(v) && v > 0 ? v : null;
+    } catch (_) {
+      return null;
+    }
   }
   function seedOf(text) {
     let h = 2166136261;
@@ -312,11 +335,15 @@
       kit.toast(mode === "daily" ? `Today's Puzzle · ${g.day}` : "Grow a garden!", "#e9ffd9");
     }
     shownCombo = g.combo;
+    bestTarget = readModeBest(mode);
+    bestBeaten = false;
     updateHud();
     checkStuck();
   }
 
   let shownCombo = 0;
+  let bestTarget = null;
+  let bestBeaten = false;
   // The meter and the score share one multiplier so the HUD never lies.
   function comboMult(combo) {
     return 1 + 0.5 * (combo - 1);
@@ -336,6 +363,7 @@
       ? `<span class="bb-streak${grew ? " bb-pulse" : ""}">${multLabel(g.combo)}</span>`
       : "";
     kit.setExtra(`${mode}${streak}`);
+    renderBestChip();
   }
 
   /* ---------------- moves ---------------- */
@@ -409,6 +437,7 @@
       kit.haptic(8);
     }
     kit.addScore(gained);
+    checkNewBest();
     if (!g.tray.some(Boolean)) deal();
     updateHud();
     save();
@@ -445,6 +474,7 @@
     g.powers.bomb -= 1;
     g.tool = null;
     kit.addScore(cleared * 5);
+    checkNewBest();
     kit.sound.play("whoosh");
     kit.shake(7, 0.25);
     kit.haptic(25);
@@ -477,16 +507,27 @@
   function finish() {
     g.over = true;
     clearSave(g.mode);
-    if (g.mode === "daily") {
-      try {
+    try {
+      if (g.mode === "daily") {
         const prev = JSON.parse(localStorage.getItem(DAILY_BEST) || "null");
         if (!prev || prev.day !== g.day || prev.score < kit.score) localStorage.setItem(DAILY_BEST, JSON.stringify({ day: g.day, score: kit.score }));
-      } catch (_) {
-        /* storage blocked */
+      } else {
+        const prev = readModeBest("classic");
+        if (prev === null || kit.score > prev) localStorage.setItem(CLASSIC_BEST, String(kit.score));
       }
+    } catch (_) {
+      /* storage blocked */
     }
+    // The game-over card carries the best-score story (toasts are hidden
+    // behind the card overlay).
+    let reason = "No more room in the garden";
+    if (bestTarget !== null) {
+      if (kit.score > bestTarget) reason = `New best! You beat ${FK.fmt(bestTarget)}.`;
+      else if (bestTarget - kit.score <= bestTarget * 0.2) reason = `So close! ${FK.fmt(bestTarget - kit.score)} points from your best`;
+    }
+    updateHud();
     kit.gameOver({
-      reason: "No more room in the garden",
+      reason,
       emoji: "🌻",
       title: g.mode === "daily" ? "Today's Puzzle done" : "Garden full!",
       stats: [["Lines", g.lines], ["Best combo", g.bestCombo], ["Perfect gardens", g.blooms]],
@@ -510,6 +551,10 @@
 
   const safeEl = document.getElementById("bb-safe");
   const hudEl = document.getElementById("fk-hud");
+  const scorePillEl = hudEl ? hudEl.querySelector('[data-fk="score"]') : null;
+  const bestChipEl = document.createElement("span");
+  bestChipEl.id = "bb-best";
+  if (hudEl) hudEl.appendChild(bestChipEl);
   function insets() {
     const cs = safeEl ? getComputedStyle(safeEl) : null;
     return {
@@ -556,10 +601,44 @@
       const bw = Math.min(panelW, 260);
       L.buttons = [{ slot: true, x: px + (panelW - bw) / 2, y: by, w: bw, h: 48 }];
     }
+    positionBestChip();
   }
 
   function cellCentre(r, c) {
     return { x: L.bx + c * L.cell, y: L.by + r * L.cell };
+  }
+
+  // The best chip floats under the score pill, capped so it never sits on
+  // the board frame.
+  function positionBestChip() {
+    if (!hudEl || !scorePillEl) return;
+    const hb = hudEl.getBoundingClientRect();
+    const sb = scorePillEl.getBoundingClientRect();
+    let top = Math.round(sb.bottom - hb.top) + 2;
+    if (L.by > 0) top = Math.min(top, L.by - 29);
+    bestChipEl.style.left = `${Math.round(sb.left - hb.left)}px`;
+    bestChipEl.style.top = `${top}px`;
+  }
+  function renderBestChip() {
+    if (!g || g.over || bestTarget === null) {
+      bestChipEl.classList.remove("bb-show");
+      return;
+    }
+    bestChipEl.innerHTML = `<small>Best</small> ${FK.fmt(bestTarget)}`;
+    bestChipEl.classList.toggle("bb-gold", bestBeaten);
+    bestChipEl.classList.add("bb-show");
+    positionBestChip();
+  }
+  // Crossing your best is celebrated exactly once per game.
+  function checkNewBest() {
+    if (bestBeaten || bestTarget === null || !g || g.over) return;
+    if (kit.score <= bestTarget) return;
+    bestBeaten = true;
+    kit.toast("New best!", "#ffd166");
+    kit.sound.play("coin");
+    kit.fx.burst(W * 0.5, Math.min(130, H * 0.24), ["#ffd166", "#fff3a6", "#ff9f43", "#ffffff"], 26, { shape: "spark", speed: 260, size: 5, gravity: 300, life: 0.8 });
+    kit.haptic(22);
+    renderBestChip();
   }
 
   /* ---------------- input ---------------- */
