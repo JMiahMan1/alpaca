@@ -906,8 +906,15 @@
     ctx.fillStyle = "rgba(255,255,255,0.35)";
     roundRect(ctx, x + s * 0.18, y + s * 0.14, s * 0.4, s * 0.12, s * 0.06);
     ctx.fill();
-    ctx.fillStyle = "rgba(255,255,255,0.45)";
-    glyph(col.glyph, x + s / 2, y + s * 0.52, s * 0.3);
+    const style = currentFlower();
+    if (style.id === "daisy") {
+      // Daisy keeps the per-colour glyph marks, so colour-blind play is
+      // untouched by default.
+      ctx.fillStyle = "rgba(255,255,255,0.45)";
+      glyph(col.glyph, x + s / 2, y + s * 0.52, s * 0.3);
+    } else {
+      flowerShape(style.id, x + s / 2, y + s * 0.52, s * 0.3, "rgba(255,255,255,0.45)", "rgba(255,255,255,0.75)");
+    }
     ctx.globalAlpha = 1;
   }
 
@@ -927,6 +934,77 @@
     ctx.beginPath();
     ctx.arc(0, 0, s * 0.14, 0, TAU);
     ctx.fill();
+    ctx.restore();
+  }
+
+  // One flower drawing shared by the placed-block mark and the bloom, per
+  // the chosen flower style. petal and centre are fill/stroke colors.
+  function flowerShape(kind, x, y, s, petal, centre) {
+    if (kind === "tulip") {
+      // A tulip cup: two side petals leaning out around a tall middle one.
+      ctx.fillStyle = petal;
+      for (const [dx, rot] of [[-s * 0.2, -0.45], [s * 0.2, 0.45]]) {
+        ctx.beginPath();
+        ctx.ellipse(x + dx, y + s * 0.1, s * 0.18, s * 0.32, rot, 0, TAU);
+        ctx.fill();
+      }
+      ctx.beginPath();
+      ctx.ellipse(x, y - s * 0.06, s * 0.2, s * 0.4, 0, 0, TAU);
+      ctx.fill();
+    } else if (kind === "sunflower") {
+      // Twelve narrow rays around a seed head.
+      ctx.fillStyle = petal;
+      for (let i = 0; i < 12; i++) {
+        const a = (i / 12) * TAU;
+        ctx.beginPath();
+        ctx.ellipse(x + Math.cos(a) * s * 0.3, y + Math.sin(a) * s * 0.3, s * 0.24, s * 0.08, a, 0, TAU);
+        ctx.fill();
+      }
+      ctx.fillStyle = centre;
+      ctx.beginPath();
+      ctx.arc(x, y, s * 0.17, 0, TAU);
+      ctx.fill();
+    } else if (kind === "rose") {
+      // A rose seen from above: a small spiral of arcs.
+      ctx.strokeStyle = petal;
+      ctx.lineWidth = Math.max(1.2, s * 0.11);
+      ctx.lineCap = "round";
+      for (const [r, sweep] of [[s * 0.42, Math.PI * 1.6], [s * 0.26, Math.PI * 1.7], [s * 0.12, Math.PI * 1.8]]) {
+        ctx.beginPath();
+        ctx.arc(x, y, r, -0.4, -0.4 + sweep);
+        ctx.stroke();
+      }
+      ctx.lineCap = "butt";
+    } else {
+      // Lotus: eight pointed petals reaching outward.
+      ctx.fillStyle = petal;
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * TAU;
+        ctx.beginPath();
+        ctx.moveTo(x + Math.cos(a) * s * 0.52, y + Math.sin(a) * s * 0.52);
+        ctx.quadraticCurveTo(x + Math.cos(a + 0.55) * s * 0.16, y + Math.sin(a + 0.55) * s * 0.16, x, y);
+        ctx.quadraticCurveTo(x + Math.cos(a - 0.55) * s * 0.16, y + Math.sin(a - 0.55) * s * 0.16, x + Math.cos(a) * s * 0.52, y + Math.sin(a) * s * 0.52);
+        ctx.fill();
+      }
+      ctx.fillStyle = centre;
+      ctx.beginPath();
+      ctx.arc(x, y, s * 0.12, 0, TAU);
+      ctx.fill();
+    }
+  }
+
+  // How a cleared cell blooms, per the chosen flower style. Daisy keeps the
+  // classic spinning bloom exactly as it was.
+  function bloomCell(kind, x, y, s, colorIndex, k) {
+    const col = COLORS[colorIndex] || COLORS[0];
+    if (kind === "daisy") {
+      flower(x, y, s, colorIndex, k);
+      return;
+    }
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(k * 2);
+    flowerShape(kind, 0, 0, s, col.fill, "#fff3a6");
     ctx.restore();
   }
 
@@ -955,10 +1033,21 @@
     return lines.rows.length || lines.cols.length ? lines : null;
   }
 
+  // Board themes only recolor the board background and grid; block colors
+  // stay the same so the marks keep doing their colour-blind job. Meadow
+  // holds exactly the colors the board always had.
+  const THEME_COLORS = {
+    meadow: { frame: "#2f6b3e", cellA: "#3f7d4b", cellB: "#438453", lit: "#6fbf5a" },
+    dusk: { frame: "#3d3f66", cellA: "#4b4e7a", cellB: "#525586", lit: "#8f87d6" },
+    snowfall: { frame: "#5b7c93", cellA: "#7ba2ba", cellB: "#89aec6", lit: "#d3ecfb" },
+    golden: { frame: "#8a6b21", cellA: "#a3832c", cellB: "#af8e33", lit: "#ffd76b" },
+  };
+
   function drawBoard() {
     const s = L.cell;
     const size = s * N;
-    ctx.fillStyle = "#2f6b3e";
+    const th = THEME_COLORS[currentTheme().id] || THEME_COLORS.meadow;
+    ctx.fillStyle = th.frame;
     roundRect(ctx, L.bx - 8, L.by - 8, size + 16, size + 16, 18);
     ctx.fill();
     const lines = previewLines();
@@ -967,7 +1056,7 @@
         const x = L.bx + c * s;
         const y = L.by + r * s;
         const lit = lines && (lines.rows.includes(r) || lines.cols.includes(c));
-        ctx.fillStyle = lit ? "#6fbf5a" : (r + c) % 2 ? "#3f7d4b" : "#438453";
+        ctx.fillStyle = lit ? th.lit : (r + c) % 2 ? th.cellA : th.cellB;
         roundRect(ctx, x + 1.5, y + 1.5, s - 3, s - 3, s * 0.16);
         ctx.fill();
         const v = g.board[r * N + c];
@@ -1002,7 +1091,7 @@
         block(x - sz / 2, y - sz / 2, sz, p.color);
       } else {
         ctx.globalAlpha = 1 - (k - 0.35) / 0.65;
-        flower(x, y - k * s * 0.6, s * (0.6 + k * 0.6), p.color, k);
+        bloomCell(currentFlower().id, x, y - k * s * 0.6, s * (0.6 + k * 0.6), p.color, k);
         ctx.globalAlpha = 1;
       }
     }
