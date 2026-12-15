@@ -187,8 +187,8 @@
       lines: 0,
       blooms: 0,
       moves: 0,
-      powers: { rotate: 1, bomb: 1, shuffle: 1 },
-      tool: null, // "rotate" | "bomb" while choosing
+      powers: { bomb: 0, shuffle: 0 },
+      tool: null, // "bomb" while aiming
       over: false,
     };
   }
@@ -234,10 +234,11 @@
   function snapshot() {
     return JSON.stringify({ board: g.board, tray: g.tray, combo: g.combo, sinceClear: g.sinceClear, bestCombo: g.bestCombo, lines: g.lines, blooms: g.blooms, moves: g.moves, powers: g.powers, draws: g.draws, score: kit.score });
   }
-  // Old saves may still carry hold/undo fields; they are read and ignored.
+  // Old saves may still carry hold/undo fields and rotate charges; they are
+  // read and ignored.
   function restore(json) {
     const s = JSON.parse(json);
-    Object.assign(g, { board: s.board, tray: s.tray, combo: s.combo, sinceClear: s.sinceClear, bestCombo: s.bestCombo, lines: s.lines, blooms: s.blooms, moves: s.moves, powers: s.powers, draws: s.draws });
+    Object.assign(g, { board: s.board, tray: s.tray, combo: s.combo, sinceClear: s.sinceClear, bestCombo: s.bestCombo, lines: s.lines, blooms: s.blooms, moves: s.moves, powers: { bomb: s.powers.bomb || 0, shuffle: s.powers.shuffle || 0 }, draws: s.draws });
     kit.setScore(s.score, { quiet: true });
   }
 
@@ -328,8 +329,9 @@
       kit.sound.play("combo", Math.min(8, g.combo + lines - 1));
       kit.haptic(lines >= 2 ? 30 : 18);
       kit.shake(lines >= 2 ? 6 : 3, 0.2);
-      // Power-ups are earned by clearing 2+ lines in one placement.
-      if (lines >= 2) earnPower();
+      // Power-ups are a rare rescue: 3+ lines in one placement, or a combo
+      // run that reaches x4, earns one.
+      if (lines >= 3 || g.combo >= 4) earnPower();
       if (g.board.every((v) => !v)) {
         gained += 500;
         g.blooms += 1;
@@ -359,14 +361,13 @@
   }
 
   function earnPower() {
-    // Capped at 2 of each kind.
-    const kinds = ["rotate", "bomb", "shuffle"].filter((k) => g.powers[k] < 2);
-    if (!kinds.length) return;
-    const k = kinds[Math.floor(Math.random() * kinds.length)];
+    // At most one power-up held at a time; the kind is a surprise.
+    if (g.powers.bomb + g.powers.shuffle >= 1) return;
+    const k = Math.random() < 0.5 ? "bomb" : "shuffle";
     g.powers[k] += 1;
     kit.toast(`Power-up! ${POWER_LABEL[k]}`, "#7dffb0");
   }
-  const POWER_LABEL = { rotate: "🔄 Rotate", bomb: "🌸 Bloom bomb", shuffle: "🎲 New pieces" };
+  const POWER_LABEL = { bomb: "🌸 Bloom bomb", shuffle: "🎲 New pieces" };
 
   function useBomb(r, c) {
     let cleared = 0;
@@ -391,17 +392,6 @@
     checkStuck();
   }
 
-  function useRotate(slot) {
-    const piece = g.tray[slot];
-    if (!piece) return;
-    piece.cells = rotate(piece.cells);
-    g.powers.rotate -= 1;
-    g.tool = null;
-    kit.sound.play("pop", 1.3);
-    save();
-    checkStuck();
-  }
-
   function useShuffle() {
     g.powers.shuffle -= 1;
     deal();
@@ -410,22 +400,14 @@
     checkStuck();
   }
 
-  // When nothing fits: a power-up may still save the garden; otherwise it ends.
+  // Game over is when none of the three tray pieces fits and no power-up is
+  // held; a held power-up may still save the garden.
   let stuckTimer = 0;
   function checkStuck() {
-    const pieces = g.tray.filter(Boolean);
-    const canMove = pieces.some((p) => fitsAnywhere(g.board, p.cells));
+    const canMove = g.tray.some((p) => p && fitsAnywhere(g.board, p.cells));
     g.stuck = !canMove;
     if (canMove) return;
-    const rotations = g.powers.rotate > 0 && pieces.some((p) => {
-      let cells = p.cells;
-      for (let i = 0; i < 3; i++) {
-        cells = rotate(cells);
-        if (fitsAnywhere(g.board, cells)) return true;
-      }
-      return false;
-    });
-    if (rotations || g.powers.bomb > 0 || g.powers.shuffle > 0) {
+    if (g.powers.bomb + g.powers.shuffle > 0) {
       kit.toast("No room! Use a power-up below.", "#ffd166");
       return;
     }
@@ -497,8 +479,8 @@
       const sh = Math.min(sw, 116, H - bot - ty - 74);
       L.slots = [0, 1, 2].map((i) => ({ x: ins.l + pad + i * (sw + 8), y: ty, w: sw, h: sh }));
       const by = ty + sh + 10;
-      const bw = (availW - pad * 2 - 2 * 8) / 3;
-      L.buttons = ["rotate", "bomb", "shuffle"].map((k, i) => ({ k, x: ins.l + pad + i * (bw + 8), y: by, w: bw, h: Math.max(46, Math.min(56, H - bot - by - 10)) }));
+      const bw = (availW - pad * 2 - 8) / 2;
+      L.buttons = ["bomb", "shuffle"].map((k, i) => ({ k, x: ins.l + pad + i * (bw + 8), y: by, w: bw, h: Math.max(46, Math.min(56, H - bot - by - 10)) }));
     } else {
       const cell = Math.floor(Math.min((availH - 16) / N, (availW * 0.56) / N, 64));
       L.cell = Math.max(22, cell);
@@ -511,8 +493,8 @@
       const sh = Math.min(116, (L.cell * N - 66) / 2 - 4);
       L.slots = [0, 1, 2].map((i) => ({ x: px + i * (sw + 8), y: L.by, w: sw, h: sh }));
       const by = L.by + sh + 10;
-      const bw = (panelW - 2 * 8) / 3;
-      L.buttons = ["rotate", "bomb", "shuffle"].map((k, i) => ({ k, x: px + i * (bw + 8), y: by, w: bw, h: 48 }));
+      const bw = (panelW - 8) / 2;
+      L.buttons = ["bomb", "shuffle"].map((k, i) => ({ k, x: px + i * (bw + 8), y: by, w: bw, h: 48 }));
     }
   }
 
@@ -545,10 +527,6 @@
     for (let i = 0; i < 3; i++) {
       const piece = g.tray[i];
       if (!piece || !hit(L.slots[i], p)) continue;
-      if (g.tool === "rotate") {
-        useRotate(i);
-        return;
-      }
       const touch = !e || e.pointerType !== "mouse";
       drag = { slot: i, piece, x: p.x, y: p.y, lift: touch ? L.cell * 1.9 : L.cell * 0.4, target: null, t: 0 };
       kit.sound.play("tap");
@@ -624,12 +602,11 @@
 
   function pressButton(k) {
     if (g.powers[k] <= 0) {
-      kit.toast(k === "rotate" ? "Earn rotations with combos!" : k === "bomb" ? "Earn bloom bombs with combos!" : "Earn new pieces with combos!", "#ffd166");
+      kit.toast(k === "bomb" ? "Earn bloom bombs with big clears!" : "Earn new pieces with big clears!", "#ffd166");
       return;
     }
     if (k === "shuffle") return useShuffle();
     g.tool = g.tool === k ? null : k;
-    if (g.tool === "rotate") kit.toast("Tap a piece to turn it", "#e9ffd9");
     if (g.tool === "bomb") kit.toast("Tap the garden to bloom a 3×3 patch", "#e9ffd9");
     kit.sound.play("tap");
   }
@@ -801,18 +778,12 @@
       const px = sl.x + (sl.w - cols * s) / 2;
       const py = sl.y + (sl.h - rows * s) / 2;
       drawPiece(piece, px, py, s, fitsNow ? 1 : 0.35);
-      if (g.tool === "rotate") {
-        ctx.strokeStyle = "#ffe066";
-        ctx.lineWidth = 3;
-        roundRect(ctx, sl.x + 2, sl.y + 2, sl.w - 4, sl.h - 4, 14);
-        ctx.stroke();
-      }
     }
   }
 
   function drawButtons() {
-    const labels = { rotate: "🔄", bomb: "🌸", shuffle: "🎲" };
-    const names = { rotate: "Rotate", bomb: "Bomb", shuffle: "New" };
+    const labels = { bomb: "🌸", shuffle: "🎲" };
+    const names = { bomb: "Bomb", shuffle: "New" };
     for (const b of L.buttons) {
       const count = g.powers[b.k];
       const active = g.tool === b.k;
@@ -863,7 +834,7 @@
   function demoGarden() {
     if (demo) return demo;
     const r = rng(42);
-    demo = { board: new Array(N * N).fill(0), tray: [], powers: { rotate: 1, bomb: 1, shuffle: 1 }, tool: null };
+    demo = { board: new Array(N * N).fill(0), tray: [], powers: { bomb: 0, shuffle: 0 }, tool: null };
     for (let i = 0; i < N * N; i++) if (r() < 0.38) demo.board[i] = 1 + Math.floor(r() * COLORS.length);
     demo.tray = [0, 1, 2].map(() => randomPiece(r));
     return demo;
