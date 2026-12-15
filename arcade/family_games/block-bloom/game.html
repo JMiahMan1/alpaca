@@ -11,6 +11,31 @@
     padding: var(--fk-safe-top) var(--fk-safe-right) var(--fk-safe-bottom) var(--fk-safe-left); }
   #fk-hud .fk-pill { white-space: nowrap; flex: 0 1 auto; min-width: 0; }
   .bb-line { margin-top: 6px; font-size: 13px; opacity: 0.8; }
+  #fk-hud .fk-extra { gap: 6px; align-items: center; }
+  .bb-mode { display: inline-flex; align-items: center; white-space: nowrap; }
+  .bb-streak { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+    border: 1px solid rgba(255, 224, 102, 0.55); background: rgba(255, 224, 102, 0.14);
+    color: #ffe066; font-size: 14px; font-weight: 900; line-height: 1.25; font-variant-numeric: tabular-nums; }
+  .bb-pulse { animation: bb-pulse 0.3s ease-out; }
+  @keyframes bb-pulse {
+    0% { transform: scale(1); }
+    45% { transform: scale(1.45); }
+    100% { transform: scale(1.25); }
+  }
+  .bb-drain { animation: bb-drain 0.42s ease-in forwards; }
+  @keyframes bb-drain {
+    to { opacity: 0; transform: scale(0.6) translateY(6px); }
+  }
+  @media (max-width: 560px) { .bb-mode-name { display: none; } }
+  @media (max-width: 430px) { .bb-mode { display: none; } }
+  @media (max-width: 350px) {
+    #fk-hud { gap: 5px; }
+    #fk-hud [data-fk="score"] { padding: 6px 7px; }
+    .bb-streak { font-size: 12px; padding: 2px 6px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .bb-streak.bb-pulse, .bb-streak.bb-drain { animation: none; }
+  }
 </style>
 </head>
 <body>
@@ -286,14 +311,31 @@
       deal();
       kit.toast(mode === "daily" ? `Today's Puzzle · ${g.day}` : "Grow a garden!", "#e9ffd9");
     }
+    shownCombo = g.combo;
     updateHud();
     checkStuck();
   }
 
+  let shownCombo = 0;
+  // The meter and the score share one multiplier so the HUD never lies.
+  function comboMult(combo) {
+    return 1 + 0.5 * (combo - 1);
+  }
+  function multLabel(combo) {
+    const m = comboMult(combo);
+    return `×${Number.isInteger(m) ? m : m.toFixed(1)}`;
+  }
   function updateHud() {
     if (!g) return;
-    const combo = g.combo > 1 ? ` · 🔥${g.combo}` : "";
-    kit.setExtra(`<span>${g.mode === "daily" ? "📅 Daily" : "🌼"}${combo}</span>`);
+    const grew = g.combo > shownCombo;
+    shownCombo = g.combo;
+    const mode = g.mode === "daily"
+      ? `<span class="bb-mode">📅 <span class="bb-mode-name">Daily</span></span>`
+      : `<span class="bb-mode">🌼</span>`;
+    const streak = g.combo > 1
+      ? `<span class="bb-streak${grew ? " bb-pulse" : ""}">${multLabel(g.combo)}</span>`
+      : "";
+    kit.setExtra(`${mode}${streak}`);
   }
 
   /* ---------------- moves ---------------- */
@@ -320,7 +362,7 @@
       g.bestCombo = Math.max(g.bestCombo, g.combo);
       g.lines += lines;
       const base = lines * 80 * (1 + 0.5 * (lines - 1));
-      const mult = 1 + 0.5 * (g.combo - 1);
+      const mult = comboMult(g.combo);
       const pts = Math.round(base * mult);
       gained += pts;
       const centre = cellCentre(r + 1, c + 1);
@@ -351,7 +393,17 @@
       g.sinceClear += 1;
       // A combo survives two quiet turns; the third ends it.
       if (g.sinceClear >= 3 && g.combo) {
+        const lost = g.combo;
         g.combo = 0;
+        if (lost >= 2) {
+          kit.toast("Streak lost", "#ffb3b3");
+          kit.sound.tone(392, 0.2, { type: "triangle", slide: 262, vol: 0.16 });
+          const chip = document.querySelector('#fk-hud [data-fk="extra"] .bb-streak');
+          if (chip) {
+            chip.classList.add("bb-drain");
+            setTimeout(() => updateHud(), 500);
+          }
+        }
       }
       kit.sound.play("tap");
       kit.haptic(8);
