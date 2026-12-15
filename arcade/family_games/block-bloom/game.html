@@ -479,8 +479,8 @@
       const sh = Math.min(sw, 116, H - bot - ty - 74);
       L.slots = [0, 1, 2].map((i) => ({ x: ins.l + pad + i * (sw + 8), y: ty, w: sw, h: sh }));
       const by = ty + sh + 10;
-      const bw = (availW - pad * 2 - 8) / 2;
-      L.buttons = ["bomb", "shuffle"].map((k, i) => ({ k, x: ins.l + pad + i * (bw + 8), y: by, w: bw, h: Math.max(46, Math.min(56, H - bot - by - 10)) }));
+      const bw = Math.min(availW - pad * 2, 260);
+      L.buttons = [{ slot: true, x: ins.l + (availW - bw) / 2, y: by, w: bw, h: Math.max(46, Math.min(56, H - bot - by - 10)) }];
     } else {
       const cell = Math.floor(Math.min((availH - 16) / N, (availW * 0.56) / N, 64));
       L.cell = Math.max(22, cell);
@@ -493,8 +493,8 @@
       const sh = Math.min(116, (L.cell * N - 66) / 2 - 4);
       L.slots = [0, 1, 2].map((i) => ({ x: px + i * (sw + 8), y: L.by, w: sw, h: sh }));
       const by = L.by + sh + 10;
-      const bw = (panelW - 8) / 2;
-      L.buttons = ["bomb", "shuffle"].map((k, i) => ({ k, x: px + i * (bw + 8), y: by, w: bw, h: 48 }));
+      const bw = Math.min(panelW, 260);
+      L.buttons = [{ slot: true, x: px + (panelW - bw) / 2, y: by, w: bw, h: 48 }];
     }
   }
 
@@ -515,7 +515,7 @@
     pressed = null;
     for (const b of L.buttons) {
       if (hit(b, p)) {
-        pressed = b.k;
+        pressed = "power";
         return;
       }
     }
@@ -581,10 +581,9 @@
   function onUp(p) {
     if (!g) return;
     if (pressed) {
-      const b = L.buttons.find((x) => x.k === pressed);
-      const k = pressed;
+      const b = L.buttons[0];
       pressed = null;
-      if (b && hit(b, p)) pressButton(k);
+      if (b && hit(b, p)) pressPower();
       return;
     }
     if (g.tool === "bomb" && bombAim) {
@@ -600,13 +599,14 @@
     else kit.sound.play("bad");
   }
 
-  function pressButton(k) {
-    if (g.powers[k] <= 0) {
-      kit.toast(k === "bomb" ? "Earn bloom bombs with big clears!" : "Earn new pieces with big clears!", "#ffd166");
+  function pressPower() {
+    const k = heldPower();
+    if (!k) {
+      kit.toast("Earn a rare rescue with a big clear!", "#ffd166");
       return;
     }
     if (k === "shuffle") return useShuffle();
-    g.tool = g.tool === k ? null : k;
+    g.tool = g.tool === "bomb" ? null : "bomb";
     if (g.tool === "bomb") kit.toast("Tap the garden to bloom a 3×3 patch", "#e9ffd9");
     kit.sound.play("tap");
   }
@@ -781,41 +781,35 @@
     }
   }
 
+  function heldPower() {
+    if (g.powers.bomb > 0) return "bomb";
+    if (g.powers.shuffle > 0) return "shuffle";
+    return null;
+  }
+
   function drawButtons() {
-    const labels = { bomb: "🌸", shuffle: "🎲" };
-    const names = { bomb: "Bomb", shuffle: "New" };
-    for (const b of L.buttons) {
-      const count = g.powers[b.k];
-      const active = g.tool === b.k;
-      ctx.fillStyle = active ? "#ffe066" : count ? "rgba(255,255,255,0.8)" : "rgba(255,255,255,0.4)";
-      roundRect(ctx, b.x, b.y, b.w, b.h, 14);
-      ctx.fill();
-      if (g.stuck && count) {
-        ctx.strokeStyle = `rgba(255,140,60,${0.5 + 0.5 * Math.sin(clock * 6)})`;
-        ctx.lineWidth = 3;
-        roundRect(ctx, b.x + 1, b.y + 1, b.w - 2, b.h - 2, 13);
-        ctx.stroke();
-      }
-      ctx.globalAlpha = count ? 1 : 0.45;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillStyle = "#24402c";
-      const narrow = b.w < 82;
-      ctx.font = `700 ${narrow ? 18 : 17}px system-ui, sans-serif`;
-      ctx.fillText(narrow ? labels[b.k] : `${labels[b.k]} ${names[b.k]}`, b.x + b.w / 2, b.y + b.h / 2 - (narrow ? 6 : 0));
-      ctx.font = "800 11px system-ui, sans-serif";
-      if (narrow) ctx.fillText(`${names[b.k]} ×${count}`, b.x + b.w / 2, b.y + b.h / 2 + 13);
-      else {
-        ctx.fillStyle = "#43b05c";
-        ctx.beginPath();
-        ctx.arc(b.x + b.w - 12, b.y + 12, 9, 0, TAU);
-        ctx.fill();
-        ctx.fillStyle = "#fff";
-        ctx.fillText(String(count), b.x + b.w - 12, b.y + 12.5);
-      }
-      ctx.globalAlpha = 1;
-      ctx.textBaseline = "alphabetic";
+    const labels = { bomb: "🌸 Bloom bomb", shuffle: "🎲 New pieces" };
+    const b = L.buttons[0];
+    if (!b) return;
+    const k = heldPower();
+    const active = k && g.tool === k;
+    ctx.fillStyle = active ? "#ffe066" : k ? "rgba(255,255,255,0.8)" : "rgba(255,255,255,0.28)";
+    roundRect(ctx, b.x, b.y, b.w, b.h, 14);
+    ctx.fill();
+    if (g.stuck && k) {
+      ctx.strokeStyle = `rgba(255,140,60,${0.5 + 0.5 * Math.sin(clock * 6)})`;
+      ctx.lineWidth = 3;
+      roundRect(ctx, b.x + 1, b.y + 1, b.w - 2, b.h - 2, 13);
+      ctx.stroke();
     }
+    ctx.globalAlpha = k ? 1 : 0.5;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "#24402c";
+    ctx.font = "700 17px system-ui, sans-serif";
+    ctx.fillText(k ? labels[k] : "No power-up", b.x + b.w / 2, b.y + b.h / 2);
+    ctx.globalAlpha = 1;
+    ctx.textBaseline = "alphabetic";
   }
 
   function drawDrag() {
