@@ -235,10 +235,13 @@
     return JSON.stringify({ board: g.board, tray: g.tray, combo: g.combo, sinceClear: g.sinceClear, bestCombo: g.bestCombo, lines: g.lines, blooms: g.blooms, moves: g.moves, powers: g.powers, draws: g.draws, score: kit.score });
   }
   // Old saves may still carry hold/undo fields and rotate charges; they are
-  // read and ignored.
+  // read and ignored. They could also hold several power-ups, so a restore
+  // keeps at most one, the same cap a game earns under.
   function restore(json) {
     const s = JSON.parse(json);
-    Object.assign(g, { board: s.board, tray: s.tray, combo: s.combo, sinceClear: s.sinceClear, bestCombo: s.bestCombo, lines: s.lines, blooms: s.blooms, moves: s.moves, powers: { bomb: s.powers.bomb || 0, shuffle: s.powers.shuffle || 0 }, draws: s.draws });
+    const held = s.powers || {};
+    const powers = held.bomb > 0 ? { bomb: 1, shuffle: 0 } : held.shuffle > 0 ? { bomb: 0, shuffle: 1 } : { bomb: 0, shuffle: 0 };
+    Object.assign(g, { board: s.board, tray: s.tray, combo: s.combo, sinceClear: s.sinceClear, bestCombo: s.bestCombo, lines: s.lines, blooms: s.blooms, moves: s.moves, powers, draws: s.draws });
     kit.setScore(s.score, { quiet: true });
   }
 
