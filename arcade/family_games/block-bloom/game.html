@@ -324,21 +324,26 @@
       const pts = Math.round(base * mult);
       gained += pts;
       const centre = cellCentre(r + 1, c + 1);
-      kit.fx.ring(centre.x, centre.y, lines >= 2 ? "#ffe066" : "#7dffb0", L.cell * (lines >= 2 ? 2.8 : 2.1), { width: lines >= 2 ? 5 : 3.5, life: 0.45 });
-      kit.fx.burst(centre.x, centre.y, ["#ffe066", "#7dffb0", "#ff7fb5", "#ffffff"], lines >= 2 ? 18 : 10, { shape: "spark", speed: 220, size: 4.5, gravity: 240, life: 0.65 });
+      // The party scales with the clear and the combo: heat drives the ring,
+      // the burst count and speed, and the soft screen flash on big clears.
+      const heat = lines + (g.combo - 1) * 0.5;
+      kit.fx.ring(centre.x, centre.y, lines >= 2 ? "#ffe066" : "#7dffb0", L.cell * (2.1 + 0.5 * heat), { width: lines >= 2 ? 5 : 3.5, life: 0.45 });
+      kit.fx.burst(centre.x, centre.y, ["#ffe066", "#7dffb0", "#ff7fb5", "#ffffff"], Math.min(34, Math.round(10 + 5 * heat)), { shape: "spark", speed: 220 + 25 * heat, size: 4.5, gravity: 240, life: 0.65 });
       kit.fx.text(centre.x, centre.y - 10, `+${pts}`, { color: "#fff", size: 26 });
-      if (g.combo > 1) kit.toast(`Combo ×${g.combo}!`, "#ffe066");
-      else if (lines >= 2) kit.toast(lines >= 3 ? "Wonderful!" : "Double bloom!", "#ffe066");
-      kit.sound.play("combo", Math.min(8, g.combo + lines - 1));
+      if (lines >= 2) kit.toast(lines >= 4 ? "Unbelievable!" : lines === 3 ? "Amazing!" : "Great!", "#ffe066");
+      // The combo sound climbs one step per combo link.
+      kit.sound.play("combo", Math.min(8, g.combo));
       kit.haptic(lines >= 2 ? 30 : 18);
-      kit.shake(lines >= 2 ? 6 : 3, 0.2);
+      kit.shake(lines >= 3 ? 8 : lines >= 2 ? 6 : 3, 0.2);
+      if (lines >= 3 && !FK.reducedMotion) flash = Math.min(0.5, 0.28 + 0.05 * lines);
       // Power-ups are a rare rescue: 3+ lines in one placement, or a combo
       // run that reaches x4, earns one.
       if (lines >= 3 || g.combo >= 4) earnPower();
       if (g.board.every((v) => !v)) {
         gained += 500;
         g.blooms += 1;
-        kit.toast("Perfect garden! +500", "#7dffb0");
+        kit.toast("Unbelievable!", "#7dffb0");
+        kit.fx.text(cellCentre(N / 2, N / 2).x, cellCentre(N / 2, N / 2).y, "+500", { size: 32, color: "#7dffb0" });
         kit.sound.play("win");
         for (let i = 0; i < 6; i++) blooms.push({ x: rand01() * W, y: rand01() * H * 0.6, t: -i * 0.08 });
       }
@@ -619,6 +624,7 @@
   const landed = [];
   const blooms = [];
   let clock = 0;
+  let flash = 0;
 
   function glyph(kind, x, y, s) {
     ctx.beginPath();
@@ -879,6 +885,11 @@
     }
     kit.fx.draw(ctx);
     ctx.restore();
+    if (flash > 0) {
+      ctx.fillStyle = "rgba(255, 250, 228, " + flash.toFixed(3) + ")";
+      ctx.fillRect(0, 0, W, H);
+      flash = Math.max(0, flash - dt * 2.6);
+    }
     g = real;
   }
 
