@@ -208,7 +208,10 @@
         return b && b.day === today() && Number.isFinite(b.score) ? b.score : null;
       }
       const v = Number(localStorage.getItem(CLASSIC_BEST));
-      return Number.isFinite(v) && v > 0 ? v : null;
+      if (Number.isFinite(v) && v > 0) return v;
+      // Players from before this key keep the best the kit already stored.
+      const k = kit.best;
+      return k !== null && k > 0 ? k : null;
     } catch (_) {
       return null;
     }
@@ -335,6 +338,7 @@
       kit.toast(mode === "daily" ? `Today's Puzzle · ${g.day}` : "Grow a garden!", "#e9ffd9");
     }
     shownCombo = g.combo;
+    drainLabel = null;
     bestTarget = readModeBest(mode);
     bestBeaten = bestTarget !== null && kit.score > bestTarget;
     updateHud();
@@ -342,6 +346,7 @@
   }
 
   let shownCombo = 0;
+  let drainLabel = null; // a lost streak's label, shown while it drains
   let bestTarget = null;
   let bestBeaten = false;
   // The meter and the score share one multiplier so the HUD never lies.
@@ -361,7 +366,9 @@
       : `<span class="bb-mode">🌼</span>`;
     const streak = g.combo > 1
       ? `<span class="bb-streak${grew ? " bb-pulse" : ""}">${multLabel(g.combo)}</span>`
-      : "";
+      : drainLabel
+        ? `<span class="bb-streak bb-drain">${drainLabel}</span>`
+        : "";
     kit.setExtra(`${mode}${streak}`);
     renderBestChip();
   }
@@ -426,11 +433,13 @@
         if (lost >= 2) {
           kit.toast("Streak lost", "#ffb3b3");
           kit.sound.tone(392, 0.2, { type: "triangle", slide: 262, vol: 0.16 });
-          const chip = document.querySelector('#fk-hud [data-fk="extra"] .bb-streak');
-          if (chip) {
-            chip.classList.add("bb-drain");
-            setTimeout(() => updateHud(), 500);
-          }
+          // The HUD is redrawn right after this move, so the draining chip
+          // is drawn from drainLabel rather than by changing the old chip.
+          drainLabel = multLabel(lost);
+          setTimeout(() => {
+            drainLabel = null;
+            updateHud();
+          }, 500);
         }
       }
       kit.sound.play("tap");
