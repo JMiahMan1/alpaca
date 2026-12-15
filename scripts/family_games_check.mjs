@@ -85,6 +85,7 @@ for (const key of wanted) {
 
   // Tap Play like a finger would.
   const go = await frame.$("[data-fk=go]");
+  await go.scrollIntoViewIfNeeded();
   const box = await go.boundingBox();
   await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
   await page.waitForTimeout(300);

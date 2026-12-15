@@ -63,7 +63,7 @@ await page.waitForFunction(() => window.__bloom && window.__familyKit, null, { t
 await page.waitForTimeout(300);
 
 // One seeded game, played to the end or to the placement cap. Runs wholly
-// inside the page: the bot only reads __bloom state and calls place/hold.
+// inside the page: the bot only reads __bloom state and calls place.
 async function playOne(seed) {
   return page.evaluate(({ seed, cap }) => {
     localStorage.clear();
