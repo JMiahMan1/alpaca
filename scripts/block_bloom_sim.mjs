@@ -4,17 +4,18 @@
  * seeded classic games in headless chromium with a simple greedy bot driven
  * through window.__bloom. The bot places the piece and position that clears
  * the most lines, preferring placements that leave the rest of the deal
- * completable (checked with the game's own placeableAll), else the first fit;
- * the hold slot joins the search and a lone stuck piece can be parked on an
- * empty hold to draw a fresh deal. It never uses power-ups or undo.
+ * completable (checked with the game's own placeableAll), else the first fit.
+ * There is no hold slot any more, and the bot never uses power-ups.
  *
  *   PLAYWRIGHT_MODULE=/path/to/node_modules/playwright \
  *     node scripts/block_bloom_sim.mjs [--games 30] [--cap 400] [--seed 1] [--out dir]
  *
  * Prints one JSON object: { games, ended, over, stuck, unfinished,
  * min_moves, median_moves, max_moves, median_score, all_median_moves,
- * all_max_moves }. Moves and score stats cover the games that ended; the
- * all_ stats cover every game, with the cap standing in for unfinished ones.
+ * all_max_moves, within_6, share_within_6 }. Moves and score stats cover the
+ * games that ended; the all_ stats cover every game, with the cap standing
+ * in for unfinished ones. within_6 counts the games that ended within 6
+ * placements and share_within_6 is that over all games.
  */
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
@@ -110,7 +111,6 @@ async function playOne(seed) {
       }
     }
     const isOver = () => (B.over !== undefined ? !!B.over : !!(B.state && B.state.over));
-    const canHold = typeof B.hold === "function";
     let placements = 0;
     let end = null; // "over" | "stuck"
     while (placements < cap) {
@@ -120,14 +120,13 @@ async function playOne(seed) {
       }
       const g = B.state;
       // Greedy with a feasibility filter: among every fitting placement of
-      // the tray and hold pieces, prefer the one that clears the most lines
-      // and still leaves the rest of the deal completable; else the first
-      // fit. On guaranteed deals this plays them through to the end.
-      const held = g.hold;
+      // the three tray pieces, prefer the one that clears the most lines and
+      // still leaves the rest of the deal completable; else the first fit.
+      // On the guaranteed opening deal this plays it through to the end.
       let bestFit = null;
       let bestAny = null;
-      for (let slot = 0; slot < 4; slot++) {
-        const p = slot === 3 ? held : g.tray[slot];
+      for (let slot = 0; slot < 3; slot++) {
+        const p = g.tray[slot];
         if (!p) continue;
         for (let r = 0; r < N; r++) {
           for (let c = 0; c < N; c++) {
@@ -135,7 +134,6 @@ async function playOne(seed) {
             const sim = placeSim(g.board, p.cells, r, c);
             const rest = [];
             for (let s = 0; s < 3; s++) if (s !== slot && g.tray[s]) rest.push(g.tray[s]);
-            if (slot !== 3 && held) rest.push(held);
             const completable = rest.length === 0 || B.placeableAll(sim.board, rest);
             const cand = { slot, r, c, lines: sim.lines };
             if (!bestAny || cand.lines > bestAny.lines) bestAny = cand;
@@ -152,20 +150,12 @@ async function playOne(seed) {
         placements += 1;
         continue;
       }
-      // Nothing fits anywhere. Hold ladder: park a lone stuck piece on an
-      // empty hold, which draws a fresh deal; otherwise the bot is out of
-      // moves.
-      const h = g.hold;
-      const remaining = g.tray.filter(Boolean);
-      if (canHold && !h && remaining.length === 1) {
-        B.hold(g.tray.findIndex((q) => q));
-        continue;
-      }
-      // No move the bot can make. With no power-ups and no undo left the game
-      // finishes itself through checkStuck(); otherwise it sits waiting for a
-      // rescue the bot will not use.
+      // Nothing fits anywhere, and the bot never uses power-ups. If one is
+      // held the game sits waiting for a rescue the bot will not make, so
+      // the powerless bot's run ends here; otherwise checkStuck() finishes
+      // the garden on its own.
       const now = B.state;
-      const rescued = now.powers.rotate > 0 || now.powers.bomb > 0 || now.powers.shuffle > 0 || !!(now.undo && !now.undoUsed);
+      const rescued = now.powers.bomb > 0 || now.powers.shuffle > 0;
       end = rescued ? "stuck" : "over";
       break;
     }
@@ -203,6 +193,7 @@ const moves = ended.map((r) => r.placements).sort((a, b) => a - b);
 const scores = ended.map((r) => r.score).sort((a, b) => a - b);
 const allMoves = results.map((r) => r.placements).sort((a, b) => a - b);
 const median = (xs) => (xs.length ? xs[Math.floor(xs.length / 2)] : null);
+const within6 = ended.filter((r) => r.placements <= 6).length;
 const summary = {
   games: results.length,
   ended: ended.length,
@@ -215,6 +206,8 @@ const summary = {
   median_score: median(scores),
   all_median_moves: median(allMoves),
   all_max_moves: allMoves[allMoves.length - 1],
+  within_6: within6,
+  share_within_6: results.length ? within6 / results.length : null,
 };
 fs.writeFileSync(path.join(outDir, "summary.json"), JSON.stringify({ summary, results }, null, 2));
 if (errors.length) summary.errors = errors;
