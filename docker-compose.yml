@@ -89,8 +89,8 @@ services:
           memory: 40G
         reservations:
           devices:
-            - driver: nvidia
-              count: all
+            - driver: cdi
+              device_ids: ["nvidia.com/gpu=all"]
               capabilities: [gpu]
 
   llama-server-prism:
@@ -134,8 +134,11 @@ services:
       LD_LIBRARY_PATH: /opt/nvidia-580.196.07/lib64:/prism
       CUDA_DEVICE_ORDER: PCI_BUS_ID
       GGML_CUDA_DISABLE_GRAPHS: "1"
-      # Unified (managed) memory lets the fork overcommit the 8 GB card on Linux, the way the Windows driver spills to shared memory: Bonsai PTQ1_0 runs 64K q8_0 KV this way (full speed until the context fills past ~56K, then slower).
-      GGML_CUDA_ENABLE_UNIFIED_MEMORY: "1"
+      # Unified (managed) memory is off: the model and its KV cache stay in the 8 GB
+      # card, so Bonsai runs 48K q8_0 KV (ctx-size 49152 in models.ini). Set it to
+      # "1" to let the fork overcommit into system RAM the way the Windows driver
+      # does, which allows 64K at full speed until the context fills past ~56K.
+      GGML_CUDA_ENABLE_UNIFIED_MEMORY: "0"
       # Same reasoning defaults as main, written into this engine's models.ini
       # [*] section by the puller. They are deliberately NOT passed as command
       # line flags: llama.cpp lets the command line override a model's preset,
@@ -164,8 +167,8 @@ services:
           memory: 40G
         reservations:
           devices:
-            - driver: nvidia
-              count: all
+            - driver: cdi
+              device_ids: ["nvidia.com/gpu=all"]
               capabilities: [gpu]
 
   llama-server-vision:
@@ -250,8 +253,8 @@ services:
           memory: 16G
         reservations:
           devices:
-            - driver: nvidia
-              count: all
+            - driver: cdi
+              device_ids: ["nvidia.com/gpu=all"]
               capabilities: [gpu]
 
   alpaca-proxy:
@@ -659,8 +662,8 @@ services:
           memory: 24G
         reservations:
           devices:
-            - driver: nvidia
-              count: all
+            - driver: cdi
+              device_ids: ["nvidia.com/gpu=all"]
               capabilities: [gpu]
 
   alpaca-tls:
@@ -727,8 +730,8 @@ services:
           memory: 12G
         reservations:
           devices:
-            - driver: nvidia
-              count: all
+            - driver: cdi
+              device_ids: ["nvidia.com/gpu=all"]
               capabilities: [gpu]
 
   whisper:

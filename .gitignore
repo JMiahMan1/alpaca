@@ -1,6 +1,11 @@
 __pycache__/
 data/
 .env
+# Hand-made backups of .env hold the same secrets.
+.env.bak*
+# Other hand-made backups (file.bak-<reason>, .sync-bak-<date>/) stay local.
+*.bak-*
+.sync-bak-*/
 .pytest_cache/
 .ruff_cache/
 .venv/
