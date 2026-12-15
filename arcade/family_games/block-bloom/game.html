@@ -201,9 +201,26 @@
     return r;
   }
 
-  function randomPiece(r, fullness) {
-    // A crowded garden leans toward smaller pieces.
-    const weights = SHAPES.map((s) => s.w * (s.cells.length >= 5 ? Math.max(0.15, 1 - fullness * 1.4) : 1));
+  // The first deals keep the old promise; after that the garden tightens.
+  const GRACE_DEALS = 6;
+
+  // How hard the garden is pushing, 0 to 1. g.draws counts deals, since
+  // draw() runs once per deal. It stays at 0 through the grace period, then
+  // ramps over the next couple dozen deals.
+  function pressure() {
+    return clamp((g.draws - GRACE_DEALS) / 24, 0, 1);
+  }
+
+  function randomPiece(r, fullness, pressure01) {
+    // A crowded garden leans toward smaller pieces. As pressure rises the
+    // shrink weakens and the big shapes come back, a little.
+    const press = pressure01 || 0;
+    const shrink = Math.max(0.15, 1 - fullness * 1.4);
+    const weights = SHAPES.map((s) => {
+      if (s.cells.length < 5) return s.w;
+      const faded = 1 - (1 - shrink) * (1 - 0.5 * press);
+      return s.w * faded * (1 + 0.75 * press);
+    });
     const total = weights.reduce((a, b) => a + b, 0);
     let x = r() * total;
     let k = 0;
@@ -221,16 +238,32 @@
   function deal() {
     const r = draw();
     const filled = g.board.filter(Boolean).length / (N * N);
+    const p = pressure();
+    // The first GRACE_DEALS deals keep today's promise: all three pieces can
+    // be placed, in some order. After that a deal only promises that one
+    // piece fits the garden right now; where the other two go is the
+    // player's job.
+    const grace = g.draws <= GRACE_DEALS;
+    let last = null;
     let fallback = null;
     for (let attempt = 0; attempt < 40; attempt++) {
-      const pieces = [randomPiece(r, filled), randomPiece(r, filled), randomPiece(r, filled)];
-      if (placeableAll(g.board, pieces)) {
+      const pieces = [randomPiece(r, filled, p), randomPiece(r, filled, p), randomPiece(r, filled, p)];
+      last = pieces;
+      if (grace) {
+        if (placeableAll(g.board, pieces)) {
+          g.tray = pieces;
+          return;
+        }
+        if (!fallback && pieces.some((q) => fitsAnywhere(g.board, q.cells))) fallback = pieces;
+      } else if (pieces.some((q) => fitsAnywhere(g.board, q.cells))) {
         g.tray = pieces;
         return;
       }
-      if (!fallback && pieces.some((p) => fitsAnywhere(g.board, p.cells))) fallback = pieces;
     }
-    g.tray = fallback || [0, 1, 2].map(() => ({ cells: [[0, 0]], color: Math.floor(r() * COLORS.length), id: Math.floor(r() * 1e9) }));
+    // Grace deals still take a one-piece-fits deal over a dead one; after the
+    // grace period the last try is dealt as-is and checkStuck() ends the
+    // garden.
+    g.tray = (grace && fallback) || last;
   }
 
   function snapshot() {
