@@ -803,6 +803,7 @@
       applyShake,
       sound,
       fx,
+      player: playerName,
       get score() {
         return score;
       },
