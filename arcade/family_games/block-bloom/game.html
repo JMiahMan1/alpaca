@@ -44,6 +44,30 @@
   @media (prefers-reduced-motion: reduce) {
     .bb-streak.bb-pulse, .bb-streak.bb-drain { animation: none; }
   }
+  /* Garden panel: unlocked styles and themes, per player. */
+  .bb-garden { position: fixed; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center;
+    padding: calc(10px + var(--fk-safe-top)) calc(10px + var(--fk-safe-right)) calc(10px + var(--fk-safe-bottom)) calc(10px + var(--fk-safe-left));
+    touch-action: pan-y; }
+  .bb-garden[hidden] { display: none; }
+  .bb-garden-card { width: min(340px, 100%); max-height: 100%; display: flex; flex-direction: column;
+    background: linear-gradient(180deg, #fffef7, #fdf3ff); border-radius: 22px; padding: 14px 12px 12px;
+    box-shadow: 0 18px 50px rgba(30, 20, 70, 0.35); }
+  .bb-garden-head { display: flex; align-items: center; justify-content: space-between; margin: 0 2px 8px; }
+  .bb-garden-head b { font-size: 18px; }
+  .bb-garden-close { min-width: 44px; min-height: 44px; border: none; border-radius: 12px;
+    background: rgba(124, 92, 255, 0.12); color: var(--fk-ink, "#243b53"); font-size: 18px; font-weight: 900; }
+  .bb-garden-body { overflow-y: auto; touch-action: pan-y; -webkit-overflow-scrolling: touch;
+    display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
+  .bb-garden-sec { font-size: 12px; font-weight: 900; text-transform: uppercase; letter-spacing: 0.06em;
+    opacity: 0.65; margin-top: 4px; }
+  .bb-garden-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
+    min-height: 48px; padding: 8px 12px; border: 1px solid rgba(124, 92, 255, 0.25); border-radius: 14px;
+    background: rgba(124, 92, 255, 0.06); color: var(--fk-ink, "#243b53"); font-size: 15px; font-weight: 700;
+    text-align: left; }
+  .bb-garden-row.bb-on { border-color: #43b05c; background: rgba(67, 176, 92, 0.14); }
+  .bb-garden-row[disabled] { opacity: 0.62; }
+  .bb-garden-note { font-size: 12px; font-weight: 700; opacity: 0.75; text-align: right;
+    font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -1244,9 +1268,114 @@
   }
 
   const overlayEl = document.getElementById("fk-overlay");
+
+  /* ---------------- garden panel ---------------- */
+  // A small DOM panel styled like the kit's cards: unlocked styles are tap
+  // to choose, locked ones show the goal and progress. It scrolls on phones.
+  let gardenPanel = null;
+  let gardenBody = null;
+
+  function ensureGardenPanel() {
+    if (gardenPanel) return;
+    gardenPanel = document.createElement("div");
+    gardenPanel.className = "bb-garden";
+    gardenPanel.role = "dialog";
+    gardenPanel.setAttribute("aria-label", "Garden styles");
+    gardenPanel.hidden = true;
+    const card = document.createElement("div");
+    card.className = "bb-garden-card";
+    const head = document.createElement("div");
+    head.className = "bb-garden-head";
+    const title = document.createElement("b");
+    title.textContent = "🌸 Garden";
+    const close = document.createElement("button");
+    close.className = "bb-garden-close";
+    close.type = "button";
+    close.setAttribute("aria-label", "Close garden");
+    close.textContent = "✕";
+    head.appendChild(title);
+    head.appendChild(close);
+    gardenBody = document.createElement("div");
+    gardenBody.className = "bb-garden-body";
+    card.appendChild(head);
+    card.appendChild(gardenBody);
+    gardenPanel.appendChild(card);
+    document.body.appendChild(gardenPanel);
+    tap(close, closeGarden);
+    gardenPanel.addEventListener("pointerup", (e) => {
+      if (e.target === gardenPanel) closeGarden(); // tap on the backdrop
+    });
+  }
+
+  function gardenRow(item, list, key) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "bb-garden-row";
+    const name = document.createElement("span");
+    name.textContent = item.name;
+    const note = document.createElement("span");
+    note.className = "bb-garden-note";
+    const on = garden[key] === item.id;
+    if (!unlocked(item)) {
+      row.disabled = true;
+      const have = Math.min(garden.stats[item.stat], item.goal);
+      note.textContent = `${FK.fmt(have)} / ${FK.fmt(item.goal)} ${item.label}`;
+    } else if (on) {
+      row.classList.add("bb-on");
+      note.textContent = "✓ In use";
+    } else {
+      note.textContent = "Tap to choose";
+      tap(row, () => {
+        garden[key] = item.id;
+        saveGarden();
+        kit.haptic(10);
+        renderGardenRows();
+      });
+    }
+    row.appendChild(name);
+    row.appendChild(note);
+    return row;
+  }
+
+  function renderGardenRows() {
+    gardenBody.replaceChildren();
+    for (const [label, list, key] of [["Flowers", FLOWERS, "flower"], ["Board themes", THEMES, "theme"]]) {
+      const sec = document.createElement("div");
+      sec.className = "bb-garden-sec";
+      sec.textContent = label;
+      gardenBody.appendChild(sec);
+      for (const item of list) gardenBody.appendChild(gardenRow(item, list, key));
+    }
+  }
+
+  function openGarden() {
+    ensureGardenPanel();
+    renderGardenRows();
+    gardenPanel.hidden = false;
+  }
+
+  function closeGarden() {
+    if (gardenPanel) gardenPanel.hidden = true;
+  }
+
   new MutationObserver(() => {
     const card = overlayEl.querySelector(".fk-card");
-    if (!card || !card.querySelector('[data-fk="go"]') || card.querySelector('[data-bb="daily"]')) return;
+    if (!card) return;
+    // The Garden button lands on title and game-over cards alike, after the
+    // last line the kit or this game added.
+    if (!card.querySelector('[data-bb="garden"]')) {
+      const anchor = card.querySelector(".bb-line") || card.querySelector('[data-bb="daily"]') || card.querySelector('[data-fk="menu"]') || card.querySelector('[data-fk="again"]') || card.querySelector('[data-fk="go"]');
+      if (anchor) {
+        const gardenBtn = document.createElement("button");
+        gardenBtn.className = "fk-btn fk-ghost";
+        gardenBtn.type = "button";
+        gardenBtn.dataset.bb = "garden";
+        gardenBtn.textContent = "🌸 Garden";
+        anchor.insertAdjacentElement("afterend", gardenBtn);
+        tap(gardenBtn, openGarden);
+      }
+    }
+    if (!card.querySelector('[data-fk="go"]') || card.querySelector('[data-bb="daily"]')) return;
     const go = card.querySelector('[data-fk="go"]');
     if (loadSave("classic")) go.textContent = "▶ Continue garden";
     const btn = document.createElement("button");
