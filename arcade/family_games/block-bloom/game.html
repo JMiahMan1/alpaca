@@ -53,20 +53,23 @@
     { fill: "#9775fa", dark: "#7350d8", glyph: "heart" },
     { fill: "#f783ac", dark: "#d95a88", glyph: "flower" },
   ];
+  // Deal weights: the big shapes (the 5-long line, 2x2, 3x3, 2x3, big L)
+  // together outweigh all the small ones, and the lone block is rare. A
+  // garden fed on big shapes clogs and locks out fast; that is the challenge.
   const SHAPES = [
-    { cells: [[0, 0]], w: 1.5 },
-    { cells: [[0, 0], [0, 1]], w: 3.5 },
-    { cells: [[0, 0], [0, 1], [0, 2]], w: 4 },
-    { cells: [[0, 0], [0, 1], [0, 2], [0, 3]], w: 3 },
-    { cells: [[0, 0], [0, 1], [0, 2], [0, 3], [0, 4]], w: 1.6 },
-    { cells: [[0, 0], [0, 1], [1, 0], [1, 1]], w: 4.5 },
-    { cells: [[0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2], [2, 0], [2, 1], [2, 2]], w: 1.1 },
-    { cells: [[0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2]], w: 2 },
-    { cells: [[0, 0], [1, 0], [1, 1]], w: 4.5 },
-    { cells: [[0, 0], [1, 0], [2, 0], [2, 1]], w: 3.5 },
-    { cells: [[0, 0], [0, 1], [0, 2], [1, 1]], w: 3 },
-    { cells: [[0, 1], [0, 2], [1, 0], [1, 1]], w: 2.2 },
-    { cells: [[0, 0], [1, 0], [2, 0], [2, 1], [2, 2]], w: 1.8 },
+    { cells: [[0, 0]], w: 0.5 },
+    { cells: [[0, 0], [0, 1]], w: 2 },
+    { cells: [[0, 0], [0, 1], [0, 2]], w: 2.5 },
+    { cells: [[0, 0], [0, 1], [0, 2], [0, 3]], w: 2 },
+    { cells: [[0, 0], [0, 1], [0, 2], [0, 3], [0, 4]], w: 3 },
+    { cells: [[0, 0], [0, 1], [1, 0], [1, 1]], w: 5 },
+    { cells: [[0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2], [2, 0], [2, 1], [2, 2]], w: 3 },
+    { cells: [[0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2]], w: 3.5 },
+    { cells: [[0, 0], [1, 0], [1, 1]], w: 3 },
+    { cells: [[0, 0], [1, 0], [2, 0], [2, 1]], w: 2 },
+    { cells: [[0, 0], [0, 1], [0, 2], [1, 1]], w: 2 },
+    { cells: [[0, 1], [0, 2], [1, 0], [1, 1]], w: 1.5 },
+    { cells: [[0, 0], [1, 0], [2, 0], [2, 1], [2, 2]], w: 3 },
   ];
 
   function normalize(cells) {
@@ -201,31 +204,12 @@
     return r;
   }
 
-  // The first deals keep the old promise; after that the garden tightens.
-  const GRACE_DEALS = 6;
-
-  // How hard the garden is pushing, 0 to 1. g.draws counts deals, since
-  // draw() runs once per deal. It stays at 0 through the grace period, then
-  // ramps over the next couple dozen deals.
-  function pressure() {
-    return clamp((g.draws - GRACE_DEALS) / 24, 0, 1);
-  }
-
-  function randomPiece(r, fullness, pressure01) {
-    // A crowded garden leans toward smaller pieces. As pressure rises the
-    // shrink weakens and the big shapes come back, a little.
-    const press = pressure01 || 0;
-    const shrink = Math.max(0.15, 1 - fullness * 1.4);
-    const weights = SHAPES.map((s) => {
-      if (s.cells.length < 5) return s.w;
-      const faded = 1 - (1 - shrink) * (1 - 0.5 * press);
-      return s.w * faded * (1 + 0.75 * press);
-    });
-    const total = weights.reduce((a, b) => a + b, 0);
+  function randomPiece(r) {
+    const total = SHAPES.reduce((a, s) => a + s.w, 0);
     let x = r() * total;
     let k = 0;
-    while (x > weights[k] && k < weights.length - 1) {
-      x -= weights[k];
+    while (x > SHAPES[k].w && k < SHAPES.length - 1) {
+      x -= SHAPES[k].w;
       k += 1;
     }
     let cells = normalize(SHAPES[k].cells);
@@ -237,33 +221,17 @@
 
   function deal() {
     const r = draw();
-    const filled = g.board.filter(Boolean).length / (N * N);
-    const p = pressure();
-    // The first GRACE_DEALS deals keep today's promise: all three pieces can
-    // be placed, in some order. After that a deal only promises that one
-    // piece fits the garden right now; where the other two go is the
-    // player's job.
-    const grace = g.draws <= GRACE_DEALS;
-    let last = null;
-    let fallback = null;
-    for (let attempt = 0; attempt < 40; attempt++) {
-      const pieces = [randomPiece(r, filled, p), randomPiece(r, filled, p), randomPiece(r, filled, p)];
-      last = pieces;
-      if (grace) {
-        if (placeableAll(g.board, pieces)) {
-          g.tray = pieces;
-          return;
-        }
-        if (!fallback && pieces.some((q) => fitsAnywhere(g.board, q.cells))) fallback = pieces;
-      } else if (pieces.some((q) => fitsAnywhere(g.board, q.cells))) {
-        g.tray = pieces;
-        return;
+    // Only the very first deal of a game is guaranteed to fit, all three
+    // pieces in some order. Every deal after it is plain weighted-random
+    // pieces with no fit check at all: what shows up is what the garden
+    // gets, so plan ahead.
+    let pieces = [randomPiece(r), randomPiece(r), randomPiece(r)];
+    if (g.draws === 1) {
+      for (let attempt = 0; attempt < 40 && !placeableAll(g.board, pieces); attempt++) {
+        pieces = [randomPiece(r), randomPiece(r), randomPiece(r)];
       }
     }
-    // Grace deals still take a one-piece-fits deal over a dead one; after the
-    // grace period the last try is dealt as-is and checkStuck() ends the
-    // garden.
-    g.tray = (grace && fallback) || last;
+    g.tray = pieces;
   }
 
   function snapshot() {
@@ -950,7 +918,7 @@
     const r = rng(42);
     demo = { board: new Array(N * N).fill(0), tray: [], hold: null, powers: { rotate: 1, bomb: 1, shuffle: 1 }, undo: null, undoUsed: false, tool: null };
     for (let i = 0; i < N * N; i++) if (r() < 0.38) demo.board[i] = 1 + Math.floor(r() * COLORS.length);
-    demo.tray = [0, 1, 2].map(() => randomPiece(r, 0.3));
+    demo.tray = [0, 1, 2].map(() => randomPiece(r));
     return demo;
   }
 
