@@ -365,7 +365,8 @@
       kit.sound.play("combo", Math.min(8, g.combo + lines - 1));
       kit.haptic(lines >= 2 ? 30 : 18);
       kit.shake(lines >= 2 ? 6 : 3, 0.2);
-      if (lines >= 2 || g.combo % 3 === 0) earnPower();
+      // Power-ups are earned by clearing 2+ lines in one placement.
+      if (lines >= 2) earnPower();
       if (g.board.every((v) => !v)) {
         gained += 500;
         g.blooms += 1;
@@ -395,7 +396,8 @@
   }
 
   function earnPower() {
-    const kinds = ["rotate", "bomb", "shuffle"].filter((k) => g.powers[k] < 3);
+    // Capped at 2 of each kind.
+    const kinds = ["rotate", "bomb", "shuffle"].filter((k) => g.powers[k] < 2);
     if (!kinds.length) return;
     const k = kinds[Math.floor(Math.random() * kinds.length)];
     g.powers[k] += 1;
