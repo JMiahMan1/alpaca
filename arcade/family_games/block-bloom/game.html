@@ -336,7 +336,7 @@
     }
     shownCombo = g.combo;
     bestTarget = readModeBest(mode);
-    bestBeaten = false;
+    bestBeaten = bestTarget !== null && kit.score > bestTarget;
     updateHud();
     checkStuck();
   }
@@ -523,7 +523,7 @@
     let reason = "No more room in the garden";
     if (bestTarget !== null) {
       if (kit.score > bestTarget) reason = `New best! You beat ${FK.fmt(bestTarget)}.`;
-      else if (bestTarget - kit.score <= bestTarget * 0.2) reason = `So close! ${FK.fmt(bestTarget - kit.score)} points from your best`;
+      else if (bestTarget - kit.score > 0 && bestTarget - kit.score <= bestTarget * 0.2) reason = `So close! ${FK.fmt(bestTarget - kit.score)} points from your best`;
     }
     updateHud();
     kit.gameOver({
