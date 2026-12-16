@@ -659,6 +659,79 @@ def test_run_probe_sweep_refuses_an_overlap(api, store):
     assert result["probed"] == 1
 
 
+def test_run_probe_sweep_skips_local_routes_by_default(api, store):
+    # Sweeping must not unload the active local model: local routes are
+    # skipped unless include_local is set.
+    local_row = local_route_row(LOCAL)
+    seed_route(
+        store,
+        str(local_row["id"]),
+        provider_id="local_proxy",
+        native_id=LOCAL,
+        privacy_class="local",
+        free=1,
+        access_type="local",
+        tool_support=1,
+        concurrency_group="local:single-gpu",
+        context_tokens=131072,
+        enabled=1,
+        tombstoned=0,
+    )
+    seed_route(store, "r_hosted", provider_id="opencode", native_id="opencode/flint-40b-free", free=1)
+
+    result = api.run_probe_sweep(limit=10)
+    probed_ids = {str(row["route_id"]) for row in result["results"]}
+    assert str(local_row["id"]) not in probed_ids
+    assert "r_hosted" in probed_ids
+    assert result["probed"] == 1
+
+    # Opting in probes the local route too (the hosted one is no longer unknown).
+    result2 = api.run_probe_sweep(limit=10, include_local=True)
+    probed2 = {str(row["route_id"]) for row in result2["results"]}
+    assert str(local_row["id"]) in probed2
+    assert result2["probed"] == 1
+
+
+def test_concurrent_local_probe_returns_409_when_slot_busy(store, tmp_path, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    from curator.api import default_probe_executor
+
+    harness = FakeHarness(worktree=str(tmp_path))
+    api = CuratorAPI(store, harness=harness, probe_executor=default_probe_executor(harness))
+    client = TestClient(create_app(api))
+
+    local_row = local_route_row(LOCAL)
+    seed_route(
+        store,
+        str(local_row["id"]),
+        provider_id="local_proxy",
+        native_id=LOCAL,
+        privacy_class="local",
+        free=1,
+        access_type="local",
+        tool_support=1,
+        concurrency_group="local:single-gpu",
+        context_tokens=131072,
+        enabled=1,
+        tombstoned=0,
+    )
+    seed_probe_ok(store, str(local_row["id"]))
+
+    # Hold the single-gpu lock as if another local probe is already running.
+    lock = api._probe_lock_for("local:single-gpu")
+    assert lock.acquire(blocking=False)
+    try:
+        resp = client.post(f"/api/routes/{local_row['id']}/probe")
+        assert resp.status_code == 409, resp.json()
+        assert "local single-gpu slot busy" in resp.json()["detail"]
+    finally:
+        lock.release()
+
+    # With the lock released, the on-demand local probe runs on demand.
+    resp = client.post(f"/api/routes/{local_row['id']}/probe")
+    assert resp.status_code == 200, resp.json()
+
+
 def test_events_support_limit_hide_heartbeats_and_incremental_cursor(client, api, tmp_path):
     brief = tmp_path / "brief.md"
     brief.write_text("fix it\n", encoding="utf-8")

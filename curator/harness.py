@@ -59,6 +59,32 @@ class CommandResult:
 CommandRunner = Callable[..., CommandResult]
 
 
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    """Kill the whole process group, escalating SIGTERM -> SIGKILL.
+
+    A child started with ``start_new_session=True`` is its own process-group
+    leader, so signalling the group reaps the child and any grandchildren it
+    forked (an opencode child holding a llama-server slot, for example) instead
+    of leaving orphans behind.
+    """
+    try:
+        pgid = os.getpgid(proc.pid)
+    except ProcessLookupError:
+        return  # already gone
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            return  # nothing left to kill
+        try:
+            proc.wait(timeout=2.0)
+            return  # reaped cleanly
+        except subprocess.TimeoutExpired:
+            continue  # escalate to the next signal
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+
+
 def subprocess_runner(
     argv: list[str],
     *,
@@ -73,56 +99,49 @@ def subprocess_runner(
     ``to_file`` buffers stdout to a temporary file and reads it back, which is
     how the OpenCode catalog must be read (a pipe truncates the response).
     ``stdin_text`` feeds the child's stdin exactly; without it stdin is closed.
+
+    The child is spawned with ``start_new_session=True`` (POSIX), so on
+    ``TimeoutExpired`` the entire process group is killed (SIGTERM then
+    SIGKILL) instead of leaving orphaned children holding a llama-server slot.
     """
     if to_file:
         with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as handle:
-            if stdin_text is None:
-                proc = subprocess.run(
-                    argv,
-                    cwd=cwd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=handle,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=timeout,
-                    env=env,
-                )
-            else:
-                # ``input`` and ``stdin`` are mutually exclusive in subprocess.
-                proc = subprocess.run(
-                    argv,
-                    cwd=cwd,
-                    input=stdin_text,
-                    stdout=handle,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=timeout,
-                    env=env,
-                )
+            proc = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
+                stdout=handle,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                start_new_session=True,
+            )
+            try:
+                _unused_stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _kill_process_group(proc)
+                proc.communicate()
+                raise
             handle.seek(0)
             stdout = handle.read()
-        return CommandResult(list(argv), proc.returncode, stdout, proc.stderr or "")
-    if stdin_text is None:
-        proc = subprocess.run(
-            argv,
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=env,
-        )
-    else:
-        proc = subprocess.run(
-            argv,
-            cwd=cwd,
-            input=stdin_text,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=env,
-        )
-    return CommandResult(list(argv), proc.returncode, proc.stdout, proc.stderr)
+        return CommandResult(list(argv), proc.returncode, stdout, stderr or "")
+    proc = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        proc.communicate()
+        raise
+    return CommandResult(list(argv), proc.returncode, stdout or "", stderr or "")
 
 
 class RunHandle:

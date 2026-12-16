@@ -449,3 +449,67 @@ def test_prefixed_local_route_tombstones_stale_bare_route(tmp_path):
     tombstoned = [row for row in history if row["tombstoned"] == 1]
     assert [row["native_id"] for row in tombstoned] == ["qwen3-30b--q4_k_m"]
     store.close()
+
+
+def test_engine_ctx_unwraps_the_llama_server_data_envelope():
+    """Real llama-server /models returns {'data': [...]}; _engine_ctx unwraps it."""
+    from curator.catalog import _engine_ctx
+
+    def http_get(url, headers=None, timeout=0.0):
+        return FakeHttpResponse(
+            200,
+            json.dumps(
+                {
+                    "data": [
+                        {
+                            "id": "Qwen4-35B-A3B-UD-Q4_K_XL--latest",
+                            "meta": {"n_ctx": 65536},
+                            "status": {"args": {"ctx_size": 65536}},
+                        }
+                    ]
+                }
+            ),
+            {},
+        )
+
+    per_model, _ = _engine_ctx(http_get, "http://127.0.0.1:8080")
+    assert per_model["Qwen4-35B-A3B-UD-Q4_K_XL--latest"] == 65536
+
+
+def test_engine_ctx_raw_list_shape_still_works():
+    """A raw [...] /models payload is still handled."""
+    from curator.catalog import _engine_ctx
+
+    def http_get(url, headers=None, timeout=0.0):
+        return FakeHttpResponse(
+            200,
+            json.dumps([{"id": "Qwen4-35B-A3B-UD-Q4_K_XL--latest", "meta": {"n_ctx": 65536}}]),
+            {},
+        )
+
+    per_model, _ = _engine_ctx(http_get, "http://127.0.0.1:8080")
+    assert per_model["Qwen4-35B-A3B-UD-Q4_K_XL--latest"] == 65536
+
+
+def test_engine_ctx_ctx_size_args_fallback_when_meta_missing():
+    """Without meta.n_ctx, --ctx-size from item.status.args is the fallback."""
+    from curator.catalog import _engine_ctx
+
+    def http_get(url, headers=None, timeout=0.0):
+        return FakeHttpResponse(
+            200,
+            json.dumps(
+                {
+                    "data": [
+                        {
+                            "id": "Qwen4-35B-A3B-UD-Q4_K_XL--latest",
+                            "status": {"args": ["--ctx-size", "65536", "--gpu-layers", "32"]},
+                        }
+                    ]
+                }
+            ),
+            {},
+        )
+
+    per_model, _ = _engine_ctx(http_get, "http://127.0.0.1:8080")
+    assert per_model["Qwen4-35B-A3B-UD-Q4_K_XL--latest"] == 65536

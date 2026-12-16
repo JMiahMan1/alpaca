@@ -8,6 +8,7 @@ same methods to the HTTP service on 127.0.0.1:11436.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -100,6 +101,22 @@ PROVIDER_PROBLEM_STATES = frozenset(
 ACTIVE_JOB_STATES = frozenset({"requested", "queued", "running", "cancelling"})
 TERMINAL_EVENT_TYPES = ("DONE", "FAILED", "CANCELLED", "NEEDS_HUMAN")
 TITLE_MAX_CHARS = 120
+
+
+class LocalProbeBusy(RuntimeError):
+    """A local single-GPU probe is already running; the single-GPU slot is busy.
+
+    Raised by :meth:`CuratorAPI.probe_route` when a second on-demand probe for a
+    local route arrives while another holds the concurrency-group lock. The HTTP
+    layer turns this into a 409 Conflict so curl-retry pileups cannot stack
+    multiple 30 GB GGUF swaps on the RTX 4060.
+    """
+
+
+#: Concurrency groups that hold the single local GPU slot. A probe for a route
+#: in one of these groups serializes against every other probe in the same
+#: group, so at most one local probe ever runs at a time.
+LOCAL_CONCURRENCY_GROUPS = frozenset({"local:single-gpu"})
 
 
 def _parse_iso(value: str) -> datetime:
@@ -239,6 +256,11 @@ class CuratorAPI:
         # One on-demand sweep at a time: a second request while the first runs
         # is refused rather than queued, so probes never stack up.
         self._probe_sweep_lock = threading.Lock()
+        # Per-concurrency-group probe locks: at most one probe per group at a
+        # time. Local routes share ``local:single-gpu``, so this serializes all
+        # local probes on the single GPU and prevents GGUF VRAM thrashing.
+        self._probe_locks: dict[str, threading.Lock] = {}
+        self._probe_locks_guard = threading.Lock()
         self.leases = LeaseManager(self.store, clock=clock)
         # The quiesce callback reaches the supervisor, which owns the sessions;
         # it is resolved at call time because the supervisor is built below.
@@ -299,6 +321,37 @@ class CuratorAPI:
             )
         return rows
 
+    def _probe_lock_for(self, group: str) -> threading.Lock:
+        """The lock for a concurrency group, creating it on first use."""
+        with self._probe_locks_guard:
+            lock = self._probe_locks.get(group)
+            if lock is None:
+                lock = threading.Lock()
+                self._probe_locks[group] = lock
+            return lock
+
+    @contextlib.contextmanager
+    def _probe_slot(self, route: dict[str, Any]):
+        """Acquire the concurrency-group probe lock for one route.
+
+        Local routes share the single-GPU slot, so at most one local probe runs
+        at a time. The acquire is non-blocking: a concurrent probe for the same
+        group raises :class:`LocalProbeBusy` instead of stacking up on
+        llama-server. Hosted routes are not gated by this lock.
+        """
+        group = str(route.get("concurrency_group") or "")
+        if group not in LOCAL_CONCURRENCY_GROUPS:
+            yield
+            return
+        lock = self._probe_lock_for(group)
+        acquired = lock.acquire(blocking=False)
+        if not acquired:
+            raise LocalProbeBusy(f"local single-gpu slot busy with another probe ({group})")
+        try:
+            yield
+        finally:
+            lock.release()
+
     def probe_route(self, route_id: str, tier: str = "tool_call") -> dict[str, Any]:
         """Probe one route now and persist the result.
 
@@ -311,23 +364,27 @@ class CuratorAPI:
         route = self.store.fetchone("SELECT * FROM routes WHERE id=?", (route_id,))
         if route is None:
             raise KeyError(route_id)
-        if tier == "text":
-            outcome = self.probes.probe_text(route)
-            return {"route_id": route_id, "tier": tier, "state": outcome.state, "error": outcome.sanitized_error}
-        if tier == "tool_call":
-            outcome = self.probes.probe_tool_call(route)
-            return {"route_id": route_id, "tier": tier, "state": outcome.state, "error": outcome.sanitized_error}
-        if tier == "both":
-            text = self.probes.probe_text(route)
-            tool = self.probes.probe_tool_call(route)
-            return {
-                "route_id": route_id,
-                "tier": tier,
-                "state": tool.state,
-                "error": tool.sanitized_error,
-                "text": {"state": text.state, "error": text.sanitized_error},
-                "tool_call": {"state": tool.state, "error": tool.sanitized_error},
-            }
+        # Local routes hold the single-GPU slot: at most one local probe runs
+        # at a time. A concurrent on-demand probe raises LocalProbeBusy, which
+        # the HTTP layer turns into a 409 Conflict.
+        with self._probe_slot(route):
+            if tier == "text":
+                outcome = self.probes.probe_text(route)
+                return {"route_id": route_id, "tier": tier, "state": outcome.state, "error": outcome.sanitized_error}
+            if tier == "tool_call":
+                outcome = self.probes.probe_tool_call(route)
+                return {"route_id": route_id, "tier": tier, "state": outcome.state, "error": outcome.sanitized_error}
+            if tier == "both":
+                text = self.probes.probe_text(route)
+                tool = self.probes.probe_tool_call(route)
+                return {
+                    "route_id": route_id,
+                    "tier": tier,
+                    "state": tool.state,
+                    "error": tool.sanitized_error,
+                    "text": {"state": text.state, "error": text.sanitized_error},
+                    "tool_call": {"state": tool.state, "error": tool.sanitized_error},
+                }
         raise ValueError(f"unknown probe tier: {tier}")
 
     def can_probe(self) -> bool:
@@ -369,6 +426,7 @@ class CuratorAPI:
         free_only: bool = True,
         unknown_first: bool = True,
         tier: str = "tool_call",
+        include_local: bool = False,
     ) -> dict[str, Any]:
         """Probe a bounded batch of routes now, unprobed and stale ones first.
 
@@ -376,7 +434,9 @@ class CuratorAPI:
         already running. ``limit`` is clamped to ``1..PROBE_SWEEP_MAX`` and at
         most ``PROBE_SWEEP_WORKERS`` probes run at once. A route that is neither
         unprobed nor due is not a candidate, so a sweep never re-probes a route
-        the cadence gate just marked fresh.
+        the cadence gate just marked fresh. Local routes are skipped unless
+        ``include_local`` is set, so background sweeps never thrash the single
+        local GPU slot.
         """
         if tier not in PROBE_TIERS:
             raise ValueError(f"unknown probe tier: {tier}")
@@ -387,7 +447,9 @@ class CuratorAPI:
         if not self._probe_sweep_lock.acquire(blocking=False):
             return {"probed": 0, "results": [], "skipped": 0, "busy": True}
         try:
-            candidates = self._probe_candidates(free_only=free_only, unknown_first=unknown_first, tier=tier)
+            candidates = self._probe_candidates(
+                free_only=free_only, unknown_first=unknown_first, tier=tier, include_local=include_local
+            )
             batch = candidates[:bounded]
             skipped = max(0, len(candidates) - bounded)
             results: list[dict[str, Any]] = []
@@ -405,9 +467,19 @@ class CuratorAPI:
             self._probe_sweep_lock.release()
 
     def _probe_candidates(
-        self, *, free_only: bool, unknown_first: bool, tier: str
+        self,
+        *,
+        free_only: bool,
+        unknown_first: bool,
+        tier: str,
+        include_local: bool = False,
     ) -> list[dict[str, Any]]:
-        """Free, enabled, non-denied routes that need a probe, unprobed first."""
+        """Free, enabled, non-denied routes that need a probe, unprobed first.
+
+        Local routes are skipped by default: a background sweep or on-demand
+        batch probe must never unload the active local model and swap 30 GB of
+        GGUF on the single GPU. Pass ``include_local=True`` to opt in.
+        """
         from .scoring import strength_rank
 
         state_tier = "text" if tier == "text" else "tool_call"
@@ -417,7 +489,10 @@ class CuratorAPI:
             provider = str(route.get("provider_id") or "")
             if free_only and not route.get("free"):
                 continue
-            if str(route.get("privacy_class") or "") == "local":
+            if not include_local and (
+                str(route.get("privacy_class") or "") == "local"
+                or str(route.get("access_type") or "") == "local"
+            ):
                 continue
             if not route.get("enabled", 1) or NOT_A_CHAT_MODEL.search(native):
                 continue

@@ -370,6 +370,21 @@ def _register_ctx(per_model: dict[str, int], key: str, ctx: int) -> None:
             per_model[alias] = ctx
 
 
+def _ctx_size_from_args(args: Any) -> int | None:
+    """Find ``--ctx-size N`` in llama-server ``/models`` item args.
+
+    Args arrive either as a dict (``{"ctx_size": 65536}``) or as a list of CLI
+    tokens (``["--ctx-size", "65536", ...]``). Return None when not present.
+    """
+    if isinstance(args, dict):
+        return _int_or_none(args.get("ctx_size") or args.get("ctx-size"))
+    if isinstance(args, (list, tuple)):
+        for index, token in enumerate(args):
+            if str(token) == "--ctx-size" and index + 1 < len(args):
+                return _int_or_none(args[index + 1])
+    return None
+
+
 def _engine_ctx(http_get: HttpGet, engine_url: str) -> tuple[dict[str, int], int | None]:
     """Per-model name->n_ctx from ``/models`` plus a global n_ctx fallback from ``/props``.
 
@@ -388,14 +403,18 @@ def _engine_ctx(http_get: HttpGet, engine_url: str) -> tuple[dict[str, int], int
             payload = json.loads(response.body)
         except json.JSONDecodeError:
             payload = None
-        if isinstance(payload, list):
-            for item in payload:
+        items = payload.get("data") if isinstance(payload, dict) else payload
+        if isinstance(items, list):
+            for item in items:
                 if not isinstance(item, dict):
                     continue
                 meta = item.get("meta")
                 ctx = _int_or_none(meta.get("n_ctx")) if isinstance(meta, dict) else None
                 if ctx is None:
                     ctx = _int_or_none(item.get("n_ctx") or item.get("context_length"))
+                if ctx is None:
+                    args = item.get("status", {}).get("args") if isinstance(item.get("status"), dict) else None
+                    ctx = _ctx_size_from_args(args)
                 for key in (str(item.get("id") or "").strip(), str(item.get("alias") or "").strip()):
                     _register_ctx(per_model, key, ctx)
     global_ctx: int | None = None

@@ -59,6 +59,7 @@ from . import __version__
 from .api import (
     PROBE_TIERS,
     CuratorAPI,
+    LocalProbeBusy,
     RunRequest,
     default_probe_executor,
     job_artifact_dir,
@@ -450,7 +451,12 @@ def create_app(
             raise HTTPException(status_code=404, detail="no such route")
         if not curator.can_probe():
             raise HTTPException(status_code=503, detail="no probe runner or harness configured")
-        result = curator.probe_route(route_id, tier)
+        try:
+            result = curator.probe_route(route_id, tier)
+        except LocalProbeBusy as exc:
+            # A local single-gpu probe is already running: refuse fast instead of
+            # stacking a second 30 GB GGUF swap on llama-server.
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         row = curator.route_health(route_id) or {"route_id": route_id}
         row["probe"] = {"tier": result.get("tier"), "state": result.get("state"), "error": result.get("error")}
         return row
