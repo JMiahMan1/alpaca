@@ -1,18 +1,19 @@
 {
   "title": "Block Bloom",
   "tagline": "Fill a line, grow a garden!",
-  "description": "A calm, clever block puzzle: drag pieces onto the 8×8 garden, fill rows and columns to make them bloom and chain combos. There is no hold and no undo: only the first deal always fits, so plan ahead! Big clears earn a rare rescue power-up, and Today's Puzzle gives the whole family the same pieces.",
+  "description": "A calm block puzzle on an 8x8 garden: drag pieces onto the board, fill rows and columns to make them bloom, and chain combos. Harvest Golden Dewdrop Buds for bonus points, crack telegraphed Seed Pods to trigger Chain Blooms, charge the Sun Meter to ignite Bloom Fever (2x), and complete Color Bouquets for extra rewards. No hold and no undo: only the first deal always fits. Today's Puzzle gives the whole family the same seeded pieces.",
   "emoji": "🌼",
   "art": { "from": "#7ed957", "to": "#ff8fc7" },
   "genre": "puzzle",
   "ages": "6+",
   "players": "1",
-  "version": 1,
+  "version": 2,
   "metric": "points",
   "higher_is_better": true,
   "how_to": [
     "Drag a piece onto the garden. Fill a whole row or column and it blooms away.",
     "Clear lines on back-to-back turns for a combo. Empty the whole garden for a big bonus.",
+    "Harvest Golden Dewdrops and crack Seed Pods for bonus sun and points; charge the Sun Meter to ignite Bloom Fever (2x).",
     "Clear 3 lines at once or reach combo x4 to earn a rare rescue: a bloom bomb or new pieces, one held at a time.",
     "There is no hold and no undo, and only the first deal always fits, so plan ahead! Try Today's Puzzle with the family!"
   ]

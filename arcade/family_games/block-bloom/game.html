@@ -95,6 +95,14 @@
   const { clamp, lerp, roundRect, easeOutBack } = FK;
   const TAU = Math.PI * 2;
   const N = 8;
+  const POD_STAGE1 = 8;
+  const POD_STAGE2 = 9;
+  const DEW_TTL = 5;
+  const HEIRLOOM_SHAPES = [
+    { cells: [[0, 0], [0, 1], [0, 2], [1, 0], [1, 2]], w: 1.0 },
+    { cells: [[0, 0], [0, 1], [1, 0], [1, 1], [2, 1]], w: 1.0 },
+    { cells: [[0, 0], [1, 1], [2, 2]], w: 1.0 },
+  ];
 
   const kit = FK.create({
     slug: "family-block-bloom",
@@ -272,8 +280,12 @@
       let row = true;
       let col = true;
       for (let j = 0; j < N; j++) {
-        if (!board[i * N + j]) row = false;
-        if (!board[j * N + i]) col = false;
+        const cell = board[i * N + j];
+        const occupied = !!cell || occupiedBySpecial(i, j);
+        if (!occupied) row = false;
+        const cell2 = board[j * N + i];
+        const occupied2 = !!cell2 || occupiedBySpecial(j, i);
+        if (!occupied2) col = false;
       }
       if (row) rows.push(i);
       if (col) cols.push(i);
@@ -465,6 +477,16 @@
       powers: { bomb: 0, shuffle: 0 },
       tool: null, // "bomb" while aiming
       over: false,
+      dews: [], // [{r,c,ttl}] golden dewdrop buds
+      podWarn: null, // {r,c}|null telegraphed seed pod
+      pods: [], // [{r,c,stage}] seed pods (stage 1 = board 8, stage 2 = board 9)
+      sun: 0, // 0..100 sun meter
+      fever: 0, // 0..3 bloom fever turns
+      dewsHarvested: 0,
+      podsBlossomed: 0,
+      feversTriggered: 0,
+      bouquets: 0,
+      heirloomCells: [], // cell keys placed by heirloom pieces (for glint rendering)
     };
   }
 
@@ -477,18 +499,37 @@
   }
 
   function randomPiece(r) {
-    const total = SHAPES.reduce((a, s) => a + s.w, 0);
+    const score = typeof kit.score === "number" ? kit.score : 0;
+    const pool = [];
+    for (const s of SHAPES) pool.push({ ...s, heirloom: false });
+    if (score >= 3500) {
+      // Heirloom weight ramps from 0.9 at 3500 to 1.7 at 9000+.
+      const t = Math.min(1, (score - 3500) / (9000 - 3500));
+      const w = 0.9 + t * 0.8;
+      for (const s of HEIRLOOM_SHAPES) pool.push({ ...s, w: w, heirloom: true });
+    }
+    // Gently tighten small-piece mercy weighting as score climbs 1500 -> 6000.
+    function weightOf(s) {
+      let w = s.w;
+      if (score > 1500 && score < 6000 && s.cells.length <= 3) {
+        const t = (score - 1500) / (6000 - 1500);
+        w *= 1 - 0.5 * t;
+      }
+      return w;
+    }
+    const total = pool.reduce((a, s) => a + weightOf(s), 0);
     let x = r() * total;
     let k = 0;
-    while (x > SHAPES[k].w && k < SHAPES.length - 1) {
-      x -= SHAPES[k].w;
+    while (x > weightOf(pool[k]) && k < pool.length - 1) {
+      x -= weightOf(pool[k]);
       k += 1;
     }
-    let cells = normalize(SHAPES[k].cells);
+    const sel = pool[k];
+    let cells = normalize(sel.cells);
     const turns = Math.floor(r() * 4);
     for (let i = 0; i < turns; i++) cells = rotate(cells);
     if (r() < 0.5 && (k === 9 || k === 11 || k === 12)) cells = normalize(cells.map(([rr, c]) => [rr, -c]));
-    return { cells, color: Math.floor(r() * COLORS.length), id: Math.floor(r() * 1e9) };
+    return { cells, color: Math.floor(r() * COLORS.length), id: Math.floor(r() * 1e9), heirloom: !!sel.heirloom };
   }
 
   function deal() {
@@ -504,14 +545,67 @@
       }
     }
     g.tray = pieces;
+
+    // Phase 2: Golden Dewdrop Buds. After move >= 3, every 3rd deal spawns
+    // 1 dewdrop on a random empty cell (no dew/pod/podWarn), max 2, ttl 5.
+    if (g.moves >= 3 && g.draws % 3 === 0) spawnDewdrop();
+
+    // Phase 2: Telegraphed Crackable Seed Pods. Active once score >= 1500.
+    // Every 5 deals: harden a still-empty podWarn into a stage-1 pod, then
+    // schedule the next podWarn (max 2 pods, only if >= 20 empty cells).
+    if (kit.score >= 1500 && g.draws % 5 === 0) tickPods();
+
     // Visual spring-in: deal state is immediate (deterministic for __bloom /
     // sim); the slots pop in visually after a staggered easeOutBack delay.
     dealStartedAt = clock;
     dealAnim = [0, 0, 0];
   }
 
+  function emptyCells(excludeOccupied) {
+    const out = [];
+    for (let i = 0; i < N * N; i++) {
+      if (g.board[i]) continue;
+      const r = Math.floor(i / N), c = i % N;
+      if (excludeOccupied && occupiedBySpecial(r, c)) continue;
+      out.push({ r, c });
+    }
+    return out;
+  }
+  function occupiedBySpecial(r, c) {
+    if (g.dews.some((d) => d.r === r && d.c === c)) return true;
+    if (g.pods.some((p) => p.r === r && p.c === c)) return true;
+    if (g.podWarn && g.podWarn.r === r && g.podWarn.c === c) return true;
+    return false;
+  }
+  function randomEmptyCell(excludeOccupied) {
+    const cells = emptyCells(excludeOccupied);
+    if (!cells.length) return null;
+    return cells[Math.floor(Math.random() * cells.length)];
+  }
+  function spawnDewdrop() {
+    if (g.dews.length >= 2) return;
+    const cell = randomEmptyCell(true);
+    if (!cell) return;
+    g.dews.push({ r: cell.r, c: cell.c, ttl: DEW_TTL });
+  }
+  function tickPods() {
+    // Harden a still-empty podWarn into a stage-1 pod (board = 8, blocks fits
+    // and counts as filled in fullLines).
+    if (g.podWarn && !g.board[g.podWarn.r * N + g.podWarn.c]) {
+      const { r, c } = g.podWarn;
+      g.board[r * N + c] = POD_STAGE1;
+      g.pods.push({ r, c, stage: 1 });
+    }
+    g.podWarn = null;
+    // Schedule next podWarn: max 2 pods, only if >= 20 empty cells exist.
+    if (g.pods.length >= 2) return;
+    const empties = emptyCells(true);
+    if (empties.length < 20) return;
+    g.podWarn = empties[Math.floor(Math.random() * empties.length)];
+  }
+
   function snapshot() {
-    return JSON.stringify({ board: g.board, tray: g.tray, combo: g.combo, sinceClear: g.sinceClear, bestCombo: g.bestCombo, lines: g.lines, blooms: g.blooms, bankedLines: g.bankedLines || 0, bankedPerfects: g.bankedPerfects || 0, moves: g.moves, powers: g.powers, draws: g.draws, score: kit.score });
+    return JSON.stringify({ board: g.board, tray: g.tray, combo: g.combo, sinceClear: g.sinceClear, bestCombo: g.bestCombo, lines: g.lines, blooms: g.blooms, bankedLines: g.bankedLines || 0, bankedPerfects: g.bankedPerfects || 0, moves: g.moves, powers: g.powers, draws: g.draws, score: kit.score, dews: g.dews, podWarn: g.podWarn, pods: g.pods, sun: g.sun, fever: g.fever, dewsHarvested: g.dewsHarvested, podsBlossomed: g.podsBlossomed, feversTriggered: g.feversTriggered, bouquets: g.bouquets, heirloomCells: g.heirloomCells });
   }
   // Old saves may still carry hold/undo fields and rotate charges; they are
   // read and ignored. They could also hold several power-ups, so a restore
@@ -520,7 +614,7 @@
     const s = JSON.parse(json);
     const held = s.powers || {};
     const powers = held.bomb > 0 ? { bomb: 1, shuffle: 0 } : held.shuffle > 0 ? { bomb: 0, shuffle: 1 } : { bomb: 0, shuffle: 0 };
-    Object.assign(g, { board: s.board, tray: s.tray, combo: s.combo, sinceClear: s.sinceClear, bestCombo: s.bestCombo, lines: s.lines, blooms: s.blooms, bankedLines: Number.isFinite(s.bankedLines) ? s.bankedLines : 0, bankedPerfects: Number.isFinite(s.bankedPerfects) ? s.bankedPerfects : 0, moves: s.moves, powers, draws: s.draws });
+    Object.assign(g, { board: s.board, tray: s.tray, combo: s.combo, sinceClear: s.sinceClear, bestCombo: s.bestCombo, lines: s.lines, blooms: s.blooms, bankedLines: Number.isFinite(s.bankedLines) ? s.bankedLines : 0, bankedPerfects: Number.isFinite(s.bankedPerfects) ? s.bankedPerfects : 0, moves: s.moves, powers, draws: s.draws, dews: Array.isArray(s.dews) ? s.dews : [], podWarn: s.podWarn || null, pods: Array.isArray(s.pods) ? s.pods : [], sun: Number.isFinite(s.sun) ? s.sun : 0, fever: Number.isFinite(s.fever) ? s.fever : 0, dewsHarvested: Number.isFinite(s.dewsHarvested) ? s.dewsHarvested : 0, podsBlossomed: Number.isFinite(s.podsBlossomed) ? s.podsBlossomed : 0, feversTriggered: Number.isFinite(s.feversTriggered) ? s.feversTriggered : 0, bouquets: Number.isFinite(s.bouquets) ? s.bouquets : 0, heirloomCells: Array.isArray(s.heirloomCells) ? s.heirloomCells : [] });
     kit.setScore(s.score, { quiet: true });
   }
 
@@ -643,10 +737,30 @@
       if (!res.rows.includes(r + dr) && !res.cols.includes(c + dc)) landed.push({ i: key, t: 0 });
     }
     g.board = res.board;
+    if (piece.heirloom) {
+      for (const [dr, dc] of piece.cells) g.heirloomCells.push((r + dr) * N + (c + dc));
+    }
     g.tray[slot] = null;
     g.moves += 1;
     let gained = piece.cells.length;
     const lines = res.rows.length + res.cols.length;
+    const cross = res.rows.length > 0 && res.cols.length > 0;
+    let heirloomClear = piece.heirloom;
+    // Dewdrop ttl decrements per placement move; clear any ttl<=0.
+    for (let i = g.dews.length - 1; i >= 0; i--) {
+      g.dews[i].ttl -= 1;
+      if (g.dews[i].ttl <= 0) g.dews.splice(i, 1);
+    }
+    // Player covered g.podWarn on this placement turn: clear it, award +40.
+    if (g.podWarn) {
+      const covered = piece.cells.some(([dr, dc]) => g.podWarn.r === r + dr && g.podWarn.c === c + dc);
+      if (covered) {
+        gained += 40;
+        kit.fx.text(cellCentre(r + 1, c + 1).x, cellCentre(r + 1, c + 1).y - 20, "SPROUT CLEARED! +40", { color: "#ffe066", size: 20, life: 1.0 });
+        gardenSynth.sparkleChime();
+        g.podWarn = null;
+      }
+    }
     if (lines) {
       g.combo += 1;
       g.sinceClear = 0;
@@ -654,41 +768,33 @@
       g.lines += lines;
       const base = lines * 80 * (1 + 0.5 * (lines - 1));
       const mult = comboMult(g.combo);
-      const pts = Math.round(base * mult);
+      let pts = Math.round(base * mult);
+      if (g.fever > 0) pts *= 2;
+      if (heirloomClear) pts = Math.round(pts * 1.5);
       gained += pts;
       const centre = cellCentre(r + 1, c + 1);
-      // The party scales with the clear and the combo: heat drives the ring,
-      // the burst count and speed, and the soft screen flash on big clears.
       const heat = lines + (g.combo - 1) * 0.5;
       kit.fx.ring(centre.x, centre.y, lines >= 2 ? "#ffe066" : "#7dffb0", L.cell * (2.1 + 0.5 * heat), { width: lines >= 2 ? 5 : 3.5, life: 0.45 });
       kit.fx.burst(centre.x, centre.y, ["#ffe066", "#7dffb0", "#ff7fb5", "#ffffff"], Math.min(34, Math.round(10 + 5 * heat)), { shape: "spark", speed: 220 + 25 * heat, size: 4.5, gravity: 240, life: 0.65 });
       kit.fx.text(centre.x, centre.y - 10, `+${pts}`, { color: "#fff", size: 26 });
       if (lines >= 2) kit.toast(lines >= 4 ? "Unbelievable!" : lines === 3 ? "Amazing!" : "Great!", "#ffe066");
-      // The combo sound climbs one step per combo link.
       kit.sound.play("combo", Math.min(8, g.combo));
       kit.haptic(lines >= 2 ? 30 : 18);
       kit.shake(lines >= 3 ? 8 : lines >= 2 ? 6 : 3, 0.2);
-      // Micro hit-stop (35 ms) + subtle golden flash before the ripple on
-      // multi-line / cross clears.
       if (lines >= 2) {
         hitStop = 0.035;
         flash = Math.max(flash, 0.16);
       }
-      // Climbing 15-note major-pentatonic arpeggio on every clear, plus a
-      // rich bloom chord on multi-line clears.
       gardenSynth.arpeggio();
       if (lines >= 2) gardenSynth.bloomChord();
       if (lines >= 3 && !FK.reducedMotion) flash = Math.max(flash, Math.min(0.5, 0.28 + 0.05 * lines));
-      // Bold floating callout for the clear.
       let callout = null;
       if (g.board.every((v) => !v)) callout = "PERFECT GARDEN!";
       else if (lines >= 4) callout = "QUAD BLOOM!";
-      else if (res.rows.length > 0 && res.cols.length > 0) callout = "CROSS BLOOM!";
+      else if (cross) callout = "CROSS BLOOM!";
       else if (lines === 3) callout = "TRIPLE HARVEST!";
       else if (lines === 2) callout = "DOUBLE BLOOM!";
       if (callout) kit.fx.text(centre.x, centre.y - 22, callout, { color: "#ffe066", size: 28, life: 1.1 });
-      // Power-ups are a rare rescue: 3+ lines in one placement, or a combo
-      // run that reaches x4, earns one.
       if (lines >= 3 || g.combo >= 4) earnPower();
       if (g.board.every((v) => !v)) {
         gained += 500;
@@ -698,17 +804,48 @@
         kit.sound.play("win");
         for (let i = 0; i < 6; i++) blooms.push({ x: rand01() * W, y: rand01() * H * 0.6, t: -i * 0.08 });
       }
+      // Sun meter: +16 per line, +14 bonus on multi-line/cross.
+      g.sun = Math.min(100, g.sun + 16 * lines + (lines >= 2 || cross ? 14 : 0));
+      if (heirloomClear) kit.fx.text(centre.x, centre.y - 40, "HEIRLOOM x1.5!", { color: "#ffd166", size: 20, life: 1.0 });
+      // Color Bouquet Bonus on each cleared row/col.
+      bloomBonus = { points: 0, label: "", chime: false };
+      for (const rr of res.rows) awardBouquet(rr, true);
+      for (const cc of res.cols) awardBouquet(cc, false);
+      // Dewdrop harvest + pod cracks/detonations handled via clearCells below.
+      processClears(before, res);
+      // Clear heirloom cells that were in cleared lines.
+      if (res.rows.length || res.cols.length) {
+        const cleared = new Set();
+        for (const rr of res.rows) for (let j = 0; j < N; j++) cleared.add(rr * N + j);
+        for (const cc of res.cols) for (let j = 0; j < N; j++) cleared.add(j * N + cc);
+        g.heirloomCells = g.heirloomCells.filter((k) => !cleared.has(k));
+      }
+      // Flush accumulated bonus points + callout.
+      if (bloomBonus.points) {
+        gained += bloomBonus.points;
+        kit.fx.text(centre.x, centre.y - 55, bloomBonus.label, { color: "#ffe066", size: 20, life: 1.2 });
+        if (bloomBonus.chime) gardenSynth.sparkleChime();
+      }
+      // Bloom Fever trigger: sun >= 100 -> reset, fever = 3, free power if none held.
+      if (g.sun >= 100) {
+        g.sun = 0;
+        g.fever = 3;
+        g.feversTriggered += 1;
+        gardenSynth.bloomChord();
+        gardenSynth.sparkleChime();
+        kit.fx.ring(centre.x, centre.y, "#ffd166", L.cell * 3, { width: 6, life: 0.8 });
+        kit.fx.text(centre.x, centre.y - 80, "BLOOM FEVER! 2x", { color: "#ffd166", size: 28, life: 1.4 });
+        kit.toast("BLOOM FEVER! 2x", "#ffd166");
+        if (!g.powers.bomb && !g.powers.shuffle) earnPower();
+      }
     } else {
       g.sinceClear += 1;
-      // A combo survives two quiet turns; the third ends it.
       if (g.sinceClear >= 3 && g.combo) {
         const lost = g.combo;
         g.combo = 0;
         if (lost >= 2) {
           kit.toast("Streak lost", "#ffb3b3");
           kit.sound.tone(392, 0.2, { type: "triangle", slide: 262, vol: 0.16 });
-          // The HUD is redrawn right after this move, so the draining chip
-          // is drawn from drainLabel rather than by changing the old chip.
           drainLabel = multLabel(lost);
           setTimeout(() => {
             drainLabel = null;
@@ -724,9 +861,131 @@
     checkNewBest();
     if (!g.tray.some(Boolean)) deal();
     updateHud();
+    if (g.fever > 0) g.fever -= 1;
     save();
     checkStuck();
     return true;
+  }
+
+  function awardBouquet(idx, isRow) {
+    // Count tile colors 1..7 on the cleared line, ignoring pod cells 8..9.
+    const counts = {};
+    let distinct = 0;
+    for (let i = 0; i < N; i++) {
+      const v = isRow ? g.board[idx * N + i] : g.board[i * N + idx];
+      if (v >= 1 && v <= 7) {
+        if (!counts[v]) { counts[v] = 0; distinct += 1; }
+        counts[v] += 1;
+      }
+    }
+    let bonus = 0; let label = ""; let chime = false;
+    for (const col of Object.keys(counts)) {
+      if (counts[col] >= 5) { bonus = 120; label = "BOUQUET! +120"; break; }
+    }
+    if (!bonus && distinct >= 6) { bonus = 200; label = "RAINBOW BOUQUET! +200"; chime = true; }
+    if (bonus) {
+      g.bouquets += 1;
+      g.sun = Math.min(100, g.sun + Math.floor(bonus / 4));
+      bloomBonus.points += bonus;
+      bloomBonus.label = bloomBonus.label ? bloomBonus.label + " / " + label : label;
+      bloomBonus.chime = bloomBonus.chime || chime;
+    }
+  }
+
+  function processClears(before, res) {
+    // Dewdrop harvest: line clear (or bomb) through a dewdrop -> +120, +25 sun,
+    // sparkleChime, golden burst, 'GOLDEN DEW! +120', increment dewsHarvested.
+    // Pod cracks/detonations.
+    // Collect cleared cells from before that are now 0 in g.board and were special.
+    const clearedSpecial = [];
+    for (let i = 0; i < N * N; i++) {
+      if (before[i] && !g.board[i]) clearedSpecial.push(i);
+    }
+    // Dewdrops on cleared cells.
+    for (let i = g.dews.length - 1; i >= 0; i--) {
+      const d = g.dews[i];
+      if (clearedSpecial.includes(d.r * N + d.c)) {
+        bloomBonus.points += 120;
+        bloomBonus.label = bloomBonus.label ? bloomBonus.label + " / GOLDEN DEW! +120" : "GOLDEN DEW! +120";
+        g.dewsHarvested += 1;
+        g.sun = Math.min(100, g.sun + 25);
+        gardenSynth.sparkleChime();
+        g.dews.splice(i, 1);
+      }
+    }
+    // Stage-1 pods hit by line clear: crack to stage 2 unless cross/bomb.
+    // Stage-2 pods / cross / bomb: Chain Bloom detonation.
+    if (cross) {
+      // instant Chain Bloom detonation for all pods
+      detonatePods(res.rows, res.cols);
+    } else {
+      for (const rr of res.rows) crackPodInLine(rr, true);
+      for (const cc of res.cols) crackPodInLine(cc, false);
+    }
+  }
+
+  function crackPodInLine(idx, isRow) {
+    for (let i = 0; i < N; i++) {
+      const v = isRow ? g.board[idx * N + i] : g.board[i * N + idx];
+      if (v === POD_STAGE1) {
+        // crack in place: stage 1 -> 2, board stays occupied (9).
+        g.board[isRow ? idx * N + i : i * N + idx] = POD_STAGE2;
+        const p = g.pods.find((p) => p.r === (isRow ? idx : i) && p.c === (isRow ? i : idx));
+        if (p) p.stage = 2;
+        bloomBonus.points += 80;
+        bloomBonus.label = bloomBonus.label ? bloomBonus.label + " / CRACKED! +80" : "CRACKED! +80";
+        g.sun = Math.min(100, g.sun + 20);
+        gardenSynth.ceramicCrack();
+      }
+    }
+  }
+
+  function detonatePods(rows, cols) {
+    // Chain Bloom: remove pod cells hit by the cross/bomb, +250 each, +30 sun,
+    // increment podsBlossomed, clear up to 4 orthogonal neighbors (+15 each).
+    const hit = new Set();
+    for (const p of g.pods) {
+      const onRow = rows.includes(p.r);
+      const onCol = cols.includes(p.c);
+      if (onRow || onCol) hit.add(p.r * N + p.c);
+    }
+    const dropped = new Set(hit);
+    for (const key of hit) {
+      const r = Math.floor(key / N), c = key % N;
+      g.board[key] = 0;
+      g.pods = g.pods.filter((p) => !(p.r === r && p.c === c));
+      bloomBonus.points += 250;
+      bloomBonus.label = bloomBonus.label ? bloomBonus.label + " / CHAIN BLOOM! +250" : "CHAIN BLOOM! +250";
+      g.sun = Math.min(100, g.sun + 30);
+      g.podsBlossomed += 1;
+      gardenSynth.bloomChord();
+      kit.shake(8);
+      kit.haptic(32);
+      // Orthogonal neighbors.
+      for (const [dr, dc] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+        const nr = r + dr, nc = c + dc;
+        if (nr < 0 || nr >= N || nc < 0 || nc >= N) continue;
+        const nkey = nr * N + nc;
+        const nv = g.board[nkey];
+        if (!nv) continue;
+        if (nv === POD_STAGE1) {
+          g.board[nkey] = POD_STAGE2;
+          const p = g.pods.find((p) => p.r === nr && p.c === nc);
+          if (p) p.stage = 2;
+          bloomBonus.points += 15;
+        } else if (nv === POD_STAGE2) {
+          g.board[nkey] = 0;
+          dropped.add(nkey);
+          g.pods = g.pods.filter((p) => !(p.r === nr && p.c === nc));
+          bloomBonus.points += 120;
+        } else {
+          g.board[nkey] = 0;
+          dropped.add(nkey);
+          bloomBonus.points += 15;
+        }
+      }
+    }
+    g.heirloomCells = g.heirloomCells.filter((k) => !dropped.has(k));
   }
 
   function rand01() {
@@ -1047,6 +1306,7 @@
   let clock = 0;
   let flash = 0;
   let hitStop = 0; // 35 ms freeze on multi-line / cross clears before the ripple
+  let bloomBonus = { points: 0, label: "", chime: false }; // accumulated this turn
   // Visual spring-in animation for tray slots after a deal. The deal state is
   // set immediately (deterministic for __bloom / sim); only the visual slots
   // spring in after a staggered delay.
@@ -1107,7 +1367,7 @@
     ctx.fill();
   }
 
-  function block(x, y, s, colorIndex, alpha) {
+  function block(x, y, s, colorIndex, alpha, heirloom) {
     const col = COLORS[colorIndex] || COLORS[0];
     const inset = Math.max(1, s * 0.06);
     const a = alpha === undefined ? 1 : alpha;
@@ -1142,7 +1402,151 @@
     // players can always tell the blocks apart; the style shows in the bloom.
     ctx.fillStyle = "rgba(255,255,255,0.45)";
     glyph(col.glyph, x + s / 2, y + s * 0.52, s * 0.3);
+    // Heirloom glint: subtle golden rim + tiny corner star (glyph stays clear).
+    if (heirloom) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(255,220,110,0.9)";
+      ctx.lineWidth = Math.max(1, s * 0.07);
+      ctx.lineJoin = "round";
+      ctx.strokeRect(x + inset * 0.5, y + inset * 0.5, s - inset, s - inset);
+      ctx.fillStyle = "#ffd166";
+      FK.starPath(ctx, x + s * 0.16, y + s * 0.16, s * 0.11, s * 0.05, 5);
+      ctx.fill();
+      ctx.restore();
+    }
     ctx.globalAlpha = 1;
+  }
+
+  // Golden Dewdrop Bud: shimmering golden waterdrop gem with a circular
+  // countdown ring (ttl/5), pulsing at ttl === 1.
+  function drawDewdrop(x, y, s, ttl) {
+    const pulse = 1 + 0.15 * Math.sin(clock * 8) * (ttl === 1 ? 2 : 1);
+    const r = s * 0.26 * pulse;
+    const d = DEW_TTL;
+    ctx.save();
+    ctx.translate(x, y);
+    // Glow halo.
+    const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, r * 2);
+    grad.addColorStop(0, "rgba(255,220,110,0.5)");
+    grad.addColorStop(1, "rgba(255,220,110,0)");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 2, 0, TAU);
+    ctx.fill();
+    // Drop fill: golden waterdrop.
+    ctx.fillStyle = "#fff59d";
+    ctx.beginPath();
+    ctx.moveTo(0, -r * 0.75);
+    ctx.quadraticCurveTo(r * 0.6, r * 0.15, 0, r * 0.65);
+    ctx.quadraticCurveTo(-r * 0.6, r * 0.15, 0, -r * 0.75);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,209,102,0.9)";
+    ctx.lineWidth = Math.max(1, s * 0.05);
+    ctx.stroke();
+    // Highlight.
+    ctx.fillStyle = "rgba(255,255,255,0.8)";
+    ctx.beginPath();
+    ctx.arc(-r * 0.25, -r * 0.35, r * 0.18, 0, TAU);
+    ctx.fill();
+    // Countdown ring (ttl/5).
+    ctx.strokeStyle = "rgba(120,80,20,0.9)";
+    ctx.lineWidth = Math.max(2, s * 0.08);
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 1.05, -Math.PI / 2, -Math.PI / 2 + (ttl / d) * TAU);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Telegraphed sprout-mound outline (gentle trembling).
+  function drawPodWarn(x, y, s) {
+    const shake = Math.sin(clock * 14) * 0.8;
+    ctx.save();
+    ctx.translate(x + shake, y + Math.cos(clock * 11) * 0.6);
+    ctx.strokeStyle = "rgba(160,110,30,0.85)";
+    ctx.lineWidth = Math.max(1, s * 0.07);
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.arc(0, s * 0.08, s * 0.3, Math.PI * 0.25, Math.PI * 0.75);
+    ctx.lineTo(0, s * 0.5);
+    ctx.arc(0, s * 0.08, s * 0.3, Math.PI * 1.25, Math.PI * 1.75);
+    ctx.stroke();
+    ctx.fillStyle = "rgba(210,170,70,0.35)";
+    ctx.beginPath();
+    ctx.ellipse(0, s * 0.55, s * 0.28, s * 0.14, 0, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Stage-1 Seed Pod: textured bronze/amber seed pod with golden seam.
+  function drawSeedPod(x, y, s, stage, lit) {
+    ctx.save();
+    ctx.translate(x + s / 2, y + s / 2);
+    const r = s * 0.34;
+    ctx.fillStyle = stage === 1 ? "#b88622" : "#d9a422";
+    ctx.beginPath();
+    ctx.ellipse(0, 0, r, r * 0.85, 0, 0, TAU);
+    ctx.fill();
+    ctx.strokeStyle = "#ffd166";
+    ctx.lineWidth = Math.max(1, s * 0.06);
+    ctx.beginPath();
+    ctx.moveTo(0, -r * 0.9);
+    ctx.lineTo(0, r * 0.9);
+    ctx.stroke();
+    ctx.fillStyle = "rgba(255,209,102,0.5)";
+    ctx.beginPath();
+    ctx.arc(-r * 0.2, -r * 0.25, r * 0.16, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Stage-2 Rare Bulb: pulsing luminous golden bulb.
+  function drawRareBulb(x, y, s, lit) {
+    const pulse = 0.7 + 0.3 * Math.sin(clock * 9);
+    ctx.save();
+    ctx.translate(x + s / 2, y + s / 2);
+    const r = s * 0.32 * pulse;
+    const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, r * 1.5);
+    grad.addColorStop(0, "#fff7d6");
+    grad.addColorStop(0.5, "#ffd166");
+    grad.addColorStop(1, "rgba(217,164,34,0)");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = "#fff59d";
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.45, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Sun Meter: slim glowing bar along the top edge of the board frame.
+  function drawSunMeter() {
+    const s = L.cell;
+    const pad = 6;
+    const barW = s * N;
+    const barH = Math.max(4, s * 0.09);
+    const x = L.bx;
+    const y = L.by - barH - pad;
+    const fillW = (g.sun / 100) * barW;
+    // Track.
+    ctx.fillStyle = "rgba(10,8,16,0.35)";
+    roundRect(ctx, x - 1, y - 1, barW + 2, barH + 2, barH / 2);
+    ctx.fill();
+    // Fill: radiant gold, brighter during fever.
+    const grad = ctx.createLinearGradient(x, y, x + fillW, y);
+    grad.addColorStop(0, g.fever > 0 ? "#ffd166" : "#f5d76e");
+    grad.addColorStop(1, g.fever > 0 ? "#ffe066" : "#e9c45a");
+    ctx.fillStyle = grad;
+    roundRect(ctx, x, y, fillW, barH, barH / 2);
+    ctx.fill();
+    // Glow when near full.
+    if (g.sun >= 90) {
+      ctx.strokeStyle = "rgba(255,209,102,0.7)";
+      ctx.lineWidth = 2;
+      roundRect(ctx, x - 1, y - 1, barW + 2, barH + 2, barH / 2);
+      ctx.stroke();
+    }
   }
 
   function flower(x, y, s, colorIndex, k) {
@@ -1482,20 +1886,47 @@
         roundRect(ctx, x + 1.5, y + 1.5, s - 3, s - 3, s * 0.16);
         ctx.fill();
         const v = g.board[r * N + c];
-        if (v) {
+        const isHeirloom = g.heirloomCells.includes(r * N + c);
+        if (v === POD_STAGE1) {
+          drawSeedPod(x, y, s, 1, lit);
+        } else if (v === POD_STAGE2) {
+          drawRareBulb(x, y, s, lit);
+        } else if (v) {
           // Gently scale-pulse the tiles about to bloom.
           const pulseLit = lit ? 1 + 0.06 * Math.sin(clock * 9) : 1;
           const land = landed.find((l) => l.i === r * N + c);
           if (land) {
             const k = easeOutBack(clamp(land.t / 0.22, 0, 1));
             const sz = s * (0.6 + 0.4 * k) * pulseLit;
-            block(x + (s - sz) / 2, y + (s - sz) / 2, sz, lit ? drag.piece.color : v - 1);
+            block(x + (s - sz) / 2, y + (s - sz) / 2, sz, lit ? drag.piece.color : v - 1, undefined, isHeirloom);
           } else {
-            block(x, y, s, lit ? drag.piece.color : v - 1);
+            block(x, y, s, lit ? drag.piece.color : v - 1, undefined, isHeirloom);
           }
         }
+        // Golden Dewdrop Bud: drawn on top of empty or occupied cells.
+        const dew = g.dews.find((d) => d.r === r && d.c === c);
+        if (dew) drawDewdrop(x + s / 2, y + s / 2, s, dew.ttl);
+        // Telegraphed pod warn: trembling sprout-mound outline on empty cells.
+        if (g.podWarn && g.podWarn.r === r && g.podWarn.c === c && !v) drawPodWarn(x + s / 2, y + s / 2, s);
       }
     }
+    // Board frame glow during fever + compact badge on the top rim.
+    if (g.fever > 0) {
+      const pulse = 0.5 + 0.5 * Math.sin(clock * 6);
+      ctx.strokeStyle = `rgba(255,209,102,${0.35 + 0.25 * pulse})`;
+      ctx.lineWidth = 4;
+      roundRect(ctx, L.bx - 8, L.by - 8, size + 16, size + 16, 18);
+      ctx.stroke();
+      ctx.fillStyle = "#ffd166";
+      ctx.font = `700 ${Math.max(11, s * 0.3)}px system-ui, sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(`FEVER 2x (${g.fever})`, L.bx + size / 2, L.by - s * 0.42);
+      ctx.textAlign = "start";
+      ctx.textBaseline = "alphabetic";
+    }
+    // Sun Meter: slim glowing bar along the top edge of the board frame.
+    drawSunMeter();
     // Glowing clear-preview beams: illuminate entire rows/cols the drag would
     // clear with pulsing golden/emerald sunlight bands.
     drawClearBeams(lines);
