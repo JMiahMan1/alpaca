@@ -504,7 +504,11 @@ class Catalog:
         routes, report = discover_local(http_get, engines=engines)
         rows.extend(routes)
         reports.append(report)
-        counts = self.reconcile(rows)
+        # A source that failed to answer this pass must not tombstone the
+        # routes it owns: absence of evidence from a broken source is not
+        # evidence of disappearance.
+        failed = frozenset(item.source for item in reports if item.errors)
+        counts = self.reconcile(rows, failed_sources=failed)
         return RefreshReport(
             inserted=counts["inserted"],
             updated=counts["updated"],
@@ -514,12 +518,19 @@ class Catalog:
             observed_at=utc_now_iso(),
         )
 
-    def reconcile(self, rows: Iterable[DiscoveredRoute], now: str | None = None) -> dict[str, int]:
+    def reconcile(
+        self,
+        rows: Iterable[DiscoveredRoute],
+        now: str | None = None,
+        failed_sources: frozenset[str] | None = None,
+    ) -> dict[str, int]:
         """Upsert every discovered route and tombstone the disappeared ones.
 
         Rows are keyed by ``(provider_id, native_id)``: a union never loses an
         exact native ID, and a route that stops being discovered is tombstoned
-        so historical scores and job evidence stay reproducible.
+        so historical scores and job evidence stay reproducible. Routes owned
+        by a source listed in ``failed_sources`` are exempt: that source did
+        not answer, so its absence proves nothing.
         """
         stamp = now or utc_now_iso()
         merged: dict[str, DiscoveredRoute] = {}
@@ -560,7 +571,7 @@ class Catalog:
                             route.context_tokens,
                             route.context_provenance,
                             int(route.tool_support),
-                            int(route.vision),
+                            int(route.vision) if route.vision is not None else 0,
                             json.dumps(list(route.modalities)),
                             stamp,
                             stamp,
@@ -568,11 +579,18 @@ class Catalog:
                     )
                     inserted += 1
                 else:
+                    # Known values survive a discovery that reports less: a
+                    # source that does not price a model does not un-price it,
+                    # and an unknown context never erases a measured one.
                     conn.execute(
-                        "UPDATE routes SET model_id=?, display_name=?, access_type=?, free=?, price_in_microusd=?,"
-                        " price_out_microusd=?, price_observed_at=?, quota_group=?, concurrency_group=?,"
-                        " privacy_class=?, context_tokens=?, context_provenance=?, tool_support=?, vision=?,"
-                        " modalities_json=?, tombstoned=0, last_seen_at=? WHERE id=?",
+                        "UPDATE routes SET model_id=?, display_name=COALESCE(NULLIF(?, ''), display_name),"
+                        " access_type=?, free=?, price_in_microusd=COALESCE(?, price_in_microusd),"
+                        " price_out_microusd=COALESCE(?, price_out_microusd),"
+                        " price_observed_at=COALESCE(?, price_observed_at), quota_group=?, concurrency_group=?,"
+                        " privacy_class=?, context_tokens=COALESCE(?, context_tokens),"
+                        " context_provenance=CASE WHEN ? = 'unknown' THEN context_provenance ELSE ? END,"
+                        " tool_support=?, vision=COALESCE(?, vision), modalities_json=COALESCE(?, modalities_json),"
+                        " tombstoned=0, last_seen_at=? WHERE id=?",
                         (
                             model_id,
                             route.display_name,
@@ -586,8 +604,9 @@ class Catalog:
                             route.privacy_class,
                             route.context_tokens,
                             route.context_provenance,
+                            route.context_provenance,
                             int(route.tool_support),
-                            int(route.vision),
+                            int(route.vision) if route.vision is not None else None,
                             json.dumps(list(route.modalities)),
                             stamp,
                             existing["id"],
@@ -595,12 +614,19 @@ class Catalog:
                     )
                     updated += 1
             tombstoned = 0
-            for row in conn.execute("SELECT id FROM routes WHERE tombstoned=0").fetchall():
-                if row["id"] not in seen:
-                    conn.execute(
-                        "UPDATE routes SET tombstoned=1, last_seen_at=? WHERE id=?", (stamp, row["id"])
-                    )
-                    tombstoned += 1
+            live_rows = conn.execute(
+                "SELECT r.id AS id, p.adapter AS adapter FROM routes r"
+                " JOIN providers p ON p.id=r.provider_id WHERE r.tombstoned=0"
+            ).fetchall()
+            for row in live_rows:
+                if row["id"] in seen:
+                    continue
+                if failed_sources and _source_for_adapter(str(row["adapter"] or "")) in failed_sources:
+                    continue
+                conn.execute(
+                    "UPDATE routes SET tombstoned=1, last_seen_at=? WHERE id=?", (stamp, row["id"])
+                )
+                tombstoned += 1
         return {
             "inserted": inserted,
             "updated": updated,
@@ -616,6 +642,13 @@ class Catalog:
                 "INSERT INTO providers (id, adapter, account_group, enabled, privacy_class, config_version, created_at)"
                 " VALUES (?,?,?,1,?,1,?)",
                 (route.provider, route.adapter, f"account:{route.provider}", privacy, stamp),
+            )
+        else:
+            # A provider discovered again under a different adapter or privacy
+            # class is recorded as discovered now, not as it was first seen.
+            conn.execute(
+                "UPDATE providers SET adapter=?, privacy_class=? WHERE id=?",
+                (route.adapter, privacy, route.provider),
             )
         return route.provider
 
@@ -637,6 +670,26 @@ class Catalog:
                     stamp,
                 ),
             )
+        else:
+            # A discovery that knows more refreshes the model row; one that
+            # knows less (empty family, no context, unknown provenance) does
+            # not erase what was known.
+            conn.execute(
+                "UPDATE models SET family=COALESCE(NULLIF(?, ''), family),"
+                " snapshot=COALESCE(NULLIF(?, ''), snapshot), modalities_json=COALESCE(?, modalities_json),"
+                " context_tokens=COALESCE(?, context_tokens), output_tokens=COALESCE(?, output_tokens),"
+                " provenance_json=CASE WHEN ? = 'unknown' THEN provenance_json ELSE ? END WHERE id=?",
+                (
+                    route.family,
+                    route.snapshot,
+                    json.dumps(list(route.modalities)) if route.modalities else None,
+                    route.context_tokens,
+                    route.output_tokens,
+                    route.context_provenance,
+                    route.context_provenance,
+                    model_id,
+                ),
+            )
         return model_id
 
     def routes(self, include_tombstoned: bool = False) -> list[dict[str, Any]]:
@@ -648,6 +701,19 @@ class Catalog:
         if not include_tombstoned:
             sql += " WHERE r.tombstoned=0"
         return self.store.fetchall(sql + " ORDER BY r.native_id")
+
+
+def _source_for_adapter(adapter: str) -> str:
+    """The discovery source that owns routes reached through an adapter.
+
+    A failed source must not tombstone the routes it owns, and a route row
+    knows its source through its provider's adapter.
+    """
+    if adapter == LOCAL_ADAPTER:
+        return "local"
+    if adapter == "opencode_cli":
+        return "opencode"
+    return "online_providers"
 
 
 def quota_group(route: DiscoveredRoute) -> str:

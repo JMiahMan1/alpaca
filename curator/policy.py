@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import Any
 
 from .probes import RouteProbeState
+from .provider_status import provider_vision_caveat
 from .scoring import (
     KINDS,
     SCORING_VERSION,
@@ -427,6 +428,65 @@ def build_certificate(
     return FreeExhaustionCertificate(job_id=job_id, kind=kind, entries=entries, created_at=now or utc_now_iso())
 
 
+def route_vision_caveat(route: dict[str, Any]) -> str | None:
+    """The provider's graphics and image caveat for a route, if any.
+
+    A local route is never caveated: a local GPU vision model is not a
+    hosted attachment path, so local vision keeps its rank.
+    """
+    if str(route.get("privacy_class") or "") == "local":
+        return None
+    provider = str(route.get("provider_id") or route.get("provider") or "")
+    return provider_vision_caveat(provider)
+
+
+def demote_caveated_vision(
+    candidates: Sequence[Candidate],
+    constraints: Constraints,
+) -> tuple[list[Candidate], list[str]]:
+    """Rank caveated vision routes behind clean vision routes of the same tier.
+
+    A provider caveat describes how a hosted provider handles an attachment,
+    never how strong a model is, so it changes no capability score. It only
+    reorders vision routes inside a tier: a caveated route stays eligible
+    as a fallback, and a text-only route is never promoted above it. Free
+    routes still rank above paid routes.
+    """
+    if not (constraints.needs_vision or constraints.kind == "vision_research"):
+        return list(candidates), []
+    ordered = list(candidates)
+    notes: list[str] = []
+    for tier in ("free", "paid"):
+        indexes = [
+            index
+            for index, candidate in enumerate(ordered)
+            if candidate.tier == tier and candidate.route.get("vision")
+        ]
+        if not indexes:
+            continue
+        clean: list[Candidate] = []
+        caveated: list[Candidate] = []
+        for candidate in (ordered[index] for index in indexes):
+            caveat = route_vision_caveat(candidate.route)
+            if caveat:
+                candidate.reasons.append(f"provider graphics/image caveat: {caveat}")
+                caveated.append(candidate)
+            else:
+                clean.append(candidate)
+        if not caveated:
+            continue
+        for position, candidate in zip(indexes, clean + caveated, strict=True):
+            ordered[position] = candidate
+        for candidate in caveated:
+            provider = str(candidate.route.get("provider_id") or candidate.route.get("provider") or "")
+            native = str(candidate.route.get("native_id") or "")
+            if clean:
+                notes.append(f"vision route {native} demoted behind clean vision routes: {provider} caveat")
+            else:
+                notes.append(f"vision route {native} kept as fallback with caveat: {provider} caveat")
+    return ordered, notes
+
+
 def select(
     store: Store,
     constraints: Constraints,
@@ -462,11 +522,12 @@ def select(
         paid_allowed=not constraints.free_only,
         track=job_track_record(store, now_epoch=now_epoch),
     )
+    ranked, caveat_notes = demote_caveated_vision(ranked, constraints)
     free_ranked = [candidate for candidate in ranked if candidate.tier == "free"]
     paid_ranked = [candidate for candidate in ranked if candidate.tier == "paid"]
 
     requested = constraints.requested_native_id
-    reasons: list[str] = []
+    reasons: list[str] = list(caveat_notes)
     if requested:
         # A caller may request a native model, but a paid first model and the
         # Cline Kimi ban still bite.

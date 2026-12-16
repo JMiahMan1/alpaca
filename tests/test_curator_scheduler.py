@@ -112,6 +112,34 @@ def test_provider_caps_are_measured_defaults(store):
     assert leases.capacity("local:single-gpu") == 1
 
 
+def test_an_unparseable_expiry_is_an_expired_lease(store):
+    # A corrupted expiry must not hold a slot forever: unparseable means gone.
+    leases = LeaseManager(store, clock=lambda: 1_700_000_000.0)
+    store.execute(
+        "INSERT INTO leases (resource_id, owner_id, fencing_token, expires_at, heartbeat_at)"
+        " VALUES ('slot:account:openrouter:1', 'job_gone', 'fence_x', 'not-a-time', 't')"
+    )
+    assert leases.live_leases("account:openrouter") == []
+    lease = leases.acquire("account:openrouter", "job_new")
+    assert lease is not None  # the corrupt row holds no slot
+
+
+def test_a_stale_fencing_token_cannot_release_a_reclaimed_slot(store):
+    leases = LeaseManager(store, clock=lambda: 1_700_000_000.0)
+    first = leases.acquire("account:openrouter", "job_1")
+    assert first is not None
+    # The slot is reclaimed by someone else (expired, then re-acquired).
+    store.execute("DELETE FROM leases WHERE resource_id=?", (first.resource_id,))
+    second = leases.acquire("account:openrouter", "job_2")
+    assert second is not None and second.fencing_token != first.fencing_token
+    # The old owner releases late: it must not delete the new holder's lease.
+    leases.release(first)
+    assert leases.holders("account:openrouter") == ["job_2"]
+    # The current holder releases its own lease with its own token.
+    leases.release(second)
+    assert leases.holders("account:openrouter") == []
+
+
 def test_jobs_load_as_scheduler_views(store):
     store.execute(
         "INSERT INTO jobs (id, worktree, branch, branch_generation, lane, priority, kind, state, created_at, updated_at)"

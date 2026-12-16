@@ -222,3 +222,47 @@ def test_a_private_job_never_selects_a_hosted_route(tmp_path, store, env, monkey
     assert selection["ranked"] == []
     excluded = {item["native_id"]: item["reason"] for item in selection["excluded"]}
     assert excluded["opencode/deepseek-v4.1-flash-free"] == "privacy_ineligible"
+
+
+def test_the_sweep_command_runs_without_a_job(tmp_path, store, monkeypatch, capsys):
+    # A standalone sweep has no job to attach to: it must not crash on the
+    # job_events foreign key, and it is logged in sweep_log.
+    harness = FakeHarness()
+    monkeypatch.setattr(curator_main, "OpenCodeClient", lambda: harness)
+
+    assert curator_main.main(["sweep"], store=store) == 0
+    out = capsys.readouterr().out
+    payload = json.loads(out.strip().splitlines()[-1])
+    assert payload["event"] == "SWEEP"
+    rows = store.fetchall("SELECT * FROM sweep_log")
+    assert len(rows) == 1
+    first_id = rows[0]["id"]
+    assert rows[0]["job_id"] is None
+    assert rows[0]["dry_run"] == 0
+
+    assert curator_main.main(["sweep", "--dry-run"], store=store) == 0
+    capsys.readouterr()
+    rows = store.fetchall("SELECT * FROM sweep_log")
+    assert len(rows) == 2
+    dry = [row for row in rows if row["id"] != first_id]
+    assert dry and dry[0]["dry_run"] == 1
+
+
+def test_watch_ends_on_a_cancelled_job(store):
+    from curator.api import CuratorAPI
+
+    api = CuratorAPI(store)
+    job_id = api.supervisor.create_job(worktree="/w", brief_path="/b")
+    api.supervisor.emit(job_id, "CANCELLED", {"job_id": job_id, "was": "running"})
+    events = list(api.watch(job_id, poll_s=0.0, sleep=lambda _s: None))
+    types = [event["type"] for event in events]
+    assert "CANCELLED" in types
+
+
+def test_watch_of_a_missing_job_raises(store):
+    from curator.api import CuratorAPI
+
+    api = CuratorAPI(store)
+    # A watch on a job that does not exist must not poll an empty list forever.
+    with pytest.raises(KeyError):
+        list(api.watch("job_nope", poll_s=0.0, sleep=lambda _s: None))

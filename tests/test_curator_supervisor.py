@@ -1687,3 +1687,84 @@ def test_git_gives_each_changed_file_before_and_after(worktree):
 
     texts = GitRepo(worktree, subprocess_runner).changed_file_texts(base)
     assert texts == {"fix.py": (None, "print('fixed')\n")}
+
+
+# ------------------------------------------------------- completion honesty
+def test_a_checklist_item_that_says_not_done_is_not_accounted_for():
+    # A truthy status is not evidence: "not done", "pending" and the rest of
+    # the not-done family must not count as accounted for.
+    assert not WorkerReport(checklist=[{"item": "fix", "status": "not done"}]).checklist_accounted()
+    assert not WorkerReport(checklist=[{"item": "fix", "status": "pending"}]).checklist_accounted()
+    assert not WorkerReport(checklist=[{"item": "fix", "status": ""}]).checklist_accounted()
+    assert WorkerReport(checklist=[{"item": "fix", "status": "done"}]).checklist_accounted()
+    assert not WorkerReport(checklist=[]).checklist_accounted()
+
+
+def test_a_healthy_log_mentioning_compression_does_not_block_done(store, worktree, harness, tmp_path, monkeypatch):
+    # The context-limit check matches context failures precisely: a worker
+    # that compressed something and carried on is not a context failure.
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    job = supervisor.job(job_id) or {}
+    job["base_sha"] = git_head(worktree)
+    sha = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+    report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=sha)
+    verified, reasons = supervisor.verify_completion(
+        job, WorkerReport.load(report), "the worker compressed the diff and moved on"
+    )
+    assert verified, reasons
+
+
+def test_transport_retries_count_each_attempt_once(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+
+    def behavior(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        def on_poll(polls: int) -> int | None:
+            if state.log_path and not Path(state.log_path).exists():
+                Path(state.log_path).write_text("fetch failed: connection reset\n", encoding="utf-8")
+            return 1
+
+        return ScriptedHandle(on_poll, exit_code=1)
+
+    supervisor = make_supervisor(store, harness, behavior, clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+    assert result["status"] == "failed"
+    # Four attempts on one route: the first try plus three transport retries.
+    # The counter used to add the cumulative per-route total on every retry
+    # and reported 10 for the same run.
+    assert result["attempts"] == 4
+    attempts = store.fetchall("SELECT * FROM attempts WHERE job_id=?", (job_id,))
+    assert len(attempts) == 4
+    assert all(row["error_class"] == "transport_error" for row in attempts)
+
+
+def test_a_cancelling_job_that_never_ran_ends_cancelled(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    store.execute("UPDATE jobs SET state='cancelling' WHERE id=?", (job_id,))
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+    assert result["status"] == "cancelled"
+    assert (supervisor.job(job_id) or {})["state"] == "cancelled"
+    assert "CANCELLED" in event_types(store, job_id)
+
+
+def test_a_job_fails_closed_when_another_run_holds_the_worktree_lease(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    leases = LeaseManager(store, clock=clock)
+    supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), clock, leases=leases)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    holder = leases.acquire_worktree(worktree, "job_other")
+    assert holder is not None
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+    assert result["status"] == "failed"
+    assert "worktree lease" in result["reason"]
+    # The other job still holds its lease; this run released nothing.
+    row = store.fetchone("SELECT * FROM leases WHERE resource_id=?", (holder.resource_id,))
+    assert row is not None and row["owner_id"] == "job_other"

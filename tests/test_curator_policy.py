@@ -18,10 +18,12 @@ from curator.policy import (
     active_approvals,
     bootstrap_scores,
     build_certificate,
+    demote_caveated_vision,
     is_denied,
     is_paid_last_resort,
     over_budget,
     paid_disposition,
+    route_vision_caveat,
     select,
     store_paid_approval,
 )
@@ -363,6 +365,95 @@ def test_an_approval_is_bound_to_job_route_cost_and_expiry(tmp_path):
         "INSERT INTO jobs (id, worktree, state, created_at, updated_at) VALUES ('job_2', '/w', 'queued', 't', 't')"
     )
     assert active_approvals(store, "job_2") == []
+    store.close()
+
+
+def test_hosted_nvidia_and_orcarouter_vision_routes_demote_behind_clean_routes(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    nim_vl = route_row("nvidia/nvidia/nemotron-super-vl", vision=1, family="nemotron-super-vl")
+    orca_vl = route_row("orcarouter/qwen/qwen-vl-free", vision=1, family="qwen-vl")
+    clean_vl = route_row("opencode/nemotron-super-vl-free", vision=1, family="nemotron-super-vl")
+    local_vl = local_route_row(native_id="alpaca-local/qwen-vl", vision=1, family="qwen-vl")
+    routes = [nim_vl, orca_vl, clean_vl, local_vl]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+
+    selection = select(
+        store,
+        Constraints(kind="vision_research", needs_vision=True, privacy="dev"),
+        routes,
+        states,
+        scores,
+    )
+    ranked_ids = [c.route["native_id"] for c in selection.ranked]
+    clean_positions = [ranked_ids.index(clean_vl["native_id"]), ranked_ids.index(local_vl["native_id"])]
+    caveated_positions = [ranked_ids.index(nim_vl["native_id"]), ranked_ids.index(orca_vl["native_id"])]
+    assert max(clean_positions) < min(caveated_positions)
+    for c in selection.ranked:
+        if c.route["provider_id"] in ("nvidia", "orcarouter"):
+            assert any("provider graphics/image caveat:" in r for r in c.reasons)
+        else:
+            assert not any("provider graphics/image caveat:" in r for r in c.reasons)
+    assert any("nvidia caveat" in note and "demoted behind clean vision routes" in note for note in selection.reasons)
+    assert any("orcarouter caveat" in note and "demoted behind clean vision routes" in note for note in selection.reasons)
+    store.close()
+
+
+def test_caveated_vision_route_stays_eligible_as_fallback_with_caveat_note(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    nim_vl = route_row("nvidia/nvidia/nemotron-super-vl", vision=1, family="nemotron-super-vl")
+    orca_vl = route_row("orcarouter/qwen/qwen-vl-free", vision=1, family="qwen-vl")
+    routes = [nim_vl, orca_vl]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+
+    selection = select(
+        store,
+        Constraints(kind="vision_research", needs_vision=True, privacy="dev"),
+        routes,
+        states,
+        scores,
+    )
+    ranked_ids = [c.route["native_id"] for c in selection.ranked]
+    assert set(ranked_ids) == {nim_vl["native_id"], orca_vl["native_id"]}
+    assert any("kept as fallback with caveat" in note for note in selection.reasons)
+    assert not any("demoted behind clean vision routes" in note for note in selection.reasons)
+    store.close()
+
+
+def test_local_gpu_vision_route_is_never_caveated():
+    local_gpu = local_route_row(native_id="alpaca-local/nvidia-nemotron-vl", vision=1)
+    assert route_vision_caveat(local_gpu) is None
+    # Even if a local route somehow carried provider_id="nvidia", privacy_class="local" exempts it.
+    local_override = {**local_gpu, "provider_id": "nvidia"}
+    assert route_vision_caveat(local_override) is None
+
+
+def test_non_vision_tasks_are_unaffected_by_vision_caveats(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    nim_route = route_row(KIMI_NIM, vision=1, family="kimi-k3.1-pro")
+    orca_route = route_row("orcarouter/z-ai/glm-free", vision=1, family="glm")
+    routes = [nim_route, orca_route, route_row(DS_FREE, family="deepseek-v4.1-flash")]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+
+    selection = select(
+        store,
+        Constraints(kind="frontend_ui", needs_vision=False, privacy="dev"),
+        routes,
+        states,
+        scores,
+    )
+    reordered, notes = demote_caveated_vision(
+        selection.ranked,
+        Constraints(kind="frontend_ui", needs_vision=False, privacy="dev"),
+    )
+    assert [c.route["id"] for c in reordered] == [c.route["id"] for c in selection.ranked]
+    assert notes == []
+    assert not any("caveat" in note for note in selection.reasons)
     store.close()
 
 

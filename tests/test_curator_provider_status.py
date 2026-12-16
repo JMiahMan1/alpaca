@@ -5,14 +5,18 @@ from __future__ import annotations
 import time
 from datetime import UTC
 
+import pytest
+
 from curator.provider_status import (
     PROVIDER_SPECS,
     ProviderRegistry,
     classify_http_status,
     credential_hash,
+    parse_reset,
     poll_openrouter,
     poll_orcarouter,
     poll_provider,
+    provider_vision_caveat,
     redact,
 )
 from curator.store import Store
@@ -152,6 +156,93 @@ def test_redaction_strips_credential_shaped_substrings():
 def test_every_spec_has_a_free_group():
     for provider, spec in PROVIDER_SPECS.items():
         assert spec["free_group"], provider
+
+
+def test_hosted_nvidia_and_orcarouter_carry_a_graphics_caveat():
+    for provider in ("nvidia", "orcarouter"):
+        caveat = provider_vision_caveat(provider)
+        assert caveat, provider
+        assert "image" in caveat.lower() or "graphic" in caveat.lower()
+
+
+def test_a_provider_without_a_graphics_caveat_has_none():
+    for provider in ("opencode", "opencode_zen", "openrouter", "google", "local_proxy"):
+        assert provider_vision_caveat(provider) is None, provider
+
+
+def test_the_local_provider_is_never_caveated():
+    # A local GPU vision model is not a hosted attachment path.
+    assert provider_vision_caveat("local_proxy") is None
+    assert "vision_caveat" not in PROVIDER_SPECS["local_proxy"]
+
+
+def test_a_graphics_caveat_is_recorded_once_per_provider_not_per_model():
+    assert provider_vision_caveat("nvidia") == PROVIDER_SPECS["nvidia"]["vision_caveat"]
+    assert provider_vision_caveat("orcarouter") == PROVIDER_SPECS["orcarouter"]["vision_caveat"]
+    # Every provider without a caveat has no key at all.
+    for provider, spec in PROVIDER_SPECS.items():
+        if provider not in ("nvidia", "orcarouter"):
+            assert "vision_caveat" not in spec, provider
+
+
+def test_a_429_that_names_its_rate_limit_is_rate_limited_not_spent_quota():
+    # "rate limit" contains "limit": checked before the quota branch, or every
+    # 429 that names its own limit reads as spent quota.
+    state, _code = classify_http_status(429, '{"error": "Rate limit reached for model X"}', {})
+    assert state == "rate_limited"
+    state, _code = classify_http_status(429, "too many requests", {})
+    assert state == "rate_limited"
+    state, _code = classify_http_status(429, "quota exceeded for the day", {})
+    assert state == "quota_exhausted"
+
+
+def test_redaction_strips_provider_key_formats():
+    text = (
+        "key AIzaSyA1234567890abcdefghij and nvapi-abcdef1234567890 "
+        "gsk_abcdef1234567890 hf_abcdef1234567890 leaked"
+    )
+    cleaned = redact(text)
+    for secret in (
+        "AIzaSyA1234567890abcdefghij",
+        "nvapi-abcdef1234567890",
+        "gsk_abcdef1234567890",
+        "hf_abcdef1234567890",
+    ):
+        assert secret not in cleaned
+    assert "[redacted]" in cleaned
+
+
+def test_reset_times_parse_spelled_out_durations_and_millisecond_epochs():
+    now = 1_764_720_000.0
+    assert parse_reset("retry in 2 hours 15 minutes", now) == now + 2 * 3600 + 15 * 60
+    assert parse_reset("retry in 45 seconds", now) == now + 45
+    epoch_ms = int((now + 3600) * 1000)
+    assert parse_reset(f"retry in {epoch_ms}", now) == pytest.approx(now + 3600, abs=0.001)
+    # A millisecond epoch far from now is not a reset we can trust.
+    assert parse_reset("retry in 1000000000000", now) is None
+
+
+def test_set_active_refuses_an_account_from_another_provider(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    registry = ProviderRegistry(store)
+    openrouter = registry.register_account("openrouter", label="primary", secret="k")
+    with pytest.raises(KeyError):
+        registry.set_active("nvidia", openrouter)
+    # The refusal happens before any deactivation: the owner is untouched.
+    assert registry.accounts("openrouter")[0]["active"] == 1
+    store.close()
+
+
+def test_ranked_status_ignores_an_inactive_account(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    registry = ProviderRegistry(store)
+    account = registry.register_account("openrouter", label="primary", secret="k", active=False)
+    registry.record_status(
+        account, source="api", remaining={"paid_credit_usd": 4.5}, observed_at=_iso(time.time() - 30)
+    )
+    # An inactive account's snapshots are history, not current capacity.
+    assert registry.ranked_status("openrouter") is None
+    store.close()
 
 
 def _iso(epoch: float) -> str:

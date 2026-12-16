@@ -72,32 +72,56 @@ def subprocess_runner(
 
     ``to_file`` buffers stdout to a temporary file and reads it back, which is
     how the OpenCode catalog must be read (a pipe truncates the response).
+    ``stdin_text`` feeds the child's stdin exactly; without it stdin is closed.
     """
     if to_file:
         with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as handle:
-            proc = subprocess.run(
-                argv,
-                cwd=cwd,
-                stdin=None if stdin_text is None else subprocess.DEVNULL,
-                stdout=handle,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout,
-                env=env,
-            )
+            if stdin_text is None:
+                proc = subprocess.run(
+                    argv,
+                    cwd=cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=handle,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=timeout,
+                    env=env,
+                )
+            else:
+                # ``input`` and ``stdin`` are mutually exclusive in subprocess.
+                proc = subprocess.run(
+                    argv,
+                    cwd=cwd,
+                    input=stdin_text,
+                    stdout=handle,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=timeout,
+                    env=env,
+                )
             handle.seek(0)
             stdout = handle.read()
         return CommandResult(list(argv), proc.returncode, stdout, proc.stderr or "")
-    proc = subprocess.run(
-        argv,
-        cwd=cwd,
-        input=stdin_text,
-        stdin=None if stdin_text is None else subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=env,
-    )
+    if stdin_text is None:
+        proc = subprocess.run(
+            argv,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+    else:
+        proc = subprocess.run(
+            argv,
+            cwd=cwd,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
     return CommandResult(list(argv), proc.returncode, proc.stdout, proc.stderr)
 
 
@@ -117,17 +141,31 @@ class RunHandle:
     def wait(self, timeout: float | None = None) -> int:
         return self.proc.wait(timeout=timeout)
 
-    def terminate(self) -> None:
-        """Interrupt the whole process group, never just the client."""
+    def terminate(self, grace_s: float = 10.0) -> None:
+        """Interrupt the whole process group, escalating until it is gone.
+
+        Killing the client alone leaves the server session alive, so the signal
+        goes to the process group. A process that ignores SIGINT is escalated
+        to SIGTERM and then SIGKILL, and each step waits a bounded grace so the
+        caller never blocks on a process that will not die.
+        """
         if self.proc.poll() is not None:
             return
-        try:
-            os.killpg(self.pgid or self.proc.pid, signal.SIGINT)
-        except (ProcessLookupError, PermissionError):
+        group = self.pgid or self.proc.pid
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
             try:
-                self.proc.terminate()
-            except ProcessLookupError:
+                os.killpg(group, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                with contextlib.suppress(ProcessLookupError):
+                    if sig is signal.SIGKILL:
+                        self.proc.kill()
+                    else:
+                        self.proc.terminate()
+            try:
+                self.proc.wait(timeout=grace_s)
                 return
+            except subprocess.TimeoutExpired:
+                continue
 
 
 class HarnessClient(Protocol):
@@ -190,6 +228,8 @@ class EventActivity:
         self._seen: dict[str, float] = {}
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._proc: subprocess.Popen[str] | None = None
+        self._stop = threading.Event()
 
     def feed_line(self, line: str) -> None:
         if not line.startswith("data:"):
@@ -209,7 +249,24 @@ class EventActivity:
         with self._lock:
             return self._seen.get(session_id)
 
+    def stop(self) -> None:
+        """Stop the event stream and its reader thread, closing the pipe.
+
+        The thread is a daemon, but a long-lived service must not leak its
+        ``opencode api GET /api/event`` subprocess and stdout pipe per restart.
+        """
+        self._stop.set()
+        proc = self._proc
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5.0)
+
     def _ensure_running(self) -> None:
+        if self._stop.is_set():
+            return
         if self._thread is not None and self._thread.is_alive():
             return
         self._thread = threading.Thread(target=self._read, name="opencode-events", daemon=True)
@@ -223,16 +280,19 @@ class EventActivity:
                 text=True, bufsize=1,
             )
         except OSError:
-            time.sleep(30)  # evidence only; the next read starts it again
+            self._stop.wait(30)  # evidence only; the next read starts it again
             return
+        self._proc = proc
         try:
             assert proc.stdout is not None
             for line in proc.stdout:
+                if self._stop.is_set():
+                    break
                 self.feed_line(line.strip())
         finally:
             with contextlib.suppress(Exception):
                 proc.kill()
-            time.sleep(5)  # the stream ended: do not spin while the server restarts
+            self._stop.wait(5)  # the stream ended: do not spin while the server restarts
 
 
 class OpenCodeClient:
@@ -246,6 +306,10 @@ class OpenCodeClient:
     def last_activity(self, session_id: str) -> float | None:
         """When the session last streamed output (reasoning, text or a tool), if seen."""
         return self.events.last(session_id)
+
+    def close(self) -> None:
+        """Release the event-stream subprocess and thread (service shutdown)."""
+        self.events.stop()
 
     # ------------------------------------------------------------------ api io
     def api_get(self, path: str, *, cwd: str) -> Any:

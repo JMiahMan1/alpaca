@@ -311,7 +311,37 @@ def _migration_005(conn: sqlite3.Connection) -> None:
     conn.executescript("ALTER TABLE jobs ADD COLUMN requested_model TEXT;")
 
 
-_MIGRATIONS: Sequence = (_migration_001, _migration_002, _migration_003, _migration_004, _migration_005)
+def _migration_006(conn: sqlite3.Connection) -> None:
+    # Caller constraints a submitted job must carry across a restart, so a
+    # resumed run asks for the same context, vision, scope, and fix size; and a
+    # durable log for session-cleanup sweeps that are not tied to one job.
+    conn.executescript(
+        """
+        ALTER TABLE jobs ADD COLUMN min_context INTEGER;
+        ALTER TABLE jobs ADD COLUMN needs_vision INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE jobs ADD COLUMN small_fix INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE jobs ADD COLUMN owner_scope TEXT;
+        CREATE TABLE sweep_log (
+            id TEXT PRIMARY KEY,
+            job_id TEXT REFERENCES jobs(id),
+            deleted_json TEXT,
+            kept_json TEXT,
+            skipped_user INTEGER NOT NULL DEFAULT 0,
+            dry_run INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+
+
+_MIGRATIONS: Sequence = (
+    _migration_001,
+    _migration_002,
+    _migration_003,
+    _migration_004,
+    _migration_005,
+    _migration_006,
+)
 
 
 class Store:
@@ -477,7 +507,11 @@ class Store:
                 ).fetchall()
             ]
             for job_id in finished:
+                # Reviews and approvals reference the job too: foreign keys are
+                # on, so they go before the parent or every sweep fails.
                 conn.execute("DELETE FROM job_events WHERE job_id=?", (job_id,))
+                conn.execute("DELETE FROM reviews WHERE job_id=?", (job_id,))
+                conn.execute("DELETE FROM approvals WHERE job_id=?", (job_id,))
                 conn.execute(
                     "DELETE FROM sessions WHERE attempt_id IN (SELECT id FROM attempts WHERE job_id=?)",
                     (job_id,),

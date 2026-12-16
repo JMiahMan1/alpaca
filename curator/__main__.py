@@ -147,6 +147,11 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
         priority=args.priority,
         privacy=args.privacy,
         requested_by=args.requested_by,
+        requested_model=args.model,
+        min_context=args.min_context,
+        needs_vision=args.vision,
+        small_fix=args.small_fix,
+        owner_scope=args.owner_scope,
     )
     log_dir = str(job_artifact_dir(job_id) / "attempts")
     api.supervisor.launcher = make_harness_launcher(api.harness, worktree=args.worktree, log_dir=log_dir)
@@ -264,7 +269,9 @@ def cmd_sweep(args: argparse.Namespace, store: Store) -> int:
 
     job_dirs = [job["worktree"] for job in api.jobs() if job.get("worktree")]
     result = cleanup_sweep(api.harness, job_dirs=job_dirs, dry_run=args.dry_run)
-    record_sweep(store, result)
+    # A standalone sweep has no job to attach to: it lands in sweep_log, not
+    # in a job's event list.
+    record_sweep(store, result, dry_run=args.dry_run)
     _print_json({"event": "SWEEP", **result.as_dict(), "dry_run": args.dry_run})
     return 0
 

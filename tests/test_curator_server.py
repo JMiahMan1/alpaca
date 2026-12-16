@@ -378,3 +378,57 @@ def test_a_resumed_job_asks_for_the_model_it_asked_for(api, store, tmp_path, wor
                                brief_dir=tmp_path / "briefs")):
         assert wait_for(lambda: models)
     assert models == ["nvidia/z-ai/glm-5.3-flash"]
+
+
+def test_a_rejected_submission_writes_no_orphan_brief(api, tmp_path, worktree, monkeypatch):
+    # Validation happens before the inline brief is written: a rejected
+    # submission must not leave a brief file nobody will ever run.
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    briefs = tmp_path / "briefs"
+    client = job_client(api, tmp_path, lambda *_a: None)
+    resp = client.post("/api/jobs", json={"worktree": str(worktree), "brief": "Fix the tests.", "kind": "nope"})
+    assert resp.status_code == 422
+    assert not briefs.exists() or not list(briefs.iterdir())
+    resp = client.post("/api/jobs", json={"worktree": str(worktree), "brief": "x", "lane": "fast"})
+    assert resp.status_code == 422
+    assert not briefs.exists() or not list(briefs.iterdir())
+
+
+def test_a_resumed_job_keeps_its_caller_constraints(api, store, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    brief = tmp_path / "brief.md"
+    brief.write_text("do the thing", encoding="utf-8")
+    job_id = api.supervisor.create_job(
+        worktree=str(worktree), brief_path=str(brief), kind="vision_research",
+        lane=2, priority=1, privacy="dev", requested_by="test",
+        min_context=200_000, needs_vision=True, small_fix=True, owner_scope="agy",
+    )
+    store.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+    seen: list = []
+    with TestClient(create_app(api, job_runner=lambda _a, request, _j: seen.append(request),
+                               brief_dir=tmp_path / "briefs")):
+        assert wait_for(lambda: seen)
+    request = seen[0]
+    # A resumed run asks for the same thing the interrupted one did.
+    assert request.min_context == 200_000
+    assert request.needs_vision is True
+    assert request.small_fix is True
+    assert request.owner_scope == "agy"
+
+
+def test_run_seconds_of_a_running_job_uses_the_injected_clock(store):
+    from curator.api import CuratorAPI
+    from curator.store import epoch_to_iso
+
+    started = 1_764_720_000.0  # an exact epoch: no microsecond rounding
+    api = CuratorAPI(store, harness=FakeHarness(), clock=lambda: started + 150.5)
+    job_id = api.supervisor.create_job(worktree="/w", brief_path="/b")
+    store.execute(
+        "INSERT INTO attempts (id, job_id, attempt_number, started_at) VALUES ('att_1', ?, 1, ?)",
+        (job_id, epoch_to_iso(started)),
+    )
+    store.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+    job = api.job(job_id)
+    assert job is not None
+    # The wall clock would have reported the real elapsed seconds, not 150.
+    assert job["run_seconds"] == 150

@@ -107,7 +107,11 @@ def _int_field(body: dict[str, Any], name: str, default: int | None, low: int, h
 
 
 def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) -> RunRequest:
-    """Validate a job submission; an inline brief is written under brief_dir."""
+    """Validate a job submission; an inline brief is written under brief_dir.
+
+    Everything is validated before any file is written: a rejected submission
+    must not leave an orphan brief behind.
+    """
     paid = sorted(set(body) & PAID_FIELDS)
     if paid:
         raise HTTPException(status_code=422, detail=f"paid runs are CLI-only; remove: {', '.join(paid)}")
@@ -125,6 +129,22 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         raise HTTPException(status_code=422, detail="worktree is not a directory the curator can see")
     if not _inside(worktree, roots):
         raise HTTPException(status_code=403, detail="worktree is outside CURATOR_WORKTREE_ROOTS")
+
+    kind = body.get("kind", "backend_agentic")
+    if kind not in kinds:
+        raise HTTPException(status_code=422, detail=f"kind must be one of: {', '.join(kinds)}")
+    privacy = body.get("privacy", "private")
+    if privacy not in PRIVACY_VALUES:
+        raise HTTPException(status_code=422, detail="privacy must be private (local models) or dev")
+    model = body.get("model")
+    if model is not None and (not isinstance(model, str) or not model.strip()):
+        raise HTTPException(status_code=422, detail="model must be a model id")
+    for flag in ("needs_vision", "small_fix"):
+        if not isinstance(body.get(flag, False), bool):
+            raise HTTPException(status_code=422, detail=f"{flag} must be true or false")
+    lane = _int_field(body, "lane", 3, 0, 9) or 0
+    priority = _int_field(body, "priority", 3, 0, 9) or 0
+    min_context = _int_field(body, "min_context", None, 1, 10_000_000)
 
     brief, brief_path = body.get("brief"), body.get("brief_path")
     if (brief is None) == (brief_path is None):
@@ -145,29 +165,17 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         if not _inside(path, [worktree, *roots]) or not path.is_file():
             raise HTTPException(status_code=422, detail="brief_path must be a file inside the worktree")
 
-    kind = body.get("kind", "backend_agentic")
-    if kind not in kinds:
-        raise HTTPException(status_code=422, detail=f"kind must be one of: {', '.join(kinds)}")
-    privacy = body.get("privacy", "private")
-    if privacy not in PRIVACY_VALUES:
-        raise HTTPException(status_code=422, detail="privacy must be private (local models) or dev")
-    model = body.get("model")
-    if model is not None and (not isinstance(model, str) or not model.strip()):
-        raise HTTPException(status_code=422, detail="model must be a model id")
-    for flag in ("needs_vision", "small_fix"):
-        if not isinstance(body.get(flag, False), bool):
-            raise HTTPException(status_code=422, detail=f"{flag} must be true or false")
     return RunRequest(
         brief_path=str(path),
         worktree=str(worktree),
         kind=kind,
-        lane=_int_field(body, "lane", 3, 0, 9) or 0,
-        priority=_int_field(body, "priority", 3, 0, 9) or 0,
+        lane=lane,
+        priority=priority,
         privacy=privacy,
         model=model,
         free_only=True,
         max_cost_microusd=0,
-        min_context=_int_field(body, "min_context", None, 1, 10_000_000),
+        min_context=min_context,
         needs_vision=bool(body.get("needs_vision", False)),
         small_fix=bool(body.get("small_fix", False)),
         owner_scope=str(body.get("owner_scope") or ""),
@@ -237,6 +245,11 @@ def create_app(
         yield
         stop_sweep.set()
         jobs_pool.shutdown(wait=False, cancel_futures=True)
+        close = getattr(curator.harness, "close", None)
+        if callable(close):
+            # The event-stream subprocess and its pipe belong to the service's
+            # lifetime, not past it.
+            close()
 
     app = FastAPI(title="Alpaca curator", version=__version__, lifespan=lifespan)
     app.state.curator = curator
@@ -276,7 +289,8 @@ def create_app(
         # A cancel that a restart cut off: its process died with the restart.
         curator.store.execute("UPDATE jobs SET state='cancelled' WHERE state='cancelling'")
         rows = curator.store.fetchall(
-            "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by, requested_model FROM jobs"
+            "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by, requested_model,"
+            " min_context, needs_vision, small_fix, owner_scope FROM jobs"
             " WHERE state IN ('requested', 'running') ORDER BY created_at"
         )
         resumed = []
@@ -295,6 +309,12 @@ def create_app(
                 privacy=row["privacy"],
                 requested_by=row["requested_by"],
                 model=row["requested_model"] or None,
+                # The caller's constraints come back with the job: a resumed
+                # run asks for the same thing the interrupted one did.
+                min_context=row["min_context"],
+                needs_vision=bool(row["needs_vision"]),
+                small_fix=bool(row["small_fix"]),
+                owner_scope=row["owner_scope"] or "",
             )
             curator.supervisor.emit(job_id, "RESUMED", {"job_id": job_id, "reason": "curator restarted"})
             with pending_lock:
@@ -417,6 +437,10 @@ def create_app(
             privacy=run.privacy,
             requested_by=run.requested_by,
             requested_model=run.model,
+            min_context=run.min_context,
+            needs_vision=run.needs_vision,
+            small_fix=run.small_fix,
+            owner_scope=run.owner_scope,
         )
         with pending_lock:
             ahead = len(pending)

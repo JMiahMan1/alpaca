@@ -179,7 +179,9 @@ class CuratorAPI:
         self.catalog = Catalog(self.store, clock=clock)
         self.probes = ProbeRunner(self.store, executor=probe_executor, clock=clock)
         self.leases = LeaseManager(self.store, clock=clock)
-        self.router = Router(clock=clock, leases=self.leases)
+        # The quiesce callback reaches the supervisor, which owns the sessions;
+        # it is resolved at call time because the supervisor is built below.
+        self.router = Router(clock=clock, leases=self.leases, interrupt=self._quiesce_entry)
         self.scheduler = LaneScheduler()
         self.supervisor = Supervisor(
             self.store,
@@ -193,6 +195,10 @@ class CuratorAPI:
             on_event=on_event,
             probe_runner=self.probes,
         )
+
+    def _quiesce_entry(self, entry: Any) -> None:
+        """Router quiesce: interrupt the session a same-route retry left behind."""
+        self.supervisor.interrupt_last_session(entry)
 
     # ------------------------------------------------------------------ read
     def catalog_snapshot(self) -> list[dict[str, Any]]:
@@ -341,7 +347,9 @@ class CuratorAPI:
                 if ended_at is not None:
                     run_seconds = int((_parse_iso(ended_at) - start).total_seconds())
                 elif state in ("running", "cancelling"):
-                    run_seconds = int((datetime.now(UTC) - start).total_seconds())
+                    # The injected clock, not the wall clock: a frozen test
+                    # clock must report the run time the caller sees.
+                    run_seconds = int((datetime.fromtimestamp(self.clock(), tz=UTC) - start).total_seconds())
 
             fixups: list[str] = []
             commits = 0
@@ -453,6 +461,10 @@ class CuratorAPI:
                 privacy=request.privacy,
                 requested_by=request.requested_by,
                 requested_model=request.model,
+                min_context=request.min_context,
+                needs_vision=request.needs_vision,
+                small_fix=request.small_fix,
+                owner_scope=request.owner_scope,
             )
         artifact = job_artifact_dir(job_id)
         report_path = artifact / "report.json"
@@ -527,9 +539,15 @@ class CuratorAPI:
         sleep: Callable[[float], None] = time.sleep,
     ) -> Iterator[dict[str, Any]]:
         """Replay and then follow a job's persisted events with a heartbeat."""
+        if self.store.fetchone("SELECT id FROM jobs WHERE id=?", (job_id,)) is None:
+            # A watch on a job that does not exist would otherwise poll an
+            # empty event list forever.
+            raise KeyError(job_id)
         seen = 0
         last_beat = self.clock()
-        terminal = {"DONE", "FAILED"}
+        # Every terminal event ends the watch, not just the two the supervisor
+        # emits today: a cancelled job must not leave a watcher polling.
+        terminal = set(TERMINAL_EVENT_TYPES)
         while True:
             events = self.store.events(job_id, seen)
             for event in events:

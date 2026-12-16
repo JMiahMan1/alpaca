@@ -145,6 +145,40 @@ def test_a_sweep_is_persisted_as_a_supervisor_action(tmp_path):
     store.close()
 
 
+def test_a_configured_job_dir_is_ours_even_without_the_worktree_marker(harness):
+    # A job worktree outside /.worktrees/ is still a job directory when the
+    # sweep is told about it; user directories never are.
+    plain = "/repo/plain-worktree"
+    assert not is_job_dir(plain)
+    assert is_job_dir(plain, job_dirs=[plain])
+    now = 2000.0
+    harness.add_session("ses_idle", plain, updated_epoch=now - 5000)
+    harness.add_session("ses_fresh", plain, updated_epoch=now - 60)
+    result = cleanup_sweep(harness, job_dirs=[plain], now=now)
+    assert result.deleted == ["ses_idle"]
+    assert result.kept == ["ses_fresh"]
+
+
+def test_a_standalone_sweep_is_logged_without_a_job(tmp_path):
+    # The CLI sweep has no job to attach to: job_events names a real job
+    # through a foreign key, so a standalone sweep lands in sweep_log.
+    import json
+
+    from curator.sessions import SweepResult, record_sweep
+
+    store = Store(tmp_path / "curator.db")
+    result = SweepResult(deleted=["ses_a"], kept=["ses_b"], skipped_user=1)
+    action_id = record_sweep(store, result, dry_run=True)
+    row = store.fetchone("SELECT * FROM sweep_log WHERE id=?", (action_id,))
+    assert row is not None
+    assert row["job_id"] is None
+    assert row["skipped_user"] == 1
+    assert row["dry_run"] == 1
+    assert json.loads(row["deleted_json"]) == ["ses_a"]
+    assert store.fetchall("SELECT * FROM job_events") == []
+    store.close()
+
+
 def test_active_in_worktree_uses_the_window():
     now = 2000.0
     session = normalize_session({"id": "s", "location": {"directory": WORKTREE}, "time": {"updated": (now - 100) * 1000}})

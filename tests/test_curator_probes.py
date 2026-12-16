@@ -11,6 +11,7 @@ from curator.probes import (
     TEXT_PROBE_PROMPT,
     TOOL_PROBE_PROMPT,
     ProbeRunner,
+    RouteProbeState,
     classify_http_probe,
     classify_output,
 )
@@ -262,3 +263,74 @@ def test_a_trial_key_limit_keeps_any_reset_time():
 def test_a_withdrawn_model_is_unavailable_not_unknown():
     outcome = classify_output(WITHDRAWN_MODEL_TEXT, 1)
     assert outcome.state == "unavailable"
+
+
+def test_a_nonzero_exit_is_never_ok_even_with_ok_text():
+    # A process that exits nonzero failed, whatever its last words were.
+    assert classify_output("OK", 1).state == "unknown"
+    assert classify_output("OK", 1).error_code == "nonzero_exit"
+    assert classify_output("OK tooltest", 1, tier="tool_call").state == "unknown"
+
+
+def test_a_plain_ok_reply_is_not_tool_evidence():
+    # The tool probe asked for `echo tooltest`: a bare "OK" is not proof the
+    # shell tool ran, so the tool tier stays unproven.
+    assert classify_output("OK", 0, tier="tool_call").state == "unknown"
+    assert classify_output("tooltest", 0, tier="tool_call").state == "ok"
+
+
+def test_the_tool_tier_honors_its_own_reset_time():
+    state = RouteProbeState(route_id="r1")
+    state.tool_state = "rate_limited"
+    state.tool_reset_at = 1234.0
+    assert state.blocked_until("tool_call") == 1234.0
+    assert state.blocked_until("text") is None
+
+
+def test_a_tool_probe_sleeps_until_its_own_reset(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    seed_route(store, "r1", model_id="model_r1")
+    moment = 1_764_720_000.0
+    runner = ProbeRunner(store, clock=lambda: moment)
+
+    class Throttled:
+        state = "rate_limited"
+        error_code = "http_429"
+        sanitized_error = "rate limited"
+        reset_at = moment + 1800.0
+        latency_ms = 7
+
+    runner.record("r1", "tool_call", Throttled())
+    assert not runner.due("r1", "tool_call", now=moment + 1200.0)
+    assert runner.due("r1", "tool_call", now=moment + 2801.0)
+    store.close()
+
+
+def test_probe_records_use_the_injected_clock(tmp_path):
+    # Cadence and reset tests freeze time: a probe row written from the wall
+    # clock would disagree with the clock the runner reads it through.
+    store = Store(tmp_path / "curator.db")
+    seed_route(store, "r1", model_id="model_r1")
+    moment = 1_764_720_000.0
+    runner = ProbeRunner(store, clock=lambda: moment)
+
+    class Outcome:
+        state = "ok"
+        error_code = ""
+        sanitized_error = ""
+        reset_at = None
+        latency_ms = 5
+
+    runner.record("r1", "text", Outcome())
+    from datetime import datetime
+
+    row = store.fetchone("SELECT started_at FROM probes")
+    expected = datetime.fromtimestamp(moment, tz=UTC).isoformat(timespec="microseconds")
+    assert row["started_at"] == expected
+    store.close()
+
+
+def test_probe_errors_are_redacted_of_credentials():
+    outcome = classify_output("failed with api_key=supersecretvalue123", 1)
+    assert "supersecretvalue123" not in outcome.sanitized_error
+    assert "[redacted]" in outcome.sanitized_error

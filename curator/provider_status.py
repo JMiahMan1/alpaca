@@ -1,4 +1,4 @@
-"""Provider registry and quota visibility.
+"""Provider registry, capability caveats, and quota visibility.
 
 The registry is built around what each provider actually exposes; it never
 invents a remaining-quota number for a provider that has no quota API. A stored
@@ -6,6 +6,10 @@ account record is ``(provider, adapter, credential reference, account group,
 organization)`` where the credential reference is an opaque ID plus a hash and
 never a key value. API and header evidence outranks a probe, and a probe
 outranks a stale snapshot.
+
+Provider-level caveats live here too. A caveat describes how a hosted provider
+handles a request class, never how strong a model is, so it is recorded once
+per provider and applied by the routing policy.
 """
 
 from __future__ import annotations
@@ -42,10 +46,22 @@ PROVIDER_SPECS: dict[str, dict[str, Any]] = {
         "quota_api": "GET https://orcarouter.ai/api/v1/key",
         "free_group": "orcarouter-free",
         "default_reset": None,
+        "vision_caveat": (
+            "Hosted OrcaRouter graphics and image attachments are unreliable: an attachment can be "
+            "dropped or rejected by the provider, so a clean vision route is preferred."
+        ),
     },
     "opencode": {"adapter": "opencode_cli", "quota_api": None, "free_group": "opencode-shared-rolling"},
     "opencode_zen": {"adapter": "opencode_zen_api", "quota_api": None, "free_group": "opencode-zen-rolling"},
-    "nvidia": {"adapter": "nvidia_nim", "quota_api": None, "free_group": "nvidia-nim-account"},
+    "nvidia": {
+        "adapter": "nvidia_nim",
+        "quota_api": None,
+        "free_group": "nvidia-nim-account",
+        "vision_caveat": (
+            "Hosted NVIDIA NIM graphics and image attachments are unreliable: an attachment can be "
+            "dropped or rejected by the provider, so a clean vision route is preferred."
+        ),
+    },
     "google": {"adapter": "google_api", "quota_api": None, "free_group": "google-per-model-daily"},
     "cohere": {"adapter": "cohere_api", "quota_api": None, "free_group": "cohere-trial-monthly"},
     "cloudflare": {"adapter": "cloudflare_api", "quota_api": None, "free_group": "cloudflare-plan"},
@@ -55,14 +71,35 @@ PROVIDER_SPECS: dict[str, dict[str, Any]] = {
     "local_proxy": {"adapter": "local_proxy", "quota_api": None, "free_group": "local:single-gpu"},
 }
 
-RETRY_IN = re.compile(r"retry in ([0-9]+(?:\s*h|\s*m|\s*s)?[0-9hms.]*)", re.IGNORECASE)
-HOURS_MINUTES = re.compile(r"(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?")
+_DURATION_UNIT = r"(?:hours?|minutes?|seconds?|h|hr|hrs|m|min|mins|s|sec|secs?)"
+RETRY_IN = re.compile(
+    r"retry in ([0-9]+(?:\s*" + _DURATION_UNIT + r")?(?:\s*[0-9]+\s*" + _DURATION_UNIT + r")*)",
+    re.IGNORECASE,
+)
+DURATION_PART = re.compile(r"([0-9]+)\s*(hours?|minutes?|seconds?|h|hr|hrs|m|min|mins|s|sec|secs?)", re.IGNORECASE)
 # Credential-shaped substrings that must never be persisted or displayed.
 SECRET_PATTERNS = (
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{8,}"),
     re.compile(r"(?i)(api[_-]?key\s*[=:]\s*)[A-Za-z0-9._\-]{8,}"),
     re.compile(r"sk-[A-Za-z0-9]{8,}"),
+    re.compile(r"AIza[A-Za-z0-9_\-]{10,}"),
+    re.compile(r"nvapi-[A-Za-z0-9_\-]{10,}"),
+    re.compile(r"gsk_[A-Za-z0-9_\-]{10,}"),
+    re.compile(r"hf_[A-Za-z0-9_\-]{10,}"),
 )
+
+
+def provider_vision_caveat(provider: str) -> str | None:
+    """The provider's graphics and image attachment caveat, if it has one.
+
+    The caveat describes how a hosted provider handles an attachment, never
+    how strong a model is, so it is recorded once per provider. A provider
+    without the key has no caveat, and a local provider never has one: a
+    local GPU vision model is not a hosted attachment path.
+    """
+    spec = PROVIDER_SPECS.get(provider) or {}
+    caveat = spec.get("vision_caveat")
+    return str(caveat) if caveat else None
 
 
 def redact(text: str) -> str:
@@ -87,7 +124,9 @@ def parse_reset(text: str, now_epoch: float | None = None) -> float | None:
     """Parse a relative reset message into an exact UTC epoch.
 
     ``retry in 9h51m`` and ``retry in 13h`` are per-model Google quota
-    messages. Never a rounded guess.
+    messages, ``retry in 2 hours 15 minutes`` the spelled-out form, and a bare
+    13-digit number after ``retry in`` a millisecond epoch (an absolute time).
+    Never a rounded guess.
     """
     if not text:
         return None
@@ -95,11 +134,25 @@ def parse_reset(text: str, now_epoch: float | None = None) -> float | None:
     match = RETRY_IN.search(text)
     if not match:
         return None
-    parts = HOURS_MINUTES.match(match.group(1).replace(" ", ""))
-    if not parts or not any(parts.groups()):
+    phrase = match.group(1).strip()
+    if re.fullmatch(r"\d{12,}", phrase):
+        epoch = int(phrase) / 1000.0
+        return epoch if now - 86400 <= epoch <= now + 366 * 86400 else None
+    seconds = 0.0
+    found = False
+    for part in DURATION_PART.finditer(phrase):
+        value = int(part.group(1))
+        unit = part.group(2).lower()
+        found = True
+        if unit.startswith("h"):
+            seconds += value * 3600
+        elif unit.startswith("m"):
+            seconds += value * 60
+        else:
+            seconds += value
+    if not found:
         return None
-    hours, minutes, seconds = (int(value) if value else 0 for value in parts.groups())
-    return now + hours * 3600 + minutes * 60 + seconds
+    return now + seconds
 
 
 def parse_retry_after(headers: dict[str, str], now_epoch: float | None = None) -> float | None:
@@ -133,6 +186,10 @@ def classify_http_status(status: int, body: str = "", headers: dict[str, str] | 
     if status == 429:
         if "capacity" in lowered or "retry shortly" in lowered:
             return "capacity_limited", "capacity"
+        # "rate limit" contains "limit": a rate-limit message is checked before
+        # the quota branch, or every 429 that names its own limit reads as spent.
+        if "rate limit" in lowered or "rate_limit" in lowered or "too many requests" in lowered:
+            return "rate_limited", "http_429"
         if "quota" in lowered or "limit" in lowered:
             return "quota_exhausted", "quota"
         return "rate_limited", "http_429"
@@ -247,6 +304,13 @@ class ProviderRegistry:
 
     def set_active(self, provider: str, account_id: str) -> None:
         """One active credential per integration; the others stay registered."""
+        owned = self.store.fetchone(
+            "SELECT id FROM provider_accounts WHERE id=? AND provider_id=?", (account_id, provider)
+        )
+        if owned is None:
+            # An account id from another provider would deactivate this
+            # provider's credential and activate a stranger's.
+            raise KeyError(f"account {account_id} is not registered under provider {provider}")
         self.store.execute(
             "UPDATE provider_accounts SET active=0 WHERE provider_id=?", (provider,)
         )
@@ -317,7 +381,8 @@ class ProviderRegistry:
         now = now_epoch if now_epoch is not None else self.clock()
         best: Snapshot | None = None
         best_key: tuple[int, float] | None = None
-        for account in self.accounts(provider):
+        # An inactive account's snapshots are history, not current capacity.
+        for account in self.accounts(provider, active_only=True):
             for snapshot in self.status_for_account(account["id"]):
                 observed = _iso_epoch(snapshot.observed_at)
                 if observed is not None and now - observed > STALE_AFTER_S:

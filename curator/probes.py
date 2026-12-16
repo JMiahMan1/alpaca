@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .harness import STRIP_ANSI, CommandResult, HarnessClient
-from .provider_status import classify_http_status, parse_reset
+from .provider_status import classify_http_status, parse_reset, parse_retry_after, redact
 from .store import Store, epoch_to_iso, new_id, utc_now_iso
 
 PROBE_VERSION = 1
@@ -148,24 +148,37 @@ def classify_output(text: str, returncode: int = 0, *, tier: str = "text") -> Pr
         return ProbeOutcome("unavailable", "unavailable", error, reset_at)
     if tier == "tool_call" and TOOL_PATTERNS.search(cleaned):
         return ProbeOutcome("tool_incompatible", "tool_payload", error, reset_at)
+    # Success is evidence, not a mood: a nonzero exit is never ok, and a tool
+    # probe is ok only when the command output it was told to produce appears.
+    # A plain "OK" reply from a tool probe is not proof the shell tool ran.
+    if returncode != 0:
+        return ProbeOutcome("unknown", "nonzero_exit", error, reset_at)
+    if tier == "tool_call":
+        if "tooltest" in cleaned:
+            return ProbeOutcome("ok", "", "", None, answered=True)
+        return ProbeOutcome("unknown", "unrecognized", error, None)
     if "OK" in tail:
-        return ProbeOutcome("ok", "", "", None, answered=True)
-    if tier == "tool_call" and "tooltest" in cleaned:
         return ProbeOutcome("ok", "", "", None, answered=True)
     return ProbeOutcome("unknown", "unrecognized", error, None)
 
 
 def sanitize_error(text: str) -> str:
-    """Bounded sanitized error tail. Probe inputs are fixed and synthetic."""
-    return re.sub(r"\s+", " ", text or "").strip()[:400]
+    """Bounded sanitized error tail: whitespace-collapsed and credential-redacted.
+
+    Probe inputs are fixed and synthetic, but a provider error can echo a
+    request header, and a key must never reach the probes table.
+    """
+    return redact(re.sub(r"\s+", " ", text or "").strip())[:400]
 
 
 def classify_http_probe(status: int, body: str, headers: dict[str, str] | None, *, tier: str = "text") -> ProbeOutcome:
     """Classify an HTTP probe response."""
     state, code = classify_http_status(status, body, headers)
-    if state == "ok" and tier == "tool_call":
-        state = "ok"
-    return ProbeOutcome(state, code, sanitize_error(body), None, answered=state == "ok")
+    reset_at = None
+    if state in {"rate_limited", "quota_exhausted", "capacity_limited"}:
+        # The response headers carry the reset when the provider states one.
+        reset_at = parse_retry_after(headers or {})
+    return ProbeOutcome(state, code, sanitize_error(body), reset_at, answered=state == "ok")
 
 
 @dataclass
@@ -178,6 +191,7 @@ class RouteProbeState:
     text_reset_at: float | None = None
     tool_state: str = "unknown"
     tool_at: float | None = None
+    tool_reset_at: float | None = None
 
     def stale(self, tier: str, now: float, idle: bool = False) -> bool:
         cadence = IDLE_CADENCE_S if idle else TEXT_CADENCE_S
@@ -187,8 +201,10 @@ class RouteProbeState:
         return (now - when) >= cadence
 
     def blocked_until(self, tier: str) -> float | None:
-        reset = self.text_reset_at if tier == "text" else None
-        return reset
+        """The reset a throttled tier sleeps until; each tier has its own."""
+        if tier == "tool_call":
+            return self.tool_reset_at
+        return self.text_reset_at
 
 
 class ProbeRunner:
@@ -271,7 +287,9 @@ class ProbeRunner:
                 probe_id,
                 route_id,
                 tier,
-                utc_now_iso(),
+                # The injected clock, not the wall clock: cadence and reset
+                # tests freeze time, and a probe row must agree with it.
+                epoch_to_iso(self.clock()),
                 outcome.latency_ms,
                 outcome.state,
                 outcome.error_code,
@@ -297,7 +315,7 @@ class ProbeRunner:
             if row["tier"] == "text" and state.text_at is None:
                 state.text_state, state.text_at, state.text_reset_at = row["state"], when, reset
             elif row["tier"] == "tool_call" and state.tool_at is None:
-                state.tool_state, state.tool_at = row["state"], when
+                state.tool_state, state.tool_at, state.tool_reset_at = row["state"], when, reset
             if state.text_at is not None and state.tool_at is not None:
                 break
         return state

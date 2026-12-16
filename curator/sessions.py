@@ -139,14 +139,21 @@ def verify_no_writer(
     return not active_in_worktree(others, worktree, moment, window_s)
 
 
-def is_job_dir(directory: str, probe_dirs: Sequence[str] = ()) -> bool:
-    """True for a job worktree or a probe directory; user dirs are never ours."""
+def is_job_dir(directory: str, probe_dirs: Sequence[str] = (), job_dirs: Sequence[str] = ()) -> bool:
+    """True for a job worktree or a probe directory; user dirs are never ours.
+
+    A configured job directory is always ours, wherever it lives: the sweep is
+    told which worktrees belong to jobs, and that list decides, not the path
+    shape alone.
+    """
     if not directory:
         return False
     normalized = canonical(directory)
     if WORKTREE_MARKER in normalized:
         return True
-    return any(normalized == canonical(probe) for probe in probe_dirs)
+    if any(normalized == canonical(probe) for probe in probe_dirs):
+        return True
+    return any(normalized == canonical(configured) for configured in job_dirs)
 
 
 @dataclass
@@ -196,7 +203,7 @@ def cleanup_sweep(
         by_dir.setdefault(session.directory, []).append(session)
     result = SweepResult()
     for directory, items in by_dir.items():
-        if not is_job_dir(directory, probe_dirs):
+        if not is_job_dir(directory, probe_dirs, job_dirs):
             result.skipped_user += len(items)
             continue
         ordered = sorted(items, key=lambda session: session.updated_epoch or 0.0, reverse=True)
@@ -237,28 +244,51 @@ def record_sweep(
     result: SweepResult,
     *,
     job_id: str | None = None,
-    job_id_label: str = "sweep",
+    dry_run: bool = False,
 ) -> str:
-    """Persist a sweep as a supervisor action with its evidence."""
+    """Persist a sweep with its evidence.
+
+    A sweep tied to a real job is a supervisor action on that job's events. A
+    sweep with no job (the CLI ``sweep`` command) goes to ``sweep_log``:
+    ``job_events`` names a real job through a foreign key, so writing one under
+    a label would fail every standalone sweep.
+    """
     action_id = new_id("sweep")
-    store.execute(
-        "INSERT INTO job_events (job_id, sequence, type, payload_json, created_at, dedupe_key)"
-        " VALUES (?,?,?,?,?,?)",
-        (
-            job_id or job_id_label,
-            _next_sequence(store, job_id or job_id_label),
-            "supervisor_action",
-            _json_dumps(
-                {
-                    "action": "session_cleanup_sweep",
-                    "deleted": len(result.deleted),
-                    "kept": len(result.kept),
-                    "skipped_user": result.skipped_user,
-                    "summary": result.summary(),
-                }
+    real_job = job_id is not None and store.fetchone("SELECT id FROM jobs WHERE id=?", (job_id,)) is not None
+    if real_job:
+        store.execute(
+            "INSERT INTO job_events (job_id, sequence, type, payload_json, created_at, dedupe_key)"
+            " VALUES (?,?,?,?,?,?)",
+            (
+                job_id,
+                _next_sequence(store, job_id),
+                "supervisor_action",
+                _json_dumps(
+                    {
+                        "action": "session_cleanup_sweep",
+                        "deleted": len(result.deleted),
+                        "kept": len(result.kept),
+                        "skipped_user": result.skipped_user,
+                        "dry_run": dry_run,
+                        "summary": result.summary(dry_run),
+                    }
+                ),
+                utc_now_iso(),
+                action_id,
             ),
-            utc_now_iso(),
+        )
+        return action_id
+    store.execute(
+        "INSERT INTO sweep_log (id, job_id, deleted_json, kept_json, skipped_user, dry_run, created_at)"
+        " VALUES (?,?,?,?,?,?,?)",
+        (
             action_id,
+            None,  # a sweep without a real job names no job
+            _json_dumps(list(result.deleted)),
+            _json_dumps(list(result.kept)),
+            result.skipped_user,
+            int(dry_run),
+            utc_now_iso(),
         ),
     )
     return action_id

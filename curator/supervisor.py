@@ -9,6 +9,7 @@ that turns out to be wrong can still be reviewed afterwards.
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import json
 import os
@@ -95,6 +96,23 @@ STREAMING_RECENT_S = 90
 #: because OpenCode asks before writing anywhere else and an unattended
 #: worker cannot answer. Kept out of git (``.git/info/exclude``).
 REPORT_DIR = ".curator-reports"
+#: How many polls a stall interrupt waits for the worktree to be writer-free
+#: before the job fails closed. Bounded by poll count, not just the clock: a
+#: frozen test clock must not spin here, and a real hang must not last forever.
+SETTLE_POLLS = 5
+#: A worker that stopped on a context limit or a failed compaction. Matched
+#: precisely: a log that merely mentions compressing something is healthy.
+CONTEXT_LIMIT_RE = re.compile(
+    r"maximum context|context (?:window |length )?(?:limit|overflow|exceeded)|"
+    r"context_length_exceeded|prompt is too long|token[- ]limit exceeded|"
+    r"compaction (?:failed|error)|failed to (?:compress|compact)|"
+    r"compress(?:ion)? (?:failed|error)",
+    re.IGNORECASE,
+)
+#: Checklist statuses that are the absence of evidence, not evidence.
+_NOT_DONE_STATUSES = frozenset(
+    {"", "no", "false", "not done", "pending", "todo", "failed", "skipped", "incomplete", "blocked"}
+)
 
 
 def worker_report_path(job: dict[str, Any]) -> Path:
@@ -489,10 +507,22 @@ class WorkerReport:
         }
 
     def checklist_accounted(self) -> bool:
-        """Every checklist item is accounted for, with per-item evidence."""
+        """Every checklist item is accounted for, with per-item evidence.
+
+        A truthy status is not enough: "not done", "pending", "todo" and the
+        rest of the not-done family are the absence of evidence, and counting
+        them let a worker that touched every item and finished none claim
+        DONE.
+        """
         if not self.checklist:
             return False
-        return all(isinstance(item, dict) and item.get("status") for item in self.checklist)
+        for item in self.checklist:
+            if not isinstance(item, dict):
+                return False
+            status = str(item.get("status") or "").strip().lower()
+            if status in _NOT_DONE_STATUSES:
+                return False
+        return True
 
 
 def _bracket_balance(lines: list[str]) -> int:
@@ -637,7 +667,15 @@ TERMINAL_STATES = frozenset({"done", "failed", "awaiting_review", "cancelled", "
 
 
 class JobCancelled(Exception):
-    """Raised inside a run when someone cancelled the job; run() ends it as cancelled."""
+    """A cancel landed: the run stops and the job ends cancelled."""
+
+
+class WriterSurvived(Exception):
+    """A writer is still active in the worktree after an interrupt.
+
+    Two models must never edit one worktree, so the job fails closed rather
+    than relaunching beside a live writer.
+    """
 
 
 class Supervisor:
@@ -667,7 +705,16 @@ class Supervisor:
         # recent, and verification then rejected finished work as having
         # "a harness session still active" (Dec 2026).
         self._preflight_stopped: dict[str, set[str]] = {}
-        self.router = router or Router()
+        # The newest session each route's attempts used, for the router's
+        # quiesce on a same-route retry: an interrupted session must not keep
+        # writing while the retry starts beside it.
+        self._last_session: dict[str, tuple[str, str]] = {}
+        # The worktree lease this run holds, for the watch-loop heartbeat.
+        self._worktree_lease = None
+        # A default router shares these leases and the quiesce callback, or a
+        # lease acquired through the supervisor is never released and quiesce
+        # does nothing.
+        self.router = router or Router(clock=clock, leases=leases, interrupt=self.interrupt_last_session)
         self.leases = leases
         self.clock = clock
         self.sleep = sleep
@@ -677,6 +724,17 @@ class Supervisor:
         self.probe_runner = probe_runner
         self._git_factory = git_factory
         self.lines: list[str] = []
+
+    def interrupt_last_session(self, entry: PlanEntry) -> None:
+        """Interrupt the session a retrying route left behind (router quiesce)."""
+        record = self._last_session.get(entry.route_id)
+        if record is None:
+            return
+        session_id, worktree = record
+        # Quiesce is best effort: a retry proceeds whether or not the leftover
+        # session could be stopped.
+        with contextlib.suppress(Exception):
+            self.harness.interrupt_session(session_id, cwd=worktree)
 
     # ------------------------------------------------------------------ git
     def git(self, worktree: str) -> GitRepo:
@@ -738,8 +796,17 @@ class Supervisor:
         requested_by: str = "cli",
         base_sha: str | None = None,
         requested_model: str | None = None,
+        min_context: int | None = None,
+        needs_vision: bool = False,
+        small_fix: bool = False,
+        owner_scope: str = "",
     ) -> str:
-        """Create a durable job row with its brief hash and supervisor identity."""
+        """Create a durable job row with its brief hash and supervisor identity.
+
+        The caller's constraints are persisted with the job: a run resumed
+        after a restart must ask for the same context, vision, scope, and fix
+        size, not fall back to the defaults.
+        """
         brief = Path(brief_path)
         brief_sha = hashlib.sha256(brief.read_bytes()).hexdigest() if brief.is_file() else ""
         job_id = new_id("job")
@@ -747,8 +814,9 @@ class Supervisor:
         self.store.execute(
             "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
             " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
-            " supervisor_version, supervisor_hash, requested_model)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
+            " owner_scope)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 job_id,
                 "local",
@@ -770,6 +838,10 @@ class Supervisor:
                 __version__,
                 package_fingerprint(),
                 requested_model or None,
+                min_context,
+                int(needs_vision),
+                int(small_fix),
+                owner_scope or None,
             ),
         )
         return job_id
@@ -818,13 +890,23 @@ class Supervisor:
             self._set_state(job_id, "cancelled")
             self.emit(job_id, "CANCELLED", {"job_id": job_id, "was": "running"})
             return {"status": "cancelled"}
+        except WriterSurvived:
+            self._set_state(job_id, "failed")
+            reason = "a writer is still active in the worktree after an interrupt"
+            self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
+            return {"status": "failed", "reason": reason}
 
     def _run(self, job_id: str, selection: Any) -> dict[str, Any]:
         job = self.job(job_id)
         if job is None:
             raise KeyError(job_id)
         if job["state"] in ("cancelled", "cancelling"):
-            # Cancelled while it waited in the queue.
+            # Cancelled while it waited in the queue. A "cancelling" job was
+            # cut off mid-run by the restart that is running it now: finish
+            # the cancel it asked for instead of leaving it cancelling forever.
+            if job["state"] == "cancelling":
+                self._set_state(job_id, "cancelled")
+                self.emit(job_id, "CANCELLED", {"job_id": job_id, "was": "running"})
             return {"status": "cancelled"}
         worktree = job["worktree"]
         git = self.git(worktree)
@@ -862,6 +944,35 @@ class Supervisor:
             self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
             return {"status": "failed", "reason": reason}
 
+        # One job per worktree is a hard limit across processes, not just
+        # inside the scheduler: a second run beside the first would have two
+        # models editing one worktree.
+        worktree_lease = None
+        if self.leases is not None:
+            worktree_lease = self.leases.acquire_worktree(worktree, job_id)
+            if worktree_lease is None:
+                reason = "another job holds the worktree lease"
+                self._set_state(job_id, "failed")
+                self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
+                return {"status": "failed", "reason": reason}
+        self._worktree_lease = worktree_lease
+        try:
+            return self._dispatch_routes(job_id, job, selection, worktree, carry_session, carry_why)
+        finally:
+            self._worktree_lease = None
+            if worktree_lease is not None and self.leases is not None:
+                self.leases.release(worktree_lease)
+
+    def _dispatch_routes(
+        self,
+        job_id: str,
+        job: dict[str, Any],
+        selection: Any,
+        worktree: str,
+        carry_session: str,
+        carry_why: str,
+    ) -> dict[str, Any]:
+        """Run the ranked plan until one route finishes, or all fall through."""
         requested = getattr(getattr(selection, "constraints", None), "requested_native_id", None)
         remaining = self._demote_silent_routes(job_id, self.router.build_plan(selection), keep=requested)
         fallthroughs: list[dict[str, Any]] = []
@@ -891,6 +1002,7 @@ class Supervisor:
                 while True:
                     if self._cancel_requested(job_id):
                         raise JobCancelled(job_id)
+                    attempts_before = entry.attempt_numbers
                     outcome = self._supervise_attempt(
                         job, entry, continue_session=carry_session, fixup_reasons=carry_fixup,
                         continue_why=carry_why,
@@ -898,7 +1010,10 @@ class Supervisor:
                     carry_session = ""
                     carry_why = ""
                     carry_fixup = None
-                    attempts += entry.attempt_numbers
+                    # The delta, not the running total: the counter is
+                    # cumulative per route, and adding it again on every retry
+                    # counted one attempt several times over.
+                    attempts += entry.attempt_numbers - attempts_before
                     directive = self.router.directive(outcome, entry)
                     if directive is Directive.DONE:
                         self._set_state(job_id, "awaiting_review")
@@ -955,7 +1070,7 @@ class Supervisor:
                         "ROUTE_FALLTHROUGH",
                         {"native_id": entry.native_id, "classification": classification},
                     )
-                    if classification == "verification_failed" and self.git(worktree).commits_since(base_sha):
+                    if classification == "verification_failed" and self.git(worktree).commits_since(job["base_sha"]):
                         # The next route starts from the committed work and
                         # the reasons, not from the top of the brief.
                         carry_fixup = list(outcome.terminal.evidence.get("reasons") or []) or None
@@ -1093,6 +1208,9 @@ class Supervisor:
                 },
             )
             restart, stall_exhausted = self._watch_attempt(job, state, watchdog)
+            if state.session_id:
+                # The session a same-route retry must quiesce before relaunching.
+                self._last_session[entry.route_id] = (state.session_id, job["worktree"])
             exit_code = self._exit_code(handle)
             outcome = self._terminal_result(job, state, exit_code, report_path)
             error_class = outcome.terminal.error_class or ("ok" if outcome.terminal.ok else "unknown")
@@ -1269,6 +1387,11 @@ class Supervisor:
                     self.harness.interrupt_session(state.session_id, cwd=worktree)
                     if handle is not None:
                         handle.terminate()
+                    # Settle before the restart (or the fallthrough): the
+                    # interrupted session must no longer be a writer, or the
+                    # next model would edit the worktree beside a live one.
+                    if not self._settle_interrupted(job, state, handle):
+                        raise WriterSurvived(job_id)
                     if not watchdog.saw_output:
                         # The model never produced a word: a provider that
                         # accepts the request and never streams. A restart
@@ -1359,6 +1482,10 @@ class Supervisor:
                     dedupe=f"idle:{job_id}:{int(now - mtime) // self.config.idle_s}",
                 )
                 idle_emitted = True
+            if self._worktree_lease is not None and self.leases is not None:
+                # Keep the worktree lease alive while this attempt is watched;
+                # a dead process lets it expire for the next job.
+                self.leases.heartbeat(self._worktree_lease)
             if (now - last_heartbeat) >= self.config.heartbeat_s:
                 self.emit(
                     job_id,
@@ -1369,6 +1496,32 @@ class Supervisor:
                 )
                 last_heartbeat = now
             self.sleep(self.config.poll_s)
+
+    def _settle_interrupted(self, job: dict[str, Any], state: AttemptState, handle: Any) -> bool:
+        """Wait until the interrupted session stops being a writer.
+
+        Bounded by poll count, not just the clock: a frozen test clock must not
+        spin here, and a real hang must not hold the job forever. This job's
+        own sessions and the pre-flight stops are not writers; any other recent
+        session in the worktree is.
+        """
+        worktree = job["worktree"]
+        exclude = [
+            *self._job_session_ids(job, state.session_id or ""),
+            *self._preflight_stopped.get(job["id"], ()),
+        ]
+        for _ in range(SETTLE_POLLS):
+            if verify_no_writer(self.harness, worktree, now=self.clock(), exclude=exclude):
+                return True
+            # The client process is gone: one more look before giving up.
+            if (
+                handle is not None
+                and handle.poll() is not None
+                and verify_no_writer(self.harness, worktree, now=self.clock(), exclude=exclude)
+            ):
+                return True
+            self.sleep(self.config.poll_s)
+        return verify_no_writer(self.harness, worktree, now=self.clock(), exclude=exclude)
 
     def _prompt(
         self,
@@ -1610,7 +1763,10 @@ class Supervisor:
         if findings:
             reasons.append(f"weak-model diff artifacts: {', '.join(findings)}")
 
-        if "maximum context" in (log_tail or "").lower() or "compress" in (log_tail or "").lower():
+        # A log tail that stopped on a context limit or a failed compaction.
+        # Matched precisely: a healthy log that merely mentions compressing
+        # something is not evidence of a context failure.
+        if CONTEXT_LIMIT_RE.search(log_tail or ""):
             reasons.append("worker stopped on a context limit or compression")
         return (not reasons), reasons
 

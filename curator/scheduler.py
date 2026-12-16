@@ -110,36 +110,52 @@ class LeaseManager:
         rows = self.store.fetchall("SELECT * FROM leases WHERE resource_id LIKE ?", (f"slot:{group}:%",))
         live = []
         for row in rows:
+            # An unparseable or missing expiry is an expired lease, never an
+            # immortal one: a corrupted row must not hold a slot forever.
             expires = _iso_epoch(row["expires_at"])
-            if expires is None or expires > now:
+            if expires is not None and expires > now:
                 live.append(row)
         return live
 
     def acquire(self, group: str, owner_id: str, ttl_s: float = LEASE_TTL_S, now_epoch: float | None = None) -> Lease | None:
-        """Acquire one slot of a group, or None when the group is at capacity."""
+        """Acquire one slot of a group, or None when the group is at capacity.
+
+        The read of the live slots and the write of the new one happen in one
+        BEGIN IMMEDIATE transaction: two processes reading free slots at the
+        same instant must not both take them.
+        """
         now = now_epoch if now_epoch is not None else self.clock()
         limit = self.capacity(group)
-        live = self.live_leases(group, now)
-        for row in live:
-            # One owner never holds two slots of the same group: it keeps its own.
-            if row["owner_id"] == owner_id:
-                return Lease(row["resource_id"], row["owner_id"], row["fencing_token"],
-                             row["expires_at"], row["heartbeat_at"])
-        if len(live) >= limit:
-            return None
-        taken = {row["resource_id"] for row in live}
-        for slot in range(1, limit + 1):
-            resource_id = f"slot:{group}:{slot}"
-            if resource_id in taken:
-                continue
-            token = new_id("fence")
-            lease = Lease(resource_id, owner_id, token, _iso_from_epoch(now + ttl_s), utc_now_iso())
-            self.store.execute(
-                "INSERT OR REPLACE INTO leases (resource_id, owner_id, fencing_token, expires_at, heartbeat_at)"
-                " VALUES (?,?,?,?,?)",
-                (resource_id, owner_id, token, lease.expires_at, lease.heartbeat_at),
-            )
-            return lease
+        with self.store.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM leases WHERE resource_id LIKE ?", (f"slot:{group}:%",)
+            ).fetchall()
+            live = []
+            for row in rows:
+                expires = _iso_epoch(row["expires_at"])
+                if expires is not None and expires > now:
+                    live.append(row)
+            for row in live:
+                # One owner never holds two slots of the same group: it keeps its own.
+                if row["owner_id"] == owner_id:
+                    return Lease(row["resource_id"], row["owner_id"], row["fencing_token"],
+                                 row["expires_at"], row["heartbeat_at"])
+            if len(live) >= limit:
+                return None
+            taken = {row["resource_id"] for row in live}
+            for slot in range(1, limit + 1):
+                resource_id = f"slot:{group}:{slot}"
+                if resource_id in taken:
+                    continue
+                token = new_id("fence")
+                expires_at = _iso_from_epoch(now + ttl_s)
+                heartbeat_at = utc_now_iso()
+                conn.execute(
+                    "INSERT OR REPLACE INTO leases (resource_id, owner_id, fencing_token, expires_at, heartbeat_at)"
+                    " VALUES (?,?,?,?,?)",
+                    (resource_id, owner_id, token, expires_at, heartbeat_at),
+                )
+                return Lease(resource_id, owner_id, token, expires_at, heartbeat_at)
         return None
 
     def acquire_worktree(self, worktree: str, owner_id: str, ttl_s: float = LEASE_TTL_S) -> Lease | None:
@@ -149,25 +165,34 @@ class LeaseManager:
         return self.acquire(f"worktree:{canonical(worktree)}", owner_id, ttl_s)
 
     def heartbeat(self, lease: Lease, ttl_s: float = LEASE_TTL_S, now_epoch: float | None = None) -> bool:
-        """Refresh a lease only when the fencing token still matches."""
+        """Refresh a lease only when the fencing token still matches.
+
+        One conditional UPDATE: the row may have been reclaimed between the
+        caller's last read and this refresh, and only the write's own row count
+        says whether the refresh landed.
+        """
         now = now_epoch if now_epoch is not None else self.clock()
-        row = self.store.fetchone("SELECT * FROM leases WHERE resource_id=?", (lease.resource_id,))
-        if row is None or row["fencing_token"] != lease.fencing_token:
-            return False
-        stamp = utc_now_iso()
-        self.store.execute(
-            "UPDATE leases SET heartbeat_at=?, expires_at=? WHERE resource_id=? AND fencing_token=?",
-            (stamp, _iso_from_epoch(now + ttl_s), lease.resource_id, lease.fencing_token),
+        cursor = self.store.execute(
+            "UPDATE leases SET heartbeat_at=?, expires_at=?"
+            " WHERE resource_id=? AND fencing_token=? AND owner_id=?",
+            (utc_now_iso(), _iso_from_epoch(now + ttl_s), lease.resource_id, lease.fencing_token, lease.owner_id),
         )
-        return True
+        return cursor.rowcount > 0
 
     def release(self, lease: Lease | str, owner_id: str | None = None) -> None:
-        resource_id = lease.resource_id if isinstance(lease, Lease) else lease
+        if isinstance(lease, Lease):
+            # Fencing: an older attempt whose slot was reclaimed must not
+            # delete the new holder's lease.
+            self.store.execute(
+                "DELETE FROM leases WHERE resource_id=? AND owner_id=? AND fencing_token=?",
+                (lease.resource_id, lease.owner_id, lease.fencing_token),
+            )
+            return
         if owner_id is None:
-            self.store.execute("DELETE FROM leases WHERE resource_id=?", (resource_id,))
+            self.store.execute("DELETE FROM leases WHERE resource_id=?", (lease,))
             return
         self.store.execute(
-            "DELETE FROM leases WHERE resource_id=? AND owner_id=?", (resource_id, owner_id)
+            "DELETE FROM leases WHERE resource_id=? AND owner_id=?", (lease, owner_id)
         )
 
     def holders(self, group: str) -> list[str]:

@@ -12,7 +12,7 @@ from curator.store import Store
 
 def test_migrations_apply_in_order_and_record_version(tmp_path):
     store = Store(tmp_path / "curator.db")
-    assert store.schema_version == 5
+    assert store.schema_version == 6
     tables = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='table'")}
     for required in (
         "providers",
@@ -32,6 +32,7 @@ def test_migrations_apply_in_order_and_record_version(tmp_path):
         "reviews",
         "approvals",
         "leases",
+        "sweep_log",
     ):
         assert required in tables
     store.close()
@@ -45,7 +46,7 @@ def test_migrations_are_idempotent_on_reopen(tmp_path):
     )
     first.close()
     second = Store(path)
-    assert second.schema_version == 5
+    assert second.schema_version == 6
     assert second.job("job_1")["worktree"] == "/w"
     second.close()
 
@@ -101,6 +102,30 @@ def test_retention_sweep_deletes_only_old_rows(tmp_path):
     assert store.job("old") is None
     assert store.job("new") is not None
     assert store.job("live") is not None  # a running job is never swept
+    store.close()
+
+
+def test_retention_sweep_deletes_reviews_and_approvals_with_the_job(tmp_path):
+    # Foreign keys are on: a finished job with a review or an approval must
+    # sweep cleanly, or every retention pass fails on the parent delete.
+    store = Store(tmp_path / "curator.db")
+    now = time.time()
+    old = store_mod.epoch_to_iso(now - 200 * 86400)
+    store.execute(
+        "INSERT INTO jobs (id, worktree, state, created_at, updated_at, brief_path)"
+        " VALUES ('old', '/w', 'done', ?, ?, ?)",
+        (old, old, "/b"),
+    )
+    store.execute(
+        "INSERT INTO reviews (job_id, round, decision, created_at) VALUES ('old', 1, 'accepted', ?)",
+        (old,),
+    )
+    store.execute("INSERT INTO approvals (id, job_id, kind) VALUES ('ap_1', 'old', 'paid_dispatch')")
+    counts = store.retention_sweep(now)
+    assert counts["finished_jobs"] == 1
+    assert store.job("old") is None
+    assert store.fetchone("SELECT * FROM reviews") is None
+    assert store.fetchone("SELECT * FROM approvals") is None
     store.close()
 
 
