@@ -1477,7 +1477,14 @@
       const panelW = Math.min(360, availW - L.cell * N - pad * 3);
       const total = L.cell * N + pad + panelW;
       L.bx = Math.round(ins.l + (availW - total) / 2);
-      L.by = top + Math.round((availH - L.cell * N - 10) / 2);
+      // The mission strip + target pill + sun meter stack is drawn just above
+      // the board (see drawMissionStrip); on short landscape screens (iPad)
+      // centering between `top` and the bottom tucked the strip under the HUD
+      // pills. Center the board in the space below that stack instead so the
+      // HUD always clears it.
+      const stack = L.cell * 0.96 + Math.max(4, L.cell * 0.09) + 23;
+      const lo = Math.max(top, Math.round(hudBottom + stack));
+      L.by = lo + Math.max(0, Math.round((H - bot - lo - L.cell * N - 10) / 2));
       const px = L.bx + L.cell * N + pad;
       const sw = (panelW - 2 * 8) / 3;
       const sh = Math.min(116, (L.cell * N - 66) / 2 - 4);
