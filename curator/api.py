@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import shutil
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -35,11 +37,21 @@ from .policy import (
 )
 from .probes import ProbeRunner, RouteProbeState
 from .provider_status import ProviderRegistry, provider_vision_caveat
+from .reviewer import (
+    MAX_AI_FIXUP_ROUNDS,
+    build_review_prompt,
+    collect_review_context,
+    parse_review_verdict,
+    select_reviewer_route,
+    write_fixup_brief,
+)
 from .router import Router
 from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
-from .store import Store, epoch_to_iso, utc_now_iso
+from .store import Store, env_flag, epoch_to_iso, utc_now_iso
 from .supervisor import Supervisor, SupervisorConfig
+
+log = logging.getLogger("curator.api")
 
 API_VERSION = 1
 DEFAULT_KIND = "backend_agentic"
@@ -249,6 +261,16 @@ class CuratorAPI:
         self.harness = harness
         self.launcher = launcher
         self.probe_executor = probe_executor
+        # Optional callback that runs one selected reviewer route on a job's
+        # brief+diff and returns a raw text verdict. Defaults to running the
+        # reviewer route through the harness/probe executor; a test harness can
+        # inject a fake. When the route is local, it must respect the
+        # local:single-gpu lock (one local run at a time).
+        self.review_executor: Callable[[dict[str, Any], str, str], str] | None = None
+        # Optional callback invoked by ai_review_job to queue an AI fixup run
+        # back onto the job queue: (job, fixup_brief_path, fixup_round). Set by
+        # the HTTP service so fixups re-enter the priority queue.
+        self.on_queue_fixup: Callable[[dict[str, Any], str, int], Any] | None = None
         self.catalog = Catalog(self.store, clock=clock)
         self.opencode_config_dir = opencode_config_dir
         self.probes = ProbeRunner(self.store, executor=probe_executor, clock=clock)
@@ -696,7 +718,7 @@ class CuratorAPI:
 
         # Only the event types summarised here: a job's HEARTBEAT and SELECTION
         # events run to thousands, and the page asks for up to 500 jobs.
-        wanted = ("VERIFY_FIXUP", "COMMIT", *TERMINAL_EVENT_TYPES)
+        wanted = ("VERIFY_FIXUP", "COMMIT", "AI_REVIEW_FINDINGS", *TERMINAL_EVENT_TYPES)
         type_marks = ", ".join("?" for _ in wanted)
         events = self.store.fetchall(
             "SELECT job_id, type, payload_json, created_at"
@@ -705,8 +727,12 @@ class CuratorAPI:
             [*job_ids, *wanted],
         )
         events_by_job: dict[str, list[dict[str, Any]]] = {}
+        findings_by_job: dict[str, list[dict[str, Any]]] = {}
         for event in events:
             events_by_job.setdefault(event["job_id"], []).append(event)
+            if event["type"] == "AI_REVIEW_FINDINGS":
+                payload = json.loads(event["payload_json"] or "{}")
+                findings_by_job.setdefault(event["job_id"], []).append(payload.get("issues") or [])
 
         reviews = self.store.fetchall(
             "SELECT job_id, round, decision, ci_evidence_json, created_at"
@@ -788,6 +814,7 @@ class CuratorAPI:
                     "last_commit": last_commit,
                     "title": titles.get(brief_path) if brief_path else None,
                     "review": review,
+                    "ai_issues": findings_by_job.get(job_id, [])[-1] if findings_by_job.get(job_id) else None,
                 }
             )
         return rows
@@ -809,6 +836,252 @@ class CuratorAPI:
             job_id, "REVIEWED", {"decision": decision, "note": note, "round": round_number}
         )
         return {"job_id": job_id, "round": round_number, "decision": decision}
+
+    # ---------------------------------------------------------- pushed jobs
+
+    def reconcile_pushed_jobs(self) -> dict[str, Any]:
+        """Mark already-pushed awaiting-review jobs done without human review.
+
+        For every job in ``awaiting_review`` whose worktree still exists, finds
+        its committed SHA (from a COMMIT event payload or ``git rev-parse HEAD``
+        when ahead of base_sha) and checks, with read-only local git only
+        (``git branch -r --contains <sha>`` - no network fetch), whether the
+        commit is on a remote tracking branch. Already-pushed jobs become
+        ``done``: an existing approved AI review is kept, otherwise a
+        ``committed_and_pushed`` review is recorded and a PUSHED_RECONCILED
+        event emitted.
+
+        Returns ``{reconciled, checked, jobs}``.
+        """
+        jobs = self.store.fetchall(
+            "SELECT id, worktree, base_sha, privacy FROM jobs WHERE state IN ('awaiting_review','needs_human') ORDER BY created_at"
+        )
+        reconciled = 0
+        checked = 0
+        out: list[dict[str, Any]] = []
+        for job in jobs:
+            worktree = job.get("worktree") or ""
+            job_id = job["id"]
+            if not worktree or not Path(worktree).is_dir():
+                continue
+            checked += 1
+            base_sha = job.get("base_sha") or ""
+            sha: str | None = None
+            # Prefer a persisted COMMIT event payload SHA.
+            for event in self.store.events(job_id):
+                if event["type"] == "COMMIT":
+                    payload = event.get("payload") or {}
+                    sha = str(payload.get("sha") or "").strip() or None
+                    if sha:
+                        break
+            if not sha:
+                try:
+                    result = subprocess.run(
+                        ["git", "rev-parse", "HEAD"], cwd=worktree, capture_output=True, text=True, timeout=30
+                    )
+                    if result.returncode == 0:
+                        head = result.stdout.strip()
+                        if head and (not base_sha or head != base_sha):
+                            sha = head
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            if not sha:
+                continue
+            # Read-only check: is this commit on any origin/* tracking branch?
+            remote_ref: str | None = None
+            try:
+                result = subprocess.run(
+                    ["git", "branch", "-r", "--contains", sha],
+                    cwd=worktree,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if result.returncode == 0:
+                    refs = [line.strip().lstrip("* ").strip() for line in result.stdout.splitlines() if line.strip()]
+                    origin_refs = [r for r in refs if r.startswith("origin/")]
+                    if origin_refs:
+                        remote_ref = origin_refs[0]
+            except (OSError, subprocess.SubprocessError):
+                pass
+            if not remote_ref:
+                continue
+            reconciled += 1
+            entry: dict[str, Any] = {"job_id": job_id, "commit": sha[:9], "remote_ref": remote_ref}
+            existing = self.store.fetchone(
+                "SELECT decision, ci_evidence_json FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1",
+                (job_id,),
+            )
+            if existing and str(existing["decision"]) in {"accepted", "ai_reviewed_committed"}:
+                # Already approved by AI review: keep it, mark done.
+                self._set_state_done(job_id)
+                self.store.append_event(
+                    job_id,
+                    "PUSHED_RECONCILED",
+                    {"job_id": job_id, "commit": sha, "remote_ref": remote_ref, "decision": "kept_ai_review"},
+                )
+                entry["decision"] = "kept_ai_review"
+            else:
+                round_number = self._next_review_round(job_id)
+                note = f"Commit {sha[:9]} already pushed to {remote_ref}"
+                self.store.execute(
+                    "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (job_id, round_number, "committed_and_pushed", json.dumps({"note": note}), utc_now_iso()),
+                )
+                self.store.append_event(
+                    job_id,
+                    "PUSHED_RECONCILED",
+                    {
+                        "job_id": job_id,
+                        "commit": sha,
+                        "remote_ref": remote_ref,
+                        "decision": "committed_and_pushed",
+                        "note": note,
+                        "round": round_number,
+                    },
+                )
+                self._set_state_done(job_id)
+                entry["decision"] = "committed_and_pushed"
+            out.append(entry)
+        return {"reconciled": reconciled, "checked": checked, "jobs": out}
+
+    def _next_review_round(self, job_id: str) -> int:
+        row = self.store.fetchone(
+            "SELECT COALESCE(MAX(round), 0) AS top_round FROM reviews WHERE job_id=?", (job_id,)
+        )
+        return int(row["top_round"]) + 1
+
+    def _set_state_done(self, job_id: str) -> None:
+        self.store.execute(
+            "UPDATE jobs SET state='done', updated_at=? WHERE id=?", (utc_now_iso(), job_id)
+        )
+
+    # ----------------------------------------------------------- AI review
+
+    def _reviewer_route_model(self, route: dict[str, Any] | None) -> str:
+        if route is None:
+            return ""
+        return str(route.get("native_id") or route.get("id") or "")
+
+    def _run_reviewer(self, reviewer_model: str, worktree: str, brief_path: str, report_path: str | None, base_sha: str) -> str:
+        """Run the selected reviewer route and return raw text output."""
+        executor = self.review_executor
+        if executor is not None:
+            return str(executor({"native_id": reviewer_model}, worktree, brief_path))
+        # Default: run the reviewer route through the harness probe executor on a
+        # one-shot review prompt. Respects the local:single-gpu lock via the
+        # probe slot when the route is local.
+        from .probes import harness_executor
+
+        probe = harness_executor(self.harness, worktree)
+        prompt = build_review_prompt(collect_review_context(worktree, base_sha, brief_path, report_path))
+        result = probe(reviewer_model, prompt, cwd=worktree, timeout=120.0)
+        return getattr(result, "stdout", str(result)) if hasattr(result, "stdout") else str(result)
+
+    def ai_review_job(
+        self,
+        job_id: str,
+        *,
+        auto_fixup: bool = True,
+        max_fixup_rounds: int = 2,
+        on_queue_fixup: Callable[[dict[str, Any], str, int], Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run an independent AI review of one job, with an optional bounded fixup loop.
+
+        Returns a status dict: ``approved``/``fixup_queued``/``issues_noted``/
+        ``no_reviewer_available``.
+        """
+        job = self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+        if job is None:
+            raise KeyError(job_id)
+        if not job.get("base_sha"):
+            return {"status": "no_verified_commit", "reviewer_model": None}
+
+        reviewer = select_reviewer_route(self, job)
+        reviewer_model = self._reviewer_route_model(reviewer)
+        if not reviewer_model:
+            return {"status": "no_reviewer_available", "reviewer_model": None}
+
+        worktree = job.get("worktree") or ""
+        brief_path = job.get("brief_path") or ""
+        report_path = str(Path(worktree) / ".curator-reports" / "report.json") if worktree else ""
+
+        verdict = parse_review_verdict(
+            self._run_reviewer(reviewer_model, worktree, brief_path, report_path, str(job.get("base_sha") or ""))
+        )
+
+        if verdict["verdict"] == "approved":
+            round_number = self._next_review_round(job_id)
+            summary = verdict.get("summary") or ""
+            note = f"[AI reviewed by {reviewer_model}] {summary}"
+            self.store.execute(
+                "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (job_id, round_number, "ai_reviewed_committed", json.dumps({"note": note}), utc_now_iso()),
+            )
+            self.store.append_event(
+                job_id,
+                "AI_REVIEW_APPROVED",
+                {"reviewer_model": reviewer_model, "summary": summary, "commit_sha": job.get("base_sha")},
+            )
+            self._set_state_done(job_id)
+            return {
+                "status": "approved",
+                "reviewer_model": reviewer_model,
+                "summary": summary,
+                "commit_sha": job.get("base_sha"),
+            }
+
+        # Issues found: record ai_issues_found and emit findings.
+        issues = verdict.get("issues") or []
+        summary = verdict.get("summary") or ""
+        note = f"[AI review by {reviewer_model} - {len(issues)} issue(s)] {summary} | " + "; ".join(
+            f"[{i.get('severity')}] {i.get('file')}: {i.get('detail')}" for i in issues
+        )
+        round_number = self._next_review_round(job_id)
+        self.store.execute(
+            "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (job_id, round_number, "ai_issues_found", json.dumps({"note": note}), utc_now_iso()),
+        )
+        self.store.append_event(
+            job_id,
+            "AI_REVIEW_FINDINGS",
+            {"reviewer_model": reviewer_model, "verdict": verdict["verdict"], "summary": summary, "issues": issues},
+        )
+
+        # Count prior AI fixup rounds for this job.
+        prior_rounds = 0
+        for event in self.store.events(job_id):
+            if event["type"] == "AI_FIXUP_QUEUED":
+                prior_rounds = max(prior_rounds, int((event.get("payload") or {}).get("fixup_round") or 0))
+
+        if auto_fixup and prior_rounds < max_fixup_rounds and on_queue_fixup is not None and worktree:
+            fixup_round = prior_rounds + 1
+            brief_path_out = str(Path(worktree) / ".curator-reports" / f"fixup-round-{fixup_round}.md")
+            write_fixup_brief(job, reviewer_model, verdict, brief_path_out)
+            self.store.append_event(
+                job_id,
+                "AI_FIXUP_QUEUED",
+                {"reviewer_model": reviewer_model, "fixup_round": fixup_round, "issues": issues, "brief": brief_path_out},
+            )
+            on_queue_fixup(job, brief_path_out, fixup_round)
+            return {
+                "status": "fixup_queued",
+                "round": fixup_round,
+                "issues": issues,
+                "reviewer_model": reviewer_model,
+            }
+
+        # Escalate to human review: leave in awaiting_review with issues attached.
+        return {
+            "status": "issues_noted",
+            "reviewer_model": reviewer_model,
+            "verdict": verdict["verdict"],
+            "issues": issues,
+            "summary": summary,
+        }
 
     # ---------------------------------------------------------------- curate
     def curate(
@@ -908,7 +1181,24 @@ class CuratorAPI:
             return RunOutcome(job_id, "failed", selection, {"reason": "no_eligible_model"}, str(report_path))
         result = supervisor.run(job_id, selection)
         self._post_run_sweep(job_id)
-        return RunOutcome(job_id, str(result.get("status")), selection, result, str(report_path))
+        status = str(result.get("status"))
+        if status == "awaiting_review" and env_flag("CURATOR_AUTO_AI_REVIEW", default=False):
+            # Best-effort background AI review so a finished job does not sit for
+            # a human when a high-rated independent reviewer is free. A fixup
+            # round re-queues through on_queue_fixup when one is configured;
+            # otherwise the job stays awaiting_review with its noted issues.
+            threading.Thread(
+                target=self._auto_ai_review, args=(job_id,), name=f"curator-ai-review-{job_id}", daemon=True
+            ).start()
+        return RunOutcome(job_id, status, selection, result, str(report_path))
+
+    def _auto_ai_review(self, job_id: str) -> None:
+        """Background AI review of one finished job (best-effort, never raises)."""
+        try:
+            self.ai_review_job(job_id, auto_fixup=True, max_fixup_rounds=MAX_AI_FIXUP_ROUNDS,
+                               on_queue_fixup=self.on_queue_fixup)
+        except Exception:  # pragma: no cover - housekeeping must never cost a job
+            log.exception("auto AI review failed for job %s", job_id)
 
     def _post_run_sweep(self, job_id: str) -> None:
         """The session cleanup sweep runs after every job (section 9.1)."""

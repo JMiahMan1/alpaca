@@ -122,6 +122,29 @@ def test_job_cancel_and_review_are_relayed_with_their_body(client, monkeypatch):
     assert post.call_args.kwargs["json"] == {"verdict": "keep"}
 
 
+def test_ai_review_is_relayed_with_90s_timeout(client, monkeypatch):
+    monkeypatch.setattr(web_app, "CURATOR_URL", "http://curator.test:11436")
+    monkeypatch.setattr(web_app, "CURATOR_TOKEN", "")
+    with patch("web.app.httpx.post", return_value=_Resp(body={"status": "fixup_queued", "round": 1})) as post:
+        res = client.post("/api/curator/jobs/job_42/ai-review", json={"auto_fixup": True})
+    assert res.status_code == 200
+    assert res.get_json() == {"status": "fixup_queued", "round": 1}
+    assert post.call_args.args[0] == "http://curator.test:11436/api/jobs/job_42/ai-review"
+    assert post.call_args.kwargs["json"] == {"auto_fixup": True}
+    assert post.call_args.kwargs["timeout"] == 90.0
+
+
+def test_reconcile_pushed_is_relayed_with_30s_timeout(client, monkeypatch):
+    monkeypatch.setattr(web_app, "CURATOR_URL", "http://curator.test:11436")
+    monkeypatch.setattr(web_app, "CURATOR_TOKEN", "")
+    with patch("web.app.httpx.post", return_value=_Resp(body={"reconciled": 2, "checked": 3, "jobs": []})) as post:
+        res = client.post("/api/curator/jobs/reconcile-pushed", json={})
+    assert res.status_code == 200
+    assert res.get_json() == {"reconciled": 2, "checked": 3, "jobs": []}
+    assert post.call_args.args[0] == "http://curator.test:11436/api/jobs/reconcile-pushed"
+    assert post.call_args.kwargs["timeout"] == 30.0
+
+
 def test_provider_status_is_relayed(client, monkeypatch):
     monkeypatch.setattr(web_app, "CURATOR_URL", "http://curator.test:11436")
     monkeypatch.setattr(web_app, "CURATOR_TOKEN", "")

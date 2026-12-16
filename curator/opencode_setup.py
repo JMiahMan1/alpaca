@@ -235,7 +235,13 @@ def sync_local_provider(
     providers["alpaca-local"] = {
         "npm": "@ai-sdk/openai-compatible",
         "name": "Alpaca Local",
-        "options": {"baseURL": base_url},
+        "options": {
+            "baseURL": base_url,
+            # Every Curator request enters alpaca-proxy at PRIORITY_LOW: immediately
+            # pre-emptible by household voice (PRIORITY_HIGH) and always behind
+            # interactive chat (PRIORITY_NORMAL).
+            "headers": {"X-Priority": "low", "X-Alpaca-Priority": "low", "X-Source": "curator"},
+        },
         "models": model_entries,
     }
 

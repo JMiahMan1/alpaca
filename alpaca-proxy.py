@@ -1253,6 +1253,7 @@ _LOW_PRIORITY_SOURCES = (
     "opencode",
     "cline",
     "eval",
+    "curator",
 )
 
 _slot_waiter_seq = itertools.count()

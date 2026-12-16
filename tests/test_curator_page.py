@@ -303,3 +303,18 @@ assert.equal(c.resetCountdown('', nowMs), '');
 assert.equal(c.resetCountdown('not-a-date', nowMs), '');
 """
     )
+
+
+def test_review_label_mappings():
+    run_node(
+        """
+assert.equal(c.reviewLabel({decision: 'accepted'}), 'Accepted');
+assert.equal(c.reviewLabel({decision: 'accepted_with_fixes'}), 'Accepted with fixes');
+assert.equal(c.reviewLabel({decision: 'rejected'}), 'Rejected');
+assert.equal(c.reviewLabel({decision: 'ai_reviewed_committed'}), 'AI reviewed & committed');
+assert.equal(c.reviewLabel({decision: 'committed_and_pushed'}), 'Committed & pushed');
+assert.equal(c.reviewLabel({decision: 'ai_issues_found'}), 'AI found issues');
+assert.equal(c.reviewLabel(null), 'Not reviewed');
+assert.equal(c.reviewLabel({}), 'Not reviewed');
+"""
+    )

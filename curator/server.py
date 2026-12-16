@@ -39,13 +39,14 @@ Jobs run one at a time in submission order; follow one with
 
 from __future__ import annotations
 
+import heapq
 import hmac
+import itertools
 import logging
 import os
 import threading
 import uuid
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import asdict, fields
 from pathlib import Path
@@ -67,6 +68,7 @@ from .api import (
 )
 from .harness import OpenCodeClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
+from .reviewer import MAX_AI_FIXUP_ROUNDS
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
 from .store import Store
 
@@ -89,6 +91,60 @@ JOB_FIELDS = {
 PAID_FIELDS = {"free_only", "allow_paid", "max_cost_microusd"}
 PRIVACY_VALUES = ("private", "dev")
 MAX_BRIEF_CHARS = 200_000
+
+
+class JobQueue:
+    """Single-worker priority queue for curator jobs.
+
+    Jobs run one at a time: one GPU holds one model and a second run would
+    replace the supervisor's launcher mid-job, so later submissions wait their
+    turn. Each submission is ordered by ``(lane, priority, seq)`` - lower lane
+    and lower priority run first, with submission order breaking ties.
+    """
+
+    def __init__(self, *, thread_name_prefix: str = "curator-job") -> None:
+        self._heap: list[tuple[int, int, int, Callable[[], None]]] = []
+        self._seq = itertools.count()
+        self._condition = threading.Condition()
+        self._closed = False
+        self._thread = threading.Thread(target=self._run, name=f"{thread_name_prefix}-worker", daemon=True)
+        self._thread.start()
+
+    def submit(self, fn: Callable[[], None], *, lane: int = 0, priority: int = 0) -> None:
+        """Enqueue ``fn`` to run on the single worker thread, oldest first within a (lane, priority)."""
+        with self._condition:
+            if self._closed:
+                raise RuntimeError("curator job queue is closed")
+            heapq.heappush(self._heap, (int(lane), int(priority), next(self._seq), fn))
+            self._condition.notify()
+
+    def shutdown(self, wait: bool = False, cancel_futures: bool = True) -> None:
+        """Stop the worker thread.
+
+        ``cancel_futures`` is accepted for drop-in compatibility with
+        ``ThreadPoolExecutor.shutdown``: enqueued, not-yet-started jobs still
+        run to completion because a job owns the GPU for its whole run.
+        """
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+        if wait:
+            self._thread.join()
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                while not self._heap and not self._closed:
+                    self._condition.wait()
+                if self._closed and not self._heap:
+                    return
+                _lane, _priority, _seq, fn = heapq.heappop(self._heap)
+            try:
+                fn()
+            except Exception:  # a crashed run must still end as failed, never stay queued
+                log.exception("curator job crashed")
+
+
 JobRunner = Callable[[CuratorAPI, RunRequest, str], Any]
 
 # Body of POST /api/jobs/{job_id}/review. Pydantic refuses other decisions and
@@ -96,6 +152,10 @@ JobRunner = Callable[[CuratorAPI, RunRequest, str], Any]
 class ReviewRequest(BaseModel):
     decision: Literal["accepted", "accepted_with_fixes", "rejected"]
     note: str = Field(default="", max_length=500)
+
+
+class AIReviewRequest(BaseModel):
+    auto_fixup: bool = True
 
 
 def worktree_roots() -> list[Path]:
@@ -298,7 +358,7 @@ def create_app(
     app.state.curator = curator
     # One job at a time: the supervisor's launcher is per run, and a second
     # run would replace it mid-job. Later submissions wait their turn.
-    jobs_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="curator-job")
+    jobs_pool = JobQueue(thread_name_prefix="curator-job")
     app.state.jobs_pool = jobs_pool
     pending: set[str] = set()
     pending_lock = threading.Lock()
@@ -334,7 +394,7 @@ def create_app(
         rows = curator.store.fetchall(
             "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by, requested_model,"
             " min_context, needs_vision, small_fix, owner_scope FROM jobs"
-            " WHERE state IN ('requested', 'running') ORDER BY created_at"
+            " WHERE state IN ('requested', 'running') ORDER BY lane, priority, created_at"
         )
         resumed = []
         for row in rows:
@@ -362,7 +422,7 @@ def create_app(
             curator.supervisor.emit(job_id, "RESUMED", {"job_id": job_id, "reason": "curator restarted"})
             with pending_lock:
                 pending.add(job_id)
-            jobs_pool.submit(run_submitted, run, job_id)
+            jobs_pool.submit(lambda _run=run, _job_id=job_id: run_submitted(_run, _job_id), lane=run.lane, priority=run.priority)
             resumed.append(job_id)
         if resumed:
             log.info("resumed %d interrupted curator jobs: %s", len(resumed), ", ".join(resumed))
@@ -556,7 +616,11 @@ def create_app(
         with pending_lock:
             ahead = len(pending)
             pending.add(job_id)
-        jobs_pool.submit(run_submitted, run, job_id)
+        jobs_pool.submit(
+            lambda _run=run, _job_id=job_id: run_submitted(_run, _job_id),
+            lane=run.lane,
+            priority=run.priority,
+        )
         job = curator.job(job_id) or {}
         return {
             "job_id": job_id,
@@ -612,6 +676,49 @@ def create_app(
         if curator.job(job_id) is None:
             raise HTTPException(status_code=404, detail="no such job")
         return curator.record_review(job_id, body.decision, body.note)
+
+    @app.post("/api/jobs/{job_id}/ai-review", dependencies=auth)
+    def ai_review_job_endpoint(job_id: str, body: AIReviewRequest) -> dict[str, Any]:
+        """Run an independent AI review of one job; on findings, queue a fixup run."""
+        if curator.job(job_id) is None:
+            raise HTTPException(status_code=404, detail="no such job")
+
+        def on_queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int) -> None:
+            """Re-queue an AI fixup run on the job's worktree through the priority queue."""
+            from .api import RunRequest
+
+            fixup_run = RunRequest(
+                brief_path=brief_path,
+                worktree=job.get("worktree") or "",
+                kind=job.get("kind") or "backend_agentic",
+                lane=int(job.get("lane") or 3),
+                priority=int(job.get("priority") or 3),
+                privacy=job.get("privacy") or "private",
+                requested_by=f"ai-fixup-round-{fixup_round}",
+                free_only=True,
+                max_cost_microusd=0,
+                min_context=job.get("min_context"),
+                needs_vision=bool(job.get("needs_vision")),
+                small_fix=bool(job.get("small_fix")),
+                owner_scope=job.get("owner_scope") or "",
+            )
+            jobs_pool.submit(
+                lambda _run=fixup_run, _job_id=job_id: run_submitted(_run, _job_id),
+                lane=fixup_run.lane,
+                priority=fixup_run.priority,
+            )
+
+        return curator.ai_review_job(
+            job_id,
+            auto_fixup=body.auto_fixup,
+            max_fixup_rounds=MAX_AI_FIXUP_ROUNDS,
+            on_queue_fixup=on_queue_fixup,
+        )
+
+    @app.post("/api/jobs/reconcile-pushed", dependencies=auth)
+    def reconcile_pushed() -> dict[str, Any]:
+        """Mark already-pushed awaiting-review jobs done without human review."""
+        return curator.reconcile_pushed_jobs()
 
     @app.exception_handler(KeyError)
     async def missing(_request: Request, exc: KeyError) -> JSONResponse:

@@ -3987,7 +3987,8 @@ _CURATOR_GET = re.compile(
     r"|jobs/[A-Za-z0-9_-]+|jobs/[A-Za-z0-9_-]+/events)$"
 )
 _CURATOR_POST = re.compile(
-    r"^(curate|catalog/refresh|probes/run|jobs/[A-Za-z0-9_-]+/cancel|jobs/[A-Za-z0-9_-]+/review)$"
+    r"^(curate|catalog/refresh|probes/run|jobs/[A-Za-z0-9_-]+/cancel|jobs/[A-Za-z0-9_-]+/review"
+    r"|jobs/[A-Za-z0-9_-]+/ai-review|jobs/reconcile-pushed)$"
 )
 #: A single-route probe. The id is one safe path segment (route ids are
 #: ``route_<hex>``), so a dot or a slash can never ride along as a traversal.
@@ -4024,6 +4025,10 @@ def curator_proxy_api(sub: str):
         timeout = 120.0
     elif sub == "probes/run" or route_probe is not None:
         timeout = 60.0
+    elif sub.endswith("/ai-review"):
+        timeout = 90.0
+    elif sub == "jobs/reconcile-pushed":
+        timeout = 30.0
     else:
         timeout = 15.0
     try:

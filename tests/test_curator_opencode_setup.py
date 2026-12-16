@@ -253,3 +253,21 @@ def test_sync_local_provider_never_crashes_on_read_only_dir(tmp_path):
     # Must not raise even though the directory cannot be written.
     sync_local_provider(config_dir, proxy_url="http://host.docker.internal:11434", models=[])
     config_dir.chmod(0o700)
+
+
+def test_sync_local_provider_tags_curator_requests_as_low_priority(tmp_path):
+    config_dir = tmp_path / "config" / "opencode"
+    config_dir.mkdir(parents=True)
+    (config_dir / "opencode.jsonc").write_text('{"provider": {}}\n')
+    sync_local_provider(
+        config_dir,
+        proxy_url="http://host.docker.internal:11434",
+        models=[_route("alpaca-local/qwen3-30b--q4_k_m", 32768)],
+    )
+    written = json.loads((config_dir / "opencode.jsonc").read_text())
+    options = written["provider"]["alpaca-local"]["options"]
+    assert options["baseURL"] == "http://host.docker.internal:11434/v1"
+    headers = options["headers"]
+    assert headers["X-Priority"] == "low"
+    assert headers["X-Alpaca-Priority"] == "low"
+    assert headers["X-Source"] == "curator"

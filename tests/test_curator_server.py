@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from curator.api import CuratorAPI
 from curator.catalog import Catalog, RefreshReport
-from curator.server import create_app
+from curator.server import JobQueue, create_app
 from curator.store import Store, utc_now_iso
 from tests.curator_fakes import FakeHarness, local_route_row, seed_probe_ok, seed_route
 
@@ -787,3 +787,88 @@ def test_is_noise_event_filters_only_routine_ticks():
     assert is_noise_event({"type": "STALLED", "payload": {}}) is False
     assert is_noise_event({"type": "THROTTLE_ROTATE", "payload": {}}) is False
     assert is_noise_event({"type": "DONE", "payload": {}}) is False
+
+
+# ------------------------------------------------------------------ priority queue dispatch
+
+
+def test_job_queue_runs_lower_priority_first():
+    order = []
+    jq = JobQueue()
+    jq.submit(lambda: order.append(5), lane=0, priority=5)
+    jq.submit(lambda: order.append(1), lane=0, priority=1)
+    jq.submit(lambda: order.append(3), lane=0, priority=3)
+    jq.shutdown(wait=True)
+    assert order == [1, 3, 5]
+
+
+def test_job_queue_orders_by_lane_then_priority():
+    order = []
+    jq = JobQueue()
+    jq.submit(lambda: order.append("lane3-p1"), lane=3, priority=1)
+    jq.submit(lambda: order.append("lane0-p9"), lane=0, priority=9)
+    jq.submit(lambda: order.append("lane1-p0"), lane=1, priority=0)
+    jq.shutdown(wait=True)
+    assert order == ["lane0-p9", "lane1-p0", "lane3-p1"]
+
+
+# ------------------------------------------------------------------ reconcile-pushed endpoint
+
+
+def test_reconcile_pushed_endpoint(client, store, monkeypatch):
+    store.execute(
+        "INSERT INTO jobs (id, state, base_sha, worktree, privacy, created_at, updated_at)"
+        " VALUES (?, 'awaiting_review', 'base', '/tmp/wt', 'private', ?, ?)",
+        ("job_p", utc_now_iso(), utc_now_iso()),
+    )
+    captured = {}
+
+    def fake_reconcile(self):
+        captured["called"] = True
+        return {"reconciled": 1, "checked": 1, "jobs": [{"job_id": "job_p", "commit": "abc1234", "remote_ref": "origin/main", "decision": "committed_and_pushed"}]}
+
+    import curator.api as api_mod
+    orig = api_mod.CuratorAPI.reconcile_pushed_jobs
+    api_mod.CuratorAPI.reconcile_pushed_jobs = fake_reconcile
+    try:
+        res = client.post("/api/jobs/reconcile-pushed", json={})
+    finally:
+        api_mod.CuratorAPI.reconcile_pushed_jobs = orig
+    assert res.status_code == 200
+    assert res.json()["reconciled"] == 1
+    assert captured.get("called") is True
+
+
+# ------------------------------------------------------------------ ai-review endpoint
+
+
+def test_ai_review_endpoint(client, store, monkeypatch):
+    store.execute(
+        "INSERT INTO jobs (id, state, base_sha, worktree, privacy, created_at, updated_at)"
+        " VALUES (?, 'awaiting_review', 'base', '/tmp/wt', 'private', ?, ?)",
+        ("job_ai", utc_now_iso(), utc_now_iso()),
+    )
+    captured = {}
+
+    def fake_ai_review(self, job_id, *, auto_fixup=True, max_fixup_rounds=2, on_queue_fixup=None):
+        captured["job_id"] = job_id
+        captured["auto_fixup"] = auto_fixup
+        return {"status": "approved", "reviewer_model": "reviewer-x", "summary": "ok"}
+
+    import curator.api as api_mod
+    orig = api_mod.CuratorAPI.ai_review_job
+    api_mod.CuratorAPI.ai_review_job = fake_ai_review
+    try:
+        res = client.post("/api/jobs/job_ai/ai-review", json={"auto_fixup": True})
+    finally:
+        api_mod.CuratorAPI.ai_review_job = orig
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "approved"
+    assert captured["job_id"] == "job_ai"
+    assert captured["auto_fixup"] is True
+
+
+def test_ai_review_endpoint_missing_job(client):
+    res = client.post("/api/jobs/no_such_job/ai-review", json={"auto_fixup": True})
+    assert res.status_code == 404

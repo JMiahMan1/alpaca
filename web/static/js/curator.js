@@ -29,6 +29,9 @@ function reviewLabel(review) {
     if (decision === 'accepted') return 'Accepted';
     if (decision === 'accepted_with_fixes') return 'Accepted with fixes';
     if (decision === 'rejected') return 'Rejected';
+    if (decision === 'ai_reviewed_committed') return 'AI reviewed & committed';
+    if (decision === 'committed_and_pushed') return 'Committed & pushed';
+    if (decision === 'ai_issues_found') return 'AI found issues';
     return 'Not reviewed';
 }
 
@@ -418,8 +421,15 @@ if (typeof document !== 'undefined') {
         }
 
         function renderReviewControls(job) {
-            if (!job || job.state !== 'awaiting_review' || job.review) return '';
+            if (!job || job.state !== 'awaiting_review') return '';
             const id = escapeHtml(job.id);
+            const aiIssues = Array.isArray(job.ai_issues) ? job.ai_issues : [];
+            const aiIssueList = aiIssues.length
+                ? `<ul class="curator-fixup-list">${aiIssues.map((issue) => `<li><span class="curator-pill curator-throttled">${escapeHtml(String(issue.severity))}</span> ${escapeHtml(String(issue.file || ''))}: ${escapeHtml(String(issue.detail || ''))}</li>`).join('')}</ul>`
+                : '';
+            const aiIssueBlock = aiIssues.length
+                ? `<div class="curator-detail-block"><div class="curator-detail-label">AI review issues</div>${aiIssueList}</div>`
+                : '';
             return `<div class="curator-detail-block">
                     <div class="curator-detail-label">Review this job</div>
                     <input type="text" class="curator-review-note-input" data-review-note="${id}" placeholder="Note (optional)" maxlength="500">
@@ -427,7 +437,9 @@ if (typeof document !== 'undefined') {
                         <button type="button" class="btn btn-secondary curator-review-btn" data-review-decision="accepted" data-review-job="${id}">Approve</button>
                         <button type="button" class="btn btn-secondary curator-review-btn" data-review-decision="accepted_with_fixes" data-review-job="${id}">Request fixup</button>
                         <button type="button" class="btn btn-secondary curator-review-btn" data-review-decision="rejected" data-review-job="${id}">Reject</button>
+                        <button type="button" class="btn btn-primary curator-ai-review-btn" data-ai-review-job="${id}">AI Review</button>
                     </div>
+                    ${aiIssueBlock}
                 </div>`;
         }
 
@@ -843,6 +855,39 @@ if (typeof document !== 'undefined') {
             await load(true);
         }
 
+        async function doAIReview(jobId) {
+            try {
+                await getJson(`jobs/${encodeURIComponent(jobId)}/ai-review`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ auto_fixup: true }),
+                });
+                errorMessage = '';
+                setStatus('AI review started.');
+            } catch (err) {
+                setStatus(`AI review failed: ${err.message}`);
+            } finally {
+                await load(true);
+            }
+        }
+
+        async function doSyncPushed() {
+            try {
+                const data = await getJson('jobs/reconcile-pushed', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({}),
+                });
+                const reconciled = Number(data && data.reconciled) || 0;
+                const checked = Number(data && data.checked) || 0;
+                setStatus(`Synced pushed: ${reconciled}/${checked} jobs reconciled.`);
+            } catch (err) {
+                setStatus(`Sync pushed failed: ${err.message}`);
+            } finally {
+                await load(true);
+            }
+        }
+
         async function doProbeRoute(routeId) {
             if (probingRoutes.has(routeId)) return;
             probingRoutes.add(routeId);
@@ -963,6 +1008,16 @@ if (typeof document !== 'undefined') {
                 await doReview(jobId, decision);
                 return;
             }
+            const aiReviewBtn = target.closest('[data-ai-review-job]');
+            if (aiReviewBtn) {
+                event.preventDefault();
+                event.stopPropagation();
+                const jobId = aiReviewBtn.getAttribute('data-ai-review-job');
+                if (!jobId) return;
+                aiReviewBtn.disabled = true;
+                await doAIReview(jobId);
+                return;
+            }
             const probeBtn = target.closest('[data-probe-route]');
             if (probeBtn) {
                 event.preventDefault();
@@ -1081,6 +1136,8 @@ if (typeof document !== 'undefined') {
             if (reload) reload.addEventListener('click', () => load(true));
             const refresh = document.getElementById('curator-refresh-catalog');
             if (refresh) refresh.addEventListener('click', refreshCatalog);
+            const syncPushed = document.getElementById('curator-sync-pushed');
+            if (syncPushed) syncPushed.addEventListener('click', doSyncPushed);
             const probe = document.getElementById('curator-probe-routes');
             if (probe) probe.addEventListener('click', doProbeSweep);
             const heartbeats = document.getElementById('curator-show-heartbeats');
