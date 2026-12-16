@@ -424,7 +424,9 @@
     }
 
     function haptic(ms) {
-      if (sound.muted) return;
+      // Muting audio never kills phone vibration; only silenced (TV casting)
+      // suppresses haptics too.
+      if (sound.muted || sound.silenced) return;
       if (inApp) {
         post({ type: "haptic", ms: ms || 12 });
         return;

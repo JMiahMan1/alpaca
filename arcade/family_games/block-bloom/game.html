@@ -30,6 +30,17 @@
     45% { transform: scale(1.45); }
     100% { transform: scale(1.25); }
   }
+  /* Combo fuse: three tiny pips inside the streak pill, one lit per remaining
+   * quiet turn before the streak breaks (the game ends a combo after 3 quiet
+   * turns). The final turn pulses amber/coral with urgency. */
+  .bb-fuse { display: inline-flex; gap: 4px; margin-left: 6px; align-items: center; }
+  .bb-pip { width: 7px; height: 7px; border-radius: 50%; background: rgba(255,224,102,0.35); box-shadow: 0 0 6px rgba(255,224,102,0.35); }
+  .bb-pip.lit { background: #ffe066; box-shadow: 0 0 10px #ffe066; }
+  .bb-pip.final { background: #ff7fb5; box-shadow: 0 0 10px #ff7fb5; animation: bb-pip-final 0.6s ease-in-out infinite alternate; }
+  @keyframes bb-pip-final {
+    0% { transform: scale(1); opacity: 0.9; }
+    100% { transform: scale(1.35); opacity: 1; }
+  }
   .bb-drain { animation: bb-drain 0.42s ease-in forwards; }
   @keyframes bb-drain {
     to { opacity: 0; transform: scale(0.6) translateY(6px); }
@@ -103,6 +114,91 @@
     onPause: () => { drag = null; },
     onResume: () => { drag = null; },
   });
+
+  // Lightweight garden synth: a lazy-unlocked WebAudio voice layered on top of
+  // the kit's SFX. Strictly respects kit.sound.muted and kit.sound.silenced.
+  const gardenSynth = (function () {
+    let ctx = null;
+    let master = null;
+    let started = false;
+    function unlock() {
+      if (started) return;
+      started = true;
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      ctx = new AC();
+      master = ctx.createGain();
+      master.gain.value = 0.5;
+      master.connect(ctx.destination);
+      if (ctx.state === "suspended") ctx.resume().catch(() => {});
+    }
+    function ok() {
+      return ctx && !kit.sound.muted && !kit.sound.silenced;
+    }
+    function note(freq, dur, type, vol, delay) {
+      if (!ok()) return;
+      const t0 = ctx.currentTime + (delay || 0);
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.type = type || "triangle";
+      o.frequency.setValueAtTime(freq, t0);
+      g.gain.setValueAtTime(0, t0);
+      g.gain.linearRampToValueAtTime(vol, t0 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      o.connect(g);
+      g.connect(master);
+      o.start(t0);
+      o.stop(t0 + dur + 0.05);
+    }
+    // Major pentatonic (C): C D E G A across three octaves = 15 notes.
+    const PENT = [523.25, 587.33, 659.25, 783.99, 880, 1046.5, 1174.66, 1318.51, 1567.98, 1760, 2093, 2349.32, 2637.02, 3135.96, 3520];
+    function arpeggio() {
+      // Climbing 15-note major-pentatonic marimba/kalimba arpeggio on clears/combos.
+      if (!ok()) return;
+      PENT.forEach((f, i) => note(f, 0.14, "triangle", 0.10, i * 0.03));
+    }
+    function tock() {
+      // Gentle pitch-varied wooden/leaf tock on placement.
+      if (!ok()) return;
+      note(300 + Math.random() * 100, 0.1, "triangle", 0.12);
+    }
+    function rustle() {
+      // Soft leaf rustle on pickup (filtered noise).
+      if (!ok()) return;
+      const len = Math.max(1, Math.floor(ctx.sampleRate * 0.18));
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * Math.exp(-i / len * 3);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const filt = ctx.createBiquadFilter();
+      filt.type = "highpass";
+      filt.frequency.value = 900;
+      const g = ctx.createGain();
+      g.gain.value = 0.06;
+      src.connect(filt);
+      filt.connect(g);
+      g.connect(master);
+      src.start();
+    }
+    function bloomChord() {
+      // Rich harmonic bloom chord on multi-line clears, unlocks, new best.
+      if (!ok()) return;
+      const t0 = ctx.currentTime;
+      [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => note(f, 0.7, "triangle", 0.09, i * 0.06));
+    }
+    // Phase 2 hooks (simple tones now, to be replaced by dedicated assets).
+    function sparkleChime() {
+      if (!ok()) return;
+      note(2093, 0.25, "sine", 0.12);
+      note(2794, 0.25, "sine", 0.08);
+    }
+    function ceramicCrack() {
+      if (!ok()) return;
+      note(150, 0.12, "square", 0.14);
+    }
+    return { unlock, arpeggio, tock, rustle, bloomChord, sparkleChime, ceramicCrack };
+  })();
 
   /* ---------------- pieces ---------------- */
   const COLORS = [
@@ -235,12 +331,14 @@
     { id: "sunflower", kind: "flower", name: "Sunflower", goal: 5000, stat: "bestScore", label: "points in one game" },
     { id: "rose", kind: "flower", name: "Rose", goal: 6, stat: "bestCombo", label: "best combo" },
     { id: "lotus", kind: "flower", name: "Lotus", goal: 3, stat: "perfects", label: "perfect gardens" },
+    { id: "orchid", kind: "flower", name: "Orchid", goal: 500, stat: "lines", label: "lines" },
   ];
   const THEMES = [
     { id: "meadow", kind: "garden", name: "Meadow", goal: null, stat: null, label: "" },
     { id: "dusk", kind: "garden", name: "Dusk", goal: 300, stat: "lines", label: "lines" },
     { id: "snowfall", kind: "garden", name: "Snowfall", goal: 10000, stat: "bestScore", label: "points in one game" },
     { id: "golden", kind: "garden", name: "Golden", goal: 10, stat: "perfects", label: "perfect gardens" },
+    { id: "aurora", kind: "garden", name: "Aurora", goal: 15000, stat: "bestScore", label: "points in one game" },
   ];
   let garden = null;
 
@@ -299,6 +397,7 @@
       garden.seen.push(item.id);
       kit.toast(item.kind === "flower" ? `Unlocked: ${item.name} flowers!` : `Unlocked: ${item.name} garden!`, "#ffd166");
       kit.sound.play("coin");
+      gardenSynth.bloomChord();
       any = true;
     }
     if (any) saveGarden();
@@ -405,6 +504,10 @@
       }
     }
     g.tray = pieces;
+    // Visual spring-in: deal state is immediate (deterministic for __bloom /
+    // sim); the slots pop in visually after a staggered easeOutBack delay.
+    dealStartedAt = clock;
+    dealAnim = [0, 0, 0];
   }
 
   function snapshot() {
@@ -490,8 +593,21 @@
     const mode = g.mode === "daily"
       ? `<span class="bb-mode">📅 <span class="bb-mode-name">Daily</span></span>`
       : `<span class="bb-mode">🌼</span>`;
+    // Visible 3-pip combo fuse: one pip per remaining quiet turn before the
+    // streak breaks (a combo survives 2 quiet turns, breaks on the 3rd).
+    // remaining = 3 - sinceClear, so a fresh clear shows 3 pips, the final
+    // turn (sinceClear == 2) pulses the last pip amber/coral with urgency.
+    let remaining = g.combo > 1 ? Math.max(0, 3 - g.sinceClear) : 0;
+    const finalTurn = g.combo > 1 && g.sinceClear === 2;
+    const fuse = g.combo > 1
+      ? `<span class="bb-fuse">` +
+        `<span class="bb-pip${remaining >= 1 ? " lit" : ""}${finalTurn ? " final" : ""}" aria-label="turn 1"></span>` +
+        `<span class="bb-pip${remaining >= 2 ? " lit" : ""}" aria-label="turn 2"></span>` +
+        `<span class="bb-pip${remaining >= 3 ? " lit" : ""}" aria-label="turn 3"></span>` +
+        `</span>`
+      : "";
     const streak = g.combo > 1
-      ? `<span class="bb-streak${grew ? " bb-pulse" : ""}">${multLabel(g.combo)}</span>`
+      ? `<span class="bb-streak${grew ? " bb-pulse" : ""}">${multLabel(g.combo)}${fuse}</span>`
       : drainLabel
         ? `<span class="bb-streak bb-drain">${drainLabel}</span>`
         : "";
@@ -505,9 +621,23 @@
     if (!piece || !fits(g.board, piece.cells, r, c)) return false;
     const before = g.board;
     const res = placeOn(g.board, piece.cells, r, c, piece.color);
-    // Every cell that clears blooms where it was.
-    for (const rr of res.rows) for (let j = 0; j < N; j++) pops.push({ r: rr, c: j, color: (before[rr * N + j] || piece.color + 1) - 1, t: 0 });
-    for (const cc of res.cols) for (let j = 0; j < N; j++) if (!res.rows.includes(j)) pops.push({ r: j, c: cc, color: (before[j * N + cc] || piece.color + 1) - 1, t: 0 });
+    // Every cell that clears blooms where it was. Cells bloom outward in a
+    // wave: each pop's start is delayed by its Manhattan distance from the
+    // placed piece's center (delay = dist * 0.025s). Negative t means the cell
+    // holds as a block until the delay elapses, then blooms away.
+    let pr = 0, pc = 0;
+    for (const [dr, dc] of piece.cells) { pr += r + dr; pc += c + dc; }
+    pr /= piece.cells.length;
+    pc /= piece.cells.length;
+    const waveDelay = (rr, cc) => - (Math.abs(rr - pr) + Math.abs(cc - pc)) * 0.025;
+    for (const rr of res.rows) for (let j = 0; j < N; j++) {
+      pops.push({ r: rr, c: j, color: (before[rr * N + j] || piece.color + 1) - 1, t: waveDelay(rr, j) });
+      spawnPetal(L.bx + j * L.cell + L.cell / 2, L.by + rr * L.cell + L.cell / 2, (before[rr * N + j] || piece.color + 1) - 1);
+    }
+    for (const cc of res.cols) for (let j = 0; j < N; j++) if (!res.rows.includes(j)) {
+      pops.push({ r: j, c: cc, color: (before[j * N + cc] || piece.color + 1) - 1, t: waveDelay(j, cc) });
+      spawnPetal(L.bx + cc * L.cell + L.cell / 2, L.by + j * L.cell + L.cell / 2, (before[j * N + cc] || piece.color + 1) - 1);
+    }
     for (const [dr, dc] of piece.cells) {
       const key = (r + dr) * N + (c + dc);
       if (!res.rows.includes(r + dr) && !res.cols.includes(c + dc)) landed.push({ i: key, t: 0 });
@@ -538,7 +668,25 @@
       kit.sound.play("combo", Math.min(8, g.combo));
       kit.haptic(lines >= 2 ? 30 : 18);
       kit.shake(lines >= 3 ? 8 : lines >= 2 ? 6 : 3, 0.2);
-      if (lines >= 3 && !FK.reducedMotion) flash = Math.min(0.5, 0.28 + 0.05 * lines);
+      // Micro hit-stop (35 ms) + subtle golden flash before the ripple on
+      // multi-line / cross clears.
+      if (lines >= 2) {
+        hitStop = 0.035;
+        flash = Math.max(flash, 0.16);
+      }
+      // Climbing 15-note major-pentatonic arpeggio on every clear, plus a
+      // rich bloom chord on multi-line clears.
+      gardenSynth.arpeggio();
+      if (lines >= 2) gardenSynth.bloomChord();
+      if (lines >= 3 && !FK.reducedMotion) flash = Math.max(flash, Math.min(0.5, 0.28 + 0.05 * lines));
+      // Bold floating callout for the clear.
+      let callout = null;
+      if (g.board.every((v) => !v)) callout = "PERFECT GARDEN!";
+      else if (lines >= 4) callout = "QUAD BLOOM!";
+      else if (res.rows.length > 0 && res.cols.length > 0) callout = "CROSS BLOOM!";
+      else if (lines === 3) callout = "TRIPLE HARVEST!";
+      else if (lines === 2) callout = "DOUBLE BLOOM!";
+      if (callout) kit.fx.text(centre.x, centre.y - 22, callout, { color: "#ffe066", size: 28, life: 1.1 });
       // Power-ups are a rare rescue: 3+ lines in one placement, or a combo
       // run that reaches x4, earns one.
       if (lines >= 3 || g.combo >= 4) earnPower();
@@ -569,6 +717,7 @@
         }
       }
       kit.sound.play("tap");
+      gardenSynth.tock();
       kit.haptic(8);
     }
     kit.addScore(gained);
@@ -772,6 +921,7 @@
     bestBeaten = true;
     kit.toast("New best!", "#ffd166");
     kit.sound.play("coin");
+    gardenSynth.bloomChord();
     kit.fx.burst(W * 0.5, Math.min(130, H * 0.24), ["#ffd166", "#fff3a6", "#ff9f43", "#ffffff"], 26, { shape: "spark", speed: 260, size: 5, gravity: 300, life: 0.8 });
     kit.haptic(22);
     renderBestChip();
@@ -787,6 +937,7 @@
 
   function onDown(p, e) {
     if (!g || g.over) return;
+    gardenSynth.unlock(); // lazy-unlock on first gesture
     pressed = null;
     for (const b of L.buttons) {
       if (hit(b, p)) {
@@ -803,8 +954,9 @@
       const piece = g.tray[i];
       if (!piece || !hit(L.slots[i], p)) continue;
       const touch = !e || e.pointerType !== "mouse";
-      drag = { slot: i, piece, x: p.x, y: p.y, lift: touch ? L.cell * 1.9 : L.cell * 0.4, target: null, t: 0 };
+      drag = { slot: i, piece, x: p.x, y: p.y, lift: touch ? L.cell * 1.9 : L.cell * 0.4, target: null, t: 0, vx: 0 };
       kit.sound.play("tap");
+      gardenSynth.rustle();
       return;
     }
   }
@@ -828,6 +980,7 @@
       return;
     }
     if (!drag) return;
+    drag.vx = ((drag.vx || 0) * 0.85) + (p.x - drag.x);
     drag.x = p.x;
     drag.y = p.y;
     const o = dragOrigin(drag);
@@ -890,8 +1043,41 @@
   const pops = [];
   const landed = [];
   const blooms = [];
+  const petals = []; // swirling color-matched petal particles on every clear
   let clock = 0;
   let flash = 0;
+  let hitStop = 0; // 35 ms freeze on multi-line / cross clears before the ripple
+  // Visual spring-in animation for tray slots after a deal. The deal state is
+  // set immediately (deterministic for __bloom / sim); only the visual slots
+  // spring in after a staggered delay.
+  let dealAnim = [1, 1, 1];
+  let dealStartedAt = 0;
+  // Living theme atmosphere particles (persist across frames so they drift).
+  let pollen = [];
+  let fireflies = [];
+  let snowflakes = [];
+  let stardust = [];
+  let auroraRibbons = [];
+  function ensurePollen() {
+    if (pollen.length) return;
+    for (let i = 0; i < 26; i++) pollen.push({ x: Math.random() * W, y: Math.random() * H, vx: (Math.random() - 0.5) * 0.5, vy: (Math.random() - 0.5) * 0.4, r: 1.2 + Math.random() * 2.4, phase: Math.random() * TAU });
+  }
+  function ensureFireflies() {
+    if (fireflies.length) return;
+    for (let i = 0; i < 14; i++) fireflies.push({ x: Math.random() * W, y: Math.random() * H, vx: (Math.random() - 0.5) * 0.7, vy: (Math.random() - 0.5) * 0.6, r: 1.6 + Math.random() * 1.8, phase: Math.random() * TAU, blink: Math.random() * TAU });
+  }
+  function ensureSnowflakes() {
+    if (snowflakes.length) return;
+    for (let i = 0; i < 30; i++) snowflakes.push({ x: Math.random() * W, y: Math.random() * H, vx: (Math.random() - 0.5) * 0.4, vy: 0.35 + Math.random() * 0.5, r: 1.4 + Math.random() * 2.2, phase: Math.random() * TAU, sway: 0.02 + Math.random() * 0.05 });
+  }
+  function ensureStardust() {
+    if (stardust.length) return;
+    for (let i = 0; i < 34; i++) stardust.push({ x: Math.random() * W, y: Math.random() * H, vx: (Math.random() - 0.5) * 0.3, vy: (Math.random() - 0.5) * 0.3, r: 0.8 + Math.random() * 1.6, phase: Math.random() * TAU });
+  }
+  function ensureAurora() {
+    if (auroraRibbons.length) return;
+    for (let i = 0; i < 5; i++) auroraRibbons.push({ x: Math.random() * W, y: Math.random() * H, amp: 40 + Math.random() * 80, speed: 0.15 + Math.random() * 0.25, phase: Math.random() * TAU, width: 60 + Math.random() * 140, offset: Math.random() * TAU });
+  }
 
   function glyph(kind, x, y, s) {
     ctx.beginPath();
@@ -924,14 +1110,32 @@
   function block(x, y, s, colorIndex, alpha) {
     const col = COLORS[colorIndex] || COLORS[0];
     const inset = Math.max(1, s * 0.06);
-    ctx.globalAlpha = alpha === undefined ? 1 : alpha;
-    ctx.fillStyle = col.dark;
+    const a = alpha === undefined ? 1 : alpha;
+    // Soft drop-shadow beneath placed blocks (drawn once, under the tile).
+    ctx.save();
+    ctx.globalAlpha = a * 0.55;
+    ctx.fillStyle = "rgba(10, 8, 16, 0.5)";
+    roundRect(ctx, x + inset * 1.5, y + inset * 1.5 + s * 0.18, s - inset * 3, s - inset * 3 - s * 0.18, s * 0.18);
+    ctx.fill();
+    ctx.restore();
+    // Subtle vertical gradient fill: darker at the base, lighter toward the top.
+    const grad = ctx.createLinearGradient(x, y, x, y + s);
+    grad.addColorStop(0, col.dark);
+    grad.addColorStop(0.55, col.fill);
+    grad.addColorStop(1, "#ffffff");
+    ctx.globalAlpha = a;
+    ctx.fillStyle = grad;
     roundRect(ctx, x + inset, y + inset, s - inset * 2, s - inset * 2, s * 0.2);
     ctx.fill();
-    ctx.fillStyle = col.fill;
-    roundRect(ctx, x + inset, y + inset, s - inset * 2, s - inset * 2 - s * 0.1, s * 0.2);
-    ctx.fill();
-    ctx.fillStyle = "rgba(255,255,255,0.35)";
+    // Delicate inner rim: a thin lighter stroke just inside the top edge.
+    ctx.strokeStyle = "rgba(255,255,255,0.5)";
+    ctx.lineWidth = Math.max(1, s * 0.04);
+    ctx.beginPath();
+    ctx.moveTo(x + inset * 1.4, y + inset * 1.4 + s * 0.05);
+    ctx.lineTo(x + s - inset * 1.4, y + inset * 1.4 + s * 0.05);
+    ctx.stroke();
+    // Crisp top highlight crescent.
+    ctx.fillStyle = "rgba(255,255,255,0.42)";
     roundRect(ctx, x + s * 0.18, y + s * 0.14, s * 0.4, s * 0.12, s * 0.06);
     ctx.fill();
     // Every flower style keeps the per-colour glyph marks, so colour-blind
@@ -998,6 +1202,26 @@
         ctx.stroke();
       }
       ctx.lineCap = "butt";
+    } else if (kind === "orchid") {
+      // Lush 5-petal layered star-orchid bloom with a glowing center.
+      ctx.fillStyle = petal;
+      for (let i = 0; i < 5; i++) {
+        const a = (i / 5) * TAU;
+        ctx.beginPath();
+        ctx.ellipse(x + Math.cos(a) * s * 0.42, y + Math.sin(a) * s * 0.42, s * 0.26, s * 0.13, a, 0, TAU);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.ellipse(x + Math.cos(a) * s * 0.22, y + Math.sin(a) * s * 0.22, s * 0.14, s * 0.08, a + 0.3, 0, TAU);
+        ctx.fill();
+      }
+      ctx.fillStyle = centre;
+      ctx.beginPath();
+      ctx.arc(x, y, s * 0.16, 0, TAU);
+      ctx.fill();
+      ctx.fillStyle = "rgba(255,255,255,0.8)";
+      ctx.beginPath();
+      ctx.arc(x, y, s * 0.06, 0, TAU);
+      ctx.fill();
     } else {
       // Lotus: eight pointed petals reaching outward.
       ctx.fillStyle = petal;
@@ -1031,20 +1255,194 @@
     ctx.restore();
   }
 
+  // Living theme atmospheres. Each draws the full board backdrop plus its own
+  // drifting particles, and all motion stops under prefers-reduced-motion.
   function background() {
+    const theme = currentTheme().id;
+    const score = g && typeof kit.score === "number" ? kit.score : 0;
+    const rm = FK.reducedMotion;
+    if (theme === "meadow") drawMeadowBackground(score, rm);
+    else if (theme === "dusk") drawDuskBackground(rm);
+    else if (theme === "snowfall") drawSnowfallBackground(rm);
+    else if (theme === "golden") drawGoldenBackground(rm);
+    else drawAuroraBackground(rm);
+  }
+
+  function drawMeadowBackground(score, rm) {
+    // Meadow warmth shifts into Golden Hour sunbeams as the run score climbs
+    // past 1500 pts.
+    let warmth = Math.min(1, Math.max(0, (score - 800) / 700));
+    const top = lerp("#dff6c8", "#fde68a", warmth);
+    const bot = lerp("#ffe3f0", "#f5a623", warmth);
     const grad = ctx.createLinearGradient(0, 0, 0, H);
-    grad.addColorStop(0, "#dff6c8");
-    grad.addColorStop(1, "#ffe3f0");
+    grad.addColorStop(0, top);
+    grad.addColorStop(1, bot);
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, W, H);
-    ctx.fillStyle = "rgba(255,255,255,0.5)";
-    for (let i = 0; i < 14; i++) {
-      const x = ((i * 137.5 + clock * (8 + (i % 4) * 3)) % (W + 40)) - 20;
-      const y = ((i * 71.3 + clock * (12 + (i % 3) * 4)) % (H + 40)) - 20;
+    if (rm) return;
+    ensurePollen();
+    ctx.fillStyle = "rgba(255,220,130,0.7)";
+    for (const p of pollen) {
+      p.x += p.vx; p.y += p.vy;
+      p.x = (p.x + W) % W; p.y = (p.y + H) % H;
+      p.phase += 0.05;
+      const yy = p.y + Math.sin(p.phase) * 6;
+      ctx.globalAlpha = 0.5 + 0.5 * Math.sin(clock * 1.2 + p.phase);
       ctx.beginPath();
-      ctx.ellipse(x, y, 5, 3, clock + i, 0, TAU);
+      ctx.ellipse(p.x, yy, p.r, p.r * 0.5, clock * 0.3, 0, TAU);
       ctx.fill();
     }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawDuskBackground(rm) {
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, "#1a163a");
+    grad.addColorStop(1, "#3d3f66");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+    if (rm) return;
+    // Twinkling evening stars.
+    ctx.fillStyle = "rgba(255,255,240,0.85)";
+    for (let i = 0; i < 22; i++) {
+      const x = ((i * 173.9 + clock * 3) % (W + 60)) - 30;
+      const y = ((i * 91.7 + clock * 2) % (H + 60)) - 30;
+      const alpha = 0.4 + 0.6 * Math.sin(clock * 2 + i);
+      ctx.globalAlpha = alpha;
+      ctx.beginPath();
+      ctx.arc(x, y, 1.4, 0, TAU);
+      ctx.fill();
+    }
+    // Gently bobbing glowing fireflies with radial amber halos.
+    ensureFireflies();
+    for (const f of fireflies) {
+      f.x += f.vx; f.y += f.vy + Math.sin(clock + f.phase) * 0.35;
+      f.x = (f.x + W) % W; f.y = (f.y + H) % H;
+      f.blink += 0.1;
+      const glow = 0.5 + 0.5 * Math.sin(f.blink);
+      const grad = ctx.createRadialGradient(f.x, f.y, 0, f.x, f.y, f.r * 9);
+      grad.addColorStop(0, "rgba(255,190,90," + glow + ")");
+      grad.addColorStop(1, "rgba(255,190,90,0)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, f.r * 9, 0, TAU);
+      ctx.fill();
+      ctx.fillStyle = "#ffe066";
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, f.r, 0, TAU);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawSnowfallBackground(rm) {
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, "#cfe0f0");
+    grad.addColorStop(1, "#eef5fb");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+    if (rm) return;
+    ensureSnowflakes();
+    for (const fl of snowflakes) {
+      fl.x += fl.vx + Math.sin(clock * 0.8 + fl.phase) * fl.sway;
+      fl.y += fl.vy;
+      if (fl.y > H) { fl.y = -8; fl.x = Math.random() * W; }
+      fl.x = (fl.x + W) % W;
+      fl.phase += 0.04;
+      // Frosted crystal shimmer.
+      const k = 0.5 + 0.5 * Math.sin(clock * 3 + fl.phase);
+      ctx.globalAlpha = k;
+      ctx.fillStyle = "#eaf8ff";
+      ctx.beginPath();
+      ctx.arc(fl.x, fl.y, fl.r, 0, TAU);
+      ctx.fill();
+      ctx.fillStyle = "#b9d6ec";
+      ctx.beginPath();
+      ctx.arc(fl.x - fl.r * 0.4, fl.y - fl.r * 0.4, fl.r * 0.5, 0, TAU);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawGoldenBackground(rm) {
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, "#fff7d6");
+    grad.addColorStop(1, "#ffe08a");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+    if (rm) return;
+    // Radiant diagonal sunbeams.
+    ctx.strokeStyle = "rgba(255,215,100,0.28)";
+    ctx.lineWidth = 2;
+    for (let i = -3; i <= 3; i++) {
+      const off = (clock * 20 + i * 120) % (W + 300) - 150;
+      ctx.beginPath();
+      ctx.moveTo(off, 0);
+      ctx.lineTo(off + H * 0.7, H);
+      ctx.stroke();
+    }
+    // Shimmering golden stardust.
+    ensureStardust();
+    ctx.fillStyle = "#ffd76b";
+    for (const st of stardust) {
+      st.x += st.vx; st.y += st.vy;
+      st.x = (st.x + W) % W; st.y = (st.y + H) % H;
+      st.phase += 0.06;
+      const a = 0.4 + 0.6 * Math.sin(clock * 2 + st.phase);
+      ctx.globalAlpha = a;
+      ctx.beginPath();
+      ctx.arc(st.x, st.y, st.r, 0, TAU);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawAuroraBackground(rm) {
+    // Deep twilight obsidian moss board.
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, "#0e0622");
+    grad.addColorStop(1, "#1a0b33");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+    if (rm) return;
+    // Undulating teal/magenta northern-lights aurora ribbons.
+    ensureAurora();
+    for (const rb of auroraRibbons) {
+      const segs = 12;
+      ctx.beginPath();
+      for (let i = 0; i <= segs; i++) {
+        const t = i / segs;
+        const x = rb.x + (i - segs / 2) * (rb.width / segs);
+        const y = rb.y + Math.sin(clock * rb.speed + t * Math.PI * 2 + rb.phase) * rb.amp;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      const g = ctx.createLinearGradient(rb.x, rb.y - rb.amp, rb.x + rb.width, rb.y + rb.amp);
+      const k = 0.5 + 0.5 * Math.sin(clock * 0.7 + rb.offset);
+      g.addColorStop(0, "rgba(60,220,200," + (0.25 * k) + ")");
+      g.addColorStop(0.5, "rgba(220,60,200," + (0.35 * k) + ")");
+      g.addColorStop(1, "rgba(60,220,200," + (0.25 * k) + ")");
+      ctx.strokeStyle = g;
+      ctx.lineWidth = 14;
+      ctx.lineCap = "round";
+      ctx.stroke();
+    }
+    // Prismatic stardust.
+    ensureStardust();
+    ctx.fillStyle = "#d0f0ff";
+    for (const st of stardust) {
+      st.x += st.vx; st.y += st.vy;
+      st.x = (st.x + W) % W; st.y = (st.y + H) % H;
+      st.phase += 0.05;
+      const c = Math.floor(clock * 1.5 + st.phase) % 3;
+      ctx.fillStyle = c === 0 ? "#ff9aa2" : c === 1 ? "#b5ead7" : "#d0f0ff";
+      const a = 0.4 + 0.6 * Math.sin(clock * 1.8 + st.phase);
+      ctx.globalAlpha = a;
+      ctx.beginPath();
+      ctx.arc(st.x, st.y, st.r, 0, TAU);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
   }
 
   function previewLines() {
@@ -1064,6 +1462,7 @@
     dusk: { frame: "#3d3f66", cellA: "#4b4e7a", cellB: "#525586", lit: "#8f87d6" },
     snowfall: { frame: "#5b7c93", cellA: "#7ba2ba", cellB: "#89aec6", lit: "#d3ecfb" },
     golden: { frame: "#8a6b21", cellA: "#a3832c", cellB: "#af8e33", lit: "#ffd76b" },
+    aurora: { frame: "#140b2e", cellA: "#1d1040", cellB: "#27145a", lit: "#7fffd4" },
   };
 
   function drawBoard() {
@@ -1084,10 +1483,12 @@
         ctx.fill();
         const v = g.board[r * N + c];
         if (v) {
+          // Gently scale-pulse the tiles about to bloom.
+          const pulseLit = lit ? 1 + 0.06 * Math.sin(clock * 9) : 1;
           const land = landed.find((l) => l.i === r * N + c);
           if (land) {
             const k = easeOutBack(clamp(land.t / 0.22, 0, 1));
-            const sz = s * (0.6 + 0.4 * k);
+            const sz = s * (0.6 + 0.4 * k) * pulseLit;
             block(x + (s - sz) / 2, y + (s - sz) / 2, sz, lit ? drag.piece.color : v - 1);
           } else {
             block(x, y, s, lit ? drag.piece.color : v - 1);
@@ -1095,6 +1496,9 @@
         }
       }
     }
+    // Glowing clear-preview beams: illuminate entire rows/cols the drag would
+    // clear with pulsing golden/emerald sunlight bands.
+    drawClearBeams(lines);
     // Ghost of where the dragged piece will land.
     if (drag && drag.target) {
       for (const [dr, dc] of drag.piece.cells) block(L.bx + (drag.target.c + dc) * s, L.by + (drag.target.r + dr) * s, s, drag.piece.color, 0.42);
@@ -1120,11 +1524,133 @@
     }
   }
 
+  function drawClearBeams(lines) {
+    if (!lines || !drag || !drag.target) return;
+    const s = L.cell;
+    const pulse = 0.5 + 0.5 * Math.sin(clock * 7);
+    const alpha = 0.3 + 0.2 * pulse;
+    // Rows: golden sunlight bands.
+    for (const r of lines.rows) {
+      const y = L.by + r * s;
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = "#ffe066";
+      ctx.fillRect(L.bx - 8, y, s * N + 16, s);
+      ctx.strokeStyle = "rgba(255,224,102,0.9)";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(L.bx - 8, y, s * N + 16, s);
+    }
+    // Cols: emerald sunlight bands.
+    for (const c of lines.cols) {
+      const x = L.bx + c * s;
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = "#7dffb0";
+      ctx.fillRect(x, L.by - 8, s, s * N + 16);
+      ctx.strokeStyle = "rgba(125,255,176,0.9)";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x, L.by - 8, s, s * N + 16);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // Swirling color-matched petal particle on a clear: a rotating, gently
+  // swaying petal oval that drifts outward and fades.
+  function spawnPetal(x, y, colorIndex) {
+    const col = COLORS[colorIndex] || COLORS[0];
+    const a = Math.random() * TAU;
+    petals.push({
+      x, y,
+      vx: Math.cos(a) * (20 + Math.random() * 40),
+      vy: Math.sin(a) * (20 + Math.random() * 40) - 30,
+      life: 0,
+      max: 0.7 + Math.random() * 0.6,
+      color: col.fill,
+      rot: Math.random() * TAU,
+      rotSpeed: (Math.random() - 0.5) * 6,
+      sway: 0.02 + Math.random() * 0.05,
+      swayPhase: Math.random() * TAU,
+      size: 4 + Math.random() * 6,
+    });
+  }
+
   function drawPiece(piece, x, y, s, alpha) {
     for (const [r, c] of piece.cells) block(x + c * s, y + r * s, s, piece.color, alpha);
   }
 
+  // Animated streak vine border: delicate botanical corner vines around the
+  // board frame; when g.combo >= 2, tiny glowing blossoms in the active flower
+  // style sprout along the edges and brighten as the streak climbs.
+  function drawVineBorder() {
+    if (!g || L.cell <= 0) return;
+    const s = L.cell;
+    const size = s * N;
+    const x0 = L.bx - 8;
+    const y0 = L.by - 8;
+    const x1 = x0 + size + 16;
+    const y1 = y0 + size + 16;
+    const flower = currentFlower().id;
+    const combo = g.combo || 0;
+    const showBloom = combo >= 2;
+    const bloomBright = Math.min(1, 0.35 + (combo - 2) * 0.15);
+    ctx.save();
+    ctx.strokeStyle = "rgba(90, 150, 70, 0.5)";
+    ctx.fillStyle = "rgba(90, 150, 70, 0.55)";
+    ctx.lineWidth = 2;
+    ctx.lineCap = "round";
+    const corner = (x, y, dx, dy) => {
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.bezierCurveTo(x + dx * 0.45, y, x + dx * 0.85, y + dy * 0.35, x + dx, y + dy);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(x + dx * 0.6, y + dy * 0.5, s * 0.13, s * 0.07, Math.atan2(dy, dx), 0, TAU);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(x + dx * 0.85, y + dy * 0.85, s * 0.1, s * 0.05, Math.atan2(dy, dx) + 0.5, 0, TAU);
+      ctx.fill();
+    };
+    corner(x0 + s * 0.5, y0 + s * 0.5, s * 0.9, s * 0.9); // top-left
+    corner(x1 - s * 0.5, y0 + s * 0.5, -s * 0.9, s * 0.9); // top-right
+    corner(x0 + s * 0.5, y1 - s * 0.5, s * 0.9, -s * 0.9); // bottom-left
+    corner(x1 - s * 0.5, y1 - s * 0.5, -s * 0.9, -s * 0.9); // bottom-right
+    if (showBloom) {
+      ctx.globalAlpha = bloomBright;
+      const edge = (x, y, k) => {
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(clock * 0.5 + k);
+        flowerShape(flower, 0, 0, s * 0.35, "#ffe066", "#fff3a6");
+        ctx.restore();
+      };
+      const step = size / 6;
+      for (let i = 1; i <= 5; i++) {
+        const t = i / 6;
+        const px = x0 + size * t;
+        edge(px, y0 - s * 0.45, i);
+        edge(px, y1 + s * 0.45, i + 7);
+      }
+      for (let i = 1; i <= 5; i++) {
+        const t = i / 6;
+        const py = y0 + size * t;
+        edge(x0 - s * 0.45, py, i + 14);
+        edge(x1 + s * 0.45, py, i + 21);
+      }
+    }
+    ctx.restore();
+  }
+
   function drawSlots() {
+    // Staggered spring-in: each slot pops in after a 0.14 s visual delay plus
+    // a 0 / 60 / 120 ms easeOutBack stagger, purely visual (deal state is
+    // already set deterministically).
+    const baseDelay = 0.14;
+    const stagger = [0, 0.06, 0.12];
+    const dur = 0.3;
+    for (let i = 0; i < 3; i++) {
+      if (dealAnim[i] < 1) {
+        const t = clamp((clock - dealStartedAt - baseDelay - stagger[i]) / dur, 0, 1);
+        dealAnim[i] = t <= 0 ? 0 : easeOutBack(t);
+      }
+    }
     for (let i = 0; i < 3; i++) {
       const sl = L.slots[i];
       ctx.fillStyle = "rgba(255,255,255,0.35)";
@@ -1132,12 +1658,16 @@
       ctx.fill();
       const piece = g.tray[i];
       if (!piece || (drag && drag.slot === i)) continue;
+      const anim = dealAnim[i];
       const { rows, cols } = dims(piece.cells);
       const s = Math.min((sl.w - 14) / Math.max(cols, 3), (sl.h - 14) / Math.max(rows, 3), L.cell * 0.62);
       const fitsNow = fitsAnywhere(g.board, piece.cells);
-      const px = sl.x + (sl.w - cols * s) / 2;
-      const py = sl.y + (sl.h - rows * s) / 2;
-      drawPiece(piece, px, py, s, fitsNow ? 1 : 0.35);
+      const as = s * Math.max(0.35, anim);
+      const px = sl.x + (sl.w - cols * as) / 2;
+      const py = sl.y + (sl.h - rows * as) / 2;
+      ctx.globalAlpha = anim;
+      drawPiece(piece, px, py, as, fitsNow ? 1 : 0.35);
+      ctx.globalAlpha = 1;
     }
   }
 
@@ -1175,11 +1705,18 @@
   function drawDrag() {
     if (!drag) return;
     const o = dragOrigin(drag);
+    const { rows, cols } = dims(drag.piece.cells);
+    const cx = cols * L.cell / 2;
+    const cy = rows * L.cell / 2;
+    // Velocity-damped drag tilt: the piece leans slightly into the drag.
+    const tilt = clamp((drag.vx || 0) * 0.015, -0.12, 0.12);
     ctx.save();
+    ctx.translate(o.x + cx, o.y + cy);
+    ctx.rotate(tilt);
     ctx.shadowColor = "rgba(0,0,0,0.25)";
     ctx.shadowBlur = 14;
     ctx.shadowOffsetY = 6;
-    drawPiece(drag.piece, o.x, o.y, L.cell);
+    drawPiece(drag.piece, -cx, -cy, L.cell);
     ctx.restore();
   }
 
@@ -1203,10 +1740,24 @@
 
   function render(dt) {
     if (!ctx) return;
-    clock += dt;
-    for (let i = pops.length - 1; i >= 0; i--) {
-      pops[i].t += dt;
-      if (pops[i].t > 0.45) pops.splice(i, 1);
+    const frozen = hitStop > 0;
+    if (!frozen) clock += dt;
+    hitStop = Math.max(0, hitStop - dt);
+    if (!frozen) {
+      for (let i = pops.length - 1; i >= 0; i--) {
+        pops[i].t += dt;
+        if (pops[i].t > 0.45) pops.splice(i, 1);
+      }
+      for (let i = petals.length - 1; i >= 0; i--) {
+        const p = petals[i];
+        p.life += dt;
+        if (p.life >= p.max) { petals.splice(i, 1); continue; }
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vy += 90 * dt; // gentle gravity
+        p.rot += p.rotSpeed * dt;
+        p.y += Math.sin(clock * 4 + p.swayPhase) * p.sway;
+      }
     }
     for (let i = landed.length - 1; i >= 0; i--) {
       landed[i].t += dt;
@@ -1218,6 +1769,7 @@
     const real = g;
     if (!g || kit.state === "title") g = demoGarden();
     drawBoard();
+    drawVineBorder();
     drawSlots();
     drawButtons();
     drawDrag();
@@ -1235,6 +1787,19 @@
       }
     }
     kit.fx.draw(ctx);
+    // Swirling petals on top of everything.
+    for (const p of petals) {
+      const k = 1 - p.life / p.max;
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot);
+      ctx.globalAlpha = k;
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, p.size, p.size * 0.5, 0, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+    }
     ctx.restore();
     if (flash > 0) {
       ctx.fillStyle = "rgba(255, 250, 228, " + flash.toFixed(3) + ")";
