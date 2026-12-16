@@ -872,12 +872,28 @@
   }
 
   /* ---------------- moves ---------------- */
+  // Per-turn callout stack: every secondary callout of a turn (bouquets, dew,
+  // fever, heirloom, ...) is offset 28px above the previous one and clamped
+  // inside the board, so even a huge turn renders as one clean stacked arcade
+  // banner with zero overlapping text.
+  let calloutRow = 0;
+  function stackCallout(centre, text, opts) {
+    const lo = L.bx + 90;
+    const hi = L.bx + L.cell * N - 90;
+    const x = hi > lo ? clamp(centre.x, lo, hi) : L.bx + (L.cell * N) / 2;
+    let y = centre.y - 40 - calloutRow * 28;
+    if (y < L.by + 30) y = Math.max(L.by + 30, centre.y + 24) + calloutRow * 28;
+    kit.fx.text(x, y, text, opts);
+    calloutRow += 1;
+  }
+
   function place(slot, r, c) {
     const piece = g.tray[slot];
     if (!piece || !fits(g.board, piece.cells, r, c)) return false;
     // Set when Bloom Fever triggers this turn so the countdown does not tick
     // on the triggering turn; fever then runs a full 3 upcoming turns.
     let feverStartedThisTurn = false;
+    calloutRow = 0;
     const before = g.board;
     const res = placeOn(g.board, piece.cells, r, c, piece.color);
     // Every cell that clears blooms where it was. Cells bloom outward in a
@@ -924,7 +940,7 @@
       const covered = piece.cells.some(([dr, dc]) => g.podWarn.r === r + dr && g.podWarn.c === c + dc);
       if (covered) {
         gained += 40;
-        kit.fx.text(cellCentre(r + 1, c + 1).x, cellCentre(r + 1, c + 1).y - 20, "SPROUT CLEARED! +40", { color: "#ffe066", size: 20, life: 1.0 });
+        stackCallout(cellCentre(r + 1, c + 1), "SPROUT CLEARED! +40", { color: "#ffe066", size: 20, life: 1.0 });
         gardenSynth.sparkleChime();
         g.podWarn = null;
       }
@@ -983,7 +999,7 @@
       else if (cross) callout = "CROSS BLOOM!";
       else if (lines === 3) callout = "TRIPLE HARVEST!";
       else if (lines === 2) callout = "DOUBLE BLOOM!";
-      if (callout) kit.fx.text(centre.x, centre.y - 22, callout, { color: "#ffe066", size: 28, life: 1.1 });
+      if (callout) stackCallout(centre, callout, { color: "#ffe066", size: 28, life: 1.1 });
       if (lines >= 3 || g.combo >= 4) earnPower();
       if (perfect) {
         gained += 500;
@@ -993,11 +1009,11 @@
         kit.sound.play("win");
         for (let i = 0; i < 6; i++) blooms.push({ x: rand01() * W, y: rand01() * H * 0.6, t: -i * 0.08 });
       }
-      if (heirloomClear) kit.fx.text(centre.x, centre.y - 40, "HEIRLOOM x1.5!", { color: "#ffd166", size: 20, life: 1.0 });
+      if (heirloomClear) stackCallout(centre, "HEIRLOOM x1.5!", { color: "#ffd166", size: 20, life: 1.0 });
       // Flush accumulated bonus points + callout.
       if (bloomBonus.points) {
         gained += bloomBonus.points;
-        kit.fx.text(centre.x, centre.y - 55, bloomBonus.label, { color: "#ffe066", size: 20, life: 1.2 });
+        stackCallout(centre, bloomBonus.label, { color: "#ffe066", size: 20, life: 1.2 });
         if (bloomBonus.chime) gardenSynth.sparkleChime();
       }
       // Bloom Fever trigger: sun >= 100 -> reset, fever = 3, free power if none held.
@@ -1009,7 +1025,7 @@
         gardenSynth.bloomChord();
         gardenSynth.sparkleChime();
         kit.fx.ring(centre.x, centre.y, "#ffd166", L.cell * 3, { width: 6, life: 0.8 });
-        kit.fx.text(centre.x, centre.y - 80, "BLOOM FEVER! 2x", { color: "#ffd166", size: 28, life: 1.4 });
+        stackCallout(centre, "BLOOM FEVER! 2x", { color: "#ffd166", size: 28, life: 1.4 });
         kit.toast("BLOOM FEVER! 2x", "#ffd166");
         if (!g.powers.bomb && !g.powers.shuffle) earnPower();
       }
@@ -1249,6 +1265,7 @@
     const dewBefore = g.dewsHarvested;
     const podsBefore = g.podsBlossomed;
     bloomBonus = { points: 0, label: "", chime: false };
+    calloutRow = 0;
     // Pods in the blast detonate via Chain Bloom (keeps g.pods and the board in
     // sync and chains into neighbours); plain blocks clear directly.
     for (let rr = r - 1; rr <= r + 1; rr++) {
@@ -1288,7 +1305,7 @@
     kit.addScore(cleared * 5 + bloomBonus.points);
     if (bloomBonus.points) {
       const bc = cellCentre(r, c);
-      kit.fx.text(bc.x, bc.y - 26, bloomBonus.label, { color: "#ffe066", size: 18, life: 1.1 });
+      stackCallout(bc, bloomBonus.label, { color: "#ffe066", size: 18, life: 1.1 });
       if (bloomBonus.chime) gardenSynth.sparkleChime();
     }
     checkNewBest();
@@ -1661,7 +1678,26 @@
   }
   function ensureAurora() {
     if (auroraRibbons.length) return;
-    for (let i = 0; i < 5; i++) auroraRibbons.push({ x: Math.random() * W, y: Math.random() * H, amp: 40 + Math.random() * 80, speed: 0.15 + Math.random() * 0.25, phase: Math.random() * TAU, width: 60 + Math.random() * 140, offset: Math.random() * TAU });
+    // Three wide aurora curtains. Fractional y/wave params keep the sweep
+    // proportions correct after a canvas resize (W/H change).
+    const specs = [
+      { yFrac: 0.20, width: 62, alpha: 0.16, amp: 34 },
+      { yFrac: 0.42, width: 48, alpha: 0.12, amp: 46 },
+      { yFrac: 0.63, width: 38, alpha: 0.09, amp: 58 },
+    ];
+    for (const sp of specs) {
+      auroraRibbons.push({
+        yFrac: sp.yFrac + (Math.random() - 0.5) * 0.05,
+        amp: sp.amp + Math.random() * 14,
+        speed: 0.10 + Math.random() * 0.12,
+        phase: Math.random() * TAU,
+        width: sp.width + (Math.random() - 0.5) * 8,
+        offset: Math.random() * TAU,
+        waveFrac: 0.6 + Math.random() * 0.4,
+        skew: 0.30 + Math.random() * 0.25,
+        alpha: sp.alpha,
+      });
+    }
   }
 
   function glyph(kind, x, y, s) {
@@ -2134,27 +2170,42 @@
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, W, H);
     if (rm) return;
-    // Undulating teal/magenta northern-lights aurora ribbons.
+    // Three wide, luminous northern-lights curtains: low-frequency sine
+    // sweeps with a soft teal -> violet -> orchid gradient, translucent and
+    // slowly breathing, plus a brighter inner core stroke for glow depth.
     ensureAurora();
+    ctx.lineCap = "round";
     for (const rb of auroraRibbons) {
-      const segs = 12;
-      ctx.beginPath();
-      for (let i = 0; i <= segs; i++) {
-        const t = i / segs;
-        const x = rb.x + (i - segs / 2) * (rb.width / segs);
-        const y = rb.y + Math.sin(clock * rb.speed + t * Math.PI * 2 + rb.phase) * rb.amp;
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      }
-      const g = ctx.createLinearGradient(rb.x, rb.y - rb.amp, rb.x + rb.width, rb.y + rb.amp);
-      const k = 0.5 + 0.5 * Math.sin(clock * 0.7 + rb.offset);
-      g.addColorStop(0, "rgba(60,220,200," + (0.25 * k) + ")");
-      g.addColorStop(0.5, "rgba(220,60,200," + (0.35 * k) + ")");
-      g.addColorStop(1, "rgba(60,220,200," + (0.25 * k) + ")");
-      ctx.strokeStyle = g;
-      ctx.lineWidth = 14;
-      ctx.lineCap = "round";
+      const yBase = rb.yFrac * H;
+      const wave = rb.waveFrac * W;
+      const breathe = 0.75 + 0.25 * Math.sin(clock * 0.35 + rb.offset);
+      const a = Math.round(rb.alpha * breathe * 1000) / 1000;
+      const yAt = (x) => yBase
+        + Math.sin((x / wave) * TAU + clock * rb.speed + rb.phase) * rb.amp
+        + Math.sin((x / (wave * rb.skew)) * TAU - clock * rb.speed * 0.6 + rb.offset) * rb.amp * 0.35;
+      const cg = ctx.createLinearGradient(0, 0, W, 0);
+      cg.addColorStop(0, "rgba(45,212,191," + a + ")");
+      cg.addColorStop(0.5, "rgba(168,85,247," + Math.min(0.2, a * 1.2).toFixed(3) + ")");
+      cg.addColorStop(1, "rgba(244,114,182," + a + ")");
+      ctx.strokeStyle = cg;
+      const trace = () => {
+        ctx.beginPath();
+        const segs = 44;
+        for (let i = 0; i <= segs; i++) {
+          const x = -30 + ((W + 60) * i) / segs;
+          const y = yAt(x);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+      };
+      trace();
+      ctx.lineWidth = rb.width;
       ctx.stroke();
+      trace();
+      ctx.lineWidth = Math.max(6, rb.width * 0.34);
+      ctx.globalAlpha = 0.85;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
     }
     // Prismatic stardust.
     ensureStardust();
@@ -2443,22 +2494,30 @@
     ctx.fillStyle = "rgba(90, 150, 70, 0.55)";
     ctx.lineWidth = 2;
     ctx.lineCap = "round";
-    const corner = (x, y, dx, dy) => {
+    // Corner leaf vines hug the OUTER board frame (anchored 3px outside it)
+    // so they never curl across the playable corner tiles. sx/sy pick the
+    // two edge directions each L-shaped vine follows.
+    const corner = (x, y, sx, sy) => {
+      const arm = Math.min(s * 0.95, 34);
       ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.bezierCurveTo(x + dx * 0.45, y, x + dx * 0.85, y + dy * 0.35, x + dx, y + dy);
+      ctx.moveTo(x + sx * arm, y);
+      ctx.quadraticCurveTo(x, y, x, y + sy * arm);
       ctx.stroke();
       ctx.beginPath();
-      ctx.ellipse(x + dx * 0.6, y + dy * 0.5, s * 0.13, s * 0.07, Math.atan2(dy, dx), 0, TAU);
+      ctx.ellipse(x + sx * arm * 0.62, y, s * 0.13, s * 0.07, 0, 0, TAU);
       ctx.fill();
       ctx.beginPath();
-      ctx.ellipse(x + dx * 0.85, y + dy * 0.85, s * 0.1, s * 0.05, Math.atan2(dy, dx) + 0.5, 0, TAU);
+      ctx.ellipse(x, y + sy * arm * 0.62, s * 0.07, s * 0.13, 0, 0, TAU);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(x + sx * s * 0.12, y + sy * s * 0.12, s * 0.1, s * 0.05, Math.atan2(sy, sx), 0, TAU);
       ctx.fill();
     };
-    corner(x0 + s * 0.5, y0 + s * 0.5, s * 0.9, s * 0.9); // top-left
-    corner(x1 - s * 0.5, y0 + s * 0.5, -s * 0.9, s * 0.9); // top-right
-    corner(x0 + s * 0.5, y1 - s * 0.5, s * 0.9, -s * 0.9); // bottom-left
-    corner(x1 - s * 0.5, y1 - s * 0.5, -s * 0.9, -s * 0.9); // bottom-right
+    const rim = 3;
+    corner(x0 - rim, y0 - rim, 1, 1); // top-left
+    corner(x1 + rim, y0 - rim, -1, 1); // top-right
+    corner(x0 - rim, y1 + rim, 1, -1); // bottom-left
+    corner(x1 + rim, y1 + rim, -1, -1); // bottom-right
     if (showBloom) {
       ctx.globalAlpha = bloomBright;
       const edge = (x, y, k) => {
@@ -2468,11 +2527,23 @@
         flowerShape(flower, 0, 0, s * 0.35, "#ffe066", "#fff3a6");
         ctx.restore();
       };
-      const step = size / 6;
+      // Keep top-edge blossoms out of the Target/Fever pill's horizontal band
+      // so they cleanly flank the pill instead of covering its text.
+      let pillHalf = 0;
+      if (!g.over) {
+        const pillText = g.fever > 0 ? `FEVER 2x (${g.fever})` : nextTargetText;
+        if (pillText) {
+          ctx.save();
+          ctx.font = `700 ${Math.max(10, s * 0.38)}px system-ui, sans-serif`;
+          pillHalf = (ctx.measureText(pillText).width + s * 1.1) / 2 + 16;
+          ctx.restore();
+        }
+      }
+      const pillCx = L.bx + size / 2;
       for (let i = 1; i <= 5; i++) {
         const t = i / 6;
         const px = x0 + size * t;
-        edge(px, y0 - s * 0.45, i);
+        if (Math.abs(px - pillCx) > pillHalf) edge(px, y0 - s * 0.45, i);
         edge(px, y1 + s * 0.45, i + 7);
       }
       for (let i = 1; i <= 5; i++) {
