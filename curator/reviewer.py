@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .policy import Constraints, bootstrap_scores, select
+from .probes import RouteProbeState
 
 #: At most this many AI fixup rounds are queued for one job before escalating
 #: to human review. Keeps the automatic fixup loop bounded.
@@ -26,6 +27,16 @@ MAX_AI_FIXUP_ROUNDS = 2
 #: starve the context window of the reviewer route.
 BRIEF_MAX_CHARS = 6000
 DIFF_MAX_CHARS = 24000
+
+#: Max independent reviewer candidates tried before giving up.
+MAX_REVIEWER_ATTEMPTS = 3
+#: Default timeout (seconds) for one AI reviewer run.
+DEFAULT_REVIEWER_TIMEOUT_S = 180.0
+
+#: Probe states that mean a route is not a viable independent reviewer right now.
+_UNHEALTHY_PROBE_STATES = frozenset(
+    {"unavailable", "rate_limited", "quota_exhausted", "paid_only", "safety_blocked", "timeout"}
+)
 
 #: Event payload keys used by the fixup loop.
 FIXUP_ROUND_KEY = "fixup_round"
@@ -71,19 +82,22 @@ def _author_model(curator: Any, job: dict[str, Any]) -> str:
     return model
 
 
-def select_reviewer_route(curator: Any, job: dict[str, Any]) -> dict[str, Any] | None:
-    """Pick the highest-rated healthy route different from the worker model.
+def rank_reviewer_routes(
+    curator: Any, job: dict[str, Any], *, limit: int = MAX_REVIEWER_ATTEMPTS
+) -> list[dict[str, Any]]:
+    """Rank independent reviewer candidates for one job.
 
-    Uses ``policy.select`` with ``kind='reasoning_planning'``,
-    ``privacy=job['privacy']`` and ``free_only=True`` so the reviewer is an
-    independent second opinion (never the same route that ran the job). Falls
-    back to the single healthy route when it is the only one available.
-    Returns ``None`` when no healthy route exists right now.
+    Returns up to ``limit`` route dicts, highest-rated healthy independent
+    route first. The job's author model is excluded when other candidates
+    exist. Privacy is strictly enforced: a private job only ever sees local
+    routes, so no hosted fallback leak.
 
-    ``policy.select`` already returns ``selection.ranked`` sorted
-    highest-rated-healthy first, so that order is preserved: the first healthy
-    route that is not the author model wins. ``rating`` is only used as a
-    fallback ordering when ``policy.select`` returned nothing.
+    Candidates come from ``policy.select`` with ``kind='reasoning_planning'``,
+    ``free_only=True`` and real ``bootstrap_scores``. Routes whose probe state
+    is unavailable/rate_limited/quota_exhausted/paid_only/safety_blocked/timeout
+    are filtered out, and routes with a verified ok probe state
+    (``tool_state == 'ok'`` or ``text_state == 'ok'``) are boosted ahead of
+    unknown-probe routes while preserving policy ranking within each group.
     """
     model = _author_model(curator, job)
     privacy = str(job.get("privacy") or "private")
@@ -93,7 +107,7 @@ def select_reviewer_route(curator: Any, job: dict[str, Any]) -> dict[str, Any] |
         free_only=True,
         privacy=privacy,
     )
-    routes = curator.catalog.routes()
+    routes = list(curator.catalog.routes())
     try:
         selection = select(
             curator.store,
@@ -105,44 +119,120 @@ def select_reviewer_route(curator: Any, job: dict[str, Any]) -> dict[str, Any] |
     except Exception:
         selection = None
 
-    candidates: list[dict[str, Any]] = []
+    ranked: list[dict[str, Any]] = []
     if selection is not None:
-        for candidate in selection.ranked:
-            route = candidate.route
-            if _healthy(route):
-                candidates.append(route)
-        # Preserve policy.select()'s ranking: highest-rated healthy first.
-        # Pick the first healthy route that is not the author model.
-        for route in candidates:
-            if _native_id(route) != model:
-                return route
-        if candidates:
-            # Every healthy ranked route is the author model: fall back to the
-            # author route itself rather than returning None.
-            return candidates[0]
-        # No healthy ranked candidate: fall through to the last-resort scan.
+        ranked = [candidate.route for candidate in selection.ranked]
 
-    # Last-resort scan: every free, healthy route so a test-only catalog still
-    # gets a reviewer when the full policy chain is not configured. When the
-    # job is private, never return a hosted route.
-    fallback: list[dict[str, Any]] = []
-    for route in routes:
-        if not bool(route.get("free")) or not _healthy(route):
-            continue
+    probes = getattr(curator, "probes", None)
+
+    def probe_state(route_id: str) -> RouteProbeState:
+        if probes is None:
+            return RouteProbeState(route_id=route_id)
+        return probes.state_for(str(route_id))
+
+    def probe_state_name(route: dict[str, Any]) -> str:
+        state = probe_state(str(route.get("id") or ""))
+        return str(state.tool_state or state.text_state or "unknown")
+
+    def is_healthy_probe(route: dict[str, Any]) -> bool:
+        return probe_state_name(route) not in _UNHEALTHY_PROBE_STATES
+
+    def is_verified_ok(route: dict[str, Any]) -> bool:
+        state = probe_state(str(route.get("id") or ""))
+        return str(state.tool_state) == "ok" or str(state.text_state) == "ok"
+
+    candidates: list[dict[str, Any]] = []
+    for route in ranked:
         if privacy == "private" and str(route.get("privacy_class") or "") != "local":
             continue
-        fallback.append(route)
-    if not fallback:
-        return None
-    # Only use 'rating' as a fallback order when policy.select returned nothing.
-    rated = [r for r in fallback if isinstance(r.get("rating"), (int, float))]
-    unrated = [r for r in fallback if not isinstance(r.get("rating"), (int, float))]
-    rated.sort(key=_rate, reverse=True)
-    ordered = rated + unrated
-    for route in ordered:
-        if _native_id(route) != model:
-            return route
-    return ordered[0]
+        if not bool(route.get("free")):
+            continue
+        if not is_healthy_probe(route):
+            continue
+        candidates.append(route)
+
+    # Last-resort scan so a test-only catalog still gets reviewers when the
+    # full policy chain returned nothing. When the job is private, never return
+    # a hosted route.
+    if not candidates:
+        for route in routes:
+            if privacy == "private" and str(route.get("privacy_class") or "") != "local":
+                continue
+            if not bool(route.get("free")):
+                continue
+            if not is_healthy_probe(route):
+                continue
+            candidates.append(route)
+
+    # Boost verified-ok probe routes ahead of unknown-probe routes, preserving
+    # policy ranking within each group.
+    verified = [r for r in candidates if is_verified_ok(r)]
+    unknown = [r for r in candidates if not is_verified_ok(r)]
+    ordered = verified + unknown
+
+    # Exclude the author model when other candidates exist.
+    result: list[dict[str, Any]] = []
+    others = [r for r in ordered if _native_id(r) != model]
+    if others:
+        result.extend(others)
+    elif ordered:
+        # The author is the only candidate: keep it rather than returning none.
+        result.extend(ordered)
+
+    # De-duplicate by native_id while preserving order.
+    seen: set[str] = set()
+    deduped: list[dict[str, Any]] = []
+    for route in result:
+        native = _native_id(route)
+        if native and native not in seen:
+            seen.add(native)
+            deduped.append(route)
+
+    if limit is not None:
+        try:
+            bounded = max(1, int(limit))
+        except (TypeError, ValueError):
+            bounded = MAX_REVIEWER_ATTEMPTS
+        deduped = deduped[:bounded]
+    return deduped
+
+
+def select_reviewer_route(curator: Any, job: dict[str, Any]) -> dict[str, Any] | None:
+    """Pick the highest-rated healthy route different from the worker model.
+
+    Backwards-compatible wrapper around :func:`rank_reviewer_routes` returning
+    the single top candidate (or ``None``).
+    """
+    ranked = rank_reviewer_routes(curator, job, limit=1)
+    return ranked[0] if ranked else None
+
+
+def _git_dir_for(worktree: str, repo_dir: str | None) -> str | None:
+    """The effective git directory: the worktree if it is a git dir, else repo_dir."""
+    if worktree and Path(worktree).is_dir() and Path(worktree, ".git").exists():
+        return worktree
+    if repo_dir and Path(repo_dir).is_dir() and Path(repo_dir, ".git").exists():
+        return repo_dir
+    return repo_dir
+
+
+def _run_git(cwd: str | None, *args: str, timeout: float = 60.0) -> str:
+    """Run one read-only git command, returning stdout or '' on any failure."""
+    if cwd is None:
+        return ""
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if result.returncode == 0:
+            return result.stdout
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
 
 
 def collect_review_context(
@@ -150,41 +240,38 @@ def collect_review_context(
     base_sha: str,
     brief_path: str,
     report_path: str | None = None,
+    *,
+    commit_sha: str | None = None,
+    repo_dir: str | None = None,
 ) -> dict[str, Any]:
-    """Read the brief, the committed diff, recent commits, and the worker report."""
+    """Read the brief, the committed diff, recent commits, and the worker report.
+
+    The effective git directory is ``worktree`` when it exists and is a git dir,
+    otherwise ``repo_dir`` (a repo copy in CURATOR_WORKTREE_ROOTS containing
+    ``commit_sha``). When ``base_sha`` is empty or the diff is empty and
+    ``commit_sha`` is present, fall back to ``git show --patch <commit_sha>`` so
+    we never send an empty diff with ``..HEAD`` to the LLM.
+    """
     brief = ""
     try:
         brief = Path(brief_path).read_text(encoding="utf-8")[:BRIEF_MAX_CHARS]
     except OSError:
         brief = ""
 
+    git_dir = _git_dir_for(worktree, repo_dir)
+    target = commit_sha or "HEAD"
     diff = ""
-    try:
-        result = subprocess.run(
-            ["git", "diff", base_sha, "HEAD"],
-            cwd=worktree,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if result.returncode == 0:
-            diff = result.stdout[:DIFF_MAX_CHARS]
-    except (OSError, subprocess.SubprocessError):
-        diff = ""
-
     log = ""
-    try:
-        result = subprocess.run(
-            ["git", "log", "--oneline", f"{base_sha}..HEAD"],
-            cwd=worktree,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if result.returncode == 0:
-            log = result.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        log = ""
+
+    if base_sha and base_sha != target and git_dir is not None:
+        diff = _run_git(git_dir, "diff", base_sha, target)
+        log = _run_git(git_dir, "log", "--oneline", f"{base_sha}..{target}")
+
+    # Never send an empty diff with '..HEAD' to the LLM: fall back to the
+    # committed patch when base_sha is empty or the diff came back empty.
+    if (not base_sha or not diff) and commit_sha and git_dir is not None:
+        diff = _run_git(git_dir, "show", "--patch", "--no-color", commit_sha)[:DIFF_MAX_CHARS]
+        log = _run_git(git_dir, "log", "-1", "--oneline", commit_sha)
 
     report: dict[str, Any] = {}
     if report_path:
@@ -198,6 +285,8 @@ def collect_review_context(
         "diff": diff,
         "log": log,
         "report": report,
+        "base_sha": base_sha,
+        "commit_sha": commit_sha or "",
     }
 
 
@@ -212,7 +301,7 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
         "  \"issues\": [{\"severity\": \"high\"|\"medium\"|\"low\", \"file\": \"<path>\", \"detail\": \"<exact bug and required fix>\"}]\n"
         "}\n\n"
         f"## Brief (truncated to {BRIEF_MAX_CHARS} chars)\n{ctx.get('brief', '')}\n\n"
-        f"## Git diff {ctx.get('base_sha', '')}..HEAD (truncated to {DIFF_MAX_CHARS} chars)\n{ctx.get('diff', '')}\n\n"
+        f"## Git diff {ctx.get('base_sha', '')}..{ctx.get('commit_sha', 'HEAD')} (truncated to {DIFF_MAX_CHARS} chars)\n{ctx.get('diff', '')}\n\n"
         f"## Git log\n{ctx.get('log', '')}\n\n"
         f"## Worker report\n{json.dumps(ctx.get('report', {}), sort_keys=True)}\n"
     )

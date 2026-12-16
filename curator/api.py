@@ -38,11 +38,13 @@ from .policy import (
 from .probes import ProbeRunner, RouteProbeState
 from .provider_status import ProviderRegistry, provider_vision_caveat
 from .reviewer import (
+    DEFAULT_REVIEWER_TIMEOUT_S,
     MAX_AI_FIXUP_ROUNDS,
+    MAX_REVIEWER_ATTEMPTS,
     build_review_prompt,
     collect_review_context,
     parse_review_verdict,
-    select_reviewer_route,
+    rank_reviewer_routes,
     write_fixup_brief,
 )
 from .router import Router
@@ -864,31 +866,125 @@ class CuratorAPI:
 
     # ---------------------------------------------------------- pushed jobs
 
-    def reconcile_pushed_jobs(self) -> dict[str, Any]:
+    def reconcile_pushed_jobs(
+        self, *, fetch: bool = True, search_roots: Sequence[str | Path] | None = None
+    ) -> dict[str, Any]:
         """Mark already-pushed awaiting-review jobs done without human review.
 
-        For every job in ``awaiting_review`` whose worktree still exists, finds
-        its committed SHA (from a COMMIT event payload or ``git rev-parse HEAD``
-        when ahead of base_sha) and checks, with read-only local git only
-        (``git branch -r --contains <sha>`` - no network fetch), whether the
-        commit is on a remote tracking branch. Already-pushed jobs become
-        ``done``: an existing approved AI review is kept, otherwise a
-        ``committed_and_pushed`` review is recorded and a PUSHED_RECONCILED
-        event emitted.
+        Discovers candidate git repo directories from every awaiting-review /
+        needs-human job's worktree plus the direct subdirectories of
+        ``search_roots`` (defaulting to ``CURATOR_WORKTREE_ROOTS``) that contain
+        a ``.git`` file or directory. When ``fetch`` is true, repos are
+        deduplicated by ``git rev-parse --git-common-dir`` so worktrees sharing
+        one repo only fetch once, and a read-only ``git fetch --no-tags
+        --quiet origin`` (timeout=20s, best-effort) is run so offline repos or
+        test repos without a reachable remote never fail reconciliation.
+
+        For each job, resolves its committed SHA from the latest COMMIT event
+        payload or ``git rev-parse HEAD`` (when ahead of base_sha) and checks
+        ``git branch -r --contains <sha>`` in the job's own worktree first, then
+        each candidate repo dir from ``CURATOR_WORKTREE_ROOTS``. Jobs whose
+        temporary worktrees were cleaned up still reconcile cleanly against the
+        repo copy in ``CURATOR_WORKTREE_ROOTS``.
+
+        When any repo reports an origin/* tracking branch containing the SHA:
+        an existing final review (accepted / accepted_with_fixes /
+        ai_reviewed_committed) is kept and the job marked done with
+        PUSHED_RECONCILED (decision='kept_review'); otherwise a
+        committed_and_pushed review is recorded and the job marked done.
 
         Returns ``{reconciled, checked, jobs}``.
         """
         jobs = self.store.fetchall(
             "SELECT id, worktree, base_sha, privacy FROM jobs WHERE state IN ('awaiting_review','needs_human') ORDER BY created_at"
         )
+
+        # --- discover candidate git repo directories ---------------------
+        if search_roots is None:
+            roots_raw = os.environ.get("CURATOR_WORKTREE_ROOTS", "")
+            search_roots = [r for r in roots_raw.split(os.pathsep) if r]
+        candidate_repos: list[Path] = []
+        seen_common_dirs: set[str] = set()
+
+        def add_candidate_repo(path_obj: Path) -> None:
+            if not path_obj.is_dir():
+                return
+            git_marker = path_obj / ".git"
+            if not git_marker.exists():
+                return
+            if fetch:
+                try:
+                    common = subprocess.run(
+                        ["git", "rev-parse", "--git-common-dir"],
+                        cwd=str(path_obj),
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    common_dir = common.stdout.strip() if common.returncode == 0 else str(path_obj)
+                except (OSError, subprocess.SubprocessError):
+                    common_dir = str(path_obj)
+                if common_dir in seen_common_dirs:
+                    return
+                seen_common_dirs.add(common_dir)
+            candidate_repos.append(path_obj)
+
+        for job in jobs:
+            worktree = job.get("worktree") or ""
+            if worktree:
+                add_candidate_repo(Path(worktree))
+        for root in search_roots:
+            root_path = Path(root)
+            if not root_path.is_dir():
+                continue
+            for entry in root_path.iterdir():
+                if entry.is_dir():
+                    add_candidate_repo(entry)
+
+        # --- best-effort read-only fetch, once per repo ------------------
+        if fetch:
+            for repo in candidate_repos:
+                with contextlib.suppress(
+                    OSError, subprocess.SubprocessError, subprocess.TimeoutExpired
+                ):
+                    subprocess.run(
+                        ["git", "fetch", "--no-tags", "--quiet", "origin"],
+                        cwd=str(repo),
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+
+        def remote_ref_containing(cwd: str | None, sha: str) -> str | None:
+            """Return the first origin/* tracking branch containing sha, or None."""
+            if cwd is None:
+                return None
+            try:
+                result = subprocess.run(
+                    ["git", "branch", "-r", "--contains", sha],
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if result.returncode != 0:
+                    return None
+                refs = [
+                    line.strip().lstrip("* ").strip()
+                    for line in result.stdout.splitlines()
+                    if line.strip()
+                ]
+                origin_refs = [r for r in refs if r.startswith("origin/")]
+                return origin_refs[0] if origin_refs else None
+            except (OSError, subprocess.SubprocessError):
+                return None
+
         reconciled = 0
         checked = 0
         out: list[dict[str, Any]] = []
         for job in jobs:
             worktree = job.get("worktree") or ""
             job_id = job["id"]
-            if not worktree or not Path(worktree).is_dir():
-                continue
             checked += 1
             base_sha = job.get("base_sha") or ""
             sha: str | None = None
@@ -899,10 +995,14 @@ class CuratorAPI:
                     sha = str(payload.get("sha") or "").strip() or None
                     if sha:
                         break
-            if not sha:
+            if not sha and worktree and Path(worktree).is_dir():
                 try:
                     result = subprocess.run(
-                        ["git", "rev-parse", "HEAD"], cwd=worktree, capture_output=True, text=True, timeout=30
+                        ["git", "rev-parse", "HEAD"],
+                        cwd=worktree,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
                     )
                     if result.returncode == 0:
                         head = result.stdout.strip()
@@ -912,23 +1012,19 @@ class CuratorAPI:
                     pass
             if not sha:
                 continue
-            # Read-only check: is this commit on any origin/* tracking branch?
+            # Check the job's own worktree first, then each candidate repo dir
+            # from CURATOR_WORKTREE_ROOTS (so cleaned-up worktrees still
+            # reconcile against the repo copy there).
             remote_ref: str | None = None
-            try:
-                result = subprocess.run(
-                    ["git", "branch", "-r", "--contains", sha],
-                    cwd=worktree,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                if result.returncode == 0:
-                    refs = [line.strip().lstrip("* ").strip() for line in result.stdout.splitlines() if line.strip()]
-                    origin_refs = [r for r in refs if r.startswith("origin/")]
-                    if origin_refs:
-                        remote_ref = origin_refs[0]
-            except (OSError, subprocess.SubprocessError):
-                pass
+            if worktree and Path(worktree).is_dir():
+                remote_ref = remote_ref_containing(worktree, sha)
+            if remote_ref is None:
+                for repo in candidate_repos:
+                    if worktree and Path(worktree).is_dir() and Path(worktree).resolve() == repo.resolve():
+                        continue  # already checked the job's own worktree
+                    remote_ref = remote_ref_containing(str(repo), sha)
+                    if remote_ref:
+                        break
             if not remote_ref:
                 continue
             reconciled += 1
@@ -937,15 +1033,19 @@ class CuratorAPI:
                 "SELECT decision, ci_evidence_json FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1",
                 (job_id,),
             )
-            if existing and str(existing["decision"]) in {"accepted", "ai_reviewed_committed"}:
-                # Already approved by AI review: keep it, mark done.
+            if existing and str(existing["decision"]) in {
+                "accepted",
+                "accepted_with_fixes",
+                "ai_reviewed_committed",
+            }:
+                # Already finally reviewed: keep that review, mark done.
                 self._set_state_done(job_id)
                 self.store.append_event(
                     job_id,
                     "PUSHED_RECONCILED",
-                    {"job_id": job_id, "commit": sha, "remote_ref": remote_ref, "decision": "kept_ai_review"},
+                    {"job_id": job_id, "commit": sha, "remote_ref": remote_ref, "decision": "kept_review"},
                 )
-                entry["decision"] = "kept_ai_review"
+                entry["decision"] = "kept_review"
             else:
                 round_number = self._next_review_round(job_id)
                 note = f"Commit {sha[:9]} already pushed to {remote_ref}"
@@ -989,7 +1089,18 @@ class CuratorAPI:
             return ""
         return str(route.get("native_id") or route.get("id") or "")
 
-    def _run_reviewer(self, reviewer_route: dict[str, Any], worktree: str, brief_path: str, report_path: str | None, base_sha: str) -> str:
+    def _run_reviewer(
+        self,
+        reviewer_route: dict[str, Any],
+        worktree: str,
+        brief_path: str,
+        report_path: str | None = None,
+        base_sha: str = "",
+        *,
+        commit_sha: str | None = None,
+        repo_dir: str | None = None,
+        timeout: float = DEFAULT_REVIEWER_TIMEOUT_S,
+    ) -> str:
         """Run the selected reviewer route and return raw text output.
 
         The probe call uses positional args ``(native_id, prompt, timeout,
@@ -997,7 +1108,9 @@ class CuratorAPI:
         callable taking positional args, not keyword args. A local reviewer
         route holds the single-GPU lock via :meth:`_local_probe_guard` so an
         AI review on a local model can never collide with another local probe
-        or run.
+        or run. ``commit_sha``/``repo_dir`` are passed through to
+        :func:`collect_review_context` so the repo-aware diff resolution works
+        even when the job's worktree was removed.
         """
         reviewer_model = self._reviewer_route_model(reviewer_route)
         executor = self.review_executor
@@ -1010,80 +1123,71 @@ class CuratorAPI:
         from .probes import harness_executor
 
         probe = harness_executor(self.harness, worktree)
-        prompt = build_review_prompt(collect_review_context(worktree, base_sha, brief_path, report_path))
+        prompt = build_review_prompt(
+            collect_review_context(
+                worktree,
+                base_sha,
+                brief_path,
+                report_path,
+                commit_sha=commit_sha,
+                repo_dir=repo_dir,
+            )
+        )
         with self._local_probe_guard(reviewer_route):
-            result = probe(reviewer_model, prompt, 120.0, worktree)
+            result = probe(reviewer_model, prompt, timeout, worktree)
         return getattr(result, "stdout", str(result)) if hasattr(result, "stdout") else str(result)
 
-    def ai_review_job(
-        self,
-        job_id: str,
-        *,
-        auto_fixup: bool = True,
-        max_fixup_rounds: int = 2,
-        on_queue_fixup: Callable[[dict[str, Any], str, int], Any] | None = None,
-    ) -> dict[str, Any]:
-        """Run an independent AI review of one job, with an optional bounded fixup loop.
+    def _find_repo_dir_containing(self, commit_sha: str) -> str | None:
+        """Resolve a repo dir from CURATOR_WORKTREE_ROOTS that contains commit_sha."""
+        roots_raw = os.environ.get("CURATOR_WORKTREE_ROOTS", "")
+        roots = [r for r in roots_raw.split(os.pathsep) if r]
+        for root in roots:
+            root_path = Path(root)
+            if not root_path.is_dir():
+                continue
+            for entry in root_path.iterdir():
+                if not entry.is_dir():
+                    continue
+                try:
+                    result = subprocess.run(
+                        ["git", "cat-file", "-e", commit_sha],
+                        cwd=str(entry),
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    if result.returncode == 0:
+                        return str(entry)
+                except (OSError, subprocess.SubprocessError):
+                    continue
+        return None
 
-        Returns a status dict: ``approved``/``fixup_queued``/``issues_noted``/
-        ``no_reviewer_available``.
-        """
-        job = self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
-        if job is None:
-            raise KeyError(job_id)
-
-        worktree = job.get("worktree") or ""
-
-        # Resolve the base SHA. An old job may lack base_sha: allow the review
-        # when the worktree has a commit or a COMMIT event, and fall back to
-        # "HEAD~1" for the diff when base_sha is empty.
-        base_sha = str(job.get("base_sha") or "")
-        if not base_sha:
-            sha_from_event = None
-            for event in self.store.events(job_id):
-                if event["type"] == "COMMIT":
-                    payload = event.get("payload") or event.get("payload_json") or {}
-                    sha_from_event = str(payload.get("sha") or "").strip() or None
-                    if sha_from_event:
-                        break
-            if sha_from_event:
-                base_sha = sha_from_event
-            elif worktree and Path(worktree).is_dir():
-                base_sha = "HEAD~1"
-            else:
-                return {"status": "no_verified_commit", "reviewer_model": None}
-
-        reviewer = select_reviewer_route(self, job)
-        reviewer_model = self._reviewer_route_model(reviewer)
-        if not reviewer_model:
-            return {"status": "no_reviewer_available", "reviewer_model": None}
-
-        brief_path = job.get("brief_path") or ""
-        artifact = job_artifact_dir(job_id)
-        report_path = str(artifact / "report.json")
-        if worktree and not Path(report_path).exists():
-            report_path = str(Path(worktree) / ".curator-reports" / "report.json")
-
-        # Resolve the actual committed HEAD sha: git rev-parse HEAD, falling
-        # back to the COMMIT event sha or base_sha. Record THIS commit_sha.
-        commit_sha = base_sha
-        if worktree and Path(worktree).is_dir():
-            try:
-                result = subprocess.run(
-                    ["git", "rev-parse", "HEAD"], cwd=worktree, capture_output=True, text=True, timeout=30
-                )
-                if result.returncode == 0:
-                    head = result.stdout.strip()
-                    if head:
-                        commit_sha = head
-            except (OSError, subprocess.SubprocessError):
-                pass
-
-        verdict = parse_review_verdict(
-            self._run_reviewer(reviewer, worktree, brief_path, report_path, commit_sha)
+    def _emit_ai_review_fallback(self, job_id: str, reviewer_model: str, reason: str, detail: str = "") -> None:
+        self.store.append_event(
+            job_id,
+            "AI_REVIEW_FALLBACK",
+            {
+                "reviewer_model": reviewer_model,
+                "reason": reason,
+                "detail": detail[:240],
+            },
         )
 
-        reviewer_route_id = str((reviewer or {}).get("id") or "")
+    def _handle_reviewer_verdict(
+        self,
+        job: dict[str, Any],
+        job_id: str,
+        reviewer_model: str,
+        reviewer_route: dict[str, Any] | None,
+        verdict: dict[str, Any],
+        commit_sha: str,
+        auto_fixup: bool,
+        max_fixup_rounds: int,
+        on_queue_fixup: Callable[[dict[str, Any], str, int], Any] | None,
+        worktree: str,
+    ) -> dict[str, Any] | None:
+        """Handle a valid (parseable) reviewer verdict. Returns a result dict, or None to keep trying."""
+        reviewer_route_id = str((reviewer_route or {}).get("id") or "")
 
         if verdict["verdict"] == "approved":
             round_number = self._next_review_round(job_id)
@@ -1140,7 +1244,12 @@ class CuratorAPI:
             self.store.append_event(
                 job_id,
                 "AI_FIXUP_QUEUED",
-                {"reviewer_model": reviewer_model, "fixup_round": fixup_round, "issues": issues, "brief": brief_path_out},
+                {
+                    "reviewer_model": reviewer_model,
+                    "fixup_round": fixup_round,
+                    "issues": issues,
+                    "brief": brief_path_out,
+                },
             )
             on_queue_fixup(job, brief_path_out, fixup_round)
             return {
@@ -1158,6 +1267,147 @@ class CuratorAPI:
             "issues": issues,
             "summary": summary,
         }
+
+    def ai_review_job(
+        self,
+        job_id: str,
+        *,
+        auto_fixup: bool = True,
+        max_fixup_rounds: int = 2,
+        on_queue_fixup: Callable[[dict[str, Any], str, int], Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run an independent AI review of one job, with ranked candidates and clean fallback.
+
+        Tries each ranked reviewer candidate in turn. A candidate that times out,
+        goes busy, raises, or returns unparseable output emits an
+        AI_REVIEW_FALLBACK event and is skipped; the next candidate is tried.
+        Never records a bogus review row or queues a bogus fixup for
+        unparseable/timeout output. When every candidate fails, returns
+        ``reviewer_failed`` with the list of tried candidates. When no diff can
+        be resolved, returns ``no_diff_available``.
+
+        Returns a status dict: ``approved``/``fixup_queued``/``issues_noted``/
+        ``no_reviewer_available``/``no_diff_available``/``reviewer_failed``.
+        """
+        job = self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+        if job is None:
+            raise KeyError(job_id)
+
+        worktree = job.get("worktree") or ""
+
+        # Resolve the base SHA. An old job may lack base_sha: allow the review
+        # when the worktree has a commit or a COMMIT event, and fall back to
+        # "HEAD~1" for the diff when base_sha is empty.
+        base_sha = str(job.get("base_sha") or "")
+        if not base_sha:
+            sha_from_event = None
+            for event in self.store.events(job_id):
+                if event["type"] == "COMMIT":
+                    payload = event.get("payload") or event.get("payload_json") or {}
+                    sha_from_event = str(payload.get("sha") or "").strip() or None
+                    if sha_from_event:
+                        break
+            if sha_from_event:
+                base_sha = sha_from_event
+            elif worktree and Path(worktree).is_dir():
+                base_sha = "HEAD~1"
+            else:
+                return {"status": "no_verified_commit", "reviewer_model": None}
+
+        # Resolve the actual committed HEAD sha: git rev-parse HEAD, falling
+        # back to the COMMIT event sha or base_sha. Record THIS commit_sha.
+        commit_sha = base_sha
+        has_worktree_commit = False
+        if worktree and Path(worktree).is_dir():
+            try:
+                result = subprocess.run(
+                    ["git", "rev-parse", "HEAD"], cwd=worktree, capture_output=True, text=True, timeout=30
+                )
+                if result.returncode == 0:
+                    head = result.stdout.strip()
+                    if head:
+                        commit_sha = head
+                        has_worktree_commit = True
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        brief_path = job.get("brief_path") or ""
+        artifact = job_artifact_dir(job_id)
+        report_path = str(artifact / "report.json")
+        if worktree and not Path(report_path).exists():
+            report_path = str(Path(worktree) / ".curator-reports" / "report.json")
+
+        # Rank independent reviewer candidates first; exclude the author model
+        # when others exist; strictly local-only for private jobs.
+        ranked = rank_reviewer_routes(self, job, limit=MAX_REVIEWER_ATTEMPTS)
+        if not ranked:
+            return {"status": "no_reviewer_available", "reviewer_model": None}
+        tried: list[dict[str, str]] = []
+
+        # Repo-aware diff context: fall back to a repo copy in
+        # CURATOR_WORKTREE_ROOTS containing commit_sha when the worktree is
+        # gone, so we never send an empty '..HEAD' diff to the LLM.
+        repo_dir: str | None = None
+        if not has_worktree_commit and commit_sha and commit_sha != base_sha:
+            repo_dir = self._find_repo_dir_containing(commit_sha)
+        ctx = collect_review_context(
+            worktree,
+            base_sha,
+            brief_path,
+            report_path,
+            commit_sha=commit_sha,
+            repo_dir=repo_dir,
+        )
+        if not ctx["diff"] and not has_worktree_commit:
+            return {"status": "no_diff_available", "reviewer_model": None}
+
+        for candidate in ranked:
+            reviewer_model = self._reviewer_route_model(candidate)
+            if not reviewer_model:
+                continue
+            try:
+                raw = self._run_reviewer(
+                    candidate,
+                    worktree,
+                    brief_path,
+                    report_path,
+                    base_sha,
+                    commit_sha=commit_sha,
+                    repo_dir=repo_dir,
+                    timeout=DEFAULT_REVIEWER_TIMEOUT_S,
+                )
+            except (subprocess.TimeoutExpired, LocalProbeBusy, OSError, RuntimeError) as exc:
+                self._emit_ai_review_fallback(
+                    job_id, reviewer_model, type(exc).__name__, str(exc)
+                )
+                tried.append({"model": reviewer_model, "error": type(exc).__name__})
+                continue
+            verdict = parse_review_verdict(raw)
+            if verdict["verdict"] == "unparseable":
+                self._emit_ai_review_fallback(job_id, reviewer_model, "unparseable")
+                tried.append({"model": reviewer_model, "error": "unparseable"})
+                continue
+            # A valid verdict: proceed as before and stop trying candidates.
+            handled = self._handle_reviewer_verdict(
+                job,
+                job_id,
+                reviewer_model,
+                candidate,
+                verdict,
+                commit_sha,
+                auto_fixup,
+                max_fixup_rounds,
+                on_queue_fixup,
+                worktree,
+            )
+            if handled is not None:
+                return handled
+            # Should not happen for a valid verdict, but keep trying defensively.
+            tried.append({"model": reviewer_model, "error": "unhandled_verdict"})
+
+        # Every candidate failed, timed out, or returned unparseable output:
+        # no bogus review row, no bogus fixup, no unhandled traceback.
+        return {"status": "reviewer_failed", "reviewer_model": None, "tried": tried}
 
     # ---------------------------------------------------------------- curate
     def curate(

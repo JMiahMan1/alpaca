@@ -900,6 +900,10 @@ if (typeof document !== 'undefined') {
                     const n = res && res.issues ? res.issues.length : 0;
                     setStatus(`AI found ${n} issue(s); fixup queued.`);
                 } else if (status === 'issues_noted') setStatus('AI found issues; no fixup queued.');
+                else if (status === 'reviewer_failed') {
+                    const tried = (res && res.tried) || [];
+                    setStatus(`AI review failed after ${tried.length} candidate(s) tried.`);
+                } else if (status === 'no_diff_available') setStatus('No diff available to review.');
                 else if (status === 'no_reviewer_available') setStatus('No reviewer available right now.');
                 else if (status === 'no_verified_commit') setStatus('No verified commit to review.');
                 else setStatus(`AI review complete: ${String(status || 'done')}.`);
