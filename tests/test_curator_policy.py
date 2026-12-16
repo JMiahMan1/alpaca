@@ -483,3 +483,48 @@ def test_a_withdrawn_route_is_not_selected(tmp_path):
     reasons = {item.native_id: item.reason for item in selection.excluded}
     assert reasons[withdrawn["native_id"]] == "not_healthy"
     store.close()
+
+
+def test_private_privacy_selects_alpaca_local_route_and_rejects_hosted(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    qwen4 = local_route_row(
+        native_id="alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL",
+        context_tokens=65536,
+        family="qwen4-35b-a3b-ud-q4_k_xl",
+    )
+    routes = [qwen4, route_row(DS_FREE, family="deepseek-v4.1-flash"), route_row(KIMI_NIM, family="kimi-k3.1-pro")]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+    selection = select(
+        store, Constraints(kind="frontend_ui", privacy="private"), routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=[qwen4],
+    )
+    ranked = [candidate.route["native_id"] for candidate in selection.ranked]
+    assert ranked == ["alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL"]
+    reasons = {item.native_id: item.reason for item in selection.excluded}
+    assert reasons[DS_FREE] == "privacy_ineligible"
+    assert reasons[KIMI_NIM] == "privacy_ineligible"
+    assert selection.paid_disposition == "not_requested"
+    store.close()
+
+
+def test_private_privacy_with_min_context_uses_real_per_model_ctx(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    qwen4 = local_route_row(
+        native_id="alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL",
+        context_tokens=65536,
+        family="qwen4-35b-a3b-ud-q4_k_xl",
+    )
+    routes = [qwen4]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+    selection = select(
+        store,
+        Constraints(kind="long_context", min_context=65536, privacy="private"),
+        routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=[qwen4],
+    )
+    assert [c.route["native_id"] for c in selection.ranked] == ["alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL"]
+    store.close()

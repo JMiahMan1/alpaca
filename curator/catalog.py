@@ -23,6 +23,7 @@ import os
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -53,6 +54,7 @@ PROVIDER_BY_PREFIX: dict[str, tuple[str, str]] = {
 
 LOCAL_ADAPTER = "local_proxy"
 LOCAL_PROVIDER = "local_proxy"
+LOCAL_OPENCODE_PROVIDER = "alpaca-local"
 LOCAL_PRIVACY_CLASS = "local"
 USER_AGENT = "Alpaca-Curator/0.1"
 
@@ -324,6 +326,66 @@ def _int_or_none(value: Any) -> int | None:
         return None
 
 
+def _local_native_id(model_name: str) -> str:
+    """The OpenCode-native reference for a local model: ``alpaca-local/<name>``.
+
+    OpenCode 2.x rejects a bare model reference, so every local_proxy route is
+    stored with this prefix. A name already carrying it is returned unchanged.
+    """
+    prefix = LOCAL_OPENCODE_PROVIDER + "/"
+    if model_name.startswith(prefix):
+        return model_name
+    return prefix + model_name
+
+
+def _strip_local_prefix(native_id: str) -> str:
+    """Undo ``_local_native_id`` so the raw router model id is kept for display."""
+    prefix = LOCAL_OPENCODE_PROVIDER + "/"
+    return native_id[len(prefix):] if native_id.startswith(prefix) else native_id
+
+
+def _engine_ctx(http_get: HttpGet, engine_url: str) -> tuple[dict[str, int], int | None]:
+    """Per-model name->n_ctx from ``/models`` plus a global n_ctx fallback from ``/props``.
+
+    llama.cpp's ``/models`` lists each loaded model with its ``id``/``alias`` and
+    ``meta.n_ctx``. ``/props`` reports the single server-wide context, used only
+    when a model is not listed in ``/models``. Never crashes on an unreachable
+    engine.
+    """
+    per_model: dict[str, int] = {}
+    try:
+        response = http_get(engine_url.rstrip("/") + "/models", timeout=5.0)
+    except Exception:
+        response = None
+    if response is not None and response.status == 200:
+        try:
+            payload = json.loads(response.body)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, list):
+            for item in payload:
+                if not isinstance(item, dict):
+                    continue
+                meta = item.get("meta")
+                ctx = _int_or_none(meta.get("n_ctx")) if isinstance(meta, dict) else None
+                if ctx is None:
+                    ctx = _int_or_none(item.get("n_ctx") or item.get("context_length"))
+                for key in (str(item.get("id") or "").strip(), str(item.get("alias") or "").strip()):
+                    if key and ctx is not None:
+                        per_model[key] = ctx
+    global_ctx: int | None = None
+    props = _engine_props(http_get, engine_url)
+    if props is not None:
+        args = props.get("args")
+        ctx = None
+        if isinstance(args, dict):
+            ctx = _int_or_none(args.get("ctx_size"))
+        if ctx is None:
+            ctx = _int_or_none(props.get("n_ctx"))
+        global_ctx = ctx
+    return per_model, global_ctx
+
+
 def discover_online_providers(
     provider_factory: Callable[[], Any] | None = None,
     *,
@@ -379,9 +441,10 @@ def discover_local(
 ) -> tuple[list[DiscoveredRoute], SourceReport]:
     """Local models from alpaca's own proxy and llama.cpp engines.
 
-    Local routes carry the exact router model ID (with its ``--`` separator),
-    the proxy's reported context, and live context from ``/props`` when an
-    engine reports it. They are free, local-privacy, and never off the box.
+    Local routes carry the OpenCode-native reference ``alpaca-local/<model>``
+    (the router model id keeps its ``--`` separator inside the name), per-model
+    context from llama.cpp ``/models`` (matched by model id/alias) with a
+    ``/props`` global context as the only fallback, and never go off the box.
     """
     report = SourceReport(source="local", count=0, observed_at=utc_now_iso())
     routes: list[DiscoveredRoute] = []
@@ -394,32 +457,34 @@ def discover_local(
     except json.JSONDecodeError as exc:
         report.errors.append(f"proxy /v1/models was not JSON: {exc}")
         return routes, report
-    engine_props = {}
-    for engine_name, engine_url in engines:
-        props = _engine_props(http_get, engine_url)
-        if props is not None:
-            engine_props[engine_name] = props
+    # Per-model context from each engine's /models, with a /props global
+    # context as the only fallback (never one engine's ctx applied to all).
+    first_engine = engines[0][0] if engines else ""
+    per_model_ctx: dict[str, int] = {}
+    global_ctx: int | None = None
+    for _engine_name, engine_url in engines:
+        model_map, engine_global = _engine_ctx(http_get, engine_url)
+        per_model_ctx.update(model_map)
+        if global_ctx is None:
+            global_ctx = engine_global
     for item in payload.get("data") or []:
-        native_id = str(item.get("id") or "").strip()
-        if not native_id:
+        model_name = str(item.get("id") or "").strip()
+        if not model_name:
             continue
-        live_ctx = None
-        provenance = "reported"
-        for props in engine_props.values():
-            ctx = _int_or_none(props.get("n_ctx"))
-            if ctx:
-                live_ctx = ctx
-                provenance = "measured"
-                break
+        live_ctx = per_model_ctx.get(model_name)
+        provenance = "measured" if live_ctx is not None else "unknown"
+        if live_ctx is None:
+            live_ctx = global_ctx
+            provenance = "reported" if live_ctx is not None else "unknown"
         routes.append(
             DiscoveredRoute(
                 adapter=LOCAL_ADAPTER,
                 provider=LOCAL_PROVIDER,
-                native_id=native_id,
+                native_id=_local_native_id(model_name),
                 free=True,
                 access_type="local",
-                display_name=str(item.get("id") or native_id),
-                family=native_id.split("--")[0],
+                display_name=str(item.get("id") or model_name),
+                family=model_name.split("--")[0],
                 snapshot="",
                 context_tokens=live_ctx,
                 context_provenance=provenance,
@@ -427,7 +492,7 @@ def discover_local(
                 vision=False,
                 modalities=("text",),
                 privacy_class=LOCAL_PRIVACY_CLASS,
-                engine=next(iter(engine_props), "") if engine_props else "",
+                engine=first_engine,
             )
         )
     report.count = len(routes)
@@ -489,6 +554,8 @@ class Catalog:
         online_provider_factory: Callable[[], Any] | None = None,
         http_get: HttpGet = urllib_http_get,
         engines: Sequence[tuple[str, str]] = (("main", LLAMA_SERVER_URL),),
+        opencode_config_dir: str | Path | None = None,
+        proxy_url: str | None = None,
     ) -> RefreshReport:
         rows: list[DiscoveredRoute] = []
         reports: list[SourceReport] = []
@@ -501,9 +568,22 @@ class Catalog:
         routes, report = discover_online_providers(online_provider_factory)
         rows.extend(routes)
         reports.append(report)
-        routes, report = discover_local(http_get, engines=engines)
-        rows.extend(routes)
+        local_routes, report = discover_local(http_get, engines=engines)
+        rows.extend(local_routes)
         reports.append(report)
+        # Best-effort self-heal: sync the OpenCode ``alpaca-local`` provider with
+        # the freshly discovered local models (never crashes a refresh).
+        if opencode_config_dir:
+            try:
+                from .opencode_setup import sync_local_provider
+
+                sync_local_provider(
+                    opencode_config_dir,
+                    proxy_url=proxy_url or PROXY_BASE_URL,
+                    models=local_routes,
+                )
+            except Exception:
+                pass
         # A source that failed to answer this pass must not tombstone the
         # routes it owns: absence of evidence from a broken source is not
         # evidence of disappearance.
@@ -614,14 +694,35 @@ class Catalog:
                     )
                     updated += 1
             tombstoned = 0
+            # Prefixed local model names discovered this pass, used to tombstone
+            # any stale bare local_proxy route (no ``alpaca-local/`` prefix) that
+            # a superseding prefixed twin replaces, so a broken bare reference can
+            # never be selected again.
+            discovered_local_names = {
+                _strip_local_prefix(route.native_id) for route in merged.values() if route.is_local
+            }
             live_rows = conn.execute(
-                "SELECT r.id AS id, p.adapter AS adapter FROM routes r"
+                "SELECT r.id AS id, r.native_id AS native_id, p.adapter AS adapter FROM routes r"
                 " JOIN providers p ON p.id=r.provider_id WHERE r.tombstoned=0"
             ).fetchall()
             for row in live_rows:
                 if row["id"] in seen:
                     continue
                 if failed_sources and _source_for_adapter(str(row["adapter"] or "")) in failed_sources:
+                    continue
+                native_id = str(row["native_id"] or "")
+                prefix = LOCAL_OPENCODE_PROVIDER + "/"
+                if (
+                    native_id
+                    and not native_id.startswith(prefix)
+                    and _strip_local_prefix(native_id) in discovered_local_names
+                    and (_local_native_id(native_id) in seen)
+                ):
+                    # Superseded by the alpaca-local/ prefixed twin discovered this pass.
+                    conn.execute(
+                        "UPDATE routes SET tombstoned=1, last_seen_at=? WHERE id=?", (stamp, row["id"])
+                    )
+                    tombstoned += 1
                     continue
                 conn.execute(
                     "UPDATE routes SET tombstoned=1, last_seen_at=? WHERE id=?", (stamp, row["id"])

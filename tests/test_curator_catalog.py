@@ -6,6 +6,7 @@ import json
 
 from curator.catalog import (
     Catalog,
+    DiscoveredRoute,
     discover_local,
     is_paid,
     parse_native_id,
@@ -157,6 +158,10 @@ def test_local_discovery_is_first_class_and_never_off_box(tmp_path, monkeypatch)
     def http_get(url, headers=None, timeout=0.0):
         if url.endswith("/v1/models"):
             return FakeHttpResponse(200, json.dumps({"data": [{"id": "qwen3-30b--q4_k_m"}]}), {})
+        if url.endswith("/models"):
+            return FakeHttpResponse(
+                200, json.dumps([{"id": "qwen3-30b--q4_k_m", "meta": {"n_ctx": 32768}}]), {}
+            )
         if url.endswith("/props"):
             return FakeHttpResponse(200, json.dumps({"n_ctx": 32768}), {})
         return FakeHttpResponse(0, "", {})
@@ -165,7 +170,7 @@ def test_local_discovery_is_first_class_and_never_off_box(tmp_path, monkeypatch)
                                     engines=(("main", "http://127.0.0.1:8080"),))
     assert report.count == 1
     route = routes[0]
-    assert route.native_id == "qwen3-30b--q4_k_m"  # the router ID keeps its -- separator
+    assert route.native_id == "alpaca-local/qwen3-30b--q4_k_m"  # OpenCode-native prefixed reference
     assert route.free and route.is_local and route.privacy_class == "local"
     assert route.context_tokens == 32768 and route.context_provenance == "measured"
     counts = catalog.reconcile(routes)
@@ -216,7 +221,7 @@ def test_catalog_refresh_unions_every_source(tmp_path):
     native_ids = {row["native_id"] for row in catalog.routes()}
     assert "opencode/deepseek-v4.1-flash-free" in native_ids
     assert "openrouter/recursive/flint-v1.0:free" in native_ids
-    assert "qwen3-30b--q4_k_m" in native_ids
+    assert "alpaca-local/qwen3-30b--q4_k_m" in native_ids
     sources = {item.source for item in report.sources}
     assert {"opencode", "online_providers", "local"} <= sources
     store.close()
@@ -257,3 +262,114 @@ def test_opencode_providers_on_the_lan_are_not_hosted_routes():
     assert _route_from_opencode_entry(home, skip_providers=frozenset()) is not None
     hosted = _v2_row("opencode", "big-pickle", base_url="https://opencode.ai/inference/openai/v1")
     assert _route_from_opencode_entry(hosted).native_id == "opencode/big-pickle"
+
+
+def test_local_discovery_uses_per_model_context_from_models(tmp_path):
+    store = Store(tmp_path / "curator.db")
+
+    def http_get(url, headers=None, timeout=0.0):
+        if url.endswith("/v1/models"):
+            return FakeHttpResponse(
+                200,
+                json.dumps(
+                    {
+                        "data": [
+                            {"id": "Qwen4-35B-A3B-UD-Q4_K_XL"},
+                            {"id": "qwen3-30b--q4_k_m"},
+                        ]
+                    }
+                ),
+                {},
+            )
+        if url.endswith("/models"):
+            return FakeHttpResponse(
+                200,
+                json.dumps(
+                    [
+                        {"id": "Qwen4-35B-A3B-UD-Q4_K_XL", "meta": {"n_ctx": 65536}},
+                        {"id": "qwen3-30b--q4_k_m", "meta": {"n_ctx": 32768}},
+                    ]
+                ),
+                {},
+            )
+        return FakeHttpResponse(200, json.dumps({"n_ctx": 99999}), {})
+
+    routes, report = discover_local(
+        http_get, proxy_base_url="http://host.docker.internal:11434",
+        engines=(("main", "http://127.0.0.1:8080"),),
+    )
+    assert report.count == 2
+    by_id = {route.native_id: route for route in routes}
+    qwen4 = by_id["alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL"]
+    assert qwen4.context_tokens == 65536 and qwen4.context_provenance == "measured"
+    assert qwen4.display_name == "Qwen4-35B-A3B-UD-Q4_K_XL"
+    assert qwen4.family == "Qwen4-35B-A3B-UD-Q4_K_XL"
+    qwen3 = by_id["alpaca-local/qwen3-30b--q4_k_m"]
+    assert qwen3.context_tokens == 32768
+    catalog = Catalog(store)
+    counts = catalog.reconcile(routes)
+    assert counts["inserted"] == 2
+    stored = {row["native_id"]: row for row in catalog.routes()}
+    assert stored["alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL"]["context_tokens"] == 65536
+    store.close()
+
+
+def test_local_discovery_falls_back_to_props_global_ctx_when_models_missing(tmp_path):
+    store = Store(tmp_path / "curator.db")
+
+    def http_get(url, headers=None, timeout=0.0):
+        if url.endswith("/v1/models"):
+            return FakeHttpResponse(200, json.dumps({"data": [{"id": "Qwen4-35B-A3B-UD-Q4_K_XL"}]}), {})
+        if url.endswith("/models"):
+            return FakeHttpResponse(404, "not found", {})
+        return FakeHttpResponse(200, json.dumps({"n_ctx": 65536}), {})
+
+    routes, _ = discover_local(http_get, proxy_base_url="http://127.0.0.1:11434")
+    assert routes[0].context_tokens == 65536
+    assert routes[0].context_provenance == "reported"
+    assert routes[0].native_id == "alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL"
+    store.close()
+
+
+def test_prefixed_local_route_tombstones_stale_bare_route(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    catalog = Catalog(store)
+
+    # An old broken bare local_proxy route (no alpaca-local/ prefix).
+    bare = DiscoveredRoute(
+        adapter="local_proxy",
+        provider="local_proxy",
+        native_id="qwen3-30b--q4_k_m",
+        free=True,
+        access_type="local",
+        display_name="qwen3-30b--q4_k_m",
+        family="qwen3-30b--q4_k_m",
+        context_tokens=32768,
+        context_provenance="reported",
+        privacy_class="local",
+    )
+    catalog.reconcile([bare])
+    assert [row["native_id"] for row in catalog.routes()] == ["qwen3-30b--q4_k_m"]
+
+    # A refresh now discovers the prefixed twin: the bare route is tombstoned.
+    refreshed = DiscoveredRoute(
+        adapter="local_proxy",
+        provider="local_proxy",
+        native_id="alpaca-local/qwen3-30b--q4_k_m",
+        free=True,
+        access_type="local",
+        display_name="qwen3-30b--q4_k_m",
+        family="qwen3-30b--q4_k_m",
+        context_tokens=32768,
+        context_provenance="measured",
+        privacy_class="local",
+    )
+    counts = catalog.reconcile([refreshed])
+    assert counts["tombstoned"] == 1
+    live = catalog.routes()
+    assert [row["native_id"] for row in live] == ["alpaca-local/qwen3-30b--q4_k_m"]
+    history = catalog.routes(include_tombstoned=True)
+    assert len(history) == 2  # tombstoned, not deleted
+    tombstoned = [row for row in history if row["tombstoned"] == 1]
+    assert [row["native_id"] for row in tombstoned] == ["qwen3-30b--q4_k_m"]
+    store.close()

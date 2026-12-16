@@ -1,7 +1,13 @@
 import json
 import stat
 
-from curator.opencode_setup import active_zen_key, connect_zen_key, merged_auth, prepare
+from curator.opencode_setup import (
+    active_zen_key,
+    connect_zen_key,
+    merged_auth,
+    prepare,
+    sync_local_provider,
+)
 
 
 def test_the_alpaca_zen_key_replaces_the_host_one():
@@ -109,3 +115,119 @@ def test_connect_gives_up_after_its_attempts():
     slept = []
     outcome = connect_zen_key("k", cwd="/h", run=lambda argv, cwd: (1, ""), attempts=3, sleep=slept.append)
     assert outcome == "credential list failed (exit 1)" and len(slept) == 2
+
+
+# ------------------------------------------------------------------ sync_local_provider
+
+
+def _route(native_id, context_tokens=None):
+    return {"native_id": native_id, "context_tokens": context_tokens}
+
+
+def test_sync_local_provider_writes_alpaca_local_provider_into_opencode_jsonc(tmp_path):
+    config_dir = tmp_path / "config" / "opencode"
+    config_dir.mkdir(parents=True)
+    (config_dir / "opencode.jsonc").write_text(
+        '{\n  // host comment\n  "providers": {\n    "zen": {"npm": "@opencode/zen-provider", "name": "Zen"}\n  }\n}\n'
+    )
+
+    models = [
+        _route("alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL", 65536),
+        _route("alpaca-local/qwen3-30b--q4_k_m", 32768),
+    ]
+    sync_local_provider(config_dir, proxy_url="http://host.docker.internal:11434", models=models)
+
+    written = json.loads((config_dir / "opencode.jsonc").read_text())
+    provider = written["providers"]["alpaca-local"]
+    assert provider["npm"] == "@ai-sdk/openai-compatible"
+    assert provider["name"] == "Alpaca Local"
+    assert provider["options"]["baseURL"] == "http://host.docker.internal:11434/v1"
+    models_map = provider["models"]
+    assert models_map["alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL"] == {
+        "name": "alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL",
+        "limit": {"context": 65536, "output": 16384},
+    }
+    assert models_map["alpaca-local/qwen3-30b--q4_k_m"]["limit"]["context"] == 32768
+    # Other providers are preserved untouched.
+    assert written["providers"]["zen"]["name"] == "Zen"
+
+
+def test_sync_local_provider_parses_jsonc_comments_and_trailing_commas(tmp_path):
+    config_dir = tmp_path / "config" / "opencode"
+    config_dir.mkdir(parents=True)
+    (config_dir / "opencode.jsonc").write_text(
+        '{\n  // trailing comma below\n  "providers": {\n    "zen": {"npm": "x", "name": "Zen"},\n  }\n}\n'
+    )
+    sync_local_provider(config_dir, proxy_url="http://127.0.0.1:11434", models=[_route("alpaca-local/x", 8192)])
+    written = json.loads((config_dir / "opencode.jsonc").read_text())
+    assert "alpaca-local" in written["providers"]
+    assert written["providers"]["zen"]["name"] == "Zen"
+
+
+def test_sync_local_provider_repairs_stale_localhost_baseurl(tmp_path):
+    config_dir = tmp_path / "config" / "opencode"
+    config_dir.mkdir(parents=True)
+    (config_dir / "opencode.jsonc").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "local-server": {
+                        "npm": "@ai-sdk/openai-compatible",
+                        "name": "Local Server",
+                        "options": {"baseURL": "http://localhost:11434/v1"},
+                    },
+                    "ollama": {
+                        "npm": "@ai-sdk/ollama",
+                        "name": "Ollama",
+                        "options": {"baseURL": "http://127.0.0.1:11434/v1"},
+                    },
+                }
+            }
+        )
+    )
+    sync_local_provider(config_dir, proxy_url="http://host.docker.internal:11434", models=[])
+    written = json.loads((config_dir / "opencode.jsonc").read_text())
+    assert written["providers"]["local-server"]["options"]["baseURL"] == "http://host.docker.internal:11434/v1"
+    assert written["providers"]["ollama"]["options"]["baseURL"] == "http://host.docker.internal:11434/v1"
+
+
+def test_sync_local_provider_does_not_touch_remote_or_localhost_provider(tmp_path):
+    config_dir = tmp_path / "config" / "opencode"
+    config_dir.mkdir(parents=True)
+    (config_dir / "opencode.jsonc").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "local-server": {
+                        "npm": "@ai-sdk/openai-compatible",
+                        "name": "Local Server",
+                        "options": {"baseURL": "http://localhost:11434/v1"},
+                    },
+                }
+            }
+        )
+    )
+    # localhost proxy_url: nothing to repair, just register alpaca-local.
+    sync_local_provider(config_dir, proxy_url="http://127.0.0.1:11434", models=[])
+    written = json.loads((config_dir / "opencode.jsonc").read_text())
+    assert written["providers"]["local-server"]["options"]["baseURL"] == "http://localhost:11434/v1"
+    assert written["providers"]["alpaca-local"]["options"]["baseURL"] == "http://127.0.0.1:11434/v1"
+
+
+def test_sync_local_provider_writes_opencode_json_when_no_jsonc(tmp_path):
+    config_dir = tmp_path / "config" / "opencode"
+    config_dir.mkdir(parents=True)
+    (config_dir / "opencode.json").write_text(json.dumps({"providers": {}}))
+    sync_local_provider(config_dir, proxy_url="http://host.docker.internal:11434", models=[])
+    assert (config_dir / "opencode.json").exists()
+    written = json.loads((config_dir / "opencode.json").read_text())
+    assert "alpaca-local" in written["providers"]
+
+
+def test_sync_local_provider_never_crashes_on_read_only_dir(tmp_path):
+    config_dir = tmp_path / "config" / "opencode"
+    config_dir.mkdir(parents=True)
+    config_dir.chmod(0o400)
+    # Must not raise even though the directory cannot be written.
+    sync_local_provider(config_dir, proxy_url="http://host.docker.internal:11434", models=[])
+    config_dir.chmod(0o700)
