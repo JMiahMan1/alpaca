@@ -3983,31 +3983,64 @@ CURATOR_TOKEN = os.environ.get("CURATOR_TOKEN", "").strip()
 #: Curator paths the dashboard may call, by method. Anything else is a 404, so
 #: the web app never becomes an open relay to the curator.
 _CURATOR_GET = re.compile(
-    r"^(health|routes|route-health|track-record|jobs|jobs/[A-Za-z0-9_-]+|jobs/[A-Za-z0-9_-]+/events)$"
+    r"^(health|routes|route-health|provider-status|track-record|jobs"
+    r"|jobs/[A-Za-z0-9_-]+|jobs/[A-Za-z0-9_-]+/events)$"
 )
-_CURATOR_POST = re.compile(r"^(curate|catalog/refresh|jobs/[A-Za-z0-9_-]+/cancel|jobs/[A-Za-z0-9_-]+/review)$")
+_CURATOR_POST = re.compile(
+    r"^(curate|catalog/refresh|probes/run|jobs/[A-Za-z0-9_-]+/cancel|jobs/[A-Za-z0-9_-]+/review)$"
+)
+#: A single-route probe. The id is one safe path segment (route ids are
+#: ``route_<hex>``), so a dot or a slash can never ride along as a traversal.
+_CURATOR_ROUTE_PROBE = re.compile(r"^routes/([A-Za-z0-9_-]{1,128})/probe$")
+#: Query args relayed to the curator events endpoint, and the values ``limit``
+#: and ``hide_heartbeats`` must take to be forwarded at all.
+_CURATOR_EVENT_PARAMS = ("after", "limit", "hide_heartbeats")
+_CURATOR_BOOL_PARAMS = {"true", "false", "1", "0"}
 
 
 @app.route("/api/curator/<path:sub>", methods=["GET", "POST"])
 def curator_proxy_api(sub: str):
     """Relay the Curator tab's calls to the alpaca-curator service."""
-    allowed = _CURATOR_GET if request.method == "GET" else _CURATOR_POST
-    if not allowed.match(sub):
-        return jsonify({"error": "unknown curator endpoint"}), 404
-    target = f"{CURATOR_URL}/health" if sub == "health" else f"{CURATOR_URL}/api/{sub}"
+    route_probe = None
+    if request.method == "GET":
+        if not _CURATOR_GET.match(sub):
+            return jsonify({"error": "unknown curator endpoint"}), 404
+    else:
+        match = _CURATOR_ROUTE_PROBE.match(sub)
+        if match:
+            route_probe = match.group(1)
+        elif not _CURATOR_POST.match(sub):
+            return jsonify({"error": "unknown curator endpoint"}), 404
+    if route_probe is not None:
+        target = f"{CURATOR_URL}/api/routes/{route_probe}/probe"
+    elif sub == "health":
+        target = f"{CURATOR_URL}/health"
+    else:
+        target = f"{CURATOR_URL}/api/{sub}"
     headers = {"Authorization": f"Bearer {CURATOR_TOKEN}"} if CURATOR_TOKEN else {}
-    # A catalog refresh walks every provider; give it room, keep reads snappy.
-    timeout = 120.0 if sub == "catalog/refresh" else 15.0
+    # A catalog refresh walks every provider and a probe sweep runs real model
+    # requests; give them room, keep plain reads snappy.
+    if sub == "catalog/refresh":
+        timeout = 120.0
+    elif sub == "probes/run" or route_probe is not None:
+        timeout = 60.0
+    else:
+        timeout = 15.0
     try:
         if request.method == "GET":
             # Relay the paging args the Curator tab sends; a limit that is not
-            # digits only is ignored rather than forwarded.
-            params = {key: request.args[key] for key in ("after", "limit") if key in request.args}
+            # digits only, or a hide_heartbeats that is not a boolean, is
+            # ignored rather than forwarded.
+            params = {key: request.args[key] for key in _CURATOR_EVENT_PARAMS if key in request.args}
             if "limit" in params and not params["limit"].isdigit():
                 del params["limit"]
+            if "hide_heartbeats" in params and params["hide_heartbeats"].lower() not in _CURATOR_BOOL_PARAMS:
+                del params["hide_heartbeats"]
             resp = httpx.get(target, headers=headers, params=params or None, timeout=timeout)
         else:
             resp = httpx.post(target, headers=headers, json=request.get_json(silent=True) or {}, timeout=timeout)
+    except httpx.TimeoutException:
+        return jsonify({"error": "curator service timed out", "detail": "Timeout"}), 504
     except httpx.HTTPError as exc:
         return jsonify({"error": "curator service unreachable", "detail": type(exc).__name__}), 502
     try:

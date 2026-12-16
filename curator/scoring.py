@@ -121,6 +121,10 @@ class TrackRecord:
     minutes: float = 0.0
     jobs: int = 0
     finished: int = 0
+    #: Attempts the provider ended before the model could work (a fall-through
+    #: the router had to route around). It says nothing about the model, so it
+    #: never changes minutes, jobs, finished, or the ranking points.
+    fallthroughs: int = 0
 
     def expected_minutes(self, reference: float) -> float:
         """Minutes per finished job, smoothed toward ``reference`` like one more finish.
@@ -136,6 +140,7 @@ class TrackRecord:
             "minutes": round(self.minutes, 1),
             "jobs": self.jobs,
             "finished": self.finished,
+            "fallthroughs": self.fallthroughs,
             "expected_minutes_per_finished_job": round(self.expected_minutes(reference), 1),
             "points": round(track_points(self, reference), 1),
         }
@@ -147,7 +152,9 @@ def job_track_record(store: Store, *, now_epoch: float | None = None,
 
     An attempt that ended ``ok`` finished its job; every other ended attempt
     (stalled, looping, cancelled, failed verification) counts its minutes
-    with no finish. Running attempts and provider refusals are left out.
+    with no finish. Running attempts are left out. A provider refusal is not a
+    mark against the model: it is tallied as a ``fallthrough`` and never adds
+    minutes, jobs, or finishes.
     """
     now = now_epoch if now_epoch is not None else time.time()
     since = datetime.fromtimestamp(now - window_days * 86400, UTC).isoformat()
@@ -159,13 +166,19 @@ def job_track_record(store: Store, *, now_epoch: float | None = None,
     records: dict[str, TrackRecord] = {}
     jobs: dict[str, set[str]] = {}
     finished: dict[str, set[str]] = {}
+    fallthroughs: dict[str, int] = {}
     for row in rows:
+        key = track_key(row["native_id"])
         if row["error_class"] in TRACK_PROVIDER_CLASSES:
+            # A provider refusal is a fall-through the router worked around. It
+            # is counted per model, but only surfaces on a model that also has
+            # real attempts, so a model the provider always refused gains no
+            # track record and no ranking signal.
+            fallthroughs[key] = fallthroughs.get(key, 0) + 1
             continue
         start, end = _parse_date(row["started_at"]), _parse_date(row["ended_at"])
         if start is None or end is None:
             continue
-        key = track_key(row["native_id"])
         record = records.setdefault(key, TrackRecord(key))
         record.minutes += max(0.0, (end - start).total_seconds() / 60.0)
         jobs.setdefault(key, set()).add(row["job_id"])
@@ -174,6 +187,7 @@ def job_track_record(store: Store, *, now_epoch: float | None = None,
     for key, record in records.items():
         record.jobs = len(jobs.get(key, ()))
         record.finished = len(finished.get(key, ()))
+        record.fallthroughs = fallthroughs.get(key, 0)
     return records
 
 

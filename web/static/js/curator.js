@@ -21,7 +21,7 @@ function formatDuration(seconds) {
 }
 
 function isActive(state) {
-    return ['requested', 'queued', 'running', 'cancelling'].includes(state);
+    return ['requested', 'queued', 'running', 'cancelling', 'paused_checking', 'starting'].includes(state);
 }
 
 function reviewLabel(review) {
@@ -69,6 +69,127 @@ function modelRows(trackRecord, jobs) {
     }).sort((a, b) => (b.points - a.points) || a.model.localeCompare(b.model));
 }
 
+function successRate(jobs, finished) {
+    const total = Number(jobs) || 0;
+    if (total <= 0) return null;
+    return Math.round(((Number(finished) || 0) / total) * 100);
+}
+
+// The Models table rows: the modelRows shape plus the success rate and the
+// provider fall-through count. modelRows itself is unchanged so its tests hold.
+function modelTableRows(trackRecord, jobs) {
+    const quality = qualityByModel(jobs || []);
+    const models = (trackRecord && trackRecord.models) || [];
+    return models.filter((row) => {
+        const q = quality[String(row.model || '').toLowerCase()];
+        return (Number(row.finished) || 0) > 0 || (q && (q.accepted + q.with_fixes + q.rejected) > 0);
+    }).map((row) => {
+        const key = String(row.model || '').toLowerCase();
+        const q = quality[key] || { accepted: 0, with_fixes: 0, rejected: 0, unreviewed: 0 };
+        const points = Number(row.points);
+        const jobCount = Number(row.jobs) || 0;
+        const finishedCount = Number(row.finished) || 0;
+        return {
+            model: row.model || '',
+            jobs: jobCount,
+            finished: finishedCount,
+            success_rate: successRate(jobCount, finishedCount),
+            fallthroughs: Number(row.fallthroughs) || 0,
+            expected_minutes_per_finished_job: row.expected_minutes_per_finished_job == null ? null : Number(row.expected_minutes_per_finished_job),
+            accepted: q.accepted,
+            with_fixes: q.with_fixes,
+            rejected: q.rejected,
+            points: Number.isFinite(points) ? points : 0,
+        };
+    }).sort((a, b) => (b.points - a.points) || a.model.localeCompare(b.model));
+}
+
+// The header review badge: how many jobs await review and how urgent the
+// oldest is. Amber once any job waits, red once the oldest passes 24 hours.
+function reviewBadge(health) {
+    const count = Number(health && health.awaiting_review_count) || 0;
+    const rawAge = health && health.oldest_unreviewed_age_s;
+    const age = rawAge == null ? null : Number(rawAge);
+    const ageS = Number.isFinite(age) ? age : null;
+    let level = 'none';
+    if (count > 0) level = (ageS != null && ageS > 86400) ? 'red' : 'amber';
+    return { count, age_s: ageS, level };
+}
+
+// The provider health rows: one per provider with its status, route counts,
+// problem badges, and vision caveat. Problem states surface as badges.
+function providerRows(providerStatus) {
+    const providers = (providerStatus && providerStatus.providers) || [];
+    const problemStates = ['quota_exhausted', 'rate_limited', 'unavailable', 'capacity_limited',
+        'safety_blocked', 'transport_error', 'paid_only'];
+    return providers.map((provider) => {
+        const states = (provider && provider.states) || {};
+        const problems = [];
+        problemStates.forEach((state) => {
+            const count = Number(states[state]) || 0;
+            if (count > 0) problems.push({ state, count });
+        });
+        return {
+            provider: provider.provider || '',
+            label: provider.label || provider.provider || '',
+            status: provider.status || 'unknown',
+            total: Number(provider.total_routes) || 0,
+            free: Number(provider.free_routes) || 0,
+            ok: Number(states.ok) || 0,
+            problems,
+            earliest_reset: provider.earliest_reset_at || null,
+            vision_caveat: provider.vision_caveat || null,
+        };
+    });
+}
+
+// The body of a POST /api/curate from the routing preview form. lane is a
+// scheduling concept the preview echoes, so it rides along when set.
+function curateBody(form) {
+    const f = form || {};
+    const body = {
+        needs_vision: !!f.needs_vision,
+        small_fix: !!f.small_fix,
+    };
+    if (f.kind) body.kind = String(f.kind);
+    if (f.privacy) body.privacy = String(f.privacy);
+    if (f.lane != null && f.lane !== '') {
+        const lane = Number(f.lane);
+        if (Number.isFinite(lane)) body.lane = Math.round(lane);
+    }
+    return body;
+}
+
+// The events path for a job, with the incremental cursor and the heartbeat
+// filter. after is omitted when there is no cursor yet (a full read).
+function eventsPath(jobId, after, hideHeartbeats) {
+    const params = [];
+    if (after != null && after !== '') params.push(`after=${encodeURIComponent(after)}`);
+    if (hideHeartbeats) params.push('hide_heartbeats=true');
+    const query = params.length ? `?${params.join('&')}` : '';
+    return `jobs/${encodeURIComponent(jobId)}/events${query}`;
+}
+
+// A reset countdown from an ISO timestamp or an epoch-seconds number. nowMs is
+// injectable so the tests can freeze the clock.
+function resetCountdown(value, nowMs) {
+    if (value == null || value === '') return '';
+    let epoch;
+    if (typeof value === 'number') {
+        epoch = value;
+    } else {
+        const parsed = new Date(value).getTime();
+        if (Number.isNaN(parsed)) return '';
+        epoch = parsed / 1000;
+    }
+    if (!Number.isFinite(epoch) || epoch <= 0) return '';
+    const now = nowMs == null ? Date.now() : nowMs;
+    const mins = Math.round((epoch * 1000 - now) / 60000);
+    if (mins <= 0) return 'reset due';
+    if (mins < 60) return `resets in ${mins}m`;
+    return `resets in ${Math.round(mins / 60)}h`;
+}
+
 function splitJobs(jobs) {
     const all = jobs || [];
     const now = [];
@@ -91,6 +212,13 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {
     reviewLabel,
     qualityByModel,
     modelRows,
+    successRate,
+    modelTableRows,
+    reviewBadge,
+    providerRows,
+    curateBody,
+    eventsPath,
+    resetCountdown,
     splitJobs,
     nextPollDelay,
 };
@@ -99,14 +227,23 @@ if (typeof document !== 'undefined') {
     (function () {
         const ROOT_ID = 'curator-root';
         let loading = false;
-        let openJob = null;
+        const openJobs = new Set();
         let activeTab = '';
         let pollTimer = null;
         let tickTimer = null;
         let lastPayload = null;
+        let errorMessage = '';
         const pendingCancels = new Map();
         const eventsHtml = new Map();
+        const eventCursors = new Map();
+        const probingRoutes = new Set();
         let routesOpen = false;
+        let previewOpen = false;
+        let sweepRunning = false;
+        // The preview drawer survives the polling re-render: its form values
+        // and last results are kept here and restored on every render.
+        let previewForm = { kind: '', lane: '', privacy: 'private', needs_vision: false, small_fix: false };
+        let previewResultsHtml = '';
 
         function escapeHtml(value) {
             return String(value == null ? '' : value)
@@ -189,6 +326,30 @@ if (typeof document !== 'undefined') {
             if (status) status.textContent = text;
         }
 
+        function updateReviewBadge(health) {
+            const badge = document.getElementById('curator-review-badge');
+            if (!badge) return;
+            const info = reviewBadge(health);
+            badge.classList.remove('curator-review-amber', 'curator-review-red');
+            if (info.count <= 0) {
+                badge.classList.add('d-none');
+                badge.textContent = '';
+                badge.removeAttribute('title');
+                return;
+            }
+            badge.classList.remove('d-none');
+            badge.classList.add(info.level === 'red' ? 'curator-review-red' : 'curator-review-amber');
+            badge.textContent = `Awaiting review: ${info.count}`;
+            badge.setAttribute('title', info.age_s == null
+                ? `${info.count} job(s) awaiting review`
+                : `${info.count} job(s) awaiting review, oldest ${formatDuration(info.age_s)}`);
+        }
+
+        function renderBanner() {
+            if (!errorMessage) return '';
+            return `<div class="curator-card"><div class="curator-error">Curator unavailable: ${escapeHtml(errorMessage)}</div></div>`;
+        }
+
         function renderNow(nowJobs) {
             if (!nowJobs.length) {
                 return `<div class="curator-card"><div class="curator-card-title">Now</div><div class="curator-empty">Nothing running.</div></div>`;
@@ -236,6 +397,8 @@ if (typeof document !== 'undefined') {
                 const reviewPillClass = review === 'Accepted' ? 'curator-ok'
                     : (review === 'Accepted with fixes' ? 'curator-throttled'
                         : (review === 'Rejected' ? 'curator-bad' : 'curator-unknown'));
+                const needsReview = job.state === 'awaiting_review' && !job.review;
+                const reviewPill = needsReview ? '<span class="curator-pill curator-throttled">Needs review</span>' : '';
                 return `<button type="button" class="curator-job" data-job="${escapeHtml(job.id)}">
                         <span class="curator-job-line1">
                             <span class="curator-pill ${jobStateClass(job.state)}">${escapeHtml(job.state || 'unknown')}</span>
@@ -245,12 +408,27 @@ if (typeof document !== 'undefined') {
                             <span class="curator-muted curator-model">${escapeHtml(model)}</span>
                             <span class="curator-muted">${escapeHtml(runTime)}</span>
                             ${fixupPill}
+                            ${reviewPill}
                             <span class="curator-pill ${reviewPillClass}">${escapeHtml(review)}</span>
                         </span>
                     </button>
                     <div class="curator-events d-none" id="curator-events-${escapeHtml(job.id)}"></div>`;
             }).join('');
             return `<div class="curator-card"><div class="curator-card-title">Recent jobs (${recentJobs.length})</div>${rows}</div>`;
+        }
+
+        function renderReviewControls(job) {
+            if (!job || job.state !== 'awaiting_review' || job.review) return '';
+            const id = escapeHtml(job.id);
+            return `<div class="curator-detail-block">
+                    <div class="curator-detail-label">Review this job</div>
+                    <input type="text" class="curator-review-note-input" data-review-note="${id}" placeholder="Note (optional)" maxlength="500">
+                    <div class="curator-review-actions">
+                        <button type="button" class="btn btn-secondary curator-review-btn" data-review-decision="accepted" data-review-job="${id}">Approve</button>
+                        <button type="button" class="btn btn-secondary curator-review-btn" data-review-decision="accepted_with_fixes" data-review-job="${id}">Request fixup</button>
+                        <button type="button" class="btn btn-secondary curator-review-btn" data-review-decision="rejected" data-review-job="${id}">Reject</button>
+                    </div>
+                </div>`;
         }
 
         function renderFixupReasons(job) {
@@ -262,7 +440,7 @@ if (typeof document !== 'undefined') {
 
         function renderReviewNote(job) {
             const note = job && job.review && job.review.note;
-            if (!note) return '<div class="curator-muted">No review note.</div>';
+            if (!note) return '';
             return `<div class="curator-detail-block"><div class="curator-detail-label">Review note</div><div class="curator-note">${escapeHtml(note)}</div></div>`;
         }
 
@@ -291,37 +469,88 @@ if (typeof document !== 'undefined') {
                 </div>`).join('');
         }
 
-        async function toggleJob(jobId) {
-            const box = document.getElementById(`curator-events-${jobId}`);
-            if (!box) return;
-            if (!box.classList.contains('d-none')) {
-                box.classList.add('d-none');
-                box.innerHTML = '';
-                if (openJob === jobId) openJob = null;
-                return;
-            }
-            openJob = jobId;
-            box.classList.remove('d-none');
-            const job = ((lastPayload && lastPayload.jobs && lastPayload.jobs.jobs) || []).find((item) => item.id === jobId) || {};
-            const previous = eventsHtml.get(jobId) || '<div class="curator-muted">Loading events...</div>';
-            box.innerHTML = `${renderFixupReasons(job)}${renderReviewNote(job)}${renderLastCommit(job)}
-                <div class="curator-detail-block"><div class="curator-detail-label">Events</div>${previous}</div>`;
+        function renderOmittedNote(data, hide) {
+            if (!data || !hide) return '';
+            const omitted = Number(data.omitted_heartbeats) || 0;
+            if (omitted <= 0) return '';
+            return `<div class="curator-muted">${omitted} heartbeat tick${omitted === 1 ? '' : 's'} hidden</div>`;
+        }
+
+        function findJob(jobId) {
+            return ((lastPayload && lastPayload.jobs && lastPayload.jobs.jobs) || [])
+                .find((item) => item.id === jobId) || {};
+        }
+
+        function renderJobDetail(jobId, box) {
+            const job = findJob(jobId);
+            const previous = eventsHtml.has(jobId) ? eventsHtml.get(jobId) : null;
+            box.innerHTML = `${renderReviewControls(job)}${renderFixupReasons(job)}${renderReviewNote(job)}${renderLastCommit(job)}
+                <div class="curator-detail-block curator-events-block">
+                    <div class="curator-detail-label">Events</div>
+                    <div class="curator-event-list">${previous == null ? '<div class="curator-muted">Loading events...</div>' : previous}</div>
+                    <div class="curator-events-meta"></div>
+                </div>`;
+            loadEvents(jobId, box);
+        }
+
+        async function loadEvents(jobId, box) {
+            const toggle = document.getElementById('curator-show-heartbeats');
+            const hide = !(toggle && toggle.checked);
+            const cursor = eventCursors.get(jobId);
+            const incremental = cursor != null && eventsHtml.has(jobId);
+            const after = incremental ? cursor : 0;
             try {
-                const data = await getJson(`jobs/${encodeURIComponent(jobId)}/events`);
+                const data = await getJson(eventsPath(jobId, after || null, hide));
                 const events = (data && data.events) || [];
-                const eventsBlock = box.querySelector('.curator-detail-block:last-child');
-                const html = renderEventList(events);
-                eventsHtml.set(jobId, html);
-                if (eventsBlock) {
-                    eventsBlock.innerHTML = `<div class="curator-detail-label">Events</div>${html}`;
+                if (data && data.next_after != null) eventCursors.set(jobId, data.next_after);
+                const list = box.querySelector('.curator-event-list');
+                const meta = box.querySelector('.curator-events-meta');
+                if (!list) return;
+                if (!incremental) {
+                    list.innerHTML = renderEventList(events);
+                } else if (events.length) {
+                    // Only a direct placeholder child is removed; a matching
+                    // class inside an event row is real content, never a stub.
+                    const placeholder = list.querySelector(':scope > .curator-empty, :scope > .curator-muted');
+                    if (placeholder) placeholder.remove();
+                    list.insertAdjacentHTML('beforeend', renderEventList(events));
                 }
+                eventsHtml.set(jobId, list.innerHTML);
+                if (meta) meta.innerHTML = renderOmittedNote(data, hide);
             } catch (err) {
-                const eventsBlock = box.querySelector('.curator-detail-block:last-child');
-                if (eventsBlock) {
-                    eventsBlock.innerHTML = `<div class="curator-detail-label">Events</div><div class="curator-error">${escapeHtml(err.message)}</div>`;
+                const list = box.querySelector('.curator-event-list');
+                if (list && !incremental) {
+                    list.innerHTML = `<div class="curator-error">${escapeHtml(err.message)}</div>`;
                 }
             }
         }
+
+        function toggleJob(jobId) {
+            const box = document.getElementById(`curator-events-${jobId}`);
+            if (!box) return;
+            if (openJobs.has(jobId)) {
+                openJobs.delete(jobId);
+                box.classList.add('d-none');
+                box.innerHTML = '';
+                return;
+            }
+            openJobs.add(jobId);
+            box.classList.remove('d-none');
+            renderJobDetail(jobId, box);
+        }
+
+        async function restoreOpenJobs() {
+            for (const jobId of Array.from(openJobs)) {
+                const box = document.getElementById(`curator-events-${jobId}`);
+                if (!box) {
+                    openJobs.delete(jobId);
+                    continue;
+                }
+                box.classList.remove('d-none');
+                renderJobDetail(jobId, box);
+            }
+        }
+
         function formatPoints(points) {
             const n = Number(points) || 0;
             const fixed = n.toFixed(1);
@@ -336,7 +565,7 @@ if (typeof document !== 'undefined') {
         }
 
         function renderModels(trackRecord, jobs) {
-            const rows = modelRows(trackRecord, jobs);
+            const rows = modelTableRows(trackRecord, jobs);
             const shown = new Set(rows.map((row) => row.model));
             const others = ((trackRecord && trackRecord.models) || []).filter((row) => !shown.has(row.model) && (Number(row.jobs) || 0) > 0);
             const othersLine = others.length
@@ -349,6 +578,8 @@ if (typeof document !== 'undefined') {
                     <td class="curator-model">${escapeHtml(row.model)}</td>
                     <td>${row.jobs}</td>
                     <td>${row.finished}</td>
+                    <td>${row.success_rate == null ? '-' : `${row.success_rate}%`}</td>
+                    <td>${row.fallthroughs}</td>
                     <td>${escapeHtml(formatExpectedMinutes(row.expected_minutes_per_finished_job))}</td>
                     <td>${row.accepted}</td>
                     <td>${row.with_fixes}</td>
@@ -357,17 +588,123 @@ if (typeof document !== 'undefined') {
                 </tr>`).join('');
             return `<div class="curator-card"><div class="curator-card-title">Models on our jobs (${rows.length})</div>
                 <div class="curator-table-wrap"><table class="curator-table curator-models-table">
-                <thead><tr><th>Model</th><th>Jobs</th><th>Finished</th><th>Minutes per finished job (expected)</th><th>Accepted</th><th>With fixes</th><th>Rejected</th><th>Ranking points</th></tr></thead>
+                <thead><tr><th>Model</th><th>Jobs</th><th>Finished</th><th>Success rate</th><th>Fall-throughs</th><th>Minutes per finished job (expected)</th><th>Accepted</th><th>With fixes</th><th>Rejected</th><th>Ranking points</th></tr></thead>
                 <tbody>${body}</tbody></table></div>${othersLine}</div>`;
+        }
+
+        function providerStatusClass(status) {
+            if (status === 'ok') return 'curator-ok';
+            if (status === 'degraded') return 'curator-throttled';
+            if (status === 'exhausted') return 'curator-bad';
+            return 'curator-unknown';
+        }
+
+        function renderProviders(providerStatus) {
+            const rows = providerRows(providerStatus);
+            if (!rows.length) {
+                return `<div class="curator-card"><div class="curator-card-title">Providers</div><div class="curator-empty">No provider data yet. Refresh the catalog to discover providers.</div></div>`;
+            }
+            const items = rows.map((row) => {
+                const badges = row.problems.map((problem) => {
+                    const label = problem.state.replace(/_/g, ' ');
+                    const withReset = (problem.state === 'rate_limited' || problem.state === 'quota_exhausted') && row.earliest_reset
+                        ? ` &middot; ${escapeHtml(resetCountdown(row.earliest_reset))}`
+                        : '';
+                    return `<span class="curator-pill curator-throttled">${escapeHtml(label)}: ${problem.count}${withReset}</span>`;
+                }).join(' ');
+                const caveat = row.vision_caveat
+                    ? `<div class="curator-muted curator-provider-caveat">${escapeHtml(row.vision_caveat)}</div>`
+                    : '';
+                return `<div class="curator-provider-item">
+                        <div class="curator-provider-line1">
+                            <span class="curator-model">${escapeHtml(row.label)}</span>
+                            <span class="curator-pill ${providerStatusClass(row.status)}">${escapeHtml(row.status)}</span>
+                            <span class="curator-muted">${row.ok}/${row.total} ok</span>
+                            <span class="curator-muted">${row.free} free</span>
+                        </div>
+                        <div class="curator-provider-line2">${badges || '<span class="curator-muted">no problems</span>'}</div>
+                        ${caveat}
+                    </div>`;
+            }).join('');
+            return `<div class="curator-card"><div class="curator-card-title">Providers (${rows.length})</div>${items}</div>`;
+        }
+
+        function renderPreview() {
+            const kinds = ['frontend_ui', 'backend_agentic', 'tests_ci', 'reasoning_planning',
+                'vision_research', 'long_context', 'writing'];
+            const selected = (value) => (previewForm.kind === value ? ' selected' : '');
+            const kindOptions = [`<option value=""${selected('')}>auto</option>`]
+                .concat(kinds.map((kind) => `<option value="${kind}"${selected(kind)}>${kind}</option>`)).join('');
+            const laneSelected = (lane) => (String(previewForm.lane) === String(lane) ? ' selected' : '');
+            const laneOptions = [`<option value=""${laneSelected('')}>default</option>`]
+                .concat([0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((lane) => `<option value="${lane}"${laneSelected(lane)}>${lane}</option>`)).join('');
+            const privacySelected = (value) => (previewForm.privacy === value ? ' selected' : '');
+            return `<details class="curator-card curator-details curator-preview"${previewOpen ? ' open' : ''}>
+                    <summary class="curator-summary">Preview routing</summary>
+                    <div class="curator-details-body">
+                        <div class="curator-preview-form">
+                            <label class="curator-preview-field">Kind
+                                <select id="curator-preview-kind">${kindOptions}</select>
+                            </label>
+                            <label class="curator-preview-field">Lane
+                                <select id="curator-preview-lane">${laneOptions}</select>
+                            </label>
+                            <label class="curator-preview-field">Privacy
+                                <select id="curator-preview-privacy">
+                                    <option value="private"${privacySelected('private')}>private</option>
+                                    <option value="dev"${privacySelected('dev')}>dev</option>
+                                </select>
+                            </label>
+                            <label class="curator-preview-check"><input type="checkbox" id="curator-preview-vision"${previewForm.needs_vision ? ' checked' : ''}> needs vision</label>
+                            <label class="curator-preview-check"><input type="checkbox" id="curator-preview-smallfix"${previewForm.small_fix ? ' checked' : ''}> small fix</label>
+                            <button type="button" class="btn btn-primary" id="curator-preview-run">Preview routing</button>
+                        </div>
+                        <div id="curator-preview-results" class="curator-preview-results">${previewResultsHtml}</div>
+                    </div>
+                </details>`;
+        }
+
+        function renderPreviewResults(data, container) {
+            if (!container) return;
+            const ranked = (data && data.ranked) || [];
+            if (!ranked.length) {
+                container.innerHTML = '<div class="curator-empty">No routes match these constraints.</div>';
+                return;
+            }
+            container.innerHTML = ranked.map((candidate, index) => {
+                const reasons = Array.isArray(candidate.reasons) ? candidate.reasons : [];
+                const context = candidate.context_tokens
+                    ? `<span class="curator-muted">${Math.round(Number(candidate.context_tokens) / 1000)}k ctx</span>`
+                    : '';
+                const vision = candidate.vision ? '<span class="curator-pill curator-fixup">vision</span>' : '';
+                const caveat = candidate.vision_caveat
+                    ? `<div class="curator-muted curator-provider-caveat">${escapeHtml(candidate.vision_caveat)}</div>`
+                    : '';
+                return `<div class="curator-preview-item">
+                        <div class="curator-preview-line1">
+                            <span class="curator-preview-rank">#${index + 1}</span>
+                            <span class="curator-model">${escapeHtml(candidate.native_id)}</span>
+                            <span class="curator-pill ${candidate.free ? 'curator-ok' : 'curator-throttled'}">${candidate.free ? 'free' : 'paid'}</span>
+                            ${context}
+                            ${vision}
+                            <span class="curator-muted">score ${escapeHtml(String(candidate.score))}</span>
+                        </div>
+                        <ul class="curator-fixup-list">${reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join('')}</ul>
+                        ${caveat}
+                    </div>`;
+            }).join('');
         }
 
         function renderAll(payload) {
             const jobs = (payload.jobs && payload.jobs.jobs) || [];
             const parts = splitJobs(jobs);
             const routes = (payload.routes && payload.routes.routes) || [];
-            return renderNow(parts.now)
+            return renderBanner()
+                + renderNow(parts.now)
                 + renderRecent(parts.recent)
                 + renderModels(payload.trackRecord || {}, jobs)
+                + renderProviders(payload.providerStatus || {})
+                + renderPreview()
                 + renderRoutes(payload.health || {}, routes);
         }
 
@@ -379,6 +716,8 @@ if (typeof document !== 'undefined') {
             const body = sorted.map((row) => {
                 const state = routeState(row);
                 const eligible = row.job_eligible ? 'jobs' : (row.chat_eligible ? 'chat' : '-');
+                const probing = probingRoutes.has(row.route_id);
+                const probeLabel = probing ? 'Probing...' : 'Probe';
                 return `<tr>
                     <td class="curator-model">${escapeHtml(row.native_id)}</td>
                     <td>${escapeHtml(row.provider)}</td>
@@ -386,11 +725,12 @@ if (typeof document !== 'undefined') {
                     <td><span class="curator-pill ${stateClass(state)}">${escapeHtml(state)}</span></td>
                     <td>${escapeHtml(eligible)}</td>
                     <td class="curator-muted">${escapeHtml(resetIn(row.reset_at))}</td>
+                    <td><button type="button" class="btn btn-secondary curator-probe-btn" data-probe-route="${escapeHtml(row.route_id)}"${probing ? ' disabled' : ''}>${probeLabel}</button></td>
                 </tr>`;
             }).join('');
             const table = sorted.length
                 ? `<div class="curator-table-wrap"><table class="curator-table">
-                    <thead><tr><th>Model</th><th>Provider</th><th>Tier</th><th>Probe</th><th>Eligible</th><th></th></tr></thead>
+                    <thead><tr><th>Model</th><th>Provider</th><th>Tier</th><th>Probe</th><th>Eligible</th><th></th><th></th></tr></thead>
                     <tbody>${body}</tbody></table></div>`
                 : '<div class="curator-empty">No routes yet. Use Refresh catalog to discover OpenCode, online and local models.</div>';
             const auth = health && health.auth ? 'token required' : 'loopback only';
@@ -406,6 +746,7 @@ if (typeof document !== 'undefined') {
                 </div>
             </details>`;
         }
+
         function updateElapsed() {
             document.querySelectorAll('.curator-elapsed[data-started-at]').forEach((el) => {
                 const startedAt = el.getAttribute('data-started-at') || '';
@@ -485,42 +826,192 @@ if (typeof document !== 'undefined') {
             if (failure) setStatus(failure);
         }
 
-        function bindEvents() {
-            const root = document.getElementById(ROOT_ID);
-            if (!root) return;
-            root.querySelectorAll('.curator-job').forEach((btn) => {
-                btn.addEventListener('click', () => toggleJob(btn.dataset.job));
-            });
-            root.querySelectorAll('[data-cancel-job]').forEach((btn) => {
-                btn.addEventListener('click', async (e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const jobId = btn.getAttribute('data-cancel-job');
-                    if (!jobId) return;
-                    if (pendingCancels.has(jobId)) {
-                        btn.disabled = true;
-                        await doCancel(jobId);
-                        return;
-                    }
-                    armCancel(jobId, btn);
+        async function doReview(jobId, decision) {
+            const noteInput = document.querySelector(`[data-review-note="${CSS.escape(jobId)}"]`);
+            const note = noteInput ? noteInput.value : '';
+            try {
+                await getJson(`jobs/${encodeURIComponent(jobId)}/review`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ decision, note }),
                 });
-            });
+                errorMessage = '';
+                setStatus('Review recorded.');
+            } catch (err) {
+                setStatus(`Review failed: ${err.message}`);
+            }
+            await load(true);
         }
 
-        async function restoreOpenJob() {
-            if (!openJob) return;
-            const box = document.getElementById(`curator-events-${openJob}`);
-            if (!box) {
-                openJob = null;
+        async function doProbeRoute(routeId) {
+            if (probingRoutes.has(routeId)) return;
+            probingRoutes.add(routeId);
+            const button = document.querySelector(`[data-probe-route="${CSS.escape(routeId)}"]`);
+            if (button) {
+                button.disabled = true;
+                button.textContent = 'Probing...';
+            }
+            try {
+                await getJson(`routes/${encodeURIComponent(routeId)}/probe`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ tier: 'tool_call' }),
+                });
+                setStatus(`Probed ${routeId}.`);
+            } catch (err) {
+                setStatus(`Probe failed: ${err.message}`);
+            } finally {
+                probingRoutes.delete(routeId);
+            }
+            await load(false);
+        }
+
+        async function doProbeSweep() {
+            if (sweepRunning) return;
+            const button = document.getElementById('curator-probe-routes');
+            sweepRunning = true;
+            if (button) button.disabled = true;
+            setStatus('Probing free routes...');
+            try {
+                const data = await getJson('probes/run', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ limit: 10, free_only: true }),
+                });
+                const probed = Number(data && data.probed) || 0;
+                const skipped = Number(data && data.skipped) || 0;
+                setStatus(`Probe sweep: ${probed} probed, ${skipped} waiting.`);
+            } catch (err) {
+                setStatus(`Probe sweep failed: ${err.message}`);
+            } finally {
+                sweepRunning = false;
+                if (button) button.disabled = false;
+            }
+            await load(false);
+        }
+
+        function capturePreviewForm() {
+            const kindInput = document.getElementById('curator-preview-kind');
+            const laneInput = document.getElementById('curator-preview-lane');
+            const privacyInput = document.getElementById('curator-preview-privacy');
+            const visionInput = document.getElementById('curator-preview-vision');
+            const smallFixInput = document.getElementById('curator-preview-smallfix');
+            previewForm = {
+                kind: kindInput ? kindInput.value : previewForm.kind,
+                lane: laneInput ? laneInput.value : previewForm.lane,
+                privacy: privacyInput ? privacyInput.value : previewForm.privacy,
+                needs_vision: !!(visionInput && visionInput.checked),
+                small_fix: !!(smallFixInput && smallFixInput.checked),
+            };
+        }
+
+        // Write the preview results into the live container. A poll can replace
+        // the root mid-request, so the container is looked up again rather than
+        // kept: writing into a detached node would show a stale "Ranking..." row.
+        function setPreviewResults(html) {
+            previewResultsHtml = html;
+            const container = document.getElementById('curator-preview-results');
+            if (container) container.innerHTML = html;
+        }
+
+        async function doPreview() {
+            capturePreviewForm();
+            // A run keeps the drawer open, so a poll re-render cannot swallow
+            // the results the person just asked for.
+            previewOpen = true;
+            setPreviewResults('<div class="curator-muted">Ranking routes...</div>');
+            try {
+                const data = await getJson('curate', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(curateBody(previewForm)),
+                });
+                const container = document.getElementById('curator-preview-results');
+                if (container) {
+                    renderPreviewResults(data, container);
+                    previewResultsHtml = container.innerHTML;
+                }
+            } catch (err) {
+                setPreviewResults(`<div class="curator-error">${escapeHtml(err.message)}</div>`);
+            }
+        }
+
+        function onHeartbeatToggleChange() {
+            eventCursors.clear();
+            eventsHtml.clear();
+            if (!lastPayload) return;
+            for (const jobId of Array.from(openJobs)) {
+                const box = document.getElementById(`curator-events-${jobId}`);
+                if (box) renderJobDetail(jobId, box);
+            }
+        }
+
+        // Delegated on the root element, which survives every innerHTML
+        // re-render. Detail panels (review buttons, probe buttons) are created
+        // after a render, so a per-render listener would miss them.
+        async function onRootClick(event) {
+            const target = event.target instanceof Element ? event.target : null;
+            if (!target) return;
+            const reviewBtn = target.closest('[data-review-decision]');
+            if (reviewBtn) {
+                event.preventDefault();
+                event.stopPropagation();
+                const jobId = reviewBtn.getAttribute('data-review-job');
+                const decision = reviewBtn.getAttribute('data-review-decision');
+                if (!jobId || !decision) return;
+                reviewBtn.disabled = true;
+                await doReview(jobId, decision);
                 return;
             }
-            const jobId = openJob;
-            openJob = null;
-            try {
-                await toggleJob(jobId);
-            } catch (_err) {
-                openJob = null;
+            const probeBtn = target.closest('[data-probe-route]');
+            if (probeBtn) {
+                event.preventDefault();
+                event.stopPropagation();
+                const routeId = probeBtn.getAttribute('data-probe-route');
+                if (!routeId) return;
+                await doProbeRoute(routeId);
+                return;
             }
+            const cancelBtn = target.closest('[data-cancel-job]');
+            if (cancelBtn) {
+                event.preventDefault();
+                event.stopPropagation();
+                const jobId = cancelBtn.getAttribute('data-cancel-job');
+                if (!jobId) return;
+                if (pendingCancels.has(jobId)) {
+                    cancelBtn.disabled = true;
+                    await doCancel(jobId);
+                    return;
+                }
+                armCancel(jobId, cancelBtn);
+                return;
+            }
+            const previewRun = target.closest('#curator-preview-run');
+            if (previewRun) {
+                event.preventDefault();
+                doPreview();
+                return;
+            }
+            const jobBtn = target.closest('.curator-job');
+            if (jobBtn && jobBtn.dataset.job) {
+                toggleJob(jobBtn.dataset.job);
+            }
+        }
+
+        function onRootChange(event) {
+            const target = event.target;
+            if (!(target instanceof Element)) return;
+            if (target.closest('#curator-preview-kind, #curator-preview-lane, #curator-preview-privacy, #curator-preview-vision, #curator-preview-smallfix')) {
+                capturePreviewForm();
+            }
+        }
+
+        function bindRootEvents() {
+            const root = document.getElementById(ROOT_ID);
+            if (!root || root.dataset.curatorBound === '1') return;
+            root.dataset.curatorBound = '1';
+            root.addEventListener('click', onRootClick);
+            root.addEventListener('change', onRootChange);
         }
 
         async function load(manual) {
@@ -529,23 +1020,37 @@ if (typeof document !== 'undefined') {
             loading = true;
             if (manual) setStatus('Loading...');
             try {
-                const [health, routes, jobs, trackRecord] = await Promise.all([
+                const [health, routes, jobs, trackRecord, providerStatus] = await Promise.all([
                     getJson('health'),
                     getJson('route-health'),
                     getJson('jobs?limit=60'),
                     getJson('track-record'),
+                    getJson('provider-status').catch(() => ({ count: 0, providers: [] })),
                 ]);
-                lastPayload = { health, routes, jobs, trackRecord };
-                const details = root.querySelector('details.curator-details');
+                errorMessage = '';
+                lastPayload = { health, routes, jobs, trackRecord, providerStatus };
+                const details = root.querySelector('details.curator-details:not(.curator-preview)');
                 if (details) routesOpen = details.open;
+                const preview = root.querySelector('details.curator-preview');
+                if (preview) previewOpen = preview.open;
                 root.innerHTML = renderAll(lastPayload);
-                bindEvents();
-                await restoreOpenJob();
+                bindRootEvents();
+                await restoreOpenJobs();
+                updateReviewBadge(health);
                 setStatus(`Updated ${new Date().toLocaleTimeString()}`);
                 ensureTick();
             } catch (err) {
-                root.innerHTML = `<div class="curator-card"><div class="curator-error">Curator unavailable: ${escapeHtml(err.message)}</div></div>`;
-                if (manual) setStatus('');
+                // Never wipe an open panel on a transient error: keep the last
+                // rendered view and show a non-destructive banner instead.
+                errorMessage = err.message;
+                if (lastPayload) {
+                    root.innerHTML = renderAll(lastPayload);
+                    bindRootEvents();
+                    await restoreOpenJobs();
+                } else {
+                    root.innerHTML = `<div class="curator-card"><div class="curator-error">Curator unavailable: ${escapeHtml(err.message)}</div></div>`;
+                }
+                setStatus('');
             } finally {
                 loading = false;
             }
@@ -571,10 +1076,15 @@ if (typeof document !== 'undefined') {
         }
 
         document.addEventListener('DOMContentLoaded', () => {
+            bindRootEvents();
             const reload = document.getElementById('curator-reload');
             if (reload) reload.addEventListener('click', () => load(true));
             const refresh = document.getElementById('curator-refresh-catalog');
             if (refresh) refresh.addEventListener('click', refreshCatalog);
+            const probe = document.getElementById('curator-probe-routes');
+            if (probe) probe.addEventListener('click', doProbeSweep);
+            const heartbeats = document.getElementById('curator-show-heartbeats');
+            if (heartbeats) heartbeats.addEventListener('change', onHeartbeatToggleChange);
         });
 
         document.addEventListener('tabChanged', (event) => {

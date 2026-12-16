@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,25 +22,77 @@ from typing import Any
 
 from .catalog import Catalog, RefreshReport
 from .events import event_line
-from .harness import HarnessClient, OpenCodeClient
+from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
 from .policy import (
+    NOT_A_CHAT_MODEL,
     Constraints,
     FreeExhaustionCertificate,
     Selection,
     active_approvals,
+    is_denied,
     select,
 )
 from .probes import ProbeRunner, RouteProbeState
+from .provider_status import ProviderRegistry, provider_vision_caveat
 from .router import Router
 from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
-from .store import Store, utc_now_iso
+from .store import Store, epoch_to_iso, utc_now_iso
 from .supervisor import Supervisor, SupervisorConfig
 
 API_VERSION = 1
 DEFAULT_KIND = "backend_agentic"
 DEFAULT_LANE = 3
 DEFAULT_PRIORITY = 3
+
+# Probe tiers a manual probe or sweep may run. ``both`` runs the text tier and
+# then the tool-call tier, so one call proves chat and agent eligibility.
+PROBE_TIERS = ("text", "tool_call", "both")
+
+# A single on-demand sweep probes at most this many routes; the rest wait.
+PROBE_SWEEP_MAX = 25
+#: Concurrent probe workers inside one sweep.
+PROBE_SWEEP_WORKERS = 3
+
+# Friendly names for the provider summary. A provider without an entry falls
+# back to its registry id, so an unknown provider is still shown, never hidden.
+PROVIDER_LABELS = {
+    "openrouter": "OpenRouter",
+    "orcarouter": "OrcaRouter",
+    "opencode": "OpenCode",
+    "opencode_zen": "OpenCode Zen",
+    "nvidia": "NVIDIA NIM",
+    "google": "Google",
+    "cohere": "Cohere",
+    "cloudflare": "Cloudflare",
+    "groq": "Groq",
+    "cline_pass": "Cline Pass",
+    "huggingface": "Hugging Face",
+    "local_proxy": "Local",
+}
+
+# The health breakdown the provider summary reports, in probe-taxonomy order.
+PROVIDER_SUMMARY_STATES = (
+    "ok",
+    "rate_limited",
+    "quota_exhausted",
+    "unavailable",
+    "safety_blocked",
+    "transport_error",
+    "capacity_limited",
+    "paid_only",
+    "unknown",
+)
+
+# States whose reset time moves the provider's earliest_reset_at forward.
+PROVIDER_THROTTLED_STATES = frozenset({"rate_limited", "quota_exhausted", "capacity_limited"})
+
+# States that mean the provider is not simply healthy: any of them on a route
+# makes the provider summary ``degraded``.
+PROVIDER_PROBLEM_STATES = frozenset(
+    {"rate_limited", "quota_exhausted", "unavailable", "safety_blocked", "transport_error",
+     "capacity_limited", "paid_only"}
+)
 
 # States that have not finished yet, and the events that mark the end of one.
 # NEEDS_HUMAN rides alongside DONE, FAILED and CANCELLED for forward
@@ -178,6 +233,10 @@ class CuratorAPI:
         self.probe_executor = probe_executor
         self.catalog = Catalog(self.store, clock=clock)
         self.probes = ProbeRunner(self.store, executor=probe_executor, clock=clock)
+        self.registry = ProviderRegistry(self.store, clock=clock)
+        # One on-demand sweep at a time: a second request while the first runs
+        # is refused rather than queued, so probes never stack up.
+        self._probe_sweep_lock = threading.Lock()
         self.leases = LeaseManager(self.store, clock=clock)
         # The quiesce callback reaches the supervisor, which owns the sessions;
         # it is resolved at call time because the supervisor is built below.
@@ -236,18 +295,249 @@ class CuratorAPI:
             )
         return rows
 
-    def probe_route(self, route_id: str, tier: str = "text") -> dict[str, Any]:
-        """A manual probe names its tier, so text cannot admit agent work."""
+    def probe_route(self, route_id: str, tier: str = "tool_call") -> dict[str, Any]:
+        """Probe one route now and persist the result.
+
+        A manual probe names its tier, so text cannot admit agent work: the
+        text tier proves only that the route answers, the tool-call tier is
+        what gates agent jobs. ``both`` runs the text tier and then the
+        tool-call tier and reports each, with the tool-call verdict as the
+        top-level state. The result is a redacted route health fragment.
+        """
         route = self.store.fetchone("SELECT * FROM routes WHERE id=?", (route_id,))
         if route is None:
             raise KeyError(route_id)
         if tier == "text":
             outcome = self.probes.probe_text(route)
-        elif tier == "tool_call":
+            return {"route_id": route_id, "tier": tier, "state": outcome.state, "error": outcome.sanitized_error}
+        if tier == "tool_call":
             outcome = self.probes.probe_tool_call(route)
-        else:
+            return {"route_id": route_id, "tier": tier, "state": outcome.state, "error": outcome.sanitized_error}
+        if tier == "both":
+            text = self.probes.probe_text(route)
+            tool = self.probes.probe_tool_call(route)
+            return {
+                "route_id": route_id,
+                "tier": tier,
+                "state": tool.state,
+                "error": tool.sanitized_error,
+                "text": {"state": text.state, "error": text.sanitized_error},
+                "tool_call": {"state": tool.state, "error": tool.sanitized_error},
+            }
+        raise ValueError(f"unknown probe tier: {tier}")
+
+    def can_probe(self) -> bool:
+        """True when at least one probe path exists: an executor, a harness, or the CLI.
+
+        The HTTP layer answers 503 when this is false, so a service without a
+        probe runner never pretends a probe ran.
+        """
+        if self.probes.executor is not None:
+            return True
+        if self.harness is not None:
+            return True
+        return shutil.which(OPENCODE_BIN) is not None
+
+    def route_health(self, route_id: str) -> dict[str, Any] | None:
+        """The sanitized health row for one route, or ``None`` when unknown."""
+        route = self.store.fetchone("SELECT * FROM routes WHERE id=?", (route_id,))
+        if route is None:
+            return None
+        state = self.probes.state_for(route_id)
+        return {
+            "route_id": route["id"],
+            "native_id": route["native_id"],
+            "provider": route["provider_id"],
+            "free": bool(route["free"]),
+            "privacy_class": route["privacy_class"],
+            "text_state": state.text_state,
+            "tool_state": state.tool_state,
+            "chat_eligible": self.probes.chat_eligible(route_id),
+            "job_eligible": self.probes.job_eligible(route_id),
+            "reset_at": state.text_reset_at,
+        }
+
+    # ----------------------------------------------------------- on-demand probes
+    def run_probe_sweep(
+        self,
+        limit: int = 10,
+        *,
+        free_only: bool = True,
+        unknown_first: bool = True,
+        tier: str = "tool_call",
+    ) -> dict[str, Any]:
+        """Probe a bounded batch of routes now, unprobed and stale ones first.
+
+        Returns ``{probed, results, skipped}`` plus ``busy`` when a sweep is
+        already running. ``limit`` is clamped to ``1..PROBE_SWEEP_MAX`` and at
+        most ``PROBE_SWEEP_WORKERS`` probes run at once. A route that is neither
+        unprobed nor due is not a candidate, so a sweep never re-probes a route
+        the cadence gate just marked fresh.
+        """
+        if tier not in PROBE_TIERS:
             raise ValueError(f"unknown probe tier: {tier}")
-        return {"route_id": route_id, "tier": tier, "state": outcome.state, "error": outcome.sanitized_error}
+        try:
+            bounded = max(1, min(PROBE_SWEEP_MAX, int(limit)))
+        except (TypeError, ValueError):
+            raise ValueError("limit must be an integer") from None
+        if not self._probe_sweep_lock.acquire(blocking=False):
+            return {"probed": 0, "results": [], "skipped": 0, "busy": True}
+        try:
+            candidates = self._probe_candidates(free_only=free_only, unknown_first=unknown_first, tier=tier)
+            batch = candidates[:bounded]
+            skipped = max(0, len(candidates) - bounded)
+            results: list[dict[str, Any]] = []
+            if batch:
+                with ThreadPoolExecutor(
+                    max_workers=PROBE_SWEEP_WORKERS, thread_name_prefix="curator-probe"
+                ) as pool:
+                    futures = {pool.submit(self._probe_one, route, tier): route for route in batch}
+                    for future in as_completed(futures):
+                        results.append(future.result())
+            order = {str(route["id"]): index for index, route in enumerate(batch)}
+            results.sort(key=lambda row: order.get(str(row.get("route_id")), len(order)))
+            return {"probed": len(results), "results": results, "skipped": skipped}
+        finally:
+            self._probe_sweep_lock.release()
+
+    def _probe_candidates(
+        self, *, free_only: bool, unknown_first: bool, tier: str
+    ) -> list[dict[str, Any]]:
+        """Free, enabled, non-denied routes that need a probe, unprobed first."""
+        from .scoring import strength_rank
+
+        state_tier = "text" if tier == "text" else "tool_call"
+        candidates: list[tuple[int, int, dict[str, Any]]] = []
+        for route in self.catalog.routes():
+            native = str(route.get("native_id") or "")
+            provider = str(route.get("provider_id") or "")
+            if free_only and not route.get("free"):
+                continue
+            if str(route.get("privacy_class") or "") == "local":
+                continue
+            if not route.get("enabled", 1) or NOT_A_CHAT_MODEL.search(native):
+                continue
+            if is_denied(native, provider, "", str(route.get("quota_group") or "")):
+                continue
+            state = self.probes.state_for(str(route["id"]))
+            current = state.text_state if state_tier == "text" else state.tool_state
+            if current == "unknown":
+                priority = 0 if unknown_first else 1
+            elif self.probes.due(str(route["id"]), state_tier, idle=True):
+                priority = 1
+            else:
+                continue
+            candidates.append((priority, strength_rank("backend_agentic", route), route))
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return [route for _, _, route in candidates]
+
+    def _probe_one(self, route: dict[str, Any], tier: str) -> dict[str, Any]:
+        """Probe one route, never raising: a broken route ends as a state."""
+        route_id = str(route.get("id") or "")
+        try:
+            result = self.probe_route(route_id, tier)
+        except Exception as exc:  # one broken route must not end the sweep
+            result = {"route_id": route_id, "tier": tier, "state": "transport_error", "error": str(exc)[:200]}
+        result["native_id"] = route.get("native_id")
+        result["provider"] = route.get("provider_id")
+        result["free"] = bool(route.get("free"))
+        return result
+
+    # ------------------------------------------------------- provider health
+    def provider_status_summary(self) -> dict[str, Any]:
+        """Per-provider route and probe health, accounts, and caveats.
+
+        Returns ``{providers: [...], count: N}``. Aggregates the catalog and the
+        latest probe state per route, adds each provider's registered accounts
+        (redacted, never a key value), and flags the vision caveat a hosted
+        provider carries. Every string is sanitized; nothing here can leak a
+        credential.
+        """
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for route in self.catalog.routes():
+            grouped.setdefault(str(route.get("provider_id") or ""), []).append(route)
+        summary: list[dict[str, Any]] = []
+        for provider in sorted(grouped):
+            routes = grouped[provider]
+            states = {name: 0 for name in PROVIDER_SUMMARY_STATES}
+            resets: list[float] = []
+            effective_states: list[str] = []
+            for route in routes:
+                state = self.probes.state_for(str(route["id"]))
+                if state.tool_state != "unknown":
+                    effective, reset = state.tool_state, state.tool_reset_at
+                else:
+                    effective, reset = state.text_state, state.text_reset_at
+                effective_states.append(effective)
+                if effective != "unknown":
+                    if effective in states:
+                        states[effective] += 1
+                    if effective in PROVIDER_THROTTLED_STATES and reset is not None:
+                        resets.append(reset)
+            probed_states = [state for state in effective_states if state != "unknown"]
+            probed = len(probed_states)
+            if probed == 0:
+                status = "unprobed"
+            elif all(state in {"quota_exhausted", "paid_only"} for state in probed_states):
+                status = "exhausted"
+            elif any(state in PROVIDER_PROBLEM_STATES for state in probed_states):
+                status = "degraded"
+            else:
+                status = "ok"
+            summary.append(
+                {
+                    "provider": provider,
+                    "label": PROVIDER_LABELS.get(provider, provider),
+                    "total_routes": len(routes),
+                    "free_routes": sum(1 for route in routes if route.get("free")),
+                    "paid_routes": sum(1 for route in routes if not route.get("free")),
+                    "states": states,
+                    "earliest_reset_at": epoch_to_iso(min(resets)) if resets else None,
+                    "status": status,
+                    "vision_caveat": provider_vision_caveat(provider),
+                    "accounts": self._provider_accounts(provider),
+                }
+            )
+        return {"providers": summary, "count": len(summary)}
+
+    def _provider_accounts(self, provider: str) -> list[dict[str, Any]]:
+        """Registered accounts with their latest quota snapshot, never a key."""
+        accounts: list[dict[str, Any]] = []
+        for account in self.registry.accounts(provider):
+            entry: dict[str, Any] = {
+                "label": account.get("label"),
+                "org": account.get("org") or "",
+                "active": bool(account.get("active")),
+            }
+            snapshots = self.registry.status_for_account(str(account["id"]), limit=1)
+            if snapshots:
+                snapshot = snapshots[0]
+                entry.update(
+                    {
+                        "source": snapshot.source,
+                        "observed_at": snapshot.observed_at,
+                        "remaining": snapshot.remaining(),
+                        "reset_at": snapshot.reset_at,
+                    }
+                )
+            accounts.append(entry)
+        return accounts
+
+    def review_backlog(self) -> dict[str, Any]:
+        """Awaiting-review job count and the age of the oldest one, in seconds."""
+        row = self.store.fetchone(
+            "SELECT COUNT(*) AS n, MIN(updated_at) AS oldest FROM jobs WHERE state='awaiting_review'"
+        )
+        count = int(row["n"]) if row else 0
+        oldest = (row or {}).get("oldest")
+        age_s = None
+        if oldest:
+            try:
+                started = _parse_iso(str(oldest))
+                age_s = max(0.0, (datetime.fromtimestamp(self.clock(), tz=UTC) - started).total_seconds())
+            except ValueError:
+                age_s = None
+        return {"awaiting_review_count": count, "oldest_unreviewed_age_s": age_s}
 
     def jobs(self, limit: int = 100) -> list[dict[str, Any]]:
         return self._enrich_jobs(
@@ -260,8 +550,38 @@ class CuratorAPI:
             return None
         return self._enrich_jobs([row])[0]
 
-    def job_events(self, job_id: str, after_sequence: int = 0) -> list[dict[str, Any]]:
-        return self.store.events(job_id, after_sequence)
+    def job_events(
+        self,
+        job_id: str,
+        after_sequence: int = 0,
+        *,
+        limit: int | None = None,
+        hide_heartbeats: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Persisted events for a job, oldest first.
+
+        ``limit`` caps how many are returned and ``hide_heartbeats`` drops the
+        routine ticks. Both default to off, so the CLI and existing callers see
+        exactly the events they always did.
+        """
+        if limit is None and not hide_heartbeats:
+            return self.store.events(job_id, after_sequence)
+        return self.store.event_window(
+            job_id, after_sequence, limit=limit, hide_heartbeats=hide_heartbeats
+        )["events"]
+
+    def job_event_window(
+        self,
+        job_id: str,
+        after_sequence: int = 0,
+        *,
+        limit: int | None = None,
+        hide_heartbeats: bool = False,
+    ) -> dict[str, Any]:
+        """Persisted events for a job plus paging and noise metadata."""
+        return self.store.event_window(
+            job_id, after_sequence, limit=limit, hide_heartbeats=hide_heartbeats
+        )
 
     def _enrich_jobs(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Add per-job summaries with a few set-based queries, not per-field loops.

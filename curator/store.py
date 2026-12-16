@@ -32,6 +32,30 @@ JOB_METADATA_RETENTION_DAYS = 180
 # diagnostic tails.
 VERBOSE_EVENT_TYPES = frozenset({"HEARTBEAT", "STALL_CHECK", "STALLED"})
 
+# Routine ticks a viewer may hide. A heartbeat is always noise; a STALL_CHECK is
+# noise only when it explicitly reports the session healthy, so a check that
+# flags a stall, a fall-through, or any other signal is a real transition.
+NOISE_EVENT_TYPES = frozenset({"HEARTBEAT", "STALL_CHECK"})
+
+
+def is_noise_event(row: dict[str, Any]) -> bool:
+    """True when an event is a routine tick that carries no real transition.
+
+    Only a heartbeat or an explicitly healthy stall check is noise. A stall, a
+    fall-through, an attempt, a fix-up, a review, or an error is never hidden,
+    so filtering noise can never erase the signal a reviewer needs.
+    """
+    event_type = str(row.get("type") or "")
+    if event_type == "HEARTBEAT":
+        return True
+    if event_type == "STALL_CHECK":
+        payload = row.get("payload") or {}
+        if payload.get("ok") is True or payload.get("stalled") is False:
+            return True
+        evidence = payload.get("evidence") or {}
+        return str(evidence.get("status") or "").lower() == "ok"
+    return False
+
 
 def utc_now_iso() -> str:
     """UTC ISO 8601 timestamp for every persisted timestamp."""
@@ -475,6 +499,45 @@ class Store:
         for row in rows:
             row["payload"] = json.loads(row.pop("payload_json") or "{}")
         return rows
+
+    def event_window(
+        self,
+        job_id: str,
+        after_sequence: int = 0,
+        *,
+        limit: int | None = None,
+        hide_heartbeats: bool = False,
+    ) -> dict[str, Any]:
+        """A window of a job's events with noise filtering and page metadata.
+
+        Returns ``{events, count, next_after, total_events, omitted_heartbeats}``.
+        ``hide_heartbeats`` drops routine ticks (see :func:`is_noise_event`) while
+        every real transition stays. ``next_after`` is the ``after`` value for the
+        next request: the last returned sequence when a ``limit`` truncated the
+        window, otherwise the newest sequence in the window so an incremental
+        poll never re-reads events it has already seen.
+        """
+        rows = self.events(job_id, after_sequence)
+        total_events = len(rows)
+        if hide_heartbeats:
+            kept = [row for row in rows if not is_noise_event(row)]
+            omitted = len(rows) - len(kept)
+        else:
+            kept = rows
+            omitted = 0
+        truncated = limit is not None and len(kept) > limit
+        events = kept[:limit] if truncated else kept
+        if truncated:
+            next_after = events[-1]["sequence"] if events else after_sequence
+        else:
+            next_after = rows[-1]["sequence"] if rows else after_sequence
+        return {
+            "events": events,
+            "count": len(events),
+            "next_after": next_after,
+            "total_events": total_events,
+            "omitted_heartbeats": omitted,
+        }
 
     # --------------------------------------------------------------- jobs
     def job(self, job_id: str) -> dict[str, Any] | None:

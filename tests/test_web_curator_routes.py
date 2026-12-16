@@ -120,3 +120,78 @@ def test_job_cancel_and_review_are_relayed_with_their_body(client, monkeypatch):
     assert res.status_code == 200
     assert post.call_args.args[0] == "http://curator.test:11436/api/jobs/job_42/review"
     assert post.call_args.kwargs["json"] == {"verdict": "keep"}
+
+
+def test_provider_status_is_relayed(client, monkeypatch):
+    monkeypatch.setattr(web_app, "CURATOR_URL", "http://curator.test:11436")
+    monkeypatch.setattr(web_app, "CURATOR_TOKEN", "")
+    with patch("web.app.httpx.get", return_value=_Resp(body={"count": 1, "providers": []})) as get:
+        res = client.get("/api/curator/provider-status")
+    assert res.status_code == 200
+    assert res.get_json() == {"count": 1, "providers": []}
+    assert get.call_args.args[0] == "http://curator.test:11436/api/provider-status"
+
+
+def test_probes_run_is_relayed_with_its_body(client, monkeypatch):
+    monkeypatch.setattr(web_app, "CURATOR_URL", "http://curator.test:11436")
+    monkeypatch.setattr(web_app, "CURATOR_TOKEN", "")
+    with patch("web.app.httpx.post", return_value=_Resp(body={"probed": 2})) as post:
+        res = client.post("/api/curator/probes/run", json={"limit": 5})
+    assert res.status_code == 200
+    assert res.get_json() == {"probed": 2}
+    assert post.call_args.args[0] == "http://curator.test:11436/api/probes/run"
+    assert post.call_args.kwargs["json"] == {"limit": 5}
+
+
+def test_route_probe_is_relayed_with_a_safe_id(client, monkeypatch):
+    monkeypatch.setattr(web_app, "CURATOR_URL", "http://curator.test:11436")
+    monkeypatch.setattr(web_app, "CURATOR_TOKEN", "")
+    with patch("web.app.httpx.post", return_value=_Resp(body={"route_id": "route_abc"})) as post:
+        res = client.post("/api/curator/routes/route_abc/probe", json={"tier": "text"})
+    assert res.status_code == 200
+    assert post.call_args.args[0] == "http://curator.test:11436/api/routes/route_abc/probe"
+    assert post.call_args.kwargs["json"] == {"tier": "text"}
+
+
+def test_route_probe_refuses_unsafe_ids_and_wrong_methods(client):
+    with patch("web.app.httpx.post") as post, patch("web.app.httpx.get") as get:
+        for path in (
+            "/api/curator/routes/a.b/probe",
+            "/api/curator/routes/route_abc/extra/probe",
+            "/api/curator/routes/route_abc%2fdelete/probe",
+        ):
+            assert client.post(path).status_code == 404, path
+        # A route probe is a POST only; a GET is not an allowlisted path.
+        assert client.get("/api/curator/routes/route_abc/probe").status_code == 404
+    post.assert_not_called()
+    get.assert_not_called()
+
+
+def test_events_forward_hide_heartbeats_and_drop_garbage(client, monkeypatch):
+    monkeypatch.setattr(web_app, "CURATOR_URL", "http://curator.test:11436")
+    with patch("web.app.httpx.get", return_value=_Resp()) as get:
+        client.get("/api/curator/jobs/job_1/events?after=5&hide_heartbeats=true")
+        assert get.call_args.kwargs["params"] == {"after": "5", "hide_heartbeats": "true"}
+        client.get("/api/curator/jobs/job_1/events?hide_heartbeats=maybe")
+        assert get.call_args.kwargs["params"] is None
+
+
+def test_probe_and_refresh_endpoints_get_their_longer_timeout(client, monkeypatch):
+    monkeypatch.setattr(web_app, "CURATOR_URL", "http://curator.test:11436")
+    with patch("web.app.httpx.post", return_value=_Resp()) as post:
+        client.post("/api/curator/probes/run", json={})
+        assert post.call_args.kwargs["timeout"] == 60.0
+        client.post("/api/curator/routes/route_abc/probe", json={})
+        assert post.call_args.kwargs["timeout"] == 60.0
+        client.post("/api/curator/catalog/refresh", json={})
+        assert post.call_args.kwargs["timeout"] == 120.0
+    with patch("web.app.httpx.get", return_value=_Resp()) as get:
+        client.get("/api/curator/provider-status")
+        assert get.call_args.kwargs["timeout"] == 15.0
+
+
+def test_a_curator_timeout_is_a_clean_504(client):
+    with patch("web.app.httpx.get", side_effect=httpx.ReadTimeout("slow")):
+        res = client.get("/api/curator/jobs")
+    assert res.status_code == 504
+    assert res.get_json()["error"] == "curator service timed out"

@@ -71,14 +71,18 @@ The curator runs as the `alpaca-curator` compose service (`Dockerfile.curator`, 
 
 | Method and path | Purpose |
 |---|---|
-| `GET /health` | Liveness, version, whether a token is required, store path. |
+| `GET /health` | Liveness, version, whether a token is required, store path, and the review backlog (`awaiting_review_count`, `oldest_unreviewed_age_s`). |
 | `GET /api/routes` | The persisted catalog. |
 | `GET /api/route-health` | Sanitized text and tool-call probe state per route, with reset time. |
+| `GET /api/provider-status` | Per-provider route and probe health, registered accounts (redacted, never a key value), and vision caveats. |
 | `POST /api/catalog/refresh` | Rediscover OpenCode, online-provider, and local routes. |
-| `POST /api/curate` | A ranked selection for a `Constraints` body; unknown fields are rejected. Never launches a harness or spends. |
+| `POST /api/curate` | A ranked selection for a `Constraints` body; unknown fields are rejected. An optional `lane` is echoed back, never ranked on. Never launches a harness or spends. |
+| `POST /api/routes/{route_id}/probe` | Probe one route now. Optional body `{"tier": "text"|"tool_call"|"both"}` (default `tool_call`); 404 for an unknown route, 503 when no probe runner or harness is configured. Returns the refreshed, redacted health row. |
+| `POST /api/probes/run` | Probe a bounded batch of routes now (unprobed and stale free routes first, at most 3 at a time, `limit` clamped 1..25). Returns `{probed, results, skipped}`. |
 | `POST /api/jobs` | Run a brief on free models in the background (202); see below. |
 | `GET /api/jobs`, `GET /api/jobs/{id}` | Jobs and one job. |
-| `GET /api/jobs/{id}/events?after=<sequence>` | Persisted job events, including `THROTTLE_ROTATE`. |
+| `POST /api/jobs/{id}/review` | Record a review verdict (`decision`, `note`); rounds and the `REVIEWED` event accumulate. |
+| `GET /api/jobs/{id}/events?after=<sequence>&limit=<n>&hide_heartbeats=<bool>` | Persisted job events, including `THROTTLE_ROTATE`. `hide_heartbeats` drops routine heartbeat and healthy stall-check ticks; the reply carries `next_after`, `total_events`, and `omitted_heartbeats`. |
 
 `POST /api/jobs` is the HTTP form of `python -m curator run`: OpenCode runs the brief with `--auto` in the given worktree, on free models only, and the supervisor rotates to another provider when one throttles, continuing the same session. The body takes `worktree` and exactly one of `brief` (the brief text, saved under `data/curator/briefs/`) or `brief_path` (a file inside the worktree), plus the optional `kind`, `lane`, `priority`, `privacy` (`private` means local models only; `dev` allows free hosted ones), `model`, `min_context`, `needs_vision`, `small_fix`, `owner_scope`, and `requested_by`. `free_only`, `allow_paid`, and `max_cost_microusd` are refused: a paid run stays a deliberate CLI call. A job's worktree must sit under one of the `CURATOR_WORKTREE_ROOTS` directories (`os.pathsep`-separated); with none set the endpoint answers 403. In the container the default root is `/app/data/curator/worktrees` (the host's `data/curator/worktrees`); mount another directory and add it to the variable to run jobs elsewhere. Jobs run one at a time in submission order (`jobs_ahead` in the reply). `alpaca-web` does not relay job submission, because its LAN clients need no login and a job runs an agent with `--auto`; call the service on the host loopback:
 
@@ -161,6 +165,7 @@ Quota and concurrency are tracked by account group, not just model ID. Initial l
 - OrcaRouter `capacity limited, retry shortly` is capacity, not model incompetence, and is the usual free state. Its current wording is `Free model capacity is limited right now. Retry shortly`; a model outside the key's scope answers `This API key does not have access to model ...`, which is `unavailable`, not a throttle.
 - An OpenCode Zen `Free usage limit reached` is spent for every `opencode/*-free` route at once, so after it the job skips the other OpenCode free routes and rotates to another provider.
 - NVIDIA NIM models share one account group. Start at two concurrent jobs, lower immediately on HTTP 429, and increase only after sustained successful lower-concurrency observations. Slow four to five minute steps are a health signal, not a success score. A content-safety filter rejects some inputs, including benign research subjects.
+- Graphics and image attachments are unreliable on the hosted NVIDIA NIM and OrcaRouter providers: an attachment can be dropped or rejected by the provider. This is a provider-level caveat, so it is recorded once per provider and never as a model strength. The curator still offers those vision routes, but ranks them behind clean vision routes of the same tier, so they are the fallback rather than the first choice. This is about the hosted cloud providers only; a local GPU vision model is never penalized, and a local vision route stays first when it is the clean route.
 - Google quota is per model per day unless the response identifies an account-wide scope; some tiers allow 20 requests per day, and a relative message such as `retry in 9h51m` or `retry in 13h` becomes an exact UTC reset timestamp.
 - A Cohere trial key allows 1000 calls per month in total, not per day.
 - Cloudflare plan restrictions, Hugging Face or Mistral credit requirements, and Groq large-request rejection are distinct states. None may silently become paid spend.
@@ -190,6 +195,7 @@ Registry rules:
 - Comparing or importing a credential from another system is hash-only. Test the key against that provider's own auth check with the correct User-Agent, update only where the new key works, keep a working old key when the new one is not better, back up the environment file first, and restart the depending service only when idle. This is how an expired Alpaca OpenCode Zen key (401 `api_key_expired`) was diagnosed after a misleading Cloudflare 403 was cleared by sending a descriptive User-Agent.
 - A key is only ever sent to its own provider. The registry never joins a credential to another adapter's base URL.
 - Before a route is marked usable for agent work, the registry requires a successful tool-call probe. Text-only success is recorded as chat eligibility, not job eligibility.
+- A provider-level caveat is recorded once per provider, not per route and not per model. It describes how a hosted provider handles a request class, such as graphics and image attachments, never how strong a model is, so it never changes a capability score. The routing policy applies the caveat; the registry only records it. A local provider has no such caveat.
 
 ### 3.5 Provider leases
 

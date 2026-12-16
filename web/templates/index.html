@@ -1521,6 +1521,30 @@
                          #view-curator .curator-details-body { padding:0 1rem 0.85rem 1rem; }
                          #view-curator .curator-card-inner { margin-bottom:0.75rem; }
                          #view-curator .curator-card-inner:last-child { margin-bottom:0; }
+                         #view-curator .curator-review-badge { display:inline-block; padding:0.15rem 0.6rem; border-radius:10px; font-size:0.72rem; border:1px solid transparent; cursor:default; white-space:nowrap; }
+                         #view-curator .curator-review-amber { background:rgba(251,191,36,0.15); color:#fbbf24; border-color:rgba(251,191,36,0.4); }
+                         #view-curator .curator-review-red { background:rgba(248,113,113,0.15); color:#f87171; border-color:rgba(248,113,113,0.4); }
+                         #view-curator .curator-heartbeat-toggle { display:inline-flex; align-items:center; gap:0.3rem; font-size:0.75rem; cursor:pointer; white-space:nowrap; }
+                         #view-curator .curator-heartbeat-toggle input { cursor:pointer; }
+                         #view-curator .curator-review-note-input { width:100%; box-sizing:border-box; background:#0f172a; border:1px solid rgba(148,163,184,0.3); color:#e2e8f0; border-radius:6px; padding:0.4rem 0.6rem; font-size:0.78rem; margin-bottom:0.4rem; }
+                         #view-curator .curator-review-actions { display:flex; flex-wrap:wrap; gap:0.4rem; }
+                         #view-curator .curator-review-actions .btn { width:auto; padding:0.35rem 0.8rem; font-size:0.75rem; min-height:38px; }
+                         #view-curator .curator-provider-item { padding:0.5rem 0; border-bottom:1px solid rgba(148,163,184,0.12); }
+                         #view-curator .curator-provider-item:last-child { border-bottom:none; }
+                         #view-curator .curator-provider-line1 { display:flex; flex-wrap:wrap; gap:0.35rem 0.6rem; align-items:center; }
+                         #view-curator .curator-provider-line2 { display:flex; flex-wrap:wrap; gap:0.35rem; margin-top:0.3rem; }
+                         #view-curator .curator-provider-caveat { margin-top:0.3rem; }
+                         #view-curator .curator-preview-form { display:flex; flex-wrap:wrap; gap:0.6rem 0.9rem; align-items:flex-end; margin-bottom:0.6rem; }
+                         #view-curator .curator-preview-field { display:flex; flex-direction:column; gap:0.2rem; font-size:0.72rem; color:#94a3b8; }
+                         #view-curator .curator-preview-field select { background:#0f172a; border:1px solid rgba(148,163,184,0.3); color:#e2e8f0; border-radius:6px; padding:0.35rem 0.5rem; font-size:0.75rem; min-height:38px; }
+                         #view-curator .curator-preview-check { display:inline-flex; align-items:center; gap:0.3rem; font-size:0.75rem; color:#cbd5e1; cursor:pointer; }
+                         #view-curator .curator-preview-results { margin-top:0.5rem; }
+                         #view-curator .curator-preview-item { padding:0.5rem 0; border-bottom:1px solid rgba(148,163,184,0.12); }
+                         #view-curator .curator-preview-item:last-child { border-bottom:none; }
+                         #view-curator .curator-preview-line1 { display:flex; flex-wrap:wrap; gap:0.35rem 0.6rem; align-items:center; }
+                         #view-curator .curator-preview-rank { color:#7dd3fc; font-family:monospace; font-size:0.75rem; }
+                         #view-curator .curator-probe-btn { min-height:38px; padding:0.3rem 0.7rem; font-size:0.72rem; width:auto; }
+                         #view-curator .curator-events-meta { margin-top:0.2rem; }
                          @media (max-width: 640px) {
                              #view-curator .curator-actions { width:100%; }
                              #view-curator .curator-actions .btn { flex:1 1 0; }
@@ -1535,7 +1559,10 @@
                          <div class="curator-title">🧭 Model Curator</div>
                          <div class="curator-actions">
                              <span id="curator-status-wrap" class="curator-muted"><span id="curator-live" class="curator-live-dot" title="Live"></span><span id="curator-status"></span></span>
+                             <span id="curator-review-badge" class="curator-review-badge d-none" title=""></span>
+                             <label class="curator-heartbeat-toggle curator-muted"><input type="checkbox" id="curator-show-heartbeats"> Show heartbeats</label>
                              <button id="curator-reload" type="button" class="btn btn-secondary">Reload</button>
+                             <button id="curator-probe-routes" type="button" class="btn btn-secondary">Probe free routes</button>
                              <button id="curator-refresh-catalog" type="button" class="btn btn-primary">Refresh catalog</button>
                          </div>
                      </div>

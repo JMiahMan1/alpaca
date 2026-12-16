@@ -54,6 +54,8 @@ assert.equal(c.isActive('requested'), true);
 assert.equal(c.isActive('queued'), true);
 assert.equal(c.isActive('running'), true);
 assert.equal(c.isActive('cancelling'), true);
+assert.equal(c.isActive('paused_checking'), true);
+assert.equal(c.isActive('starting'), true);
 assert.equal(c.isActive('failed'), false);
 assert.equal(c.isActive('cancelled'), false);
 assert.equal(c.isActive('awaiting_review'), false);
@@ -181,3 +183,123 @@ def test_curator_view_markup_has_required_ids():
     block = html[start:end]
     for token in ["curator-root", "curator-reload", "curator-refresh-catalog", "curator-status"]:
         assert token in block, token
+
+
+def test_curator_view_markup_has_phase2_controls():
+    html = INDEX_HTML.read_text()
+    start = html.index('id="view-curator"')
+    end = html.index('id="view-image-studio"', start)
+    block = html[start:end]
+    for token in ["curator-probe-routes", "curator-review-badge", "curator-show-heartbeats"]:
+        assert token in block, token
+
+
+def test_success_rate():
+    run_node(
+        """
+assert.equal(c.successRate(4, 3), 75);
+assert.equal(c.successRate(2, 1), 50);
+assert.equal(c.successRate(3, 3), 100);
+assert.equal(c.successRate(0, 0), null);
+assert.equal(c.successRate(null, null), null);
+"""
+    )
+
+
+def test_model_table_rows_add_success_rate_and_fallthroughs():
+    run_node(
+        """
+const track = {models: [
+  {model: 'glm', jobs: 4, finished: 3, fallthroughs: 2, points: 1.5, expected_minutes_per_finished_job: 10},
+  {model: 'iceman', jobs: 2, finished: 2, fallthroughs: 0, points: 3.0, expected_minutes_per_finished_job: 5},
+]};
+const jobs = [{model: 'nvidia/glm-free', review: {decision: 'accepted'}}];
+const rows = c.modelTableRows(track, jobs);
+assert.equal(rows.length, 2);
+assert.deepEqual(rows[0], {model: 'iceman', jobs: 2, finished: 2, success_rate: 100, fallthroughs: 0,
+  expected_minutes_per_finished_job: 5, accepted: 0, with_fixes: 0, rejected: 0, points: 3.0});
+assert.deepEqual(rows[1], {model: 'glm', jobs: 4, finished: 3, success_rate: 75, fallthroughs: 2,
+  expected_minutes_per_finished_job: 10, accepted: 1, with_fixes: 0, rejected: 0, points: 1.5});
+"""
+    )
+
+
+def test_review_badge_levels():
+    run_node(
+        """
+assert.deepEqual(c.reviewBadge(null), {count: 0, age_s: null, level: 'none'});
+assert.deepEqual(c.reviewBadge({awaiting_review_count: 0}), {count: 0, age_s: null, level: 'none'});
+assert.deepEqual(c.reviewBadge({awaiting_review_count: 2, oldest_unreviewed_age_s: 3600}),
+  {count: 2, age_s: 3600, level: 'amber'});
+assert.deepEqual(c.reviewBadge({awaiting_review_count: 1, oldest_unreviewed_age_s: 90000}),
+  {count: 1, age_s: 90000, level: 'red'});
+assert.deepEqual(c.reviewBadge({awaiting_review_count: 3}), {count: 3, age_s: null, level: 'amber'});
+"""
+    )
+
+
+def test_provider_rows():
+    run_node(
+        """
+const status = {providers: [
+  {provider: 'opencode', label: 'OpenCode', status: 'ok', total_routes: 3, free_routes: 3,
+   states: {ok: 3, rate_limited: 0}, earliest_reset_at: null, vision_caveat: null},
+  {provider: 'nvidia', label: 'NVIDIA NIM', status: 'degraded', total_routes: 2, free_routes: 2,
+   states: {ok: 1, rate_limited: 1}, earliest_reset_at: '2026-12-15T00:00:00',
+   vision_caveat: 'attachments unreliable'},
+]};
+const rows = c.providerRows(status);
+assert.equal(rows.length, 2);
+assert.equal(rows[0].provider, 'opencode');
+assert.equal(rows[0].ok, 3);
+assert.equal(rows[0].problems.length, 0);
+assert.equal(rows[1].provider, 'nvidia');
+assert.equal(rows[1].ok, 1);
+assert.equal(rows[1].problems.length, 1);
+assert.equal(rows[1].problems[0].state, 'rate_limited');
+assert.equal(rows[1].problems[0].count, 1);
+assert.equal(rows[1].vision_caveat, 'attachments unreliable');
+assert.deepEqual(c.providerRows(null), []);
+"""
+    )
+
+
+def test_curate_body():
+    run_node(
+        """
+assert.deepEqual(
+  c.curateBody({kind: 'backend_agentic', privacy: 'private', needs_vision: true, small_fix: false, lane: 3}),
+  {needs_vision: true, small_fix: false, kind: 'backend_agentic', privacy: 'private', lane: 3});
+assert.deepEqual(c.curateBody({}), {needs_vision: false, small_fix: false});
+assert.deepEqual(c.curateBody({kind: '', privacy: '', lane: ''}), {needs_vision: false, small_fix: false});
+assert.deepEqual(c.curateBody({lane: '4'}), {needs_vision: false, small_fix: false, lane: 4});
+"""
+    )
+
+
+def test_events_path():
+    run_node(
+        """
+assert.equal(c.eventsPath('job_1', 5, true), 'jobs/job_1/events?after=5&hide_heartbeats=true');
+assert.equal(c.eventsPath('job_1', 5, false), 'jobs/job_1/events?after=5');
+assert.equal(c.eventsPath('job_1', null, true), 'jobs/job_1/events?hide_heartbeats=true');
+assert.equal(c.eventsPath('job_1', null, false), 'jobs/job_1/events');
+assert.equal(c.eventsPath('job/1', null, false), 'jobs/job%2F1/events');
+"""
+    )
+
+
+def test_reset_countdown():
+    run_node(
+        """
+const nowMs = Date.UTC(2026, 0, 1, 12, 0, 0);
+const nowSec = nowMs / 1000;
+assert.equal(c.resetCountdown(nowSec + 600, nowMs), 'resets in 10m');
+assert.equal(c.resetCountdown(nowSec - 3600, nowMs), 'reset due');
+assert.equal(c.resetCountdown(nowSec + 7200, nowMs), 'resets in 2h');
+assert.equal(c.resetCountdown('2026-01-01T12:10:00Z', nowMs), 'resets in 10m');
+assert.equal(c.resetCountdown(null, nowMs), '');
+assert.equal(c.resetCountdown('', nowMs), '');
+assert.equal(c.resetCountdown('not-a-date', nowMs), '');
+"""
+    )

@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from curator.api import CuratorAPI
 from curator.server import create_app
-from curator.store import Store
+from curator.store import Store, utc_now_iso
 from tests.curator_fakes import FakeHarness, local_route_row, seed_probe_ok, seed_route
 
 LOCAL = "qwen3-30b--q4_k_m"
@@ -432,3 +432,227 @@ def test_run_seconds_of_a_running_job_uses_the_injected_clock(store):
     assert job is not None
     # The wall clock would have reported the real elapsed seconds, not 150.
     assert job["run_seconds"] == 150
+
+
+# --- Phase 2: provider health, on-demand probing, event windowing -------------
+
+def test_health_reports_the_review_backlog(client, store, api, tmp_path):
+    body = client.get("/health").json()
+    assert body["awaiting_review_count"] == 0
+    assert body["oldest_unreviewed_age_s"] is None
+
+    brief = tmp_path / "brief.md"
+    brief.write_text("fix it\n", encoding="utf-8")
+    job_id = api.supervisor.create_job(worktree=str(tmp_path), brief_path=str(brief))
+    store.execute(
+        "UPDATE jobs SET state='awaiting_review', updated_at=? WHERE id=?", (utc_now_iso(), job_id)
+    )
+    body = client.get("/health").json()
+    assert body["awaiting_review_count"] == 1
+    assert body["oldest_unreviewed_age_s"] is not None
+
+
+def test_provider_status_summarizes_routes_states_and_caveats(client, store):
+    seed_route(store, "r_oc", provider_id="opencode", native_id="opencode/flint-40b-free",
+               free=1, vision=0, context_tokens=131072)
+    seed_probe_ok(store, "r_oc")
+    seed_route(store, "r_nv", provider_id="nvidia", native_id="nvidia/z-ai/glm-5.3-flash",
+               free=1, vision=1, context_tokens=128000)
+    body = client.get("/api/provider-status").json()
+    assert body["count"] == 2
+    by_provider = {row["provider"]: row for row in body["providers"]}
+
+    opencode = by_provider["opencode"]
+    assert opencode["label"] == "OpenCode"
+    assert opencode["total_routes"] == 1
+    assert opencode["free_routes"] == 1
+    assert opencode["paid_routes"] == 0
+    assert opencode["states"]["ok"] == 1
+    assert opencode["status"] == "ok"
+    assert opencode["vision_caveat"] is None
+    assert opencode["earliest_reset_at"] is None
+    assert opencode["accounts"] == []
+
+    nvidia = by_provider["nvidia"]
+    assert nvidia["label"] == "NVIDIA NIM"
+    assert nvidia["status"] == "unprobed"
+    assert nvidia["vision_caveat"] is not None
+    assert "attachment" in nvidia["vision_caveat"]
+
+
+def test_provider_status_marks_degraded_and_exhausted(client, store):
+    from curator.probes import PROBE_VERSION
+    from curator.store import new_id
+
+    def probe(route_id: str, state: str, reset_at: str | None = None) -> None:
+        store.execute(
+            "INSERT INTO probes (id, route_id, tier, started_at, latency_ms, state, error_code,"
+            " sanitized_error, reset_at, request_class, probe_version)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (new_id("probe"), route_id, "tool_call", utc_now_iso(), 5, state, None, None,
+             reset_at, "one_line_text", PROBE_VERSION),
+        )
+
+    seed_route(store, "slow", provider_id="groq", native_id="groq/llama-x", free=1)
+    probe("slow", "rate_limited", reset_at=utc_now_iso())
+    seed_route(store, "spent_a", provider_id="cohere", native_id="cohere/x", free=1)
+    seed_route(store, "spent_b", provider_id="cohere", native_id="cohere/y", free=1)
+    probe("spent_a", "quota_exhausted")
+    probe("spent_b", "paid_only")
+
+    by_provider = {row["provider"]: row for row in client.get("/api/provider-status").json()["providers"]}
+    groq = by_provider["groq"]
+    assert groq["status"] == "degraded"
+    assert groq["states"]["rate_limited"] == 1
+    assert groq["earliest_reset_at"] is not None
+    cohere = by_provider["cohere"]
+    assert cohere["status"] == "exhausted"
+    assert cohere["states"]["quota_exhausted"] == 1
+    assert cohere["states"]["paid_only"] == 1
+
+
+def test_provider_status_lists_redacted_accounts(client, store, api):
+    import json
+
+    api.registry.ensure_provider("openrouter")
+    api.registry.register_account("openrouter", label="primary", secret="sk-live-should-not-appear")
+    seed_route(store, "r_or", provider_id="openrouter", native_id="openrouter/flint:free", free=1)
+    body = client.get("/api/provider-status").json()
+    row = next(item for item in body["providers"] if item["provider"] == "openrouter")
+    assert len(row["accounts"]) == 1
+    account = row["accounts"][0]
+    assert account["label"] == "primary"
+    assert account["active"] is True
+    # The secret and its hash never reach the response, only the redacted status.
+    assert "sk-live-should-not-appear" not in json.dumps(body)
+    assert "credential_hash" not in json.dumps(body)
+
+
+def probe_client(store, tmp_path, monkeypatch):
+    """An API whose probes run through the fake harness, never the CLI."""
+    from curator.api import default_probe_executor
+
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    harness = FakeHarness(worktree=str(tmp_path))
+    api = CuratorAPI(store, harness=harness, probe_executor=default_probe_executor(harness))
+    return TestClient(create_app(api)), harness
+
+
+def test_route_probe_returns_the_refreshed_health_row(store, tmp_path, monkeypatch):
+    client, harness = probe_client(store, tmp_path, monkeypatch)
+    seed_route(store, "r1", provider_id="opencode", native_id="opencode/flint-40b-free", free=1)
+    resp = client.post("/api/routes/r1/probe")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["route_id"] == "r1"
+    assert body["native_id"] == "opencode/flint-40b-free"
+    assert body["probe"]["tier"] == "tool_call"
+    assert harness.probes, "the probe ran through the harness"
+
+    text = client.post("/api/routes/r1/probe", json={"tier": "text"})
+    assert text.status_code == 200
+    assert text.json()["probe"]["state"] == "ok"
+    assert text.json()["text_state"] == "ok"
+
+    both = client.post("/api/routes/r1/probe", json={"tier": "both"})
+    assert both.status_code == 200
+    assert both.json()["probe"]["tier"] == "both"
+
+    assert client.post("/api/routes/nope/probe").status_code == 404
+    assert client.post("/api/routes/r1/probe", json={"tier": "nope"}).status_code == 422
+
+
+def test_route_probe_is_503_without_a_probe_runner(store, tmp_path, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    monkeypatch.setattr("curator.api.shutil.which", lambda _name: None)
+    seed_route(store, "r1", provider_id="opencode", native_id="opencode/flint-40b-free", free=1)
+    bare = CuratorAPI(store, harness=None)
+    client = TestClient(create_app(bare))
+    assert client.post("/api/routes/r1/probe").status_code == 503
+    assert client.post("/api/probes/run").status_code == 503
+
+
+def test_probes_run_probes_a_bounded_batch(store, tmp_path, monkeypatch):
+    client, harness = probe_client(store, tmp_path, monkeypatch)
+    seed_route(store, "r1", provider_id="opencode", native_id="opencode/flint-40b-free", free=1)
+    seed_route(store, "r2", provider_id="opencode", native_id="opencode/iceman-free", free=1)
+    resp = client.post("/api/probes/run", json={"limit": 10})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["probed"] == 2
+    assert len(body["results"]) == 2
+    assert body["skipped"] == 0
+    assert len(harness.probes) == 2
+    assert client.post("/api/probes/run", json={"tier": "nope"}).status_code == 422
+    assert client.post("/api/probes/run", json={"limit": "x"}).status_code == 422
+
+
+def test_run_probe_sweep_refuses_an_overlap(api, store):
+    seed_route(store, "r1", provider_id="opencode", native_id="opencode/flint-40b-free", free=1)
+    assert api._probe_sweep_lock.acquire(blocking=False)
+    try:
+        busy = api.run_probe_sweep(limit=5)
+        assert busy["busy"] is True
+        assert busy["probed"] == 0
+    finally:
+        api._probe_sweep_lock.release()
+    result = api.run_probe_sweep(limit=5)
+    assert result.get("busy") is not True
+    assert result["probed"] == 1
+
+
+def test_events_support_limit_hide_heartbeats_and_incremental_cursor(client, api, tmp_path):
+    brief = tmp_path / "brief.md"
+    brief.write_text("fix it\n", encoding="utf-8")
+    job_id = api.supervisor.create_job(worktree=str(tmp_path), brief_path=str(brief))
+    api.store.append_event(job_id, "JOB_STARTED", {"a": 1})
+    api.store.append_event(job_id, "HEARTBEAT", {"at": "one"})
+    api.store.append_event(job_id, "THROTTLE_ROTATE", {"native_id": "a"})
+    api.store.append_event(job_id, "HEARTBEAT", {"at": "two"})
+
+    full = client.get(f"/api/jobs/{job_id}/events").json()
+    assert [event["type"] for event in full["events"]] == [
+        "JOB_STARTED", "HEARTBEAT", "THROTTLE_ROTATE", "HEARTBEAT",
+    ]
+    assert full["total_events"] == 4
+    assert full["omitted_heartbeats"] == 0
+    assert full["next_after"] == 4
+
+    hidden = client.get(f"/api/jobs/{job_id}/events", params={"hide_heartbeats": "true"}).json()
+    assert [event["type"] for event in hidden["events"]] == ["JOB_STARTED", "THROTTLE_ROTATE"]
+    assert hidden["omitted_heartbeats"] == 2
+
+    limited = client.get(f"/api/jobs/{job_id}/events", params={"limit": 2}).json()
+    assert [event["type"] for event in limited["events"]] == ["JOB_STARTED", "HEARTBEAT"]
+    assert limited["next_after"] == limited["events"][-1]["sequence"]
+
+    later = client.get(f"/api/jobs/{job_id}/events", params={"after": 2}).json()
+    assert [event["type"] for event in later["events"]] == ["THROTTLE_ROTATE", "HEARTBEAT"]
+
+
+def test_curate_echoes_lane_and_enriches_ranked_candidates(client, store):
+    seed_local_route(store)
+    resp = client.post("/api/curate", json={"kind": "backend_agentic", "privacy": "private", "lane": 5})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["lane"] == 5
+    ranked = body["ranked"]
+    assert [item["native_id"] for item in ranked] == [LOCAL]
+    assert ranked[0]["context_tokens"] == 131072
+    assert ranked[0]["vision"] is False
+    assert ranked[0]["vision_caveat"] is None
+    assert client.post("/api/curate", json={"lane": "fast"}).status_code == 422
+
+
+def test_is_noise_event_filters_only_routine_ticks():
+    from curator.store import is_noise_event
+
+    assert is_noise_event({"type": "HEARTBEAT", "payload": {}}) is True
+    assert is_noise_event({"type": "STALL_CHECK", "payload": {"ok": True}}) is True
+    assert is_noise_event({"type": "STALL_CHECK", "payload": {"stalled": False}}) is True
+    assert is_noise_event({"type": "STALL_CHECK", "payload": {"evidence": {"status": "ok"}}}) is True
+    assert is_noise_event({"type": "STALL_CHECK", "payload": {"evidence": {"status": "stalled"}}}) is False
+    assert is_noise_event({"type": "STALL_CHECK", "payload": {}}) is False
+    assert is_noise_event({"type": "STALLED", "payload": {}}) is False
+    assert is_noise_event({"type": "THROTTLE_ROTATE", "payload": {}}) is False
+    assert is_noise_event({"type": "DONE", "payload": {}}) is False

@@ -11,16 +11,19 @@ docker-compose.yml) and reached by name on the compose network. When
 
 Endpoints::
 
-    GET  /health                      liveness, version, store path
+    GET  /health                      liveness, version, store path, review backlog
     GET  /api/routes                  persisted catalog
     GET  /api/route-health            sanitized probe state per route
+    GET  /api/provider-status         per-provider route/probe health and accounts
     POST /api/catalog/refresh         rediscover OpenCode, online and local routes
     POST /api/curate                  ranked selection for a set of constraints
+    POST /api/routes/{route_id}/probe probe one route now (?tier text|tool_call|both)
+    POST /api/probes/run              probe a bounded batch of routes now
     GET  /api/track-record            each model's record on our own jobs
     POST /api/jobs                    run a brief on free models (202, background)
     GET  /api/jobs                    jobs, newest first, ?limit=<1..500>
     GET  /api/jobs/{job_id}           one job
-    GET  /api/jobs/{job_id}/events    persisted events, ?after=<sequence>
+    GET  /api/jobs/{job_id}/events    persisted events, ?after=&limit=&hide_heartbeats=
     POST /api/jobs/{job_id}/review   record a review verdict (round, decision)
 
 Curating never spends money and never launches a harness: it only ranks.
@@ -53,9 +56,16 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import __version__
-from .api import CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
+from .api import (
+    PROBE_TIERS,
+    CuratorAPI,
+    RunRequest,
+    default_probe_executor,
+    job_artifact_dir,
+    make_harness_launcher,
+)
 from .harness import OpenCodeClient
-from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied
+from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
 from .store import Store
 
@@ -217,6 +227,25 @@ def constraints_from(body: dict[str, Any]) -> Constraints:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+async def optional_json_body(request: Request) -> dict[str, Any]:
+    """A JSON object body, or ``{}`` when the caller sent none.
+
+    Probe endpoints take an optional body, so a missing or empty body is the
+    default rather than an error; a body that is present but not a JSON object
+    is a 422.
+    """
+    raw = await request.body()
+    if not raw.strip():
+        return {}
+    try:
+        body = await request.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="body must be a JSON object") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="body must be a JSON object")
+    return body
+
+
 # One sweep probes at most this many routes (each is a short tool-call request
 # on a free tier); the rest wait for the next sweep.
 SWEEP_MAX_PROBES = 40
@@ -230,7 +259,14 @@ def create_app(
     brief_dir: str | Path | None = None,
 ) -> FastAPI:
     """The FastAPI app. Tests pass an API built on a temporary store and a fake runner."""
-    curator = api or CuratorAPI(store or Store(), harness=OpenCodeClient())
+    if api is not None:
+        curator = api
+    else:
+        # The service builds its own API, so it wires a real probe executor
+        # through the harness: on-demand probes run the one-line probe, they do
+        # not fall back to shelling out to the CLI.
+        harness = OpenCodeClient()
+        curator = CuratorAPI(store or Store(), harness=harness, probe_executor=default_probe_executor(harness))
     runner = job_runner or harness_job_runner
     briefs = Path(brief_dir or os.environ.get("CURATOR_BRIEF_DIR", "data/curator/briefs"))
     @asynccontextmanager
@@ -381,13 +417,59 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict[str, Any]:
+        backlog = curator.review_backlog()
         return {"status": "ok", "service": "alpaca-curator", "version": __version__,
-                "auth": bool(_token()), "db": str(curator.store.path)}
+                "auth": bool(_token()), "db": str(curator.store.path),
+                "awaiting_review_count": backlog["awaiting_review_count"],
+                "oldest_unreviewed_age_s": backlog["oldest_unreviewed_age_s"]}
 
     @app.get("/api/routes", dependencies=auth)
     def routes() -> dict[str, Any]:
         rows = curator.catalog_snapshot()
         return {"count": len(rows), "routes": rows}
+
+    @app.get("/api/provider-status", dependencies=auth)
+    def provider_status() -> dict[str, Any]:
+        """Per-provider route and probe health, accounts, and vision caveats."""
+        return curator.provider_status_summary()
+
+    @app.post("/api/routes/{route_id}/probe", dependencies=auth)
+    async def probe_route_endpoint(route_id: str, request: Request) -> dict[str, Any]:
+        """Probe one route now and return its refreshed, redacted health row."""
+        body = await optional_json_body(request)
+        tier = body.get("tier", "tool_call")
+        if tier not in PROBE_TIERS:
+            raise HTTPException(status_code=422, detail=f"tier must be one of: {', '.join(PROBE_TIERS)}")
+        if curator.store.fetchone("SELECT id FROM routes WHERE id=?", (route_id,)) is None:
+            raise HTTPException(status_code=404, detail="no such route")
+        if not curator.can_probe():
+            raise HTTPException(status_code=503, detail="no probe runner or harness configured")
+        result = curator.probe_route(route_id, tier)
+        row = curator.route_health(route_id) or {"route_id": route_id}
+        row["probe"] = {"tier": result.get("tier"), "state": result.get("state"), "error": result.get("error")}
+        return row
+
+    @app.post("/api/probes/run", dependencies=auth)
+    async def run_probes(request: Request) -> dict[str, Any]:
+        """Probe a bounded batch of routes now, unprobed and stale ones first."""
+        body = await optional_json_body(request)
+        limit = body.get("limit", 10)
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise HTTPException(status_code=422, detail="limit must be an integer")
+        tier = body.get("tier", "tool_call")
+        if tier not in PROBE_TIERS:
+            raise HTTPException(status_code=422, detail=f"tier must be one of: {', '.join(PROBE_TIERS)}")
+        if not curator.can_probe():
+            raise HTTPException(status_code=503, detail="no probe runner or harness configured")
+        try:
+            return curator.run_probe_sweep(
+                limit,
+                free_only=bool(body.get("free_only", True)),
+                unknown_first=bool(body.get("unknown_first", True)),
+                tier=tier,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/route-health", dependencies=auth)
     def route_health() -> dict[str, Any]:
@@ -416,8 +498,25 @@ def create_app(
             raise HTTPException(status_code=422, detail="body must be a JSON object") from exc
         if not isinstance(body, dict):
             raise HTTPException(status_code=422, detail="body must be a JSON object")
+        # lane is a job-scheduling concept, not a ranking constraint: the routing
+        # preview sends it, so it is validated and echoed, never ranked on.
+        lane = body.pop("lane", None)
+        if lane is not None and (isinstance(lane, bool) or not isinstance(lane, int) or not 0 <= lane <= 9):
+            raise HTTPException(status_code=422, detail="lane must be an integer from 0 to 9")
         selection = curator.curate(constraints_from(body))
-        return selection.as_dict()
+        result = selection.as_dict()
+        # Enrich each ranked candidate with the catalog facts the preview shows:
+        # context window, vision support, and the provider's vision caveat.
+        for index, candidate in enumerate(selection.ranked):
+            if index >= len(result["ranked"]):
+                break
+            route = candidate.route
+            result["ranked"][index]["context_tokens"] = route.get("context_tokens")
+            result["ranked"][index]["vision"] = bool(route.get("vision"))
+            result["ranked"][index]["vision_caveat"] = route_vision_caveat(route)
+        if lane is not None:
+            result["lane"] = lane
+        return result
 
     @app.post("/api/jobs", dependencies=auth, status_code=202)
     async def submit_job(request: Request) -> dict[str, Any]:
@@ -474,11 +573,27 @@ def create_app(
         return {"job_id": job_id, "state": curator.supervisor.cancel(job_id)}
 
     @app.get("/api/jobs/{job_id}/events", dependencies=auth)
-    def job_events(job_id: str, after: int = 0) -> dict[str, Any]:
+    def job_events(
+        job_id: str,
+        after: int | None = None,
+        limit: int | None = None,
+        hide_heartbeats: bool = False,
+    ) -> dict[str, Any]:
         if curator.job(job_id) is None:
             raise HTTPException(status_code=404, detail="no such job")
-        events = curator.job_events(job_id, after)
-        return {"job_id": job_id, "count": len(events), "events": events}
+        after_sequence = after if after is not None else 0
+        clamped = None if limit is None else max(1, min(500, limit))
+        window = curator.job_event_window(
+            job_id, after_sequence, limit=clamped, hide_heartbeats=hide_heartbeats
+        )
+        return {
+            "job_id": job_id,
+            "count": window["count"],
+            "events": window["events"],
+            "next_after": window["next_after"],
+            "total_events": window["total_events"],
+            "omitted_heartbeats": window["omitted_heartbeats"],
+        }
 
     @app.post("/api/jobs/{job_id}/review", dependencies=auth)
     def review_job(job_id: str, body: ReviewRequest) -> dict[str, Any]:
