@@ -748,6 +748,7 @@
     pops.length = 0;
     blooms.length = 0;
     drag = null;
+    returning.length = 0;
     // Live family rivals: silent no-op if offline, non-JSON, or 404.
     fetchRivals();
     const saved = loadSave(mode);
@@ -1432,6 +1433,15 @@
     W = v.w;
     H = v.h;
     layout();
+    // Cell size and DPR changed: drop the baked layers so they rebuild at
+    // the new geometry (keyed caches would also self-invalidate; clearing
+    // just frees the old surfaces sooner).
+    tileCache.clear();
+    textWidthCache.clear();
+    boardBase = null;
+    bgBase = null;
+    auroraLayer = null;
+    if (drag) bakeDragSprite();
   }
 
   const safeEl = document.getElementById("bb-safe");
@@ -1535,8 +1545,11 @@
   }
 
   /* ---------------- input ---------------- */
-  let drag = null; // { slot, piece, x, y, lift, target }
+  let drag = null; // { slot, piece, x, y, lift, liftNow, scale, targetScale, vx, tilt, target }
   let pressed = null;
+  // Pieces easing home after an invalid drop or a pointercancel; purely
+  // visual, the tray slot keeps owning the piece the whole time.
+  const returning = [];
 
   function hit(rect, p) {
     return p.x >= rect.x && p.x <= rect.x + rect.w && p.y >= rect.y && p.y <= rect.y + rect.h;
@@ -1561,7 +1574,22 @@
       const piece = g.tray[i];
       if (!piece || !hit(L.slots[i], p)) continue;
       const touch = !e || e.pointerType !== "mouse";
-      drag = { slot: i, piece, x: p.x, y: p.y, lift: touch ? L.cell * 1.9 : L.cell * 0.4, target: null, t: 0, vx: 0 };
+      // Drop any return-to-tray flight still running for this slot so the
+      // fresh drag never double-draws the piece.
+      for (let j = returning.length - 1; j >= 0; j--) if (returning[j].slot === i) returning.splice(j, 1);
+      // The piece tracks the finger instantly (x/y); only the cosmetic lift,
+      // scale and tilt are eased in update(), so a stalled frame can never
+      // make the piece lag behind, teleport or overshoot the touch.
+      drag = {
+        slot: i, piece, x: p.x, y: p.y,
+        lift: touch ? L.cell * 1.9 : L.cell * 0.4,
+        liftNow: L.cell * 0.4,
+        scale: 1, targetScale: touch ? 1.06 : 1,
+        vx: 0, tilt: 0,
+        lastMoveT: (e && e.timeStamp) || p.t || performance.now(),
+        target: null,
+      };
+      bakeDragSprite();
       kit.sound.play("tap");
       gardenSynth.rustle();
       return;
@@ -1576,18 +1604,27 @@
   }
 
   function dragOrigin(d) {
-    // Top-left of the piece as drawn, floating above the finger.
+    // Top-left of the piece as drawn, floating above the finger. Uses the
+    // eased lift so the ghost/snap preview always matches what is on screen.
     const { rows, cols } = dims(d.piece.cells);
-    return { x: d.x - (cols * L.cell) / 2, y: d.y - d.lift - rows * L.cell };
+    return { x: d.x - (cols * L.cell) / 2, y: d.y - d.liftNow - rows * L.cell };
   }
 
-  function onMove(p) {
+  function onMove(p, e) {
     if (g && g.tool === "bomb" && bombAim) {
       bombAim = cellAt(p) || bombAim;
       return;
     }
     if (!drag) return;
-    drag.vx = ((drag.vx || 0) * 0.85) + (p.x - drag.x);
+    // Velocity is sampled in px/s from real inter-event time, then low-pass
+    // filtered. Coalesced Android touch bursts deliver a few events with
+    // large dx; dividing by the actual elapsed time (instead of treating dx
+    // as a per-event constant) keeps the tilt from spiking on those bursts.
+    const nowT = (e && e.timeStamp) || p.t || performance.now();
+    const dtE = Math.min(0.1, Math.max(0.004, (nowT - drag.lastMoveT) / 1000));
+    drag.lastMoveT = nowT;
+    const vInst = (p.x - drag.x) / dtE;
+    drag.vx += (vInst - drag.vx) * (1 - Math.exp(-18 * dtE));
     drag.x = p.x;
     drag.y = p.y;
     const o = dragOrigin(drag);
@@ -1613,12 +1650,27 @@
     }
   }
 
-  function onUp(p) {
+  function onUp(p, e) {
     if (!g) return;
+    // pointercancel (system gesture, palm rejection, browser scroll takeover)
+    // is not a tap: never fire the held power button and never place the
+    // dragged piece. The piece eases back to its tray slot instead, which is
+    // the clean recovery Android needs after an interrupted touch.
+    const cancelled = !!(e && e.type === "pointercancel");
     if (pressed) {
       const b = L.buttons[0];
       pressed = null;
-      if (b && hit(b, p)) pressPower();
+      if (!cancelled && b && hit(b, p)) pressPower();
+      return;
+    }
+    if (cancelled) {
+      bombAim = null;
+      if (drag) {
+        const d = drag;
+        drag = null;
+        spawnReturn(d);
+        gardenSynth.rustle();
+      }
       return;
     }
     if (g.tool === "bomb" && bombAim) {
@@ -1631,7 +1683,10 @@
     const d = drag;
     drag = null;
     if (d.target) place(d.slot, d.target.r, d.target.c);
-    else kit.sound.play("bad");
+    else {
+      spawnReturn(d);
+      kit.sound.play("bad");
+    }
   }
 
   function pressPower() {
@@ -1707,100 +1762,148 @@
     }
   }
 
-  function glyph(kind, x, y, s) {
-    ctx.beginPath();
-    if (kind === "circle") ctx.arc(x, y, s * 0.5, 0, TAU);
+  // Paints into any 2D context (main canvas or an offscreen sprite bake).
+  function glyph(g2, kind, x, y, s) {
+    g2.beginPath();
+    if (kind === "circle") g2.arc(x, y, s * 0.5, 0, TAU);
     else if (kind === "diamond") {
-      ctx.moveTo(x, y - s * 0.6);
-      ctx.lineTo(x + s * 0.5, y);
-      ctx.lineTo(x, y + s * 0.6);
-      ctx.lineTo(x - s * 0.5, y);
+      g2.moveTo(x, y - s * 0.6);
+      g2.lineTo(x + s * 0.5, y);
+      g2.lineTo(x, y + s * 0.6);
+      g2.lineTo(x - s * 0.5, y);
     } else if (kind === "star") FK.starPath(ctx, x, y, s * 0.65, s * 0.28, 5);
-    else if (kind === "leaf") ctx.ellipse(x, y, s * 0.32, s * 0.6, Math.PI / 4, 0, TAU);
+    else if (kind === "leaf") g2.ellipse(x, y, s * 0.32, s * 0.6, Math.PI / 4, 0, TAU);
     else if (kind === "drop") {
-      ctx.moveTo(x, y - s * 0.65);
-      ctx.quadraticCurveTo(x + s * 0.55, y + s * 0.1, x, y + s * 0.5);
-      ctx.quadraticCurveTo(x - s * 0.55, y + s * 0.1, x, y - s * 0.65);
+      g2.moveTo(x, y - s * 0.65);
+      g2.quadraticCurveTo(x + s * 0.55, y + s * 0.1, x, y + s * 0.5);
+      g2.quadraticCurveTo(x - s * 0.55, y + s * 0.1, x, y - s * 0.65);
     } else if (kind === "heart") {
-      ctx.moveTo(x, y + s * 0.45);
-      ctx.bezierCurveTo(x - s * 0.7, y - s * 0.05, x - s * 0.3, y - s * 0.6, x, y - s * 0.2);
-      ctx.bezierCurveTo(x + s * 0.3, y - s * 0.6, x + s * 0.7, y - s * 0.05, x, y + s * 0.45);
+      g2.moveTo(x, y + s * 0.45);
+      g2.bezierCurveTo(x - s * 0.7, y - s * 0.05, x - s * 0.3, y - s * 0.6, x, y - s * 0.2);
+      g2.bezierCurveTo(x + s * 0.3, y - s * 0.6, x + s * 0.7, y - s * 0.05, x, y + s * 0.45);
     } else {
       for (let i = 0; i < 5; i++) {
         const a = (i / 5) * TAU;
-        ctx.moveTo(x + Math.cos(a) * s * 0.32, y + Math.sin(a) * s * 0.32);
-        ctx.arc(x + Math.cos(a) * s * 0.32, y + Math.sin(a) * s * 0.32, s * 0.22, 0, TAU);
+        g2.moveTo(x + Math.cos(a) * s * 0.32, y + Math.sin(a) * s * 0.32);
+        g2.arc(x + Math.cos(a) * s * 0.32, y + Math.sin(a) * s * 0.32, s * 0.22, 0, TAU);
       }
     }
-    ctx.fill();
+    g2.fill();
   }
 
-  function block(x, y, s, colorIndex, alpha, heirloom) {
+  /* ---- Tile sprite cache ----
+   * block() used to rebuild a linear gradient plus six paths for every tile
+   * every frame (~75 gradient allocations/frame with tray, ghost and drag
+   * pieces). Android Chromium pays for each allocation on the render thread,
+   * so each distinct tile is now baked once onto an offscreen canvas at the
+   * current cell size and DPR and blitted with drawImage. Animated sizes
+   * (landing pulse, pop shrink, tray scale) scale the baked sprite, which is
+   * visually identical because the tile art is a pure vertical gradient. */
+  const tileCache = new Map();
+  function tileSprite(colorIndex, heirloom) {
+    const s = L.cell;
+    const dpr = view ? view.dpr : 1;
+    const key = `${colorIndex}|${heirloom ? 1 : 0}|${s}|${dpr}`;
+    let c = tileCache.get(key);
+    if (c) return c;
+    c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(s * dpr));
+    c.height = Math.max(1, Math.round(s * dpr));
+    const g2 = c.getContext("2d");
+    g2.setTransform(dpr, 0, 0, dpr, 0, 0);
+    paintBlock(g2, 0, 0, s, colorIndex, heirloom);
+    tileCache.set(key, c);
+    return c;
+  }
+
+  // Pure tile painting into any 2D context, shared by the sprite bake and the
+  // dragged-piece sprite so both stay pixel-identical to the old block().
+  function paintBlock(g2, x, y, s, colorIndex, heirloom) {
     const col = COLORS[colorIndex] || COLORS[0];
     const inset = Math.max(1, s * 0.06);
-    const a = alpha === undefined ? 1 : alpha;
     // Soft drop-shadow beneath placed blocks (drawn once, under the tile).
-    ctx.save();
-    ctx.globalAlpha = a * 0.55;
-    ctx.fillStyle = "rgba(10, 8, 16, 0.5)";
-    roundRect(ctx, x + inset * 1.5, y + inset * 1.5 + s * 0.18, s - inset * 3, s - inset * 3 - s * 0.18, s * 0.18);
-    ctx.fill();
-    ctx.restore();
+    g2.save();
+    g2.globalAlpha = 0.55;
+    g2.fillStyle = "rgba(10, 8, 16, 0.5)";
+    roundRect(g2, x + inset * 1.5, y + inset * 1.5 + s * 0.18, s - inset * 3, s - inset * 3 - s * 0.18, s * 0.18);
+    g2.fill();
+    g2.restore();
     // Subtle vertical gradient fill: darker at the base, lighter toward the top.
-    const grad = ctx.createLinearGradient(x, y, x, y + s);
+    const grad = g2.createLinearGradient(x, y, x, y + s);
     grad.addColorStop(0, col.dark);
     grad.addColorStop(0.55, col.fill);
     grad.addColorStop(1, "#ffffff");
-    ctx.globalAlpha = a;
-    ctx.fillStyle = grad;
-    roundRect(ctx, x + inset, y + inset, s - inset * 2, s - inset * 2, s * 0.2);
-    ctx.fill();
+    g2.fillStyle = grad;
+    roundRect(g2, x + inset, y + inset, s - inset * 2, s - inset * 2, s * 0.2);
+    g2.fill();
     // Delicate inner rim: a thin lighter stroke just inside the top edge.
-    ctx.strokeStyle = "rgba(255,255,255,0.5)";
-    ctx.lineWidth = Math.max(1, s * 0.04);
-    ctx.beginPath();
-    ctx.moveTo(x + inset * 1.4, y + inset * 1.4 + s * 0.05);
-    ctx.lineTo(x + s - inset * 1.4, y + inset * 1.4 + s * 0.05);
-    ctx.stroke();
+    g2.strokeStyle = "rgba(255,255,255,0.5)";
+    g2.lineWidth = Math.max(1, s * 0.04);
+    g2.beginPath();
+    g2.moveTo(x + inset * 1.4, y + inset * 1.4 + s * 0.05);
+    g2.lineTo(x + s - inset * 1.4, y + inset * 1.4 + s * 0.05);
+    g2.stroke();
     // Crisp top highlight crescent.
-    ctx.fillStyle = "rgba(255,255,255,0.42)";
-    roundRect(ctx, x + s * 0.18, y + s * 0.14, s * 0.4, s * 0.12, s * 0.06);
-    ctx.fill();
+    g2.fillStyle = "rgba(255,255,255,0.42)";
+    roundRect(g2, x + s * 0.18, y + s * 0.14, s * 0.4, s * 0.12, s * 0.06);
+    g2.fill();
     // Every flower style keeps the per-colour glyph marks, so colour-blind
     // players can always tell the blocks apart; the style shows in the bloom.
-    ctx.fillStyle = "rgba(255,255,255,0.45)";
-    glyph(col.glyph, x + s / 2, y + s * 0.52, s * 0.3);
+    g2.fillStyle = "rgba(255,255,255,0.45)";
+    glyph(g2, col.glyph, x + s / 2, y + s * 0.52, s * 0.3);
     // Heirloom glint: subtle golden rim + tiny corner star (glyph stays clear).
     if (heirloom) {
-      ctx.save();
-      ctx.strokeStyle = "rgba(255,220,110,0.9)";
-      ctx.lineWidth = Math.max(1, s * 0.07);
-      ctx.lineJoin = "round";
-      ctx.strokeRect(x + inset * 0.5, y + inset * 0.5, s - inset, s - inset);
-      ctx.fillStyle = "#ffd166";
-      FK.starPath(ctx, x + s * 0.16, y + s * 0.16, s * 0.11, s * 0.05, 5);
-      ctx.fill();
-      ctx.restore();
+      g2.save();
+      g2.strokeStyle = "rgba(255,220,110,0.9)";
+      g2.lineWidth = Math.max(1, s * 0.07);
+      g2.lineJoin = "round";
+      g2.strokeRect(x + inset * 0.5, y + inset * 0.5, s - inset, s - inset);
+      g2.fillStyle = "#ffd166";
+      FK.starPath(g2, x + s * 0.16, y + s * 0.16, s * 0.11, s * 0.05, 5);
+      g2.fill();
+      g2.restore();
     }
+  }
+
+  function block(x, y, s, colorIndex, alpha, heirloom) {
+    const a = alpha === undefined ? 1 : alpha;
+    ctx.globalAlpha = a;
+    ctx.drawImage(tileSprite(colorIndex, heirloom), x, y, s, s);
     ctx.globalAlpha = 1;
   }
 
   // Golden Dewdrop Bud: shimmering golden waterdrop gem with a circular
   // countdown ring (ttl/5), pulsing at ttl === 1.
+  // Pre-baked radial glow sprites (96px). createRadialGradient per particle
+  // per frame is one of the costliest Canvas2D patterns on Android's software
+  // rasterizer; one cached sprite blitted with globalAlpha is identical.
+  const glowCache = new Map();
+  function glowSprite(stops) {
+    const key = stops.map((s) => s.join(",")).join("|");
+    let c = glowCache.get(key);
+    if (c) return c;
+    const S = 96;
+    c = document.createElement("canvas");
+    c.width = S;
+    c.height = S;
+    const g2 = c.getContext("2d");
+    const grad = g2.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
+    for (const [off, color] of stops) grad.addColorStop(off, color);
+    g2.fillStyle = grad;
+    g2.fillRect(0, 0, S, S);
+    glowCache.set(key, c);
+    return c;
+  }
+
   function drawDewdrop(x, y, s, ttl) {
     const pulse = 1 + 0.15 * Math.sin(clock * 8) * (ttl === 1 ? 2 : 1);
     const r = s * 0.26 * pulse;
     const d = DEW_TTL;
     ctx.save();
     ctx.translate(x, y);
-    // Glow halo.
-    const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, r * 2);
-    grad.addColorStop(0, "rgba(255,220,110,0.5)");
-    grad.addColorStop(1, "rgba(255,220,110,0)");
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(0, 0, r * 2, 0, TAU);
-    ctx.fill();
+    // Glow halo (baked radial sprite, same stops and radius as before).
+    const halo = r * 2;
+    ctx.drawImage(glowSprite([[0, "rgba(255,220,110,0.5)"], [1, "rgba(255,220,110,0)"]]), -halo, -halo, halo * 2, halo * 2);
     // Drop fill: golden waterdrop.
     ctx.fillStyle = "#fff59d";
     ctx.beginPath();
@@ -1873,14 +1976,12 @@
     ctx.save();
     ctx.translate(x + s / 2, y + s / 2);
     const r = s * 0.32 * pulse;
-    const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, r * 1.5);
-    grad.addColorStop(0, "#fff7d6");
-    grad.addColorStop(0.5, "#ffd166");
-    grad.addColorStop(1, "rgba(217,164,34,0)");
-    ctx.fillStyle = grad;
+    // Baked 3-stop radial sprite, clipped to the same radius r the original
+    // arc fill used, so the glow edge is unchanged.
     ctx.beginPath();
     ctx.arc(0, 0, r, 0, TAU);
-    ctx.fill();
+    ctx.clip();
+    ctx.drawImage(glowSprite([[0, "#fff7d6"], [0.5, "#ffd166"], [1, "rgba(217,164,34,0)"]]), -r * 1.5, -r * 1.5, r * 3, r * 3);
     ctx.fillStyle = "#fff59d";
     ctx.beginPath();
     ctx.arc(0, 0, r * 0.45, 0, TAU);
@@ -1889,6 +1990,7 @@
   }
 
   // Sun Meter: slim glowing bar along the top edge of the board frame.
+  let sunGrad = null; // cached fill gradient (see drawSunMeter)
   function drawSunMeter() {
     const s = L.cell;
     const pad = 6;
@@ -1901,11 +2003,17 @@
     ctx.fillStyle = "rgba(10,8,16,0.35)";
     roundRect(ctx, x - 1, y - 1, barW + 2, barH + 2, barH / 2);
     ctx.fill();
-    // Fill: radiant gold, brighter during fever.
-    const grad = ctx.createLinearGradient(x, y, x + fillW, y);
-    grad.addColorStop(0, g.fever > 0 ? "#ffd166" : "#f5d76e");
-    grad.addColorStop(1, g.fever > 0 ? "#ffe066" : "#e9c45a");
-    ctx.fillStyle = grad;
+    // Fill: radiant gold, brighter during fever. Sun is an integer, so the
+    // gradient only changes on whole-point steps: cache the immutable
+    // CanvasGradient object instead of rebuilding it every frame.
+    const gkey = `${g.fever > 0 ? 1 : 0}|${Math.round(fillW)}|${barW}|${y}`;
+    if (!sunGrad || sunGrad.key !== gkey) {
+      const grad = ctx.createLinearGradient(x, y, x + fillW, y);
+      grad.addColorStop(0, g.fever > 0 ? "#ffd166" : "#f5d76e");
+      grad.addColorStop(1, g.fever > 0 ? "#ffe066" : "#e9c45a");
+      sunGrad = { key: gkey, grad };
+    }
+    ctx.fillStyle = sunGrad.grad;
     roundRect(ctx, x, y, fillW, barH, barH / 2);
     ctx.fill();
     // Glow when near full.
@@ -2043,14 +2151,8 @@
   function drawMeadowBackground(score, rm) {
     // Meadow warmth shifts into Golden Hour sunbeams as the run score climbs
     // past 1500 pts.
-    let warmth = Math.min(1, Math.max(0, (score - 800) / 700));
-    const top = lerpHex("#dff6c8", "#fde68a", warmth);
-    const bot = lerpHex("#ffe3f0", "#f5a623", warmth);
-    const grad = ctx.createLinearGradient(0, 0, 0, H);
-    grad.addColorStop(0, top);
-    grad.addColorStop(1, bot);
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, W, H);
+    const warmth = Math.min(1, Math.max(0, (score - 800) / 700));
+    ctx.drawImage(bgBaseSprite("meadow", warmth), 0, 0, W, H);
     if (rm) return;
     ensurePollen();
     ctx.fillStyle = "rgba(255,220,130,0.7)";
@@ -2068,11 +2170,7 @@
   }
 
   function drawDuskBackground(rm) {
-    const grad = ctx.createLinearGradient(0, 0, 0, H);
-    grad.addColorStop(0, "#1a163a");
-    grad.addColorStop(1, "#3d3f66");
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(bgBaseSprite("dusk", 0), 0, 0, W, H);
     if (rm) return;
     // Twinkling evening stars.
     ctx.fillStyle = "rgba(255,255,240,0.85)";
@@ -2092,13 +2190,10 @@
       f.x = (f.x + W) % W; f.y = (f.y + H) % H;
       f.blink += 0.1;
       const glow = 0.5 + 0.5 * Math.sin(f.blink);
-      const grad = ctx.createRadialGradient(f.x, f.y, 0, f.x, f.y, f.r * 9);
-      grad.addColorStop(0, "rgba(255,190,90," + glow + ")");
-      grad.addColorStop(1, "rgba(255,190,90,0)");
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(f.x, f.y, f.r * 9, 0, TAU);
-      ctx.fill();
+      const gr = f.r * 9;
+      ctx.globalAlpha = glow;
+      ctx.drawImage(glowSprite([[0, "rgba(255,190,90,1)"], [1, "rgba(255,190,90,0)"]]), f.x - gr, f.y - gr, gr * 2, gr * 2);
+      ctx.globalAlpha = 1;
       ctx.fillStyle = "#ffe066";
       ctx.beginPath();
       ctx.arc(f.x, f.y, f.r, 0, TAU);
@@ -2108,11 +2203,7 @@
   }
 
   function drawSnowfallBackground(rm) {
-    const grad = ctx.createLinearGradient(0, 0, 0, H);
-    grad.addColorStop(0, "#cfe0f0");
-    grad.addColorStop(1, "#eef5fb");
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(bgBaseSprite("snowfall", 0), 0, 0, W, H);
     if (rm) return;
     ensureSnowflakes();
     for (const fl of snowflakes) {
@@ -2137,11 +2228,7 @@
   }
 
   function drawGoldenBackground(rm) {
-    const grad = ctx.createLinearGradient(0, 0, 0, H);
-    grad.addColorStop(0, "#fff7d6");
-    grad.addColorStop(1, "#ffe08a");
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(bgBaseSprite("golden", 0), 0, 0, W, H);
     if (rm) return;
     // Radiant diagonal sunbeams.
     ctx.strokeStyle = "rgba(255,215,100,0.28)";
@@ -2171,49 +2258,61 @@
 
   function drawAuroraBackground(rm) {
     // Deep twilight obsidian moss board.
-    const grad = ctx.createLinearGradient(0, 0, 0, H);
-    grad.addColorStop(0, "#0e0622");
-    grad.addColorStop(1, "#1a0b33");
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(bgBaseSprite("aurora", 0), 0, 0, W, H);
     if (rm) return;
     // Three wide, luminous northern-lights curtains: low-frequency sine
     // sweeps with a soft teal -> violet -> orchid gradient, translucent and
     // slowly breathing, plus a brighter inner core stroke for glow depth.
+    // Painted into a half-res layer at 10 Hz (see auroraLayer) because the
+    // wide double strokes are fill-rate heavy on mobile GPUs.
     ensureAurora();
-    ctx.lineCap = "round";
-    for (const rb of auroraRibbons) {
-      const yBase = rb.yFrac * H;
-      const wave = rb.waveFrac * W;
-      const breathe = 0.75 + 0.25 * Math.sin(clock * 0.35 + rb.offset);
-      const a = Math.round(rb.alpha * breathe * 1000) / 1000;
-      const yAt = (x) => yBase
-        + Math.sin((x / wave) * TAU + clock * rb.speed + rb.phase) * rb.amp
-        + Math.sin((x / (wave * rb.skew)) * TAU - clock * rb.speed * 0.6 + rb.offset) * rb.amp * 0.35;
-      const cg = ctx.createLinearGradient(0, 0, W, 0);
-      cg.addColorStop(0, "rgba(45,212,191," + a + ")");
-      cg.addColorStop(0.5, "rgba(168,85,247," + Math.min(0.2, a * 1.2).toFixed(3) + ")");
-      cg.addColorStop(1, "rgba(244,114,182," + a + ")");
-      ctx.strokeStyle = cg;
-      const trace = () => {
-        ctx.beginPath();
-        const segs = 44;
-        for (let i = 0; i <= segs; i++) {
-          const x = -30 + ((W + 60) * i) / segs;
-          const y = yAt(x);
-          if (i === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        }
-      };
-      trace();
-      ctx.lineWidth = rb.width;
-      ctx.stroke();
-      trace();
-      ctx.lineWidth = Math.max(6, rb.width * 0.34);
-      ctx.globalAlpha = 0.85;
-      ctx.stroke();
-      ctx.globalAlpha = 1;
+    const lkey = `${W}|${H}`;
+    if (!auroraLayer || auroraLayer.key !== lkey) {
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(W / 2));
+      c.height = Math.max(1, Math.round(H / 2));
+      auroraLayer = { canvas: c, key: lkey, drawnAt: -999 };
     }
+    if (clock - auroraLayer.drawnAt >= 0.1) {
+      auroraLayer.drawnAt = clock;
+      const g2 = auroraLayer.canvas.getContext("2d");
+      g2.setTransform(0.5, 0, 0, 0.5, 0, 0);
+      g2.clearRect(0, 0, W, H);
+      g2.lineCap = "round";
+      for (const rb of auroraRibbons) {
+        const yBase = rb.yFrac * H;
+        const wave = rb.waveFrac * W;
+        const breathe = 0.75 + 0.25 * Math.sin(clock * 0.35 + rb.offset);
+        const a = Math.round(rb.alpha * breathe * 1000) / 1000;
+        const yAt = (x) => yBase
+          + Math.sin((x / wave) * TAU + clock * rb.speed + rb.phase) * rb.amp
+          + Math.sin((x / (wave * rb.skew)) * TAU - clock * rb.speed * 0.6 + rb.offset) * rb.amp * 0.35;
+        const cg = g2.createLinearGradient(0, 0, W, 0);
+        cg.addColorStop(0, "rgba(45,212,191," + a + ")");
+        cg.addColorStop(0.5, "rgba(168,85,247," + Math.min(0.2, a * 1.2).toFixed(3) + ")");
+        cg.addColorStop(1, "rgba(244,114,182," + a + ")");
+        g2.strokeStyle = cg;
+        const trace = () => {
+          g2.beginPath();
+          const segs = 44;
+          for (let i = 0; i <= segs; i++) {
+            const x = -30 + ((W + 60) * i) / segs;
+            const y = yAt(x);
+            if (i === 0) g2.moveTo(x, y);
+            else g2.lineTo(x, y);
+          }
+        };
+        trace();
+        g2.lineWidth = rb.width;
+        g2.stroke();
+        trace();
+        g2.lineWidth = Math.max(6, rb.width * 0.34);
+        g2.globalAlpha = 0.85;
+        g2.stroke();
+        g2.globalAlpha = 1;
+      }
+    }
+    ctx.drawImage(auroraLayer.canvas, 0, 0, W, H);
     // Prismatic stardust.
     ensureStardust();
     ctx.fillStyle = "#d0f0ff";
@@ -2252,22 +2351,122 @@
     aurora: { frame: "#140b2e", cellA: "#1d1040", cellB: "#27145a", lit: "#7fffd4" },
   };
 
+  /* ---- Static-layer caches ----
+   * The full-screen sky gradient, the board frame + empty-cell grid and the
+   * aurora curtains are repaints of content that only changes on resize,
+   * theme switch or (for the sky) a slow score ramp. Each is baked onto an
+   * offscreen canvas and keyed, so a stale entry replaces itself and drag
+   * frames never rebuild complex gradients. */
+  let bgBase = null; // { canvas, key }: full-screen vertical sky gradient
+  function bgBaseSprite(themeId, warmth) {
+    const dpr = view ? view.dpr : 1;
+    // Bucket the meadow warmth ramp so the cache survives a whole run: 50
+    // steps is finer than the eye can follow on a 700-point lerp.
+    const wb = themeId === "meadow" ? Math.round(clamp(warmth || 0, 0, 1) * 50) : 0;
+    const key = `${themeId}|${W}|${H}|${wb}|${dpr}`;
+    if (bgBase && bgBase.key === key) return bgBase.canvas;
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(W * dpr));
+    c.height = Math.max(1, Math.round(H * dpr));
+    const g2 = c.getContext("2d");
+    g2.setTransform(dpr, 0, 0, dpr, 0, 0);
+    let top, bot;
+    if (themeId === "meadow") {
+      const t = wb / 50;
+      top = lerpHex("#dff6c8", "#fde68a", t);
+      bot = lerpHex("#ffe3f0", "#f5a623", t);
+    } else if (themeId === "dusk") { top = "#1a163a"; bot = "#3d3f66"; }
+    else if (themeId === "snowfall") { top = "#cfe0f0"; bot = "#eef5fb"; }
+    else if (themeId === "golden") { top = "#fff7d6"; bot = "#ffe08a"; }
+    else { top = "#0e0622"; bot = "#1a0b33"; }
+    const grad = g2.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, top);
+    grad.addColorStop(1, bot);
+    g2.fillStyle = grad;
+    g2.fillRect(0, 0, W, H);
+    bgBase = { canvas: c, key };
+    return c;
+  }
+
+  let boardBase = null; // { canvas, key }: board frame + empty-cell grid
+  function boardBaseSprite() {
+    const themeId = currentTheme().id;
+    const th = THEME_COLORS[themeId] || THEME_COLORS.meadow;
+    const dpr = view ? view.dpr : 1;
+    const key = `${themeId}|${L.cell}|${L.bx}|${L.by}|${dpr}`;
+    if (boardBase && boardBase.key === key) return boardBase;
+    const s = L.cell;
+    const size = s * N;
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round((size + 16) * dpr));
+    c.height = Math.max(1, Math.round((size + 16) * dpr));
+    const g2 = c.getContext("2d");
+    g2.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g2.fillStyle = th.frame;
+    roundRect(g2, 0, 0, size + 16, size + 16, 18);
+    g2.fill();
+    for (let r = 0; r < N; r++) {
+      for (let cc = 0; cc < N; cc++) {
+        g2.fillStyle = (r + cc) % 2 ? th.cellA : th.cellB;
+        roundRect(g2, 8 + cc * s + 1.5, 8 + r * s + 1.5, s - 3, s - 3, s * 0.16);
+        g2.fill();
+      }
+    }
+    boardBase = { canvas: c, key };
+    return boardBase;
+  }
+
+  // measureText is surprisingly heavy at frame rate (target pill, mission
+  // strip, vine border). Widths depend only on string + font, so cache them.
+  const textWidthCache = new Map();
+  function textWidth(text, font) {
+    const key = `${font}|${text}`;
+    let w = textWidthCache.get(key);
+    if (w === undefined) {
+      ctx.save();
+      ctx.font = font;
+      w = ctx.measureText(text).width;
+      ctx.restore();
+      if (textWidthCache.size > 240) textWidthCache.clear();
+      textWidthCache.set(key, w);
+    }
+    return w;
+  }
+
+  // Aurora curtains drift slowly; they are repainted into a half-resolution
+  // layer at 10 Hz and blitted every frame, instead of restroking three wide
+  // 45-segment double-stroked polylines per frame.
+  let auroraLayer = null; // { canvas, key, drawnAt }
+
   function drawBoard() {
     const s = L.cell;
     const size = s * N;
     const th = THEME_COLORS[currentTheme().id] || THEME_COLORS.meadow;
-    ctx.fillStyle = th.frame;
-    roundRect(ctx, L.bx - 8, L.by - 8, size + 16, size + 16, 18);
-    ctx.fill();
+    // Frame + 64 empty cells are a baked blit; only lit preview cells and
+    // live tiles are drawn per frame.
+    ctx.drawImage(boardBaseSprite().canvas, L.bx - 8, L.by - 8, size + 16, size + 16);
     const lines = previewLines();
+    if (lines) {
+      ctx.fillStyle = th.lit;
+      for (const r of lines.rows) {
+        for (let c = 0; c < N; c++) {
+          roundRect(ctx, L.bx + c * s + 1.5, L.by + r * s + 1.5, s - 3, s - 3, s * 0.16);
+          ctx.fill();
+        }
+      }
+      for (const c of lines.cols) {
+        for (let r = 0; r < N; r++) {
+          if (lines.rows.includes(r)) continue; // already lit by the row pass
+          roundRect(ctx, L.bx + c * s + 1.5, L.by + r * s + 1.5, s - 3, s - 3, s * 0.16);
+          ctx.fill();
+        }
+      }
+    }
     for (let r = 0; r < N; r++) {
       for (let c = 0; c < N; c++) {
         const x = L.bx + c * s;
         const y = L.by + r * s;
         const lit = lines && (lines.rows.includes(r) || lines.cols.includes(c));
-        ctx.fillStyle = lit ? th.lit : (r + c) % 2 ? th.cellA : th.cellB;
-        roundRect(ctx, x + 1.5, y + 1.5, s - 3, s - 3, s * 0.16);
-        ctx.fill();
         const v = g.board[r * N + c];
         const isHeirloom = g.heirloomCells.includes(r * N + c);
         if (v === POD_STAGE1) {
@@ -2381,10 +2580,11 @@
     const h = s * 0.52;
     const y = sunMeterTop() - 3 - h / 2; // sit just above the sun meter
     const padX = s * 0.55;
-    ctx.font = `700 ${Math.max(10, s * 0.38)}px system-ui, sans-serif`;
+    const font = `700 ${Math.max(10, s * 0.38)}px system-ui, sans-serif`;
+    ctx.font = font;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    const w = ctx.measureText(text).width + padX * 2;
+    const w = textWidth(text, font) + padX * 2;
     ctx.fillStyle = fever ? "rgba(96, 52, 8, 0.82)" : "rgba(20, 12, 60, 0.72)";
     ctx.strokeStyle = fever ? "rgba(255, 209, 102, 0.9)" : "rgba(255, 209, 102, 0.5)";
     ctx.lineWidth = 2;
@@ -2412,10 +2612,11 @@
     const next = g.missions.find((m) => !m.done);
     const label = next ? `${done}/3 · ${next.label}` : "3/3 missions";
     const padX = s * 0.5;
-    ctx.font = `700 ${Math.max(10, s * 0.34)}px system-ui, sans-serif`;
+    const font = `700 ${Math.max(10, s * 0.34)}px system-ui, sans-serif`;
+    ctx.font = font;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    const w = ctx.measureText(label).width + padX * 2;
+    const w = textWidth(label, font) + padX * 2;
     const doneNext = next ? next.done : false;
     ctx.fillStyle = doneNext ? "rgba(67, 176, 92, 0.55)" : "rgba(20, 12, 60, 0.62)";
     ctx.strokeStyle = doneNext ? "rgba(67, 176, 92, 0.7)" : "rgba(255, 209, 102, 0.45)";
@@ -2540,10 +2741,8 @@
       if (!g.over) {
         const pillText = g.fever > 0 ? `FEVER 2x (${g.fever})` : nextTargetText;
         if (pillText) {
-          ctx.save();
-          ctx.font = `700 ${Math.max(10, s * 0.38)}px system-ui, sans-serif`;
-          pillHalf = (ctx.measureText(pillText).width + s * 1.1) / 2 + 16;
-          ctx.restore();
+          const font = `700 ${Math.max(10, s * 0.38)}px system-ui, sans-serif`;
+          pillHalf = (textWidth(pillText, font) + s * 1.1) / 2 + 16;
         }
       }
       const pillCx = L.bx + size / 2;
@@ -2594,7 +2793,8 @@
         ctx.fill();
       }
       const piece = g.tray[i];
-      if (!piece || (drag && drag.slot === i)) continue;
+      // Skip while dragged, or while a return-to-tray flight owns this slot.
+      if (!piece || (drag && drag.slot === i) || returning.some((r) => r.slot === i)) continue;
       const anim = dealAnim[i];
       const { rows, cols } = dims(piece.cells);
       const s = Math.min((sl.w - 14) / Math.max(cols, 3), (sl.h - 14) / Math.max(rows, 3), L.cell * 0.62);
@@ -2639,21 +2839,88 @@
     ctx.textBaseline = "alphabetic";
   }
 
+  // The dragged piece plus its soft shadow are baked once per drag onto an
+  // offscreen canvas. The old code ran ctx.shadowBlur = 14 on every drag
+  // frame; Chromium on Mali/Adreno rasterizes blurs in software and stalls
+  // the whole frame. Three layered translucent silhouettes look the same and
+  // cost one blit per frame.
+  let dragSprite = null; // { canvas, ox, oy, w, h }
+  function bakeDragSprite() {
+    dragSprite = null;
+    if (!drag || !view) return;
+    const { rows, cols } = dims(drag.piece.cells);
+    const cell = L.cell;
+    const dpr = view.dpr;
+    const padX = Math.ceil(cell * 0.45);
+    const padTop = Math.ceil(cell * 0.45);
+    const padBot = Math.ceil(cell * 0.45 + 22); // room below for the shadow
+    const w = cols * cell + padX * 2;
+    const h = rows * cell + padTop + padBot;
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(w * dpr));
+    c.height = Math.max(1, Math.round(h * dpr));
+    const g2 = c.getContext("2d");
+    g2.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const inset = Math.max(1, cell * 0.06);
+    // Soft shadow: layered silhouettes standing in for the old blur pass
+    // (shadowColor rgba(0,0,0,0.25), blur 14, offsetY 6).
+    const layers = [[9, cell * 0.14, 0.085], [6, cell * 0.06, 0.1], [4, 0, 0.09]];
+    for (const [off, grow, alpha] of layers) {
+      g2.fillStyle = `rgba(0,0,0,${alpha})`;
+      for (const [r, cc] of drag.piece.cells) {
+        roundRect(g2, padX + cc * cell + inset - grow, padTop + r * cell + inset + off - grow, cell - inset * 2 + grow * 2, cell - inset * 2 + grow * 2, cell * 0.2 + grow);
+        g2.fill();
+      }
+    }
+    for (const [r, cc] of drag.piece.cells) {
+      paintBlock(g2, padX + cc * cell, padTop + r * cell, cell, drag.piece.color, drag.piece.heirloom);
+    }
+    dragSprite = { canvas: c, ox: padX, oy: padTop, w, h };
+  }
+
+  // Return-to-tray flight: an invalid drop (or a pointercancel) eases the
+  // piece home over 0.22s instead of popping it back into the slot.
+  function spawnReturn(d) {
+    if (returning.length > 6) returning.shift();
+    returning.push({ piece: d.piece, slot: d.slot, x: d.x, y: d.y, lift: d.liftNow, t: 0 });
+  }
+
+  function drawReturning() {
+    for (const r of returning) {
+      const sl = L.slots[r.slot];
+      if (!sl) continue;
+      const t = clamp(r.t / 0.22, 0, 1);
+      const k = 1 - Math.pow(1 - t, 3); // ease-out cubic
+      const { rows, cols } = dims(r.piece.cells);
+      const ts = Math.min((sl.w - 14) / Math.max(cols, 3), (sl.h - 14) / Math.max(rows, 3), L.cell * 0.62);
+      const tx = sl.x + (sl.w - cols * ts) / 2;
+      const ty = sl.y + (sl.h - rows * ts) / 2;
+      const ox = r.x - (cols * L.cell) / 2;
+      const oy = r.y - r.lift - rows * L.cell;
+      const s = L.cell + (ts - L.cell) * k;
+      drawPiece(r.piece, ox + (tx - ox) * k, oy + (ty - oy) * k, s);
+    }
+  }
+
   function drawDrag() {
     if (!drag) return;
     const o = dragOrigin(drag);
     const { rows, cols } = dims(drag.piece.cells);
     const cx = cols * L.cell / 2;
     const cy = rows * L.cell / 2;
-    // Velocity-damped drag tilt: the piece leans slightly into the drag.
-    const tilt = clamp((drag.vx || 0) * 0.015, -0.12, 0.12);
+    if (!dragSprite) bakeDragSprite();
     ctx.save();
     ctx.translate(o.x + cx, o.y + cy);
-    ctx.rotate(tilt);
-    ctx.shadowColor = "rgba(0,0,0,0.25)";
-    ctx.shadowBlur = 14;
-    ctx.shadowOffsetY = 6;
-    drawPiece(drag.piece, -cx, -cy, L.cell);
+    // Velocity-damped drag tilt: the piece leans slightly into the drag.
+    // tilt is eased in update() from a low-pass filtered velocity, so touch
+    // bursts produce a smooth lean instead of jitter.
+    ctx.rotate(drag.tilt || 0);
+    if (drag.scale && drag.scale !== 1) ctx.scale(drag.scale, drag.scale);
+    if (dragSprite) {
+      ctx.drawImage(dragSprite.canvas, -cx - dragSprite.ox, -cy - dragSprite.oy, dragSprite.w, dragSprite.h);
+    } else {
+      drawPiece(drag.piece, -cx, -cy, L.cell); // pre-bake fallback, not hit in practice
+    }
     ctx.restore();
   }
 
@@ -2674,6 +2941,24 @@
   }
 
   function update(dt) {
+    // Clamp before any easing math: a stalled Android frame must never feed
+    // a huge dt into the smoothing.
+    const step = Math.min(dt, 0.05);
+    if (drag) {
+      // Critically damped exponential easing (frame-rate independent): the
+      // lift floats up from the tray, the piece swells slightly, and the tilt
+      // chases a low-pass filtered velocity. Exponential terms can never
+      // overshoot, so coalesced touch bursts produce no jitter spike.
+      drag.liftNow += (drag.lift - drag.liftNow) * (1 - Math.exp(-14 * step));
+      drag.scale += (drag.targetScale - drag.scale) * (1 - Math.exp(-12 * step));
+      // Velocity decays while no pointer events arrive, so the piece leans
+      // back level instead of freezing mid-tilt; tiny drift stays inside a
+      // deadzone and never tilts at all.
+      drag.vx *= Math.exp(-9 * step);
+      if (Math.abs(drag.vx) < 24) drag.vx = 0;
+      const tiltTarget = clamp(drag.vx / 1500, -1, 1) * 0.1;
+      drag.tilt += (tiltTarget - drag.tilt) * (1 - Math.exp(-16 * step));
+    }
     if (stuckTimer > 0) {
       stuckTimer -= dt;
       if (stuckTimer <= 0) finish();
@@ -2704,6 +2989,12 @@
     for (let i = landed.length - 1; i >= 0; i--) {
       landed[i].t += dt;
       if (landed[i].t > 0.25) landed.splice(i, 1);
+    }
+    // Return-to-tray flights advance in render (not update) so they also
+    // finish if the run ends or pauses mid-flight.
+    for (let i = returning.length - 1; i >= 0; i--) {
+      returning[i].t += dt;
+      if (returning[i].t > 0.22) returning.splice(i, 1);
     }
     // Hard caps on the particle arrays (drop the oldest) so a long run with
     // repeated mega-clears stays locked at 60fps instead of growing unbounded.
@@ -2736,7 +3027,7 @@
       ctx.font = `700 ${Math.max(12, s * 0.42)}px system-ui, sans-serif`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      const w = ctx.measureText("No room left!").width + padX * 2;
+      const w = textWidth("No room left!", `700 ${Math.max(12, s * 0.42)}px system-ui, sans-serif`) + padX * 2;
       ctx.fillStyle = `rgba(20, 12, 60, ${0.8 + 0.15 * pulse})`;
       ctx.strokeStyle = `rgba(255, 140, 60, ${0.85 + 0.15 * pulse})`;
       ctx.lineWidth = 3;
@@ -2751,6 +3042,7 @@
     drawVineBorder();
     drawSlots();
     drawButtons();
+    drawReturning();
     drawDrag();
     for (let i = blooms.length - 1; i >= 0; i--) {
       const b = blooms[i];
@@ -2953,6 +3245,19 @@
     get state() { return g; },
     get over() { return !!(g && g.over); },
     get stuck() { return !!(g && g.stuck); },
+    get drag() {
+      return drag
+        ? { slot: drag.slot, x: drag.x, y: drag.y, lift: drag.liftNow, liftTarget: drag.lift, scale: drag.scale, tilt: drag.tilt, vx: drag.vx, target: drag.target }
+        : null;
+    },
+    get returningCount() { return returning.length; },
+    get layout() {
+      return {
+        cell: L.cell, bx: L.bx, by: L.by, w: W, h: H,
+        slots: L.slots.map((s) => ({ x: s.x, y: s.y, w: s.w, h: s.h })),
+        buttons: L.buttons.map((b) => ({ x: b.x, y: b.y, w: b.w, h: b.h })),
+      };
+    },
     place: (slot, r, c) => place(slot, r, c),
     fits: (cells, r, c) => fits(g.board, cells, r, c),
     placeableAll: (board, pieces) => placeableAll(board, pieces),

@@ -704,7 +704,9 @@
       const view = { canvas: c, ctx, w: 0, h: 0, dpr: 1 };
       function resize() {
         const rect = stage.getBoundingClientRect();
-        const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+        // Cap at 2: Android tablets sit at 2.625-3.5, and every extra DPR
+        // step is ~30-60% more fill-rate for pixels nobody can resolve.
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
         view.w = Math.max(1, rect.width);
         view.h = Math.max(1, rect.height);
         view.dpr = dpr;
