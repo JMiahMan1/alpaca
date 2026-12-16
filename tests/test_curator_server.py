@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from curator.api import CuratorAPI
+from curator.catalog import Catalog, RefreshReport
 from curator.server import create_app
 from curator.store import Store, utc_now_iso
 from tests.curator_fakes import FakeHarness, local_route_row, seed_probe_ok, seed_route
@@ -50,6 +51,63 @@ def test_health_is_open_and_reports_the_service(client, store):
     assert body["service"] == "alpaca-curator"
     assert body["auth"] is False
     assert body["db"] == str(store.path)
+
+
+def test_refresh_catalog_forwards_opencode_config_dir_and_proxy_url(store, tmp_path, monkeypatch):
+    config_dir = tmp_path / "config" / "opencode"
+    config_dir.mkdir(parents=True)
+    captured: dict[str, object] = {}
+
+    def fake_refresh(
+        self,
+        *,
+        opencode_client=None,
+        opencode_cwd=None,
+        online_provider_factory=None,
+        http_get=None,
+        engines=None,
+        opencode_config_dir=None,
+        proxy_url=None,
+    ):
+        captured["opencode_config_dir"] = opencode_config_dir
+        captured["proxy_url"] = proxy_url
+        return RefreshReport(inserted=0, updated=0, tombstoned=0, routes=0)
+
+    monkeypatch.setattr(Catalog, "refresh", fake_refresh)
+    monkeypatch.setenv("PROXY_URL", "http://host.docker.internal:11434")
+    api = CuratorAPI(store, harness=FakeHarness(), opencode_config_dir=str(config_dir))
+    report = api.refresh_catalog()
+    assert report.routes == 0
+    assert captured["opencode_config_dir"] == str(config_dir)
+    assert captured["proxy_url"] == "http://host.docker.internal:11434"
+
+
+def test_refresh_catalog_without_opencode_config_dir_does_not_touch_home(store, monkeypatch):
+    captured: dict[str, object] = {}
+
+    def fake_refresh(
+        self,
+        *,
+        opencode_client=None,
+        opencode_cwd=None,
+        online_provider_factory=None,
+        http_get=None,
+        engines=None,
+        opencode_config_dir=None,
+        proxy_url=None,
+    ):
+        captured["opencode_config_dir"] = opencode_config_dir
+        captured["proxy_url"] = proxy_url
+        return RefreshReport(inserted=0, updated=0, tombstoned=0, routes=0)
+
+    monkeypatch.setattr(Catalog, "refresh", fake_refresh)
+    monkeypatch.delenv("PROXY_URL", raising=False)
+    # Hermetic: CuratorAPI(store) with no opencode_config_dir never touches
+    # ~/.config/opencode on the host.
+    api = CuratorAPI(store, harness=FakeHarness())
+    assert api.opencode_config_dir is None
+    api.refresh_catalog()
+    assert captured["opencode_config_dir"] is None
 
 
 def test_routes_and_route_health_list_the_catalog(client, store):

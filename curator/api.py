@@ -225,6 +225,7 @@ class CuratorAPI:
         supervisor_config: SupervisorConfig | None = None,
         printer: Callable[[str], None] | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        opencode_config_dir: str | Path | None = None,
     ) -> None:
         self.store = store or Store()
         self.clock = clock
@@ -232,6 +233,7 @@ class CuratorAPI:
         self.launcher = launcher
         self.probe_executor = probe_executor
         self.catalog = Catalog(self.store, clock=clock)
+        self.opencode_config_dir = opencode_config_dir
         self.probes = ProbeRunner(self.store, executor=probe_executor, clock=clock)
         self.registry = ProviderRegistry(self.store, clock=clock)
         # One on-demand sweep at a time: a second request while the first runs
@@ -271,6 +273,8 @@ class CuratorAPI:
         if os.environ.get("CURATOR_NO_ONLINE"):
             # A hermetic refresh: no hosted discovery, local routes only.
             kwargs["online_provider_factory"] = lambda: []
+        kwargs["opencode_config_dir"] = self.opencode_config_dir
+        kwargs["proxy_url"] = os.environ.get("PROXY_URL")
         return self.catalog.refresh(**kwargs)
 
     def health(self) -> list[dict[str, Any]]:

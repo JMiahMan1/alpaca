@@ -331,6 +331,82 @@ def test_local_discovery_falls_back_to_props_global_ctx_when_models_missing(tmp_
     store.close()
 
 
+def test_engine_ctx_matches_latest_suffixed_id(tmp_path):
+    store = Store(tmp_path / "curator.db")
+
+    def http_get(url, headers=None, timeout=0.0):
+        if url.endswith("/v1/models"):
+            return FakeHttpResponse(
+                200,
+                json.dumps(
+                    {
+                        "data": [
+                            {"id": "Qwen4-35B-A3B-UD-Q4_K_XL"},
+                            {"id": "inkling-2-mini:nvfp4"},
+                        ]
+                    }
+                ),
+                {},
+            )
+        if url.endswith("/models"):
+            # llama-server reports '...--latest' and '...--nvfp4' ids.
+            return FakeHttpResponse(
+                200,
+                json.dumps(
+                    [
+                        {"id": "Qwen4-35B-A3B-UD-Q4_K_XL--latest", "meta": {"n_ctx": 65536}},
+                        {"id": "inkling-2-mini--nvfp4", "meta": {"n_ctx": 8192}},
+                    ]
+                ),
+                {},
+            )
+        return FakeHttpResponse(200, json.dumps({"n_ctx": 99999}), {})
+
+    routes, report = discover_local(
+        http_get, proxy_base_url="http://host.docker.internal:11434",
+        engines=(("main", "http://127.0.0.1:8080"),),
+    )
+    assert report.count == 2
+    by_id = {route.native_id: route for route in routes}
+    qwen4 = by_id["alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL"]
+    assert qwen4.context_tokens == 65536 and qwen4.context_provenance == "measured"
+    inkling = by_id["alpaca-local/inkling-2-mini:nvfp4"]
+    assert inkling.context_tokens == 8192 and inkling.context_provenance == "measured"
+    store.close()
+
+
+def test_engine_ctx_registers_aliases_case_insensitively(tmp_path):
+    from curator.catalog import _engine_ctx
+
+    def http_get(url, headers=None, timeout=0.0):
+        return FakeHttpResponse(
+            200,
+            json.dumps([{"id": "Qwen4-35B-A3B-UD-Q4_K_XL--latest", "meta": {"n_ctx": 65536}}]),
+            {},
+        )
+
+    per_model, _ = _engine_ctx(http_get, "http://127.0.0.1:8080")
+    # Exact id, --latest stripped, and the lowercase fallback all resolve.
+    assert per_model["Qwen4-35B-A3B-UD-Q4_K_XL--latest"] == 65536
+    assert per_model["Qwen4-35B-A3B-UD-Q4_K_XL"] == 65536
+    assert per_model["qwen4-35b-a3b-ud-q4_k_xl"] == 65536
+
+
+def test_engine_ctx_registers_dash_to_colon_alias(tmp_path):
+    from curator.catalog import _engine_ctx
+
+    def http_get(url, headers=None, timeout=0.0):
+        return FakeHttpResponse(
+            200,
+            json.dumps([{"id": "inkling-2-mini--nvfp4", "meta": {"n_ctx": 8192}}]),
+            {},
+        )
+
+    per_model, _ = _engine_ctx(http_get, "http://127.0.0.1:8080")
+    assert per_model["inkling-2-mini--nvfp4"] == 8192
+    assert per_model["inkling-2-mini:nvfp4"] == 8192
+
+
 def test_prefixed_local_route_tombstones_stale_bare_route(tmp_path):
     store = Store(tmp_path / "curator.db")
     catalog = Catalog(store)

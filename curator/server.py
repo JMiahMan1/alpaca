@@ -266,7 +266,13 @@ def create_app(
         # through the harness: on-demand probes run the one-line probe, they do
         # not fall back to shelling out to the CLI.
         harness = OpenCodeClient()
-        curator = CuratorAPI(store or Store(), harness=harness, probe_executor=default_probe_executor(harness))
+        curator = CuratorAPI(
+            store or Store(),
+            harness=harness,
+            probe_executor=default_probe_executor(harness),
+            opencode_config_dir=os.environ.get("CURATOR_OPENCODE_CONFIG_DIR")
+            or (Path.home() / ".config" / "opencode"),
+        )
     runner = job_runner or harness_job_runner
     briefs = Path(brief_dir or os.environ.get("CURATOR_BRIEF_DIR", "data/curator/briefs"))
     @asynccontextmanager

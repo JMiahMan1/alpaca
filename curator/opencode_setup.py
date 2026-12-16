@@ -29,6 +29,9 @@ from urllib.parse import urlparse
 HOST_CONFIG = Path(os.environ.get("CURATOR_OPENCODE_HOST_CONFIG", "/opt/opencode-config"))
 HOST_AUTH = Path(os.environ.get("CURATOR_OPENCODE_HOST_AUTH", "/opt/opencode-auth.json"))
 
+# OpenCode namespaces local models as 'alpaca-local/<model>'.
+LOCAL_OPENCODE_PROVIDER = "alpaca-local"
+
 
 def merged_auth(host_auth: dict[str, Any], zen_key: str) -> dict[str, Any]:
     """The host's auth entries, with the Zen key in place when one is given."""
@@ -181,10 +184,17 @@ def sync_local_provider(
     config = _load_opencode_config(config_dir)
     if not isinstance(config, dict):
         config = {}
-    providers = config.get("providers")
+    providers = config.get("provider")
     if not isinstance(providers, dict):
         providers = {}
-        config["providers"] = providers
+        config["provider"] = providers
+
+    # OpenCode 2.5.1's config key is 'provider' (singular). A previous version
+    # wrote a stray 'providers' dict holding only 'alpaca-local'; drop it so it
+    # can never shadow the live singular key.
+    stray = config.get("providers")
+    if isinstance(stray, dict) and set(stray) == {"alpaca-local"}:
+        del config["providers"]
 
     base_url = f"{str(proxy_url).rstrip('/')}/v1"
     remote = _is_remote_host(str(proxy_url))
@@ -204,9 +214,16 @@ def sync_local_provider(
                 options["baseURL"] = base_url
 
     # Build the Alpaca Local provider from the discovered local models.
+    # OpenCode namespaces models as '<provider_key>/<model_key>', so strip a
+    # leading 'alpaca-local/' prefix from each model ID before using it as the
+    # key inside provider['alpaca-local']['models'].
     model_entries: dict[str, Any] = {}
     for route in models:
         model_id = _route_native_id(route)
+        if not model_id:
+            continue
+        if model_id.startswith(LOCAL_OPENCODE_PROVIDER + "/"):
+            model_id = model_id[len(LOCAL_OPENCODE_PROVIDER) + 1:]
         if not model_id:
             continue
         ctx = _route_context(route) or 8192

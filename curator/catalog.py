@@ -344,6 +344,32 @@ def _strip_local_prefix(native_id: str) -> str:
     return native_id[len(prefix):] if native_id.startswith(prefix) else native_id
 
 
+def _register_ctx(per_model: dict[str, int], key: str, ctx: int) -> None:
+    """Register n_ctx under a key and its normalized aliases.
+
+    llama-server /models reports ids like 'Qwen4-35B-A3B-UD-Q4_K_XL--latest'
+    while the proxy /v1/models reports 'Qwen4-35B-A3B-UD-Q4_K_XL', and
+    'inkling-2-mini--nvfp4' vs 'inkling-2-mini:nvfp4'. Register the exact id,
+    the id with a trailing '--latest' stripped, and '--' replaced with ':',
+    plus lowercase fallbacks, so a model lookup by any shape finds its ctx.
+    """
+    if not key or ctx is None:
+        return
+    aliases: set[str] = {key}
+    if key.endswith("--latest"):
+        aliases.add(key[: -len("--latest")])
+    aliases.add(key.replace("--", ":"))
+    lowered = key.lower()
+    if lowered != key:
+        aliases.add(lowered)
+        if lowered.endswith("--latest"):
+            aliases.add(lowered[: -len("--latest")])
+        aliases.add(lowered.replace("--", ":"))
+    for alias in aliases:
+        if alias:
+            per_model[alias] = ctx
+
+
 def _engine_ctx(http_get: HttpGet, engine_url: str) -> tuple[dict[str, int], int | None]:
     """Per-model name->n_ctx from ``/models`` plus a global n_ctx fallback from ``/props``.
 
@@ -371,8 +397,7 @@ def _engine_ctx(http_get: HttpGet, engine_url: str) -> tuple[dict[str, int], int
                 if ctx is None:
                     ctx = _int_or_none(item.get("n_ctx") or item.get("context_length"))
                 for key in (str(item.get("id") or "").strip(), str(item.get("alias") or "").strip()):
-                    if key and ctx is not None:
-                        per_model[key] = ctx
+                    _register_ctx(per_model, key, ctx)
     global_ctx: int | None = None
     props = _engine_props(http_get, engine_url)
     if props is not None:
