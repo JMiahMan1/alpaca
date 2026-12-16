@@ -352,6 +352,26 @@
     { id: "golden", kind: "garden", name: "Golden", goal: 10, stat: "perfects", label: "perfect gardens" },
     { id: "aurora", kind: "garden", name: "Aurora", goal: 15000, stat: "bestScore", label: "points in one game" },
   ];
+  // Seeded mini-missions: one pick from each of three tiers, drawn from the
+  // run seed so Today's Puzzle gives the whole family the same 3 daily missions.
+  const MISSION_TIERS = [
+    [
+      { id: "lines6", label: "Clear 6 lines", goal: 6 },
+      { id: "double", label: "Double bloom", goal: 1 },
+      { id: "combo3", label: "Combo x3", goal: 3 },
+    ],
+    [
+      { id: "cross", label: "Cross bloom", goal: 1 },
+      { id: "dew2", label: "2 Golden Dews", goal: 2 },
+      { id: "bouquet", label: "Color bouquet", goal: 1 },
+    ],
+    [
+      { id: "fever", label: "Bloom Fever", goal: 1 },
+      { id: "pod", label: "Chain bloom pod", goal: 1 },
+      { id: "combo5", label: "Combo x5", goal: 5 },
+    ],
+  ];
+  const MISSION_REWARD = 150;
   let garden = null;
 
   function defaultGarden() {
@@ -486,8 +506,56 @@
       podsBlossomed: 0,
       feversTriggered: 0,
       bouquets: 0,
+      missions: [], // [{id,label,goal,done,progress}] 3 seeded mini-missions
+      passedRivals: [], // initials overtaken this run
       heirloomCells: [], // cell keys placed by heirloom pieces (for glint rendering)
     };
+  }
+
+  // Pick one mission per tier from the run seed: deterministic, so Today's
+  // Puzzle gives the whole family the same 3 daily missions.
+  function pickMissions(seed) {
+    const r = rng(seed ^ 0x51a7f3);
+    const missions = [];
+    for (const tier of MISSION_TIERS) {
+      const pick = tier[Math.floor(r() * tier.length)];
+      missions.push({ id: pick.id, label: pick.label, goal: pick.goal, done: false, progress: 0 });
+    }
+    return missions;
+  }
+
+  // Advance every mission that cares about this event. Returns the list of
+  // missions that just completed (first time only), each awarded +150.
+  function advanceMissions(kind, n = 1) {
+    const justDone = [];
+    if (!g || !g.missions) return justDone;
+    for (const m of g.missions) {
+      if (m.done) continue;
+      let hit = false;
+      if (kind === "lines" && m.id === "lines6") { m.progress += n; hit = m.progress >= m.goal; }
+      else if (kind === "double" && m.id === "double" && n >= 2) { m.progress = m.goal; hit = true; }
+      else if (kind === "combo" && m.id === "combo3" && g.combo >= m.goal) { m.progress = m.goal; hit = true; }
+      else if (kind === "combo" && m.id === "combo5" && g.combo >= m.goal) { m.progress = m.goal; hit = true; }
+      else if (kind === "cross" && m.id === "cross" && n >= 2) { m.progress = m.goal; hit = true; }
+      else if (kind === "dew" && m.id === "dew2") { m.progress += n; hit = m.progress >= m.goal; }
+      else if (kind === "bouquet" && m.id === "bouquet" && n >= 1) { m.progress = m.goal; hit = true; }
+      else if (kind === "fever" && m.id === "fever" && g.fever > 0) { m.progress = m.goal; hit = true; }
+      else if (kind === "pod" && m.id === "pod" && n >= 1) { m.progress = m.goal; hit = true; }
+      if (hit && !m.done) {
+        m.done = true;
+        m.progress = m.goal;
+        justDone.push(m);
+      }
+    }
+    return justDone;
+  }
+
+  function missionAward(m) {
+    kit.addScore(MISSION_REWARD);
+    kit.toast(`Mission: ${m.label} (+${MISSION_REWARD})`, "#ffd166");
+    gardenSynth.bloomChord();
+    kit.fx.burst(W * 0.5, Math.min(140, H * 0.26), ["#ffd166", "#fff3a6", "#ff9f43", "#ffffff"], 24, { shape: "spark", speed: 250, size: 5, gravity: 300, life: 0.8 });
+    kit.haptic(22);
   }
 
   // Deals come from the game's own seeded stream, so Today's Puzzle gives
@@ -605,7 +673,7 @@
   }
 
   function snapshot() {
-    return JSON.stringify({ board: g.board, tray: g.tray, combo: g.combo, sinceClear: g.sinceClear, bestCombo: g.bestCombo, lines: g.lines, blooms: g.blooms, bankedLines: g.bankedLines || 0, bankedPerfects: g.bankedPerfects || 0, moves: g.moves, powers: g.powers, draws: g.draws, score: kit.score, dews: g.dews, podWarn: g.podWarn, pods: g.pods, sun: g.sun, fever: g.fever, dewsHarvested: g.dewsHarvested, podsBlossomed: g.podsBlossomed, feversTriggered: g.feversTriggered, bouquets: g.bouquets, heirloomCells: g.heirloomCells });
+    return JSON.stringify({ board: g.board, tray: g.tray, combo: g.combo, sinceClear: g.sinceClear, bestCombo: g.bestCombo, lines: g.lines, blooms: g.blooms, bankedLines: g.bankedLines || 0, bankedPerfects: g.bankedPerfects || 0, moves: g.moves, powers: g.powers, draws: g.draws, score: kit.score, dews: g.dews, podWarn: g.podWarn, pods: g.pods, sun: g.sun, fever: g.fever, dewsHarvested: g.dewsHarvested, podsBlossomed: g.podsBlossomed, feversTriggered: g.feversTriggered, bouquets: g.bouquets, heirloomCells: g.heirloomCells, missions: g.missions, passedRivals: g.passedRivals });
   }
   // Old saves may still carry hold/undo fields and rotate charges; they are
   // read and ignored. They could also hold several power-ups, so a restore
@@ -614,7 +682,7 @@
     const s = JSON.parse(json);
     const held = s.powers || {};
     const powers = held.bomb > 0 ? { bomb: 1, shuffle: 0 } : held.shuffle > 0 ? { bomb: 0, shuffle: 1 } : { bomb: 0, shuffle: 0 };
-    Object.assign(g, { board: s.board, tray: s.tray, combo: s.combo, sinceClear: s.sinceClear, bestCombo: s.bestCombo, lines: s.lines, blooms: s.blooms, bankedLines: Number.isFinite(s.bankedLines) ? s.bankedLines : 0, bankedPerfects: Number.isFinite(s.bankedPerfects) ? s.bankedPerfects : 0, moves: s.moves, powers, draws: s.draws, dews: Array.isArray(s.dews) ? s.dews : [], podWarn: s.podWarn || null, pods: Array.isArray(s.pods) ? s.pods : [], sun: Number.isFinite(s.sun) ? s.sun : 0, fever: Number.isFinite(s.fever) ? s.fever : 0, dewsHarvested: Number.isFinite(s.dewsHarvested) ? s.dewsHarvested : 0, podsBlossomed: Number.isFinite(s.podsBlossomed) ? s.podsBlossomed : 0, feversTriggered: Number.isFinite(s.feversTriggered) ? s.feversTriggered : 0, bouquets: Number.isFinite(s.bouquets) ? s.bouquets : 0, heirloomCells: Array.isArray(s.heirloomCells) ? s.heirloomCells : [] });
+    Object.assign(g, { board: s.board, tray: s.tray, combo: s.combo, sinceClear: s.sinceClear, bestCombo: s.bestCombo, lines: s.lines, blooms: s.blooms, bankedLines: Number.isFinite(s.bankedLines) ? s.bankedLines : 0, bankedPerfects: Number.isFinite(s.bankedPerfects) ? s.bankedPerfects : 0, moves: s.moves, powers, draws: s.draws, dews: Array.isArray(s.dews) ? s.dews : [], podWarn: s.podWarn || null, pods: Array.isArray(s.pods) ? s.pods : [], sun: Number.isFinite(s.sun) ? s.sun : 0, fever: Number.isFinite(s.fever) ? s.fever : 0, dewsHarvested: Number.isFinite(s.dewsHarvested) ? s.dewsHarvested : 0, podsBlossomed: Number.isFinite(s.podsBlossomed) ? s.podsBlossomed : 0, feversTriggered: Number.isFinite(s.feversTriggered) ? s.feversTriggered : 0, bouquets: Number.isFinite(s.bouquets) ? s.bouquets : 0, heirloomCells: Array.isArray(s.heirloomCells) ? s.heirloomCells : [], missions: Array.isArray(s.missions) ? s.missions : [], passedRivals: Array.isArray(s.passedRivals) ? s.passedRivals : [] });
     kit.setScore(s.score, { quiet: true });
   }
 
@@ -648,9 +716,14 @@
     const mode = nextMode;
     nextMode = "classic";
     g = newGame(mode);
+    g.missions = pickMissions(g.seed);
+    g.passedRivals = [];
+    nextMissionIndex = 0;
     pops.length = 0;
     blooms.length = 0;
     drag = null;
+    // Live family rivals: silent no-op if offline, non-JSON, or 404.
+    fetchRivals();
     const saved = loadSave(mode);
     if (saved) {
       g.seed = saved.seed;
@@ -664,6 +737,7 @@
     drainLabel = null;
     bestTarget = readModeBest(mode);
     bestBeaten = bestTarget !== null && kit.score > bestTarget;
+    refreshTarget();
     updateHud();
     checkStuck();
   }
@@ -672,6 +746,17 @@
   let drainLabel = null; // a lost streak's label, shown while it drains
   let bestTarget = null;
   let bestBeaten = false;
+  // Live family rivals fetched from /api/games/family-block-bloom, sorted
+  // ascending by score. nextRival is the lowest rival strictly above kit.score.
+  let familyRivals = [];
+  let nextRival = null;
+  // The active next-target string shown in the target pill above the board.
+  let nextTargetText = "";
+  // The milestone goal (from FLOWERS/THEMES) currently targeted when no rival
+  // or personal best is ahead; used to render '<delta> to unlock <name>'.
+  let nextMilestone = null;
+  // The mission strip: index of the first incomplete mission for the pill.
+  let nextMissionIndex = 0;
   // The meter and the score share one multiplier so the HUD never lies.
   function comboMult(combo) {
     return 1 + 0.5 * (combo - 1);
@@ -679,6 +764,57 @@
   function multLabel(combo) {
     const m = comboMult(combo);
     return `×${Number.isInteger(m) ? m : m.toFixed(1)}`;
+  }
+  // Fetch live family rival scores; silent no-op if offline, non-JSON, or 404.
+  function fetchRivals() {
+    try {
+      fetch("/api/games/family-block-bloom", { cache: "no-store" }).then((resp) => {
+        if (!resp.ok) return;
+        return resp.json();
+      }).then((data) => {
+        if (!data || !Array.isArray(data.scores)) return;
+        familyRivals = data.scores
+          .filter((s) => s && typeof s.initials === "string" && typeof s.score === "number")
+          .sort((a, b) => a.score - b.score);
+        refreshTarget();
+      }).catch(() => { /* silent no-op */ });
+    } catch (_) { /* silent no-op */ }
+  }
+  // Determine the active next-target above kit.score: rival, personal best,
+  // next locked garden milestone, or the crown.
+  function refreshTarget() {
+    if (!g) return;
+    const score = kit.score;
+    const personalBest = readModeBest(g.mode);
+    nextRival = null;
+    for (const r of familyRivals) {
+      if (r.score > score) { nextRival = r; break; }
+    }
+    if (nextRival) {
+      nextTargetText = `${nextRival.score - score} to pass ${nextRival.initials}`;
+      nextMilestone = null;
+      return;
+    }
+    if (personalBest !== null && personalBest > score) {
+      nextTargetText = `${personalBest - score} to new Best`;
+      nextMilestone = null;
+      return;
+    }
+    let best = null;
+    for (const item of FLOWERS.concat(THEMES)) {
+      if (!item.goal) continue;
+      const stat = garden.stats[item.stat];
+      if (stat >= item.goal) continue;
+      const delta = item.goal - stat;
+      if (!best || delta < best.delta) best = { item, delta };
+    }
+    if (best) {
+      nextTargetText = `${best.delta} to unlock ${best.item.name}`;
+      nextMilestone = best.item;
+      return;
+    }
+    nextTargetText = "#1 Garden Crown!";
+    nextMilestone = null;
   }
   function updateHud() {
     if (!g) return;
@@ -743,6 +879,9 @@
     g.tray[slot] = null;
     g.moves += 1;
     let gained = piece.cells.length;
+    const dewBefore = g.dewsHarvested;
+    const bouquetBefore = g.bouquets;
+    const podsBefore = g.podsBlossomed;
     const lines = res.rows.length + res.cols.length;
     const cross = res.rows.length > 0 && res.cols.length > 0;
     let heirloomClear = piece.heirloom;
@@ -859,10 +998,54 @@
     }
     kit.addScore(gained);
     checkNewBest();
+    // Phase 3: advance seeded mini-missions; award each first-time completion.
+    const justDone = [];
+    justDone.push(...advanceMissions("lines", lines));
+    justDone.push(...advanceMissions("double", lines));
+    justDone.push(...advanceMissions("combo", g.combo));
+    justDone.push(...advanceMissions("cross", cross ? 1 : 0));
+    justDone.push(...advanceMissions("dew", g.dewsHarvested - dewBefore));
+    justDone.push(...advanceMissions("bouquet", g.bouquets - bouquetBefore));
+    justDone.push(...advanceMissions("fever", g.fever > 0 ? 1 : 0));
+    justDone.push(...advanceMissions("pod", g.podsBlossomed - podsBefore));
+    for (const m of justDone) missionAward(m);
+    // Live rival overtakes: celebrate each family rival passed this run.
+    for (const riv of familyRivals) {
+      if (riv.score < kit.score && !g.passedRivals.includes(riv.initials)) {
+        g.passedRivals.push(riv.initials);
+        kit.toast(`Passed ${riv.initials}!`, "#ffd166");
+        kit.fx.burst(W * 0.5, Math.min(140, H * 0.26), ["#ffd166", "#fff3a6", "#ff9f43", "#ffffff"], 20, { shape: "spark", speed: 240, size: 5, gravity: 300, life: 0.8 });
+        gardenSynth.bloomChord();
+        kit.haptic(20);
+      }
+    }
+    refreshTarget();
     if (!g.tray.some(Boolean)) deal();
     updateHud();
     if (g.fever > 0) g.fever -= 1;
     save();
+    // Danger zone: board >= 46 occupied (72%+) or a tray piece down to 1-2
+    // placements while at least one piece still fits.
+    let occupied = 0;
+    for (const v of g.board) if (v) occupied += 1;
+    let danger = occupied >= 46;
+    if (!danger) {
+      let anyFits = false;
+      let lowPiece = false;
+      for (const piece of g.tray) {
+        if (!piece) continue;
+        let placements = 0;
+        for (let rr = 0; rr < N && placements <= 2; rr++) {
+          for (let cc = 0; cc < N && placements <= 2; cc++) {
+            if (fits(g.board, piece.cells, rr, cc)) placements += 1;
+          }
+        }
+        if (placements > 0) anyFits = true;
+        if (placements >= 1 && placements <= 2) lowPiece = true;
+      }
+      danger = lowPiece && anyFits;
+    }
+    g.danger = danger;
     checkStuck();
     return true;
   }
@@ -1044,11 +1227,15 @@
       kit.toast("No room! Use a power-up below.", "#ffd166");
       return;
     }
-    stuckTimer = 0.9;
+    stuckTimer = 1.15;
+    // Record which tray pieces are trapped so the post-mortem can highlight them.
+    g.stuckSlots = g.tray.map((p, i) => (p ? i : null)).filter((i) => i !== null);
   }
 
   function finish() {
     g.over = true;
+    // Capture the previous personal best before kit.gameOver refreshes it.
+    const prevBest = readModeBest(g.mode);
     bankStats(kit.score); // bank the rest of this game's lines and perfects
     clearSave(g.mode);
     try {
@@ -1062,19 +1249,27 @@
     } catch (_) {
       /* storage blocked */
     }
-    // The game-over card carries the best-score story (toasts are hidden
-    // behind the card overlay).
+    // Rich game-over stats: Lines, Best combo, Missions X/3, plus Golden dews /
+    // Chain blooms / Perfect gardens whenever greater than zero.
+    const stats = [["Lines", g.lines], ["Best combo", g.bestCombo], ["Missions", `${g.missions.filter((m) => m.done).length}/3`]];
+    if (g.dewsHarvested > 0) stats.push(["Golden dews", g.dewsHarvested]);
+    if (g.podsBlossomed > 0) stats.push(["Chain blooms", g.podsBlossomed]);
+    if (g.blooms > 0) stats.push(["Perfect gardens", g.blooms]);
+    // Game-over reason: new best, so close to best/rival, or the classic line.
     let reason = "No more room in the garden";
-    if (bestTarget !== null) {
-      if (kit.score > bestTarget) reason = `New best! You beat ${FK.fmt(bestTarget)}.`;
-      else if (bestTarget - kit.score > 0 && bestTarget - kit.score <= bestTarget * 0.2) reason = `So close! ${FK.fmt(bestTarget - kit.score)} points from your best`;
+    if (prevBest !== null && prevBest > 0 && kit.score > prevBest) {
+      reason = `New personal best! +${kit.score - prevBest} over your old record`;
+    } else if (prevBest !== null && prevBest > kit.score && prevBest - kit.score <= 300) {
+      reason = `So close! Only ${prevBest - kit.score} pts from your best!`;
+    } else if (nextRival && nextRival.score - kit.score <= 350) {
+      reason = `So close! Only ${nextRival.score - kit.score} pts behind ${nextRival.initials}!`;
     }
     updateHud();
     kit.gameOver({
       reason,
       emoji: "🌻",
       title: g.mode === "daily" ? "Today's Puzzle done" : "Garden full!",
-      stats: [["Lines", g.lines], ["Best combo", g.bestCombo], ["Perfect gardens", g.blooms]],
+      stats,
     });
   }
 
@@ -1306,6 +1501,7 @@
   let clock = 0;
   let flash = 0;
   let hitStop = 0; // 35 ms freeze on multi-line / cross clears before the ripple
+  let dangerEntered = false; // play the soft danger pulse once per danger entry
   let bloomBonus = { points: 0, label: "", chime: false }; // accumulated this turn
   // Visual spring-in animation for tray slots after a deal. The deal state is
   // set immediately (deterministic for __bloom / sim); only the visual slots
@@ -1910,6 +2106,33 @@
         if (g.podWarn && g.podWarn.r === r && g.podWarn.c === c && !v) drawPodWarn(x + s / 2, y + s / 2, s);
       }
     }
+    // Post-mortem freeze: softly dim the board cells by ~20% while stuckTimer
+    // runs, so the trapped piece is the focus.
+    if (stuckTimer > 0) {
+      ctx.fillStyle = "rgba(10, 8, 16, 0.2)";
+      roundRect(ctx, L.bx, L.by, size, size, s * 0.16);
+      ctx.fill();
+    }
+    // Danger-zone vignette: a gentle pulsing coral-amber edge glow around the
+    // board frame when the garden is clogging up (respects reduced motion).
+    if (g.danger && !g.over && !FK.reducedMotion) {
+      const pulse = 0.5 + 0.5 * Math.sin(clock * 4);
+      if (!dangerEntered) {
+        dangerEntered = true;
+        gardenSynth.tock(); // soft low-pitch pulse on danger entry
+        kit.sound.tone(140, 0.35, { type: "triangle", slide: 110, vol: 0.10 });
+      }
+      ctx.strokeStyle = `rgba(255,110,60,${0.45 + 0.25 * pulse})`;
+      ctx.lineWidth = 5;
+      roundRect(ctx, L.bx - 10, L.by - 10, size + 20, size + 20, 20);
+      ctx.stroke();
+      ctx.strokeStyle = `rgba(255,209,102,${0.35 + 0.2 * pulse})`;
+      ctx.lineWidth = 2;
+      roundRect(ctx, L.bx - 12, L.by - 12, size + 24, size + 24, 22);
+      ctx.stroke();
+    } else if (!g.danger || g.over || FK.reducedMotion) {
+      dangerEntered = false;
+    }
     // Board frame glow during fever + compact badge on the top rim.
     if (g.fever > 0) {
       const pulse = 0.5 + 0.5 * Math.sin(clock * 6);
@@ -1953,6 +2176,63 @@
         ctx.globalAlpha = 1;
       }
     }
+  }
+
+  // Compact target pill drawn on canvas just above the board: the live family
+  // rival / next goal the player is chasing this run. Centered on the board so
+  // it never overlaps the HUD (#fk-hud), #bb-best, or the board frame.
+  function drawTargetPill() {
+    if (!g || g.over || !nextTargetText) return;
+    const s = L.cell;
+    const size = s * N;
+    const cx = L.bx + size / 2;
+    const y = L.by - s * 0.5;
+    const padX = s * 0.55;
+    const h = s * 0.52;
+    ctx.font = `700 ${Math.max(10, s * 0.38)}px system-ui, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const w = ctx.measureText(nextTargetText).width + padX * 2;
+    ctx.fillStyle = "rgba(20, 12, 60, 0.72)";
+    ctx.strokeStyle = "rgba(255, 209, 102, 0.5)";
+    ctx.lineWidth = 2;
+    roundRect(ctx, cx - w / 2, y - h / 2, w, h, h / 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#ffe066";
+    ctx.fillText(nextTargetText, cx, y);
+    ctx.textAlign = "start";
+    ctx.textBaseline = "alphabetic";
+  }
+
+  // Compact mission strip: one subtle pill showing the next incomplete mission
+  // plus "N/3" dots, stacked just above the target pill.
+  function drawMissionStrip() {
+    if (!g || g.over || !g.missions) return;
+    const s = L.cell;
+    const size = s * N;
+    const cx = L.bx + size / 2;
+    const y = L.by - s * 1.06;
+    const done = g.missions.filter((m) => m.done).length;
+    const next = g.missions.find((m) => !m.done);
+    const label = next ? `${done}/3 · ${next.label}` : "3/3 missions";
+    const padX = s * 0.5;
+    const h = s * 0.44;
+    ctx.font = `700 ${Math.max(10, s * 0.34)}px system-ui, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const w = ctx.measureText(label).width + padX * 2;
+    const doneNext = next ? next.done : false;
+    ctx.fillStyle = doneNext ? "rgba(67, 176, 92, 0.55)" : "rgba(20, 12, 60, 0.62)";
+    ctx.strokeStyle = doneNext ? "rgba(67, 176, 92, 0.7)" : "rgba(255, 209, 102, 0.45)";
+    ctx.lineWidth = 2;
+    roundRect(ctx, cx - w / 2, y - h / 2, w, h, h / 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = doneNext ? "#43b05c" : "#ffe066";
+    ctx.fillText(label, cx, y);
+    ctx.textAlign = "start";
+    ctx.textBaseline = "alphabetic";
   }
 
   function drawClearBeams(lines) {
@@ -2087,6 +2367,18 @@
       ctx.fillStyle = "rgba(255,255,255,0.35)";
       roundRect(ctx, sl.x, sl.y, sl.w, sl.h, 16);
       ctx.fill();
+      // Post-mortem freeze: pulse the trapped tray slot(s) in vivid coral-gold.
+      const isStuck = stuckTimer > 0 && Array.isArray(g.stuckSlots) && g.stuckSlots.includes(i);
+      if (isStuck) {
+        const pulse = 0.5 + 0.5 * Math.sin(clock * 8);
+        ctx.strokeStyle = `rgba(255, 140, 60, ${0.7 + 0.3 * pulse})`;
+        ctx.lineWidth = 3;
+        roundRect(ctx, sl.x + 1, sl.y + 1, sl.w - 2, sl.h - 2, 14);
+        ctx.stroke();
+        ctx.fillStyle = "rgba(255, 209, 102, 0.16)";
+        roundRect(ctx, sl.x, sl.y, sl.w, sl.h, 16);
+        ctx.fill();
+      }
       const piece = g.tray[i];
       if (!piece || (drag && drag.slot === i)) continue;
       const anim = dealAnim[i];
@@ -2200,6 +2492,35 @@
     const real = g;
     if (!g || kit.state === "title") g = demoGarden();
     drawBoard();
+    if (g && kit.state === "playing") {
+      drawTargetPill();
+      drawMissionStrip();
+    }
+    // Post-mortem freeze: crisp centered banner over the board rim naming the
+    // trapped piece while stuckTimer runs.
+    if (g && stuckTimer > 0) {
+      const s = L.cell;
+      const size = s * N;
+      const cx = L.bx + size / 2;
+      const y = L.by + size * 0.42;
+      const padX = s * 0.7;
+      const h = s * 0.62;
+      const pulse = 0.5 + 0.5 * Math.sin(clock * 6);
+      ctx.font = `700 ${Math.max(12, s * 0.42)}px system-ui, sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      const w = ctx.measureText("No room left!").width + padX * 2;
+      ctx.fillStyle = `rgba(20, 12, 60, ${0.8 + 0.15 * pulse})`;
+      ctx.strokeStyle = `rgba(255, 140, 60, ${0.85 + 0.15 * pulse})`;
+      ctx.lineWidth = 3;
+      roundRect(ctx, cx - w / 2, y - h / 2, w, h, h / 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "#ffe066";
+      ctx.fillText("No room left!", cx, y);
+      ctx.textAlign = "start";
+      ctx.textBaseline = "alphabetic";
+    }
     drawVineBorder();
     drawSlots();
     drawButtons();
