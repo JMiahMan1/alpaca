@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -872,3 +873,96 @@ def test_ai_review_endpoint(client, store, monkeypatch):
 def test_ai_review_endpoint_missing_job(client):
     res = client.post("/api/jobs/no_such_job/ai-review", json={"auto_fixup": True})
     assert res.status_code == 404
+
+
+def test_ai_review_endpoint_empty_body_defaults_auto_fixup_true(client, store, monkeypatch):
+    store.execute(
+        "INSERT INTO jobs (id, state, base_sha, worktree, privacy, created_at, updated_at)"
+        " VALUES (?, 'awaiting_review', 'base', '/tmp/wt', 'private', ?, ?)",
+        ("job_ai_empty", utc_now_iso(), utc_now_iso()),
+    )
+    captured = {}
+
+    def fake_ai_review(self, job_id, *, auto_fixup=True, max_fixup_rounds=2, on_queue_fixup=None):
+        captured["auto_fixup"] = auto_fixup
+        return {"status": "approved", "reviewer_model": "reviewer-x"}
+
+    import curator.api as api_mod
+    orig = api_mod.CuratorAPI.ai_review_job
+    api_mod.CuratorAPI.ai_review_job = fake_ai_review
+    try:
+        # No JSON body at all: must not 422.
+        res = client.post("/api/jobs/job_ai_empty/ai-review")
+    finally:
+        api_mod.CuratorAPI.ai_review_job = orig
+    assert res.status_code == 200, res.text
+    assert captured["auto_fixup"] is True
+
+
+def test_auto_ai_review_on_job_completion(api, store, tmp_path, worktree, monkeypatch):
+    monkeypatch.setenv("CURATOR_AUTO_AI_REVIEW", "1")
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    brief = tmp_path / "brief.md"
+    brief.write_text("do it\n")
+    api.supervisor.create_job(worktree=str(worktree), brief_path=str(brief))
+
+    captured = {}
+
+    def fake_ai_review(self, job_id, *, auto_fixup=True, max_fixup_rounds=2, on_queue_fixup=None):
+        captured["called"] = True
+        captured["auto_fixup"] = auto_fixup
+        return {"status": "approved"}
+
+    import curator.api as api_mod
+    orig = api_mod.CuratorAPI.ai_review_job
+    api_mod.CuratorAPI.ai_review_job = fake_ai_review
+    try:
+        def runner(curator, request, job_id):
+            curator.store.execute("UPDATE jobs SET state='awaiting_review' WHERE id=?", (job_id,))
+        app = create_app(api, job_runner=runner, brief_dir=tmp_path / "briefs")
+        test_client = TestClient(app)
+        resp = test_client.post("/api/jobs", json={"worktree": str(worktree), "brief": "x"})
+        assert resp.status_code == 202
+        assert wait_for(lambda: captured.get("called") is True)
+        assert captured["auto_fixup"] is True
+    finally:
+        api_mod.CuratorAPI.ai_review_job = orig
+
+
+def test_sweep_auto_reviews_committed_and_pushed_job(api, tmp_path, monkeypatch):
+    monkeypatch.setenv("CURATOR_AUTO_AI_REVIEW", "1")
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    store = api.store
+    job_id = "job_sweep_pushed"
+    store.execute(
+        "INSERT INTO jobs (id, state, base_sha, worktree, privacy, created_at, updated_at)"
+        " VALUES (?, 'done', 'base', '/tmp/wt', 'private', ?, ?)",
+        (job_id, utc_now_iso(), utc_now_iso()),
+    )
+    r = utc_now_iso()
+    store.execute(
+        "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
+        " VALUES (?, 1, 'committed_and_pushed', ?, ?)",
+        (job_id, json.dumps({"note": "pushed"}), r),
+    )
+
+    captured = {}
+
+    def fake_ai_review(self, job_id, *, auto_fixup=True, max_fixup_rounds=2, on_queue_fixup=None):
+        captured["called"] = True
+        return {"status": "approved"}
+
+    import curator.api as api_mod
+    import curator.server as server_mod
+    orig_ai = api_mod.CuratorAPI.ai_review_job
+    api_mod.CuratorAPI.ai_review_job = fake_ai_review
+    orig_select = server_mod.select_reviewer_route
+    server_mod.select_reviewer_route = lambda c, j: {"native_id": "reviewer-x--q4_k_m", "id": "reviewer-x--q4_k_m"}
+    try:
+        monkeypatch.setattr(api, "refresh_catalog", lambda **kw: RefreshReport(0, 0, 0, 0))
+        app = create_app(api)
+        app.state.sweep_once()
+        assert captured.get("called") is True
+    finally:
+        api_mod.CuratorAPI.ai_review_job = orig_ai
+        server_mod.select_reviewer_route = orig_select

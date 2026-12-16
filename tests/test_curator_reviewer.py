@@ -7,7 +7,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from curator.api import CuratorAPI
+from curator.api import CuratorAPI, LocalProbeBusy
 from curator.reviewer import (
     MAX_AI_FIXUP_ROUNDS,
     build_fixup_brief,
@@ -24,11 +24,15 @@ from tests.curator_fakes import FakeHarness, commit_file, git_head, init_worktre
 class FakeRoute:
     """A minimal route row exposing native_id, rating, health, free."""
 
-    def __init__(self, native_id: str, rating: float = 0.0, health: str = "ok", free: bool = True):
+    def __init__(self, native_id: str, rating: float = 0.0, health: str = "ok",
+                 free: bool = True, privacy_class: str = "hosted",
+                 concurrency_group: str = ""):
         self.native_id = native_id
         self.rating = rating
         self.health = health
         self.free = free
+        self.privacy_class = privacy_class
+        self.concurrency_group = concurrency_group
 
     def get(self, key, default=None):
         return getattr(self, key, default)
@@ -93,10 +97,12 @@ def add_commit_event(store, job_id, sha):
 def test_select_reviewer_route_prefers_independent_high_rated_model(tmp_path, monkeypatch):
     store = make_store(tmp_path)
     worker_model = "qwen3-30b--q4_k_m"
+    # policy.select() returns ranked highest-rated-healthy first: worker first,
+    # then the highest-rated independent reviewer, then lower-rated ones.
     routes = [
         FakeRoute(worker_model, rating=9.0),            # the worker: must be skipped
-        FakeRoute("reviewer-a--q4_k_m", rating=5.0),     # healthy but lower rated
         FakeRoute("reviewer-b--q4_k_m", rating=8.5),     # highest-rated independent
+        FakeRoute("reviewer-a--q4_k_m", rating=5.0),     # healthy but lower rated
     ]
 
     def fake_select(store, constraints, routes, probe_states, scores):
@@ -111,6 +117,29 @@ def test_select_reviewer_route_prefers_independent_high_rated_model(tmp_path, mo
     assert chosen is not None
     assert chosen.native_id == "reviewer-b--q4_k_m"
     assert chosen.native_id != worker_model
+
+
+def test_select_reviewer_route_never_leaks_hosted_when_private(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    worker_model = "qwen3-30b--q4_k_m"
+    routes = [
+        FakeRoute(worker_model, rating=9.0, privacy_class="local", free=True),
+        FakeRoute("hosted-reviewer--q4_k_m", rating=8.5, privacy_class="hosted", free=True),
+        FakeRoute("local-reviewer--q4_k_m", rating=7.0, privacy_class="local", free=True),
+    ]
+
+    def fake_select(store, constraints, routes, probe_states, scores):
+        return FakeSelection([])  # policy.select returns nothing -> fallback scan
+
+    import curator.reviewer as reviewer
+    monkeypatch.setattr(reviewer, "select", fake_select)
+
+    curator = FakeCurator(store, routes=routes)
+    job = {"model": worker_model, "privacy": "private"}
+    chosen = select_reviewer_route(curator, job)
+    assert chosen is not None
+    assert chosen.privacy_class == "local"
+    assert chosen.native_id == "local-reviewer--q4_k_m"
 
 
 def test_select_reviewer_route_falls_back_to_only_healthy_route(tmp_path, monkeypatch):
@@ -144,6 +173,80 @@ def test_select_reviewer_route_returns_none_when_no_healthy_route(tmp_path, monk
     curator = FakeCurator(store, routes=routes)
     job = {"model": "x", "privacy": "private"}
     assert select_reviewer_route(curator, job) is None
+
+
+# ------------------------------------------------------------------ _run_reviewer
+
+def _recording_executor(calls):
+    def factory(harness, cwd):
+        def probe(native_id, prompt, timeout, _cwd):
+            calls.append((native_id, prompt, timeout, _cwd))
+            class Result:
+                stdout = "reviewer-ready\n"
+            return Result()
+        return probe
+    return factory
+
+
+def test_run_reviewer_uses_positional_args(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    calls = []
+    monkeypatch.setattr("curator.probes.harness_executor", _recording_executor(calls))
+
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path / "wt")))
+    route = FakeRoute("reviewer-x--q4_k_m", rating=8.0, privacy_class="local", free=True,
+                      concurrency_group="local:single-gpu")
+    wt = str(tmp_path / "wt")
+    result = api._run_reviewer(route, wt, "brief.md", None, "base")
+    assert result == "reviewer-ready\n"
+    assert len(calls) == 1
+    native_id, prompt, timeout, cwd = calls[0]
+    assert native_id == "reviewer-x--q4_k_m"
+    assert "## Brief" in prompt and "## Git diff" in prompt
+    assert timeout == 120.0
+    assert cwd == wt
+
+
+def test_run_reviewer_local_guard_busy_when_lock_held(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    monkeypatch.setattr("curator.probes.harness_executor", _recording_executor([]))
+
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path / "wt")))
+    route = FakeRoute("reviewer-x--q4_k_m", rating=8.0, privacy_class="local", free=True,
+                      concurrency_group="local:single-gpu")
+    wt = str(tmp_path / "wt")
+
+    lock = api._probe_lock_for("local:single-gpu")
+    assert lock.acquire(blocking=False)
+    try:
+        try:
+            api._run_reviewer(route, wt, "brief.md", None, "base")
+            raise AssertionError("expected LocalProbeBusy")
+        except LocalProbeBusy:
+            pass
+    finally:
+        lock.release()
+
+    result = api._run_reviewer(route, wt, "brief.md", None, "base")
+    assert result == "reviewer-ready\n"
+
+
+def test_run_reviewer_hosted_route_not_gated_by_local_lock(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    monkeypatch.setattr("curator.probes.harness_executor", _recording_executor([]))
+
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path / "wt")))
+    route = FakeRoute("hosted-reviewer", rating=8.0, privacy_class="hosted", free=True,
+                      concurrency_group="account:openrouter")
+    wt = str(tmp_path / "wt")
+
+    lock = api._probe_lock_for("local:single-gpu")
+    assert lock.acquire(blocking=False)
+    try:
+        result = api._run_reviewer(route, wt, "brief.md", None, "base")
+        assert result == "reviewer-ready\n"
+    finally:
+        lock.release()
 
 
 # ------------------------------------------------------------------ parse_review_verdict

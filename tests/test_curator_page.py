@@ -318,3 +318,40 @@ assert.equal(c.reviewLabel(null), 'Not reviewed');
 assert.equal(c.reviewLabel({}), 'Not reviewed');
 """
     )
+
+
+def test_review_pill_class():
+    run_node(
+        """
+assert.equal(c.reviewPillClass('Accepted'), 'curator-ok');
+assert.equal(c.reviewPillClass('AI reviewed & committed'), 'curator-ok');
+assert.equal(c.reviewPillClass('Committed & pushed'), 'curator-ok');
+assert.equal(c.reviewPillClass('Accepted with fixes'), 'curator-throttled');
+assert.equal(c.reviewPillClass('AI found issues'), 'curator-throttled');
+assert.equal(c.reviewPillClass('Rejected'), 'curator-bad');
+assert.equal(c.reviewPillClass('Not reviewed'), 'curator-unknown');
+assert.equal(c.reviewPillClass(null), 'curator-unknown');
+assert.equal(c.reviewPillClass(undefined), 'curator-unknown');
+"""
+    )
+
+
+def test_ai_issues_rendering():
+    run_node(
+        """
+assert.equal(c.renderAiIssues(null), '');
+assert.equal(c.renderAiIssues({}), '');
+assert.equal(c.renderAiIssues({ai_issues: null}), '');
+assert.equal(c.renderAiIssues({ai_issues: []}), '');
+const html = c.renderAiIssues({ai_issues: [
+  {severity: 'high', file: 'src/a.py', detail: 'fix the typo'},
+  {severity: 'low', file: 'src/b.py', detail: 'minor'},
+]});
+assert.ok(html.includes('AI review issues'));
+assert.ok(html.includes('src/a.py: fix the typo'));
+assert.ok(html.includes('src/b.py: minor'));
+assert.ok(html.includes('curator-throttled'));
+const none = c.renderAiIssues({ai_issues: [], review: {decision: 'accepted'}});
+assert.equal(none, '');
+"""
+    )

@@ -208,6 +208,33 @@ function nextPollDelay(activeTab, visible) {
     return activeTab === 'curator' && visible ? 10000 : null;
 }
 
+function escapeHtml(value) {
+    return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+// Review-pill badge class: green for accepted/AI-reviewed/committed, amber
+// for accepted-with-fixes / AI-found-issues, red for rejected.
+function reviewPillClass(review) {
+    if (review === 'Accepted' || review === 'AI reviewed & committed' || review === 'Committed & pushed')
+        return 'curator-ok';
+    if (review === 'Accepted with fixes' || review === 'AI found issues') return 'curator-throttled';
+    if (review === 'Rejected') return 'curator-bad';
+    return 'curator-unknown';
+}
+
+// AI review issues block, rendered for any job that carries ai_issues.
+function renderAiIssues(job) {
+    const aiIssues = Array.isArray(job && job.ai_issues) ? job.ai_issues : [];
+    if (!aiIssues.length) return '';
+    const aiIssueList = aiIssues.map((issue) => `<li><span class="curator-pill curator-throttled">${escapeHtml(String(issue.severity))}</span> ${escapeHtml(String(issue.file || ''))}: ${escapeHtml(String(issue.detail || ''))}</li>`).join('');
+    return `<div class="curator-detail-block"><div class="curator-detail-label">AI review issues</div><ul class="curator-fixup-list">${aiIssueList}</ul></div>`;
+}
+
 if (typeof module !== 'undefined' && module.exports) module.exports = {
     shortModel,
     formatDuration,
@@ -224,6 +251,9 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {
     resetCountdown,
     splitJobs,
     nextPollDelay,
+    escapeHtml,
+    reviewPillClass,
+    renderAiIssues,
 };
 
 if (typeof document !== 'undefined') {
@@ -397,9 +427,6 @@ if (typeof document !== 'undefined') {
                 const fixups = Array.isArray(job.fixups) ? job.fixups : [];
                 const fixupPill = fixups.length > 0 ? `<span class="curator-pill curator-fixup">Fix-ups ${fixups.length}</span>` : '';
                 const review = reviewLabel(job.review);
-                const reviewPillClass = review === 'Accepted' ? 'curator-ok'
-                    : (review === 'Accepted with fixes' ? 'curator-throttled'
-                        : (review === 'Rejected' ? 'curator-bad' : 'curator-unknown'));
                 const needsReview = job.state === 'awaiting_review' && !job.review;
                 const reviewPill = needsReview ? '<span class="curator-pill curator-throttled">Needs review</span>' : '';
                 return `<button type="button" class="curator-job" data-job="${escapeHtml(job.id)}">
@@ -412,7 +439,7 @@ if (typeof document !== 'undefined') {
                             <span class="curator-muted">${escapeHtml(runTime)}</span>
                             ${fixupPill}
                             ${reviewPill}
-                            <span class="curator-pill ${reviewPillClass}">${escapeHtml(review)}</span>
+                            <span class="curator-pill ${reviewPillClass(review)}">${escapeHtml(review)}</span>
                         </span>
                     </button>
                     <div class="curator-events d-none" id="curator-events-${escapeHtml(job.id)}"></div>`;
@@ -420,26 +447,30 @@ if (typeof document !== 'undefined') {
             return `<div class="curator-card"><div class="curator-card-title">Recent jobs (${recentJobs.length})</div>${rows}</div>`;
         }
 
+        function renderAiIssues(job) {
+            const aiIssues = Array.isArray(job && job.ai_issues) ? job.ai_issues : [];
+            if (!aiIssues.length) return '';
+            const aiIssueList = aiIssues.map((issue) => `<li><span class="curator-pill curator-throttled">${escapeHtml(String(issue.severity))}</span> ${escapeHtml(String(issue.file || ''))}: ${escapeHtml(String(issue.detail || ''))}</li>`).join('');
+            return `<div class="curator-detail-block"><div class="curator-detail-label">AI review issues</div><ul class="curator-fixup-list">${aiIssueList}</ul></div>`;
+        }
+
         function renderReviewControls(job) {
-            if (!job || job.state !== 'awaiting_review') return '';
+            if (!job) return '';
             const id = escapeHtml(job.id);
-            const aiIssues = Array.isArray(job.ai_issues) ? job.ai_issues : [];
-            const aiIssueList = aiIssues.length
-                ? `<ul class="curator-fixup-list">${aiIssues.map((issue) => `<li><span class="curator-pill curator-throttled">${escapeHtml(String(issue.severity))}</span> ${escapeHtml(String(issue.file || ''))}: ${escapeHtml(String(issue.detail || ''))}</li>`).join('')}</ul>`
+            const isAwaiting = job.state === 'awaiting_review';
+            const review = job.review && job.review.decision;
+            const isCommittedPushed = isAwaiting ? false : (review === 'committed_and_pushed' && job.state === 'done');
+            if (!isAwaiting && !isCommittedPushed) return '';
+            const reviewButtons = isAwaiting
+                ? `<button type="button" class="btn btn-secondary curator-review-btn" data-review-decision="accepted" data-review-job="${id}">Approve</button>
+                   <button type="button" class="btn btn-secondary curator-review-btn" data-review-decision="accepted_with_fixes" data-review-job="${id}">Request fixup</button>
+                   <button type="button" class="btn btn-secondary curator-review-btn" data-review-decision="rejected" data-review-job="${id}">Reject</button>`
                 : '';
-            const aiIssueBlock = aiIssues.length
-                ? `<div class="curator-detail-block"><div class="curator-detail-label">AI review issues</div>${aiIssueList}</div>`
-                : '';
+            const aiReviewButton = `<button type="button" class="btn btn-primary curator-ai-review-btn" data-ai-review-job="${id}">AI Review</button>`;
             return `<div class="curator-detail-block">
-                    <div class="curator-detail-label">Review this job</div>
-                    <input type="text" class="curator-review-note-input" data-review-note="${id}" placeholder="Note (optional)" maxlength="500">
-                    <div class="curator-review-actions">
-                        <button type="button" class="btn btn-secondary curator-review-btn" data-review-decision="accepted" data-review-job="${id}">Approve</button>
-                        <button type="button" class="btn btn-secondary curator-review-btn" data-review-decision="accepted_with_fixes" data-review-job="${id}">Request fixup</button>
-                        <button type="button" class="btn btn-secondary curator-review-btn" data-review-decision="rejected" data-review-job="${id}">Reject</button>
-                        <button type="button" class="btn btn-primary curator-ai-review-btn" data-ai-review-job="${id}">AI Review</button>
-                    </div>
-                    ${aiIssueBlock}
+                    <div class="curator-detail-label">${isAwaiting ? 'Review this job' : 'AI review'}</div>
+                    ${isAwaiting ? `<input type="text" class="curator-review-note-input" data-review-note="${id}" placeholder="Note (optional)" maxlength="500">` : ''}
+                    <div class="curator-review-actions">${reviewButtons}${aiReviewButton}</div>
                 </div>`;
         }
 
@@ -496,7 +527,7 @@ if (typeof document !== 'undefined') {
         function renderJobDetail(jobId, box) {
             const job = findJob(jobId);
             const previous = eventsHtml.has(jobId) ? eventsHtml.get(jobId) : null;
-            box.innerHTML = `${renderReviewControls(job)}${renderFixupReasons(job)}${renderReviewNote(job)}${renderLastCommit(job)}
+            box.innerHTML = `${renderReviewControls(job)}${renderAiIssues(job)}${renderFixupReasons(job)}${renderReviewNote(job)}${renderLastCommit(job)}
                 <div class="curator-detail-block curator-events-block">
                     <div class="curator-detail-label">Events</div>
                     <div class="curator-event-list">${previous == null ? '<div class="curator-muted">Loading events...</div>' : previous}</div>
@@ -857,13 +888,21 @@ if (typeof document !== 'undefined') {
 
         async function doAIReview(jobId) {
             try {
-                await getJson(`jobs/${encodeURIComponent(jobId)}/ai-review`, {
+                const res = await getJson(`jobs/${encodeURIComponent(jobId)}/ai-review`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ auto_fixup: true }),
+                    body: '{}',
                 });
                 errorMessage = '';
-                setStatus('AI review started.');
+                const status = res && res.status;
+                if (status === 'approved') setStatus('AI review approved.');
+                else if (status === 'fixup_queued') {
+                    const n = res && res.issues ? res.issues.length : 0;
+                    setStatus(`AI found ${n} issue(s); fixup queued.`);
+                } else if (status === 'issues_noted') setStatus('AI found issues; no fixup queued.');
+                else if (status === 'no_reviewer_available') setStatus('No reviewer available right now.');
+                else if (status === 'no_verified_commit') setStatus('No verified commit to review.');
+                else setStatus(`AI review complete: ${String(status || 'done')}.`);
             } catch (err) {
                 setStatus(`AI review failed: ${err.message}`);
             } finally {

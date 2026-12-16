@@ -2,8 +2,8 @@
 
 A finished job lands in ``awaiting_review``. The reviewer picks a *different*
 high-rated healthy route than the worker (an independent second opinion), reads
-the brief plus the committed diff, asks for a strict JSON verdict, and — when
-issues are found and auto-fixup is enabled — writes a crisp fixup brief and
+the brief plus the committed diff, asks for a strict JSON verdict, and - when
+issues are found and auto-fixup is enabled - writes a crisp fixup brief and
 queues a fixup run back onto the priority queue. Up to ``MAX_AI_FIXUP_ROUNDS``
 (2) fixup rounds are attempted before the job is left in ``awaiting_review``
 for human inspection.
@@ -16,7 +16,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from .policy import Constraints, select
+from .policy import Constraints, bootstrap_scores, select
 
 #: At most this many AI fixup rounds are queued for one job before escalating
 #: to human review. Keeps the automatic fixup loop bounded.
@@ -49,6 +49,28 @@ def _healthy(route: Any) -> bool:
     return state not in {"unavailable", "rate_limited", "quota_exhausted", "paid_only", "safety_blocked"}
 
 
+def _author_model(curator: Any, job: dict[str, Any]) -> str:
+    """The model that actually authored the job's code.
+
+    Prefers the persisted job row (latest attempt's route native_id) so the
+    reviewer is a genuinely independent second opinion, never the worker model.
+    Falls back to the caller's model hint when the job row is unavailable.
+    """
+    model = str(job.get("model") or job.get("requested_model") or "")
+    job_id = job.get("id") or ""
+    get_job = getattr(curator, "job", None)
+    if callable(get_job) and job_id:
+        try:
+            row = get_job(job_id)
+        except Exception:
+            row = None
+        if row is not None:
+            persisted = str(row.get("model") or row.get("requested_model") or "")
+            if persisted:
+                return persisted
+    return model
+
+
 def select_reviewer_route(curator: Any, job: dict[str, Any]) -> dict[str, Any] | None:
     """Pick the highest-rated healthy route different from the worker model.
 
@@ -57,8 +79,13 @@ def select_reviewer_route(curator: Any, job: dict[str, Any]) -> dict[str, Any] |
     independent second opinion (never the same route that ran the job). Falls
     back to the single healthy route when it is the only one available.
     Returns ``None`` when no healthy route exists right now.
+
+    ``policy.select`` already returns ``selection.ranked`` sorted
+    highest-rated-healthy first, so that order is preserved: the first healthy
+    route that is not the author model wins. ``rating`` is only used as a
+    fallback ordering when ``policy.select`` returned nothing.
     """
-    model = str(job.get("model") or job.get("requested_model") or "")
+    model = _author_model(curator, job)
     privacy = str(job.get("privacy") or "private")
 
     constraints = Constraints(
@@ -66,13 +93,14 @@ def select_reviewer_route(curator: Any, job: dict[str, Any]) -> dict[str, Any] |
         free_only=True,
         privacy=privacy,
     )
+    routes = curator.catalog.routes()
     try:
         selection = select(
             curator.store,
             constraints,
-            curator.catalog.routes(),
-            curator._probe_states(curator.catalog.routes()),
-            curator.supervisor.scores if hasattr(curator.supervisor, "scores") else {},
+            routes,
+            curator._probe_states(routes),
+            bootstrap_scores(curator.store, routes),
         )
     except Exception:
         selection = None
@@ -83,20 +111,38 @@ def select_reviewer_route(curator: Any, job: dict[str, Any]) -> dict[str, Any] |
             route = candidate.route
             if _healthy(route):
                 candidates.append(route)
-    if not candidates:
-        # A last-resort scan of every free, healthy route so a test-only catalog
-        # still gets a reviewer when the full policy chain is not configured.
-        for route in curator.catalog.routes():
-            if bool(route.get("free")) and _healthy(route):
-                candidates.append(route)
+        # Preserve policy.select()'s ranking: highest-rated healthy first.
+        # Pick the first healthy route that is not the author model.
+        for route in candidates:
+            if _native_id(route) != model:
+                return route
+        if candidates:
+            # Every healthy ranked route is the author model: fall back to the
+            # author route itself rather than returning None.
+            return candidates[0]
+        # No healthy ranked candidate: fall through to the last-resort scan.
 
-    others = [r for r in candidates if _native_id(r) != model]
-    if not others:
-        others = candidates
-    if not others:
+    # Last-resort scan: every free, healthy route so a test-only catalog still
+    # gets a reviewer when the full policy chain is not configured. When the
+    # job is private, never return a hosted route.
+    fallback: list[dict[str, Any]] = []
+    for route in routes:
+        if not bool(route.get("free")) or not _healthy(route):
+            continue
+        if privacy == "private" and str(route.get("privacy_class") or "") != "local":
+            continue
+        fallback.append(route)
+    if not fallback:
         return None
-    others.sort(key=_rate, reverse=True)
-    return others[0]
+    # Only use 'rating' as a fallback order when policy.select returned nothing.
+    rated = [r for r in fallback if isinstance(r.get("rating"), (int, float))]
+    unrated = [r for r in fallback if not isinstance(r.get("rating"), (int, float))]
+    rated.sort(key=_rate, reverse=True)
+    ordered = rated + unrated
+    for route in ordered:
+        if _native_id(route) != model:
+            return route
+    return ordered[0]
 
 
 def collect_review_context(
@@ -236,7 +282,15 @@ def build_fixup_brief(job: dict[str, Any], reviewer_model: str, verdict: dict[st
     lines.append(f"Summary: {verdict.get('summary')}")
     lines.append("")
     lines.append("## Original brief")
-    lines.append((job.get("brief") or "")[:BRIEF_MAX_CHARS])
+    brief = job.get("brief") or ""
+    if not brief:
+        brief_path = job.get("brief_path") or ""
+        if brief_path:
+            try:
+                brief = Path(brief_path).read_text(encoding="utf-8")[:BRIEF_MAX_CHARS]
+            except OSError:
+                brief = ""
+    lines.append(brief[:BRIEF_MAX_CHARS])
     lines.append("")
     lines.append("## Issues to fix")
     if not issues:

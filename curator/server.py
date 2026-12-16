@@ -68,9 +68,9 @@ from .api import (
 )
 from .harness import OpenCodeClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
-from .reviewer import MAX_AI_FIXUP_ROUNDS
+from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
-from .store import Store
+from .store import Store, utc_now_iso
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11436
@@ -362,6 +362,10 @@ def create_app(
     app.state.jobs_pool = jobs_pool
     pending: set[str] = set()
     pending_lock = threading.Lock()
+    # Auto AI review of finished/pushed jobs (CURATOR_AUTO_AI_REVIEW).
+    auto_ai_review = os.environ.get("CURATOR_AUTO_AI_REVIEW", "").strip().lower() in {"1", "true", "yes"}
+    ai_review_lock = threading.Lock()
+    ai_review_in_progress: set[str] = set()
 
     def run_submitted(request: RunRequest, job_id: str) -> None:
         try:
@@ -376,8 +380,79 @@ def create_app(
                 (utc_now_iso(), job_id),
             )
         finally:
+            # Auto AI review of a finished job awaiting review, guarded against
+            # concurrent duplicate reviews of the same job_id.
+            if auto_ai_review:
+                try:
+                    job = curator.job(job_id)
+                    if job is not None and job.get("state") == "awaiting_review":
+                        trigger_auto_ai_review(job_id)
+                except Exception:  # housekeeping must never cost a job
+                    log.exception("auto AI review trigger failed for job %s", job_id)
             with pending_lock:
                 pending.discard(job_id)
+
+    def queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int) -> None:
+        """Re-queue an AI fixup run on the job's worktree through the priority queue.
+
+        A fixup re-runs an existing job, so refresh its brief and re-request it
+        so the supervisor accepts it even when it is awaiting_review or done,
+        and add the job_id to the pending set.
+        """
+        from .api import RunRequest
+
+        fixup_run = RunRequest(
+            brief_path=brief_path,
+            worktree=job.get("worktree") or "",
+            kind=job.get("kind") or "backend_agentic",
+            lane=int(job.get("lane") or 3),
+            priority=int(job.get("priority") or 3),
+            privacy=job.get("privacy") or "private",
+            requested_by=f"ai-fixup-round-{fixup_round}",
+            free_only=True,
+            max_cost_microusd=0,
+            min_context=job.get("min_context"),
+            needs_vision=bool(job.get("needs_vision")),
+            small_fix=bool(job.get("small_fix")),
+            owner_scope=job.get("owner_scope") or "",
+        )
+        job_id = job["id"]
+        curator.store.execute(
+            "UPDATE jobs SET brief_path=?, state='requested', updated_at=? WHERE id=?",
+            (brief_path, utc_now_iso(), job_id),
+        )
+        with pending_lock:
+            pending.add(job_id)
+        jobs_pool.submit(
+            lambda _run=fixup_run, _job_id=job_id: run_submitted(_run, _job_id),
+            lane=fixup_run.lane,
+            priority=fixup_run.priority,
+        )
+
+    def trigger_auto_ai_review(job_id: str) -> None:
+        """Kick off a background AI review of one job, never duplicating one in flight."""
+        if not auto_ai_review:
+            return
+        with ai_review_lock:
+            if job_id in ai_review_in_progress:
+                return
+            ai_review_in_progress.add(job_id)
+
+        def _run() -> None:
+            try:
+                curator.ai_review_job(
+                    job_id,
+                    auto_fixup=True,
+                    max_fixup_rounds=MAX_AI_FIXUP_ROUNDS,
+                    on_queue_fixup=queue_fixup,
+                )
+            except Exception:  # housekeeping must never cost a job
+                log.exception("auto AI review failed for job %s", job_id)
+            finally:
+                with ai_review_lock:
+                    ai_review_in_progress.discard(job_id)
+
+        threading.Thread(target=_run, name=f"curator-ai-review-{job_id}", daemon=True).start()
 
     def resume_interrupted() -> list[str]:
         """Queue again the jobs a restart cut off.
@@ -430,6 +505,36 @@ def create_app(
 
     app.state.resume_interrupted = resume_interrupted
 
+    def _pick_committed_and_pushed_job() -> str | None:
+        """Pick at most one done job whose latest review is committed_and_pushed
+        and which has not yet been AI reviewed (ai_reviewed_committed / ai_issues_found)."""
+        rows = curator.store.fetchall(
+            "SELECT id FROM jobs WHERE state='done' ORDER BY updated_at DESC LIMIT 25"
+        )
+        for row in rows:
+            job_id = str(row["id"])
+            latest = curator.store.fetchone(
+                "SELECT decision FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1", (job_id,)
+            )
+            if not latest or str(latest["decision"]) != "committed_and_pushed":
+                continue
+            ai_reviewed = curator.store.fetchone(
+                "SELECT 1 FROM reviews WHERE job_id=? AND decision IN ('ai_reviewed_committed','ai_issues_found')"
+                " ORDER BY round DESC LIMIT 1",
+                (job_id,),
+            )
+            if ai_reviewed:
+                continue
+            # Only trigger when a high-rated independent reviewer is available.
+            job = curator.job(job_id)
+            if job is None:
+                continue
+            reviewer = select_reviewer_route(curator, job)
+            if reviewer is None or not curator._reviewer_route_model(reviewer):
+                continue
+            return job_id
+        return None
+
     def sweep_once(max_probes: int = SWEEP_MAX_PROBES) -> dict[str, Any]:
         """Rediscover the catalog, then tool-probe the free models nobody has tried.
 
@@ -464,6 +569,25 @@ def create_app(
             except Exception as exc:  # one broken route must not end the sweep
                 log.warning("probe of %s failed: %s", route.get("native_id"), str(exc)[:200])
         log.info("curator sweep: %d routes, probed %d: %s", report.routes, len(probed), probed)
+
+        # 1) Reconcile pushed jobs so they leave awaiting_review automatically.
+        try:
+            reconciled = curator.reconcile_pushed_jobs()
+            count = int(reconciled.get("reconciled", 0)) if isinstance(reconciled, dict) else 0
+            if count > 0:
+                log.info("curator sweep reconciled %d pushed jobs", count)
+        except Exception:
+            log.exception("curator sweep reconcile_pushed_jobs failed")
+
+        # 2) Auto-review committed_and_pushed jobs that have not yet been AI reviewed.
+        if auto_ai_review:
+            try:
+                picked = _pick_committed_and_pushed_job()
+                if picked is not None:
+                    trigger_auto_ai_review(picked)
+            except Exception:
+                log.exception("curator sweep auto-review of pushed jobs failed")
+
         return {"routes": report.routes, "probed": probed, "waiting": max(0, len(candidates) - max_probes)}
 
     def sweep_loop(stop: threading.Event, interval: int) -> None:
@@ -678,41 +802,23 @@ def create_app(
         return curator.record_review(job_id, body.decision, body.note)
 
     @app.post("/api/jobs/{job_id}/ai-review", dependencies=auth)
-    def ai_review_job_endpoint(job_id: str, body: AIReviewRequest) -> dict[str, Any]:
-        """Run an independent AI review of one job; on findings, queue a fixup run."""
+    async def ai_review_job_endpoint(job_id: str, request: Request) -> dict[str, Any]:
+        """Run an independent AI review of one job; on findings, queue a fixup run.
+
+        Accepts an optional/empty JSON body; ``auto_fixup`` defaults to True so
+        ``curl -X POST .../ai-review`` with no body works cleanly.
+        """
         if curator.job(job_id) is None:
             raise HTTPException(status_code=404, detail="no such job")
 
-        def on_queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int) -> None:
-            """Re-queue an AI fixup run on the job's worktree through the priority queue."""
-            from .api import RunRequest
-
-            fixup_run = RunRequest(
-                brief_path=brief_path,
-                worktree=job.get("worktree") or "",
-                kind=job.get("kind") or "backend_agentic",
-                lane=int(job.get("lane") or 3),
-                priority=int(job.get("priority") or 3),
-                privacy=job.get("privacy") or "private",
-                requested_by=f"ai-fixup-round-{fixup_round}",
-                free_only=True,
-                max_cost_microusd=0,
-                min_context=job.get("min_context"),
-                needs_vision=bool(job.get("needs_vision")),
-                small_fix=bool(job.get("small_fix")),
-                owner_scope=job.get("owner_scope") or "",
-            )
-            jobs_pool.submit(
-                lambda _run=fixup_run, _job_id=job_id: run_submitted(_run, _job_id),
-                lane=fixup_run.lane,
-                priority=fixup_run.priority,
-            )
+        body = await optional_json_body(request)
+        auto_fixup = bool(body.get("auto_fixup", True))
 
         return curator.ai_review_job(
             job_id,
-            auto_fixup=body.auto_fixup,
+            auto_fixup=auto_fixup,
             max_fixup_rounds=MAX_AI_FIXUP_ROUNDS,
-            on_queue_fixup=on_queue_fixup,
+            on_queue_fixup=queue_fixup,
         )
 
     @app.post("/api/jobs/reconcile-pushed", dependencies=auth)

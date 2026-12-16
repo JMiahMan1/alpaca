@@ -374,6 +374,31 @@ class CuratorAPI:
         finally:
             lock.release()
 
+    @contextlib.contextmanager
+    def _local_probe_guard(self, route: dict[str, Any]):
+        """Acquire the single-GPU lock when the reviewer route is local.
+
+        A local route (concurrency_group == 'local:single-gpu' or
+        privacy_class == 'local') holds the single GPU, so an AI review on a
+        local Qwen4 can never collide with another local probe or run. Hosted
+        routes are not gated. The acquire is non-blocking: a concurrent local
+        review raises :class:`LocalProbeBusy`.
+        """
+        group = str(route.get("concurrency_group") or "")
+        privacy = str(route.get("privacy_class") or "")
+        is_local = group == "local:single-gpu" or privacy == "local"
+        if not is_local:
+            yield
+            return
+        lock = self._probe_lock_for(group or "local:single-gpu")
+        acquired = lock.acquire(blocking=False)
+        if not acquired:
+            raise LocalProbeBusy(f"local single-gpu slot busy with another local run ({group or 'local'})")
+        try:
+            yield
+        finally:
+            lock.release()
+
     def probe_route(self, route_id: str, tier: str = "tool_call") -> dict[str, Any]:
         """Probe one route now and persist the result.
 
@@ -870,7 +895,7 @@ class CuratorAPI:
             # Prefer a persisted COMMIT event payload SHA.
             for event in self.store.events(job_id):
                 if event["type"] == "COMMIT":
-                    payload = event.get("payload") or {}
+                    payload = event.get("payload") or event.get("payload_json") or {}
                     sha = str(payload.get("sha") or "").strip() or None
                     if sha:
                         break
@@ -964,11 +989,21 @@ class CuratorAPI:
             return ""
         return str(route.get("native_id") or route.get("id") or "")
 
-    def _run_reviewer(self, reviewer_model: str, worktree: str, brief_path: str, report_path: str | None, base_sha: str) -> str:
-        """Run the selected reviewer route and return raw text output."""
+    def _run_reviewer(self, reviewer_route: dict[str, Any], worktree: str, brief_path: str, report_path: str | None, base_sha: str) -> str:
+        """Run the selected reviewer route and return raw text output.
+
+        The probe call uses positional args ``(native_id, prompt, timeout,
+        cwd)`` because :func:`curator.probes.harness_executor` returns a
+        callable taking positional args, not keyword args. A local reviewer
+        route holds the single-GPU lock via :meth:`_local_probe_guard` so an
+        AI review on a local model can never collide with another local probe
+        or run.
+        """
+        reviewer_model = self._reviewer_route_model(reviewer_route)
         executor = self.review_executor
         if executor is not None:
-            return str(executor({"native_id": reviewer_model}, worktree, brief_path))
+            with self._local_probe_guard(reviewer_route):
+                return str(executor(reviewer_route, worktree, brief_path))
         # Default: run the reviewer route through the harness probe executor on a
         # one-shot review prompt. Respects the local:single-gpu lock via the
         # probe slot when the route is local.
@@ -976,7 +1011,8 @@ class CuratorAPI:
 
         probe = harness_executor(self.harness, worktree)
         prompt = build_review_prompt(collect_review_context(worktree, base_sha, brief_path, report_path))
-        result = probe(reviewer_model, prompt, cwd=worktree, timeout=120.0)
+        with self._local_probe_guard(reviewer_route):
+            result = probe(reviewer_model, prompt, 120.0, worktree)
         return getattr(result, "stdout", str(result)) if hasattr(result, "stdout") else str(result)
 
     def ai_review_job(
@@ -995,42 +1031,81 @@ class CuratorAPI:
         job = self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
         if job is None:
             raise KeyError(job_id)
-        if not job.get("base_sha"):
-            return {"status": "no_verified_commit", "reviewer_model": None}
+
+        worktree = job.get("worktree") or ""
+
+        # Resolve the base SHA. An old job may lack base_sha: allow the review
+        # when the worktree has a commit or a COMMIT event, and fall back to
+        # "HEAD~1" for the diff when base_sha is empty.
+        base_sha = str(job.get("base_sha") or "")
+        if not base_sha:
+            sha_from_event = None
+            for event in self.store.events(job_id):
+                if event["type"] == "COMMIT":
+                    payload = event.get("payload") or event.get("payload_json") or {}
+                    sha_from_event = str(payload.get("sha") or "").strip() or None
+                    if sha_from_event:
+                        break
+            if sha_from_event:
+                base_sha = sha_from_event
+            elif worktree and Path(worktree).is_dir():
+                base_sha = "HEAD~1"
+            else:
+                return {"status": "no_verified_commit", "reviewer_model": None}
 
         reviewer = select_reviewer_route(self, job)
         reviewer_model = self._reviewer_route_model(reviewer)
         if not reviewer_model:
             return {"status": "no_reviewer_available", "reviewer_model": None}
 
-        worktree = job.get("worktree") or ""
         brief_path = job.get("brief_path") or ""
-        report_path = str(Path(worktree) / ".curator-reports" / "report.json") if worktree else ""
+        artifact = job_artifact_dir(job_id)
+        report_path = str(artifact / "report.json")
+        if worktree and not Path(report_path).exists():
+            report_path = str(Path(worktree) / ".curator-reports" / "report.json")
+
+        # Resolve the actual committed HEAD sha: git rev-parse HEAD, falling
+        # back to the COMMIT event sha or base_sha. Record THIS commit_sha.
+        commit_sha = base_sha
+        if worktree and Path(worktree).is_dir():
+            try:
+                result = subprocess.run(
+                    ["git", "rev-parse", "HEAD"], cwd=worktree, capture_output=True, text=True, timeout=30
+                )
+                if result.returncode == 0:
+                    head = result.stdout.strip()
+                    if head:
+                        commit_sha = head
+            except (OSError, subprocess.SubprocessError):
+                pass
 
         verdict = parse_review_verdict(
-            self._run_reviewer(reviewer_model, worktree, brief_path, report_path, str(job.get("base_sha") or ""))
+            self._run_reviewer(reviewer, worktree, brief_path, report_path, commit_sha)
         )
+
+        reviewer_route_id = str((reviewer or {}).get("id") or "")
 
         if verdict["verdict"] == "approved":
             round_number = self._next_review_round(job_id)
             summary = verdict.get("summary") or ""
             note = f"[AI reviewed by {reviewer_model}] {summary}"
             self.store.execute(
-                "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (job_id, round_number, "ai_reviewed_committed", json.dumps({"note": note}), utc_now_iso()),
+                "INSERT INTO reviews (job_id, round, decision, diff_sha, reviewer_route_id, ci_evidence_json, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (job_id, round_number, "ai_reviewed_committed", commit_sha, reviewer_route_id,
+                 json.dumps({"note": note}), utc_now_iso()),
             )
             self.store.append_event(
                 job_id,
                 "AI_REVIEW_APPROVED",
-                {"reviewer_model": reviewer_model, "summary": summary, "commit_sha": job.get("base_sha")},
+                {"reviewer_model": reviewer_model, "summary": summary, "commit_sha": commit_sha},
             )
             self._set_state_done(job_id)
             return {
                 "status": "approved",
                 "reviewer_model": reviewer_model,
                 "summary": summary,
-                "commit_sha": job.get("base_sha"),
+                "commit_sha": commit_sha,
             }
 
         # Issues found: record ai_issues_found and emit findings.
@@ -1041,9 +1116,10 @@ class CuratorAPI:
         )
         round_number = self._next_review_round(job_id)
         self.store.execute(
-            "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (job_id, round_number, "ai_issues_found", json.dumps({"note": note}), utc_now_iso()),
+            "INSERT INTO reviews (job_id, round, decision, diff_sha, reviewer_route_id, ci_evidence_json, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (job_id, round_number, "ai_issues_found", commit_sha, reviewer_route_id,
+             json.dumps({"note": note}), utc_now_iso()),
         )
         self.store.append_event(
             job_id,
