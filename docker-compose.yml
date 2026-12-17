@@ -58,7 +58,7 @@ services:
     volumes:
       - /usr/share/ollama/.ollama/models:/models:ro
       - ./.alpaca-router:/router-models
-      - ./.slots-cache:/slots-cache
+      - slots-cache-ram:/slots-cache
       - ./llama-server-flags.py:/scripts/llama-server-flags.py:ro
       - ./llama-server-entrypoint.sh:/scripts/llama-server-entrypoint.sh:ro
       - /opt/nvidia-580.196.07:/opt/nvidia-580.196.07
@@ -274,7 +274,7 @@ services:
       - ./.alpaca-router:/router-models
       - ./.alpaca-router-prism:/router-models-prism
       - ./.alpaca-router-vision:/router-models-vision
-      - ./.slots-cache:/slots-cache
+      - slots-cache-ram:/slots-cache
       # Read/write: the proxy prunes the checkpoints the engines write here.
       # Prism writes into its own /slots-cache (./.slots-cache-prism on the
       # host), so the proxy must mount that dir too or it can never restore
@@ -761,6 +761,16 @@ services:
       - ./data/whisper:/data
 
 volumes:
+  # /slots-cache is shared between llama-server and alpaca-proxy and receives
+  # 17-26 MiB writes every turn (slot save/restore). Backing it with an 8 GiB
+  # tmpfs volume puts those writes in RAM instead of disk; this host has 46
+  # GiB of available RAM.
+  slots-cache-ram:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=${SLOTS_CACHE_TMPFS_SIZE:-8g},mode=0777"
   audio-models:
   audio-voices:
   alpaca-tls-data:
