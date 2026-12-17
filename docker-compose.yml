@@ -570,6 +570,7 @@ services:
       - curator-opencode:/home/alpaca/.local/share/opencode
       - /home/jeremiah/.local/share/opencode/auth.json:/opt/opencode-auth.json:ro
       - /home/jeremiah/.config/opencode:/opt/opencode-config:ro
+      - /home/jeremiah/.ssh:/opt/ssh:ro
     env_file:
       - ./.env
     environment:

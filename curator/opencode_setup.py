@@ -28,6 +28,19 @@ from urllib.parse import urlparse
 
 HOST_CONFIG = Path(os.environ.get("CURATOR_OPENCODE_HOST_CONFIG", "/opt/opencode-config"))
 HOST_AUTH = Path(os.environ.get("CURATOR_OPENCODE_HOST_AUTH", "/opt/opencode-auth.json"))
+HOST_SSH = Path(os.environ.get("CURATOR_OPENCODE_HOST_SSH", "/opt/ssh"))
+
+_SSH_PUBLIC_NAMES = frozenset({"known_hosts", "known_hosts.old", "config", "authorized_keys"})
+_SSH_DEFAULT_CONFIG = """\
+Host 192.168.2.43 192.168.2.205 host.docker.internal
+    User jeremiah
+    StrictHostKeyChecking accept-new
+    BatchMode yes
+
+Host *
+    StrictHostKeyChecking accept-new
+    BatchMode yes
+"""
 
 # OpenCode namespaces local models as 'alpaca-local/<model>'.
 LOCAL_OPENCODE_PROVIDER = "alpaca-local"
@@ -65,6 +78,49 @@ def prepare(home: Path, *, host_config: Path = HOST_CONFIG, host_auth: Path = HO
         json.dump(auth, handle, indent=2)
     os.replace(staging, target)
     return target
+
+
+def prepare_ssh(home: Path, *, host_ssh: Path = HOST_SSH) -> Path | None:
+    """Copy host SSH keys into ``home/.ssh`` with strict OpenSSH permissions.
+
+    Only regular files are copied (skipping agent sockets/subdirectories).
+    Private keys get mode ``0600`` and ``~/.ssh`` gets ``0700``. When no host
+    SSH ``config`` exists, a non-interactive default config is written so
+    headless workers never hang on host-key prompts.
+    """
+    if not host_ssh.is_dir():
+        return None
+    ssh_dir = home / ".ssh"
+    ssh_dir.mkdir(parents=True, exist_ok=True)
+    ssh_dir.chmod(0o700)
+    copied = 0
+    for entry in sorted(host_ssh.iterdir()):
+        try:
+            if not entry.is_file() or entry.is_symlink():
+                continue
+        except OSError:
+            continue
+        dest = ssh_dir / entry.name
+        is_public = entry.name.endswith(".pub") or entry.name in _SSH_PUBLIC_NAMES
+        mode = 0o644 if is_public else 0o600
+        staging = ssh_dir / f".{entry.name}.tmp"
+        staging.unlink(missing_ok=True)
+        try:
+            data = entry.read_bytes()
+            fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.replace(staging, dest)
+            dest.chmod(mode)
+            copied += 1
+        except OSError:
+            staging.unlink(missing_ok=True)
+            continue
+    config_file = ssh_dir / "config"
+    if not config_file.exists():
+        config_file.write_text(_SSH_DEFAULT_CONFIG)
+        config_file.chmod(0o600)
+    return ssh_dir if copied or config_file.exists() else None
 
 
 def _strip_jsonc(text: str) -> str:
@@ -334,6 +390,12 @@ def main() -> None:
     target = prepare(Path.home(), zen_key=zen_key)
     providers = sorted(json.loads(target.read_text()))
     print(f"opencode auth ready: {', '.join(providers) or 'no providers'}", flush=True)
+    try:
+        ssh_dir = prepare_ssh(Path.home())
+        if ssh_dir is not None:
+            print(f"opencode ssh ready: {ssh_dir}", flush=True)
+    except OSError as exc:
+        print(f"opencode ssh skipped ({type(exc).__name__})", flush=True)
     # Self-heal: register the Alpaca Local OpenCode provider (and repair any
     # stale localhost proxy URL copied from the host config) before OpenCode
     # starts. Best-effort: never keeps the service from coming up.

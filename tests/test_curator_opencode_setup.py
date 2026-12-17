@@ -6,6 +6,7 @@ from curator.opencode_setup import (
     connect_zen_key,
     merged_auth,
     prepare,
+    prepare_ssh,
     sync_local_provider,
 )
 
@@ -271,3 +272,33 @@ def test_sync_local_provider_tags_curator_requests_as_low_priority(tmp_path):
     assert headers["X-Priority"] == "low"
     assert headers["X-Alpaca-Priority"] == "low"
     assert headers["X-Source"] == "curator"
+
+
+def test_prepare_ssh_copies_keys_with_strict_permissions_and_writes_config(tmp_path):
+    host_ssh = tmp_path / "opt-ssh"
+    host_ssh.mkdir()
+    (host_ssh / "id_ed25519").write_text("PRIVATE-KEY\n")
+    (host_ssh / "id_ed25519.pub").write_text("ssh-ed25519 AAAA test\n")
+    (host_ssh / "known_hosts").write_text("192.168.2.43 ssh-ed25519 AAAA\n")
+    (host_ssh / "agent").mkdir()  # subdirectory should be skipped cleanly
+
+    home = tmp_path / "home"
+    home.mkdir()
+    ssh_dir = prepare_ssh(home, host_ssh=host_ssh)
+
+    assert ssh_dir == home / ".ssh"
+    assert (ssh_dir.stat().st_mode & 0o777) == 0o700
+    assert ((ssh_dir / "id_ed25519").stat().st_mode & 0o777) == 0o600
+    assert ((ssh_dir / "id_ed25519.pub").stat().st_mode & 0o777) == 0o644
+    assert ((ssh_dir / "known_hosts").stat().st_mode & 0o777) == 0o644
+    assert not (ssh_dir / "agent").exists()
+    cfg = (ssh_dir / "config").read_text()
+    assert "StrictHostKeyChecking accept-new" in cfg
+    assert "User jeremiah" in cfg
+
+
+def test_prepare_ssh_skips_when_host_dir_missing(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    assert prepare_ssh(home, host_ssh=tmp_path / "does-not-exist") is None
+    assert not (home / ".ssh").exists()

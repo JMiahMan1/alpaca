@@ -72,6 +72,11 @@ RUN curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh \
 ENV DOTNET_ROOT=/opt/dotnet DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 \
     NUGET_PACKAGES=/app/data/curator/nuget \
     GRADLE_USER_HOME=/app/data/curator/gradle
+# OpenSSH client so Curator workers can reach the host (192.168.2.43) and
+# household servers (192.168.2.205, etc.) with the same SSH access as the user;
+# host keys are mounted read-only at /opt/ssh and copied into ~/.ssh at start.
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-client \
+    && rm -rf /var/lib/apt/lists/*
 COPY curator ./curator
 COPY online_providers.py .
 # OpenCode writes to its config, data, state and cache directories. Create
