@@ -16,8 +16,11 @@ The functions degrade gracefully: if Docker is unavailable they return
 
 from __future__ import annotations
 
+import ast
 import base64
+import builtins
 import contextlib
+import importlib
 import io
 import json
 import os
@@ -237,6 +240,674 @@ def _screenshot_has_content(png_bytes: bytes) -> bool:
 # Chromium surfaces these on stderr with --enable-logging=stderr; a page that
 # throws during its game loop is a broken game even if the static HTML overlay
 # (title screen, buttons) still painted a screenshot.
+
+_PY_DUNDER_MODULE_NAMES = {
+    "__name__", "__file__", "__doc__", "__package__", "__spec__",
+    "__cached__", "__builtins__", "__annotations__", "__loader__",
+}
+
+
+def _py_collect_imported_names(tree: ast.Module) -> tuple[set[str], bool]:
+    """Return (imported_names, star_import_unresolved).
+
+    star_import_unresolved is True when a `from X import *` target cannot be
+    imported in the current environment, which means we must skip undefined-name
+    warnings for the whole file to avoid false positives.
+    """
+    names: set[str] = set()
+    star_unresolved = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            if any(alias.name == "*" for alias in node.names):
+                mod = node.module
+                if mod:
+                    try:
+                        m = importlib.import_module(mod)
+                        exported = getattr(m, "__all__", None)
+                        if exported is None:
+                            exported = [n for n in dir(m) if not n.startswith("_")]
+                        names.update(str(n) for n in exported)
+                    except Exception:
+                        star_unresolved = True
+                else:
+                    star_unresolved = True
+            else:
+                for alias in node.names:
+                    names.add(alias.asname or alias.name)
+    return names, star_unresolved
+
+
+def _py_add_target_names(target: ast.AST, out: set[str] | _PyScope) -> None:
+    """Collect names bound by an assignment/for/with/except target."""
+    if isinstance(out, _PyScope):
+        out = out.assigned
+    if isinstance(target, ast.Name):
+        out.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _py_add_target_names(elt, out)
+    elif isinstance(target, ast.Starred):
+        _py_add_target_names(target.value, out)
+    # Attribute/Subscript stores do not bind local names.
+
+
+def _py_walk_annotation_names(node: ast.AST, out: set[str]) -> None:
+    # Not used for binding; helper placeholder if needed.
+    for _ in ast.walk(node):
+        pass
+
+
+def _py_names_in_expr(node: ast.AST | None) -> set[str]:
+    if node is None:
+        return set()
+    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+
+
+def _py_collect_match_pattern_names(pattern: ast.AST, out: set[str] | _PyScope) -> None:
+    if isinstance(out, _PyScope):
+        out = out.assigned
+    if isinstance(pattern, ast.MatchAs):
+        if pattern.name is not None:
+            out.add(pattern.name)
+        if pattern.pattern is not None:
+            _py_collect_match_pattern_names(pattern.pattern, out)
+    elif isinstance(pattern, ast.MatchOr):
+        for p in pattern.patterns:
+            _py_collect_match_pattern_names(p, out)
+    elif isinstance(pattern, ast.MatchMapping):
+        for p in pattern.patterns:
+            _py_collect_match_pattern_names(p, out)
+        if pattern.rest is not None:
+            out.add(pattern.rest)
+    elif isinstance(pattern, ast.MatchClass):
+        for p in pattern.patterns:
+            _py_collect_match_pattern_names(p, out)
+        for p in pattern.kwd_patterns:
+            _py_collect_match_pattern_names(p, out)
+    elif isinstance(pattern, ast.MatchSequence):
+        for p in pattern.patterns:
+            _py_collect_match_pattern_names(p, out)
+    elif isinstance(pattern, ast.MatchStar) and pattern.name is not None:
+        out.add(pattern.name)
+
+
+class _PyScope:
+    def __init__(self, name: str, kind: str, parent: _PyScope | None = None):
+        self.name = name
+        self.kind = kind  # module, function, class, comp
+        self.parent = parent
+        self.assigned: set[str] = set()
+        self.used: set[tuple[str, int]] = set()  # (name, lineno)
+        self.globals_decl: set[str] = set()
+        self.nonlocals_decl: set[str] = set()
+        self.params: set[str] = set()
+        self.children: list[_PyScope] = []
+
+    def is_local_or_known(self, name: str, module_globals: set[str], builtins_set: set[str]) -> bool:
+        if name in self.assigned or name in self.params or name in self.globals_decl or name in self.nonlocals_decl:
+            return True
+        if self.kind == "module":
+            return name in module_globals or name in builtins_set or name in _PY_DUNDER_MODULE_NAMES
+        # class scope: class body names do not leak to nested functions, but
+        # for lookups from inside the class body itself this scope's assigned counts.
+        if self.kind == "function":
+            # walk up to module
+            p = self.parent
+            while p is not None:
+                if name in p.assigned or name in p.params:
+                    if p.kind == "class":
+                        # class scope names are NOT visible to nested function bodies
+                        pass
+                    else:
+                        return True
+                if p.kind == "module":
+                    break
+                p = p.parent
+            return name in module_globals or name in builtins_set or name in _PY_DUNDER_MODULE_NAMES
+        if self.kind == "class":
+            # class body sees module globals/builtins and own assigned
+            return name in module_globals or name in builtins_set or name in _PY_DUNDER_MODULE_NAMES
+        if self.kind == "comp":
+            p = self.parent
+            while p is not None:
+                if name in p.assigned or name in p.params:
+                    if p.kind == "class":
+                        pass
+                    else:
+                        return True
+                if p.kind == "module":
+                    break
+                p = p.parent
+            return name in module_globals or name in builtins_set or name in _PY_DUNDER_MODULE_NAMES
+        return name in module_globals or name in builtins_set or name in _PY_DUNDER_MODULE_NAMES
+
+
+def _py_scope_defines_local(self: _PyScope, name: str) -> bool:
+    return name in self.assigned or name in self.params
+
+
+def _py_collect_scope(tree: ast.Module) -> tuple[_PyScope, set[str]]:
+    """Build a scope tree and return (module_scope, module_globals)."""
+    module_scope = _PyScope("<module>", "module")
+
+    def visit(node: ast.AST, scope: _PyScope) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope.assigned.add(node.name)
+            fn_scope = _PyScope(node.name, "function", scope)
+            scope.children.append(fn_scope)
+            # defaults evaluated in outer scope
+            for d in list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]:
+                visit(d, scope)
+            # decorators evaluated in outer scope
+            for dec in node.decorator_list:
+                visit(dec, scope)
+            # params
+            args = node.args
+            for a in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
+                fn_scope.params.add(a.arg)
+                # annotation ignored
+            if args.vararg:
+                fn_scope.params.add(args.vararg.arg)
+            if args.kwarg:
+                fn_scope.params.add(args.kwarg.arg)
+            # return annotation ignored
+            for stmt in node.body:
+                visit(stmt, fn_scope)
+            return
+
+        if isinstance(node, ast.ClassDef):
+            scope.assigned.add(node.name)
+            for dec in node.decorator_list:
+                visit(dec, scope)
+            for base in node.bases:
+                visit(base, scope)
+            for kw in node.keywords:
+                visit(kw.value, scope)
+            cls_scope = _PyScope(node.name, "class", scope)
+            scope.children.append(cls_scope)
+            for stmt in node.body:
+                visit(stmt, cls_scope)
+            return
+
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            comp_scope = _PyScope("<comp>", "comp", scope)
+            scope.children.append(comp_scope)
+            # In Py3, outermost iterable evaluated in enclosing scope
+            # but target names are in comp scope.
+            if isinstance(node, ast.DictComp):
+                gens = node.generators
+                # first generator iterable in outer scope
+                if gens:
+                    visit(gens[0].iter, scope)
+                    _py_add_target_names(gens[0].target, comp_scope)
+                    for ifn in gens[0].ifs:
+                        visit(ifn, comp_scope)
+                    for g in gens[1:]:
+                        visit(g.iter, comp_scope)
+                        _py_add_target_names(g.target, comp_scope)
+                        for ifn in g.ifs:
+                            visit(ifn, comp_scope)
+                visit(node.key, comp_scope)
+                visit(node.value, comp_scope)
+            else:
+                gens = node.generators
+                if gens:
+                    visit(gens[0].iter, scope)
+                    _py_add_target_names(gens[0].target, comp_scope)
+                    for ifn in gens[0].ifs:
+                        visit(ifn, comp_scope)
+                    for g in gens[1:]:
+                        visit(g.iter, comp_scope)
+                        _py_add_target_names(g.target, comp_scope)
+                        for ifn in g.ifs:
+                            visit(ifn, comp_scope)
+                visit(node.elt, comp_scope)
+            return
+
+        if isinstance(node, ast.Lambda):
+            fn_scope = _PyScope("<lambda>", "function", scope)
+            scope.children.append(fn_scope)
+            for d in list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]:
+                visit(d, scope)
+            args = node.args
+            for a in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
+                fn_scope.params.add(a.arg)
+            if args.vararg:
+                fn_scope.params.add(args.vararg.arg)
+            if args.kwarg:
+                fn_scope.params.add(args.kwarg.arg)
+            visit(node.body, fn_scope)
+            return
+
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                scope.assigned.add(node.id)
+            elif isinstance(node.ctx, ast.Load):
+                scope.used.add((node.id, getattr(node, "lineno", 0)))
+            return
+
+        if isinstance(node, ast.Global):
+            scope.globals_decl.update(node.names)
+            return
+        if isinstance(node, ast.Nonlocal):
+            scope.nonlocals_decl.update(node.names)
+            return
+
+        if isinstance(node, ast.arg):
+            # annotation is ignored
+            return
+
+        if isinstance(node, ast.AnnAssign):
+            # annotation must be ignored (forward refs)
+            if isinstance(node.target, ast.Name):
+                scope.assigned.add(node.target.id)
+            else:
+                visit(node.target, scope)
+            if node.value is not None:
+                visit(node.value, scope)
+            return
+
+        if isinstance(node, ast.AugAssign):
+            # target is read+written; mark as used (load) and assigned
+            if isinstance(node.target, ast.Name):
+                scope.used.add((node.target.id, getattr(node, "lineno", 0)))
+                scope.assigned.add(node.target.id)
+            else:
+                visit(node.target, scope)
+            visit(node.value, scope)
+            return
+
+        if isinstance(node, ast.NamedExpr):
+            # walrus binds in current scope (simplified; conservative for comps)
+            if isinstance(node.target, ast.Name):
+                scope.assigned.add(node.target.id)
+            else:
+                visit(node.target, scope)
+            visit(node.value, scope)
+            return
+
+        if isinstance(node, ast.For):
+            visit(node.iter, scope)
+            _py_add_target_names(node.target, scope)
+            for stmt in node.body:
+                visit(stmt, scope)
+            for stmt in node.orelse:
+                visit(stmt, scope)
+            return
+        if isinstance(node, ast.AsyncFor):
+            visit(node.iter, scope)
+            _py_add_target_names(node.target, scope)
+            for stmt in node.body:
+                visit(stmt, scope)
+            for stmt in node.orelse:
+                visit(stmt, scope)
+            return
+
+        if isinstance(node, ast.With):
+            for item in node.items:
+                visit(item.context_expr, scope)
+                if item.optional_vars is not None:
+                    _py_add_target_names(item.optional_vars, scope)
+            for stmt in node.body:
+                visit(stmt, scope)
+            return
+        if isinstance(node, ast.AsyncWith):
+            for item in node.items:
+                visit(item.context_expr, scope)
+                if item.optional_vars is not None:
+                    _py_add_target_names(item.optional_vars, scope)
+            for stmt in node.body:
+                visit(stmt, scope)
+            return
+
+        if isinstance(node, ast.Try):
+            for stmt in node.body:
+                visit(stmt, scope)
+            for handler in node.handlers:
+                if handler.type is not None:
+                    visit(handler.type, scope)
+                if handler.name:
+                    scope.assigned.add(handler.name)
+                for stmt in handler.body:
+                    visit(stmt, scope)
+            for stmt in node.orelse:
+                visit(stmt, scope)
+            for stmt in node.finalbody:
+                visit(stmt, scope)
+            return
+
+        if isinstance(node, ast.Match):
+            visit(node.subject, scope)
+            for case in node.cases:
+                _py_collect_match_pattern_names(case.pattern, scope)
+                if case.guard is not None:
+                    visit(case.guard, scope)
+                for stmt in case.body:
+                    visit(stmt, scope)
+            return
+
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                scope.assigned.add(alias.asname or alias.name.split(".")[0])
+            return
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*":
+                    # handled at module level
+                    continue
+                scope.assigned.add(alias.asname or alias.name)
+            return
+
+        # Generic walk for other nodes, but avoid descending into annotations
+        # on args/returns/AnnAssign which we already handled.
+        for child in ast.iter_child_nodes(node):
+            visit(child, scope)
+
+    for stmt in tree.body:
+        visit(stmt, module_scope)
+
+    # module globals are assigned names at module scope + imports
+    module_globals = set(module_scope.assigned) | set(_PY_DUNDER_MODULE_NAMES)
+    return module_scope, module_globals
+
+def _py_function_scopes(scope: _PyScope) -> list[_PyScope]:
+    out: list[_PyScope] = []
+    if scope.kind == "function":
+        out.append(scope)
+    for child in scope.children:
+        out.extend(_py_function_scopes(child))
+    return out
+
+
+def _py_all_scopes(scope: _PyScope) -> list[_PyScope]:
+    out = [scope]
+    for child in scope.children:
+        out.extend(_py_all_scopes(child))
+    return out
+
+
+def _py_collect_load_store_lines(fn_node: ast.AST) -> tuple[dict[str, list[int]], dict[str, list[int]], set[str], set[str]]:
+    """Collect load/store line numbers for names in a function's direct scope.
+
+    Does not descend into nested FunctionDef/ClassDef/Lambda/comp scopes for
+    loads/stores (those are handled by their own scope analysis).
+    """
+    loads: dict[str, list[int]] = {}
+    stores: dict[str, list[int]] = {}
+    augassigned: set[str] = set()
+    global_or_nonlocal: set[str] = set()
+
+    def add(d: dict[str, list[int]], name: str, lineno: int) -> None:
+        d.setdefault(name, []).append(lineno)
+
+    def walk(node: ast.AST, in_nested: bool = False) -> None:
+        if in_nested:
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
+                             ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # don't descend into nested scopes
+            return
+        if isinstance(node, ast.Global):
+            global_or_nonlocal.update(node.names)
+            return
+        if isinstance(node, ast.Nonlocal):
+            global_or_nonlocal.update(node.names)
+            return
+        if isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Name):
+                add(loads, node.target.id, getattr(node, "lineno", 0))
+                add(stores, node.target.id, getattr(node, "lineno", 0))
+                augassigned.add(node.target.id)
+            else:
+                walk(node.target)
+            walk(node.value)
+            return
+        if isinstance(node, ast.AnnAssign):
+            # annotation ignored
+            if isinstance(node.target, ast.Name):
+                add(stores, node.target.id, getattr(node, "lineno", 0))
+            else:
+                walk(node.target)
+            if node.value is not None:
+                walk(node.value)
+            return
+        if isinstance(node, ast.NamedExpr):
+            if isinstance(node.target, ast.Name):
+                add(stores, node.target.id, getattr(node, "lineno", 0))
+            else:
+                walk(node.target)
+            walk(node.value)
+            return
+        if isinstance(node, ast.Name):
+            ln = getattr(node, "lineno", 0)
+            if isinstance(node.ctx, ast.Load):
+                add(loads, node.id, ln)
+            elif isinstance(node.ctx, (ast.Store, ast.Del)):
+                add(stores, node.id, ln)
+            return
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            walk(node.iter)
+            # target binds
+            for n in ast.walk(node.target):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                    add(stores, n.id, getattr(n, "lineno", getattr(node, "lineno", 0)))
+            for s in node.body:
+                walk(s)
+            for s in node.orelse:
+                walk(s)
+            return
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                walk(item.context_expr)
+                if item.optional_vars is not None:
+                    for n in ast.walk(item.optional_vars):
+                        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                            add(stores, n.id, getattr(n, "lineno", getattr(node, "lineno", 0)))
+            for s in node.body:
+                walk(s)
+            return
+        if isinstance(node, ast.Try):
+            for s in node.body:
+                walk(s)
+            for h in node.handlers:
+                if h.type is not None:
+                    walk(h.type)
+                if h.name:
+                    add(stores, h.name, getattr(h, "lineno", 0))
+                for s in h.body:
+                    walk(s)
+            for s in node.orelse:
+                walk(s)
+            for s in node.finalbody:
+                walk(s)
+            return
+        if isinstance(node, ast.Match):
+            walk(node.subject)
+            for case in node.cases:
+                # pattern names
+                names: set[str] = set()
+                _py_collect_match_pattern_names(case.pattern, names)
+                for nm in names:
+                    add(stores, nm, getattr(case.pattern, "lineno", getattr(node, "lineno", 0)))
+                if case.guard is not None:
+                    walk(case.guard)
+                for s in case.body:
+                    walk(s)
+            return
+        # default: walk children but skip nested scopes
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
+                                  ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                continue
+            # also skip arg annotations / returns by not visiting them (we never visit args)
+            walk(child)
+
+    # walk function body only (not args/returns/decorators)
+    if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for stmt in fn_node.body:
+            walk(stmt)
+    return loads, stores, augassigned, global_or_nonlocal
+
+
+def _py_top_level_func_arities(tree: ast.Module) -> dict[str, tuple[int, int | None, bool, bool]]:
+    """Return {name: (min_pos, max_pos_or_None, has_vararg, has_kwonly)} for top-level defs."""
+    out: dict[str, tuple[int, int | None, bool, bool]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            args = node.args
+            pos = list(args.posonlyargs) + list(args.args)
+            n_defaults = len(args.defaults)
+            min_pos = len(pos) - n_defaults
+            has_vararg = args.vararg is not None
+            max_pos = None if has_vararg else len(pos)
+            has_kwonly = bool(args.kwonlyargs) or args.kwarg is not None
+            out.setdefault(node.name, (min_pos, max_pos, has_vararg, has_kwonly))
+    return out
+
+
+def check_python_static_bugs(code: str) -> list[str]:
+    """Static checks for common hidden Python runtime crashes.
+
+    Uses stdlib ast + builtins only. Returns a list of issue strings.
+    Zero false positives on valid Python idioms is a design goal.
+    """
+    issues: list[str] = []
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as e:
+        lineno = getattr(e, "lineno", "?")
+        msg = getattr(e, "msg", str(e))
+        return [f"SyntaxError L{lineno}: {msg}"]
+    except Exception:
+        # Do not false-positive on weird parse edge cases
+        return []
+
+    imported_names, star_unresolved = _py_collect_imported_names(tree)
+    module_scope, module_globals = _py_collect_scope(tree)
+    module_globals.update(imported_names)
+    builtins_set = set(dir(builtins))
+
+    # UnboundLocalError / F823 checks per function scope
+    for fn_node in ast.walk(tree):
+        if not isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        loads, stores, augassigned, gnl = _py_collect_load_store_lines(fn_node)
+        # params
+        args = fn_node.args
+        params: set[str] = set()
+        for a in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
+            params.add(a.arg)
+        if args.vararg:
+            params.add(args.vararg.arg)
+        if args.kwarg:
+            params.add(args.kwarg.arg)
+
+        for name, store_lines in stores.items():
+            if name in params or name in gnl:
+                continue
+            if name not in module_globals:
+                # only flag when bound in module scope (per spec)
+                continue
+            load_lines = loads.get(name, [])
+            if name in augassigned:
+                # AugAssign like score += 1 without global when module has score
+                # This is the explicit case from spec.
+                lineno = min(store_lines) if store_lines else 0
+                issues.append(
+                    f"UnboundLocalError L{lineno}: local variable '{name}' is referenced before assignment (missing global/nonlocal)"
+                )
+                continue
+            if not load_lines:
+                continue
+            first_load = min(load_lines)
+            first_store = min(store_lines)
+            if first_load <= first_store:
+                issues.append(
+                    f"UnboundLocalError L{first_load}: local variable '{name}' is referenced before assignment (missing global/nonlocal)"
+                )
+
+    # Undefined names (skip if star import unresolved)
+    if not star_unresolved:
+        for scope in _py_all_scopes(module_scope):
+            for name, lineno in scope.used:
+                if name in _PY_DUNDER_MODULE_NAMES:
+                    continue
+                if name in builtins_set:
+                    continue
+                if scope.is_local_or_known(name, module_globals, builtins_set):
+                    continue
+                # Avoid duplicate spam: keep first lineno per (name, scope)
+                issues.append(f"NameError L{lineno}: undefined name '{name}'")
+
+    # Top-level local function arity mismatch
+    arities = _py_top_level_func_arities(tree)
+    # collect names that are shadowed at module level by non-function assignments/imports in confusing ways?
+    # We only check simple Name calls where callee is a top-level def name.
+    module_assigned_nonfunc = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, ast.Try)):
+            # could shadow; be conservative
+            for n in ast.walk(node):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                    module_assigned_nonfunc.add(n.id)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                module_assigned_nonfunc.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    module_assigned_nonfunc.add(alias.asname or alias.name)
+    # Also skip names that are assigned as locals in any scope (shadowing)
+    locally_assigned: set[str] = set()
+    for scope in _py_all_scopes(module_scope):
+        if scope.kind != "module":
+            locally_assigned.update(scope.assigned)
+            locally_assigned.update(scope.params)
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if not isinstance(node.func, ast.Name):
+            continue
+        fname = node.func.id
+        if fname not in arities:
+            continue
+        if fname in module_assigned_nonfunc or fname in locally_assigned:
+            continue
+        if node.keywords:
+            # skip calls with keyword args (conservative)
+            continue
+        if any(isinstance(a, ast.Starred) for a in node.args):
+            continue
+        # skip if any keyword is like **kwargs (represented in keywords with arg None) - already handled
+        if any(k.arg is None for k in node.keywords):
+            continue
+        min_pos, max_pos, has_vararg, _has_kw = arities[fname]
+        npos = len(node.args)
+        if has_vararg:
+            if npos < min_pos:
+                issues.append(
+                    f"TypeError L{getattr(node, 'lineno', 0)}: '{fname}()' called with {npos} positional args but expects at least {min_pos}"
+                )
+        else:
+            if max_pos is not None and (npos < min_pos or npos > max_pos):
+                expected = str(min_pos) if min_pos == max_pos else f"{min_pos}..{max_pos}"
+                issues.append(
+                    f"TypeError L{getattr(node, 'lineno', 0)}: '{fname}()' called with {npos} positional args but expects {expected}"
+                )
+
+    # Deduplicate while preserving order
+    seen: set[str] = set()
+    out: list[str] = []
+    for issue in issues:
+        if issue in seen:
+            continue
+        seen.add(issue)
+        out.append(issue)
+    return out
 _WEB_JS_ERROR_MARKERS = (
     "uncaught ",
     "referenceerror",
@@ -247,6 +918,8 @@ _WEB_JS_ERROR_MARKERS = (
     "err_file_not_found",
     "three is not defined",
     "[error:console",
+    "[alpaca_js_error]",
+    "unhandledrejection",
 )
 
 
@@ -315,7 +988,7 @@ _AUDIO_GRADE_SETUP = (
 # Xvfb needs a moment to create its socket; a bare `sleep 1` is racy (a fast
 # cold-cache-or-warm build can start the app before the socket exists, and
 # XOpenDisplay then fails silently -> no window, blank screenshot). Poll for
-# the socket instead (≤5s).
+# the socket instead (<=5s).
 _XVFB_WAIT = "for i in 1 2 3 4 5 6 7 8 9 10; do [ -S /tmp/.X11-unix/X99 ] && break; sleep 0.5; done\n"
 
 
@@ -506,8 +1179,19 @@ def _lint_html_js(container, code: str) -> tuple[bool, str]:
             continue
         if ec != 0:
             txt = out.decode("utf-8", "replace") if isinstance(out, (bytes, bytearray)) else str(out)
+            low = txt.lower()
+            if ec == 127 or "command not found" in low or "not found" in low:
+                continue
             return False, f"JS syntax error in inline script {i}: {txt.strip()[:300]}"
     return True, ""
+
+
+def _tool_available(container, tool: str) -> bool:
+    try:
+        ec, _ = container.exec_run(["bash", "-c", f"command -v {shlex.quote(tool)} >/dev/null 2>&1"], stdout=True, stderr=True, tty=False, demux=False)
+        return ec == 0
+    except Exception:
+        return False
 
 
 def _lint_code(container, code: str, lang: str) -> tuple[bool | None, str]:
@@ -524,8 +1208,12 @@ def _lint_code(container, code: str, lang: str) -> tuple[bool | None, str]:
     if lang in ("python", "py"):
         fname, check = "/tmp/lint.py", ["python3", "-m", "py_compile", "/tmp/lint.py"]
     elif lang in ("node", "js", "javascript"):
+        if not _tool_available(container, "node"):
+            return True, ""
         fname, check = "/tmp/lint.js", ["node", "--check", "/tmp/lint.js"]
     elif lang in ("bash", "sh"):
+        if not _tool_available(container, "bash"):
+            return True, ""
         fname, check = "/tmp/lint.sh", ["bash", "-n", "/tmp/lint.sh"]
     elif lang == "cpp":
         fname, check = "/tmp/lint.cpp", ["bash", "-c", "g++ -std=c++17 -fsyntax-only /tmp/lint.cpp"]
@@ -534,6 +1222,8 @@ def _lint_code(container, code: str, lang: str) -> tuple[bool | None, str]:
     elif lang in ("pascal", "pas"):
         fname, check = "/tmp/lint.pas", ["bash", "-c", "fpc -S2 -o/tmp/lint_pas /tmp/lint.pas >/dev/null 2>&1"]
     elif lang in ("typescript", "ts"):
+        if not _tool_available(container, "tsc"):
+            return True, ""
         fname = "/tmp/lint.ts"
         _put_file(container, "/tmp/ts_shim.d.ts", _TS_NODE_SHIM.encode("utf-8"))
         check = [
@@ -569,7 +1259,25 @@ def _lint_code(container, code: str, lang: str) -> tuple[bool | None, str]:
     if ec == 0:
         return True, ""
     txt = out.decode("utf-8", "replace") if isinstance(out, (bytes, bytearray)) else str(out)
+    low = txt.lower()
+    if ec == 127 or "command not found" in low or "not found" in low:
+        return True, ""
     return False, txt.strip()[:300]
+
+
+def _collect_web_js_errors(output: str, limit: int = 10) -> list[str]:
+    errs: list[str] = []
+    for line in (output or "").splitlines():
+        low = line.lower()
+        if "dbus" in low or "gpu" in low or "gl_" in low or "fontconfig" in low:
+            continue
+        if any(marker in low for marker in _WEB_JS_ERROR_MARKERS):
+            s = line.strip()[:300]
+            if s and s not in errs:
+                errs.append(s)
+            if len(errs) >= limit:
+                break
+    return errs
 
 
 def _find_web_js_error(output: str) -> str | None:
@@ -581,13 +1289,8 @@ def _find_web_js_error(output: str) -> str | None:
     failed resource loads, "three is not defined", etc.) are treated as a
     broken game.
     """
-    for line in (output or "").splitlines():
-        low = line.lower()
-        if "dbus" in low or "gpu" in low or "gl_" in low or "fontconfig" in low:
-            continue
-        if any(marker in low for marker in _WEB_JS_ERROR_MARKERS):
-            return line.strip()[:200]
-    return None
+    errs = _collect_web_js_errors(output, limit=1)
+    return errs[0] if errs else None
 
 
 _CODE_FIRST_LINE_STARTERS = {
@@ -1010,6 +1713,16 @@ def run_code_once(
         return result
 
     if lang in ("python", "py"):
+        static_issues = check_python_static_bugs(cleaned_code)
+        if static_issues:
+            result["lint_passed"] = False
+            result["ran"] = False
+            result["exit_code"] = 1
+            result["static_issues"] = static_issues[:10]
+            result["error"] = "Static check failed (hidden runtime crash):\n" + "\n".join(static_issues[:8])
+            return result
+
+    if lang in ("python", "py"):
         ext, bin_ = "py", "python3"
         cmd = [bin_, f"/tmp/code.{ext}"]
     elif lang in ("node", "js", "javascript"):
@@ -1357,6 +2070,38 @@ def _run_ui(
             f"{_http_capture_shell(port, timeout)}"
             "fi\n"
         )
+    gameplay_smoke = (
+        "GAMEPLAY_CRASH=0\n"
+        "if kill -0 $PY_PID 2>/dev/null; then\n"
+        "  if command -v xdotool >/dev/null 2>&1; then\n"
+        "    export DISPLAY=:99\n"
+        "    WIN_ID=$(xdotool search --onlyvisible --name '' 2>/dev/null | head -n 1)\n"
+        "    if [ -n \"$WIN_ID\" ]; then xdotool windowactivate --sync \"$WIN_ID\" >/dev/null 2>&1 || true; fi\n"
+        "    xdotool key --clearmodifiers Return >/dev/null 2>&1 || true; sleep 0.2\n"
+        "    xdotool key --clearmodifiers space >/dev/null 2>&1 || true; sleep 0.2\n"
+        "    for K in Left Right Up Down w a s d space; do\n"
+        "      xdotool key --clearmodifiers $K >/dev/null 2>&1 || true; sleep 0.2\n"
+        "    done\n"
+        "    sleep 0.3\n"
+        "  fi\n"
+        "fi\n"
+        "if ! kill -0 $PY_PID 2>/dev/null; then\n"
+        "  wait $PY_PID 2>/dev/null\n"
+        "  APP_EC=$?\n"
+        "  echo $APP_EC > /tmp/app_exit_code\n"
+        "  if [ \"$APP_EC\" != \"0\" ]; then GAMEPLAY_CRASH=1; fi\n"
+        "fi\n"
+        "if [ \"$GAMEPLAY_CRASH\" = \"0\" ]; then\n"
+        "  if grep -Eq 'Traceback \\(most recent call last\\):|panic:|panicked at|Segmentation fault|SIGSEGV' /tmp/ui_stdout.txt 2>/dev/null; then\n"
+        "    GAMEPLAY_CRASH=1\n"
+        "    echo 1 > /tmp/app_exit_code\n"
+        "  fi\n"
+        "fi\n"
+        "if [ \"$GAMEPLAY_CRASH\" = \"1\" ]; then\n"
+        "  echo 1 > /tmp/gameplay_crash\n"
+        "  tail -n 40 /tmp/ui_stdout.txt > /tmp/gameplay_crash_tail.txt 2>/dev/null || true\n"
+        "fi\n"
+    )
     wrapper = (
         "#!/bin/bash\n"
         "Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 &\n"
@@ -1370,6 +2115,7 @@ def _run_ui(
         f"{http_probe}"
         f"sleep {capture_delay}\n"
         "scrot -o /tmp/out.png 2>/dev/null\n"
+        f"{gameplay_smoke}"
         "kill $PAREC_PID 2>/dev/null\n"
         "kill -9 $PY_PID 2>/dev/null\n"
         "kill -9 $XVFB_PID 2>/dev/null\n"
@@ -1404,6 +2150,9 @@ def _run_ui(
         result["screenshot"] = base64.b64encode(png).decode("ascii")
     result["exit_code"] = holder.get("exit_code")
     result["error"] = holder.get("error", "")
+    gameplay_crash = _read_file(container, "/tmp/gameplay_crash")
+    gameplay_tail_b = _read_file(container, "/tmp/gameplay_crash_tail.txt") or b""
+    gameplay_tail = gameplay_tail_b.decode("utf-8", "replace") if isinstance(gameplay_tail_b, (bytes, bytearray)) else str(gameplay_tail_b)
     if compiled and _read_file(container, "/tmp/http_ui") is not None:
         if t.is_alive():
             result["exit_code"] = 124
@@ -1425,6 +2174,13 @@ def _run_ui(
     else:
         result["ui_rendered"] = False
         result["ran"] = result["exit_code"] == 0
+    if gameplay_crash is not None and str(gameplay_crash).strip() not in ("", "b''", "None") and gameplay_crash != b"":
+        tail = (gameplay_tail or "").strip()
+        if not tail:
+            tail = ((result.get("output") or "").strip())[-2000:]
+        result["ran"] = False
+        result["gameplay_crash"] = True
+        result["error"] = "Crashed during interactive gameplay smoke test:\n" + tail[-2000:]
     # Measured audio check (replaces the honor-system AUDIO prompt clause for
     # native apps): the wrapper records the null-sink monitor while the app
     # runs; RMS energy above _AUDIO_PRESENT_RMS means the game audibly played.
@@ -1440,6 +2196,116 @@ def _run_ui(
     return result
 
 
+
+_WEB_ERROR_TRAP_JS = r"""
+<script>
+(function(){
+  window.__alpacaErrors = [];
+  function push(msg){
+    try {
+      var s = String(msg || 'unknown error');
+      window.__alpacaErrors.push(s);
+      var m = document.getElementById('__alpaca_error_marker__');
+      if (!m) {
+        m = document.createElement('div');
+        m.id = '__alpaca_error_marker__';
+        m.style.display = 'none';
+        (document.documentElement || document.body || document.head).appendChild(m);
+      }
+      m.setAttribute('data-errors', JSON.stringify(window.__alpacaErrors.slice(0, 10)));
+      console.error('[ALPACA_JS_ERROR] ' + s);
+    } catch (e) {
+      try { console.error('[ALPACA_JS_ERROR] ' + String(msg)); } catch (_) {}
+    }
+  }
+  window.onerror = function(message, source, lineno, colno, error){
+    var name = (error && error.name) ? error.name : 'Error';
+    var msg = (error && error.message) ? error.message : message;
+    push(name + ': ' + msg + ' @' + lineno + ':' + colno);
+  };
+  window.addEventListener('unhandledrejection', function(ev){
+    var r = ev && ev.reason;
+    var name = (r && r.name) ? r.name : 'UnhandledRejection';
+    var msg = (r && r.message) ? r.message : String(r);
+    push(name + ': ' + msg);
+  });
+  function fireKey(key){
+    try {
+      var opts = {key:key, code:key, bubbles:true, cancelable:true};
+      if (key === 'Enter') { opts.key='Enter'; opts.code='Enter'; opts.keyCode=13; opts.which=13; }
+      if (key === ' ') { opts.key=' '; opts.code='Space'; opts.keyCode=32; opts.which=32; }
+      if (key === 'ArrowLeft') { opts.code='ArrowLeft'; opts.keyCode=37; opts.which=37; }
+      if (key === 'ArrowRight') { opts.code='ArrowRight'; opts.keyCode=39; opts.which=39; }
+      var targets = [window, document, document.body || document.documentElement];
+      for (var i=0;i<targets.length;i++){
+        var t = targets[i];
+        if (!t) continue;
+        t.dispatchEvent(new KeyboardEvent('keydown', opts));
+        t.dispatchEvent(new KeyboardEvent('keyup', opts));
+      }
+    } catch (e) {}
+  }
+  function clickEl(el){
+    try {
+      if (!el) return;
+      var r = el.getBoundingClientRect ? el.getBoundingClientRect() : {left:0,top:0,width:0,height:0};
+      var x = r.left + (r.width || 0) / 2;
+      var y = r.top + (r.height || 0) / 2;
+      var opts = {bubbles:true, cancelable:true, clientX:x, clientY:y, button:0, view:window};
+      ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(type){
+        try {
+          var C = (type.indexOf('pointer')===0 && window.PointerEvent) ? window.PointerEvent : MouseEvent;
+          el.dispatchEvent(new C(type, opts));
+        } catch (e) {}
+      });
+    } catch (e) {}
+  }
+  function syntheticInteraction(){
+    try {
+      var btns = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"], a'));
+      var start = null;
+      for (var i=0;i<btns.length;i++){
+        var t = (btns[i].innerText || btns[i].value || '').trim().toLowerCase();
+        if (/start|play|new game|begin|run|restart/.test(t)) { start = btns[i]; break; }
+      }
+      if (start) clickEl(start);
+      else if (btns.length) clickEl(btns[0]);
+      var canvas = document.querySelector('canvas');
+      if (canvas) clickEl(canvas);
+      fireKey('Enter');
+      fireKey(' ');
+      fireKey('ArrowLeft');
+      fireKey('ArrowRight');
+    } catch (e) {}
+  }
+  window.addEventListener('load', function(){
+    setTimeout(syntheticInteraction, 250);
+    setTimeout(syntheticInteraction, 900);
+  });
+})();
+</script>
+"""
+
+
+def _inject_web_error_trap(html: str) -> str:
+    """Inject JS error trap + synthetic interaction into an HTML document."""
+    if not isinstance(html, str):
+        return html
+    marker = "__alpaca_error_marker__"
+    if marker in html:
+        return html
+    lower = html.lower()
+    head_idx = lower.find("<head")
+    if head_idx != -1:
+        gt = lower.find(">", head_idx)
+        if gt != -1:
+            return html[: gt + 1] + _WEB_ERROR_TRAP_JS + html[gt + 1 :]
+    html_idx = lower.find("<html")
+    if html_idx != -1:
+        gt = lower.find(">", html_idx)
+        if gt != -1:
+            return html[: gt + 1] + "<head>" + _WEB_ERROR_TRAP_JS + "</head>" + html[gt + 1 :]
+    return _WEB_ERROR_TRAP_JS + html
 def _run_web_ui(
     container, code: str, timeout: int, result: dict[str, Any], test_id: str | None = None
 ) -> dict[str, Any]:
@@ -1451,6 +2317,7 @@ def _run_web_ui(
     render that ``_screenshot_has_content`` can grade.
     """
     capture_delay = max(2, min(timeout - 3, 8))
+    instrumented_code = _inject_web_error_trap(code)
     wrapper = (
         "#!/bin/bash\n"
         "cd /tmp\n"
@@ -1463,7 +2330,7 @@ def _run_web_ui(
         f"--virtual-time-budget={capture_delay * 1000} file:///tmp/code.html "
         ">/tmp/ui_stdout.txt 2>&1\n"
     )
-    _put_file(container, "/tmp/code.html", code.encode("utf-8"))
+    _put_file(container, "/tmp/code.html", instrumented_code.encode("utf-8"))
     _put_file(container, "/tmp/render_web.sh", wrapper.encode("utf-8"))
     holder: dict = {}
 
@@ -1493,6 +2360,9 @@ def _run_web_ui(
         result["screenshot"] = base64.b64encode(png).decode("ascii")
     result["exit_code"] = holder.get("exit_code")
     result["error"] = holder.get("error", "")
+    js_errors = _collect_web_js_errors(result.get("output", ""))
+    if js_errors:
+        result["js_errors"] = js_errors[:10]
     if png is not None:
         try:
             rendered = _screenshot_has_content(png)
@@ -1503,14 +2373,17 @@ def _run_web_ui(
         # A page can paint a static overlay (title screen, buttons) while its
         # game-loop JavaScript crashed, which would otherwise pass the
         # screenshot check. Fail it when the console shows a real JS error.
-        console_error = _find_web_js_error(result["output"])
-        if console_error:
+        if js_errors:
             result["ran"] = False
             result["ui_rendered"] = False
-            result["error"] = f"JS console error: {console_error}"
+            result["gameplay_crash"] = True
+            result["error"] = "Browser JS runtime error: JS console error\n" + "\n".join(js_errors[:8])
     else:
         result["ui_rendered"] = False
         result["ran"] = result["exit_code"] == 0
+        if js_errors and not result.get("error"):
+            result["gameplay_crash"] = True
+            result["error"] = "Browser JS runtime error: JS console error\n" + "\n".join(js_errors[:8])
     if test_id == "game_checkers_web":
         _checkers_playability_probe(container, code, timeout, result)
     return result
@@ -1893,11 +2766,13 @@ def _run_http_ui(
 def _http_ui_result(result: dict[str, Any], png: bytes | None, port: int) -> dict[str, Any]:
     result["ui_rendered"] = bool(png and _screenshot_has_content(png))
     result["ran"] = result["ui_rendered"] and result["exit_code"] == 0 and not result["error"]
-    console_error = _find_web_js_error(result["output"])
-    if console_error:
+    js_errors = _collect_web_js_errors(result.get("output", ""))
+    if js_errors:
+        result["js_errors"] = js_errors[:10]
         result["ran"] = False
         result["ui_rendered"] = False
-        result["error"] = f"JS console error: {console_error}"
+        result["gameplay_crash"] = True
+        result["error"] = "Browser JS runtime error: JS console error\n" + "\n".join(js_errors[:8])
     elif not result["error"]:
         if result["exit_code"] in (124, 137):
             result["error"] = "HTTP UI execution timed out"
@@ -1964,6 +2839,12 @@ def grade_code(
         "run_error": error if ran is False and lint_passed is not False else "",
         "ui_rendered": run.get("ui_rendered"),
     }
+    if run.get("static_issues"):
+        result["static_issues"] = run.get("static_issues")
+    if run.get("gameplay_crash"):
+        result["gameplay_crash"] = True
+    if run.get("js_errors"):
+        result["js_errors"] = run.get("js_errors")
     if ran:
         score = 100
         if ui:

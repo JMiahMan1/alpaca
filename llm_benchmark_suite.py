@@ -43,7 +43,7 @@ from online_providers import (
 
 # One-shot code execution for grading coding benchmarks (runs Python/Node in the
 # locked-down alpaca-sandbox container and returns ran/output/exit_code).
-from sandbox_exec import extract_clean_code, grade_code
+from sandbox_exec import check_python_static_bugs, extract_clean_code, grade_code
 
 # Proactive delay between requests when benchmarking online providers. Free-tier
 # endpoints (e.g. OpenRouter) rate-limit aggressively and answer throttled requests
@@ -370,7 +370,7 @@ def _skipped_result(test: dict, why: str) -> dict:
 def _ascii_fold(text: str) -> str:
     """Fold a string to ASCII so accented answers match ascii expectations.
 
-    e.g. "Gödel" -> "godel", so an `expected: "godel"` substring check passes
+    e.g. "Godel" -> "godel", so an `expected: "godel"` substring check passes
     when the model answers with the proper diacritic.
     """
     normalized = unicodedata.normalize("NFKD", text)
@@ -1528,7 +1528,7 @@ class LLMModelBenchmark:
 
     async def discover_all_models(self) -> list[str]:
         """Discover models from all available Ollama instances."""
-        print("🔍 Discovering available models across all Ollama instances...")
+        print("Discovering available models across all Ollama instances...")
         all_models = []
         for url in self.OLLAMA_SERVER_URLS:
             models = await self.discover_ollama_models(url)
@@ -1541,7 +1541,7 @@ class LLMModelBenchmark:
 
     async def discover_all_proxy_models(self) -> list[str]:
         """Discover models from all available Alpaca proxy instances."""
-        print("🔍 Discovering available models across all Alpaca proxies...")
+        print("Discovering available models across all Alpaca proxies...")
         all_models = []
         for url in self.PROXY_SERVER_URLS:
             models = await self.discover_proxy_models(url)
@@ -2018,7 +2018,7 @@ class LLMModelBenchmark:
                 if answered is not None:
                     return any(_numbers_equal(candidate, exp) for candidate in answered)
                 return bool(re.search(rf"(?<!\d){re.escape(exp)}(?!\d)", cleaned))
-            # Fold diacritics so "Gödel" matches expected "godel".
+            # Fold diacritics so "Godel" matches expected "godel".
             return _ascii_fold(exp) in _ascii_fold(cleaned)
 
         refusals = [
@@ -2185,7 +2185,7 @@ class LLMModelBenchmark:
             return has_brackets and has_name and has_age and has_loc
 
         elif test_id == "summarization":
-            bullets = re.findall(r"(?:^\s*[-*•+\d]\s+.*$)|(?:^\d+\..*$)", response, re.MULTILINE)
+            bullets = re.findall(r"(?:^\s*[-*+\d]\s+.*$)|(?:^\d+\..*$)", response, re.MULTILINE)
             return len(bullets) >= 3
 
         elif test_id == "instruction_adherence":
@@ -3654,7 +3654,7 @@ class LLMModelBenchmark:
         },
         {
             "label": "Code is complete, not truncated",
-            "check": ["...", "…"],
+            "check": ["...", "..."],
             "match": "absent_trailing",
             "points": 4,
         },
@@ -3699,7 +3699,7 @@ class LLMModelBenchmark:
         if response.count("```") % 2:
             return True
         tail = re.sub(r"(?m)^[ \t]*```[ \t]*$", "", response).rstrip()
-        return tail.endswith(("...", "…"))
+        return tail.endswith(("...", "..."))
 
     @staticmethod
     def _has_entry_point(response: str, checks: list[str]) -> bool:
@@ -3807,6 +3807,7 @@ class LLMModelBenchmark:
             notes.append("appears truncated")
 
         syntax_valid = None
+        static_issues: list[str] = []
         if lang == "python" and code:
             try:
                 # Use the SAME extraction the sandbox executes so syntax_valid
@@ -3821,15 +3822,30 @@ class LLMModelBenchmark:
                 syntax_valid = False
                 score -= 15
                 notes.append("python syntax invalid")
+            try:
+                parsed_for_static = extract_clean_code(response, "python") or code
+                static_issues = check_python_static_bugs(parsed_for_static)[:10]
+            except Exception:
+                static_issues = []
+            if static_issues:
+                notes.append(f"static issues: {len(static_issues)}")
+                for issue in static_issues[:3]:
+                    notes.append(f"static: {issue[:120]}")
+                score -= min(40, 10 * len(static_issues))
+                if syntax_valid is True:
+                    syntax_valid = False
 
         score = max(0, min(100, score))
-        return {
+        out = {
             "score": score,
             "language": lang,
             "syntax_valid": syntax_valid,
             "has_code": has_fence or bool(code),
             "notes": notes,
         }
+        if static_issues:
+            out["static_issues"] = static_issues[:10]
+        return out
 
     def _score_watermark(self, response: str) -> dict:
         """Detect AI 'watermarks' / signatures. score: 0 = clean, 100 = heavy."""
@@ -3873,6 +3889,8 @@ class LLMModelBenchmark:
         score = min(100, len(flags) * 18)
         return {"score": score, "flags": flags}
 
+    MAX_REPAIR_ATTEMPTS = 2
+
     async def _attempt_post_generation_repair(
         self,
         model: str,
@@ -3882,153 +3900,190 @@ class LLMModelBenchmark:
         error_message: str,
         use_proxy: bool = True,
     ) -> bool:
-        """Attempt a single repair pass: feed the model its failed code + error
-        and ask for a corrected version. Returns True when repair was attempted
-        (regardless of whether the repaired code passes), so callers can
-        annotate the result and deduct points. Only attempts repair when the
-        error is a syntax/code failure (not a missing-feature failure)."""
-        # Only repair syntax/code errors, not wrong-output errors.
-        err_lower = (error_message or "").lower()
-        syntax_keywords = [
-            "syntaxerror", "invalid syntax", "indentation", "syntax error",
-            "unexpected indent", "eol", "unexpected eof",
-        ]
-        extra_keywords = [
-            "name ", "undefined", "importerror", "module not found",
-        ]
-        is_syntax_issue = any(
-            kw in err_lower for kw in syntax_keywords
-        ) or any(kw in err_lower for kw in extra_keywords)
-        # If the error is clearly a logic/task failure, don't repair.
-        if not is_syntax_issue and "failed correctness" in err_lower:
-            return False
-        # Build repair prompt: show original code snippet + error, ask for fix only.
-        # Match the original language: tests without an explicit lang (e.g.
-        # youtuber HTML UI tests) would otherwise get a hardcoded ```python
-        # fence + "runnable Python program" instruction, and the model obeys it
-        # - returning Python for an HTML app that then misgrades as Python.
-        repair_lang = (
-            test.get("lang") or self._fence_lang(original_response) or self._infer_lang(original_response) or "python"
-        )
-        _repair_fences = {
-            "python": "python",
-            "node": "javascript",
-            "typescript": "typescript",
-            "web": "html",
-            "cpp": "cpp",
-            "java": "java",
-            "go": "go",
-            "rust": "rust",
-            "sql": "sql",
-            "bash": "bash",
-            "basic": "basic",
-            "pascal": "pascal",
-            "yaml": "yaml",
-            "terraform": "terraform",
-            "rpm": "spec",
-        }
-        _repair_kinds = {
-            "python": "Python program",
-            "node": "JavaScript (Node.js) program",
-            "typescript": "TypeScript program",
-            "web": "HTML web application (single self-contained HTML document)",
-            "cpp": "C++ program",
-            "java": "Java program",
-            "go": "Go program",
-            "rust": "Rust program",
-            "sql": "SQL script",
-            "bash": "Bash script",
-            "basic": "BASIC program",
-            "pascal": "Pascal program",
-            "yaml": "YAML document",
-            "terraform": "Terraform configuration",
-            "rpm": "RPM spec file",
-        }
-        repair_fence = _repair_fences.get(repair_lang, repair_lang)
-        repair_kind = _repair_kinds.get(repair_lang, f"{repair_lang} program")
-        repair_prompt = (
-            f"Your previous code produced an execution error. Fix ONLY the syntax/code error, "
-            f"do not change the game logic or features. Return ONLY the corrected complete code.\n\n"
-            f"ORIGINAL CODE (may be truncated):\n```{repair_fence}\n{original_response[:4000]}\n```\n\n"
-            f"ERROR MESSAGE FROM SANDBOX:\n{error_message}\n\n"
-            f"INSTRUCTION: Return a single, complete, self-contained, runnable {repair_kind} "
-            f"that fixes the above error. No preamble, no explanation outside the code."
-        )
-        repair_test = dict(test)
-        repair_test["lang"] = repair_lang
-        repair_test["prompt"] = repair_prompt
-        repair_started = time.monotonic()
-        try:
-            if use_proxy:
-                repair_result = await self.test_model_proxy(model, repair_test)
-            else:
-                repair_result = await self.test_model_direct(model, repair_test)
-        except Exception as repair_error:
+        """Attempt repair passes: feed the model its failed code + error and ask
+        for a corrected version. Returns True when repair was attempted
+        (regardless of whether the repaired code passes). Tries up to
+        MAX_REPAIR_ATTEMPTS so a second bug exposed by pass 1 can be fixed."""
+        max_attempts = int(getattr(self, "MAX_REPAIR_ATTEMPTS", 2) or 2)
+        original_result["repair_attempts"] = 0
+
+        def _is_repairable(err: str) -> bool:
+            err_lower = (err or "").lower()
+            syntax_keywords = [
+                "syntaxerror", "invalid syntax", "indentation", "syntax error",
+                "unexpected indent", "eol", "unexpected eof",
+            ]
+            extra_keywords = [
+                "name ", "undefined", "importerror", "module not found",
+                "traceback", "typeerror", "referenceerror", "crashed during",
+                "static check failed", "unboundlocalerror", "segmentation fault",
+                "sigsegv", "panic:", "panicked at", "browser js runtime error",
+            ]
+            if any(kw in err_lower for kw in syntax_keywords):
+                return True
+            if any(kw in err_lower for kw in extra_keywords):
+                return True
+            if "failed correctness" in err_lower and "syntax" in err_lower:
+                return True
+            return "failed correctness" not in err_lower
+
+        current_response = original_response
+        current_error = error_message
+        attempted_any = False
+        total_repair_latency = 0.0
+        total_repair_wall = 0.0
+        total_repair_tokens = 0
+
+        for attempt in range(1, max_attempts + 1):
+            if not _is_repairable(current_error):
+                if not attempted_any:
+                    return False
+                break
+
+            repair_lang = (
+                test.get("lang")
+                or self._fence_lang(current_response)
+                or self._infer_lang(current_response)
+                or "python"
+            )
+            _repair_fences = {
+                "python": "python",
+                "node": "javascript",
+                "typescript": "typescript",
+                "web": "html",
+                "cpp": "cpp",
+                "java": "java",
+                "go": "go",
+                "rust": "rust",
+                "sql": "sql",
+                "bash": "bash",
+                "basic": "basic",
+                "pascal": "pascal",
+                "yaml": "yaml",
+                "terraform": "terraform",
+                "rpm": "spec",
+            }
+            _repair_kinds = {
+                "python": "Python program",
+                "node": "JavaScript (Node.js) program",
+                "typescript": "TypeScript program",
+                "web": "HTML web application (single self-contained HTML document)",
+                "cpp": "C++ program",
+                "java": "Java program",
+                "go": "Go program",
+                "rust": "Rust program",
+                "sql": "SQL script",
+                "bash": "Bash script",
+                "basic": "BASIC program",
+                "pascal": "Pascal program",
+                "yaml": "YAML document",
+                "terraform": "Terraform configuration",
+                "rpm": "RPM spec file",
+            }
+            repair_fence = _repair_fences.get(repair_lang, repair_lang)
+            repair_kind = _repair_kinds.get(repair_lang, f"{repair_lang} program")
+            repair_prompt = (
+                f"Your previous code produced an execution error. Fix ONLY the syntax/code error, "
+                f"do not change the game logic or features. Return ONLY the corrected complete code.\n\n"
+                f"ORIGINAL CODE (may be truncated):\n```{repair_fence}\n{current_response[:4000]}\n```\n\n"
+                f"ERROR MESSAGE FROM SANDBOX:\n{current_error}\n\n"
+                f"INSTRUCTION: Return a single, complete, self-contained, runnable {repair_kind} "
+                f"that fixes the above error. No preamble, no explanation outside the code."
+            )
+            repair_test = dict(test)
+            repair_test["lang"] = repair_lang
+            repair_test["prompt"] = repair_prompt
+            repair_started = time.monotonic()
+            try:
+                if use_proxy:
+                    repair_result = await self.test_model_proxy(model, repair_test)
+                else:
+                    repair_result = await self.test_model_direct(model, repair_test)
+            except Exception as repair_error:
+                original_result["repair_attempts"] = attempt
+                repair_wall_latency = time.monotonic() - repair_started
+                total_repair_wall += repair_wall_latency
+                total_repair_latency += repair_wall_latency
+                original_result["repair_latency"] = round(total_repair_latency, 3)
+                original_result["repair_wall_latency"] = round(total_repair_wall, 3)
+                original_result["repair_tokens_generated"] = total_repair_tokens
+                original_result["repair_metadata"] = {"error": str(repair_error)[:500], "attempt": attempt}
+                try:
+                    original_latency = float(original_result.get("latency") or 0.0)
+                except (TypeError, ValueError):
+                    original_latency = 0.0
+                original_result["latency"] = round(original_latency + repair_wall_latency, 3)
+                original_result["eval_duration"] = int(original_result["latency"] * 1e9)
+                return False
+
+            attempted_any = True
+            original_result["repair_attempts"] = attempt
             repair_wall_latency = time.monotonic() - repair_started
-            original_result["repair_latency"] = round(repair_wall_latency, 3)
-            original_result["repair_wall_latency"] = round(repair_wall_latency, 3)
-            original_result["repair_tokens_generated"] = 0
-            original_result["repair_metadata"] = {"error": str(repair_error)[:500]}
+            try:
+                repair_latency = float(repair_result.get("latency") or repair_wall_latency)
+            except (TypeError, ValueError):
+                repair_latency = repair_wall_latency
+            try:
+                repair_tokens = int(repair_result.get("tokens_generated") or 0)
+            except (TypeError, ValueError):
+                repair_tokens = 0
+            total_repair_latency += repair_latency
+            total_repair_wall += repair_wall_latency
+            total_repair_tokens += repair_tokens
+            original_result["repair_latency"] = round(total_repair_latency, 3)
+            original_result["repair_wall_latency"] = round(total_repair_wall, 3)
+            original_result["repair_tokens_generated"] = total_repair_tokens
+            repair_metadata = {
+                key: repair_result.get(key)
+                for key in (
+                    "success",
+                    "latency",
+                    "tokens_generated",
+                    "requested_num_predict",
+                    "num_predict",
+                    "finish_reason",
+                    "retry_count",
+                    "continuation_count",
+                    "response_chars",
+                    "thinking_chars",
+                    "think",
+                    "reasoning_budget",
+                    "error",
+                )
+                if key in repair_result
+            }
+            repair_metadata["attempt"] = attempt
+            original_result["repair_metadata"] = repair_metadata
+            if repair_metadata.get("error") is not None:
+                repair_metadata["error"] = str(repair_metadata["error"])[:500]
+
+            try:
+                original_tokens = int(original_result.get("tokens_generated") or 0)
+            except (TypeError, ValueError):
+                original_tokens = 0
+            # Only add this attempt's tokens; avoid double-counting across loop by tracking baseline.
+            if attempt == 1:
+                original_result["_repair_tokens_baseline"] = original_tokens
+            baseline = int(original_result.get("_repair_tokens_baseline", original_tokens) or 0)
+            original_result["tokens_generated"] = baseline + total_repair_tokens
             try:
                 original_latency = float(original_result.get("latency") or 0.0)
             except (TypeError, ValueError):
                 original_latency = 0.0
-            original_result["latency"] = round(original_latency + repair_wall_latency, 3)
+            if attempt == 1:
+                original_result["_repair_latency_baseline"] = original_latency
+            latency_baseline = float(original_result.get("_repair_latency_baseline", original_latency) or 0.0)
+            original_result["latency"] = round(latency_baseline + total_repair_latency, 3)
             original_result["eval_duration"] = int(original_result["latency"] * 1e9)
-            return False
-        repair_wall_latency = time.monotonic() - repair_started
-        try:
-            repair_latency = float(repair_result.get("latency") or repair_wall_latency)
-        except (TypeError, ValueError):
-            repair_latency = repair_wall_latency
-        try:
-            repair_tokens = int(repair_result.get("tokens_generated") or 0)
-        except (TypeError, ValueError):
-            repair_tokens = 0
-        original_result["repair_latency"] = round(repair_latency, 3)
-        original_result["repair_wall_latency"] = round(repair_wall_latency, 3)
-        original_result["repair_tokens_generated"] = repair_tokens
-        repair_metadata = {
-            key: repair_result.get(key)
-            for key in (
-                "success",
-                "latency",
-                "tokens_generated",
-                "requested_num_predict",
-                "num_predict",
-                "finish_reason",
-                "retry_count",
-                "continuation_count",
-                "response_chars",
-                "thinking_chars",
-                "think",
-                "reasoning_budget",
-                "error",
-            )
-            if key in repair_result
-        }
-        original_result["repair_metadata"] = repair_metadata
-        if repair_metadata.get("error") is not None:
-            repair_metadata["error"] = str(repair_metadata["error"])[:500]
-        try:
-            original_tokens = int(original_result.get("tokens_generated") or 0)
-        except (TypeError, ValueError):
-            original_tokens = 0
-        original_result["tokens_generated"] = original_tokens + repair_tokens
-        try:
-            original_latency = float(original_result.get("latency") or 0.0)
-        except (TypeError, ValueError):
-            original_latency = 0.0
-        original_result["latency"] = round(original_latency + repair_latency, 3)
-        original_result["eval_duration"] = int(original_result["latency"] * 1e9)
-        repaired_resp = repair_result.get("response", "") or ""
-        original_result["repaired_response"] = repaired_resp
-        # Grade the repaired response.
-        if repaired_resp:
+
+            repaired_resp = repair_result.get("response", "") or ""
+            original_result["repaired_response"] = repaired_resp
+            if not repaired_resp:
+                original_result["repair_failed_note"] = "Repair produced empty response"
+                original_result["repaired"] = False
+                continue
+
             lang = repair_test.get("lang") or self._fence_lang(repaired_resp) or self._infer_lang(repaired_resp)
-            # Preserve the UI nature of the original test (e.g. youtuber HTML
-            # apps with type "ui"): grading a repaired UI as non-UI would run
-            # it without screenshot scoring.
             is_ui = (test.get("type") == "ui") or test.get("framework") == "lvgl" or any(
                 k in repaired_resp.lower()
                 for k in (
@@ -4052,6 +4107,12 @@ class LLMModelBenchmark:
                 original_result["repaired_code_error"] = gr.get("error", "")
                 repaired_lint_passed = gr.get("lint_passed", gr.get("ran") is not False)
                 original_result["repaired_lint_passed"] = repaired_lint_passed
+                if gr.get("static_issues"):
+                    original_result["repaired_static_issues"] = gr.get("static_issues")
+                if gr.get("gameplay_crash"):
+                    original_result["repaired_gameplay_crash"] = True
+                if gr.get("js_errors"):
+                    original_result["repaired_js_errors"] = gr.get("js_errors")
                 if gr.get("ran") is True:
                     original_result["code_ran"] = True
                     original_result["lint_passed"] = repaired_lint_passed
@@ -4070,19 +4131,35 @@ class LLMModelBenchmark:
                     )
                     original_result["repair_points_deducted"] = 25
                     original_result["repair_applied_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                    original_result.pop("_repair_tokens_baseline", None)
+                    original_result.pop("_repair_latency_baseline", None)
                     return True
                 else:
-                    original_result["functional_pass"] = bool(repaired_functional_pass)
+                    original_result["functional_pass"] = False
                     original_result["success"] = False
                     original_result["repaired"] = False
                     original_result["repair_failed_note"] = (
                         f"Repair attempted but code still failed: {gr.get('error', '')}"
                     )
+                    current_response = repaired_resp
+                    current_error = str(gr.get("error", "") or "runtime error")
+                    continue
             except Exception as repair_e:
                 original_result["repair_failed_note"] = f"Repair attempt raised exception: {repair_e}"
-        else:
-            original_result["repair_failed_note"] = "Repair produced empty response"
-        return True
+                original_result["repaired"] = False
+                continue
+
+        original_result.pop("_repair_tokens_baseline", None)
+        original_result.pop("_repair_latency_baseline", None)
+        # If we attempted repairs but never succeeded, enforce functional_pass False
+        if (
+            attempted_any
+            and original_result.get("repaired") is not True
+            and (original_result.get("code_ran") is False or original_result.get("code_score") == 0)
+        ):
+            original_result["functional_pass"] = False
+            original_result["success"] = False
+        return attempted_any
 
     def _normalize_code_result(self, result: dict) -> None:
         response = result.get("response") or ""
@@ -4091,8 +4168,14 @@ class LLMModelBenchmark:
             result.setdefault("error", "Empty response")
             result["failure_kind"] = "empty_response"
             return
+        ran_false = result.get("code_ran") is False
+        score_zero = result.get("code_score") == 0
+        repair_failed = result.get("repaired") is False and ("repair_failed_note" in result or "repaired_code_error" in result)
+        if ran_false or (score_zero and ran_false) or (repair_failed and ran_false):
+            result["functional_pass"] = False
         if result.get("code_ran") is False:
             result["success"] = False
+            result["functional_pass"] = False
             code_error = str(result.get("code_error") or "").strip()
             if code_error:
                 result["error"] = code_error
@@ -4101,7 +4184,7 @@ class LLMModelBenchmark:
             diagnostic_error = f"{code_error} {result.get('error') or ''}".lower()
             if any(token in diagnostic_error for token in ("syntax", "lint", "truncated", "unexpected eof")):
                 result["failure_kind"] = "syntax_failure"
-            elif any(token in diagnostic_error for token in ("screenshot", "render", "blank")):
+            elif any(token in diagnostic_error for token in ("screenshot", "render", "blank", "crashed", "static check")):
                 result["failure_kind"] = "ui_render_failure"
             else:
                 result["failure_kind"] = "execution_failure"
@@ -4110,7 +4193,16 @@ class LLMModelBenchmark:
             result.setdefault("error", "Failed correctness verification check")
             result["failure_kind"] = "functional_failure"
         else:
-            result.pop("failure_kind", None)
+            if score_zero and result.get("code_ran") is not None:
+                result["functional_pass"] = False
+                result["success"] = False
+                result.setdefault("error", "Code execution failed")
+                result["failure_kind"] = "execution_failure"
+            else:
+                result.pop("failure_kind", None)
+        if result.get("code_ran") is False or (result.get("code_score") == 0 and result.get("code_ran") is not None):
+            result["functional_pass"] = False
+            result["success"] = False
 
     def _evaluate_rubric(self, test: dict, response: str, code: str = "") -> dict:
         """Score a response against the benchmark's rubric criteria.
@@ -5442,7 +5534,7 @@ class LLMModelBenchmark:
                             print(
                                 f"[benchmark] Warning: incremental save failed for skipped {category}/{test['id']}: {e}"
                             )
-                        print(f"[{category}] Skipped (resume) {test['id']} ✓")
+                        print(f"[{category}] Skipped (resume) {test['id']} [cached]")
                         continue
                     else:
                         print(f"[{category}] Test definition updated for {test['id']} - re-running...")
@@ -5609,6 +5701,12 @@ class LLMModelBenchmark:
                             test_result["code_output"] = gr.get("output", "")
                             test_result["code_error"] = gr.get("error", "")
                             test_result["screenshot"] = gr.get("screenshot")
+                            if gr.get("static_issues"):
+                                test_result["static_issues"] = gr.get("static_issues")
+                            if gr.get("gameplay_crash"):
+                                test_result["gameplay_crash"] = True
+                            if gr.get("js_errors"):
+                                test_result["js_errors"] = gr.get("js_errors")
                             if gr["ran"] is not None:
                                 # Execution actually happened. A runnable program
                                 # passes; a crash/timeout fails (score is already
@@ -5619,15 +5717,22 @@ class LLMModelBenchmark:
                                 # but never implements the persistent scoreboard).
                                 ran_ok = bool(gr["ran"])
                                 fp = test_result.get("functional_pass")
-                                if ran_ok and fp is False:
+                                if not ran_ok:
+                                    test_result["success"] = False
+                                    test_result["functional_pass"] = False
+                                    if not test_result.get("error"):
+                                        test_result["error"] = gr.get("error", "") or "Code execution failed"
+                                elif fp is False:
                                     test_result["success"] = False
                                     test_result["error"] = (
                                         test_result.get("error") or "Failed correctness verification check"
                                     )
                                 else:
-                                    test_result["success"] = ran_ok
-                                    if ran_ok:
-                                        test_result["error"] = ""
+                                    test_result["success"] = True
+                                    test_result["error"] = ""
+                            if test_result.get("code_score") == 0 and test_result.get("code_ran") is False:
+                                test_result["functional_pass"] = False
+                                test_result["success"] = False
                         except Exception as e:  # pragma: no cover - runtime dependent
                             test_result["code_ran"] = None
                             test_result["code_error"] = f"sandbox grading failed: {e}"
@@ -5694,7 +5799,7 @@ class LLMModelBenchmark:
                 # BUT a code/UI test that produced NO output at all has nothing that
                 # passed a compile/syntax check - an empty generation must not be
                 # reported as a green lint, or the dashboard would show "Lint/Compile
-                # ✓ passed" for a model that generated zero tokens.
+                # 'passed' for a model that generated zero tokens.
                 if ttype in ("code", "ui") and not resp_text and not test.get("review_only"):
                     test_result["lint_passed"] = False
                     test_result.setdefault("code_ran", False)
@@ -5712,9 +5817,9 @@ class LLMModelBenchmark:
                     test_result["success"] = test_result["score"] >= 50
 
                 if test_result["success"]:
-                    print("✓")
+                    print("ok")
                 else:
-                    print(f"✗ ({test_result.get('error')})")
+                    print(f"FAIL ({test_result.get('error')})")
 
                 test_result.update(
                     {
@@ -5888,9 +5993,9 @@ class LLMModelBenchmark:
                 else:
                     ttft = res.get("latency", 0) * 1000
                 ttft_list.append(ttft)
-                print(f"✓ ({tps:.1f} tok/s, {ttft:.0f}ms TTFT)")
+                print(f"ok ({tps:.1f} tok/s, {ttft:.0f}ms TTFT)")
             else:
-                print(f"✗ ({res.get('error')})")
+                print(f"FAIL ({res.get('error')})")
 
             completed_container[0] += 1
 
@@ -6902,7 +7007,7 @@ async def main():
     if args.models:
         models = [m.strip() for m in args.models.split(",") if m.strip()]
     else:
-        print("\n🔍 Discovering available models...")
+        print("\nDiscovering available models...")
         models = await suite.discover_all_models()
 
     if not models:

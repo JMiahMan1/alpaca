@@ -712,7 +712,7 @@ _DAILY_SPACE_INVADERS_HTML = (
     "  <style>html,body{margin:0;overflow:hidden;touch-action:none;background:#05060f}</style>\n"
     "</head>\n<body>\n"
     '  <canvas id="game"></canvas>\n'
-    '  <div id="hud">Score: <span id="score">0</span> · Best: <span id="best">0</span></div>\n'
+    '  <div id="hud">Score: <span id="score">0</span> - Best: <span id="best">0</span></div>\n'
     "  <script>\n"
     "    var canvas = document.getElementById('game');\n"
     "    var ctx = canvas.getContext('2d');\n"
@@ -1446,7 +1446,7 @@ class SharedLLMModelBenchmark:
         sentences_ok = sentence_count <= int(task.get("max_sentences", 3))
 
         has_markdown = any(token in text for token in ("**", "__", "`", "#", "{", "}"))
-        has_list_line = bool(re.search(r"^\s*(?:[-*•]|\d+\.)\s+", text, re.MULTILINE))
+        has_list_line = bool(re.search(r"^\s*(?:[-*]|\d+\.)\s+", text, re.MULTILINE))
         clean_speech = not has_markdown and not has_list_line
 
         groups_ok = True
@@ -1728,31 +1728,35 @@ class SharedLLMModelBenchmark:
         verify_passed: bool | None = None
         verify_expr = task.get("verify_expr")
         if syntax_valid and verify_expr:
-            try:
-                tree = ast.parse(patched)
-                if any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in ast.walk(tree)):
+            forbidden_hit = [s for s in (forbidden or []) if s in patched]
+            if forbidden_hit and any(("import" in s or "__" in s) for s in forbidden_hit):
+                verify_passed = None
+            else:
+                try:
+                    tree = ast.parse(patched)
+                    if any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in ast.walk(tree)):
+                        verify_passed = False
+                    else:
+                        safe_builtins: dict[str, Any] = {
+                            "range": range,
+                            "list": list,
+                            "len": len,
+                            "int": int,
+                            "str": str,
+                            "dict": dict,
+                            "tuple": tuple,
+                            "set": set,
+                            "min": min,
+                            "max": max,
+                            "sum": sum,
+                            "bool": bool,
+                            "ValueError": ValueError,
+                        }
+                        namespace: dict[str, Any] = {"__builtins__": safe_builtins}
+                        exec(compile(tree, "<patched>", "exec"), namespace)
+                        verify_passed = bool(eval(verify_expr, namespace))
+                except Exception:
                     verify_passed = False
-                else:
-                    safe_builtins: dict[str, Any] = {
-                        "range": range,
-                        "list": list,
-                        "len": len,
-                        "int": int,
-                        "str": str,
-                        "dict": dict,
-                        "tuple": tuple,
-                        "set": set,
-                        "min": min,
-                        "max": max,
-                        "sum": sum,
-                        "bool": bool,
-                        "ValueError": ValueError,
-                    }
-                    namespace: dict[str, Any] = {"__builtins__": safe_builtins}
-                    exec(compile(tree, "<patched>", "exec"), namespace)
-                    verify_passed = bool(eval(verify_expr, namespace))
-            except Exception:
-                verify_passed = False
 
         checks = [block_found, search_nonempty, search_in_original, syntax_valid]
         if verify_passed is not None:
@@ -3764,7 +3768,7 @@ asyncio.run(_case())''',
                         "roman custody",
                         "epaphroditus",
                     ],
-                    ["autark", "αὐτάρκ", "endynam", "ἐνδυναμ", "memy", "μεμύη", "stoic"],
+                    ["autark", "??????", "endynam", "???????", "memy", "?????", "stoic"],
                     ["christ", "lord", "strengthen", "empower", "sufficien"],
                 ],
                 "forbidden_prefixes": ["here is", "sure,", "sure!", "certainly", "below is"],
