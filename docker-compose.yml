@@ -762,15 +762,17 @@ services:
 
 volumes:
   # /slots-cache is shared between llama-server and alpaca-proxy and receives
-  # 17-26 MiB writes every turn (slot save/restore). Backing it with an 8 GiB
+  # 17-26 MiB writes every turn (slot save/restore). Backing it with a 16 GiB
   # tmpfs volume puts those writes in RAM instead of disk; this host has 46
-  # GiB of available RAM.
+  # GiB of available RAM. tmpfs only allocates RAM for files actually written,
+  # and alpaca-proxy requires >= 10 GiB free on /slots-cache before saving KV
+  # cache checkpoints.
   slots-cache-ram:
     driver: local
     driver_opts:
       type: tmpfs
       device: tmpfs
-      o: "size=${SLOTS_CACHE_TMPFS_SIZE:-8g},mode=0777"
+      o: "size=${SLOTS_CACHE_TMPFS_SIZE:-16g},mode=0777"
   audio-models:
   audio-voices:
   alpaca-tls-data:
