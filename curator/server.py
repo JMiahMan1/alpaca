@@ -66,6 +66,7 @@ from .api import (
     job_artifact_dir,
     make_harness_launcher,
 )
+from .catalog import LOCAL_PRIVACY_CLASS, _strip_local_prefix
 from .harness import OpenCodeClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route
@@ -678,11 +679,75 @@ def create_app(
 
     @app.get("/api/track-record", dependencies=auth)
     def track_record() -> dict[str, Any]:
-        """Real-world results: minutes and finished jobs per model, slowest last."""
+        """Real-world results: minutes and finished jobs per model, slowest last.
+
+        Enabled, non-tombstoned local chat routes (privacy_class=='local',
+        excluding image/edit/classifier/embedding models) are folded in:
+        rows whose model matches a local route are marked is_local=True with
+        provider/local context/probe state, and local chat models that have
+        not yet run any Curator job get a clean zero-job row so local models
+        always appear in the stats.
+        """
         track = job_track_record(curator.store)
         reference = track_reference(track)
-        rows = sorted((record.as_dict(reference) for record in track.values()),
-                      key=lambda row: row["expected_minutes_per_finished_job"])
+        rows = [dict(record.as_dict(reference)) for record in track.values()]
+
+        # Build the set of enabled, non-tombstoned local chat routes.
+        local_routes: dict[str, dict[str, Any]] = {}
+        for route in curator.catalog_snapshot():
+            if not route.get("enabled", 1):
+                continue
+            if route.get("tombstoned"):
+                continue
+            if str(route.get("privacy_class") or "") != LOCAL_PRIVACY_CLASS:
+                continue
+            native_id = str(route.get("native_id") or "")
+            if NOT_A_CHAT_MODEL.search(native_id):
+                continue
+            key = _strip_local_prefix(native_id).lower()
+            local_routes[key] = route
+
+        # Tag existing rows that match a local route.
+        for row in rows:
+            row.setdefault("is_local", False)
+            model_key = str(row.get("model") or "").lower()
+            route = local_routes.get(model_key)
+            if route is not None:
+                route_state = curator.probes.state_for(str(route.get("id")))
+                row["is_local"] = True
+                row["provider"] = "local_proxy"
+                row["context_tokens"] = route.get("context_tokens")
+                row["probe_state"] = route_state
+
+        # Append zero-job rows for local chat models never run on a Curator job.
+        seen = {str(row.get("model") or "").lower() for row in rows}
+        for key, route in local_routes.items():
+            if key in seen:
+                continue
+            route_state = curator.probes.state_for(str(route.get("id")))
+            rows.append(
+                {
+                    "model": key,
+                    "native_id": route.get("native_id"),
+                    "is_local": True,
+                    "provider": "local_proxy",
+                    "context_tokens": route.get("context_tokens"),
+                    "probe_state": route_state,
+                    "jobs": 0,
+                    "finished": 0,
+                    "fallthroughs": 0,
+                    "expected_minutes_per_finished_job": None,
+                    "points": 0.0,
+                }
+            )
+
+        def sort_key(row: dict[str, Any]) -> tuple[int, float]:
+            value = row["expected_minutes_per_finished_job"]
+            if value is None:
+                return (1, 0.0)
+            return (0, float(value))
+
+        rows.sort(key=sort_key)
         return {"window_days": TRACK_WINDOW_DAYS, "typical_minutes_per_finished_job": round(reference, 1),
                 "count": len(rows), "models": rows}
 

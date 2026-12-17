@@ -380,7 +380,7 @@ def test_reconcile_pushed_jobs_keeps_existing_approved_review(tmp_path, monkeypa
     api = CuratorAPI(store, harness=FakeHarness(worktree=wt))
     result = api.reconcile_pushed_jobs()
     assert result["reconciled"] == 1
-    assert result["jobs"][0]["decision"] == "kept_review"
+    assert result["jobs"][0]["decision"] == "already_reviewed"
     row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
     assert row["state"] == "done"
 
@@ -604,12 +604,88 @@ def test_reconcile_pushed_jobs_preserves_accepted_with_fixes(tmp_path, monkeypat
     api = CuratorAPI(store, harness=FakeHarness(worktree=wt))
     result = api.reconcile_pushed_jobs()
     assert result["reconciled"] == 1
-    assert result["jobs"][0]["decision"] == "kept_review"
+    assert result["jobs"][0]["decision"] == "already_reviewed"
     row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
     assert row["state"] == "done"
     # The existing review is kept: no new committed_and_pushed review added.
     reviews = store.fetchall("SELECT decision FROM reviews WHERE job_id=?", (job_id,))
     assert [row["decision"] for row in reviews] == ["accepted_with_fixes"]
+
+
+def test_reconcile_pushed_jobs_already_reviewed_accepted(tmp_path, monkeypatch):
+    """An awaiting_review job with a final 'accepted' review clears as already_reviewed."""
+    wt = init_worktree(tmp_path / "wt")
+    base = git_head(wt)
+    origin = _make_bare_origin(tmp_path)
+    commit_file(wt, "feature.txt", "feature\n", "add feature")
+    sha = git_head(wt)
+    _push_commit(wt, origin)
+
+    store = make_store(tmp_path)
+    job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=wt)
+    add_commit_event(store, job_id, sha)
+    # Pre-existing final review: accepted.
+    r = utc_now_iso()
+    store.execute(
+        "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
+        " VALUES (?, 1, 'accepted', ?, ?)",
+        (job_id, json.dumps({"note": "human ok"}), r),
+    )
+
+    api = CuratorAPI(store, harness=FakeHarness(worktree=wt))
+    result = api.reconcile_pushed_jobs()
+    assert result["reconciled"] == 1
+    assert result["jobs"][0]["decision"] == "already_reviewed"
+    row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert row["state"] == "done"
+    # No new committed_and_pushed review added.
+    reviews = store.fetchall("SELECT decision FROM reviews WHERE job_id=?", (job_id,))
+    assert [row["decision"] for row in reviews] == ["accepted"]
+
+
+def test_reconcile_pushed_jobs_commit_subject_match_after_squash(tmp_path, monkeypatch):
+    """A squashed/rebased commit is reconciled by exact commit-subject match on origin/*."""
+    wt = init_worktree(tmp_path / "wt")
+    base = git_head(wt)
+    origin = _make_bare_origin(tmp_path)
+    subject = "Add the new feature here for testing"
+    commit_file(wt, "feature.txt", "feature\n", subject)
+    sha = git_head(wt)
+    assert sha != base
+    _push_commit(wt, origin)
+
+    # Squash on origin: reset to base, re-commit with the same subject (new SHA).
+    sibling = tmp_path / "sibling"
+    subprocess.run(["git", "clone", "-q", origin, str(sibling)], check=True)
+    subprocess.run(["git", "reset", "-q", "--hard", base], cwd=str(sibling), check=True)
+    commit_file(str(sibling), "feature.txt", "feature\n", subject)
+    subprocess.run(
+        ["git", "push", "-q", "--force", "origin", "HEAD:refs/heads/main"],
+        cwd=str(sibling), check=True
+    )
+
+    # Delete the job's worktree so the SHA is only resolvable via COMMIT event.
+    shutil.rmtree(wt)
+
+    store = make_store(tmp_path)
+    job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=str(wt))
+    store.append_event(job_id, "COMMIT", {"sha": sha, "subject": subject})
+
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(wt)))
+    result = api.reconcile_pushed_jobs(fetch=True, search_roots=[str(tmp_path)])
+    assert result["checked"] == 1
+    assert result["reconciled"] == 1
+    entry = result["jobs"][0]
+    assert entry["job_id"] == job_id
+    assert entry["decision"] == "committed_and_pushed"
+    assert entry["remote_ref"] == "origin/main"
+    assert entry.get("subject_matched") is True
+    row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert row["state"] == "done"
+    review = store.fetchone("SELECT decision, ci_evidence_json FROM reviews WHERE job_id=?", (job_id,))
+    assert review["decision"] == "committed_and_pushed"
+    evidence = json.loads(review["ci_evidence_json"] or "{}")
+    assert "Commit subject matched on origin/main" in evidence["note"]
 
 
 # ------------------------------------------------------------------ collect_review_context repo-aware fallback

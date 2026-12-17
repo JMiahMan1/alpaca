@@ -597,11 +597,12 @@ class CuratorAPI:
                 else:
                     effective, reset = state.text_state, state.text_reset_at
                 effective_states.append(effective)
-                if effective != "unknown":
-                    if effective in states:
-                        states[effective] += 1
-                    if effective in PROVIDER_THROTTLED_STATES and reset is not None:
-                        resets.append(reset)
+                if effective == "unknown":
+                    states["unknown"] += 1
+                elif effective in states:
+                    states[effective] += 1
+                if effective in PROVIDER_THROTTLED_STATES and reset is not None:
+                    resets.append(reset)
             probed_states = [state for state in effective_states if state != "unknown"]
             probed = len(probed_states)
             if probed == 0:
@@ -652,9 +653,19 @@ class CuratorAPI:
         return accounts
 
     def review_backlog(self) -> dict[str, Any]:
-        """Awaiting-review job count and the age of the oldest one, in seconds."""
+        """Awaiting-review job count and the age of the oldest one, in seconds.
+
+        Jobs that already carry a final review decision (accepted /
+        accepted_with_fixes / rejected / ai_reviewed_committed /
+        committed_and_pushed) are not awaiting review anymore and are excluded.
+        """
         row = self.store.fetchone(
-            "SELECT COUNT(*) AS n, MIN(updated_at) AS oldest FROM jobs WHERE state='awaiting_review'"
+            "SELECT COUNT(*) AS n, MIN(j.updated_at) AS oldest FROM jobs j"
+            " WHERE j.state='awaiting_review'"
+            " AND NOT EXISTS ("
+            "   SELECT 1 FROM reviews r WHERE r.job_id=j.id"
+            "   AND r.decision IN ('accepted','accepted_with_fixes','rejected',"
+            "     'ai_reviewed_committed','committed_and_pushed'))"
         )
         count = int(row["n"]) if row else 0
         oldest = (row or {}).get("oldest")
@@ -880,21 +891,30 @@ class CuratorAPI:
         --quiet origin`` (timeout=20s, best-effort) is run so offline repos or
         test repos without a reachable remote never fail reconciliation.
 
-        For each job, resolves its committed SHA from the latest COMMIT event
-        payload or ``git rev-parse HEAD`` (when ahead of base_sha) and checks
+        Pass one: any job in awaiting_review/needs_human that already carries a
+        final review decision (accepted / accepted_with_fixes / rejected /
+        ai_reviewed_committed / committed_and_pushed) is marked done with
+        PUSHED_RECONCILED (decision='already_reviewed') and included in
+        ``reconciled``.
+
+        Pass two: remaining unreviewed jobs resolve their committed SHA from the
+        latest COMMIT event payload or ``git rev-parse HEAD`` and check
         ``git branch -r --contains <sha>`` in the job's own worktree first, then
         each candidate repo dir from ``CURATOR_WORKTREE_ROOTS``. Jobs whose
         temporary worktrees were cleaned up still reconcile cleanly against the
         repo copy in ``CURATOR_WORKTREE_ROOTS``.
 
-        When any repo reports an origin/* tracking branch containing the SHA:
-        an existing final review (accepted / accepted_with_fixes /
-        ai_reviewed_committed) is kept and the job marked done with
-        PUSHED_RECONCILED (decision='kept_review'); otherwise a
-        committed_and_pushed review is recorded and the job marked done.
+        When the exact SHA is not found on any origin/* branch, the job's COMMIT
+        event subject (minimum 18 chars, exact stripped match) is checked against
+        ``git log -n 300 --format=%s <origin_ref>`` across candidate repos. An
+        exact commit-subject match reconciles the job as committed_and_pushed.
 
         Returns ``{reconciled, checked, jobs}``.
         """
+        FINAL_DECISIONS = frozenset(
+            {"accepted", "accepted_with_fixes", "rejected", "ai_reviewed_committed", "committed_and_pushed"}
+        )
+
         jobs = self.store.fetchall(
             "SELECT id, worktree, base_sha, privacy FROM jobs WHERE state IN ('awaiting_review','needs_human') ORDER BY created_at"
         )
@@ -979,20 +999,83 @@ class CuratorAPI:
             except (OSError, subprocess.SubprocessError):
                 return None
 
+        def origin_refs(cwd: str | None) -> list[str]:
+            """List origin/* tracking branches for one repo dir, or []."""
+            if cwd is None:
+                return []
+            try:
+                result = subprocess.run(
+                    ["git", "branch", "-r", "--format=%(refname:short)"],
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if result.returncode != 0:
+                    return []
+                return [line.strip() for line in result.stdout.splitlines() if line.strip().startswith("origin/")]
+            except (OSError, subprocess.SubprocessError):
+                return []
+
+        def subject_match_on_origin(cwd: str | None, subject: str) -> str | None:
+            """Return the first origin/* ref whose last 300 commits contain subject, or None."""
+            if cwd is None or not subject:
+                return None
+            for ref in origin_refs(cwd):
+                try:
+                    result = subprocess.run(
+                        ["git", "log", "-n", "300", "--format=%s", ref],
+                        cwd=cwd,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    continue
+                if result.returncode != 0:
+                    continue
+                if subject in result.stdout.splitlines():
+                    return ref
+            return None
+
         reconciled = 0
         checked = 0
         out: list[dict[str, Any]] = []
+
+        # --- Pass one: already-final-reviewed jobs clear cleanly -------------
         for job in jobs:
-            worktree = job.get("worktree") or ""
             job_id = job["id"]
+            existing = self.store.fetchone(
+                "SELECT decision FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1",
+                (job_id,),
+            )
+            if existing and str(existing["decision"]) in FINAL_DECISIONS:
+                self._set_state_done(job_id)
+                self.store.append_event(
+                    job_id,
+                    "PUSHED_RECONCILED",
+                    {"job_id": job_id, "decision": "already_reviewed", "previous_decision": str(existing["decision"])},
+                )
+                reconciled += 1
+                out.append({"job_id": job_id, "decision": "already_reviewed"})
+
+        # --- Pass two: remaining unreviewed jobs, SHA then subject matching ---
+        for job in jobs:
+            job_id = job["id"]
+            # Skip jobs already reconciled in pass one.
+            if any(entry.get("job_id") == job_id for entry in out):
+                continue
             checked += 1
+            worktree = job.get("worktree") or ""
             base_sha = job.get("base_sha") or ""
             sha: str | None = None
-            # Prefer a persisted COMMIT event payload SHA.
+            subject: str | None = None
+            # Prefer a persisted COMMIT event payload SHA and subject.
             for event in self.store.events(job_id):
                 if event["type"] == "COMMIT":
                     payload = event.get("payload") or event.get("payload_json") or {}
                     sha = str(payload.get("sha") or "").strip() or None
+                    subject = str(payload.get("subject") or "").strip() or None
                     if sha:
                         break
             if not sha and worktree and Path(worktree).is_dir():
@@ -1025,50 +1108,85 @@ class CuratorAPI:
                     remote_ref = remote_ref_containing(str(repo), sha)
                     if remote_ref:
                         break
-            if not remote_ref:
+            if remote_ref:
+                reconciled += 1
+                entry: dict[str, Any] = {"job_id": job_id, "commit": sha[:9], "remote_ref": remote_ref}
+                existing = self.store.fetchone(
+                    "SELECT decision, ci_evidence_json FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1",
+                    (job_id,),
+                )
+                if existing and str(existing["decision"]) in FINAL_DECISIONS:
+                    # Already finally reviewed: keep that review, mark done.
+                    self._set_state_done(job_id)
+                    self.store.append_event(
+                        job_id,
+                        "PUSHED_RECONCILED",
+                        {"job_id": job_id, "commit": sha, "remote_ref": remote_ref, "decision": "kept_review"},
+                    )
+                    entry["decision"] = "kept_review"
+                else:
+                    round_number = self._next_review_round(job_id)
+                    note = f"Commit {sha[:9]} already pushed to {remote_ref}"
+                    self.store.execute(
+                        "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
+                        " VALUES (?, ?, ?, ?, ?)",
+                        (job_id, round_number, "committed_and_pushed", json.dumps({"note": note}), utc_now_iso()),
+                    )
+                    self.store.append_event(
+                        job_id,
+                        "PUSHED_RECONCILED",
+                        {
+                            "job_id": job_id,
+                            "commit": sha,
+                            "remote_ref": remote_ref,
+                            "decision": "committed_and_pushed",
+                            "note": note,
+                            "round": round_number,
+                        },
+                    )
+                    self._set_state_done(job_id)
+                    entry["decision"] = "committed_and_pushed"
+                out.append(entry)
                 continue
-            reconciled += 1
-            entry: dict[str, Any] = {"job_id": job_id, "commit": sha[:9], "remote_ref": remote_ref}
-            existing = self.store.fetchone(
-                "SELECT decision, ci_evidence_json FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1",
-                (job_id,),
-            )
-            if existing and str(existing["decision"]) in {
-                "accepted",
-                "accepted_with_fixes",
-                "ai_reviewed_committed",
-            }:
-                # Already finally reviewed: keep that review, mark done.
-                self._set_state_done(job_id)
-                self.store.append_event(
-                    job_id,
-                    "PUSHED_RECONCILED",
-                    {"job_id": job_id, "commit": sha, "remote_ref": remote_ref, "decision": "kept_review"},
-                )
-                entry["decision"] = "kept_review"
-            else:
-                round_number = self._next_review_round(job_id)
-                note = f"Commit {sha[:9]} already pushed to {remote_ref}"
-                self.store.execute(
-                    "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
-                    " VALUES (?, ?, ?, ?, ?)",
-                    (job_id, round_number, "committed_and_pushed", json.dumps({"note": note}), utc_now_iso()),
-                )
-                self.store.append_event(
-                    job_id,
-                    "PUSHED_RECONCILED",
-                    {
-                        "job_id": job_id,
-                        "commit": sha,
-                        "remote_ref": remote_ref,
-                        "decision": "committed_and_pushed",
-                        "note": note,
-                        "round": round_number,
-                    },
-                )
-                self._set_state_done(job_id)
-                entry["decision"] = "committed_and_pushed"
-            out.append(entry)
+            # Exact SHA not found: try commit-subject match on origin/* branches.
+            if subject and len(subject) >= 18:
+                matched_ref: str | None = None
+                if worktree and Path(worktree).is_dir():
+                    matched_ref = subject_match_on_origin(worktree, subject)
+                if matched_ref is None:
+                    for repo in candidate_repos:
+                        if worktree and Path(worktree).is_dir() and Path(worktree).resolve() == repo.resolve():
+                            continue
+                        matched_ref = subject_match_on_origin(str(repo), subject)
+                        if matched_ref:
+                            break
+                if matched_ref:
+                    reconciled += 1
+                    note = f"Commit subject matched on {matched_ref}: {subject[:80]}"
+                    round_number = self._next_review_round(job_id)
+                    self.store.execute(
+                        "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
+                        " VALUES (?, ?, ?, ?, ?)",
+                        (job_id, round_number, "committed_and_pushed", json.dumps({"note": note}), utc_now_iso()),
+                    )
+                    self.store.append_event(
+                        job_id,
+                        "PUSHED_RECONCILED",
+                        {
+                            "job_id": job_id,
+                            "commit": sha,
+                            "remote_ref": matched_ref,
+                            "decision": "committed_and_pushed",
+                            "note": note,
+                            "round": round_number,
+                            "subject_matched": True,
+                        },
+                    )
+                    self._set_state_done(job_id)
+                    out.append(
+                        {"job_id": job_id, "commit": sha[:9], "remote_ref": matched_ref,
+                         "decision": "committed_and_pushed", "subject_matched": True}
+                    )
         return {"reconciled": reconciled, "checked": checked, "jobs": out}
 
     def _next_review_round(self, job_id: str) -> int:

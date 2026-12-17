@@ -85,7 +85,9 @@ function modelTableRows(trackRecord, jobs) {
     const models = (trackRecord && trackRecord.models) || [];
     return models.filter((row) => {
         const q = quality[String(row.model || '').toLowerCase()];
-        return (Number(row.finished) || 0) > 0 || (q && (q.accepted + q.with_fixes + q.rejected) > 0);
+        return Boolean(row.is_local)
+            || (Number(row.finished) || 0) > 0
+            || (q && (q.accepted + q.with_fixes + q.rejected) > 0);
     }).map((row) => {
         const key = String(row.model || '').toLowerCase();
         const q = quality[key] || { accepted: 0, with_fixes: 0, rejected: 0, unreviewed: 0 };
@@ -96,6 +98,8 @@ function modelTableRows(trackRecord, jobs) {
             model: row.model || '',
             jobs: jobCount,
             finished: finishedCount,
+            is_local: Boolean(row.is_local),
+            context_tokens: row.context_tokens ?? null,
             success_rate: successRate(jobCount, finishedCount),
             fallthroughs: Number(row.fallthroughs) || 0,
             expected_minutes_per_finished_job: row.expected_minutes_per_finished_job == null ? null : Number(row.expected_minutes_per_finished_job),
@@ -618,7 +622,7 @@ if (typeof document !== 'undefined') {
                 return `<div class="curator-card"><div class="curator-card-title">Models on our jobs</div><div class="curator-empty">No model track record yet.</div></div>`;
             }
             const body = rows.map((row) => `<tr>
-                    <td class="curator-model">${escapeHtml(row.model)}</td>
+                    <td class="curator-model">${escapeHtml(row.model)}${row.is_local ? ' <span class="curator-pill curator-ok">local</span>' : ''}</td>
                     <td>${row.jobs}</td>
                     <td>${row.finished}</td>
                     <td>${row.success_rate == null ? '-' : `${row.success_rate}%`}</td>

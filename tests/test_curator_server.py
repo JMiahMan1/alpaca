@@ -587,6 +587,70 @@ def test_provider_status_lists_redacted_accounts(client, store, api):
     assert "credential_hash" not in json.dumps(body)
 
 
+def test_track_record_includes_local_chat_models(client, store):
+    """Local chat models always appear in track-record, even with 0 finished jobs;
+    non-chat image models are excluded."""
+    from curator.policy import NOT_A_CHAT_MODEL
+
+    # A local chat route that has never run a Curator job.
+    seed_route(
+        store, "r_local_inkling", provider_id="local_proxy",
+        native_id="alpaca-local/inkling-2-mini:nvfp4", free=1, access_type="local",
+        privacy_class="local", context_tokens=131072, enabled=1, tombstoned=0,
+    )
+    # A local chat route that matches an existing track record would be tagged
+    # is_local=True; here we only have routes, no attempts, so both appear as
+    # zero-job rows.
+    seed_route(
+        store, "r_local_qwen", provider_id="local_proxy",
+        native_id="alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL", free=1, access_type="local",
+        privacy_class="local", context_tokens=32768, enabled=1, tombstoned=0,
+    )
+    # An image-gen local route must be excluded (NOT_A_CHAT_MODEL).
+    seed_route(
+        store, "r_local_qwen_image", provider_id="local_proxy",
+        native_id="alpaca-local/Qwen-Image", free=1, access_type="local",
+        privacy_class="local", context_tokens=131072, enabled=1, tombstoned=0,
+    )
+    assert NOT_A_CHAT_MODEL.search("Qwen-Image") is not None
+    assert NOT_A_CHAT_MODEL.search("inkling-2-mini:nvfp4") is None
+    assert NOT_A_CHAT_MODEL.search("Qwen4-35B-A3B-UD-Q4_K_XL") is None
+
+    body = client.get("/api/track-record").json()
+    models = {row["model"]: row for row in body["models"]}
+
+    # Both local chat models appear as zero-job rows.
+    assert models["inkling-2-mini:nvfp4"]["is_local"] is True
+    assert models["inkling-2-mini:nvfp4"]["provider"] == "local_proxy"
+    assert models["inkling-2-mini:nvfp4"]["context_tokens"] == 131072
+    assert models["inkling-2-mini:nvfp4"]["jobs"] == 0
+    assert models["inkling-2-mini:nvfp4"]["finished"] == 0
+    assert models["inkling-2-mini:nvfp4"]["points"] == 0.0
+    assert models["inkling-2-mini:nvfp4"]["expected_minutes_per_finished_job"] is None
+
+    assert models["qwen4-35b-a3b-ud-q4_k_xl"]["is_local"] is True
+    assert models["qwen4-35b-a3b-ud-q4_k_xl"]["context_tokens"] == 32768
+
+    # The image model is excluded.
+    assert "qwen-image" not in models
+
+
+def test_provider_status_counts_unknown_for_unprobed_routes(client, store):
+    """Unprobed routes increment states['unknown'] so sum(states) == total_routes."""
+    seed_route(store, "r_unprobed", provider_id="local_proxy",
+               native_id="alpaca-local/inkling-2-mini:nvfp4", free=1,
+               privacy_class="local", context_tokens=131072, enabled=1, tombstoned=0)
+    seed_route(store, "r_unprobed2", provider_id="local_proxy",
+               native_id="alpaca-local/qwen3-30b--q4_k_m", free=1,
+               privacy_class="local", context_tokens=32768, enabled=1, tombstoned=0)
+    body = client.get("/api/provider-status").json()
+    by_provider = {row["provider"]: row for row in body["providers"]}
+    local = by_provider["local_proxy"]
+    assert local["total_routes"] == 2
+    assert local["states"]["unknown"] == 2
+    assert sum(local["states"].values()) == 2
+
+
 def probe_client(store, tmp_path, monkeypatch):
     """An API whose probes run through the fake harness, never the CLI."""
     from curator.api import default_probe_executor

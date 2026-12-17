@@ -216,10 +216,35 @@ const track = {models: [
 const jobs = [{model: 'nvidia/glm-free', review: {decision: 'accepted'}}];
 const rows = c.modelTableRows(track, jobs);
 assert.equal(rows.length, 2);
-assert.deepEqual(rows[0], {model: 'iceman', jobs: 2, finished: 2, success_rate: 100, fallthroughs: 0,
+assert.deepEqual(rows[0], {model: 'iceman', jobs: 2, finished: 2, is_local: false, context_tokens: null, success_rate: 100, fallthroughs: 0,
   expected_minutes_per_finished_job: 5, accepted: 0, with_fixes: 0, rejected: 0, points: 3.0});
-assert.deepEqual(rows[1], {model: 'glm', jobs: 4, finished: 3, success_rate: 75, fallthroughs: 2,
+assert.deepEqual(rows[1], {model: 'glm', jobs: 4, finished: 3, is_local: false, context_tokens: null, success_rate: 75, fallthroughs: 2,
   expected_minutes_per_finished_job: 10, accepted: 1, with_fixes: 0, rejected: 0, points: 1.5});
+"""
+    )
+
+
+def test_model_table_rows_keeps_local_models_with_zero_jobs():
+    run_node(
+        """
+const track = {models: [
+  {model: 'inkling-2-mini:nvfp4', jobs: 0, finished: 0, points: 0.0,
+   expected_minutes_per_finished_job: null, is_local: true, context_tokens: 131072},
+  {model: 'glm', jobs: 4, finished: 3, points: 1.5,
+   expected_minutes_per_finished_job: 10, is_local: false, context_tokens: null},
+  {model: 'never-used', jobs: 0, finished: 0, points: 5,
+   expected_minutes_per_finished_job: null, is_local: false, context_tokens: null},
+]};
+const jobs = [];
+const rows = c.modelTableRows(track, jobs);
+assert.equal(rows.length, 2);
+assert.deepEqual(rows.map(r => r.model), ['glm', 'inkling-2-mini:nvfp4']);
+assert.deepEqual(rows[0], {model: 'glm', jobs: 4, finished: 3, is_local: false, context_tokens: null,
+  success_rate: 75, fallthroughs: 0,
+  expected_minutes_per_finished_job: 10, accepted: 0, with_fixes: 0, rejected: 0, points: 1.5});
+assert.deepEqual(rows[1], {model: 'inkling-2-mini:nvfp4', jobs: 0, finished: 0, is_local: true,
+  context_tokens: 131072, success_rate: null, fallthroughs: 0,
+  expected_minutes_per_finished_job: null, accepted: 0, with_fixes: 0, rejected: 0, points: 0});
 """
     )
 
