@@ -186,6 +186,7 @@ def test_run_ui_includes_xdotool_burst_and_crash_detection(monkeypatch):
     assert "panicked at" in script
     assert "Segmentation fault" in script
     assert "SIGSEGV" in script
+    assert "AddressSanitizer" in script
 
     assert out['ran'] is False
     assert out.get('gameplay_crash') is True

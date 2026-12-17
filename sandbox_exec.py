@@ -2092,7 +2092,7 @@ def _run_ui(
         "  if [ \"$APP_EC\" != \"0\" ]; then GAMEPLAY_CRASH=1; fi\n"
         "fi\n"
         "if [ \"$GAMEPLAY_CRASH\" = \"0\" ]; then\n"
-        "  if grep -Eq 'Traceback \\(most recent call last\\):|panic:|panicked at|Segmentation fault|SIGSEGV' /tmp/ui_stdout.txt 2>/dev/null; then\n"
+        "  if grep -Eq 'Traceback \\(most recent call last\\):|panic:|panicked at|Segmentation fault|SIGSEGV|AddressSanitizer' /tmp/ui_stdout.txt 2>/dev/null; then\n"
         "    GAMEPLAY_CRASH=1\n"
         "    echo 1 > /tmp/app_exit_code\n"
         "  fi\n"
