@@ -555,7 +555,7 @@ services:
     # "ECONNRESET", which read like a network fault. 6g leaves room for one job.
     mem_limit: 6g
     ports:
-      - "127.0.0.1:11436:11436"
+      - "${CURATOR_BIND_HOST:-127.0.0.1}:11436:11436"
     volumes:
       - ./curator:/app/curator:ro
       - ./online_providers.py:/app/online_providers.py:ro
