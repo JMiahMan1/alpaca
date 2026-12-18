@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -33,6 +34,20 @@ from .api import CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
 from .events import event_line, event_payload
 from .harness import OpenCodeClient
 from .store import Store
+from .supervisor import TERMINAL_STATES
+
+
+class RunInterrupted(Exception):
+    """A termination signal arrived while the run was in flight.
+
+    The SIGTERM handler raises this so the CLI can mark its job and attempt
+    terminal before exiting, instead of being killed outright and leaving a
+    live job row behind for nobody to finish.
+    """
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"run terminated by signal {signum}")
+        self.signum = signum
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -155,10 +170,45 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
     )
     log_dir = str(job_artifact_dir(job_id) / "attempts")
     api.supervisor.launcher = make_harness_launcher(api.harness, worktree=args.worktree, log_dir=log_dir)
-    outcome = api.run_job(request, job_id=job_id)
+
+    def _on_term(signum: int, _frame: Any) -> None:
+        raise RunInterrupted(signum)
+
+    previous_term: Any = None
+    interrupted: RunInterrupted | None = None
+    status = ""
+    try:
+        previous_term = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_term)
+    except (ValueError, OSError):  # not the main thread: keep the default handling
+        previous_term = None
+    try:
+        outcome = api.run_job(request, job_id=job_id)
+        status = outcome.status
+    except RunInterrupted as exc:
+        interrupted = exc
+        # Not a requested cancel: the run was told to stop, so it ends failed
+        # with the reason recorded. A job already cancelling finishes as
+        # cancelled instead, since a cancel was requested before the signal.
+        status = api.supervisor.mark_interrupted(job_id, f"run terminated by signal {exc.signum}")
+    except KeyboardInterrupt:
+        status = api.supervisor.mark_interrupted(job_id, "interrupted by Ctrl-C")
+    finally:
+        if previous_term is not None:
+            signal.signal(signal.SIGTERM, previous_term)
+        # Safety net: a detached run must never leave its job in a live state,
+        # whatever exception or early return it exits through.
+        try:
+            job = api.supervisor.job(job_id)
+            if job is not None and job["state"] not in TERMINAL_STATES:
+                status = api.supervisor.mark_interrupted(job_id, "run exited without a terminal state")
+        except Exception:  # marking is best effort; never mask the real error
+            pass
     if not args.json:
-        print(f"JOB {job_id} {outcome.status}", flush=True)
-    return 0 if outcome.status in {"awaiting_review", "done"} else 1
+        print(f"JOB {job_id} {status}", flush=True)
+    if interrupted is not None:
+        return 128 + interrupted.signum
+    return 0 if status in {"awaiting_review", "done"} else 1
 
 
 def cmd_watch(args: argparse.Namespace, store: Store) -> int:

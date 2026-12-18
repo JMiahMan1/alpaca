@@ -932,9 +932,7 @@ class Supervisor:
         for row in rows:
             if process_group_alive(row["process_group"]):
                 return True
-        if self.leases is not None and self.leases.owner_holds_live_lease(job["id"]):
-            return True
-        return False
+        return bool(self.leases is not None and self.leases.owner_holds_live_lease(job["id"]))
 
     def reconcile_stale_cancelling(self, job_id: str) -> str:
         """Finish a cancelling job whose run is dead, or return its state.

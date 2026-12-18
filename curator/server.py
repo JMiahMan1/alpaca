@@ -72,6 +72,7 @@ from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_cavea
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
 from .store import Store, utc_now_iso
+from .supervisor import TERMINAL_STATES
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11436
@@ -313,6 +314,29 @@ async def optional_json_body(request: Request) -> dict[str, Any]:
 SWEEP_MAX_PROBES = 40
 
 
+def reconcile_cancelling_jobs(curator: Any) -> list[str]:
+    """Cancel jobs stuck in ``cancelling`` whose run is no longer alive.
+
+    A run killed outside the server never sees its cancel, so its job would
+    sit in ``cancelling`` forever. Each such job is finished here once no
+    live attempt process and no live lease remain; a job whose worker is
+    still alive is left for that worker to finish at its next poll. Returns
+    the ids that became cancelled.
+    """
+    reconciled: list[str] = []
+    rows = curator.store.fetchall("SELECT id FROM jobs WHERE state='cancelling'")
+    for row in rows:
+        job_id = str(row["id"])
+        try:
+            if curator.supervisor.reconcile_stale_cancelling(job_id) == "cancelled":
+                reconciled.append(job_id)
+        except Exception:  # one broken job must not stop the sweep
+            log.exception("reconcile of cancelling job %s failed", job_id)
+    if reconciled:
+        log.info("reconciled %d stale cancelling jobs to cancelled: %s", len(reconciled), reconciled)
+    return reconciled
+
+
 def create_app(
     api: CuratorAPI | None = None,
     *,
@@ -373,13 +397,29 @@ def create_app(
             runner(curator, request, job_id)
         except Exception as exc:  # a crashed run must still end as failed, never stay queued
             log.exception("curator job %s crashed", job_id)
-            curator.supervisor.emit(job_id, "FAILED", {"job_id": job_id, "reason": "crashed", "error": str(exc)[:300]})
-            from .store import utc_now_iso
-
+            # A crash must never flip a job out of 'cancelling': a cancel was
+            # requested there, and the job must finish as cancelled, not
+            # failed. Terminal states are excluded for the same reason.
+            excluded = sorted(TERMINAL_STATES | {"cancelling"})
+            placeholders = ",".join("?" for _ in excluded)
             curator.store.execute(
-                "UPDATE jobs SET state='failed', updated_at=? WHERE id=? AND state NOT IN ('done','failed','awaiting_review','cancelled')",
-                (utc_now_iso(), job_id),
+                f"UPDATE jobs SET state='failed', updated_at=? WHERE id=? AND state NOT IN ({placeholders})",
+                (utc_now_iso(), job_id, *excluded),
             )
+            row = curator.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+            state = str(row["state"]) if row is not None else ""
+            if state == "cancelling":
+                # The cancel is pending on a run that just crashed and will
+                # never poll for it: finish the cancel here instead of
+                # leaving the job stuck in 'cancelling'.
+                try:
+                    curator.supervisor.reconcile_stale_cancelling(job_id)
+                except Exception:
+                    log.exception("reconcile of cancelling job %s failed", job_id)
+            elif state == "failed":
+                curator.supervisor.emit(
+                    job_id, "FAILED", {"job_id": job_id, "reason": "crashed", "error": str(exc)[:300]}
+                )
         finally:
             # Auto AI review of a finished job awaiting review, guarded against
             # concurrent duplicate reviews of the same job_id.
@@ -466,7 +506,15 @@ def create_app(
         """
         curator.store.execute("DELETE FROM leases")
         # A cancel that a restart cut off: its process died with the restart.
+        # Record the same terminal evidence the reconcile path does, so the
+        # events and attempt rows do not stay open either.
+        cut_off = [str(row["id"]) for row in curator.store.fetchall("SELECT id FROM jobs WHERE state='cancelling'")]
         curator.store.execute("UPDATE jobs SET state='cancelled' WHERE state='cancelling'")
+        for job_id in cut_off:
+            curator.supervisor.close_orphaned_attempts(job_id, "cancelled")
+            curator.supervisor.emit(
+                job_id, "CANCELLED", {"job_id": job_id, "was": "cancelling", "reason": "the server restarted"}
+            )
         rows = curator.store.fetchall(
             "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by, requested_model,"
             " min_context, needs_vision, small_fix, owner_scope FROM jobs"
@@ -545,6 +593,12 @@ def create_app(
         routes go first, then routes whose last tool probe is due again.
         """
         report = curator.refresh_catalog()
+        # 0) Jobs stuck in 'cancelling' with no live run: a run killed outside
+        # the server never sees its cancel, so finish it here.
+        try:
+            reconcile_cancelling_jobs(curator)
+        except Exception:
+            log.exception("curator sweep reconcile of cancelling jobs failed")
         candidates: list[tuple[int, dict[str, Any]]] = []
         for route in curator.catalog.routes():
             native = str(route.get("native_id") or "")
@@ -821,6 +875,9 @@ def create_app(
 
     @app.get("/api/jobs", dependencies=auth)
     def jobs(limit: int = 100) -> dict[str, Any]:
+        # Reads reconcile too: a dashboard poll is enough to clear jobs whose
+        # run was killed outside the server, without waiting for the sweep.
+        reconcile_cancelling_jobs(curator)
         rows = curator.jobs(limit=max(1, min(500, limit)))
         return {"count": len(rows), "jobs": rows}
 
@@ -829,13 +886,28 @@ def create_app(
         row = curator.job(job_id)
         if row is None:
             raise HTTPException(status_code=404, detail="no such job")
+        try:
+            if curator.supervisor.reconcile_stale_cancelling(job_id) == "cancelled":
+                row = curator.job(job_id) or row
+        except Exception:
+            log.exception("reconcile of cancelling job %s failed", job_id)
         return row
 
     @app.post("/api/jobs/{job_id}/cancel", dependencies=auth)
     def cancel_job(job_id: str) -> dict[str, Any]:
         if curator.job(job_id) is None:
             raise HTTPException(status_code=404, detail="no such job")
-        return {"job_id": job_id, "state": curator.supervisor.cancel(job_id)}
+        state = curator.supervisor.cancel(job_id)
+        if state == "cancelling":
+            # A run killed outside the server can never see this cancel:
+            # finish the job now instead of leaving it in 'cancelling'. A
+            # live run stays 'cancelling' and finishes itself at its next
+            # poll, so the liveness check decides which of the two happens.
+            try:
+                state = curator.supervisor.reconcile_stale_cancelling(job_id)
+            except Exception:
+                log.exception("reconcile of cancelling job %s failed", job_id)
+        return {"job_id": job_id, "state": state}
 
     @app.get("/api/jobs/{job_id}/events", dependencies=auth)
     def job_events(
@@ -890,6 +962,11 @@ def create_app(
     def reconcile_pushed() -> dict[str, Any]:
         """Mark already-pushed awaiting-review jobs done without human review."""
         return curator.reconcile_pushed_jobs()
+
+    @app.post("/api/jobs/reconcile-cancelling", dependencies=auth)
+    def reconcile_cancelling() -> dict[str, Any]:
+        """Cancel jobs stuck in 'cancelling' whose run is no longer alive."""
+        return {"reconciled": reconcile_cancelling_jobs(curator)}
 
     @app.exception_handler(KeyError)
     async def missing(_request: Request, exc: KeyError) -> JSONResponse:
