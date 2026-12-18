@@ -175,7 +175,7 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
         raise RunInterrupted(signum)
 
     previous_term: Any = None
-    interrupted: RunInterrupted | None = None
+    signal_code: int | None = None
     status = ""
     try:
         previous_term = signal.getsignal(signal.SIGTERM)
@@ -186,13 +186,14 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
         outcome = api.run_job(request, job_id=job_id)
         status = outcome.status
     except RunInterrupted as exc:
-        interrupted = exc
         # Not a requested cancel: the run was told to stop, so it ends failed
         # with the reason recorded. A job already cancelling finishes as
         # cancelled instead, since a cancel was requested before the signal.
         status = api.supervisor.mark_interrupted(job_id, f"run terminated by signal {exc.signum}")
+        signal_code = 128 + exc.signum
     except KeyboardInterrupt:
         status = api.supervisor.mark_interrupted(job_id, "interrupted by Ctrl-C")
+        signal_code = 130
     finally:
         if previous_term is not None:
             signal.signal(signal.SIGTERM, previous_term)
@@ -206,8 +207,8 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             pass
     if not args.json:
         print(f"JOB {job_id} {status}", flush=True)
-    if interrupted is not None:
-        return 128 + interrupted.signum
+    if signal_code is not None:
+        return signal_code
     return 0 if status in {"awaiting_review", "done"} else 1
 
 

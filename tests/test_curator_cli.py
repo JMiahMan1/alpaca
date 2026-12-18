@@ -7,6 +7,8 @@ catalog: no test here opens a socket or shells out to the real ``opencode``.
 from __future__ import annotations
 
 import json
+import os
+import signal
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +16,7 @@ import pytest
 
 import curator.__main__ as curator_main
 from curator.store import Store
+from curator.supervisor import Supervisor
 from tests.curator_fakes import (
     FakeHarness,
     commit_file,
@@ -266,3 +269,150 @@ def test_watch_of_a_missing_job_raises(store):
     # A watch on a job that does not exist must not poll an empty list forever.
     with pytest.raises(KeyError):
         list(api.watch("job_nope", poll_s=0.0, sleep=lambda _s: None))
+
+
+# ------------------------------------------------- run interrupted by signals
+def _last_job(store: Store) -> dict[str, Any]:
+    return store.fetchone("SELECT * FROM jobs ORDER BY created_at DESC")
+
+
+class KilledWorker:
+    """A worker whose first poll sends the CLI process a signal."""
+
+    def __init__(self, store: Store, pid: int, signum: int, *, cancel_first: bool) -> None:
+        self._store = store
+        self._pid = pid
+        self._signum = signum
+        self._cancel_first = cancel_first
+
+    def poll(self) -> int | None:
+        if self._cancel_first:
+            # The cancel lands through a second supervisor, as the server's
+            # POST /api/jobs/{id}/cancel handler would do it.
+            job = self._store.fetchone("SELECT id FROM jobs ORDER BY created_at DESC")
+            Supervisor(self._store, FakeHarness(), lambda *_a, **_k: None).cancel(job["id"])
+        os.kill(self._pid, self._signum)
+        return None
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+    def terminate(self) -> None:
+        return None
+
+
+def test_sigterm_mid_run_marks_the_job_failed_and_exits_143(tmp_path, store, env, monkeypatch, capsys):
+    # The detached run is killed outside the server (systemctl stop, a stuck
+    # job's owner, a laptop lid): it must still mark its job and attempt
+    # terminal instead of leaving a live row behind for nobody to finish.
+    seed_local_route(store)
+
+    def fake_make_harness_launcher(harness_client: Any, *, worktree: str, log_dir: str) -> Any:
+        def launcher(entry: Any, prompt: str, resume: bool, state: Any) -> KilledWorker:
+            return KilledWorker(store, os.getpid(), signal.SIGTERM, cancel_first=False)
+
+        return launcher
+
+    monkeypatch.setattr(curator_main, "OpenCodeClient", lambda: FakeHarness(worktree=str(env["worktree"])))
+    monkeypatch.setattr(curator_main, "make_harness_launcher", fake_make_harness_launcher)
+
+    code = curator_main.main(
+        ["--json", "run", "--brief", str(env["brief"]), "--worktree", env["worktree"]],
+        store=store,
+    )
+
+    assert code == 143
+    job = _last_job(store)
+    assert job["state"] == "failed"
+    events = [row["type"] for row in store.events(job["id"])]
+    assert events[-1] == "FAILED"
+    attempt = store.fetchone("SELECT * FROM attempts WHERE job_id=?", (job["id"],))
+    assert attempt is not None and attempt["ended_at"] is not None
+    assert attempt["error_class"] == "interrupted"
+
+
+def test_a_cancelling_run_killed_by_sigterm_ends_cancelled(tmp_path, store, env, monkeypatch, capsys):
+    # A cancel was requested first, then the run died: the job still finishes
+    # as cancelled, because a cancellation was requested before the signal.
+    seed_local_route(store)
+    patch_cli(monkeypatch, env["worktree"])
+
+    def fake_make_harness_launcher(harness_client: Any, *, worktree: str, log_dir: str) -> Any:
+        def launcher(entry: Any, prompt: str, resume: bool, state: Any) -> KilledWorker:
+            return KilledWorker(store, os.getpid(), signal.SIGTERM, cancel_first=True)
+
+        return launcher
+
+    monkeypatch.setattr(curator_main, "make_harness_launcher", fake_make_harness_launcher)
+
+    code = curator_main.main(
+        ["--json", "run", "--brief", str(env["brief"]), "--worktree", env["worktree"]],
+        store=store,
+    )
+
+    assert code == 143
+    job = _last_job(store)
+    assert job["state"] == "cancelled"
+    events = [row["type"] for row in store.events(job["id"])]
+    assert events[-1] == "CANCELLED"
+    assert "CANCEL_REQUESTED" in events
+    # The signal lands mid-poll, so the run never reaches its own cancel
+    # check; the CLI's signal handler still finishes the cancel in the store.
+
+
+def test_ctrl_c_mid_run_marks_the_job_interrupted(tmp_path, store, env, monkeypatch, capsys):
+    seed_local_route(store)
+
+    class CtrlCWorker(WorkerHandle):
+        def poll(self) -> int | None:
+            raise KeyboardInterrupt
+
+    def fake_make_harness_launcher(harness_client: Any, *, worktree: str, log_dir: str) -> Any:
+        def launcher(entry: Any, prompt: str, resume: bool, state: Any) -> CtrlCWorker:
+            return CtrlCWorker(worktree, Path(log_dir).parent)
+
+        return launcher
+
+    monkeypatch.setattr(curator_main, "OpenCodeClient", lambda: FakeHarness(worktree=str(env["worktree"])))
+    monkeypatch.setattr(curator_main, "make_harness_launcher", fake_make_harness_launcher)
+
+    code = curator_main.main(
+        ["--json", "run", "--brief", str(env["brief"]), "--worktree", env["worktree"]],
+        store=store,
+    )
+
+    assert code == 130
+    job = _last_job(store)
+    assert job["state"] == "failed"
+    events = [row["type"] for row in store.events(job["id"])]
+    assert events[-1] == "FAILED"
+
+
+def test_an_unexpected_crash_still_leaves_a_terminal_job(tmp_path, store, env, monkeypatch, capsys):
+    # The safety net: whatever exception a run dies of, its job row must end
+    # terminal, never open.
+    seed_local_route(store)
+
+    class CrashingWorker(WorkerHandle):
+        def poll(self) -> int | None:
+            raise RuntimeError("harness vanished")
+
+    def fake_make_harness_launcher(harness_client: Any, *, worktree: str, log_dir: str) -> Any:
+        def launcher(entry: Any, prompt: str, resume: bool, state: Any) -> CrashingWorker:
+            return CrashingWorker(worktree, Path(log_dir).parent)
+
+        return launcher
+
+    monkeypatch.setattr(curator_main, "OpenCodeClient", lambda: FakeHarness(worktree=str(env["worktree"])))
+    monkeypatch.setattr(curator_main, "make_harness_launcher", fake_make_harness_launcher)
+
+    with pytest.raises(RuntimeError):
+        curator_main.main(
+            ["--json", "run", "--brief", str(env["brief"]), "--worktree", env["worktree"]],
+            store=store,
+        )
+
+    job = _last_job(store)
+    assert job["state"] == "failed"
+    attempt = store.fetchone("SELECT * FROM attempts WHERE job_id=?", (job["id"],))
+    assert attempt is not None and attempt["ended_at"] is not None
