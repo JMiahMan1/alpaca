@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -403,7 +404,9 @@ def test_a_job_can_be_cancelled_over_http(api, store, tmp_path, worktree, monkey
     store.execute("UPDATE jobs SET state='running' WHERE id=?", (running,))
     client = job_client(api, tmp_path, lambda *_a: None)
     assert client.post(f"/api/jobs/{queued}/cancel").json() == {"job_id": queued, "state": "cancelled"}
-    assert client.post(f"/api/jobs/{running}/cancel").json()["state"] == "cancelling"
+    # The run was never live (no attempt process, no lease), so the cancel
+    # finishes the job right away instead of leaving it 'cancelling'.
+    assert client.post(f"/api/jobs/{running}/cancel").json() == {"job_id": running, "state": "cancelled"}
     assert client.post("/api/jobs/job_nope/cancel").status_code == 404
 
 
@@ -421,6 +424,102 @@ def test_a_cancel_cut_off_by_a_restart_ends_cancelled(api, store, tmp_path, work
         time.sleep(0.2)
     assert ran == []
     assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "cancelled"
+    # The restart records the same terminal evidence the reconcile path does.
+    types = [event["type"] for event in store.events(job_id)]
+    assert types[-1] == "CANCELLED"
+    attempt = store.fetchone("SELECT * FROM attempts WHERE job_id=?", (job_id,))
+    assert attempt is None or attempt["ended_at"] is not None
+
+
+# ------------------------------------------------ stale cancelling over HTTP
+def _seed_detached_cancelling(api, store, worktree, brief):
+    """A job the server set running, whose run was then killed outside it."""
+    job_id = api.supervisor.create_job(
+        worktree=str(worktree), brief_path=str(brief), kind="backend_agentic",
+        lane=3, priority=3, privacy="dev", requested_by="test",
+    )
+    store.execute("UPDATE jobs SET state='cancelling' WHERE id=?", (job_id,))
+    return job_id
+
+
+def test_cancel_of_an_orphaned_cancelling_job_ends_cancelled(api, store, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    brief = tmp_path / "brief.md"
+    brief.write_text("do the thing", encoding="utf-8")
+    job_id = _seed_detached_cancelling(api, store, worktree, brief)
+    client = job_client(api, tmp_path, lambda *_a: None)
+
+    assert client.post(f"/api/jobs/{job_id}/cancel").json() == {"job_id": job_id, "state": "cancelled"}
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "cancelled"
+    types = [event["type"] for event in store.events(job_id)]
+    assert types[-1] == "CANCELLED"
+
+
+def test_cancel_of_a_live_cancelling_job_stays_cancelling(api, store, tmp_path, worktree, monkeypatch):
+    # A live attempt process can still poll the cancel itself: the endpoint
+    # must not cancel it prematurely, only the sweep for dead runs does.
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    brief = tmp_path / "brief.md"
+    brief.write_text("do the thing", encoding="utf-8")
+    job_id = _seed_detached_cancelling(api, store, worktree, brief)
+    store.execute(
+        "INSERT INTO attempts (id, job_id, attempt_number, result_class, started_at, process_group)"
+        " VALUES (?,?,1,'running',?,?)",
+        ("att_live", job_id, utc_now_iso(), str(os.getpgrp())),
+    )
+    client = job_client(api, tmp_path, lambda *_a: None)
+
+    assert client.post(f"/api/jobs/{job_id}/cancel").json() == {"job_id": job_id, "state": "cancelling"}
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "cancelling"
+    assert "CANCELLED" not in [event["type"] for event in store.events(job_id)]
+
+
+def test_a_job_read_reconciles_an_orphaned_cancelling_job(api, store, tmp_path, worktree, monkeypatch):
+    # A dashboard poll alone is enough to clear a job whose run was killed
+    # outside the server, without waiting for the sweep or a restart.
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    brief = tmp_path / "brief.md"
+    brief.write_text("do the thing", encoding="utf-8")
+    one = _seed_detached_cancelling(api, store, worktree, brief)
+    two = _seed_detached_cancelling(api, store, worktree, brief)
+    client = job_client(api, tmp_path, lambda *_a: None)
+
+    assert client.get(f"/api/jobs/{one}").json()["state"] == "cancelled"
+    assert client.get("/api/jobs").json()["count"] >= 2
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (one,))["state"] == "cancelled"
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (two,))["state"] == "cancelled"
+    assert "CANCELLED" in [event["type"] for event in store.events(one)]
+
+
+def test_the_reconcile_cancelling_endpoint_reports_what_it_cancelled(api, store, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    brief = tmp_path / "brief.md"
+    brief.write_text("do the thing", encoding="utf-8")
+    job_id = _seed_detached_cancelling(api, store, worktree, brief)
+    store.execute("UPDATE jobs SET state='done' WHERE id=?", (job_id,))
+    stuck = _seed_detached_cancelling(api, store, worktree, brief)
+    client = job_client(api, tmp_path, lambda *_a: None)
+
+    body = client.post("/api/jobs/reconcile-cancelling").json()
+    assert body == {"reconciled": [stuck]}
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (stuck,))["state"] == "cancelled"
+
+
+def test_a_crash_cannot_flip_a_cancelling_job_to_failed(api, store, tmp_path, worktree, monkeypatch):
+    # A run crashed while a cancel was pending: the job must finish as
+    # cancelled, never failed, and never stay stuck in 'cancelling'.
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    brief = tmp_path / "brief.md"
+    brief.write_text("do the thing", encoding="utf-8")
+    job_id = _seed_detached_cancelling(api, store, worktree, brief)
+
+    def runner(*_a):
+        raise RuntimeError("harness vanished")
+
+    client = job_client(api, tmp_path, runner)
+    assert wait_for(lambda: client.get(f"/api/jobs/{job_id}").json()["state"] == "cancelled")
+    types = [event["type"] for event in store.events(job_id)]
+    assert "FAILED" not in types and types[-1] == "CANCELLED"
 
 
 def test_a_resumed_job_asks_for_the_model_it_asked_for(api, store, tmp_path, worktree, monkeypatch):
