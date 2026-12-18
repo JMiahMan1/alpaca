@@ -1768,3 +1768,142 @@ def test_a_job_fails_closed_when_another_run_holds_the_worktree_lease(store, wor
     # The other job still holds its lease; this run released nothing.
     row = store.fetchone("SELECT * FROM leases WHERE resource_id=?", (holder.resource_id,))
     assert row is not None and row["owner_id"] == "job_other"
+
+
+# ------------------------------------------------- stale cancelling reconcile
+def _seed_cancelling(store: Store, supervisor: Supervisor, worktree: str, tmp_path: Any) -> str:
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    store.execute("UPDATE jobs SET state='cancelling' WHERE id=?", (job_id,))
+    return job_id
+
+
+def test_an_orphaned_cancelling_row_reconciles_to_cancelled(store, worktree, harness, tmp_path, monkeypatch):
+    # The observed live failure: a run killed outside the server leaves the
+    # job in 'cancelling' forever, because nobody is left to poll the cancel.
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    leases = LeaseManager(store, clock=clock)
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), clock, leases=leases)
+    job_id = _seed_cancelling(store, supervisor, worktree, tmp_path)
+    store.execute(
+        "INSERT INTO attempts (id, job_id, attempt_number, result_class, started_at, process_group)"
+        " VALUES (?,?,1,'running',?,'999999999')",
+        ("att_dead", job_id, "2026-01-01T00:00:00Z"),
+    )
+
+    assert supervisor.reconcile_stale_cancelling(job_id) == "cancelled"
+    assert (supervisor.job(job_id) or {})["state"] == "cancelled"
+    assert "CANCELLED" in event_types(store, job_id)
+    attempt = store.fetchone("SELECT * FROM attempts WHERE id='att_dead'")
+    assert attempt is not None
+    assert attempt["ended_at"] and attempt["exit_code"] == -1
+    assert attempt["error_class"] == "cancelled" and attempt["result_class"] == "finished"
+
+
+def test_reconcile_leaves_a_cancelling_job_with_a_live_attempt_alone(store, worktree, harness, tmp_path, monkeypatch):
+    # A live attempt process means the worker can still poll the cancel and
+    # finish the job itself: the sweep must not cancel it prematurely.
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), clock)
+    job_id = _seed_cancelling(store, supervisor, worktree, tmp_path)
+    store.execute(
+        "INSERT INTO attempts (id, job_id, attempt_number, result_class, started_at, process_group)"
+        " VALUES (?,?,1,'running',?,?)",
+        ("att_live", job_id, "2026-01-01T00:00:00Z", str(os.getpgrp())),
+    )
+
+    assert supervisor.reconcile_stale_cancelling(job_id) == "cancelling"
+    assert (supervisor.job(job_id) or {})["state"] == "cancelling"
+    assert "CANCELLED" not in event_types(store, job_id)
+    attempt = store.fetchone("SELECT * FROM attempts WHERE id='att_live'")
+    assert attempt is not None and attempt["ended_at"] is None
+
+
+def test_reconcile_leaves_a_cancelling_job_with_a_live_lease_alone(store, worktree, harness, tmp_path, monkeypatch):
+    # A live worker keeps its worktree lease heartbeated: an unexpired lease
+    # owned by the job means the run is alive, so the sweep must wait.
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    leases = LeaseManager(store, clock=clock)
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), clock, leases=leases)
+    job_id = _seed_cancelling(store, supervisor, worktree, tmp_path)
+    holder = leases.acquire_worktree(worktree, job_id)
+    assert holder is not None
+
+    assert supervisor.reconcile_stale_cancelling(job_id) == "cancelling"
+    assert (supervisor.job(job_id) or {})["state"] == "cancelling"
+    assert "CANCELLED" not in event_types(store, job_id)
+
+
+def test_reconcile_ignores_jobs_that_are_not_cancelling(store, worktree, harness, tmp_path):
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    assert supervisor.reconcile_stale_cancelling(job_id) == "requested"
+    assert (supervisor.job(job_id) or {})["state"] == "requested"
+    with pytest.raises(KeyError):
+        supervisor.reconcile_stale_cancelling("job_missing")
+
+
+def test_reconcile_is_idempotent_once_cancelled(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id = _seed_cancelling(store, supervisor, worktree, tmp_path)
+
+    assert supervisor.reconcile_stale_cancelling(job_id) == "cancelled"
+    assert supervisor.reconcile_stale_cancelling(job_id) == "cancelled"
+    cancelled = [row for row in store.events(job_id) if row["type"] == "CANCELLED"]
+    assert len(cancelled) == 1
+
+
+def test_mark_interrupted_ends_a_running_job_failed(store, worktree, harness, tmp_path):
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    store.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+    store.execute(
+        "INSERT INTO attempts (id, job_id, attempt_number, result_class, started_at, process_group)"
+        " VALUES (?,?,1,'running',?,'')",
+        ("att_open", job_id, "2026-01-01T00:00:00Z"),
+    )
+
+    assert supervisor.mark_interrupted(job_id, "run terminated by signal 15") == "failed"
+    assert (supervisor.job(job_id) or {})["state"] == "failed"
+    types = event_types(store, job_id)
+    assert types[-1] == "FAILED"
+    attempt = store.fetchone("SELECT * FROM attempts WHERE id='att_open'")
+    assert attempt is not None
+    assert attempt["ended_at"] and attempt["error_class"] == "interrupted"
+
+
+def test_mark_interrupted_finishes_a_cancelling_job_as_cancelled(store, worktree, harness, tmp_path):
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    store.execute("UPDATE jobs SET state='cancelling' WHERE id=?", (job_id,))
+
+    assert supervisor.mark_interrupted(job_id, "run terminated by signal 15") == "cancelled"
+    assert (supervisor.job(job_id) or {})["state"] == "cancelled"
+    assert event_types(store, job_id)[-1] == "CANCELLED"
+
+
+def test_mark_interrupted_leaves_terminal_states_alone(store, worktree, harness, tmp_path):
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    store.execute("UPDATE jobs SET state='awaiting_review' WHERE id=?", (job_id,))
+
+    assert supervisor.mark_interrupted(job_id, "run exited") == "awaiting_review"
+    assert "FAILED" not in event_types(store, job_id)
+
+
+def test_a_live_lease_answer_owner_holds_live_lease(store, worktree, harness, tmp_path):
+    clock = Clock()
+    leases = LeaseManager(store, clock=clock)
+    holder = leases.acquire_worktree(worktree, "job_live")
+    assert holder is not None
+    assert leases.owner_holds_live_lease("job_live")
+    assert not leases.owner_holds_live_lease("job_other")
+    clock.advance(1000)
+    assert not leases.owner_holds_live_lease("job_live")
+    # An unparseable expiry counts as expired, never immortal.
+    store.execute("UPDATE leases SET expires_at='not-a-date'")
+    assert not leases.owner_holds_live_lease("job_live")
