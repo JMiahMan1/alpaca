@@ -366,6 +366,38 @@ def _migration_007(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_008(conn: sqlite3.Connection) -> None:
+    # Route health tracking: persist cooldown, failure counts, latency, outcomes
+    # per route/model/provider/account for data-driven routing decisions.
+    conn.executescript(
+        """
+        CREATE TABLE route_health (
+            id TEXT PRIMARY KEY,
+            route_id TEXT NOT NULL REFERENCES routes(id),
+            model_id TEXT NOT NULL REFERENCES models(id),
+            provider_id TEXT NOT NULL REFERENCES providers(id),
+            account_id TEXT REFERENCES provider_accounts(id),
+            failure_count INTEGER NOT NULL DEFAULT 0,
+            success_count INTEGER NOT NULL DEFAULT 0,
+            last_failure_class TEXT,
+            last_failure_at TEXT,
+            last_success_at TEXT,
+            cooldown_until TEXT,
+            total_latency_ms INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            avg_tps REAL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX route_health_route ON route_health(route_id);
+        CREATE INDEX route_health_model ON route_health(model_id);
+        CREATE INDEX route_health_provider ON route_health(provider_id);
+        CREATE INDEX route_health_account ON route_health(account_id);
+        CREATE INDEX route_health_cooldown ON route_health(cooldown_until);
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -374,6 +406,7 @@ _MIGRATIONS: Sequence = (
     _migration_005,
     _migration_006,
     _migration_007,
+    _migration_008,
 )
 
 
@@ -611,3 +644,165 @@ def env_flag(name: str, default: bool = False) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+# Route health methods
+def get_route_health(store: Store, route_id: str) -> dict[str, Any] | None:
+    """Get route health record for a route."""
+    return store.fetchone(
+        "SELECT * FROM route_health WHERE route_id=?", (route_id,)
+    )
+
+
+def get_model_health(store: Store, model_id: str) -> list[dict[str, Any]]:
+    """Get all route health records for a model."""
+    return store.fetchall(
+        "SELECT * FROM route_health WHERE model_id=?", (model_id,)
+    )
+
+
+def get_provider_health(store: Store, provider_id: str) -> list[dict[str, Any]]:
+    """Get all route health records for a provider."""
+    return store.fetchall(
+        "SELECT * FROM route_health WHERE provider_id=?", (provider_id,)
+    )
+
+
+def get_account_health(store: Store, account_id: str) -> list[dict[str, Any]]:
+    """Get all route health records for an account."""
+    return store.fetchall(
+        "SELECT * FROM route_health WHERE account_id=?", (account_id,)
+    )
+
+
+def record_route_failure(
+    store: Store,
+    route_id: str,
+    model_id: str,
+    provider_id: str,
+    account_id: str | None,
+    error_class: str,
+    now_epoch: float | None = None,
+) -> None:
+    """Record a route failure and update cooldown.
+
+    Failure classes in curator.router.ROUTE_COOLDOWN_STATES set cooldown_until
+    to now + ROUTE_COOLDOWN_S. Other failure classes (for example caller_error)
+    do not start a cooldown and must not erase an existing one either.
+    """
+    import time as _time
+
+    from curator.router import ROUTE_COOLDOWN_S, ROUTE_COOLDOWN_STATES
+
+    now = now_epoch if now_epoch is not None else _time.time()
+    now_iso = epoch_to_iso(now)
+
+    # Get or create route health record
+    existing = store.fetchone("SELECT * FROM route_health WHERE route_id=?", (route_id,))
+    if existing:
+        failure_count = existing["failure_count"] + 1
+        if error_class in ROUTE_COOLDOWN_STATES:
+            cooldown_until = epoch_to_iso(now + ROUTE_COOLDOWN_S)
+        else:
+            # Non-cooldown failure: keep any existing cooldown untouched.
+            cooldown_until = existing["cooldown_until"]
+        store.execute(
+            """UPDATE route_health SET
+               failure_count=?, last_failure_class=?, last_failure_at=?,
+               cooldown_until=?, updated_at=?
+               WHERE route_id=?""",
+            (failure_count, error_class, now_iso, cooldown_until, now_iso, route_id),
+        )
+    else:
+        # Create new record - use passed model_id, provider_id, account_id
+        # (routes table has no account_id column; account_id comes from provider_accounts)
+        cooldown_until = (
+            epoch_to_iso(now + ROUTE_COOLDOWN_S)
+            if error_class in ROUTE_COOLDOWN_STATES
+            else None
+        )
+        store.execute(
+            """INSERT INTO route_health (id, route_id, model_id, provider_id, account_id,
+               failure_count, success_count, last_failure_class, last_failure_at,
+               cooldown_until, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (new_id("rh"), route_id, model_id, provider_id, account_id,
+             1, 0, error_class, now_iso, cooldown_until, now_iso, now_iso),
+        )
+
+
+def record_route_success(
+    store: Store,
+    route_id: str,
+    model_id: str,
+    provider_id: str,
+    account_id: str | None,
+    latency_ms: int | None = None,
+    tokens: int | None = None,
+    now_epoch: float | None = None,
+) -> None:
+    """Record a route success and clear any stale cooldown."""
+    import time as _time
+
+    now = now_epoch if now_epoch is not None else _time.time()
+    now_iso = epoch_to_iso(now)
+
+    existing = store.fetchone("SELECT * FROM route_health WHERE route_id=?", (route_id,))
+    if existing:
+        success_count = existing["success_count"] + 1
+        total_latency = (existing["total_latency_ms"] or 0) + (latency_ms or 0)
+        total_tokens = (existing["total_tokens"] or 0) + (tokens or 0)
+        avg_tps = None
+        if total_latency > 0 and total_tokens > 0:
+            avg_tps = (total_tokens / (total_latency / 1000.0))
+        # Clear cooldown on success
+        store.execute(
+            """UPDATE route_health SET
+               success_count=?, last_success_at=?, total_latency_ms=?, total_tokens=?,
+               avg_tps=?, cooldown_until=NULL, updated_at=?
+               WHERE route_id=?""",
+            (success_count, now_iso, total_latency, total_tokens, avg_tps, now_iso, route_id),
+        )
+    else:
+        # Create new record - use passed model_id, provider_id, account_id
+        total_latency = latency_ms or 0
+        total_tokens = tokens or 0
+        avg_tps = None
+        if total_latency > 0 and total_tokens > 0:
+            avg_tps = (total_tokens / (total_latency / 1000.0))
+        store.execute(
+            """INSERT INTO route_health (id, route_id, model_id, provider_id, account_id,
+               failure_count, success_count, last_success_at, total_latency_ms,
+               total_tokens, avg_tps, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (new_id("rh"), route_id, model_id, provider_id, account_id,
+             0, 1, now_iso, total_latency, total_tokens, avg_tps, now_iso, now_iso),
+        )
+
+
+def is_route_cooling(store: Store, route_id: str, now_epoch: float | None = None) -> bool:
+    """Check if a route is in cooldown."""
+    import time as _time
+    now = now_epoch if now_epoch is not None else _time.time()
+    row = store.fetchone(
+        "SELECT cooldown_until FROM route_health WHERE route_id=? AND cooldown_until IS NOT NULL",
+        (route_id,),
+    )
+    if row and row["cooldown_until"]:
+        try:
+            cooldown_epoch = iso_to_epoch(row["cooldown_until"])
+            return cooldown_epoch is not None and cooldown_epoch > now
+        except Exception:
+            return False
+    return False
+
+
+def get_cooling_routes(store: Store, now_epoch: float | None = None) -> list[str]:
+    """Get all route IDs that are currently cooling down."""
+    import time as _time
+    now = now_epoch if now_epoch is not None else _time.time()
+    now_iso = epoch_to_iso(now)
+    rows = store.fetchall(
+        "SELECT route_id FROM route_health WHERE cooldown_until > ?", (now_iso,)
+    )
+    return [row["route_id"] for row in rows]

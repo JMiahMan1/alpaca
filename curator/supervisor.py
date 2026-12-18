@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import time
 from collections.abc import Callable
@@ -39,7 +40,7 @@ from .harness import session_id as raw_session_id
 from .probes import ProbeRunner, classify_output
 from .router import (
     THROTTLE_COOLDOWN_S,
-    THROTTLE_STATES,
+    THROTTLE_SCOPE_STATES,
     AttemptOutcome,
     Directive,
     PlanEntry,
@@ -50,7 +51,16 @@ from .router import (
 )
 from .scheduler import JobView, LaneScheduler, LeaseManager
 from .sessions import interrupt_active_in_worktree, list_sessions, verify_no_writer
-from .store import Store, epoch_to_iso, new_id, utc_now_iso
+from .store import (
+    Store,
+    epoch_to_iso,
+    is_route_cooling,
+    iso_to_epoch,
+    new_id,
+    record_route_failure,
+    record_route_success,
+    utc_now_iso,
+)
 
 # Watchdog defaults from the reference runner: five minutes quiet is a check,
 # a running shell tool is exempt up to 45 minutes.
@@ -744,7 +754,7 @@ class Supervisor:
         # A default router shares these leases and the quiesce callback, or a
         # lease acquired through the supervisor is never released and quiesce
         # does nothing.
-        self.router = router or Router(clock=clock, leases=leases, interrupt=self.interrupt_last_session)
+        self.router = router or Router(clock=clock, leases=leases, interrupt=self.interrupt_last_session, store=store)
         self.leases = leases
         self.clock = clock
         self.sleep = sleep
@@ -1126,7 +1136,41 @@ class Supervisor:
         carry_fixup: list[str] | None = None
         while remaining:
             entry = remaining.pop(0)
-            if entry.concurrency_group in throttled_groups:
+            # Persisted and in-memory cooldowns are honored across jobs and
+            # attempts: a route that failed recently is skipped, not retried.
+            # The persisted check is what lets a later job remember an earlier
+            # job's failure (route_health), like Router.run_job does.
+            now = self.clock()
+            if entry.is_cooling(now):
+                self.emit(
+                    job_id,
+                    "ROUTE_SKIPPED_COOLDOWN",
+                    {"route_id": entry.route_id, "native_id": entry.native_id,
+                     "cooldown_remaining_s": round(entry.cooldown_until - now, 1)},
+                )
+                continue
+            if is_route_cooling(self.store, entry.route_id, now):
+                health = self.store.fetchone(
+                    "SELECT cooldown_until FROM route_health WHERE route_id=?",
+                    (entry.route_id,),
+                )
+                cooldown_remaining = 0.0
+                if health and health["cooldown_until"]:
+                    cooldown_epoch = iso_to_epoch(health["cooldown_until"])
+                    if cooldown_epoch:
+                        cooldown_remaining = max(0.0, cooldown_epoch - now)
+                self.emit(
+                    job_id,
+                    "ROUTE_SKIPPED_COOLDOWN",
+                    {"route_id": entry.route_id, "native_id": entry.native_id,
+                     "cooldown_remaining_s": round(cooldown_remaining, 1)},
+                )
+                continue
+            # Check if this entry's route, quota group, or provider is throttled
+            entry_quota_group = entry.route.get("quota_group") or entry.concurrency_group
+            if (entry.route_id in throttled_groups or
+                entry_quota_group in throttled_groups or
+                entry.provider in throttled_groups):
                 self.emit(
                     job_id,
                     "THROTTLE_COOLDOWN",
@@ -1159,6 +1203,9 @@ class Supervisor:
                     attempts += entry.attempt_numbers - attempts_before
                     directive = self.router.directive(outcome, entry)
                     if directive is Directive.DONE:
+                        # Record the success (and clear any stale cooldown) so
+                        # the next job sees this route as healthy.
+                        self._persist_route_outcome(job_id, entry, outcome, ok=True)
                         self._set_state(job_id, "awaiting_review")
                         self.emit(
                             job_id,
@@ -1208,6 +1255,16 @@ class Supervisor:
                             "exit_code": outcome.exit_code,
                         }
                     )
+                    # Record the failure at the narrowest scope the evidence
+                    # proves, in memory and in route_health, so later attempts
+                    # and later jobs honor the cooldown. The scope rules below
+                    # (rate/capacity route-level, quota group-level, credit/auth
+                    # provider-level) keep sibling routes available: one model
+                    # failing never exhausts a whole provider or account.
+                    entry.record_failure(classification, self.clock())
+                    self._persist_route_outcome(
+                        job_id, entry, outcome, ok=False, classification=classification
+                    )
                     self.emit(
                         job_id,
                         "ROUTE_FALLTHROUGH",
@@ -1217,11 +1274,24 @@ class Supervisor:
                         # The next route starts from the committed work and
                         # the reasons, not from the top of the brief.
                         carry_fixup = list(outcome.terminal.evidence.get("reasons") or []) or None
-                    if classification in THROTTLE_STATES:
+                    if classification in THROTTLE_SCOPE_STATES:
                         remaining, skipped = rotate_after_throttle(remaining, entry, classification)
-                        throttled_groups.add(entry.concurrency_group)
+                        # Apply throttle at the narrowest proven scope
+                        if classification in {"rate_limited", "capacity_limited"}:
+                            # Route/model level: only this specific route is cooled
+                            throttled_groups.add(entry.route_id)
+                        elif classification == "quota_exhausted":
+                            # Quota group level
+                            quota_group = entry.route.get("quota_group") or entry.concurrency_group
+                            throttled_groups.add(quota_group)
+                        elif classification in {"credit_error", "auth_error"}:
+                            # Account/provider level
+                            throttled_groups.add(entry.provider)
+                        else:
+                            # Default to concurrency group for backward compatibility
+                            throttled_groups.add(entry.concurrency_group)
                         for item in skipped:
-                            fallthroughs.append(group_spent_evidence(item, entry))
+                            fallthroughs.append(group_spent_evidence(item, entry, classification))
                         carry_session = str(outcome.terminal.evidence.get("session_id") or "")
                         carry_why = "the previous model was throttled by its provider"
                         self.emit(
@@ -1243,6 +1313,62 @@ class Supervisor:
         reason = "every eligible route recorded a terminal outcome"
         self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
         return {"status": "failed", "reason": reason, "attempts": attempts, "fallthroughs": fallthroughs}
+
+    def _persist_route_outcome(
+        self,
+        job_id: str,
+        entry: PlanEntry,
+        outcome: AttemptOutcome,
+        *,
+        ok: bool,
+        classification: str | None = None,
+    ) -> None:
+        """Persist one route outcome to ``route_health`` for cross-job cooldowns.
+
+        Route health is advisory telemetry for the production dispatch loop.
+        It is written only for routes the catalog knows about: selections are
+        built from the routes table, whose foreign keys keep the model and
+        provider references valid, so a route absent from the catalog has no
+        health to update. A failed advisory write is reported as an event but
+        never costs the job its outcome.
+        """
+        route = entry.route
+        route_id = entry.route_id
+        if self.store.fetchone("SELECT 1 FROM routes WHERE id=?", (route_id,)) is None:
+            return
+        model_id = str(route.get("model_id") or "")
+        provider_id = str(route.get("provider_id") or route.get("provider") or "")
+        account_id = route.get("account_id")
+        now = self.clock()
+        try:
+            if ok:
+                evidence = outcome.terminal.evidence or {}
+                record_route_success(
+                    self.store,
+                    route_id,
+                    model_id,
+                    provider_id,
+                    account_id,
+                    evidence.get("latency_ms"),
+                    evidence.get("tokens"),
+                    now,
+                )
+            else:
+                record_route_failure(
+                    self.store,
+                    route_id,
+                    model_id,
+                    provider_id,
+                    account_id,
+                    classification or outcome.terminal.error_class or "unknown",
+                    now,
+                )
+        except sqlite3.Error as exc:
+            self.emit(
+                job_id,
+                "ROUTE_HEALTH_PERSIST_FAILED",
+                {"route_id": route_id, "native_id": entry.native_id, "error": str(exc)},
+            )
 
     def _recently_silent(self) -> set[str]:
         """Models that went silent on a job within ``SILENT_MEMORY_S`` and have

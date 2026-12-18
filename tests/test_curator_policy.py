@@ -528,3 +528,327 @@ def test_private_privacy_with_min_context_uses_real_per_model_ctx(tmp_path):
     )
     assert [c.route["native_id"] for c in selection.ranked] == ["alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL"]
     store.close()
+
+
+# ------------------------------------------------------------ capability floor
+
+def test_capability_floor_excludes_weak_models_for_backend_agentic(tmp_path):
+    """Weak/small models are excluded for backend_agentic unless small_fix is set."""
+    store = Store(tmp_path / "curator.db")
+    # Strong model
+    strong = route_row("opencode/deepseek-v4.1-flash-free", family="deepseek-v4.1-flash")
+    # Weak model (9b)
+    weak = route_row("opencode/qwen3.5-9b-free", family="qwen3.5-9b")
+    # Another weak model (mini)
+    mini = route_row("google/gemma-2-2b-free", family="gemma-2-2b")
+    routes = [strong, weak, mini]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+
+    # Without small_fix, weak models should be excluded
+    selection = select(
+        store, Constraints(kind="backend_agentic", privacy="dev"), routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=routes,
+    )
+    ranked_native = [c.route["native_id"] for c in selection.ranked]
+    assert ranked_native == ["opencode/deepseek-v4.1-flash-free"]
+    # Check weak models were excluded with below_capability_floor
+    excluded_reasons = {item.native_id: item.reason for item in selection.excluded}
+    assert excluded_reasons["opencode/qwen3.5-9b-free"] == "below_capability_floor"
+    assert excluded_reasons["google/gemma-2-2b-free"] == "below_capability_floor"
+    store.close()
+
+
+def test_capability_floor_allows_weak_models_with_small_fix(tmp_path):
+    """small_fix=True allows weak/small models for backend_agentic."""
+    store = Store(tmp_path / "curator.db")
+    strong = route_row("opencode/deepseek-v4.1-flash-free", family="deepseek-v4.1-flash")
+    weak = route_row("opencode/qwen3.5-9b-free", family="qwen3.5-9b")
+    routes = [strong, weak]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+
+    # With small_fix, weak models should be allowed
+    selection = select(
+        store, Constraints(kind="backend_agentic", privacy="dev", small_fix=True), routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=routes,
+    )
+    ranked_native = [c.route["native_id"] for c in selection.ranked]
+    assert "opencode/qwen3.5-9b-free" in ranked_native
+    assert "opencode/deepseek-v4.1-flash-free" in ranked_native
+    store.close()
+
+
+def test_capability_floor_allows_requested_model_first_but_fallbacks_respect_floor(tmp_path):
+    """Explicitly requested model is placed first, but fallback routes must still meet capability floor."""
+    store = Store(tmp_path / "curator.db")
+    strong = route_row("opencode/deepseek-v4.1-flash-free", family="deepseek-v4.1-flash")
+    weak = route_row("opencode/qwen3.5-9b-free", family="qwen3.5-9b")
+    routes = [strong, weak]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+
+    # Explicitly requesting the weak model should allow it as first choice
+    selection = select(
+        store,
+        Constraints(kind="backend_agentic", privacy="dev", requested_native_id="opencode/qwen3.5-9b-free"),
+        routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=routes,
+    )
+    ranked_native = [c.route["native_id"] for c in selection.ranked]
+    # Requested model should be first
+    assert ranked_native[0] == "opencode/qwen3.5-9b-free"
+    # Fallback (strong model) should still be available (meets floor)
+    assert "opencode/deepseek-v4.1-flash-free" in ranked_native
+    # Weak model should not be excluded since it was explicitly requested
+    excluded_reasons = {item.native_id: item.reason for item in selection.excluded}
+    assert "opencode/qwen3.5-9b-free" not in excluded_reasons
+    store.close()
+
+
+def test_capability_floor_fallback_routes_still_filtered_when_requested_weak_fails(tmp_path):
+    """When a weak model is explicitly requested and fails, fallback to another weak model is blocked."""
+    store = Store(tmp_path / "curator.db")
+    strong = route_row("opencode/deepseek-v4.1-flash-free", family="deepseek-v4.1-flash")
+    weak1 = route_row("opencode/qwen3.5-9b-free", family="qwen3.5-9b")
+    weak2 = route_row("opencode/gemma-2-2b-free", family="gemma-2-2b")
+    routes = [strong, weak1, weak2]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+
+    # Explicitly requesting weak1 should allow it first, but weak2 should be excluded as fallback
+    selection = select(
+        store,
+        Constraints(kind="backend_agentic", privacy="dev", requested_native_id="opencode/qwen3.5-9b-free"),
+        routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=routes,
+    )
+    ranked_native = [c.route["native_id"] for c in selection.ranked]
+    # Requested weak model should be first
+    assert ranked_native[0] == "opencode/qwen3.5-9b-free"
+    # Strong model should be available as fallback
+    assert "opencode/deepseek-v4.1-flash-free" in ranked_native
+    # Other weak model (weak2) should be excluded by capability floor
+    excluded_reasons = {item.native_id: item.reason for item in selection.excluded}
+    assert excluded_reasons.get("opencode/gemma-2-2b-free") == "below_capability_floor"
+    store.close()
+
+
+def test_capability_floor_local_routes_excluded_for_private_when_weak(tmp_path):
+    """Weak local routes are excluded for private privacy on substantive kinds (no silent bypass)."""
+    store = Store(tmp_path / "curator.db")
+    local_weak = local_route_row(native_id="alpaca-local/qwen3-9b", family="qwen3-9b")
+    routes = [local_weak]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+
+    # Private privacy should NOT allow weak local routes for backend_agentic
+    selection = select(
+        store, Constraints(kind="backend_agentic", privacy="private"), routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=routes,
+    )
+    assert selection.ranked == []
+    excluded_reasons = {item.native_id: item.reason for item in selection.excluded}
+    assert excluded_reasons["alpaca-local/qwen3-9b"] == "below_capability_floor"
+    assert "no eligible route meets capability floor for backend_agentic" in selection.reasons
+    store.close()
+
+
+def test_capability_floor_local_routes_allowed_for_private_when_strong(tmp_path):
+    """Strong local routes are allowed for private privacy on substantive kinds."""
+    store = Store(tmp_path / "curator.db")
+    # Strong local model (35B params, meets capability floor via context + tool_support)
+    local_strong = local_route_row(
+        native_id="alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL",
+        context_tokens=65536,
+        family="qwen4-35b-a3b-ud-q4_k_xl",
+    )
+    routes = [local_strong]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+
+    # Private privacy should allow strong local routes for backend_agentic
+    selection = select(
+        store, Constraints(kind="backend_agentic", privacy="private"), routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=routes,
+    )
+    ranked_native = [c.route["native_id"] for c in selection.ranked]
+    assert ranked_native == ["alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL"]
+    store.close()
+
+
+def test_capability_floor_local_routes_allowed_with_small_fix(tmp_path):
+    """Weak local routes are allowed for private privacy when small_fix=True."""
+    store = Store(tmp_path / "curator.db")
+    local_weak = local_route_row(native_id="alpaca-local/qwen3-9b", family="qwen3-9b")
+    routes = [local_weak]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+
+    # small_fix=True should allow weak local routes
+    selection = select(
+        store, Constraints(kind="backend_agentic", privacy="private", small_fix=True), routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=routes,
+    )
+    ranked_native = [c.route["native_id"] for c in selection.ranked]
+    assert ranked_native == ["alpaca-local/qwen3-9b"]
+    store.close()
+
+
+def test_capability_floor_local_routes_excluded_for_dev(tmp_path):
+    """Local routes are excluded for dev privacy when weak (not private)."""
+    store = Store(tmp_path / "curator.db")
+    local_weak = local_route_row(native_id="alpaca-local/qwen3-9b", family="qwen3-9b")
+    strong = route_row("opencode/deepseek-v4.1-flash-free", family="deepseek-v4.1-flash")
+    routes = [local_weak, strong]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+
+    # Dev privacy with backend_agentic should exclude weak local route
+    selection = select(
+        store, Constraints(kind="backend_agentic", privacy="dev"), routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=routes,
+    )
+    ranked_native = [c.route["native_id"] for c in selection.ranked]
+    assert ranked_native == ["opencode/deepseek-v4.1-flash-free"]
+    excluded_reasons = {item.native_id: item.reason for item in selection.excluded}
+    assert excluded_reasons["alpaca-local/qwen3-9b"] == "below_capability_floor"
+    store.close()
+
+
+def test_capability_floor_no_eligible_routes_returns_empty_selection(tmp_path):
+    """When no routes meet capability floor, selection is empty with clear reason."""
+    store = Store(tmp_path / "curator.db")
+    weak = route_row("opencode/qwen3.5-9b-free", family="qwen3.5-9b")
+    mini = route_row("google/gemma-2-2b-free", family="gemma-2-2b")
+    routes = [weak, mini]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+
+    selection = select(
+        store, Constraints(kind="backend_agentic", privacy="dev"), routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=routes,
+    )
+    assert selection.ranked == []
+    assert selection.paid_disposition == "not_requested"
+    reasons = [item.reason for item in selection.excluded]
+    assert all(r == "below_capability_floor" for r in reasons)
+    assert "no eligible route meets capability floor for backend_agentic" in selection.reasons
+    store.close()
+
+
+def test_capability_floor_applies_to_all_capability_kinds(tmp_path):
+    """Capability floor applies to reasoning_planning, long_context, tests_ci too."""
+    store = Store(tmp_path / "curator.db")
+    strong = route_row("opencode/deepseek-v4.1-flash-free", family="deepseek-v4.1-flash")
+    weak = route_row("opencode/qwen3.5-9b-free", family="qwen3.5-9b")
+    routes = [strong, weak]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+
+    for kind in ("reasoning_planning", "long_context", "tests_ci"):
+        selection = select(
+            store, Constraints(kind=kind, privacy="dev"), routes, states, scores,
+            purpose="agent_job", free_routes_for_certificate=routes,
+        )
+        ranked_native = [c.route["native_id"] for c in selection.ranked]
+        assert ranked_native == ["opencode/deepseek-v4.1-flash-free"], f"kind={kind}"
+        excluded_reasons = {item.native_id: item.reason for item in selection.excluded}
+        assert excluded_reasons["opencode/qwen3.5-9b-free"] == "below_capability_floor", f"kind={kind}"
+    store.close()
+
+
+def test_capability_floor_not_applied_to_frontend_ui_or_writing(tmp_path):
+    """Capability floor does NOT apply to frontend_ui or writing kinds."""
+    store = Store(tmp_path / "curator.db")
+    strong = route_row("opencode/deepseek-v4.1-flash-free", family="deepseek-v4.1-flash")
+    weak = route_row("opencode/qwen3.5-9b-free", family="qwen3.5-9b")
+    routes = [strong, weak]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+
+    for kind in ("frontend_ui", "writing"):
+        selection = select(
+            store, Constraints(kind=kind, privacy="dev"), routes, states, scores,
+            purpose="agent_job", free_routes_for_certificate=routes,
+        )
+        ranked_native = [c.route["native_id"] for c in selection.ranked]
+        # Both should be allowed for frontend_ui and writing
+        assert "opencode/qwen3.5-9b-free" in ranked_native, f"kind={kind}"
+        assert "opencode/deepseek-v4.1-flash-free" in ranked_native, f"kind={kind}"
+    store.close()
+
+
+def test_capability_floor_rejects_tiny_models_by_declared_size(tmp_path):
+    """groq/allam-2-7b (missed by the old family list) and a tiny model with a
+    generic family key are rejected for substantive kinds by declared size."""
+    from curator.policy import is_weak_model
+
+    store = Store(tmp_path / "curator.db")
+    strong = route_row("opencode/deepseek-v4.1-flash-free", family="deepseek-v4.1-flash")
+    # The tiny model job_d08 actually burned time on; family key present.
+    allam = route_row("groq/allam-2-7b")
+    # A tiny model whose family key is generic: only the name declares size.
+    tiny_generic = route_row("groq/llama-3.2-3b-instruct", family="groq")
+    routes = [strong, allam, tiny_generic]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+
+    assert is_weak_model(allam)
+    assert is_weak_model(tiny_generic)
+    assert not is_weak_model(strong)
+
+    selection = select(
+        store, Constraints(kind="backend_agentic", privacy="dev"), routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=routes,
+    )
+    ranked_native = [c.route["native_id"] for c in selection.ranked]
+    assert ranked_native == ["opencode/deepseek-v4.1-flash-free"]
+    excluded_reasons = {item.native_id: item.reason for item in selection.excluded}
+    assert excluded_reasons["groq/allam-2-7b"] == "below_capability_floor"
+    assert excluded_reasons["groq/llama-3.2-3b-instruct"] == "below_capability_floor"
+    store.close()
+
+
+def test_capability_floor_no_substring_false_positives_for_strong_models(tmp_path):
+    """Strong non-local models stay: "gemini" contains "mini" but is not weak,
+    and strong free models pass the floor for backend_agentic."""
+    from curator.policy import is_weak_model
+
+    store = Store(tmp_path / "curator.db")
+    gemini = route_row("google/gemini-2.5-pro", family="gemini-2.5-pro")
+    kimi = route_row("nvidia/moonshotai/kimi-k3.1-pro", family="kimi-k3.1-pro")
+    weak = route_row("opencode/qwen3.5-9b-free", family="qwen3.5-9b")
+    routes = [gemini, kimi, weak]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+
+    # "gemini" contains the substring "mini" but must not be treated as weak.
+    assert not is_weak_model(gemini)
+    assert not is_weak_model(kimi)
+    assert is_weak_model(weak)
+
+    selection = select(
+        store, Constraints(kind="backend_agentic", privacy="dev"), routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=routes,
+    )
+    ranked_native = [c.route["native_id"] for c in selection.ranked]
+    assert "google/gemini-2.5-pro" in ranked_native
+    assert "nvidia/moonshotai/kimi-k3.1-pro" in ranked_native
+    assert "opencode/qwen3.5-9b-free" not in ranked_native
+    excluded_reasons = {item.native_id: item.reason for item in selection.excluded}
+    assert excluded_reasons.get("opencode/qwen3.5-9b-free") == "below_capability_floor"
+    store.close()

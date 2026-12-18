@@ -357,3 +357,18 @@ def probe_states_for(routes: list[dict[str, Any]], *, text_state: str = "ok", to
         state.tool_at = time.time()
         states[str(route["id"])] = state
     return states
+
+
+def seed_catalog(store: Any, routes: list[dict[str, Any]]) -> None:
+    """Insert a minimal provider/model/route chain for multiple routes."""
+    for route in routes:
+        seed_route(
+            store,
+            str(route["id"]),
+            provider_id=str(route["provider_id"]),
+            native_id=str(route["native_id"]),
+            model_id=str(route["model_id"]),
+            free=route.get("free", 1),
+            privacy_class=route.get("privacy_class", "hosted"),
+            context_tokens=route.get("context_tokens", 131072),
+        )

@@ -79,6 +79,16 @@ TRIAL_LIMIT_PATTERNS = re.compile(
     r"api calls / month|monthly limit|limited to \d+ API calls", re.IGNORECASE
 )
 TRIAL_QUOTA_KEYWORDS = re.compile(r"quota|usage limit|free (?:usage )?limit|exceeded", re.IGNORECASE)
+CREDIT_PATTERNS = re.compile(
+    r"add usage credits or subscribe|insufficient credits|purchase credits|out of credits|credit balance is|"
+    r"need credits to|upgrade to use|payment required|billing error|no credits available",
+    re.IGNORECASE,
+)
+AUTH_PATTERNS = re.compile(
+    r"invalid api key|authentication failed|unauthorized|invalid token|"
+    r"api key (?:invalid|missing|expired)|access denied|forbidden|401|403",
+    re.IGNORECASE,
+)
 TOO_LARGE_PATTERNS = re.compile(
     r"request too large|too large for|longer than the maximum|maximum context|context length|tokens exceed", re.IGNORECASE
 )
@@ -136,6 +146,10 @@ def classify_output(text: str, returncode: int = 0, *, tier: str = "text") -> Pr
         return ProbeOutcome(state, code, error, reset_at)
     if PAID_PATTERNS.search(cleaned):
         return ProbeOutcome("paid_only", "paid_only", error, reset_at)
+    if CREDIT_PATTERNS.search(cleaned):
+        return ProbeOutcome("credit_error", "credit_error", error, reset_at)
+    if AUTH_PATTERNS.search(cleaned):
+        return ProbeOutcome("auth_error", "auth_error", error, reset_at)
     if TOO_LARGE_PATTERNS.search(cleaned):
         return ProbeOutcome("too_large", "request_too_large", error, reset_at)
     if QUOTA_PATTERNS.search(cleaned):

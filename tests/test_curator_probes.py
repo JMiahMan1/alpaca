@@ -238,6 +238,21 @@ def test_real_free_provider_throttle_messages_are_classified():
     assert classify_output(scope, 1).state == "unavailable"
 
 
+def test_credit_and_auth_failure_messages_are_classified():
+    """Real credit/auth provider responses classify as credit_error/auth_error
+    (distinct from paid_only); the router cools the whole provider on these."""
+    from curator.probes import classify_output
+
+    beam = "Error: Add usage credits or subscribe to continue using this model."
+    assert classify_output(beam, 1).state == "credit_error"
+    insufficient = "Error: insufficient credits for this request"
+    assert classify_output(insufficient, 1).state == "credit_error"
+    bad_key = "Error: invalid api key"
+    assert classify_output(bad_key, 1).state == "auth_error"
+    unauth = "Error: 401 Unauthorized"
+    assert classify_output(unauth, 1).state == "auth_error"
+
+
 TRIAL_KEY_LIMIT_TEXT = (
     "You are using a Trial key, which is limited to 1000 API calls / month. "
     "You can continue to use the Trial key for free or upgrade to a Production key with higher rate limits"

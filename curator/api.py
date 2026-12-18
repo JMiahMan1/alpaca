@@ -363,7 +363,7 @@ class CuratorAPI:
         self.leases = LeaseManager(self.store, clock=clock)
         # The quiesce callback reaches the supervisor, which owns the sessions;
         # it is resolved at call time because the supervisor is built below.
-        self.router = Router(clock=clock, leases=self.leases, interrupt=self._quiesce_entry)
+        self.router = Router(clock=clock, leases=self.leases, interrupt=self._quiesce_entry, store=self.store)
         self.scheduler = LaneScheduler()
         self.supervisor = Supervisor(
             self.store,

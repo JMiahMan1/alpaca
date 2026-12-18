@@ -920,6 +920,7 @@ def test_a_throttled_route_hands_its_session_to_the_next_group(store, worktree, 
     launcher = scripted_launcher(behaviors)
     supervisor = make_supervisor(store, harness, launcher, clock)
     job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    # ORCA_DS fails with capacity_limited, ORCA_GLM (different model) succeeds
     behaviors.append(throttled_worker(harness, worktree, "ses_orca",
                                       "Free model capacity is limited right now. Retry shortly"))
     behaviors.append(finishing_worker(worktree, job_dir(tmp_path, job_id)))
@@ -933,8 +934,8 @@ def test_a_throttled_route_hands_its_session_to_the_next_group(store, worktree, 
 
     assert result["status"] == "awaiting_review"
     calls = launcher.calls
-    # Rotation skips GLM (same OrcaRouter capacity) and goes to OpenRouter.
-    assert [call["entry"].native_id for call in calls] == [orca_ds["native_id"], nemotron["native_id"]]
+    # capacity_limited only affects the specific route (ORCA_DS), so ORCA_GLM is tried next.
+    assert [call["entry"].native_id for call in calls] == [orca_ds["native_id"], orca_glm["native_id"]]
     # The second model continues the throttled session instead of starting over.
     assert calls[0]["state"].continue_session_id == ""
     assert calls[1]["state"].continue_session_id == "ses_orca"
@@ -944,7 +945,7 @@ def test_a_throttled_route_hands_its_session_to_the_next_group(store, worktree, 
     rotate = next(e for e in store.events(job_id) if e["type"] == "THROTTLE_ROTATE")
     assert rotate["payload"]["classification"] == "capacity_limited"
     assert rotate["payload"]["session_id"] == "ses_orca"
-    assert rotate["payload"]["next_native_id"] == nemotron["native_id"]
+    assert rotate["payload"]["next_native_id"] == orca_glm["native_id"]
     assert "THROTTLE_COOLDOWN" not in event_types(store, job_id)
     assert THROTTLE_COOLDOWN_S > 0
 
@@ -1907,3 +1908,79 @@ def test_a_live_lease_answer_owner_holds_live_lease(store, worktree, harness, tm
     # An unparseable expiry counts as expired, never immortal.
     store.execute("UPDATE leases SET expires_at='not-a-date'")
     assert not leases.owner_holds_live_lease("job_live")
+
+
+def test_dispatch_routes_persists_route_health_and_skips_cooled_route_across_jobs(
+    store, worktree, harness, tmp_path, monkeypatch
+):
+    """The production dispatch loop persists route outcomes and consults them
+    across jobs: a route cooled by job 1 is skipped in job 2 from persisted
+    route_health, and the healthy sibling finishes the work instead."""
+    from tests.curator_fakes import route_row, seed_catalog
+
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    launcher = scripted_launcher(behaviors)
+    supervisor = make_supervisor(store, harness, launcher, clock)
+
+    route_a = route_row("opencode/model-a-free")
+    route_b = route_row("opencode/model-b-free")
+    seed_catalog(store, [route_a, route_b])
+
+    # Job 1: model-a is throttled (capacity_limited), model-b finishes.
+    job1 = create_job(supervisor, worktree, write_brief(tmp_path))
+    behaviors.append(throttled_worker(harness, worktree, "ses_a",
+                                      "Free model capacity is limited right now. Retry shortly"))
+    behaviors.append(finishing_worker(worktree, job_dir(tmp_path, job1)))
+    plan = SimpleNamespace(ranked=[SimpleNamespace(route=r) for r in (route_a, route_b)])
+    result1 = supervisor.run(job1, plan)
+
+    assert result1["status"] == "awaiting_review"
+    assert result1["native_id"] == route_b["native_id"]
+    # The dispatch loop persisted both outcomes: model-a's failure carries a
+    # cooldown, model-b's success is recorded with no cooldown of its own.
+    health_a = store.fetchone("SELECT * FROM route_health WHERE route_id=?", (str(route_a["id"]),))
+    assert health_a is not None
+    assert health_a["failure_count"] == 1
+    assert health_a["last_failure_class"] == "capacity_limited"
+    assert health_a["cooldown_until"] is not None
+    health_b = store.fetchone("SELECT * FROM route_health WHERE route_id=?", (str(route_b["id"]),))
+    assert health_b is not None
+    assert health_b["success_count"] == 1
+    assert health_b["cooldown_until"] is None
+
+    # Job 2 on the same store, clock still inside the cooldown window:
+    # model-a is skipped from persisted health; model-b finishes again.
+    job2 = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    def finishing_job2(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        def on_poll(polls: int) -> int | None:
+            if polls < 2:
+                return None
+            sha = commit_file(worktree, "fix2.py", "print('fixed twice')\n",
+                              "Curator: supervised fix (second job)")
+            write_worker_report(job_dir(tmp_path, job2), commit_sha=sha)
+            return 0
+
+        return ScriptedHandle(on_poll)
+
+    behaviors.append(finishing_job2)
+    calls_before = len(launcher.calls)
+    result2 = supervisor.run(job2, plan)
+
+    assert result2["status"] == "awaiting_review"
+    assert result2["native_id"] == route_b["native_id"]
+    # Only model-b launched in job 2: model-a was skipped from persisted health.
+    job2_calls = launcher.calls[calls_before:]
+    assert [c["entry"].native_id for c in job2_calls] == [route_b["native_id"]]
+    skipped = [e for e in store.events(job2) if e["type"] == "ROUTE_SKIPPED_COOLDOWN"]
+    assert len(skipped) == 1
+    assert skipped[0]["payload"]["native_id"] == route_a["native_id"]
+    # Job 2 did not retry model-a: its health is untouched.
+    health_a2 = store.fetchone("SELECT * FROM route_health WHERE route_id=?", (str(route_a["id"]),))
+    assert health_a2["failure_count"] == 1
+    # Model-b's second success is recorded; it never carries a cooldown.
+    health_b2 = store.fetchone("SELECT * FROM route_health WHERE route_id=?", (str(route_b["id"]),))
+    assert health_b2["success_count"] == 2
+    assert health_b2["cooldown_until"] is None

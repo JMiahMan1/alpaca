@@ -12,7 +12,7 @@ from curator.store import Store
 
 def test_migrations_apply_in_order_and_record_version(tmp_path):
     store = Store(tmp_path / "curator.db")
-    assert store.schema_version == 7
+    assert store.schema_version == 8
     tables = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='table'")}
     for required in (
         "providers",
@@ -33,6 +33,7 @@ def test_migrations_apply_in_order_and_record_version(tmp_path):
         "approvals",
         "leases",
         "sweep_log",
+        "route_health",
     ):
         assert required in tables
     store.close()
@@ -46,7 +47,7 @@ def test_migrations_are_idempotent_on_reopen(tmp_path):
     )
     first.close()
     second = Store(path)
-    assert second.schema_version == 7
+    assert second.schema_version == 8
     # Migration 007: the harness column, defaulted for every pre-existing row.
     assert second.job("job_1")["worktree"] == "/w"
     assert second.job("job_1")["harness"] == "opencode"
@@ -137,4 +138,224 @@ def test_money_and_time_helpers_are_utc_iso(tmp_path):
     assert "+00:00" in stamp
     epoch = store_mod.iso_to_epoch(stamp)
     assert epoch is not None and abs(epoch - time.time()) < 5
+    store.close()
+
+
+def test_route_health_record_failure_and_success_real_store(tmp_path):
+    """Integration test for route_health write helpers with real Store/migrations.
+
+    Verifies that record_route_failure and record_route_success work correctly
+    without the fatal SQL bug (routes table has no account_id column).
+    """
+    from curator.store import (
+        get_cooling_routes,
+        is_route_cooling,
+        record_route_failure,
+        record_route_success,
+    )
+
+    store = Store(tmp_path / "curator.db")
+
+    # Seed minimal provider/model/route
+    now = time.time()
+    stamp = store_mod.epoch_to_iso(now)
+    store.execute(
+        "INSERT INTO providers (id, adapter, account_group, privacy_class, config_version, created_at)"
+        " VALUES ('test_provider', 'test', 'account:test', 'hosted', 1, ?)",
+        (stamp,),
+    )
+    store.execute(
+        "INSERT INTO models (id, family, snapshot, created_at) VALUES ('test_model', 'test-family', '', ?)",
+        (stamp,),
+    )
+    route_id = "test_route_1"
+    store.execute(
+        "INSERT INTO routes (id, provider_id, model_id, native_id, display_name, access_type, free,"
+        " quota_group, concurrency_group, privacy_class, context_tokens, context_provenance,"
+        " tool_support, vision, enabled, deny_reason, tombstoned, first_seen_at, last_seen_at)"
+        " VALUES (?, 'test_provider', 'test_model', 'test/test-model', 'Test Model', 'api', 1,"
+        " 'quota:test', 'account:test', 'hosted', 32768, 'reported', 1, 0, 1, NULL, 0, ?, ?)",
+        (route_id, stamp, stamp),
+    )
+
+    # Record a failure - should not raise OperationalError about missing account_id column
+    record_route_failure(
+        store,
+        route_id=route_id,
+        model_id="test_model",
+        provider_id="test_provider",
+        account_id=None,  # routes table has no account_id
+        error_class="rate_limited",
+        now_epoch=now,
+    )
+
+    # Verify failure was recorded with cooldown
+    health = store.fetchone("SELECT * FROM route_health WHERE route_id=?", (route_id,))
+    assert health is not None
+    assert health["failure_count"] == 1
+    assert health["last_failure_class"] == "rate_limited"
+    assert health["cooldown_until"] is not None
+    assert is_route_cooling(store, route_id, now_epoch=now)
+
+    # Record a success - should clear cooldown
+    record_route_success(
+        store,
+        route_id=route_id,
+        model_id="test_model",
+        provider_id="test_provider",
+        account_id=None,
+        latency_ms=1000,
+        tokens=500,
+        now_epoch=now + 10,
+    )
+
+    # Verify success was recorded and cooldown cleared
+    health = store.fetchone("SELECT * FROM route_health WHERE route_id=?", (route_id,))
+    assert health["success_count"] == 1
+    assert health["last_success_at"] is not None
+    assert health["total_latency_ms"] == 1000
+    assert health["total_tokens"] == 500
+    assert health["avg_tps"] == 500.0  # 500 tokens / 1 second
+    assert health["cooldown_until"] is None  # Cleared on success
+    assert not is_route_cooling(store, route_id, now_epoch=now + 10)
+
+    # Test get_cooling_routes
+    cooling = get_cooling_routes(store, now_epoch=now + 10)
+    assert route_id not in cooling
+
+    # Record another failure with different error class that doesn't trigger cooldown
+    record_route_failure(
+        store,
+        route_id=route_id,
+        model_id="test_model",
+        provider_id="test_provider",
+        account_id=None,
+        error_class="caller_error",  # Not in ROUTE_COOLDOWN_STATES
+        now_epoch=now + 20,
+    )
+
+    health = store.fetchone("SELECT * FROM route_health WHERE route_id=?", (route_id,))
+    assert health["failure_count"] == 2
+    assert health["last_failure_class"] == "caller_error"
+    assert health["cooldown_until"] is None  # No cooldown for caller_error
+
+    store.close()
+
+
+def test_route_health_cooldown_persists_across_store_instances(tmp_path):
+    """Verify cooldown state persists across Store instances (simulates restart)."""
+    from curator.store import (
+        is_route_cooling,
+        record_route_failure,
+    )
+
+    path = tmp_path / "curator.db"
+    now = time.time()
+
+    # First store instance - record failure
+    store1 = Store(path)
+    stamp = store_mod.epoch_to_iso(now)
+    store1.execute(
+        "INSERT INTO providers (id, adapter, account_group, privacy_class, config_version, created_at)"
+        " VALUES ('test_provider', 'test', 'account:test', 'hosted', 1, ?)",
+        (stamp,),
+    )
+    store1.execute(
+        "INSERT INTO models (id, family, snapshot, created_at) VALUES ('test_model', 'test-family', '', ?)",
+        (stamp,),
+    )
+    route_id = "test_route_2"
+    store1.execute(
+        "INSERT INTO routes (id, provider_id, model_id, native_id, display_name, access_type, free,"
+        " quota_group, concurrency_group, privacy_class, context_tokens, context_provenance,"
+        " tool_support, vision, enabled, deny_reason, tombstoned, first_seen_at, last_seen_at)"
+        " VALUES (?, 'test_provider', 'test_model', 'test/test-model-2', 'Test Model 2', 'api', 1,"
+        " 'quota:test', 'account:test', 'hosted', 32768, 'reported', 1, 0, 1, NULL, 0, ?, ?)",
+        (route_id, stamp, stamp),
+    )
+
+    record_route_failure(
+        store1,
+        route_id=route_id,
+        model_id="test_model",
+        provider_id="test_provider",
+        account_id=None,
+        error_class="quota_exhausted",
+        now_epoch=now,
+    )
+    store1.close()
+
+    # Second store instance (simulates restart) - verify cooldown persists
+    store2 = Store(path)
+    assert is_route_cooling(store2, route_id, now_epoch=now + 10)
+    assert is_route_cooling(store2, route_id, now_epoch=now + 50)
+    # Cooldown should expire after ROUTE_COOLDOWN_S (120s)
+    assert not is_route_cooling(store2, route_id, now_epoch=now + 200)
+    store2.close()
+
+
+def test_route_health_non_cooldown_failure_preserves_active_cooldown(tmp_path):
+    """A failure that does not trigger a cooldown must not erase an active one."""
+    from curator.store import (
+        epoch_to_iso,
+        is_route_cooling,
+        record_route_failure,
+    )
+
+    store = Store(tmp_path / "curator.db")
+    stamp = store_mod.epoch_to_iso(time.time())
+    store.execute(
+        "INSERT INTO providers (id, adapter, account_group, privacy_class, config_version, created_at)"
+        " VALUES ('test_provider', 'test', 'account:test', 'hosted', 1, ?)",
+        (stamp,),
+    )
+    store.execute(
+        "INSERT INTO models (id, family, snapshot, created_at) VALUES ('test_model', 'test-family', '', ?)",
+        (stamp,),
+    )
+    route_id = "test_route_preserve"
+    store.execute(
+        "INSERT INTO routes (id, provider_id, model_id, native_id, display_name, access_type, free,"
+        " quota_group, concurrency_group, privacy_class, context_tokens, context_provenance,"
+        " tool_support, vision, enabled, deny_reason, tombstoned, first_seen_at, last_seen_at)"
+        " VALUES (?, 'test_provider', 'test_model', 'test/test-model-3', 'Test Model 3', 'api', 1,"
+        " 'quota:test', 'account:test', 'hosted', 32768, 'reported', 1, 0, 1, NULL, 0, ?, ?)",
+        (route_id, stamp, stamp),
+    )
+
+    now = 1_700_000_000.0
+    # A rate_limited failure starts a cooldown.
+    record_route_failure(
+        store,
+        route_id=route_id,
+        model_id="test_model",
+        provider_id="test_provider",
+        account_id=None,
+        error_class="rate_limited",
+        now_epoch=now,
+    )
+    health = store.fetchone("SELECT * FROM route_health WHERE route_id=?", (route_id,))
+    cooldown_until = health["cooldown_until"]
+    assert cooldown_until is not None
+    assert cooldown_until == epoch_to_iso(now + 120)
+
+    # A caller_error failure (not a cooldown class) lands in between but must
+    # not clear the cooldown that the rate_limited failure started.
+    record_route_failure(
+        store,
+        route_id=route_id,
+        model_id="test_model",
+        provider_id="test_provider",
+        account_id=None,
+        error_class="caller_error",
+        now_epoch=now + 10,
+    )
+    health = store.fetchone("SELECT * FROM route_health WHERE route_id=?", (route_id,))
+    assert health["failure_count"] == 2
+    assert health["last_failure_class"] == "caller_error"
+    assert health["cooldown_until"] == cooldown_until
+    assert is_route_cooling(store, route_id, now_epoch=now + 50)
+
+    # The cooldown still expires on schedule.
+    assert not is_route_cooling(store, route_id, now_epoch=now + 200)
     store.close()

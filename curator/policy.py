@@ -20,9 +20,11 @@ from .provider_status import provider_vision_caveat
 from .scoring import (
     KINDS,
     SCORING_VERSION,
+    STRENGTH_ORDER,
     Candidate,
     Score,
     catalog_family_index,
+    family_of_route,
     job_track_record,
     rank_candidates,
     seed_observations,
@@ -58,7 +60,150 @@ EXCLUSION_REASONS = (
     "over_budget",
     "paid_not_approved",
     "unknown_health",
+    "below_capability_floor",
 )
+
+# Families considered weak/small models that should not be used for substantive
+# backend/coding work unless explicitly allowed via small_fix or opt-in.
+# Use exact family names to avoid false positives (e.g. "mini" matching "gemini").
+WEAK_MODEL_FAMILIES = frozenset({
+    "north-mini", "qwen3-0.5b", "qwen3-1.7b", "qwen3-4b", "qwen3-7b",
+    "qwen3.5-9b", "smollm", "phi-3", "phi-3.5", "gemma-2-2b", "gemma-2-9b",
+    "llama-3.2-1b", "llama-3.2-3b", "qwen2.5-0.5b", "qwen2.5-1.5b",
+    "qwen2.5-3b", "qwen2.5-7b", "stablelm", "tinyllama", "stable-code",
+    "codegemma-2b", "codegemma-7b", "starcoder2-3b", "starcoder2-7b",
+    "deepseek-coder-1.3b", "deepseek-coder-6.7b", "deepseek-coder-v2-lite",
+    "allam", "allam-2-7b", "allam-7b",
+})
+
+# Kinds that require capable models (not weak/small models).
+CAPABILITY_FLOOR_KINDS = frozenset({
+    "backend_agentic", "reasoning_planning", "long_context", "tests_ci",
+})
+
+
+# Models declaring fewer than this many billions of parameters are weak for
+# substantive work. The weak family list tops out at 9b; strong local models
+# such as the 35B Qwen4 stay above this line.
+WEAK_MAX_PARAMS_B = 10.0
+
+# Standalone parameter-size tokens such as "7b", "0.5b", or "35b". The
+# lookarounds keep the match inside one token: "a3b" in "qwen4-35b-a3b" is
+# skipped (a letter precedes the digits) and "llama-3-70b" reads as 70, not
+# the 3.7 the old hyphen-spanning regex produced.
+_PARAM_SIZE_RE = re.compile(r"(?<![a-z0-9])(\d+(?:\.\d+)?)b(?![a-z0-9])", re.IGNORECASE)
+
+
+def declared_params_b(name: str) -> float | None:
+    """Extract a declared parameter count (in billions) from a model name.
+
+    Returns the last standalone "Nb" token found (totals are usually written
+    last), or None when the name declares no parameter size.
+    """
+    matches = _PARAM_SIZE_RE.findall(name)
+    if not matches:
+        return None
+    try:
+        return float(matches[-1])
+    except ValueError:
+        return None
+
+
+def _is_weak_family_name(name: str) -> bool:
+    """True when name is, or is prefixed by, a known weak family.
+
+    Exact-or-prefix matching avoids substring false positives such as "mini"
+    inside "gemini", while still catching variants like "qwen3-4b-instruct".
+    """
+    for weak in WEAK_MODEL_FAMILIES:
+        if name == weak or name.startswith(weak + "-") or name.startswith(weak + "."):
+            return True
+    return False
+
+
+def is_weak_model(route: dict[str, Any]) -> bool:
+    """Check if a route uses a weak/small model.
+
+    A model is weak when its family (or the last segment of its native id)
+    is a known weak family, or when it declares fewer than
+    WEAK_MAX_PARAMS_B parameters in its name. This catches tiny models such
+    as "groq/allam-2-7b" even when the family key is missing or generic.
+    """
+    family = family_of_route(route).lower()
+    if _is_weak_family_name(family):
+        return True
+    native = str(route.get("native_id") or "").lower()
+    if _is_weak_family_name(native.rsplit("/", 1)[-1]):
+        return True
+    params_b = declared_params_b(native)
+    return params_b is not None and params_b < WEAK_MAX_PARAMS_B
+
+
+def is_local_route(route: dict[str, Any]) -> bool:
+    """Check if a route is a local model."""
+    return str(route.get("privacy_class") or "") == "local"
+
+
+def meets_capability_floor(
+    route: dict[str, Any],
+    scores: dict[str, Score],
+    kind: str,
+    *,
+    small_fix: bool = False,
+    privacy: str = "dev",
+) -> bool:
+    """Determine if a route meets the capability floor for a given kind.
+
+    A model is capable if it has:
+    - An established score >= 50, OR
+    - A provisional score >= 60, OR
+    - Is in the known strength order for this kind (strong family), OR
+    - Is not a known weak model, has tool support, and either
+      sufficient context (>= 32k) or a declared parameter count >= 10B.
+
+    Known weak families are matched exactly or by family prefix (never as
+    substrings) to avoid false positives like "mini" matching "gemini".
+    Routes with an unknown context window (for example unprobed local routes)
+    fall back to the declared parameter size as the capability signal.
+    """
+    if small_fix:
+        return True
+
+    model_id = str(route.get("model_id") or "")
+    score = scores.get(model_id)
+
+    # Check scored capability
+    if score is not None:
+        if score.status == "established" and score.score >= 50.0:
+            return True
+        if score.status == "provisional" and score.score >= 60.0:
+            return True
+
+    # Check if family is in known strength order for this kind (known strong family)
+    family = family_of_route(route).lower()
+    native = str(route.get("native_id") or "").lower()
+    strength_order = STRENGTH_ORDER.get(kind, ())
+    for pattern in strength_order:
+        if pattern in family or pattern in native:
+            return True
+
+    # Reject known weak/small models (exact family match or declared size).
+    if is_weak_model(route):
+        return False
+
+    # Substantive work requires tool support.
+    if not route.get("tool_support", 1):
+        return False
+
+    # Context window: when known, require at least 32k.
+    context = route.get("context_tokens")
+    if context is not None:
+        return int(context) >= 32768
+
+    # Context unknown: fall back to the declared parameter size.
+    params_b = declared_params_b(native)
+    return params_b is not None and params_b >= WEAK_MAX_PARAMS_B
+
 
 PAID_DISPOSITIONS = (
     "not_requested",
@@ -512,6 +657,87 @@ def select(
         raise ValueError(f"unknown privacy: {constraints.privacy}")
 
     eligible, excluded = eligible_free_routes(routes, probe_states, constraints, purpose=purpose)
+
+    # Capability floor: for substantive kinds, exclude weak/small/local models
+    # unless small_fix is set. An explicitly requested model is allowed for the
+    # initial attempt, but fallback routes must still satisfy the floor.
+    # Local routes for private privacy must also meet the capability floor
+    # for substantive kinds (no silent bypass for weak local models).
+    kind_for_floor = constraints.kind if constraints.kind != "auto" else "backend_agentic"
+    if kind_for_floor in CAPABILITY_FLOOR_KINDS and not constraints.small_fix:
+        floor_eligible: list[dict[str, Any]] = []
+        requested = constraints.requested_native_id
+        for route in eligible:
+            native_id = str(route.get("native_id") or "")
+            is_requested = bool(requested and native_id == requested)
+            is_local = is_local_route(route)
+            if is_requested:
+                # Allow the explicitly requested model for the first attempt
+                floor_eligible.append(route)
+            elif is_local:
+                # Local routes must meet capability floor for substantive kinds,
+                # even with privacy=private. Only small_fix bypasses the floor.
+                if meets_capability_floor(route, scores, kind_for_floor, small_fix=constraints.small_fix, privacy=constraints.privacy):
+                    floor_eligible.append(route)
+                else:
+                    excluded.append(Excluded(
+                        str(route.get("id") or ""),
+                        str(route.get("native_id") or ""),
+                        str(route.get("provider_id") or route.get("provider") or ""),
+                        "below_capability_floor",
+                        f"{kind_for_floor} requires a capable model; local models need small_fix or explicit opt-in",
+                    ))
+            elif not meets_capability_floor(route, scores, kind_for_floor, small_fix=constraints.small_fix, privacy=constraints.privacy):
+                excluded.append(Excluded(
+                    str(route.get("id") or ""),
+                    str(route.get("native_id") or ""),
+                    str(route.get("provider_id") or route.get("provider") or ""),
+                    "below_capability_floor",
+                    f"{kind_for_floor} requires a capable model; weak/small/local models need small_fix or explicit opt-in",
+                ))
+            else:
+                floor_eligible.append(route)
+        eligible = floor_eligible
+
+    # If no eligible routes remain after capability floor, fail early with clear reason.
+    if not eligible:
+        reasons = [f"no eligible route meets capability floor for {kind_for_floor}"]
+        selection_id = new_id("sel")
+        store.execute(
+            "INSERT INTO selections (id, request_metadata_json, policy_version, scoring_version, ranked_json,"
+            " excluded_json, free_certificate_id, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (
+                selection_id,
+                json.dumps(
+                    {
+                        "kind": constraints.kind,
+                        "small_fix": constraints.small_fix,
+                        "privacy": constraints.privacy,
+                        "min_context": constraints.min_context,
+                        "needs_vision": constraints.needs_vision,
+                        "free_only": constraints.free_only,
+                        "owner_scope": constraints.owner_scope,
+                    },
+                    sort_keys=True,
+                ),
+                POLICY_VERSION,
+                SCORING_VERSION,
+                json.dumps([], sort_keys=True),
+                json.dumps([item.as_dict() for item in excluded], sort_keys=True),
+                None,
+                utc_now_iso(),
+            ),
+        )
+        return Selection(
+            selection_id=selection_id,
+            ranked=[],
+            excluded=excluded,
+            free_certificate=None,
+            paid_disposition="not_requested",
+            reasons=reasons,
+            constraints=constraints,
+        )
+
     ranked = rank_candidates(
         eligible,
         scores,

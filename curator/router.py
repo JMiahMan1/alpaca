@@ -36,6 +36,27 @@ THROTTLE_STATES = frozenset({"rate_limited", "capacity_limited", "quota_exhauste
 GROUP_SPENT_STATES = frozenset({"quota_exhausted"})
 THROTTLE_COOLDOWN_S = 60.0
 
+# States that apply narrowest-scope throttling after a fallthrough: the
+# provider throttle states plus account-level credit/auth failures, which are
+# scoped to the whole provider (the narrowest proven scope for those classes).
+THROTTLE_SCOPE_STATES = THROTTLE_STATES | frozenset({"credit_error", "auth_error"})
+
+# Classify failure types for route health tracking and cooldown.
+# These are terminal states that should trigger cooldown before retrying.
+ROUTE_COOLDOWN_STATES = frozenset({
+    "rate_limited", "capacity_limited", "quota_exhausted",
+    "unavailable", "paid_only", "transport_error_exhausted",
+    "credit_error", "auth_error",
+})
+# Maximum total route changes (fallthroughs) per job.
+MAX_ROUTE_CHANGES_PER_JOB = 10
+# Maximum total attempts per job (across all routes).
+MAX_ATTEMPTS_PER_JOB = 20
+# Time budget per job in seconds before giving up.
+JOB_TIME_BUDGET_S = 900.0
+# Per-route cooldown seconds after a failure in ROUTE_COOLDOWN_STATES.
+ROUTE_COOLDOWN_S = 120.0
+
 
 class Directive(Enum):
     DONE = "done"
@@ -91,6 +112,10 @@ class PlanEntry:
     attempt_numbers: int = 0
     loop_steers: int = 0
     nudges: int = 0
+    # Route health tracking for cooldown and failure classification.
+    cooldown_until: float = 0.0
+    failure_count: int = 0
+    last_failure_class: str = ""
 
     @property
     def route_id(self) -> str:
@@ -103,6 +128,17 @@ class PlanEntry:
     @property
     def concurrency_group(self) -> str:
         return str(self.route.get("concurrency_group") or f"account:{self.provider}")
+
+    def is_cooling(self, now: float) -> bool:
+        """Check if this route is in cooldown."""
+        return self.cooldown_until > now
+
+    def record_failure(self, error_class: str, now: float) -> None:
+        """Record a failure and set cooldown."""
+        self.failure_count += 1
+        self.last_failure_class = error_class
+        if error_class in ROUTE_COOLDOWN_STATES:
+            self.cooldown_until = now + ROUTE_COOLDOWN_S
 
 
 @dataclass
@@ -133,19 +169,44 @@ def rotate_after_throttle(
 ) -> tuple[list[PlanEntry], list[PlanEntry]]:
     """Reorder the rest of a plan after a provider throttle.
 
-    Routes in the throttled account group share its limit, so trying them next
-    only repeats the throttle. They move behind every other group in strength
-    order; when the group's quota is spent they are dropped for this request.
+    Failure scoping (narrowest proven scope):
+    - rate_limited, capacity_limited: only the specific route/model is cooled
+    - quota_exhausted: the quota_group is cooled (may be narrower than account)
+    - credit_error, auth_error: the account/provider is cooled
     Returns ``(new_remaining, skipped)``.
     """
-    group = throttled.concurrency_group
-    same = [entry for entry in remaining if entry.concurrency_group == group]
-    other = [entry for entry in remaining if entry.concurrency_group != group]
-    if error_class in GROUP_SPENT_STATES:
+    # Determine the scope of the throttle based on error class
+    if error_class in {"rate_limited", "capacity_limited"}:
+        # Narrowest scope: only the specific route/model
+        same = [entry for entry in remaining if entry.route_id == throttled.route_id]
+        other = [entry for entry in remaining if entry.route_id != throttled.route_id]
+        return other + same, []
+    elif error_class in {"quota_exhausted"}:
+        # Quota group scope: routes sharing the same quota_group
+        quota_group = throttled.route.get("quota_group") or throttled.concurrency_group
+        same = [entry for entry in remaining if (entry.route.get("quota_group") or entry.concurrency_group) == quota_group]
+        other = [entry for entry in remaining if (entry.route.get("quota_group") or entry.concurrency_group) != quota_group]
         for entry in same:
             entry.status = "skipped_group_spent"
         return other, same
-    return other + same, []
+    elif error_class in {"credit_error", "auth_error"}:
+        # Account/provider scope: all routes from the same provider/account
+        provider = throttled.provider
+        same = [entry for entry in remaining if entry.provider == provider]
+        other = [entry for entry in remaining if entry.provider != provider]
+        for entry in same:
+            entry.status = "skipped_account_wide"
+        return other, same
+    else:
+        # Default to concurrency group (account) for backward compatibility
+        group = throttled.concurrency_group
+        same = [entry for entry in remaining if entry.concurrency_group == group]
+        other = [entry for entry in remaining if entry.concurrency_group != group]
+        if error_class in GROUP_SPENT_STATES:
+            for entry in same:
+                entry.status = "skipped_group_spent"
+            return other, same
+        return other + same, []
 
 
 class Router:
@@ -160,6 +221,10 @@ class Router:
         backoff_s: float = TRANSPORT_BACKOFF_S,
         interrupt: Callable[[PlanEntry], None] | None = None,
         leases: LeaseManager | None = None,
+        store: Any | None = None,
+        max_attempts_per_job: int = MAX_ATTEMPTS_PER_JOB,
+        max_route_changes_per_job: int = MAX_ROUTE_CHANGES_PER_JOB,
+        job_time_budget_s: float = JOB_TIME_BUDGET_S,
     ) -> None:
         self.clock = clock
         self.sleep = sleep
@@ -167,6 +232,10 @@ class Router:
         self.backoff_s = backoff_s
         self.interrupt = interrupt
         self.leases = leases
+        self.store = store
+        self.max_attempts_per_job = max_attempts_per_job
+        self.max_route_changes_per_job = max_route_changes_per_job
+        self.job_time_budget_s = job_time_budget_s
 
     # ------------------------------------------------------------------ plan
     def build_plan(
@@ -238,14 +307,87 @@ class Router:
         Transport failures retry the same route with a bounded backoff, quota
         and capacity failures fall through with evidence, and a caller error
         stops the job for correction.
+
+        Route failures are classified and cooled down; weak routes are skipped
+        for substantive jobs; total attempts and route changes are capped.
         """
         remaining = self.build_plan(selection, leases, owner_id)
         attempts = 0
         fallthroughs: list[dict[str, Any]] = []
         throttled_groups: set[str] = set()
+        route_changes = 0
+        job_start = self.clock()
         while remaining:
+            # Check job time budget.
+            if self.clock() - job_start > self.job_time_budget_s:
+                if on_event:
+                    on_event("JOB_TIME_BUDGET_EXCEEDED", {"job_id": owner_id, "budget_s": self.job_time_budget_s})
+                return JobResult(
+                    status="failed",
+                    attempts=attempts,
+                    fallthroughs=fallthroughs,
+                    reason=f"job time budget exceeded ({self.job_time_budget_s:.0f}s)",
+                )
+            # Check total attempts cap.
+            if attempts >= self.max_attempts_per_job:
+                if on_event:
+                    on_event("MAX_ATTEMPTS_EXCEEDED", {"job_id": owner_id, "max_attempts": self.max_attempts_per_job})
+                return JobResult(
+                    status="failed",
+                    attempts=attempts,
+                    fallthroughs=fallthroughs,
+                    reason=f"max attempts per job exceeded ({self.max_attempts_per_job})",
+                )
+            # Check route changes cap.
+            if route_changes >= self.max_route_changes_per_job:
+                if on_event:
+                    on_event("MAX_ROUTE_CHANGES_EXCEEDED", {"job_id": owner_id, "max_changes": self.max_route_changes_per_job})
+                return JobResult(
+                    status="failed",
+                    attempts=attempts,
+                    fallthroughs=fallthroughs,
+                    reason=f"max route changes per job exceeded ({self.max_route_changes_per_job})",
+                )
+
             entry = remaining.pop(0)
-            if entry.concurrency_group in throttled_groups:
+
+            # Skip routes that are cooling down (check both in-memory and persisted).
+            now = self.clock()
+            if entry.is_cooling(now):
+                if on_event:
+                    on_event(
+                        "ROUTE_SKIPPED_COOLDOWN",
+                        {"route_id": entry.route_id, "native_id": entry.native_id,
+                         "cooldown_remaining_s": round(entry.cooldown_until - now, 1)},
+                    )
+                continue
+            # Check persisted route health cooldown
+            if self.store is not None:
+                from curator.store import is_route_cooling
+                if is_route_cooling(self.store, entry.route_id, now):
+                    health = self.store.fetchone(
+                        "SELECT cooldown_until FROM route_health WHERE route_id=?",
+                        (entry.route_id,)
+                    )
+                    cooldown_remaining = 0.0
+                    if health and health["cooldown_until"]:
+                        from curator.store import iso_to_epoch
+                        cooldown_epoch = iso_to_epoch(health["cooldown_until"])
+                        if cooldown_epoch:
+                            cooldown_remaining = max(0.0, cooldown_epoch - now)
+                    if on_event:
+                        on_event(
+                            "ROUTE_SKIPPED_COOLDOWN",
+                            {"route_id": entry.route_id, "native_id": entry.native_id,
+                             "cooldown_remaining_s": round(cooldown_remaining, 1)},
+                        )
+                    continue
+
+            # Check if this entry's route, quota group, or provider is throttled
+            entry_quota_group = entry.route.get("quota_group") or entry.concurrency_group
+            if (entry.route_id in throttled_groups or
+                entry_quota_group in throttled_groups or
+                entry.provider in throttled_groups):
                 self.sleep(THROTTLE_COOLDOWN_S)
             if not self.acquire(entry, leases, owner_id):
                 if on_event:
@@ -263,6 +405,26 @@ class Router:
                     directive = self.directive(outcome, entry)
                     if directive is Directive.DONE:
                         entry.status = "done"
+                        # Persist success to database for cross-job health tracking
+                        if self.store is not None:
+                            from curator.store import record_route_success
+                            route = entry.route
+                            model_id = str(route.get("model_id") or "")
+                            provider_id = str(route.get("provider_id") or route.get("provider") or "")
+                            account_id = route.get("account_id")
+                            # Extract latency and tokens from evidence if available
+                            latency_ms = outcome.terminal.evidence.get("latency_ms")
+                            tokens = outcome.terminal.evidence.get("tokens")
+                            record_route_success(
+                                self.store,
+                                entry.route_id,
+                                model_id,
+                                provider_id,
+                                account_id,
+                                latency_ms,
+                                tokens,
+                                self.clock(),
+                            )
                         if on_event:
                             on_event(
                                 "ROUTE_DONE",
@@ -299,32 +461,85 @@ class Router:
                                          reason=outcome.terminal.detail or "caller error")
                     # FALLTHROUGH: record terminal evidence for this request.
                     entry.status = "fallthrough"
+                    classification = self.evidence_class(outcome)
                     fallthroughs.append(
                         {
                             "route_id": entry.route_id,
                             "native_id": entry.native_id,
                             "provider": entry.provider,
-                            "classification": self.evidence_class(outcome),
+                            "classification": classification,
                             "detail": outcome.terminal.detail,
                             "evidence_at": utc_now_iso(),
                             "exit_code": outcome.exit_code,
                         }
                     )
+                    # Record failure for cooldown tracking.
+                    entry.record_failure(classification, self.clock())
+                    # Persist failure to database for cross-job cooldown tracking
+                    if self.store is not None:
+                        from curator.store import record_route_failure
+                        route = entry.route
+                        model_id = str(route.get("model_id") or "")
+                        provider_id = str(route.get("provider_id") or route.get("provider") or "")
+                        account_id = route.get("account_id")
+                        record_route_failure(
+                            self.store,
+                            entry.route_id,
+                            model_id,
+                            provider_id,
+                            account_id,
+                            classification,
+                            self.clock(),
+                        )
+                    route_changes += 1
+                    if route_changes >= self.max_route_changes_per_job:
+                        if on_event:
+                            on_event("MAX_ROUTE_CHANGES_EXCEEDED", {"job_id": owner_id, "max_changes": self.max_route_changes_per_job})
+                        return JobResult(
+                            status="failed",
+                            attempts=attempts,
+                            fallthroughs=fallthroughs,
+                            reason=f"max route changes per job exceeded ({self.max_route_changes_per_job})",
+                        )
+
                     if on_event:
                         on_event(
                             "ROUTE_FALLTHROUGH",
                             {
                                 "route_id": entry.route_id,
                                 "native_id": entry.native_id,
-                                "classification": fallthroughs[-1]["classification"],
+                                "classification": classification,
                             },
                         )
-                    classification = fallthroughs[-1]["classification"]
-                    if classification in THROTTLE_STATES:
-                        throttled_groups.add(entry.concurrency_group)
+                    if classification in THROTTLE_SCOPE_STATES:
+                        # Apply throttle at the narrowest proven scope
+                        if classification in {"rate_limited", "capacity_limited"}:
+                            # Route/model level: only this specific route is cooled
+                            # No need to add to throttled_groups; cooldown handles it
+                            pass
+                        elif classification == "quota_exhausted":
+                            # Quota group level
+                            quota_group = entry.route.get("quota_group") or entry.concurrency_group
+                            throttled_groups.add(quota_group)
+                        elif classification in {"credit_error", "auth_error"}:
+                            # Account/provider level
+                            throttled_groups.add(entry.provider)
+                        else:
+                            # Default to concurrency group for backward compatibility
+                            throttled_groups.add(entry.concurrency_group)
                         remaining, skipped = rotate_after_throttle(remaining, entry, classification)
                         for item in skipped:
-                            fallthroughs.append(group_spent_evidence(item, entry))
+                            fallthroughs.append(group_spent_evidence(item, entry, classification))
+                            route_changes += 1
+                            if route_changes >= self.max_route_changes_per_job:
+                                if on_event:
+                                    on_event("MAX_ROUTE_CHANGES_EXCEEDED", {"job_id": owner_id, "max_changes": self.max_route_changes_per_job})
+                                return JobResult(
+                                    status="failed",
+                                    attempts=attempts,
+                                    fallthroughs=fallthroughs,
+                                    reason=f"max route changes per job exceeded ({self.max_route_changes_per_job})",
+                                )
                     break
             finally:
                 self.release(entry)
@@ -351,14 +566,27 @@ class Router:
         entry.lease = None
 
 
-def group_spent_evidence(entry: PlanEntry, spent_by: PlanEntry) -> dict[str, Any]:
-    """Terminal evidence for a route skipped because its group's quota is spent."""
+def group_spent_evidence(
+    entry: PlanEntry, spent_by: PlanEntry, classification: str | None = None
+) -> dict[str, Any]:
+    """Terminal evidence for a route skipped because its group is spent.
+
+    The classification is the one the spending route actually recorded: a
+    credit or auth failure is not relabeled as a spent quota. Falls back to
+    the spending entry's last failure class, and finally to ``quota_exhausted``
+    for a caller that carries neither.
+    """
+    resolved = classification or spent_by.last_failure_class or "quota_exhausted"
+    if resolved in GROUP_SPENT_STATES:
+        detail = f"account group {entry.concurrency_group} quota spent (seen on {spent_by.native_id})"
+    else:
+        detail = f"account group {entry.concurrency_group} skipped: {resolved} (seen on {spent_by.native_id})"
     return {
         "route_id": entry.route_id,
         "native_id": entry.native_id,
         "provider": entry.provider,
-        "classification": "quota_exhausted",
-        "detail": f"account group {entry.concurrency_group} quota spent (seen on {spent_by.native_id})",
+        "classification": resolved,
+        "detail": detail,
         "evidence_at": utc_now_iso(),
         "exit_code": None,
     }

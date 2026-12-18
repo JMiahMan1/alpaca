@@ -11,11 +11,12 @@ import pytest
 from curator.policy import Constraints, bootstrap_scores, select
 from curator.router import AttemptOutcome, Directive, Router, TerminalResult
 from curator.scheduler import LeaseManager
-from curator.store import Store
+from curator.store import Store, iso_to_epoch
 from tests.curator_fakes import (
     local_route_row,
     probe_states_for,
     route_row,
+    seed_catalog,
     seed_route,
 )
 
@@ -255,18 +256,19 @@ def test_a_capacity_throttle_rotates_to_another_group_before_the_same_group():
         calls.append(entry.native_id)
         if entry.native_id == ORCA_DS:
             return failed_outcome("capacity_limited", detail="Free model capacity is limited right now")
-        if entry.native_id == OR_NEM:
+        if entry.native_id == ORCA_GLM:
             return failed_outcome("rate_limited", detail="429")
         return ok_outcome()
 
     result = router.run_job(_plan(ORCA_DS, ORCA_GLM, OR_NEM), attempt)
     assert result.status == "done"
-    # GLM shares OrcaRouter's free capacity, so Nemotron (OpenRouter) goes first.
-    assert calls == [ORCA_DS, OR_NEM, ORCA_GLM]
-    # Coming back to the throttled group waits out a cooldown first.
-    from curator.router import THROTTLE_COOLDOWN_S
-
-    assert sleeps == [THROTTLE_COOLDOWN_S]
+    # capacity_limited only affects the specific route (ORCA_DS), so ORCA_GLM is tried next.
+    # rate_limited on ORCA_GLM only affects that route, so OR_NEM is tried next.
+    assert calls == [ORCA_DS, ORCA_GLM, OR_NEM]
+    # Route-level throttles (capacity_limited, rate_limited) don't cause sleeps;
+    # they just skip the cooled route and move to the next one.
+    # Group-level throttles (quota_exhausted, credit_error, auth_error) would sleep.
+    assert sleeps == []
 
 
 def test_rotate_after_throttle_defers_or_drops_the_throttled_group():
@@ -277,12 +279,691 @@ def test_rotate_after_throttle_defers_or_drops_the_throttled_group():
 
     throttled = entry(ORCA_DS)
     rest = [entry(ORCA_GLM), entry(OR_NEM)]
+    # capacity_limited only affects the specific route, no deferral
     deferred, skipped = rotate_after_throttle(rest, throttled, "capacity_limited")
-    assert [item.native_id for item in deferred] == [OR_NEM, ORCA_GLM]
+    assert [item.native_id for item in deferred] == [ORCA_GLM, OR_NEM]
     assert skipped == []
 
+    # quota_exhausted affects the quota_group
     rest = [entry(ORCA_GLM), entry(OR_NEM)]
     kept, skipped = rotate_after_throttle(rest, throttled, "quota_exhausted")
     assert [item.native_id for item in kept] == [OR_NEM]
     assert [item.native_id for item in skipped] == [ORCA_GLM]
     assert skipped[0].status == "skipped_group_spent"
+
+    # credit_error affects the provider/account
+    rest = [entry(ORCA_GLM), entry(OR_NEM)]
+    kept, skipped = rotate_after_throttle(rest, throttled, "credit_error")
+    assert [item.native_id for item in kept] == [OR_NEM]
+    assert [item.native_id for item in skipped] == [ORCA_GLM]
+    assert skipped[0].status == "skipped_account_wide"
+
+
+# ------------------------------------------------------------ route cooldown and caps
+
+def test_route_failure_classified_in_fallthroughs(store, routes):
+    """Route failures are classified and recorded in fallthroughs."""
+    router = Router(sleep=lambda _seconds: None, clock=lambda: 1000.0)
+    selection = selection_for(store, routes, kind="frontend_ui")
+    calls: list[str] = []
+
+    def attempt(entry):
+        calls.append(entry.native_id)
+        return failed_outcome("rate_limited", detail="rate limited")
+
+    result = router.run_job(selection, attempt)
+    assert result.status == "failed"
+    assert len(result.fallthroughs) >= 1
+    # First fallthrough should be rate_limited
+    assert result.fallthroughs[0]["classification"] == "rate_limited"
+    assert "rate limited" in result.fallthroughs[0]["detail"]
+
+
+def test_route_cooldown_checked_before_attempt(store, routes):
+    """Routes in cooldown are skipped before attempting."""
+    clock_time = 1000.0
+
+    def clock():
+        nonlocal clock_time
+        return clock_time
+
+    def sleep(seconds):
+        nonlocal clock_time
+        clock_time += seconds
+
+    router = Router(clock=clock, sleep=sleep)
+    selection = selection_for(store, routes, kind="frontend_ui")
+
+    # Create a plan with first entry in cooldown
+    plan = router.build_plan(selection)
+    first_native = plan[0].native_id
+    second_native = plan[1].native_id
+    plan[0].cooldown_until = 2000.0  # Future time
+    calls: list[str] = []
+
+    def attempt(entry):
+        calls.append(entry.native_id)
+        return ok_outcome()
+
+    # Replace build_plan to return our pre-cooled plan
+    original_build_plan = router.build_plan
+    router.build_plan = lambda *args, **kwargs: plan
+
+    result = router.run_job(selection, attempt)
+    router.build_plan = original_build_plan
+
+    # First entry should be skipped due to cooldown, second should be tried
+    assert result.status == "done"
+    assert calls == [second_native]  # Only second route tried
+    assert first_native not in calls
+
+
+def test_max_attempts_per_job_cap(store):
+    """Job fails when max attempts per job is exceeded."""
+    router = Router(sleep=lambda _seconds: None)
+    # Create many routes to exceed max attempts
+    many_routes = []
+    for i in range(10):
+        many_routes.append(route_row(f"opencode/model-{i}-free", family=f"model-{i}"))
+    seed_catalog(store, many_routes)
+    states = probe_states_for(many_routes)
+    scores = bootstrap_scores(store, many_routes)
+    selection = select(
+        store, Constraints(kind="frontend_ui", privacy="dev"), many_routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=many_routes,
+    )
+    calls: list[str] = []
+
+    def attempt(entry):
+        calls.append(entry.native_id)
+        return failed_outcome("transport_error")
+
+    result = router.run_job(selection, attempt)
+    assert result.status == "failed"
+    # Should hit MAX_ATTEMPTS_PER_JOB (20) and stop
+    assert result.reason == "max attempts per job exceeded (20)"
+    assert result.attempts == 20
+
+
+def test_max_route_changes_per_job_cap(store):
+    """Job fails when max route changes per job is exceeded."""
+    router = Router(sleep=lambda _seconds: None)
+    # Create many routes to exceed max route changes
+    many_routes = []
+    for i in range(15):
+        many_routes.append(route_row(f"opencode/model-{i}-free", family=f"model-{i}"))
+    seed_catalog(store, many_routes)
+    states = probe_states_for(many_routes)
+    scores = bootstrap_scores(store, many_routes)
+    selection = select(
+        store, Constraints(kind="frontend_ui", privacy="dev"), many_routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=many_routes,
+    )
+    calls: list[str] = []
+
+    def attempt(entry):
+        calls.append(entry.native_id)
+        return failed_outcome("quota_exhausted", detail="quota exhausted")
+
+    result = router.run_job(selection, attempt)
+    assert result.status == "failed"
+    # Should hit MAX_ROUTE_CHANGES_PER_JOB (10) and stop
+    assert result.reason == "max route changes per job exceeded (10)"
+
+
+def test_job_time_budget_exceeded(store):
+    """Job fails when time budget is exceeded (deterministic clock test)."""
+    clock_time = 1000.0
+
+    def clock():
+        nonlocal clock_time
+        return clock_time
+
+    def sleep(seconds):
+        nonlocal clock_time
+        clock_time += seconds
+
+    # Use Router parameter for test configuration - 5 second budget, high route changes limit
+    router = Router(clock=clock, sleep=sleep, job_time_budget_s=5.0, max_route_changes_per_job=100)
+    # Create many routes
+    many_routes = []
+    for i in range(10):
+        many_routes.append(route_row(f"opencode/model-{i}-free", family=f"model-{i}"))
+    seed_catalog(store, many_routes)
+    states = probe_states_for(many_routes)
+    scores = bootstrap_scores(store, many_routes)
+    selection = select(
+        store, Constraints(kind="frontend_ui", privacy="dev", small_fix=True), many_routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=many_routes,
+    )
+    calls: list[str] = []
+
+    def attempt(entry):
+        calls.append(entry.native_id)
+        # Sleep to advance clock (simulate work)
+        sleep(1.0)
+        # Use unavailable which falls through immediately (no retries)
+        return failed_outcome("unavailable")
+
+    result = router.run_job(selection, attempt)
+    assert result.status == "failed"
+    assert result.reason == "job time budget exceeded (5s)"
+    # Should have tried multiple routes before budget exceeded (5 seconds / 1 second per route = ~5 routes)
+    assert len(calls) >= 3
+    assert len(calls) <= 7
+
+
+def test_max_attempts_per_job_exceeded_deterministic(store):
+    """Job fails when max attempts per job is exceeded (deterministic clock test)."""
+    clock_time = 1000.0
+
+    def clock():
+        nonlocal clock_time
+        return clock_time
+
+    def sleep(seconds):
+        nonlocal clock_time
+        clock_time += seconds
+
+    # Use Router parameters for test configuration
+    router = Router(clock=clock, sleep=sleep, max_attempts_per_job=1, max_route_changes_per_job=100)
+    # Create 6 routes (need more than max_attempts=1)
+    many_routes = []
+    for i in range(6):
+        many_routes.append(route_row(f"opencode/model-{i}-free", family=f"model-{i}"))
+    seed_catalog(store, many_routes)
+    states = probe_states_for(many_routes)
+    scores = bootstrap_scores(store, many_routes)
+    selection = select(
+        store, Constraints(kind="frontend_ui", privacy="dev", small_fix=True), many_routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=many_routes,
+    )
+    calls: list[str] = []
+
+    def attempt(entry):
+        calls.append(entry.native_id)
+        # Use unavailable which falls through immediately (no retries, no throttle rotation)
+        return failed_outcome("unavailable")
+
+    result = router.run_job(selection, attempt)
+    assert result.status == "failed"
+    assert result.reason == "max attempts per job exceeded (1)"
+    assert result.attempts == 1
+
+
+def test_max_route_changes_per_job_exceeded_deterministic(store):
+    """Job fails when max route changes per job is exceeded (deterministic clock test)."""
+    clock_time = 1000.0
+
+    def clock():
+        nonlocal clock_time
+        return clock_time
+
+    def sleep(seconds):
+        nonlocal clock_time
+        clock_time += seconds
+
+    # Use Router parameter for test configuration
+    router = Router(clock=clock, sleep=sleep, max_route_changes_per_job=3, max_attempts_per_job=100)
+    # Create many routes
+    many_routes = []
+    for i in range(10):
+        many_routes.append(route_row(f"opencode/model-{i}-free", family=f"model-{i}"))
+    seed_catalog(store, many_routes)
+    states = probe_states_for(many_routes)
+    scores = bootstrap_scores(store, many_routes)
+    selection = select(
+        store, Constraints(kind="frontend_ui", privacy="dev", small_fix=True), many_routes, states, scores,
+        purpose="agent_job", free_routes_for_certificate=many_routes,
+    )
+    calls: list[str] = []
+
+    def attempt(entry):
+        calls.append(entry.native_id)
+        # Use unavailable which falls through immediately (no retries, no throttle rotation)
+        return failed_outcome("unavailable")
+
+    result = router.run_job(selection, attempt)
+    assert result.status == "failed"
+    assert result.reason == "max route changes per job exceeded (3)"
+
+
+def test_credit_error_and_auth_error_classified_for_cooldown():
+    """Credit and auth errors should trigger cooldown."""
+    from curator.router import ROUTE_COOLDOWN_STATES
+    assert "credit_error" in ROUTE_COOLDOWN_STATES
+    assert "auth_error" in ROUTE_COOLDOWN_STATES
+
+
+@pytest.mark.parametrize("error_class", ["credit_error", "auth_error"])
+def test_credit_and_auth_errors_skip_same_provider_routes_and_persist_health(store, error_class):
+    """A credit/auth failure cools the whole provider for this job: the
+    sibling on the same provider is skipped, another provider finishes the
+    work, and the failure is persisted with a cooldown."""
+    route_a = route_row("opencode/model-a-free", family="model-a")
+    route_b = route_row("opencode/model-b-free", family="model-b")
+    route_c = route_row("nvidia/model-c-free", family="model-c")
+    rows = [route_a, route_b, route_c]
+    seed_catalog(store, rows)
+    states = probe_states_for(rows)
+    scores = bootstrap_scores(store, rows)
+    selection = select(
+        store,
+        Constraints(kind="frontend_ui", privacy="dev", requested_native_id="opencode/model-a-free"),
+        rows, states, scores, purpose="agent_job", free_routes_for_certificate=rows,
+    )
+    calls: list[str] = []
+    events: list[tuple[str, dict]] = []
+
+    def attempt(entry):
+        calls.append(entry.native_id)
+        if entry.native_id == "opencode/model-a-free":
+            return failed_outcome(error_class, detail="Add usage credits or subscribe")
+        return ok_outcome()
+
+    router = Router(clock=lambda: 1000.0, sleep=lambda _s: None, store=store)
+    result = router.run_job(
+        selection, attempt, on_event=lambda kind, payload: events.append((kind, payload))
+    )
+    assert result.status == "done"
+    # The requested route fails; its same-provider sibling is skipped for this
+    # job; the other provider completes the work.
+    assert calls == ["opencode/model-a-free", "nvidia/model-c-free"]
+    assert "opencode/model-b-free" not in calls
+    real_failures = [f for f in result.fallthroughs if f["native_id"] == "opencode/model-a-free"]
+    assert len(real_failures) == 1
+    assert real_failures[0]["classification"] == error_class
+    skips = [f for f in result.fallthroughs if f["native_id"] == "opencode/model-b-free"]
+    assert len(skips) == 1  # group-spent evidence for the skipped sibling
+    fallthrough_events = [p for kind, p in events if kind == "ROUTE_FALLTHROUGH"]
+    assert any(p["classification"] == error_class for p in fallthrough_events)
+    # The failure persisted with a cooldown; account_id binds as NULL.
+    health = store.fetchone("SELECT * FROM route_health WHERE route_id=?", (str(route_a["id"]),))
+    assert health is not None
+    assert health["failure_count"] == 1
+    assert health["last_failure_class"] == error_class
+    assert health["cooldown_until"] is not None
+    assert health["account_id"] is None
+
+
+def test_run_job_persists_route_health_and_cooled_route_skipped_after_restart(tmp_path):
+    """Router.run_job persists route health to the real Store, and a second
+    Router on a reopened store (restart) skips the cooled route from persisted
+    health instead of attempting it again."""
+    path = tmp_path / "curator.db"
+    ds = route_row(DS, family="deepseek-v4.1-flash")
+    flint = route_row(FLINT, family="flint")
+    rows = [ds, flint]
+    clock_time = 1000.0
+
+    def clock():
+        return clock_time
+
+    # Job 1: the requested DS route fails with rate_limited, FLINT succeeds.
+    store1 = Store(path)
+    seed_catalog(store1, rows)
+    states = probe_states_for(rows)
+    scores = bootstrap_scores(store1, rows)
+    selection1 = select(
+        store1,
+        Constraints(kind="backend_agentic", privacy="dev", requested_native_id=DS),
+        rows, states, scores, purpose="agent_job", free_routes_for_certificate=rows,
+    )
+    calls1: list[str] = []
+
+    def attempt1(entry):
+        calls1.append(entry.native_id)
+        if entry.native_id == DS:
+            return failed_outcome("rate_limited", detail="rate limited")
+        return AttemptOutcome(
+            exit_code=0,
+            terminal=TerminalResult(ok=True, evidence={"latency_ms": 1000, "tokens": 500}),
+        )
+
+    router1 = Router(clock=clock, sleep=lambda _s: None, store=store1)
+    result1 = router1.run_job(selection1, attempt1)
+    assert result1.status == "done"
+    assert calls1 == [DS, FLINT]
+
+    health_ds = store1.fetchone("SELECT * FROM route_health WHERE route_id=?", (str(ds["id"]),))
+    assert health_ds is not None
+    assert health_ds["failure_count"] == 1
+    assert health_ds["last_failure_class"] == "rate_limited"
+    assert health_ds["cooldown_until"] is not None
+    # The injected fake clock is the recorded timestamp (no wall-clock mixing).
+    assert iso_to_epoch(health_ds["last_failure_at"]) == clock_time
+    assert health_ds["account_id"] is None
+    health_flint = store1.fetchone("SELECT * FROM route_health WHERE route_id=?", (str(flint["id"]),))
+    assert health_flint is not None
+    assert health_flint["success_count"] == 1
+    assert health_flint["last_success_at"] is not None
+    assert health_flint["avg_tps"] == 500.0
+    store1.close()
+
+    # Restart: reopen the store, build a fresh Router, run a NEW job. The
+    # persisted cooldown skips DS without attempting it.
+    store2 = Store(path)
+    states2 = probe_states_for(rows)
+    scores2 = bootstrap_scores(store2, rows)
+    selection2 = select(
+        store2,
+        Constraints(kind="backend_agentic", privacy="dev", requested_native_id=DS),
+        rows, states2, scores2, purpose="agent_job", free_routes_for_certificate=rows,
+    )
+    calls2: list[str] = []
+    events: list[tuple[str, dict]] = []
+
+    def attempt2(entry):
+        calls2.append(entry.native_id)
+        return ok_outcome()
+
+    router2 = Router(clock=clock, sleep=lambda _s: None, store=store2)
+    result2 = router2.run_job(
+        selection2, attempt2, on_event=lambda kind, payload: events.append((kind, payload))
+    )
+    assert result2.status == "done"
+    assert calls2 == [FLINT]
+    skipped = [p for kind, p in events if kind == "ROUTE_SKIPPED_COOLDOWN"]
+    assert any(p["route_id"] == str(ds["id"]) for p in skipped)
+    # DS health untouched by job 2.
+    health_ds2 = store2.fetchone("SELECT * FROM route_health WHERE route_id=?", (str(ds["id"]),))
+    assert health_ds2["failure_count"] == 1
+    store2.close()
+
+
+# ------------------------------------------------------------ integration test for job_d08 failure chain
+def test_job_d08_failure_chain_integration(store):
+    """Integration test reproducing the job_d08 failure chain end to end:
+
+    1. Requested capable model fails with rate_limited
+    2. Same-family free model (different provider) fails with capacity_limited
+    3. Strong local model (meets capability floor) is unavailable
+    4. Free route fails with credit_error ("Add usage credits or subscribe")
+    5. Last free model fails with quota_exhausted
+    6. Weak models (local qwen3-9b, tiny groq/allam-2-7b) are excluded by the
+       capability floor and never attempted
+    7. Job fails with a clear reason when no capable route remains
+
+    Verifies:
+    - Bounded attempts and route changes (no infinite cycling)
+    - No incapable fallback (weak/tiny models excluded by capability floor)
+    - Narrow failure scoping (quota_exhausted only skips the same quota_group;
+      credit_error only skips the same provider; no other route is affected)
+    - Every failed route persists route health with a cooldown
+    - Clear failure reason when no capable route remains
+    """
+    clock_time = 1000.0
+
+    def clock():
+        nonlocal clock_time
+        return clock_time
+
+    def sleep(seconds):
+        nonlocal clock_time
+        clock_time += seconds
+
+    # Create routes matching job_d08 scenario
+    # Strong free model (requested)
+    glm_flash = route_row("nvidia/z-ai/glm-5.3-flash", family="glm-5.3-flash")
+    # Free model that hits quota
+    nemotron_free = route_row("openrouter/nvidia/nemotron-3-ultra-550b-a55b:free", family="nemotron-3-ultra")
+    # Another free model (same family as glm, different provider)
+    orca_glm = route_row("orcarouter/z-ai/glm-5.3-flash-free", family="glm-5.3-flash")
+    # Local strong model (unavailable)
+    local_qwen4 = route_row("alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL", family="qwen4-35b", privacy_class="local", access_type="local", provider_id="local_proxy")
+    # Weak local model (should be excluded by capability floor)
+    local_qwen3_9b = route_row("alpaca-local/qwen3-9b", family="qwen3-9b", privacy_class="local", access_type="local", provider_id="local_proxy")
+    # Tiny model the weak-list used to miss (should be excluded by capability floor)
+    allam_tiny = route_row("groq/allam-2-7b", family="allam-2-7b")
+    # Free route that answers with a credit error
+    ollama_beam = route_row("ollama-cloud/beam", family="beam", free=1)
+
+    routes = [glm_flash, nemotron_free, orca_glm, local_qwen4, local_qwen3_9b, allam_tiny, ollama_beam]
+    seed_catalog(store, routes)
+    states = probe_states_for(routes)
+    scores = bootstrap_scores(store, routes)
+
+    # Request the strong model explicitly
+    selection = select(
+        store, Constraints(kind="backend_agentic", privacy="dev", requested_native_id="nvidia/z-ai/glm-5.3-flash"),
+        routes, states, scores, purpose="agent_job", free_routes_for_certificate=[r for r in routes if r["free"]],
+    )
+
+    # Verify capability floor: weak local and tiny models are excluded
+    excluded_reasons = {item.native_id: item.reason for item in selection.excluded}
+    assert excluded_reasons.get("alpaca-local/qwen3-9b") == "below_capability_floor"
+    assert excluded_reasons.get("groq/allam-2-7b") == "below_capability_floor"
+    # Strong local model meets capability floor, so it's ALLOWED for dev privacy (not excluded)
+    assert "alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL" not in excluded_reasons
+    # The requested model is first; the rest follow the capability-ranked order.
+    assert [item.route["native_id"] for item in selection.ranked] == [
+        "nvidia/z-ai/glm-5.3-flash",
+        "orcarouter/z-ai/glm-5.3-flash-free",
+        "alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL",
+        "ollama-cloud/beam",
+        "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+    ]
+
+    # Simulate the failure chain
+    calls: list[str] = []
+
+    def attempt(entry):
+        calls.append(entry.native_id)
+
+        if entry.native_id == "nvidia/z-ai/glm-5.3-flash":
+            # 1. Requested model: rate_limited
+            return failed_outcome("rate_limited", detail="rate limited")
+        if entry.native_id == "orcarouter/z-ai/glm-5.3-flash-free":
+            # 2. Same-family free model (different provider): capacity_limited
+            return failed_outcome("capacity_limited", detail="capacity limited")
+        if entry.native_id == "alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL":
+            # 3. Strong local model (meets capability floor): unavailable
+            return failed_outcome("unavailable", detail="model not loaded")
+        if entry.native_id == "ollama-cloud/beam":
+            # 4. Free route answering with a credit error
+            return failed_outcome("credit_error", detail="Add usage credits or subscribe")
+        if entry.native_id == "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free":
+            # 5. Last free model: quota_exhausted
+            return failed_outcome("quota_exhausted", detail="usage limit reached")
+        return failed_outcome("unavailable")
+
+    router = Router(
+        clock=clock, sleep=sleep, max_attempts_per_job=10, max_route_changes_per_job=10, store=store
+    )
+    result = router.run_job(selection, attempt)
+
+    # Job should fail (no capable route remains)
+    assert result.status == "failed"
+    assert result.reason == "every eligible route recorded a terminal outcome"
+
+    # The full chain runs in rank order: every eligible capable route is tried
+    # exactly once, and incapable routes are never attempted.
+    assert calls == [
+        "nvidia/z-ai/glm-5.3-flash",
+        "orcarouter/z-ai/glm-5.3-flash-free",
+        "alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL",
+        "ollama-cloud/beam",
+        "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+    ]
+    assert "alpaca-local/qwen3-9b" not in calls
+    assert "groq/allam-2-7b" not in calls
+
+    # Classifications in chain order; no group-skip collateral (each failing
+    # route was the only member of its quota_group/provider scope).
+    classifications = [f["classification"] for f in result.fallthroughs]
+    assert classifications == [
+        "rate_limited",
+        "capacity_limited",
+        "unavailable",
+        "credit_error",
+        "quota_exhausted",
+    ]
+
+    # Bounded work: one attempt per route, no throttle sleeps (the fake clock
+    # never advanced), attempts within the cap.
+    assert result.attempts == 5
+    assert len(calls) == 5
+    assert clock_time == 1000.0
+
+    # Every failed route persisted route health with a cooldown.
+    for row, error_class in (
+        (glm_flash, "rate_limited"),
+        (orca_glm, "capacity_limited"),
+        (local_qwen4, "unavailable"),
+        (ollama_beam, "credit_error"),
+        (nemotron_free, "quota_exhausted"),
+    ):
+        health = store.fetchone(
+            "SELECT * FROM route_health WHERE route_id=?", (str(row["id"]),)
+        )
+        assert health is not None, row["native_id"]
+        assert health["failure_count"] == 1, row["native_id"]
+        assert health["last_failure_class"] == error_class, row["native_id"]
+        assert health["cooldown_until"] is not None, row["native_id"]
+
+
+def test_success_clears_stale_cooldown_across_jobs(tmp_path):
+    """A route that failed once and later succeeded has its stale cooldown
+    cleared (cooldown_until NULL), so no later job skips it as cooled."""
+    path = tmp_path / "curator.db"
+    ds = route_row(DS, family="deepseek-v4.1-flash")
+    flint = route_row(FLINT, family="flint")
+    rows = [ds, flint]
+    clock_time = 1000.0
+
+    def clock():
+        return clock_time
+
+    # Job 1: the requested DS route fails with rate_limited; FLINT finishes.
+    store1 = Store(path)
+    seed_catalog(store1, rows)
+    states = probe_states_for(rows)
+    scores = bootstrap_scores(store1, rows)
+    selection1 = select(
+        store1,
+        Constraints(kind="backend_agentic", privacy="dev", requested_native_id=DS),
+        rows, states, scores, purpose="agent_job", free_routes_for_certificate=rows,
+    )
+
+    def attempt1(entry):
+        if entry.native_id == DS:
+            return failed_outcome("rate_limited", detail="rate limited")
+        return ok_outcome()
+
+    router1 = Router(clock=clock, sleep=lambda _s: None, store=store1)
+    result1 = router1.run_job(selection1, attempt1)
+    assert result1.status == "done"
+    health = store1.fetchone("SELECT * FROM route_health WHERE route_id=?", (str(ds["id"]),))
+    assert health is not None
+    assert health["cooldown_until"] is not None
+    store1.close()
+
+    # Job 2 after the cooldown window: DS is attempted again (not skipped) and
+    # succeeds; the success clears the stale cooldown instead of leaving it.
+    clock_time = 1130.0  # past the 120s cooldown started at t=1000
+    store2 = Store(path)
+    states2 = probe_states_for(rows)
+    scores2 = bootstrap_scores(store2, rows)
+    selection2 = select(
+        store2,
+        Constraints(kind="backend_agentic", privacy="dev", requested_native_id=DS),
+        rows, states2, scores2, purpose="agent_job", free_routes_for_certificate=rows,
+    )
+    calls2: list[str] = []
+    events: list[tuple[str, dict]] = []
+
+    def attempt2(entry):
+        calls2.append(entry.native_id)
+        return ok_outcome()
+
+    router2 = Router(clock=clock, sleep=lambda _s: None, store=store2)
+    result2 = router2.run_job(
+        selection2, attempt2, on_event=lambda kind, payload: events.append((kind, payload))
+    )
+    assert result2.status == "done"
+    assert calls2 == [DS]  # attempted, not skipped: the cooldown expired
+    assert not [p for kind, p in events if kind == "ROUTE_SKIPPED_COOLDOWN"]
+    health2 = store2.fetchone("SELECT * FROM route_health WHERE route_id=?", (str(ds["id"]),))
+    assert health2["success_count"] == 1
+    assert health2["cooldown_until"] is None  # success cleared the stale cooldown
+    store2.close()
+
+
+def test_route_level_failure_keeps_sibling_free_model_available(store):
+    """One model failing at route scope does not disable its free siblings:
+    the same-provider sibling is still tried and can finish the job, and its
+    health shows no failure or cooldown of its own."""
+    route_a = route_row("opencode/model-a-free", family="model-a")
+    route_b = route_row("opencode/model-b-free", family="model-b")
+    route_c = route_row("nvidia/model-c-free", family="model-c")
+    rows = [route_a, route_b, route_c]
+    seed_catalog(store, rows)
+    states = probe_states_for(rows)
+    scores = bootstrap_scores(store, rows)
+    selection = select(
+        store,
+        Constraints(kind="frontend_ui", privacy="dev", requested_native_id="opencode/model-a-free"),
+        rows, states, scores, purpose="agent_job", free_routes_for_certificate=rows,
+    )
+    calls: list[str] = []
+
+    def attempt(entry):
+        calls.append(entry.native_id)
+        if entry.native_id == "opencode/model-a-free":
+            return failed_outcome("rate_limited", detail="rate limited")
+        if entry.native_id == "nvidia/model-c-free":
+            return failed_outcome("unavailable", detail="model not loaded")
+        return ok_outcome()
+
+    router = Router(clock=lambda: 1000.0, sleep=lambda _s: None, store=store)
+    result = router.run_job(selection, attempt)
+    assert result.status == "done"
+    # The job finishes on the same-provider sibling of the failed route: the
+    # route-level failure never reached the provider's other free models.
+    assert calls[0] == "opencode/model-a-free"
+    assert calls[-1] == "opencode/model-b-free"
+    assert result.route is not None and result.route["native_id"] == "opencode/model-b-free"
+    health_a = store.fetchone("SELECT * FROM route_health WHERE route_id=?", (str(route_a["id"]),))
+    assert health_a is not None
+    assert health_a["failure_count"] == 1
+    assert health_a["last_failure_class"] == "rate_limited"
+    assert health_a["cooldown_until"] is not None
+    health_b = store.fetchone("SELECT * FROM route_health WHERE route_id=?", (str(route_b["id"]),))
+    assert health_b is not None
+    assert health_b["success_count"] == 1
+    assert health_b["failure_count"] == 0
+    assert health_b["cooldown_until"] is None
+
+
+def test_group_spent_evidence_keeps_the_real_classification(store):
+    """A credit/auth skip is not relabeled as a spent quota: the group-spent
+    evidence carries the classification the spending route actually recorded."""
+    route_a = route_row("opencode/model-a-free", family="model-a")
+    route_b = route_row("opencode/model-b-free", family="model-b")
+    route_c = route_row("nvidia/model-c-free", family="model-c")
+    rows = [route_a, route_b, route_c]
+    seed_catalog(store, rows)
+    states = probe_states_for(rows)
+    scores = bootstrap_scores(store, rows)
+    selection = select(
+        store,
+        Constraints(kind="frontend_ui", privacy="dev", requested_native_id="opencode/model-a-free"),
+        rows, states, scores, purpose="agent_job", free_routes_for_certificate=rows,
+    )
+    calls: list[str] = []
+
+    def attempt(entry):
+        calls.append(entry.native_id)
+        if entry.native_id == "opencode/model-a-free":
+            return failed_outcome("credit_error", detail="Add usage credits or subscribe")
+        return ok_outcome()
+
+    router = Router(clock=lambda: 1000.0, sleep=lambda _s: None, store=store)
+    result = router.run_job(selection, attempt)
+    assert result.status == "done"
+    assert calls[-1] == "nvidia/model-c-free"
+    skips = [f for f in result.fallthroughs if f["native_id"] == "opencode/model-b-free"]
+    assert len(skips) == 1
+    assert skips[0]["classification"] == "credit_error"
+    assert "credit_error" in skips[0]["detail"]
+    assert "quota spent" not in skips[0]["detail"]
