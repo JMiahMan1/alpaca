@@ -1129,3 +1129,216 @@ def test_sweep_auto_reviews_committed_and_pushed_job(api, tmp_path, monkeypatch)
     finally:
         api_mod.CuratorAPI.ai_review_job = orig_ai
         server_mod.select_reviewer_route = orig_select
+
+
+# --- queued state and parallel online execution ---------------------------------
+
+
+def test_a_submitted_job_is_queued_and_reports_queued_over_http(api, tmp_path, worktree, monkeypatch):
+    # Job A holds the worktree; job B for the same worktree must wait in the
+    # queue, and both the 202 response and GET /api/jobs report 'queued'.
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    release = threading.Event()
+    a_started = threading.Event()
+
+    def runner(curator, _request, job_id):
+        curator.store.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+        a_started.set()
+        release.wait(5)
+        curator.store.execute("UPDATE jobs SET state='done' WHERE id=?", (job_id,))
+
+    client = job_client(api, tmp_path, runner)
+    first = client.post("/api/jobs", json={"worktree": str(worktree), "brief": "one", "privacy": "dev"})
+    assert first.status_code == 202
+    assert a_started.wait(5)
+    second = client.post("/api/jobs", json={"worktree": str(worktree), "brief": "two", "privacy": "dev"})
+    assert second.status_code == 202
+    body = second.json()
+    assert body["state"] == "queued"
+    assert body["jobs_ahead"] == 1
+    fetched = client.get(f"/api/jobs/{body['job_id']}").json()
+    assert fetched["state"] == "queued"
+    listing = {row["id"]: row for row in client.get("/api/jobs").json()["jobs"]}
+    assert listing[body["job_id"]]["state"] == "queued"
+    # A queued job holds no leases and makes no attempts: those start only
+    # when execution begins.
+    assert api.store.fetchall("SELECT * FROM leases WHERE owner_id=?", (body["job_id"],)) == []
+    assert api.store.fetchall("SELECT * FROM attempts WHERE job_id=?", (body["job_id"],)) == []
+    release.set()
+    assert wait_for(lambda: client.get(f"/api/jobs/{body['job_id']}").json()["state"] == "done")
+
+
+def test_cancelling_a_queued_job_removes_it_and_it_never_starts(api, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    release = threading.Event()
+    a_started = threading.Event()
+    ran: list[str] = []
+    ran_lock = threading.Lock()
+
+    def runner(curator, _request, job_id):
+        with ran_lock:
+            ran.append(job_id)
+        curator.store.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+        a_started.set()
+        release.wait(5)
+
+    client = job_client(api, tmp_path, runner)
+    first = client.post("/api/jobs", json={"worktree": str(worktree), "brief": "one", "privacy": "dev"})
+    assert first.status_code == 202
+    assert a_started.wait(5)
+    second = client.post("/api/jobs", json={"worktree": str(worktree), "brief": "two", "privacy": "dev"}).json()
+    queued_id = second["job_id"]
+    assert client.get(f"/api/jobs/{queued_id}").json()["state"] == "queued"
+    cancelled = client.post(f"/api/jobs/{queued_id}/cancel").json()
+    assert cancelled == {"job_id": queued_id, "state": "cancelled"}
+    release.set()
+    assert wait_for(lambda: len(ran) == 1)
+    time.sleep(0.2)  # give a wrongly-started worker time to show up
+    with ran_lock:
+        assert queued_id not in ran
+    assert client.get(f"/api/jobs/{queued_id}").json()["state"] == "cancelled"
+    assert api.store.fetchall("SELECT * FROM attempts WHERE job_id=?", (queued_id,)) == []
+
+
+def test_two_online_jobs_on_different_worktrees_run_in_parallel(api, tmp_path, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    root = tmp_path / "worktrees"
+    (root / "repo").mkdir(parents=True)
+    (root / "repo2").mkdir(parents=True)
+    monkeypatch.setenv("CURATOR_WORKTREE_ROOTS", str(root))
+    barrier = threading.Barrier(2, timeout=5)
+    finished: list[str] = []
+
+    def runner(_curator, _request, job_id):
+        barrier.wait()  # both jobs must be inside their runner at once
+        finished.append(job_id)
+
+    client = job_client(api, tmp_path, runner)
+    one = client.post("/api/jobs", json={"worktree": str(root / "repo"), "brief": "one", "privacy": "dev"}).json()
+    two = client.post("/api/jobs", json={"worktree": str(root / "repo2"), "brief": "two", "privacy": "dev"}).json()
+    assert wait_for(lambda: len(finished) == 2)
+    assert sorted(finished) == sorted([one["job_id"], two["job_id"]])
+
+
+def test_local_jobs_stay_serialized_even_on_different_worktrees(api, tmp_path, monkeypatch):
+    # privacy 'private' means local-only routes (policy), so both jobs are
+    # gated on the single local GPU slot.
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    root = tmp_path / "worktrees"
+    (root / "repo").mkdir(parents=True)
+    (root / "repo2").mkdir(parents=True)
+    monkeypatch.setenv("CURATOR_WORKTREE_ROOTS", str(root))
+    release = threading.Event()
+    first_started = threading.Event()
+    running, peak = [0], [0]
+    lock = threading.Lock()
+    order: list[str] = []
+
+    def runner(_curator, _request, job_id):
+        with lock:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+            order.append(job_id)
+        first_started.set()
+        release.wait(5)
+        with lock:
+            running[0] -= 1
+
+    client = job_client(api, tmp_path, runner)
+    one = client.post("/api/jobs", json={"worktree": str(root / "repo"), "brief": "one", "privacy": "private"}).json()
+    assert first_started.wait(5)
+    two = client.post("/api/jobs", json={"worktree": str(root / "repo2"), "brief": "two", "privacy": "private"}).json()
+    assert client.get(f"/api/jobs/{two['job_id']}").json()["state"] == "queued"
+    release.set()
+    assert wait_for(lambda: peak[0] >= 1 and len(order) == 2)
+    assert order == [one["job_id"], two["job_id"]]
+    assert peak[0] == 1
+
+
+def test_provider_group_capacity_queues_the_extra_job(api, store, tmp_path, monkeypatch):
+    # One job per provider-account slot: the second job on the same account
+    # waits in the queue until the first finishes.
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    root = tmp_path / "worktrees"
+    (root / "repo").mkdir(parents=True)
+    (root / "repo2").mkdir(parents=True)
+    monkeypatch.setenv("CURATOR_WORKTREE_ROOTS", str(root))
+    native = "testprov/cap-model--q4_k_m"
+    seed_route(store, route_id="r-cap", provider_id="testprov", native_id=native,
+               concurrency_group="account:testcap", privacy_class="hosted",
+               free=1, tool_support=1, enabled=1, tombstoned=0)
+    seed_probe_ok(store, "r-cap")
+    api.leases.set_capacity("account:testcap", 1)
+    release = threading.Event()
+    first_started = threading.Event()
+
+    def runner(curator, _request, job_id):
+        # Mirror the real runner: execution start flips queued -> running.
+        curator.store.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+        first_started.set()
+        release.wait(5)
+
+    client = job_client(api, tmp_path, runner)
+    one = client.post("/api/jobs", json={"worktree": str(root / "repo"), "brief": "one",
+                                         "privacy": "dev", "model": native})
+    assert one.status_code == 202
+    assert first_started.wait(5)
+    two = client.post("/api/jobs", json={"worktree": str(root / "repo2"), "brief": "two",
+                                         "privacy": "dev", "model": native}).json()
+    assert two["state"] == "queued"
+    assert client.get(f"/api/jobs/{two['job_id']}").json()["state"] == "queued"
+    release.set()
+    assert wait_for(lambda: client.get(f"/api/jobs/{two['job_id']}").json()["state"] == "running")
+
+
+def test_an_expired_provider_lease_does_not_block_a_new_job(api, store, tmp_path, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    root = tmp_path / "worktrees"
+    (root / "repo").mkdir(parents=True)
+    monkeypatch.setenv("CURATOR_WORKTREE_ROOTS", str(root))
+    native = "testprov/cap-model--q4_k_m"
+    seed_route(store, route_id="r-cap2", provider_id="testprov", native_id=native,
+               concurrency_group="account:testcap", privacy_class="hosted",
+               free=1, tool_support=1, enabled=1, tombstoned=0)
+    seed_probe_ok(store, "r-cap2")
+    api.leases.set_capacity("account:testcap", 1)
+    # A lease row from a dead run: expired, so it holds no slot.
+    store.execute(
+        "INSERT INTO leases (resource_id, owner_id, fencing_token, expires_at, heartbeat_at)"
+        " VALUES (?, ?, ?, ?, ?)",
+        ("slot:account:testcap:1", "job_dead", "t", "2000-01-01T00:00:00+00:00", "2000-01-01T00:00:00+00:00"),
+    )
+    started = threading.Event()
+
+    def runner(curator, _request, job_id):
+        curator.store.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+        started.set()
+
+    client = job_client(api, tmp_path, runner)
+    job = client.post("/api/jobs", json={"worktree": str(root / "repo"), "brief": "x",
+                                         "privacy": "dev", "model": native}).json()
+    assert started.wait(5)
+    assert client.get(f"/api/jobs/{job['job_id']}").json()["state"] == "running"
+
+
+def test_resume_picks_up_queued_and_legacy_requested_rows(api, store, tmp_path, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    tree = tmp_path / "worktrees" / "repo"
+    tree.mkdir(parents=True)
+    brief = tmp_path / "brief.md"
+    brief.write_text("do the thing", encoding="utf-8")
+    ids = {}
+    for name, state in (("queued", "queued"), ("legacy", "requested"), ("done", "done")):
+        ids[name] = api.supervisor.create_job(
+            worktree=str(tree), brief_path=str(brief), kind="backend_agentic",
+            lane=3, priority=3, privacy="dev", requested_by="test",
+        )
+        store.execute("UPDATE jobs SET state=? WHERE id=?", (state, ids[name]))
+    ran: list[str] = []
+
+    def runner(_api, _request, job_id):
+        ran.append(job_id)
+
+    with TestClient(create_app(api, job_runner=runner, brief_dir=tmp_path / "briefs")):
+        assert wait_for(lambda: len(ran) == 2)
+    assert sorted(ran) == sorted([ids["queued"], ids["legacy"]])

@@ -736,8 +736,11 @@ class Supervisor:
         # quiesce on a same-route retry: an interrupted session must not keep
         # writing while the retry starts beside it.
         self._last_session: dict[str, tuple[str, str]] = {}
-        # The worktree lease this run holds, for the watch-loop heartbeat.
-        self._worktree_lease = None
+        # Per-job state, because parallel online jobs share one supervisor:
+        # the worktree lease each run holds (watch-loop heartbeat) and the
+        # per-run launcher each queued job installs before it starts.
+        self._worktree_leases: dict[str, Any] = {}
+        self._job_launchers: dict[str, Launcher] = {}
         # A default router shares these leases and the quiesce callback, or a
         # lease acquired through the supervisor is never released and quiesce
         # does nothing.
@@ -762,6 +765,20 @@ class Supervisor:
         # session could be stopped.
         with contextlib.suppress(Exception):
             self.harness.interrupt_session(session_id, cwd=worktree)
+
+    # -------------------------------------------------------------- launchers
+    def set_job_launcher(self, job_id: str, launcher: Launcher) -> None:
+        """Install the launcher one running job uses (its worktree log path).
+
+        Parallel jobs run beside each other, so the launcher cannot be a
+        single shared attribute: each job binds its own, and attempts fall
+        back to the default launcher for jobs that never installed one (the
+        CLI's inline run).
+        """
+        self._job_launchers[str(job_id)] = launcher
+
+    def clear_job_launcher(self, job_id: str) -> None:
+        self._job_launchers.pop(str(job_id), None)
 
     # ------------------------------------------------------------------ git
     def git(self, worktree: str) -> GitRepo:
@@ -1071,11 +1088,12 @@ class Supervisor:
                 self._set_state(job_id, "failed")
                 self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
                 return {"status": "failed", "reason": reason}
-        self._worktree_lease = worktree_lease
+        if worktree_lease is not None:
+            self._worktree_leases[job_id] = worktree_lease
         try:
             return self._dispatch_routes(job_id, job, selection, worktree, carry_session, carry_why)
         finally:
-            self._worktree_lease = None
+            self._worktree_leases.pop(job_id, None)
             if worktree_lease is not None and self.leases is not None:
                 self.leases.release(worktree_lease)
 
@@ -1308,7 +1326,10 @@ class Supervisor:
             state = AttemptState(attempt_id=new_id("att"), entry=entry, started_at=self.clock(), prompt=prompt,
                                  continue_session_id=carried)
             entry.attempt_numbers += 1
-            handle = self.launcher(entry, prompt, resume, state)
+            # Parallel jobs each bind their own launcher (worktree log path);
+            # the shared default serves inline runs that install none.
+            launcher = self._job_launchers.get(str(job["id"])) or self.launcher
+            handle = launcher(entry, prompt, resume, state)
             state.handle = handle
             self._record_attempt(job, state)
             self.emit(
@@ -1598,10 +1619,11 @@ class Supervisor:
                     dedupe=f"idle:{job_id}:{int(now - mtime) // self.config.idle_s}",
                 )
                 idle_emitted = True
-            if self._worktree_lease is not None and self.leases is not None:
-                # Keep the worktree lease alive while this attempt is watched;
-                # a dead process lets it expire for the next job.
-                self.leases.heartbeat(self._worktree_lease)
+            worktree_lease = self._worktree_leases.get(job_id)
+            if worktree_lease is not None and self.leases is not None:
+                # Keep this job's worktree lease alive while its attempt is
+                # watched; a dead process lets it expire for the next job.
+                self.leases.heartbeat(worktree_lease)
             if (now - last_heartbeat) >= self.config.heartbeat_s:
                 self.emit(
                     job_id,

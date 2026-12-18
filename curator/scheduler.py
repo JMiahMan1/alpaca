@@ -8,13 +8,18 @@ and Google at one, and every other provider at one until evidence supports more.
 
 from __future__ import annotations
 
+import itertools
+import logging
+import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC
 from typing import Any
 
 from .store import Store, new_id, utc_now_iso
+
+log = logging.getLogger(__name__)
 
 # Initial per-provider caps (section 3.5). A 429 lowers a cap immediately;
 # recovery is a conservative additive increase after sustained success.
@@ -213,6 +218,210 @@ class LeaseManager:
 
     def holders(self, group: str) -> list[str]:
         return [str(row["owner_id"]) for row in self.live_leases(group)]
+
+
+@dataclass
+class QueueEntry:
+    """One submitted job waiting for (or holding) execution capacity."""
+
+    job_id: str
+    fn: Callable[[], None]
+    lane: int
+    priority: int
+    seq: int
+    worktree: str = ""
+    wt_key: str = ""
+    is_local: bool = False
+    group: str = ""
+    thread: threading.Thread | None = field(default=None, repr=False)
+
+
+class JobDispatcher:
+    """Runs queued jobs in parallel, bounded by capacity gates.
+
+    The old single-worker queue serialized every job behind every other. This
+    dispatcher starts each job as soon as its gates pass, in lane/priority/
+    submission order:
+
+    * one job per worktree (a worktree holds one checkout, full stop);
+    * local (GPU) jobs run at most ``local_cap`` at a time;
+    * online jobs sharing a provider account group respect that group's
+      capacity, counted across lease holders (durable, cross-process) and
+      entries this dispatcher is actively running.
+
+    Queued entries hold no leases and make no attempts: leases and attempts
+    start only when execution begins. A blocked entry stays queued while later
+    entries that pass the gates still start (work-conserving scan), so a
+    capacity-starved job can never freeze the whole queue. Running jobs never
+    wait on the queue: per-attempt provider leases skip or rotate on
+    contention, which is what makes the scan deadlock-free.
+    """
+
+    def __init__(
+        self,
+        leases: LeaseManager | None = None,
+        local_cap: int = LOCAL_GPU_CAP,
+        thread_name_prefix: str = "curator-job",
+    ) -> None:
+        self._leases = leases
+        self._local_cap = max(1, int(local_cap))
+        self._thread_name_prefix = thread_name_prefix
+        self._lock = threading.RLock()
+        self._queued: list[QueueEntry] = []
+        self._active: dict[int, QueueEntry] = {}
+        self._seq = itertools.count()
+        self._thread_n = itertools.count(1)
+        self._closed = False
+
+    # ------------------------------------------------------------- submitting
+    def submit(
+        self,
+        fn: Callable[[], None],
+        *,
+        lane: int = 0,
+        priority: int = 0,
+        job_id: str = "",
+        worktree: str = "",
+        is_local: bool = False,
+        group: str = "",
+    ) -> QueueEntry | None:
+        """Queue ``fn`` and start it now if its gates pass, else wait in line.
+
+        Returns the entry, or None when the dispatcher is shut down (the job
+        stays queued in the database and the next startup resumes it).
+        """
+        with self._lock:
+            if self._closed:
+                log.warning("dispatcher closed; job %s stays queued for the next start", job_id or "?")
+                return None
+            entry = QueueEntry(
+                job_id=str(job_id or ""),
+                fn=fn,
+                lane=int(lane),
+                priority=int(priority),
+                seq=next(self._seq),
+                worktree=str(worktree or ""),
+                wt_key=self._canonical_worktree(str(worktree or "")),
+                is_local=bool(is_local),
+                group=str(group or ""),
+            )
+            # Synchronous bookkeeping: the entry counts as active before
+            # submit returns, so a second submission for the same worktree or
+            # group sees it and cannot slip past the gate.
+            self._queued.append(entry)
+            self._queued.sort(key=lambda e: (e.lane, e.priority, e.seq))
+            self._rescan_locked()
+            return entry
+
+    def cancel(self, job_id: str) -> bool:
+        """Drop a queued job so it never starts. True when an entry was removed.
+
+        Only queued entries can be removed; a running job is cancelled through
+        the supervisor, which interrupts its session and reconciles the state.
+        """
+        job_id = str(job_id or "")
+        with self._lock:
+            before = len(self._queued)
+            self._queued = [e for e in self._queued if e.job_id != job_id]
+            return len(self._queued) < before
+
+    def shutdown(self, wait: bool = False, cancel_futures: bool = True) -> None:
+        with self._lock:
+            self._closed = True
+            if cancel_futures:
+                # Queued entries stay queued in the database state; the next
+                # startup's resume_interrupted() picks them up.
+                self._queued.clear()
+        if not wait:
+            return
+        while True:
+            with self._lock:
+                threads = [e.thread for e in self._active.values() if e.thread is not None]
+            if not threads:
+                return
+            for thread in threads:
+                # Join outside the lock: a finishing worker needs it to exit.
+                thread.join()
+
+    def pending_count(self) -> int:
+        with self._lock:
+            return len(self._queued)
+
+    def active_count(self) -> int:
+        with self._lock:
+            return len(self._active)
+
+    # ------------------------------------------------------------- internals
+    def _rescan_locked(self) -> None:
+        """Start every queued entry whose gates pass, in order.
+
+        Work-conserving: a blocked entry stays queued and later entries are
+        still evaluated, so one capacity-starved job cannot freeze the rest.
+        """
+        if self._closed:
+            return
+        for entry in list(self._queued):
+            if self._gates_open_locked(entry):
+                self._queued.remove(entry)
+                self._active[entry.seq] = entry
+                thread = threading.Thread(
+                    target=self._run_entry,
+                    args=(entry,),
+                    name=f"{self._thread_name_prefix}-{next(self._thread_n)}",
+                    daemon=True,
+                )
+                entry.thread = thread
+                thread.start()
+
+    def _gates_open_locked(self, entry: QueueEntry) -> bool:
+        if entry.wt_key:
+            for active in self._active.values():
+                if active.wt_key and active.wt_key == entry.wt_key:
+                    return False
+        if entry.is_local:
+            active_local = sum(1 for active in self._active.values() if active.is_local)
+            return active_local < self._local_cap
+        if self._leases is not None and entry.group:
+            used = len(self._group_holders_locked(entry.group))
+            if used >= self._leases.capacity(entry.group):
+                return False
+        return True
+
+    def _group_holders_locked(self, group: str) -> set[str]:
+        """Who holds a slot of this group right now.
+
+        Durable lease holders (owner_id is the job id, set by the router when
+        an attempt starts) unioned with entries this dispatcher is actively
+        running for the same group, so a job that started but has not acquired
+        its first attempt lease yet still counts against the cap.
+        """
+        assert self._leases is not None
+        holders = set(self._leases.holders(group))
+        for active in self._active.values():
+            if active.group == group and active.job_id:
+                holders.add(active.job_id)
+        return holders
+
+    def _run_entry(self, entry: QueueEntry) -> None:
+        try:
+            entry.fn()
+        except Exception:
+            log.exception("dispatched job %s crashed", entry.job_id or "?")
+        finally:
+            with self._lock:
+                self._active.pop(entry.seq, None)
+                self._rescan_locked()
+
+    @staticmethod
+    def _canonical_worktree(worktree: str) -> str:
+        if not worktree:
+            return ""
+        try:
+            from .harness import canonical
+
+            return str(canonical(worktree))
+        except Exception:
+            return worktree
 
 
 @dataclass

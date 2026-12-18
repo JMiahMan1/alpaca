@@ -380,3 +380,68 @@ const none = c.renderAiIssues({ai_issues: [], review: {decision: 'accepted'}});
 assert.equal(none, '');
 """
     )
+
+
+def test_is_queued_state():
+    run_node(
+        """
+assert.equal(c.isQueuedState('queued'), true);
+assert.equal(c.isQueuedState('requested'), true);
+assert.equal(c.isQueuedState('running'), false);
+assert.equal(c.isQueuedState('cancelling'), false);
+assert.equal(c.isQueuedState('done'), false);
+assert.equal(c.isQueuedState(null), false);
+"""
+    )
+
+
+def test_job_state_label():
+    run_node(
+        """
+assert.equal(c.jobStateLabel('queued'), 'Queued');
+assert.equal(c.jobStateLabel('requested'), 'Queued');
+assert.equal(c.jobStateLabel('running'), 'running');
+assert.equal(c.jobStateLabel('cancelling'), 'cancelling');
+assert.equal(c.jobStateLabel('done'), 'done');
+assert.equal(c.jobStateLabel(''), 'unknown');
+assert.equal(c.jobStateLabel(null), 'unknown');
+"""
+    )
+
+
+def test_job_state_class():
+    run_node(
+        """
+assert.equal(c.jobStateClass('queued'), 'curator-queued');
+assert.equal(c.jobStateClass('requested'), 'curator-queued');
+assert.equal(c.jobStateClass('running'), 'curator-throttled');
+assert.equal(c.jobStateClass('cancelling'), 'curator-throttled');
+assert.equal(c.jobStateClass('failed'), 'curator-bad');
+assert.equal(c.jobStateClass('cancelled'), 'curator-unknown');
+assert.equal(c.jobStateClass('done'), 'curator-ok');
+assert.equal(c.jobStateClass(null), 'curator-unknown');
+"""
+    )
+
+
+def test_now_counts_never_counts_queued_as_running():
+    run_node(
+        """
+const jobs = [
+  {id: 'a', state: 'queued'},
+  {id: 'b', state: 'requested'},
+  {id: 'c', state: 'running'},
+  {id: 'd', state: 'cancelling'},
+  {id: 'e', state: 'done'},
+];
+assert.deepEqual(c.nowCounts(jobs), {running: 2, queued: 2});
+assert.deepEqual(c.nowCounts([]), {running: 0, queued: 0});
+assert.deepEqual(c.nowCounts(null), {running: 0, queued: 0});
+assert.deepEqual(c.nowCounts([{state: 'running'}]), {running: 1, queued: 0});
+"""
+    )
+
+
+def test_curator_view_has_queued_pill_style():
+    html = INDEX_HTML.read_text()
+    assert "#view-curator .curator-queued {" in html

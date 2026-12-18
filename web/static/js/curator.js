@@ -24,6 +24,41 @@ function isActive(state) {
     return ['requested', 'queued', 'running', 'cancelling', 'paused_checking', 'starting'].includes(state);
 }
 
+// A job submitted to the scheduler but not executing yet. 'requested' is the
+// legacy state name for the same thing; both render as Queued.
+function isQueuedState(state) {
+    return ['queued', 'requested'].includes(state);
+}
+
+// Human label for a job state pill. Queued jobs say "Queued" so a waiting job
+// is never mistaken for a running one.
+function jobStateLabel(state) {
+    if (isQueuedState(state)) return 'Queued';
+    return String(state == null || state === '' ? 'unknown' : state);
+}
+
+// Job-pill badge class: teal for queued, amber for active, red for failed,
+// gray for cancelled/unknown, green for finished.
+function jobStateClass(state) {
+    if (isQueuedState(state)) return 'curator-queued';
+    if (isActive(state)) return 'curator-throttled';
+    if (state === 'failed') return 'curator-bad';
+    if (!state || state === 'unknown' || state === 'cancelled') return 'curator-unknown';
+    return 'curator-ok';
+}
+
+// Splits the Now card's jobs into running vs queued so the header count never
+// counts a queued job as running.
+function nowCounts(jobs) {
+    const counts = { running: 0, queued: 0 };
+    (jobs || []).forEach((job) => {
+        const state = job && job.state;
+        if (isQueuedState(state)) counts.queued += 1;
+        else if (['running', 'cancelling', 'paused_checking', 'starting'].includes(state)) counts.running += 1;
+    });
+    return counts;
+}
+
 function reviewLabel(review) {
     const decision = review && review.decision;
     if (decision === 'accepted') return 'Accepted';
@@ -243,6 +278,10 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {
     shortModel,
     formatDuration,
     isActive,
+    isQueuedState,
+    jobStateLabel,
+    jobStateClass,
+    nowCounts,
     reviewLabel,
     qualityByModel,
     modelRows,
@@ -316,13 +355,6 @@ if (typeof document !== 'undefined') {
             if (['rate_limited', 'capacity_limited', 'quota_exhausted'].includes(state)) return 'curator-throttled';
             if (!state || state === 'unknown') return 'curator-unknown';
             return 'curator-bad';
-        }
-
-        function jobStateClass(state) {
-            if (isActive(state)) return 'curator-throttled';
-            if (state === 'failed') return 'curator-bad';
-            if (!state || state === 'unknown' || state === 'cancelled') return 'curator-unknown';
-            return 'curator-ok';
         }
 
         function routeState(row) {
@@ -406,7 +438,7 @@ if (typeof document !== 'undefined') {
                         <div class="curator-now-title">${escapeHtml(title)}</div>
                         <div class="curator-now-meta">
                             <span class="curator-model">${escapeHtml(model)}</span>
-                            <span class="curator-pill ${jobStateClass(job.state)}">${escapeHtml(job.state || 'unknown')}</span>
+                            <span class="curator-pill ${jobStateClass(job.state)}">${escapeHtml(jobStateLabel(job.state))}</span>
                             <span class="curator-muted">elapsed <span class="curator-elapsed" data-started-at="${escapeHtml(started)}">${escapeHtml(elapsed)}</span></span>
                             <span class="curator-muted">attempts ${attempts}</span>
                         </div>
@@ -417,7 +449,13 @@ if (typeof document !== 'undefined') {
                     </div>
                 </div>`;
             }).join('');
-            return `<div class="curator-card"><div class="curator-card-title">Now (${nowJobs.length})</div>${rows}</div>`;
+            // Queued jobs are never counted as running: the header separates
+            // the two counts whenever anything is waiting.
+            const counts = nowCounts(nowJobs);
+            const title = counts.queued > 0
+                ? `Now (${counts.running} running, ${counts.queued} queued)`
+                : `Now (${nowJobs.length})`;
+            return `<div class="curator-card"><div class="curator-card-title">${escapeHtml(title)}</div>${rows}</div>`;
         }
 
         function renderRecent(recentJobs) {
@@ -435,7 +473,7 @@ if (typeof document !== 'undefined') {
                 const reviewPill = needsReview ? '<span class="curator-pill curator-throttled">Needs review</span>' : '';
                 return `<button type="button" class="curator-job" data-job="${escapeHtml(job.id)}">
                         <span class="curator-job-line1">
-                            <span class="curator-pill ${jobStateClass(job.state)}">${escapeHtml(job.state || 'unknown')}</span>
+                            <span class="curator-pill ${jobStateClass(job.state)}">${escapeHtml(jobStateLabel(job.state))}</span>
                             <span class="curator-job-title">${escapeHtml(title)}</span>
                         </span>
                         <span class="curator-job-line2">

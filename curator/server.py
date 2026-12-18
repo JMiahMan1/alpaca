@@ -33,8 +33,10 @@ inside the worktree, on free models only, rotating to another provider when
 one throttles (the same supervised run as ``python -m curator run``). It is
 off until ``CURATOR_WORKTREE_ROOTS`` names the directories a job may work in
 (``os.pathsep``-separated), and a job's worktree must be inside one of them.
-Jobs run one at a time in submission order; follow one with
-``GET /api/jobs/{job_id}/events``.
+Jobs run in parallel when their capacity gates allow: one job per worktree,
+local (GPU) jobs one at a time, and online jobs bounded by their provider
+account's capacity. A job waits in state ``queued`` until its gates open;
+follow one with ``GET /api/jobs/{job_id}/events``.
 """
 
 from __future__ import annotations
@@ -66,10 +68,11 @@ from .api import (
     job_artifact_dir,
     make_harness_launcher,
 )
-from .catalog import LOCAL_PRIVACY_CLASS, _strip_local_prefix
+from .catalog import LOCAL_OPENCODE_PROVIDER, LOCAL_PRIVACY_CLASS, _strip_local_prefix
 from .harness import OpenCodeClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route
+from .scheduler import JobDispatcher
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
 from .store import Store, utc_now_iso
 from .supervisor import TERMINAL_STATES
@@ -98,10 +101,14 @@ MAX_BRIEF_CHARS = 200_000
 class JobQueue:
     """Single-worker priority queue for curator jobs.
 
-    Jobs run one at a time: one GPU holds one model and a second run would
-    replace the supervisor's launcher mid-job, so later submissions wait their
-    turn. Each submission is ordered by ``(lane, priority, seq)`` - lower lane
-    and lower priority run first, with submission order breaking ties.
+    Jobs run one at a time. Each submission is ordered by ``(lane, priority,
+    seq)`` - lower lane and lower priority run first, with submission order
+    breaking ties.
+
+    The HTTP service now uses :class:`curator.scheduler.JobDispatcher`, which
+    runs jobs in parallel within capacity gates; this deterministic
+    single-worker queue remains for the ordering tests and as the simplest
+    possible executor.
     """
 
     def __init__(self, *, thread_name_prefix: str = "curator-job") -> None:
@@ -257,11 +264,53 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
 
 
 def harness_job_runner(curator: CuratorAPI, request: RunRequest, job_id: str) -> Any:
-    """Run one submitted job the way ``python -m curator run`` does."""
+    """Run one submitted job the way ``python -m curator run`` does.
+
+    The launcher binds this job's worktree log path. Parallel jobs run
+    beside each other, so each job installs its own launcher on the
+    supervisor instead of replacing a shared one mid-run.
+    """
     log_dir = str(job_artifact_dir(job_id) / "attempts")
     harness = curator.harness or curator.supervisor.harness
-    curator.supervisor.launcher = make_harness_launcher(harness, worktree=request.worktree, log_dir=log_dir)
-    return curator.run_job(request, job_id=job_id)
+    launcher = make_harness_launcher(harness, worktree=request.worktree, log_dir=log_dir)
+    curator.supervisor.set_job_launcher(job_id, launcher)
+    try:
+        return curator.run_job(request, job_id=job_id)
+    finally:
+        curator.supervisor.clear_job_launcher(job_id)
+
+
+def classify_job(curator: CuratorAPI, request: RunRequest) -> tuple[bool, str]:
+    """Decide whether a submitted job runs on the local GPU, and its provider group.
+
+    The dispatcher gates parallel starts on this: local (GPU) jobs run one at
+    a time; online jobs respect their provider account's capacity. ``model``
+    is the route's native_id; with no model, policy's privacy rule decides
+    ('private' means local-only routes, 'dev' allows any free route).
+    """
+    model = (request.model or "").strip()
+    if model:
+        if model.startswith(LOCAL_OPENCODE_PROVIDER + "/"):
+            return True, "local:single-gpu"
+        row = curator.store.fetchone(
+            "SELECT provider_id, concurrency_group, privacy_class FROM routes"
+            " WHERE native_id=? AND tombstoned=0 ORDER BY enabled DESC, provider_id",
+            (model,),
+        )
+        if row is not None:
+            group = str(row["concurrency_group"] or "")
+            if str(row["privacy_class"] or "") == LOCAL_PRIVACY_CLASS:
+                return True, group or "local:single-gpu"
+            if not group:
+                provider = str(row["provider_id"] or "")
+                group = f"account:{provider}" if provider else ""
+            return False, group
+        # Unknown model: policy selection fails the job anyway; treat it as
+        # online with no queue gate rather than guessing a capacity.
+        return False, ""
+    if request.privacy == "private":
+        return True, "local:single-gpu"
+    return False, ""
 
 
 def _token() -> str:
@@ -381,9 +430,11 @@ def create_app(
 
     app = FastAPI(title="Alpaca curator", version=__version__, lifespan=lifespan)
     app.state.curator = curator
-    # One job at a time: the supervisor's launcher is per run, and a second
-    # run would replace it mid-job. Later submissions wait their turn.
-    jobs_pool = JobQueue(thread_name_prefix="curator-job")
+    # Parallel job execution, bounded by capacity gates: one job per
+    # worktree, local (GPU) jobs one at a time, online jobs limited by their
+    # provider account's capacity. Entries wait in lane/priority order until
+    # their gates open; a blocked entry never freezes the jobs behind it.
+    jobs_pool = JobDispatcher(leases=curator.leases, thread_name_prefix="curator-job")
     app.state.jobs_pool = jobs_pool
     pending: set[str] = set()
     pending_lock = threading.Lock()
@@ -394,6 +445,15 @@ def create_app(
 
     def run_submitted(request: RunRequest, job_id: str) -> None:
         try:
+            # A job cancelled while it waited in the queue must never start:
+            # the cancel may have landed between the dispatcher's gate check
+            # and this worker's first instruction, so re-check the durable
+            # state before any work, selection, or event.
+            row = curator.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+            current = str(row["state"]) if row is not None else ""
+            if current in TERMINAL_STATES:
+                log.info("curator job %s ended as %s before starting; not running it", job_id, current)
+                return
             runner(curator, request, job_id)
         except Exception as exc:  # a crashed run must still end as failed, never stay queued
             log.exception("curator job %s crashed", job_id)
@@ -459,15 +519,20 @@ def create_app(
         )
         job_id = job["id"]
         curator.store.execute(
-            "UPDATE jobs SET brief_path=?, state='requested', updated_at=? WHERE id=?",
+            "UPDATE jobs SET brief_path=?, state='queued', updated_at=? WHERE id=?",
             (brief_path, utc_now_iso(), job_id),
         )
+        is_local, group = classify_job(curator, fixup_run)
         with pending_lock:
             pending.add(job_id)
         jobs_pool.submit(
             lambda _run=fixup_run, _job_id=job_id: run_submitted(_run, _job_id),
             lane=fixup_run.lane,
             priority=fixup_run.priority,
+            job_id=job_id,
+            worktree=fixup_run.worktree,
+            is_local=is_local,
+            group=group,
         )
 
     def trigger_auto_ai_review(job_id: str) -> None:
@@ -499,9 +564,10 @@ def create_app(
         """Queue again the jobs a restart cut off.
 
         Jobs run in this process only, so after a restart no job is running:
-        a job still marked requested or running was interrupted and would stay
-        that way forever, and its route leases would block the next job until
-        they expired. The leases are dropped and each job runs again, oldest
+        a job still marked requested, queued, or running was interrupted and
+        would stay that way forever, and its route leases would block the next
+        job until they expired. The leases are dropped and each job goes back
+        to state 'queued' (never a fake 'running') and runs again, oldest
         first, in its worktree as the interrupted run left it.
         """
         curator.store.execute("DELETE FROM leases")
@@ -518,7 +584,7 @@ def create_app(
         rows = curator.store.fetchall(
             "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by, requested_model,"
             " min_context, needs_vision, small_fix, owner_scope FROM jobs"
-            " WHERE state IN ('requested', 'running') ORDER BY lane, priority, created_at"
+            " WHERE state IN ('requested', 'queued', 'running') ORDER BY lane, priority, created_at"
         )
         resumed = []
         for row in rows:
@@ -543,10 +609,22 @@ def create_app(
                 small_fix=bool(row["small_fix"]),
                 owner_scope=row["owner_scope"] or "",
             )
+            # An interrupted job is queued again, never fake-running: it waits
+            # for its capacity gates like any fresh submission.
+            curator.store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
+            is_local, group = classify_job(curator, run)
             curator.supervisor.emit(job_id, "RESUMED", {"job_id": job_id, "reason": "curator restarted"})
             with pending_lock:
                 pending.add(job_id)
-            jobs_pool.submit(lambda _run=run, _job_id=job_id: run_submitted(_run, _job_id), lane=run.lane, priority=run.priority)
+            jobs_pool.submit(
+                lambda _run=run, _job_id=job_id: run_submitted(_run, _job_id),
+                lane=run.lane,
+                priority=run.priority,
+                job_id=job_id,
+                worktree=run.worktree,
+                is_local=is_local,
+                group=group,
+            )
             resumed.append(job_id)
         if resumed:
             log.info("resumed %d interrupted curator jobs: %s", len(resumed), ", ".join(resumed))
@@ -856,6 +934,11 @@ def create_app(
             small_fix=run.small_fix,
             owner_scope=run.owner_scope,
         )
+        # Explicit queued state: the job is submitted to the scheduler but is
+        # not executing yet. It turns 'running' atomically when a worker
+        # starts it; until then it holds no leases and makes no attempts.
+        curator.store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
+        is_local, group = classify_job(curator, run)
         with pending_lock:
             ahead = len(pending)
             pending.add(job_id)
@@ -863,6 +946,10 @@ def create_app(
             lambda _run=run, _job_id=job_id: run_submitted(_run, _job_id),
             lane=run.lane,
             priority=run.priority,
+            job_id=job_id,
+            worktree=run.worktree,
+            is_local=is_local,
+            group=group,
         )
         job = curator.job(job_id) or {}
         return {
@@ -898,6 +985,11 @@ def create_app(
         if curator.job(job_id) is None:
             raise HTTPException(status_code=404, detail="no such job")
         state = curator.supervisor.cancel(job_id)
+        # A queued job leaves the dispatcher's queue too, so it can never
+        # start. Running jobs are unaffected here; their cancel travels
+        # through the supervisor. The worker re-checks the durable state
+        # before running, which covers the race between these two steps.
+        jobs_pool.cancel(job_id)
         if state == "cancelling":
             # A run killed outside the server can never see this cancel:
             # finish the job now instead of leaving it in 'cancelling'. A
