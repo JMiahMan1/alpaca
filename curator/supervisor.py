@@ -666,6 +666,33 @@ Launcher = Callable[[PlanEntry, str, bool, AttemptState], Any]
 TERMINAL_STATES = frozenset({"done", "failed", "awaiting_review", "cancelled", "rejected"})
 
 
+def process_group_alive(pgid_text: str | None) -> bool:
+    """True when the process group recorded on an attempt is still alive.
+
+    ``os.killpg`` with signal 0 is the portable liveness probe: a dead group
+    raises ProcessLookupError, and PermissionError means the group exists but
+    belongs to another user, which is still alive. Anything unparseable or
+    missing counts as dead, never as immortal.
+    """
+    if not pgid_text:
+        return False
+    try:
+        pgid = int(str(pgid_text))
+    except (TypeError, ValueError):
+        return False
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 class JobCancelled(Exception):
     """A cancel landed: the run stops and the job ends cancelled."""
 
@@ -878,6 +905,93 @@ class Supervisor:
         self.emit(job_id, "CANCELLED", {"job_id": job_id, "was": state})
         return "cancelled"
 
+    def close_orphaned_attempts(self, job_id: str, error_class: str) -> None:
+        """Close every still-open attempt row of a job with no live process.
+
+        An attempt row is only closed by the run that owns it. When that run
+        is killed outside the server, the row stays open forever; closing it
+        here records what happened instead.
+        """
+        self.store.execute(
+            "UPDATE attempts SET ended_at=?, exit_code=-1, error_class=?, result_class='finished'"
+            " WHERE job_id=? AND ended_at IS NULL",
+            (utc_now_iso(), error_class, job_id),
+        )
+
+    def _cancel_observer_alive(self, job: dict[str, Any]) -> bool:
+        """True when something could still see the cancel and act on it.
+
+        Either an attempt whose process group is alive, or an unexpired lease
+        held by this job's worker. A cancelling job with neither is an
+        orphan: the run that would poll the cancel was killed outside the
+        server, so nothing will ever read it.
+        """
+        rows = self.store.fetchall(
+            "SELECT process_group FROM attempts WHERE job_id=? AND ended_at IS NULL", (job["id"],)
+        )
+        for row in rows:
+            if process_group_alive(row["process_group"]):
+                return True
+        if self.leases is not None and self.leases.owner_holds_live_lease(job["id"]):
+            return True
+        return False
+
+    def reconcile_stale_cancelling(self, job_id: str) -> str:
+        """Finish a cancelling job whose run is dead, or return its state.
+
+        A job stuck in ``cancelling`` with no live attempt process and no live
+        lease can never see its cancel: the run that would poll it was killed
+        outside the server. Such a job is cancelled at once, with its open
+        attempt rows closed, so it does not sit there forever. A job that
+        still has a live observer is left alone; its worker sees the cancel
+        at the next poll and finishes the job itself.
+        """
+        job = self.job(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        if job["state"] != "cancelling":
+            return job["state"]
+        if self._cancel_observer_alive(job):
+            return job["state"]
+        self._set_state(job_id, "cancelled")
+        self.close_orphaned_attempts(job_id, "cancelled")
+        self.emit(
+            job_id,
+            "CANCELLED",
+            {"job_id": job_id, "was": "cancelling", "reason": "no live worker or lease: the run was killed"},
+            dedupe=f"cancelled:{job_id}:reconciled",
+        )
+        return "cancelled"
+
+    def mark_interrupted(self, job_id: str, reason: str) -> str:
+        """Mark a job terminal after its run died without a decision.
+
+        The detached CLI run calls this from its signal and exit handlers, so
+        a killed run never leaves an open job row behind. A cancelled or
+        cancelling job finishes its cancel; any other live state ends failed,
+        because the run neither finished nor was asked to stop.
+        """
+        job = self.job(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        state = job["state"]
+        if state in TERMINAL_STATES:
+            return state
+        if state in ("cancelling", "cancelled"):
+            self._set_state(job_id, "cancelled")
+            self.close_orphaned_attempts(job_id, "cancelled")
+            self.emit(
+                job_id,
+                "CANCELLED",
+                {"job_id": job_id, "was": "cancelling", "reason": reason},
+                dedupe=f"cancelled:{job_id}:reconciled",
+            )
+            return "cancelled"
+        self._set_state(job_id, "failed")
+        self.close_orphaned_attempts(job_id, "interrupted")
+        self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
+        return "failed"
+
     def _cancel_requested(self, job_id: str) -> bool:
         row = self.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
         return bool(row) and row["state"] in ("cancelling", "cancelled")
@@ -887,8 +1001,12 @@ class Supervisor:
         try:
             return self._run(job_id, selection)
         except JobCancelled:
-            self._set_state(job_id, "cancelled")
-            self.emit(job_id, "CANCELLED", {"job_id": job_id, "was": "running"})
+            # The reconcile path may already have closed this job out; only
+            # finish the cancel when the row is not terminal yet.
+            row = self.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+            if row is None or row["state"] != "cancelled":
+                self._set_state(job_id, "cancelled")
+                self.emit(job_id, "CANCELLED", {"job_id": job_id, "was": "running"})
             return {"status": "cancelled"}
         except WriterSurvived:
             self._set_state(job_id, "failed")

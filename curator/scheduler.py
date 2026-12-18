@@ -117,6 +117,22 @@ class LeaseManager:
                 live.append(row)
         return live
 
+    def owner_holds_live_lease(self, owner_id: str, now_epoch: float | None = None) -> bool:
+        """True when this owner still holds at least one unexpired lease.
+
+        Used to tell a live worker from an orphaned job row: a run killed
+        outside the server stops heartbeating, so its lease expires, while a
+        live worker keeps it. An unparseable or missing expiry counts as
+        expired, never as an immortal lease.
+        """
+        now = now_epoch if now_epoch is not None else self.clock()
+        rows = self.store.fetchall("SELECT expires_at FROM leases WHERE owner_id=?", (owner_id,))
+        for row in rows:
+            expires = _iso_epoch(row["expires_at"])
+            if expires is not None and expires > now:
+                return True
+        return False
+
     def acquire(self, group: str, owner_id: str, ttl_s: float = LEASE_TTL_S, now_epoch: float | None = None) -> Lease | None:
         """Acquire one slot of a group, or None when the group is at capacity.
 
