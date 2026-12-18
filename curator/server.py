@@ -22,7 +22,9 @@ Endpoints::
     GET  /api/track-record            each model's record on our own jobs
     POST /api/jobs                    run a brief on free models (202, background)
     GET  /api/jobs                    jobs, newest first, ?limit=<1..500>
+    GET  /api/jobs/overview           bounded monitoring view, ?active_only=&state=&limit=&log_lines=
     GET  /api/jobs/{job_id}           one job
+    GET  /api/jobs/{job_id}/status    compact job view with report content and log tail
     GET  /api/jobs/{job_id}/events    persisted events, ?after=&limit=&hide_heartbeats=
     POST /api/jobs/{job_id}/review   record a review verdict (round, decision)
 
@@ -60,7 +62,10 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .api import (
+    LOG_TAIL_DEFAULT,
+    OVERVIEW_DEFAULT_LIMIT,
     PROBE_TIERS,
+    HARNESS_NAMES,
     CuratorAPI,
     LocalProbeBusy,
     RunRequest,
@@ -70,6 +75,7 @@ from .api import (
 )
 from .catalog import LOCAL_OPENCODE_PROVIDER, LOCAL_PRIVACY_CLASS, _strip_local_prefix
 from .harness import OpenCodeClient
+from .pi_client import PiClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route
 from .scheduler import JobDispatcher
@@ -91,7 +97,7 @@ log = logging.getLogger("curator.server")
 # paid run stays a deliberate `python -m curator run --allow-paid`.
 JOB_FIELDS = {
     "brief", "brief_path", "worktree", "kind", "lane", "priority", "privacy", "model",
-    "min_context", "needs_vision", "small_fix", "owner_scope", "requested_by",
+    "min_context", "needs_vision", "small_fix", "owner_scope", "requested_by", "harness",
 }
 PAID_FIELDS = {"free_only", "allow_paid", "max_cost_microusd"}
 PRIVACY_VALUES = ("private", "dev")
@@ -225,6 +231,13 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
     lane = _int_field(body, "lane", 3, 0, 9) or 0
     priority = _int_field(body, "priority", 3, 0, 9) or 0
     min_context = _int_field(body, "min_context", None, 1, 10_000_000)
+    # Exactly the CLI's choices: no case folding, no aliases. An unknown name
+    # is a 422 before anything durable is written.
+    harness = body.get("harness", "opencode")
+    if not isinstance(harness, str) or harness not in HARNESS_NAMES:
+        raise HTTPException(
+            status_code=422, detail=f"harness must be one of: {', '.join(HARNESS_NAMES)}"
+        )
 
     brief, brief_path = body.get("brief"), body.get("brief_path")
     if (brief is None) == (brief_path is None):
@@ -260,6 +273,7 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         small_fix=bool(body.get("small_fix", False)),
         owner_scope=str(body.get("owner_scope") or ""),
         requested_by=str(body.get("requested_by") or "http")[:64],
+        harness=harness,
     )
 
 
@@ -271,7 +285,9 @@ def harness_job_runner(curator: CuratorAPI, request: RunRequest, job_id: str) ->
     supervisor instead of replacing a shared one mid-run.
     """
     log_dir = str(job_artifact_dir(job_id) / "attempts")
-    harness = curator.harness or curator.supervisor.harness
+    harness = curator.harness_for(request.harness)
+    if harness is None:
+        raise RuntimeError(f"unknown harness {request.harness!r}: not registered with the curator")
     launcher = make_harness_launcher(harness, worktree=request.worktree, log_dir=log_dir)
     curator.supervisor.set_job_launcher(job_id, launcher)
     try:
@@ -399,11 +415,13 @@ def create_app(
     else:
         # The service builds its own API, so it wires a real probe executor
         # through the harness: on-demand probes run the one-line probe, they do
-        # not fall back to shelling out to the CLI.
+        # not fall back to shelling out to the CLI. OpenCode stays the default
+        # harness; PI is registered alongside it for jobs that ask for it.
         harness = OpenCodeClient()
         curator = CuratorAPI(
             store or Store(),
             harness=harness,
+            harnesses={"opencode": harness, "pi": PiClient()},
             probe_executor=default_probe_executor(harness),
             opencode_config_dir=os.environ.get("CURATOR_OPENCODE_CONFIG_DIR")
             or (Path.home() / ".config" / "opencode"),
@@ -516,6 +534,8 @@ def create_app(
             needs_vision=bool(job.get("needs_vision")),
             small_fix=bool(job.get("small_fix")),
             owner_scope=job.get("owner_scope") or "",
+            # A fixup re-runs the job on the harness the job itself uses.
+            harness=str(job.get("harness") or "opencode"),
         )
         job_id = job["id"]
         curator.store.execute(
@@ -583,7 +603,7 @@ def create_app(
             )
         rows = curator.store.fetchall(
             "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by, requested_model,"
-            " min_context, needs_vision, small_fix, owner_scope FROM jobs"
+            " min_context, needs_vision, small_fix, owner_scope, harness FROM jobs"
             " WHERE state IN ('requested', 'queued', 'running') ORDER BY lane, priority, created_at"
         )
         resumed = []
@@ -608,6 +628,7 @@ def create_app(
                 needs_vision=bool(row["needs_vision"]),
                 small_fix=bool(row["small_fix"]),
                 owner_scope=row["owner_scope"] or "",
+                harness=str(row["harness"] or "opencode"),
             )
             # An interrupted job is queued again, never fake-running: it waits
             # for its capacity gates like any fresh submission.
@@ -933,6 +954,7 @@ def create_app(
             needs_vision=run.needs_vision,
             small_fix=run.small_fix,
             owner_scope=run.owner_scope,
+            harness=run.harness,
         )
         # Explicit queued state: the job is submitted to the scheduler but is
         # not executing yet. It turns 'running' atomically when a worker
@@ -968,6 +990,24 @@ def create_app(
         rows = curator.jobs(limit=max(1, min(500, limit)))
         return {"count": len(rows), "jobs": rows}
 
+    @app.get("/api/jobs/overview", dependencies=auth)
+    def jobs_overview(
+        limit: int = OVERVIEW_DEFAULT_LIMIT,
+        active_only: bool = False,
+        state: str | None = None,
+        log_lines: int = LOG_TAIL_DEFAULT,
+    ) -> dict[str, Any]:
+        """Bounded monitoring view: recent jobs with report summaries and log tails.
+
+        ``active_only=true`` keeps only the states a run is still in; ``state``
+        keeps exactly one state. Log tails are redacted and bounded; file reads
+        stay inside each job's own worktree and artifact directory.
+        """
+        rows = curator.jobs_overview(
+            limit=limit, active_only=active_only, state=state, log_lines=log_lines
+        )
+        return {"count": len(rows), "jobs": rows}
+
     @app.get("/api/jobs/{job_id}", dependencies=auth)
     def job(job_id: str) -> dict[str, Any]:
         row = curator.job(job_id)
@@ -978,6 +1018,14 @@ def create_app(
                 row = curator.job(job_id) or row
         except Exception:
             log.exception("reconcile of cancelling job %s failed", job_id)
+        return row
+
+    @app.get("/api/jobs/{job_id}/status", dependencies=auth)
+    def job_status(job_id: str, log_lines: int = LOG_TAIL_DEFAULT) -> dict[str, Any]:
+        """One job's compact monitoring view, with the full report when present."""
+        row = curator.job_status(job_id, log_lines=log_lines)
+        if row is None:
+            raise HTTPException(status_code=404, detail="no such job")
         return row
 
     @app.post("/api/jobs/{job_id}/cancel", dependencies=auth)

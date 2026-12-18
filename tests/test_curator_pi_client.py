@@ -1,0 +1,480 @@
+"""PiClient: command construction, session-file reading, run/resume/cancel.
+
+Hermetic by construction: a fake ``pi`` script records its argv and writes a
+session file like the real PI does, and every session file is a fixture in a
+temporary directory. No test shells out to the real PI or opens a socket.
+"""
+
+from __future__ import annotations
+
+import json
+import stat
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from curator.harness import canonical, detect_tool_loop, running_shell_tool_secs
+from curator.pi_client import (
+    PiClient,
+    default_agent_dir,
+    default_sessions_dir,
+    iso_to_epoch,
+    pi_command,
+    read_entries,
+    split_model,
+)
+
+# The fake PI: records its argv, writes a session file with a header and one
+# assistant message under the sessions root, then emits JSONL events on stdout.
+FAKE_PI = """#!/bin/sh
+printf '%s\\n' "$@" > "$PI_TEST_ARGV_FILE"
+SESSION_ID="fake-session-1"
+SESSION_FILE="$PI_TEST_SESSIONS/--fake-group--/2026-01-01T00-00-00_${SESSION_ID}.jsonl"
+mkdir -p "$(dirname "$SESSION_FILE")"
+NOW="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+{
+  printf '{"type":"session","version":3,"id":"%s","timestamp":"%s","cwd":"%s"}\\n' "$SESSION_ID" "$NOW" "$PWD"
+  printf '{"type":"message","id":"e1","parentId":"","timestamp":"%s","message":{"role":"user","content":[{"type":"text","text":"do it"}]}}\\n' "$NOW"
+  printf '{"type":"message","id":"e2","parentId":"e1","timestamp":"%s","message":{"role":"assistant","api":"openai","provider":"openrouter","model":"test","content":[{"type":"text","text":"working on it"}]}}\\n' "$NOW"
+} > "$SESSION_FILE"
+printf '{"type":"agent_start"}\\n'
+printf '{"type":"agent_end","messages":[]}\\n'
+exit 0
+"""
+
+
+def fake_pi(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sessions_dir: Path) -> tuple[Path, Path]:
+    """Install a fake ``pi`` binary; returns (binary path, argv capture path)."""
+    binary = tmp_path / "fake-pi"
+    binary.write_text(FAKE_PI, encoding="utf-8")
+    binary.chmod(binary.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    argv_file = tmp_path / "pi-argv.txt"
+    monkeypatch.setenv("PI_TEST_ARGV_FILE", str(argv_file))
+    monkeypatch.setenv("PI_TEST_SESSIONS", str(sessions_dir))
+    return binary, argv_file
+
+
+def write_session(
+    sessions_dir: Path,
+    session_id: str,
+    cwd: str,
+    entries: list[dict[str, Any]],
+    *,
+    timestamp: str = "2026-01-01T00:00:00.000Z",
+) -> Path:
+    """One PI session file: a header plus the given entries."""
+    directory = sessions_dir / "--fake-group--"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"2026-01-01T00-00-00_{session_id}.jsonl"
+    header = {"type": "session", "version": 3, "id": session_id, "timestamp": timestamp, "cwd": cwd}
+    lines = [json.dumps(header)] + [json.dumps(entry) for entry in entries]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def message_entry(entry_id: str, role: str, content: Any, timestamp: str) -> dict[str, Any]:
+    return {
+        "type": "message",
+        "id": entry_id,
+        "parentId": "",
+        "timestamp": timestamp,
+        "message": {"role": role, "content": content},
+    }
+
+
+# ------------------------------------------------------------------ argv shape
+
+
+@pytest.mark.parametrize(
+    ("native_id", "expected"),
+    [
+        ("openrouter/anthropic/claude-x", ("openrouter", "anthropic/claude-x")),
+        ("nvidia/meta/llama-3.3-70b", ("nvidia", "meta/llama-3.3-70b")),
+        ("opencode_zen/some-model", ("opencode", "some-model")),
+        ("hf/some-model", ("huggingface", "some-model")),
+        ("gemini/some-model", ("google", "some-model")),
+        ("claude/some-model", ("anthropic", "some-model")),
+        # A prefix PI does not know natively still passes through: the host's
+        # models.json may define it as a custom provider.
+        ("orcarouter/some/model", ("orcarouter", "some/model")),
+        ("qwen3-30b--q4_k_m", ("", "qwen3-30b--q4_k_m")),
+        ("", ("", "")),
+    ],
+)
+def test_split_model_maps_provider_prefixes(native_id: str, expected: tuple[str, str]):
+    assert split_model(native_id) == expected
+
+
+def test_pi_command_carries_provider_model_and_json_mode():
+    argv = pi_command("pi", "openrouter/deepseek/deepseek-v3")
+    assert argv == [
+        "pi",
+        "--provider",
+        "openrouter",
+        "--model",
+        "deepseek/deepseek-v3",
+        "--print",
+        "--mode",
+        "json",
+    ]
+
+
+def test_pi_command_omits_provider_without_a_prefix():
+    argv = pi_command("pi", "plain-model")
+    assert "--provider" not in argv
+    assert argv[:3] == ["pi", "--model", "plain-model"]
+
+
+def test_pi_command_resume_adds_session():
+    argv = pi_command("pi", "openrouter/x", session_id="abc-123")
+    assert argv[-2:] == ["--session", "abc-123"]
+
+
+# ------------------------------------------------------------- agent directory
+
+
+def test_default_agent_dir_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("CURATOR_PI_HOME", raising=False)
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert default_agent_dir() == tmp_path / ".pi" / "agent"
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "custom"))
+    assert default_agent_dir() == tmp_path / "custom"
+    monkeypatch.setenv("CURATOR_PI_HOME", str(tmp_path / "override"))
+    assert default_agent_dir() == tmp_path / "override"
+
+
+def test_default_sessions_dir_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("PI_CODING_AGENT_SESSION_DIR", raising=False)
+    assert default_sessions_dir(tmp_path / "agent") == tmp_path / "agent" / "sessions"
+    monkeypatch.setenv("PI_CODING_AGENT_SESSION_DIR", str(tmp_path / "elsewhere"))
+    assert default_sessions_dir(tmp_path / "agent") == tmp_path / "elsewhere"
+
+
+def test_iso_to_epoch_tolerates_malformed():
+    assert iso_to_epoch("2026-01-01T00:00:00.000Z") == pytest.approx(1767225600.0)
+    assert iso_to_epoch(None) is None
+    assert iso_to_epoch("not a date") is None
+
+
+# ------------------------------------------------------------------ run/probe
+
+
+def test_probe_runs_pi_in_json_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    sessions_dir = tmp_path / "sessions"
+    binary, argv_file = fake_pi(tmp_path, monkeypatch, sessions_dir)
+    client = PiClient(binary=str(binary), agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
+    result = client.probe("openrouter/test-model", "say ok", cwd=str(tmp_path), timeout=10.0)
+    assert result.returncode == 0
+    assert "agent_start" in result.stdout
+    argv = argv_file.read_text(encoding="utf-8").splitlines()
+    assert argv[:2] == ["--provider", "openrouter"]
+    assert "--model" in argv and "test-model" in argv
+    assert "--print" in argv and "--mode" in argv and "json" in argv
+    assert argv[-1] == "say ok"  # the prompt is the trailing positional
+
+
+def test_run_streams_events_to_the_log_and_creates_a_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    sessions_dir = tmp_path / "sessions"
+    binary, argv_file = fake_pi(tmp_path, monkeypatch, sessions_dir)
+    client = PiClient(binary=str(binary), agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
+    log_path = tmp_path / "attempt.log"
+    handle = client.run("openrouter/test-model", "do the thing", cwd=str(worktree), log_path=str(log_path))
+    assert handle.wait(timeout=20.0) == 0
+    log = log_path.read_text(encoding="utf-8")
+    assert "agent_start" in log and "agent_end" in log
+    argv = argv_file.read_text(encoding="utf-8").splitlines()
+    assert argv[-1] == "do the thing"
+    assert "--session" not in argv
+    # The session the fake PI wrote is discoverable through the client.
+    sessions = client.list_sessions(cwd=str(worktree))
+    assert len(sessions) == 1
+    raw = sessions[0]
+    assert raw["id"] == "fake-session-1"
+    assert canonical(worktree) and raw["location"]["directory"]
+    assert client.sessions_in_worktree(str(worktree)) == sessions
+    # The watchdog's session helpers read the synthesized raw shape.
+    from curator.harness import session_directory, session_updated
+
+    assert session_directory(raw) == canonical(worktree)
+    assert session_updated(raw) is not None
+
+
+def test_run_resume_passes_the_session_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    sessions_dir = tmp_path / "sessions"
+    binary, argv_file = fake_pi(tmp_path, monkeypatch, sessions_dir)
+    client = PiClient(binary=str(binary), agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
+    handle = client.run(
+        "openrouter/test-model", "continue", cwd=str(tmp_path), session_id="old-session"
+    )
+    handle.wait(timeout=20.0)
+    argv = argv_file.read_text(encoding="utf-8").splitlines()
+    # The prompt stays the trailing positional; --session precedes it.
+    assert argv[-3:] == ["--session", "old-session", "continue"]
+
+
+def test_run_without_log_path_still_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    sessions_dir = tmp_path / "sessions"
+    binary, _argv_file = fake_pi(tmp_path, monkeypatch, sessions_dir)
+    client = PiClient(binary=str(binary), agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
+    handle = client.run("plain-model", "hello", cwd=str(tmp_path), log_path=None)
+    assert handle.wait(timeout=20.0) == 0
+
+
+# ------------------------------------------------------- session file reading
+
+
+def test_last_message_synthesizes_the_watchdog_message_shape(tmp_path: Path):
+    sessions_dir = tmp_path / "sessions"
+    client = PiClient(agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
+    write_session(
+        sessions_dir,
+        "sess-1",
+        "/some/worktree",
+        [
+            message_entry(
+                "a1",
+                "assistant",
+                [
+                    {"type": "thinking", "thinking": "let me think"},
+                    {"type": "text", "text": "running the tests"},
+                    {
+                        "type": "toolCall",
+                        "id": "call-1",
+                        "toolName": "bash",
+                        "arguments": {"command": "pytest -q"},
+                    },
+                ],
+                "2026-01-01T00:00:01.000Z",
+            ),
+            {
+                "type": "message",
+                "id": "t1",
+                "parentId": "a1",
+                "timestamp": "2026-01-01T00:00:05.000Z",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "call-1",
+                    "toolName": "bash",
+                    "content": [{"type": "text", "text": "12 passed"}],
+                    "isError": False,
+                    "timestamp": 1767225605000,
+                },
+            },
+        ],
+    )
+    message = client.last_message("sess-1", cwd="/some/worktree")
+    assert message is not None
+    parts = message["parts"]
+    assert [part["type"] for part in parts] == ["reasoning", "text", "tool"]
+    assert parts[0]["reasoning"] == "let me think"
+    assert parts[1]["text"] == "running the tests"
+    tool = parts[2]
+    assert tool["tool"] == "bash"
+    assert tool["state"]["status"] == "completed"
+    assert tool["state"]["input"] == {"command": "pytest -q"}
+    assert tool["state"]["output"] == "12 passed"
+    assert tool["state"]["time"]["start"] > 0
+
+
+def test_last_message_reports_a_running_tool(tmp_path: Path):
+    sessions_dir = tmp_path / "sessions"
+    client = PiClient(agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
+    write_session(
+        sessions_dir,
+        "sess-2",
+        "/some/worktree",
+        [
+            message_entry(
+                "a1",
+                "assistant",
+                [{"type": "toolCall", "id": "call-9", "toolName": "bash", "arguments": {"command": "sleep 90"}}],
+                "2026-01-01T00:00:01.000Z",
+            )
+        ],
+    )
+    message = client.last_message("sess-2", cwd="/some/worktree")
+    assert message is not None
+    tool = message["parts"][0]
+    assert tool["state"]["status"] == "running"
+    # The long-tool exemption reads exactly this shape.
+    started_ms = tool["state"]["time"]["start"]
+    assert started_ms > 0
+    age = running_shell_tool_secs(message, time.time())
+    assert age is not None and age >= 0
+
+
+def test_recent_messages_feed_loop_detection(tmp_path: Path):
+    sessions_dir = tmp_path / "sessions"
+    client = PiClient(agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
+    entries = []
+    for index in range(4):
+        stamp = f"2026-01-01T00:00:0{index + 1}.000Z"
+        entries.append(
+            message_entry(
+                f"a{index}",
+                "assistant",
+                [
+                    {
+                        "type": "toolCall",
+                        "id": f"call-{index}",
+                        "toolName": "bash",
+                        "arguments": {"command": "npm ci"},
+                    }
+                ],
+                stamp,
+            )
+        )
+        entries.append(
+            {
+                "type": "message",
+                "id": f"t{index}",
+                "parentId": "",
+                "timestamp": stamp,
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": f"call-{index}",
+                    "toolName": "bash",
+                    "content": [{"type": "text", "text": "same failure"}],
+                    "isError": True,
+                    "timestamp": 1767225600000,
+                },
+            }
+        )
+    write_session(sessions_dir, "sess-3", "/some/worktree", entries)
+    messages = client.recent_messages("sess-3", cwd="/some/worktree", limit=40)
+    assert len(messages) == 4
+    since = iso_to_epoch("2026-01-01T00:00:00.000Z") or 0.0
+    loop = detect_tool_loop(messages, since=since)
+    assert loop is not None
+    call, count = loop
+    assert call == "shell: npm ci"
+    assert count == 4
+
+
+def test_last_message_falls_back_to_the_newest_entry(tmp_path: Path):
+    sessions_dir = tmp_path / "sessions"
+    client = PiClient(agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
+    write_session(
+        sessions_dir,
+        "sess-4",
+        "/some/worktree",
+        [message_entry("u1", "user", [{"type": "text", "text": "hello"}], "2026-01-01T00:00:01.000Z")],
+    )
+    message = client.last_message("sess-4", cwd="/some/worktree")
+    assert message is not None
+    assert message["parts"][0]["text"] == "hello"
+
+
+def test_malformed_lines_are_skipped(tmp_path: Path):
+    sessions_dir = tmp_path / "sessions"
+    client = PiClient(agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
+    path = write_session(
+        sessions_dir,
+        "sess-5",
+        "/some/worktree",
+        [message_entry("a1", "assistant", [{"type": "text", "text": "ok"}], "2026-01-01T00:00:01.000Z")],
+    )
+    lines = path.read_text(encoding="utf-8").splitlines()
+    lines.insert(1, "{not json at all")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert len(client.list_sessions(cwd="/some/worktree")) == 1
+    message = client.last_message("sess-5", cwd="/some/worktree")
+    assert message is not None
+    assert len(read_entries(path)) == 2  # header + the one good entry; the corrupt line is skipped
+
+
+def test_unknown_session_is_none(tmp_path: Path):
+    client = PiClient(agent_dir=tmp_path / "agent", sessions_dir=tmp_path / "sessions")
+    assert client.last_message("nope", cwd=".") is None
+    assert client.recent_messages("nope", cwd=".") == []
+    assert client.session_detail("nope", cwd=".") is None
+    assert client.last_activity("nope") is None
+
+
+# ---------------------------------------------------- interrupt, delete, misc
+
+
+def test_interrupt_reports_file_presence(tmp_path: Path):
+    sessions_dir = tmp_path / "sessions"
+    client = PiClient(agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
+    write_session(
+        sessions_dir,
+        "sess-6",
+        "/some/worktree",
+        [message_entry("a1", "assistant", [{"type": "text", "text": "hi"}], "2026-01-01T00:00:01.000Z")],
+    )
+    # A session file with no live writer is quiesced: the interrupt succeeds.
+    assert client.interrupt_session("sess-6", cwd="/some/worktree") is True
+    assert client.interrupt_session("ghost", cwd="/some/worktree") is False
+
+
+def test_delete_session_removes_the_file(tmp_path: Path):
+    sessions_dir = tmp_path / "sessions"
+    client = PiClient(agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
+    path = write_session(
+        sessions_dir,
+        "sess-7",
+        "/some/worktree",
+        [message_entry("a1", "assistant", [{"type": "text", "text": "hi"}], "2026-01-01T00:00:01.000Z")],
+    )
+    assert client.delete_session("sess-7", cwd="/some/worktree") is True
+    assert not path.exists()
+    assert client.delete_session("sess-7", cwd="/some/worktree") is False
+
+
+def test_last_activity_is_the_newest_disk_signal(tmp_path: Path):
+    sessions_dir = tmp_path / "sessions"
+    client = PiClient(agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
+    write_session(
+        sessions_dir,
+        "sess-8",
+        "/some/worktree",
+        [message_entry("a1", "assistant", [{"type": "text", "text": "hi"}], "2026-01-01T00:00:01.000Z")],
+    )
+    activity = client.last_activity("sess-8")
+    assert activity is not None
+    assert activity > 0
+
+
+def test_running_background_shells_is_empty_and_api_raises(tmp_path: Path):
+    client = PiClient(agent_dir=tmp_path / "agent", sessions_dir=tmp_path / "sessions")
+    assert client.running_background_shells("any", cwd=".") == []
+    with pytest.raises(RuntimeError):
+        client.api_get("/api/session", cwd=".")
+    with pytest.raises(RuntimeError):
+        client.api_post("/api/session/x/interrupt", cwd=".")
+
+
+def test_list_sessions_with_no_directory_is_empty(tmp_path: Path):
+    client = PiClient(agent_dir=tmp_path / "agent", sessions_dir=tmp_path / "missing")
+    assert client.list_sessions(cwd=".") == []
+    assert client.sessions_in_worktree("/nowhere") == []
+
+
+def test_session_detail_matches_list_shape(tmp_path: Path):
+    sessions_dir = tmp_path / "sessions"
+    client = PiClient(agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
+    write_session(
+        sessions_dir,
+        "sess-9",
+        "/some/worktree",
+        [message_entry("a1", "assistant", [{"type": "text", "text": "hi"}], "2026-01-01T00:00:01.000Z")],
+    )
+    detail = client.session_detail("sess-9", cwd="/some/worktree")
+    assert detail is not None
+    assert detail["id"] == "sess-9"
+    assert detail["location"]["directory"] == "/some/worktree"
+    assert detail["time"]["updated"] > 0
+
+
+def test_client_honours_env_agent_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("CURATOR_PI_HOME", str(tmp_path / "env-agent"))
+    client = PiClient()
+    assert client.agent_dir == tmp_path / "env-agent"
+    assert client.sessions_dir == tmp_path / "env-agent" / "sessions"
+    monkeypatch.delenv("CURATOR_PI_HOME")

@@ -441,6 +441,7 @@ if (typeof document !== 'undefined') {
                             <span class="curator-pill ${jobStateClass(job.state)}">${escapeHtml(jobStateLabel(job.state))}</span>
                             <span class="curator-muted">elapsed <span class="curator-elapsed" data-started-at="${escapeHtml(started)}">${escapeHtml(elapsed)}</span></span>
                             <span class="curator-muted">attempts ${attempts}</span>
+                            ${job.harness ? `<span class="curator-muted">harness ${escapeHtml(String(job.harness))}</span>` : ''}
                         </div>
                         ${subject ? `<div class="curator-muted curator-now-commit">last commit: ${escapeHtml(subject)}</div>` : ''}
                     </div>
@@ -478,6 +479,7 @@ if (typeof document !== 'undefined') {
                         </span>
                         <span class="curator-job-line2">
                             <span class="curator-muted curator-model">${escapeHtml(model)}</span>
+                            ${job.harness ? `<span class="curator-muted">harness ${escapeHtml(String(job.harness))}</span>` : ''}
                             <span class="curator-muted">${escapeHtml(runTime)}</span>
                             ${fixupPill}
                             ${reviewPill}

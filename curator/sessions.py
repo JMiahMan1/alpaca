@@ -96,11 +96,13 @@ def interrupt_active_in_worktree(
     log: Callable[[str], None] | None = None,
     store: Store | None = None,
     job_id: str | None = None,
+    harness: str = "opencode",
 ) -> list[str]:
     """Interrupt every active session in the worktree by session ID.
 
     Killing the client does not stop the server session, so a failed run can
     leave a writer behind and two models would edit one worktree at once.
+    ``harness`` names the client the sessions belong to, for the record.
     """
     moment = now if now is not None else time.time()
     sessions = list_sessions(client, cwd=cwd or worktree)
@@ -112,7 +114,7 @@ def interrupt_active_in_worktree(
             message = f"interrupted leftover session {session.id} in {worktree}"
             _log(log, message)
             if store is not None and job_id is not None:
-                _record_session_action(store, job_id, "interrupt", session, message)
+                _record_session_action(store, job_id, "interrupt", session, message, harness=harness)
     if not interrupted:
         _log(log, f"no active sessions to interrupt in {worktree}")
     return interrupted
@@ -294,13 +296,21 @@ def record_sweep(
     return action_id
 
 
-def _record_session_action(store: Store, job_id: str, action: str, session: HarnessSession, message: str) -> None:
+def _record_session_action(
+    store: Store,
+    job_id: str,
+    action: str,
+    session: HarnessSession,
+    message: str,
+    *,
+    harness: str = "opencode",
+) -> None:
     store.execute(
         "INSERT OR REPLACE INTO sessions (id, harness, harness_session_id, directory, last_progress_at,"
         " progress_fingerprint, state, deleted_at) VALUES (?,?,?,?,?,?,?,?)",
         (
             f"sess_{session.id}",
-            "opencode",
+            harness or "opencode",
             session.id,
             session.directory,
             utc_now_iso(),

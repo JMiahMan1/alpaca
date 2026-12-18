@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -843,6 +844,7 @@ def test_run_probe_sweep_skips_local_routes_by_default(api, store):
     )
     seed_route(store, "r_hosted", provider_id="opencode", native_id="opencode/flint-40b-free", free=1)
 
+    api.probes.executor = lambda *_args: SimpleNamespace(returncode=0, stdout="tooltest\n", stderr="")
     result = api.run_probe_sweep(limit=10)
     probed_ids = {str(row["route_id"]) for row in result["results"]}
     assert str(local_row["id"]) not in probed_ids
@@ -1342,3 +1344,183 @@ def test_resume_picks_up_queued_and_legacy_requested_rows(api, store, tmp_path, 
     with TestClient(create_app(api, job_runner=runner, brief_dir=tmp_path / "briefs")):
         assert wait_for(lambda: len(ran) == 2)
     assert sorted(ran) == sorted([ids["queued"], ids["legacy"]])
+def _seed_overview_job(api, tmp_path, name: str = "brief.md") -> str:
+    brief = tmp_path / name
+    brief.write_text(f"# {name}\n", encoding="utf-8")
+    return api.supervisor.create_job(worktree=str(tmp_path), brief_path=str(brief))
+
+
+def _set_state(api, job_id: str, state: str) -> None:
+    api.store.execute(
+        "UPDATE jobs SET state=?, updated_at=? WHERE id=?", (state, utc_now_iso(), job_id)
+    )
+
+
+def _write_report(tmp_path, job_id: str, payload: str) -> None:
+    report_dir = tmp_path / ".curator-reports"
+    report_dir.mkdir(exist_ok=True)
+    (report_dir / f"{job_id}.json").write_text(payload, encoding="utf-8")
+
+
+def test_overview_lists_recent_jobs_with_the_operator_fields(client, api, tmp_path):
+    job_id = _seed_overview_job(api, tmp_path)
+    body = client.get("/api/jobs/overview").json()
+    assert body["count"] == 1
+    entry = body["jobs"][0]
+    assert entry["id"] == job_id
+    for key in (
+        "id", "state", "model", "requested_by", "worktree", "brief",
+        "created_at", "updated_at", "run_seconds", "attempts", "commits",
+        "last_commit", "report_exists", "report_summary", "is_local_model", "log_tail",
+    ):
+        assert key in entry, key
+    assert entry["brief"] == "brief.md"
+    assert entry["report_exists"] is False
+    assert entry["report_summary"] is None
+    assert entry["is_local_model"] is False
+    assert entry["log_tail"] == []
+
+
+def test_overview_is_bounded_and_newest_activity_first(client, api, tmp_path):
+    ids = [_seed_overview_job(api, tmp_path, f"brief{i}.md") for i in range(3)]
+    _set_state(api, ids[0], "done")  # touched last: updated_at moves forward
+    body = client.get("/api/jobs/overview", params={"limit": 2}).json()
+    assert body["count"] == 2
+    # ids[0] has the newest updated_at; ids[2] was created after ids[1].
+    assert [job["id"] for job in body["jobs"]] == [ids[0], ids[2]]
+    assert len(client.get("/api/jobs/overview").json()["jobs"]) == 3
+
+
+def test_overview_filters_active_only_and_state(client, api, tmp_path):
+    running = _seed_overview_job(api, tmp_path, "a.md")
+    _set_state(api, running, "running")
+    done = _seed_overview_job(api, tmp_path, "b.md")
+    _set_state(api, done, "done")
+
+    active = client.get("/api/jobs/overview", params={"active_only": "true"}).json()
+    assert [job["id"] for job in active["jobs"]] == [running]
+    only_done = client.get("/api/jobs/overview", params={"state": "done"}).json()
+    assert [job["id"] for job in only_done["jobs"]] == [done]
+    assert client.get("/api/jobs/overview", params={"state": "nope"}).json()["count"] == 0
+
+
+def test_overview_summarises_the_worker_report(client, api, tmp_path):
+    job_id = _seed_overview_job(api, tmp_path)
+    _write_report(tmp_path, job_id, json.dumps({
+        "commit_sha": "abc123",
+        "test_counts": {"pytest": 7},
+        "checklist": [{"item": "a", "status": "done", "evidence": "x"}],
+        "files_changed": ["curator/api.py"],
+        "remaining_issues": ["one left"],
+        "ended_because": "complete",
+    }))
+    entry = client.get("/api/jobs/overview").json()["jobs"][0]
+    assert entry["report_exists"] is True
+    assert entry["report_summary"] == {
+        "commit_sha": "abc123",
+        "test_counts": {"pytest": 7},
+        "files_changed": ["curator/api.py"],
+        "remaining_issues": ["one left"],
+        "ended_because": "complete",
+    }
+    # The per-job status carries the full report content, checklist included.
+    status = client.get(f"/api/jobs/{job_id}/status").json()
+    assert status["report"]["checklist"][0]["item"] == "a"
+    assert status["report"]["commit_sha"] == "abc123"
+
+
+def test_a_malformed_report_is_reported_not_a_server_error(client, api, tmp_path):
+    job_id = _seed_overview_job(api, tmp_path)
+    _write_report(tmp_path, job_id, "{not json")
+    response = client.get("/api/jobs/overview")
+    assert response.status_code == 200
+    entry = response.json()["jobs"][0]
+    assert entry["report_exists"] is True
+    assert entry["report_summary"] is None
+    assert client.get(f"/api/jobs/{job_id}/status").json()["report"] is None
+
+
+def test_the_overview_creates_no_directories(client, api, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _seed_overview_job(api, tmp_path)
+    assert client.get("/api/jobs/overview").status_code == 200
+    assert not (tmp_path / "data").exists()
+
+
+def _insert_attempt(api, job_id: str, attempt_id: str, attempt_number: int) -> None:
+    api.store.execute(
+        "INSERT INTO attempts (id, job_id, route_id, attempt_number, started_at, ended_at)"
+        " VALUES (?, ?, NULL, ?, ?, NULL)",
+        (attempt_id, job_id, attempt_number, utc_now_iso()),
+    )
+
+
+def _write_attempt_log(tmp_path, job_id: str, attempt_id: str, text: str) -> None:
+    attempts_dir = tmp_path / "data" / "curator" / "jobs" / job_id / "attempts"
+    attempts_dir.mkdir(parents=True, exist_ok=True)
+    (attempts_dir / f"{attempt_id}.log").write_text(text, encoding="utf-8")
+
+
+def test_log_tail_is_bounded_and_redacted(client, api, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    job_id = _seed_overview_job(api, tmp_path)
+    lines = [f"line {i}" for i in range(249)]
+    lines.append("Bearer abcdefgh123456789 token=sk-12345678901234567890")
+    _insert_attempt(api, job_id, "attempt_one", 1)
+    _write_attempt_log(tmp_path, job_id, "attempt_one", "\n".join(lines) + "\n")
+
+    tail = client.get("/api/jobs/overview").json()["jobs"][0]["log_tail"]
+    assert len(tail) == 20  # the default bound
+    assert tail[0] == "line 230"
+    assert tail[-2] == "line 248"
+
+    capped = client.get("/api/jobs/overview", params={"log_lines": 500}).json()["jobs"][0]["log_tail"]
+    assert len(capped) == 200  # LOG_TAIL_MAX caps even an oversized request
+
+    secret = client.get("/api/jobs/overview", params={"log_lines": 200}).json()["jobs"][0]["log_tail"]
+    assert secret[-1].count("[redacted]") == 2
+    assert "abcdefgh123456789" not in secret[-1]
+    assert "sk-12345678901234567890" not in secret[-1]
+
+
+def test_log_tail_reads_only_the_newest_attempt(client, api, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    job_id = _seed_overview_job(api, tmp_path)
+    _insert_attempt(api, job_id, "attempt_old", 1)
+    _write_attempt_log(tmp_path, job_id, "attempt_old", "old attempt\n")
+    _insert_attempt(api, job_id, "attempt_new", 2)
+    _write_attempt_log(tmp_path, job_id, "attempt_new", "new attempt\n")
+    tail = client.get("/api/jobs/overview").json()["jobs"][0]["log_tail"]
+    assert tail == ["new attempt"]
+
+
+def test_is_local_model_flags_local_routes(client, api, tmp_path):
+    job_id = _seed_overview_job(api, tmp_path)
+    seed_route(api.store, "r_local", provider_id="local_proxy", native_id="alpaca-local/qwen3-30b--q4_k_m")
+    seed_route(api.store, "r_free", provider_id="opencode", native_id="opencode/flint-40b-free")
+    api.store.execute(
+        "INSERT INTO attempts (id, job_id, route_id, attempt_number, started_at, ended_at)"
+        " VALUES (?, ?, ?, 1, ?, NULL)",
+        ("attempt_local", job_id, "r_local", utc_now_iso()),
+    )
+    entry = client.get("/api/jobs/overview").json()["jobs"][0]
+    assert entry["model"] == "alpaca-local/qwen3-30b--q4_k_m"
+    assert entry["is_local_model"] is True
+
+    api.store.execute("UPDATE attempts SET route_id='r_free' WHERE id='attempt_local'")
+    entry = client.get("/api/jobs/overview").json()["jobs"][0]
+    assert entry["is_local_model"] is False
+
+
+def test_status_of_an_unknown_job_is_404(client):
+    assert client.get("/api/jobs/job_missing/status").status_code == 404
+
+
+def test_the_monitoring_routes_require_the_token(api, monkeypatch):
+    monkeypatch.setenv("CURATOR_TOKEN", "s3cret")
+    client = TestClient(create_app(api))
+    assert client.get("/api/jobs/overview").status_code == 401
+    assert client.get("/api/jobs/job_x/status").status_code == 401
+    ok = client.get("/api/jobs/overview", headers={"Authorization": "Bearer s3cret"})
+    assert ok.status_code == 200
+    assert ok.json()["count"] == 0

@@ -12,6 +12,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -51,7 +52,7 @@ from .router import Router
 from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
 from .store import Store, env_flag, epoch_to_iso, utc_now_iso
-from .supervisor import Supervisor, SupervisorConfig
+from .supervisor import Supervisor, SupervisorConfig, worker_report_path
 
 log = logging.getLogger("curator.api")
 
@@ -116,6 +117,57 @@ ACTIVE_JOB_STATES = frozenset({"requested", "queued", "running", "cancelling"})
 TERMINAL_EVENT_TYPES = ("DONE", "FAILED", "CANCELLED", "NEEDS_HUMAN")
 TITLE_MAX_CHARS = 120
 
+# Bounds for the monitoring overview (GET /api/jobs/overview) and its log
+# tails. The overview is a bounded operator read: it never walks unbounded
+# history, and a log tail never returns more than LOG_TAIL_MAX lines nor reads
+# more than LOG_TAIL_MAX_BYTES off a log file.
+OVERVIEW_DEFAULT_LIMIT = 30
+OVERVIEW_MAX_LIMIT = 200
+LOG_TAIL_DEFAULT = 20
+LOG_TAIL_MAX = 200
+LOG_TAIL_MAX_BYTES = 256 * 1024
+#: A worker report is small JSON; anything larger is treated as unreadable
+#: rather than parsed in full.
+REPORT_MAX_BYTES = 256 * 1024
+
+#: Model ids and provider ids that mean "a local model on this machine". The
+#: operator's standing question is whether a job used a local model, so the
+#: flag is derived from both the native model id and the route's provider.
+LOCAL_MODEL_PREFIXES = ("alpaca-local/",)
+LOCAL_PROVIDER_IDS = frozenset({"alpaca-local", "local_proxy"})
+
+#: Secret-like values are never returned in a log tail: bearer tokens,
+#: assignments to secret-looking key names (bare or JSON-quoted), and
+#: vendor-prefixed API keys. The patterns are deliberately broad; a false
+#: positive costs the operator one redacted word, a miss leaks a credential.
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(
+        r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token"
+        r"|client[_-]?secret|password|passwd|secret[_-]?key|token|authorization)[\"']?\s*[=:]\s*)"
+        r"(\"[^\"]*\"|'[^']*'|\S+)"
+    ),
+    re.compile(r"\b(?:sk|pk|rk|sess)-[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"),
+)
+
+
+def _redact_line(line: str) -> str:
+    """Replace secret-like values in one log line with ``[redacted]``."""
+    for pattern in _SECRET_PATTERNS:
+        if pattern.groups:
+            line = pattern.sub(lambda m: (m.group(1) or "") + "[redacted]", line)
+        else:
+            line = pattern.sub("[redacted]", line)
+    return line
+
+
+def is_local_model(model: str | None, provider_id: str | None = None) -> bool:
+    """True when a model id (or its route's provider) marks a local model."""
+    if model and str(model).startswith(LOCAL_MODEL_PREFIXES):
+        return True
+    return bool(provider_id) and str(provider_id) in LOCAL_PROVIDER_IDS
+
 
 class LocalProbeBusy(RuntimeError):
     """A local single-GPU probe is already running; the single-GPU slot is busy.
@@ -174,6 +226,7 @@ class RunRequest:
     small_fix: bool = False
     requested_by: str = "cli"
     owner_scope: str = ""
+    harness: str = "opencode"  # the harness this job runs on (see HARNESS_NAMES)
     routes: Sequence[dict[str, Any]] | None = None  # pre-discovered, for tests
     probe_states: dict[str, RouteProbeState] | None = None
     approvals: Sequence[dict[str, Any]] | None = None
@@ -202,6 +255,12 @@ class RunOutcome:
     report_path: str = ""
 
 
+#: The harnesses a job can run on. OpenCode is the default; PI is the second
+#: first-class harness (:mod:`curator.pi_client`). Every validation point
+#: (CLI, HTTP, store) checks against this tuple.
+HARNESS_NAMES = ("opencode", "pi")
+
+
 def default_harness() -> HarnessClient:
     return OpenCodeClient()
 
@@ -213,10 +272,16 @@ def default_probe_executor(harness: HarnessClient) -> Callable[[str, str, float,
     return harness_executor(harness, os.getcwd())
 
 
-def job_artifact_dir(job_id: str, root: str = "data/curator/jobs") -> Path:
-    """Brief-adjacent artifact directory: the worker report lives here."""
+def job_artifact_dir(job_id: str, root: str = "data/curator/jobs", *, create: bool = True) -> Path:
+    """Brief-adjacent artifact directory: the worker report lives here.
+
+    ``create=False`` resolves the path without touching the filesystem, for
+    read-only callers (the monitoring overview) that must not create
+    directories as a side effect of a query.
+    """
     path = Path(root) / job_id
-    path.mkdir(parents=True, exist_ok=True)
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
     return path
 
 
@@ -250,6 +315,7 @@ class CuratorAPI:
         store: Store | None = None,
         *,
         harness: HarnessClient | None = None,
+        harnesses: dict[str, HarnessClient] | None = None,
         launcher: Callable[..., Any] | None = None,
         clock: Callable[[], float] = time.time,
         probe_executor: Callable[[str, str, float, str], Any] | None = None,
@@ -261,6 +327,15 @@ class CuratorAPI:
         self.store = store or Store()
         self.clock = clock
         self.harness = harness
+        # Every harness a job may run on, by name. The default harness is
+        # always the OpenCode client (catalog discovery and probes run
+        # through it); the registry lets a job resolve the client its row
+        # names. Without an explicit registry the default alone is registered.
+        self.harnesses: dict[str, HarnessClient] = (
+            {str(name): client for name, client in harnesses.items()}
+            if harnesses is not None
+            else ({"opencode": self.harness} if self.harness is not None else {})
+        )
         self.launcher = launcher
         self.probe_executor = probe_executor
         # Optional callback that runs one selected reviewer route on a job's
@@ -306,6 +381,14 @@ class CuratorAPI:
     def _quiesce_entry(self, entry: Any) -> None:
         """Router quiesce: interrupt the session a same-route retry left behind."""
         self.supervisor.interrupt_last_session(entry)
+
+    def harness_for(self, name: str) -> HarnessClient | None:
+        """The registered client for one harness name, or None when unknown.
+
+        Callers that must have a client (a job runner about to launch one)
+        raise on None; housekeeping (the cleanup sweep) skips on None.
+        """
+        return self.harnesses.get(str(name or "").strip().lower())
 
     # ------------------------------------------------------------------ read
     def catalog_snapshot(self) -> list[dict[str, Any]]:
@@ -689,6 +772,156 @@ class CuratorAPI:
             return None
         return self._enrich_jobs([row])[0]
 
+    # ------------------------------------------------- monitoring overview
+
+    def _job_report(self, job: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
+        """(exists, parsed) for a job's worker report, bounded and never raising.
+
+        The report path comes from the job's own row (``worker_report_path``),
+        never from request input, so a crafted ``job_id`` cannot steer the read
+        off the job's worktree or artifact dir. A missing file reads as
+        ``(False, None)``; a malformed, oversized, or unreadable file reads as
+        ``(True, None)`` so the operator sees that a report exists but cannot
+        be summarised.
+        """
+        try:
+            path = worker_report_path(job)
+            if not path.is_file():
+                return False, None
+            if path.stat().st_size > REPORT_MAX_BYTES:
+                return True, None
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            return True, None
+        if not isinstance(data, dict):
+            return True, None
+        return True, data
+
+    @staticmethod
+    def _report_summary(data: dict[str, Any] | None) -> dict[str, Any] | None:
+        """The bounded overview projection of a parsed report."""
+        if data is None:
+            return None
+        return {
+            "commit_sha": data.get("commit_sha"),
+            "test_counts": data.get("test_counts") or {},
+            "files_changed": data.get("files_changed") or [],
+            "remaining_issues": data.get("remaining_issues") or [],
+            "ended_because": data.get("ended_because"),
+        }
+
+    def _latest_attempt_log(self, job_id: str) -> Path | None:
+        """The newest attempt log for a job, from the attempts table only.
+
+        Attempt ids come from the database, never from the request, and the
+        resolved path is checked to stay inside this job's artifact directory,
+        so the read can never be steered off the job's own files.
+        """
+        attempts = self.store.fetchall(
+            "SELECT id FROM attempts WHERE job_id=? ORDER BY attempt_number DESC, started_at DESC",
+            (job_id,),
+        )
+        attempts_dir = job_artifact_dir(job_id, create=False) / "attempts"
+        for attempt in attempts:
+            candidate = attempts_dir / f"{attempt['id']}.log"
+            try:
+                if candidate.resolve().parent != attempts_dir.resolve():
+                    continue
+            except OSError:
+                continue
+            if candidate.is_file():
+                return candidate
+        return None
+
+    def _log_tail(self, job_id: str, lines: int = LOG_TAIL_DEFAULT) -> list[str]:
+        """The last ``lines`` lines of the newest attempt log, secrets redacted.
+
+        Reads at most ``LOG_TAIL_MAX_BYTES`` off the file (the tail of a large
+        log is all an operator needs) and never raises on a missing or
+        unreadable file.
+        """
+        lines = max(1, min(LOG_TAIL_MAX, lines))
+        path = self._latest_attempt_log(job_id)
+        if path is None:
+            return []
+        try:
+            with open(path, "rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                size = handle.tell()
+                handle.seek(max(0, size - LOG_TAIL_MAX_BYTES))
+                chunk = handle.read()
+        except OSError:
+            return []
+        text = chunk.decode("utf-8", errors="replace")
+        # The first chunk line may be a partial line cut by the byte window.
+        raw_lines = text.splitlines()[1:] if size > LOG_TAIL_MAX_BYTES else text.splitlines()
+        return [_redact_line(line) for line in raw_lines[-lines:]]
+
+    def _overview_entry(self, job: dict[str, Any], log_lines: int) -> dict[str, Any]:
+        """The compact per-job view the overview and status endpoint share."""
+        exists, data = self._job_report(job)
+        brief_path = job.get("brief_path") or ""
+        return {
+            "id": job["id"],
+            "state": job.get("state"),
+            "model": job.get("model"),
+            "requested_by": job.get("requested_by"),
+            "worktree": job.get("worktree"),
+            "brief": os.path.basename(brief_path) if brief_path else None,
+            "created_at": job.get("created_at"),
+            "updated_at": job.get("updated_at"),
+            "run_seconds": job.get("run_seconds"),
+            "attempts": job.get("attempts"),
+            "commits": job.get("commits"),
+            "last_commit": job.get("last_commit"),
+            "report_exists": exists,
+            "report_summary": self._report_summary(data),
+            "is_local_model": is_local_model(job.get("model"), job.get("model_provider_id")),
+            "log_tail": self._log_tail(job["id"], log_lines),
+        }
+
+    def jobs_overview(
+        self,
+        limit: int = OVERVIEW_DEFAULT_LIMIT,
+        *,
+        active_only: bool = False,
+        state: str | None = None,
+        log_lines: int = LOG_TAIL_DEFAULT,
+    ) -> list[dict[str, Any]]:
+        """Recent jobs, newest activity first, in the compact operator view.
+
+        ``active_only`` keeps the states in :data:`ACTIVE_JOB_STATES`;
+        ``state`` keeps exactly one state. Both filters are applied in SQL, so
+        ``limit`` bounds the rows actually read. Nothing is archived in the
+        schema, so "non-archived" is every job, bounded by recency.
+        """
+        limit = max(1, min(OVERVIEW_MAX_LIMIT, limit))
+        query = "SELECT * FROM jobs"
+        params: list[Any] = []
+        clauses: list[str] = []
+        if active_only:
+            clauses.append(f"state IN ({', '.join('?' for _ in ACTIVE_JOB_STATES)})")
+            params.extend(sorted(ACTIVE_JOB_STATES))
+        if state:
+            clauses.append("state=?")
+            params.append(state)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY updated_at DESC, created_at DESC LIMIT ?"
+        params.append(limit)
+        rows = self._enrich_jobs(self.store.fetchall(query, tuple(params)))
+        return [self._overview_entry(job, log_lines) for job in rows]
+
+    def job_status(self, job_id: str, *, log_lines: int = LOG_TAIL_DEFAULT) -> dict[str, Any] | None:
+        """One job's compact view plus its full report content, or None."""
+        job = self.job(job_id)
+        if job is None:
+            return None
+        entry = self._overview_entry(job, log_lines)
+        _, data = self._job_report(job)
+        entry["report"] = data
+        return entry
+
     def job_events(
         self,
         job_id: str,
@@ -745,14 +978,14 @@ class CuratorAPI:
 
         route_ids = sorted({attempt["route_id"] for attempt in attempts if attempt["route_id"]})
         models: dict[str, str] = {}
+        model_providers: dict[str, str] = {}
         if route_ids:
             route_marks = ", ".join("?" for _ in route_ids)
-            models = {
-                route["id"]: route["native_id"]
-                for route in self.store.fetchall(
-                    f"SELECT id, native_id FROM routes WHERE id IN ({route_marks})", route_ids
-                )
-            }
+            for route in self.store.fetchall(
+                f"SELECT id, native_id, provider_id FROM routes WHERE id IN ({route_marks})", route_ids
+            ):
+                models[route["id"]] = route["native_id"]
+                model_providers[route["id"]] = route["provider_id"]
 
         # Only the event types summarised here: a job's HEARTBEAT and SELECTION
         # events run to thousands, and the page asks for up to 500 jobs.
@@ -843,6 +1076,7 @@ class CuratorAPI:
             row.update(
                 {
                     "model": models.get(latest["route_id"]) if latest is not None else None,
+                    "model_provider_id": model_providers.get(latest["route_id"]) if latest is not None else None,
                     "attempts": len(job_attempts),
                     "started_at": started_at,
                     "ended_at": ended_at,
@@ -1645,12 +1879,20 @@ class CuratorAPI:
             log.exception("auto AI review failed for job %s", job_id)
 
     def _post_run_sweep(self, job_id: str) -> None:
-        """The session cleanup sweep runs after every job (section 9.1)."""
+        """The session cleanup sweep runs after every job (section 9.1).
+
+        The sweep runs through the harness the job itself used: a PI job's
+        sessions live in PI's session directory, an OpenCode job's behind the
+        OpenCode API.
+        """
         job = self.job(job_id)
-        if job is None or self.harness is None:
+        if job is None:
+            return
+        harness = self.harness_for(str(job.get("harness") or "opencode")) or self.harness
+        if harness is None:
             return
         try:
-            result = cleanup_sweep(self.harness, job_dirs=[job["worktree"]], now=self.clock())
+            result = cleanup_sweep(harness, job_dirs=[job["worktree"]], now=self.clock())
             record_sweep(self.store, result, job_id=job_id)
         except Exception:
             # Housekeeping must never cost a job event.

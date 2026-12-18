@@ -18,10 +18,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # pytest and ruff: workers and reviews run the test suites here; a rebuild
 # wiped hand-installed copies (Dec 2026).
 RUN pip install --no-cache-dir fastapi uvicorn httpx pytest ruff
-# Node for workers that build and test web code. It used to be unpacked by hand
-# into the container home, which a rebuild wipes; bake it in, and keep the old
-# path working for briefs that name it.
-ARG NODE_VERSION=22.14.0
+# Node for workers that build and test web code, and for PI (which needs
+# >= 22.19.0). It used to be unpacked by hand into the container home, which
+# a rebuild wipes; bake it in, and keep the old path working for briefs that
+# name it.
+ARG NODE_VERSION=22.19.0
 RUN curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" \
         | tar -xz -C /opt \
     && ln -s "/opt/node-v${NODE_VERSION}-linux-x64" /opt/node \
@@ -43,6 +44,13 @@ ARG OPENCODE_VERSION=2.5.1
 RUN curl -fsSL "https://github.com/sst/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-x64.tar.gz" \
         | tar -xz -C /usr/local/bin opencode \
     && chmod 755 /usr/local/bin/opencode
+# PI, the second Curator harness (curator/pi_client.py): pinned to 0.83.0,
+# the version the host runs. Installed from npm with scripts ignored, as PI's
+# README directs; npm puts the pi binary beside node under /opt/node/bin.
+ARG PI_VERSION=0.83.0
+RUN npm install -g --ignore-scripts "@earendil-works/pi-coding-agent@${PI_VERSION}" \
+    && ln -sf /opt/node/bin/pi /usr/local/bin/pi \
+    && rm -rf /root/.npm
 # Toolchains for SharedLLM jobs, matching its CI (Dec 2026): before these a
 # worker could not compile the Android app or run the .NET tests, so a job that
 # touched Java could only guess.
@@ -85,12 +93,16 @@ COPY online_providers.py .
 # fails. The host config and auth are mounted read-only under /opt and
 # copied into the writable home at start (curator/opencode_setup.py), with
 # OPENCODE_ZEN_API_KEY from .env as the Zen key.
+# PI's agent directory (~/.pi/agent) holds auth.json, the host's models.json,
+# and the session files. docker-compose.yml mounts the host's ~/.pi here
+# read-write so PI's config and sessions persist; the directory is created for
+# standalone image runs and curator/pi_setup.py syncs credentials at start.
 RUN useradd -u 1000 -m -s /bin/bash alpaca \
     && mkdir -p /home/alpaca/.config/opencode /home/alpaca/.local/share/opencode \
-        /home/alpaca/.local/state /home/alpaca/.cache \
+        /home/alpaca/.local/state /home/alpaca/.cache /home/alpaca/.pi/agent \
     && ln -s "/opt/node-v${NODE_VERSION}-linux-x64" "/home/alpaca/.local/node-v${NODE_VERSION}-linux-x64" \
     && chown -R alpaca:alpaca /app /home/alpaca /opt/android-sdk
 USER alpaca
 ENV CURATOR_HOST=0.0.0.0 CURATOR_PORT=11436
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD curl -fsS http://127.0.0.1:11436/health || exit 1
-CMD ["sh", "-c", "python -m curator.opencode_setup && exec python -m curator serve"]
+CMD ["sh", "-c", "python -m curator.opencode_setup && python -m curator.pi_setup && exec python -m curator serve"]

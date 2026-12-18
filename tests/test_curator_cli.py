@@ -229,26 +229,27 @@ def test_a_private_job_never_selects_a_hosted_route(tmp_path, store, env, monkey
 
 def test_the_sweep_command_runs_without_a_job(tmp_path, store, monkeypatch, capsys):
     # A standalone sweep has no job to attach to: it must not crash on the
-    # job_events foreign key, and it is logged in sweep_log.
+    # job_events foreign key, and it is logged in sweep_log. Every registered
+    # harness is swept, so one run logs one sweep_log row per harness.
     harness = FakeHarness()
     monkeypatch.setattr(curator_main, "OpenCodeClient", lambda: harness)
+    # Keep the PI sweep hermetic: an empty agent directory, never the real home.
+    monkeypatch.setenv("CURATOR_PI_HOME", str(tmp_path / "pi-agent"))
 
     assert curator_main.main(["sweep"], store=store) == 0
     out = capsys.readouterr().out
-    payload = json.loads(out.strip().splitlines()[-1])
-    assert payload["event"] == "SWEEP"
-    rows = store.fetchall("SELECT * FROM sweep_log")
-    assert len(rows) == 1
-    first_id = rows[0]["id"]
-    assert rows[0]["job_id"] is None
-    assert rows[0]["dry_run"] == 0
+    payloads = [json.loads(line) for line in out.strip().splitlines()]
+    assert [payload["event"] for payload in payloads] == ["SWEEP", "SWEEP"]
+    assert [payload["harness"] for payload in payloads] == ["opencode", "pi"]
+    rows = store.fetchall("SELECT * FROM sweep_log ORDER BY created_at, id")
+    assert len(rows) == 2
+    assert all(row["job_id"] is None and row["dry_run"] == 0 for row in rows)
 
     assert curator_main.main(["sweep", "--dry-run"], store=store) == 0
     capsys.readouterr()
     rows = store.fetchall("SELECT * FROM sweep_log")
-    assert len(rows) == 2
-    dry = [row for row in rows if row["id"] != first_id]
-    assert dry and dry[0]["dry_run"] == 1
+    assert len(rows) == 4
+    assert sum(1 for row in rows if row["dry_run"] == 1) == 2
 
 
 def test_watch_ends_on_a_cancelled_job(store):

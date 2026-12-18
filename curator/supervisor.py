@@ -844,12 +844,14 @@ class Supervisor:
         needs_vision: bool = False,
         small_fix: bool = False,
         owner_scope: str = "",
+        harness: str = "opencode",
     ) -> str:
         """Create a durable job row with its brief hash and supervisor identity.
 
         The caller's constraints are persisted with the job: a run resumed
         after a restart must ask for the same context, vision, scope, and fix
-        size, not fall back to the defaults.
+        size, not fall back to the defaults. The harness is persisted too: a
+        resumed run runs on the harness the interrupted one did.
         """
         brief = Path(brief_path)
         brief_sha = hashlib.sha256(brief.read_bytes()).hexdigest() if brief.is_file() else ""
@@ -859,8 +861,8 @@ class Supervisor:
             "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
             " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
             " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
-            " owner_scope)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " owner_scope, harness)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 job_id,
                 "local",
@@ -886,6 +888,7 @@ class Supervisor:
                 int(needs_vision),
                 int(small_fix),
                 owner_scope or None,
+                harness or "opencode",
             ),
         )
         return job_id
@@ -1065,7 +1068,13 @@ class Supervisor:
 
         # Ownership pre-flight: interrupt every active session in this worktree.
         stopped = interrupt_active_in_worktree(
-            self.harness, worktree, now=self.clock(), log=self._log(job_id), store=self.store, job_id=job_id
+            self.harness,
+            worktree,
+            now=self.clock(),
+            log=self._log(job_id),
+            store=self.store,
+            job_id=job_id,
+            harness=str(job.get("harness") or "opencode"),
         )
         self._preflight_stopped[job_id] = set(stopped)
         # The sessions just interrupted are stopped, not writers; interrupting
@@ -1467,7 +1476,7 @@ class Supervisor:
                         (
                             f"sess_{state.session_id}",
                             state.attempt_id,
-                            "opencode",
+                            str(job.get("harness") or "opencode"),
                             state.session_id,
                             worktree,
                             utc_now_iso(),
@@ -1985,7 +1994,7 @@ class Supervisor:
                 (
                     f"sess_{state.session_id}",
                     state.attempt_id,
-                    "opencode",
+                    str(job.get("harness") or "opencode"),
                     state.session_id,
                     job["worktree"],
                     utc_now_iso(),

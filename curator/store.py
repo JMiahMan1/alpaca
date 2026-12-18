@@ -358,6 +358,14 @@ def _migration_006(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_007(conn: sqlite3.Connection) -> None:
+    # The harness a job runs on: OpenCode remains the default, PI is the
+    # second first-class harness. Every existing row keeps 'opencode'.
+    conn.executescript(
+        "ALTER TABLE jobs ADD COLUMN harness TEXT NOT NULL DEFAULT 'opencode';"
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -365,6 +373,7 @@ _MIGRATIONS: Sequence = (
     _migration_004,
     _migration_005,
     _migration_006,
+    _migration_007,
 )
 
 

@@ -571,6 +571,12 @@ services:
       - /home/jeremiah/.local/share/opencode/auth.json:/opt/opencode-auth.json:ro
       - /home/jeremiah/.config/opencode:/opt/opencode-config:ro
       - /home/jeremiah/.ssh:/opt/ssh:ro
+      # PI's own config, credentials, and session files: the host's ~/.pi is
+      # mounted read-write, so PI keeps its models.json (custom providers like
+      # orcarouter), auth.json, and sessions across restarts, and jobs run on
+      # the host's PI exactly as configured. curator/pi_setup.py syncs the
+      # provider keys into it at start (never printing them).
+      - /home/jeremiah/.pi:/home/alpaca/.pi:rw
     env_file:
       - ./.env
     environment:

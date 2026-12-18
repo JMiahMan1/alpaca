@@ -30,9 +30,10 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from . import __version__
-from .api import CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
+from .api import HARNESS_NAMES, CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
 from .events import event_line, event_payload
 from .harness import OpenCodeClient
+from .pi_client import PiClient
 from .store import Store
 from .supervisor import TERMINAL_STATES
 
@@ -71,6 +72,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--small-fix", action="store_true")
     run.add_argument("--owner-scope", default="", help="credential scope, for example an agy job")
     run.add_argument("--requested-by", default="cli")
+    run.add_argument(
+        "--harness",
+        default="opencode",
+        choices=list(HARNESS_NAMES),
+        help="harness the job runs on (default: opencode)",
+    )
 
     watch = sub.add_parser("watch", help="watch a job's persisted events")
     watch.add_argument("job_id")
@@ -112,7 +119,15 @@ def build_api(
 ) -> CuratorAPI:
     store = store or Store(args.db)
     harness = OpenCodeClient()
-    return CuratorAPI(store, harness=harness, printer=printer, on_event=on_event)
+    # OpenCode stays the default harness; PI is registered for jobs that ask
+    # for it. Building a PiClient starts nothing: it only resolves paths.
+    return CuratorAPI(
+        store,
+        harness=harness,
+        harnesses={"opencode": harness, "pi": PiClient()},
+        printer=printer,
+        on_event=on_event,
+    )
 
 
 def _print_json(payload: dict[str, Any]) -> None:
@@ -138,6 +153,11 @@ def _json_event_sink() -> Callable[[str, dict[str, Any]], None]:
 
 def cmd_run(args: argparse.Namespace, store: Store) -> int:
     api = build_api(args, store=store, printer=_make_printer(args.json), on_event=_json_event_sink())
+    # Resolve the harness before the job row exists: an unregistered harness
+    # must fail before anything durable is written.
+    harness = api.harness_for(args.harness)
+    if harness is None:
+        raise RuntimeError(f"unknown harness {args.harness!r}: not registered with the curator")
     request = RunRequest(
         brief_path=args.brief,
         worktree=args.worktree,
@@ -153,6 +173,7 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
         small_fix=args.small_fix,
         owner_scope=args.owner_scope,
         requested_by=args.requested_by,
+        harness=args.harness,
     )
     job_id = api.supervisor.create_job(
         worktree=args.worktree,
@@ -167,9 +188,13 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
         needs_vision=args.vision,
         small_fix=args.small_fix,
         owner_scope=args.owner_scope,
+        harness=args.harness,
     )
+    # This process runs one job: the supervisor drives the harness the job
+    # names, and its launcher starts attempts through that same client.
+    api.supervisor.harness = harness
     log_dir = str(job_artifact_dir(job_id) / "attempts")
-    api.supervisor.launcher = make_harness_launcher(api.harness, worktree=args.worktree, log_dir=log_dir)
+    api.supervisor.launcher = make_harness_launcher(harness, worktree=args.worktree, log_dir=log_dir)
 
     def _on_term(signum: int, _frame: Any) -> None:
         raise RunInterrupted(signum)
@@ -319,11 +344,17 @@ def cmd_sweep(args: argparse.Namespace, store: Store) -> int:
     from .sessions import cleanup_sweep, record_sweep
 
     job_dirs = [job["worktree"] for job in api.jobs() if job.get("worktree")]
-    result = cleanup_sweep(api.harness, job_dirs=job_dirs, dry_run=args.dry_run)
-    # A standalone sweep has no job to attach to: it lands in sweep_log, not
-    # in a job's event list.
-    record_sweep(store, result, dry_run=args.dry_run)
-    _print_json({"event": "SWEEP", **result.as_dict(), "dry_run": args.dry_run})
+    # Every registered harness is swept: a PI job's sessions live in PI's
+    # session directory, an OpenCode job's behind the OpenCode API.
+    harnesses = dict(api.harnesses)
+    if not harnesses and api.harness is not None:
+        harnesses = {"opencode": api.harness}
+    for name in sorted(harnesses):
+        result = cleanup_sweep(harnesses[name], job_dirs=job_dirs, dry_run=args.dry_run)
+        # A standalone sweep has no job to attach to: it lands in sweep_log,
+        # not in a job's event list.
+        record_sweep(store, result, dry_run=args.dry_run)
+        _print_json({"event": "SWEEP", "harness": name, **result.as_dict(), "dry_run": args.dry_run})
     return 0
 
 
