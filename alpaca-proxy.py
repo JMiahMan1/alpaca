@@ -17,6 +17,7 @@ import time
 import urllib.request
 import uuid
 from collections import OrderedDict, deque
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
@@ -376,6 +377,15 @@ ROUTER_MODELS_URL = f"{LLAMA_SERVER_URL}/models"
 ROUTER_MODELS_DIR = os.getenv("ROUTER_MODELS_DIR", "/router-models")
 LLAMA_SERVER_CONNECT_TIMEOUT_SECONDS = float(os.getenv("LLAMA_SERVER_CONNECT_TIMEOUT_SECONDS", "60"))
 LLAMA_SERVER_READ_TIMEOUT_SECONDS = os.getenv("LLAMA_SERVER_READ_TIMEOUT_SECONDS", "600").strip()  # Default to 600s
+# First-response watchdog for proxied chat completions. An engine that accepts a
+# request but never answers (wedged generation, stalled decode) must fail the
+# caller within this budget instead of parking the slot and every queued request
+# behind it indefinitely. Mirrors LLAMA_SERVER_READ_TIMEOUT_SECONDS semantics:
+# '', 'none', or '0' disables it (a startup warning is logged, because the proxy
+# then has no bound at all on a wedged engine response).
+_upstream_watchdog_raw = os.getenv("PROXY_UPSTREAM_RESPONSE_TIMEOUT_S", "600").strip()
+UPSTREAM_RESPONSE_WATCHDOG_DISABLED = _upstream_watchdog_raw.lower() in ("", "none", "0", "0.0")
+UPSTREAM_RESPONSE_TIMEOUT_S = 0.0 if UPSTREAM_RESPONSE_WATCHDOG_DISABLED else float(_upstream_watchdog_raw)
 FOREVER_EXPIRES_AT = "9999-12-31T23:59:59Z"
 LOADED_MODELS_STATE_FILE = os.path.join(ROUTER_MODELS_DIR, ".loaded-models.json")
 
@@ -3893,6 +3903,12 @@ async def lifespan(app: FastAPI):
         timeout=upstream_timeout(),
         limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
     )
+    if UPSTREAM_RESPONSE_WATCHDOG_DISABLED or LLAMA_SERVER_READ_TIMEOUT_SECONDS in ("", "none", "None", "0", "0.0"):
+        logger.warning(
+            "Upstream response bounding is disabled (PROXY_UPSTREAM_RESPONSE_TIMEOUT_S / "
+            "LLAMA_SERVER_READ_TIMEOUT_SECONDS): a wedged llama-server response can park "
+            "caller requests indefinitely."
+        )
     client_sd_httpx = httpx.AsyncClient(
         timeout=httpx.Timeout(600.0, connect=10.0),
         limits=httpx.Limits(max_connections=20, max_keepalive_connections=5),
@@ -4512,6 +4528,14 @@ async def openai_models():
     return {"object": "list", "data": models}
 
 
+async def _first_stream_line(aiter: AsyncIterator[str]) -> str | None:
+    """First line of an async SSE line iterator, or None when the stream ends empty."""
+    try:
+        return await aiter.__anext__()
+    except StopAsyncIteration:
+        return None
+
+
 @app.post("/v1/chat/completions")
 async def openai_chat_completions(request: Request):
     """OpenAI-compatible chat completions. Proxies directly to llama-server."""
@@ -4658,6 +4682,14 @@ async def openai_chat_completions(request: Request):
                         try:
                             for s_attempt in range(max_retries):
                                 try:
+                                    logger.info(
+                                        f"[V1-CHAT] Sending payload to llama-server (attempt {s_attempt}): model={_bm}, stream=True | "
+                                        f"Origin: {getattr(request.state, 'request_source', 'unknown')}",
+                                        extra={
+                                            "request_id": request_id,
+                                            "request_source": getattr(request.state, "request_source", "unknown"),
+                                        },
+                                    )
                                     async with _cl.stream(
                                         "POST",
                                         f"{engine_url_for_backend_model(_bm)}/v1/chat/completions",
@@ -4692,7 +4724,67 @@ async def openai_chat_completions(request: Request):
                                         stream_started = True
                                         if _inflight is not None:
                                             _inflight.stream_started = True
-                                        async for line in resp.aiter_lines():
+                                        aiter = resp.aiter_lines()
+                                        first_line: str | None = None
+                                        watchdog_stalled = False
+                                        if UPSTREAM_RESPONSE_TIMEOUT_S > 0:
+                                            # Time-to-first-chunk watchdog: a wedged generation that
+                                            # never emits a chunk must fail here instead of parking the
+                                            # SSE response (and the slot) forever. After the first chunk
+                                            # the normal per-line abort checks and mid-stream crash
+                                            # handling take over, unchanged.
+                                            first_task = asyncio.create_task(_first_stream_line(aiter))
+                                            watch_task = asyncio.create_task(asyncio.sleep(UPSTREAM_RESPONSE_TIMEOUT_S))
+                                            try:
+                                                _done, _pending = await asyncio.wait(
+                                                    {first_task, watch_task}, return_when=asyncio.FIRST_COMPLETED
+                                                )
+                                                if watch_task in _done and not first_task.done():
+                                                    watchdog_stalled = True
+                                                else:
+                                                    first_line = first_task.result()
+                                            finally:
+                                                for _t in (first_task, watch_task):
+                                                    _t.cancel()
+                                                    with suppress(asyncio.CancelledError, Exception):
+                                                        await _t
+                                            if watchdog_stalled:
+                                                if s_attempt < max_retries - 1:
+                                                    logger.warning(
+                                                        "Upstream stream sent no first chunk within "
+                                                        f"{UPSTREAM_RESPONSE_TIMEOUT_S:.0f}s. Retrying recovery/load..."
+                                                    )
+                                                    await ensure_model(model_name)
+                                                    continue
+                                                stall_msg = (
+                                                    "Upstream llama-server sent no first stream chunk within "
+                                                    f"{UPSTREAM_RESPONSE_TIMEOUT_S:.0f}s (first-response watchdog); "
+                                                    "the engine may be wedged"
+                                                )
+                                                logger.warning(f"{stall_msg}. Triggering background server recovery...")
+                                                recovery_task = asyncio.create_task(_ensure_model_skip_swap(model_name))
+                                                recovery_task.set_name(f"watchdog-recovery-chat-{model_name}")
+                                                recovery_task.add_done_callback(handle_background_task_result)
+                                                record_active_request_error(request_id, stall_msg)
+                                                stall_payload = {
+                                                    "error": {
+                                                        "message": stall_msg,
+                                                        "type": "api_error",
+                                                        "code": "upstream_timeout",
+                                                    }
+                                                }
+                                                yield f"data: {json.dumps(stall_payload)}\n\n"
+                                                return
+                                        else:
+                                            first_line = await _first_stream_line(aiter)
+
+                                        async def _first_then_rest(_first=first_line, _aiter=aiter):
+                                            if _first is not None:
+                                                yield _first
+                                            async for _line in _aiter:
+                                                yield _line
+
+                                        async for line in _first_then_rest():
                                             if _inflight is not None and _inflight.abort_event.is_set():
                                                 record_active_request_error(request_id, "Interrupted for a voice request; retry later.")
                                                 yield f"data: {json.dumps(_preempt_error_openai())}\n\n"
@@ -4769,39 +4861,100 @@ async def openai_chat_completions(request: Request):
                                 content=_preempt_error_openai(),
                                 headers=_preempt_retry_after_headers(),
                             )
+                        logger.info(
+                            f"[V1-CHAT] Sending payload to llama-server (attempt {attempt}): model={backend_model}, stream=False | "
+                            f"Origin: {getattr(request.state, 'request_source', 'unknown')}",
+                            extra={
+                                "request_id": request_id,
+                                "request_source": getattr(request.state, "request_source", "unknown"),
+                            },
+                        )
                         post_task = asyncio.create_task(
                             client_httpx.post(
                                 f"{engine_url_for_backend_model(backend_model)}/v1/chat/completions", json=body
                             )
                         )
+                        watch_task: asyncio.Task | None = None
+                        abort_task: asyncio.Task | None = None
+                        if UPSTREAM_RESPONSE_TIMEOUT_S > 0:
+                            # First-response watchdog: the engine accepted the request but never
+                            # answered. Cancel the POST and fail (or retry) within the budget
+                            # instead of parking the slot and the whole queue behind it forever.
+                            watch_task = asyncio.create_task(asyncio.sleep(UPSTREAM_RESPONSE_TIMEOUT_S))
+                        wait_set: set[asyncio.Task] = {post_task}
+                        if watch_task is not None:
+                            wait_set.add(watch_task)
                         if inflight_entry is not None:
                             abort_task = asyncio.create_task(inflight_entry.abort_event.wait())
-                            done, _pending = await asyncio.wait(
-                                {post_task, abort_task}, return_when=asyncio.FIRST_COMPLETED
-                            )
-                            if abort_task in done and not post_task.done():
-                                post_task.cancel()
+                            wait_set.add(abort_task)
+                        done, _pending = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+                        if abort_task is not None and abort_task in done and not post_task.done():
+                            if watch_task is not None:
+                                watch_task.cancel()
                                 with suppress(asyncio.CancelledError, Exception):
-                                    await post_task
-                                abort_task.cancel()
-                                with suppress(asyncio.CancelledError, Exception):
-                                    await abort_task
-                                record_active_request_error(request_id, "Interrupted for a voice request; retry later.")
-                                complete_active_request(request_id)
-                                _release_active_slot_sync(backend_model, request_id)
-                                admitted = False
-                                await _notify_active_lock_safe()
-                                return JSONResponse(
-                                    status_code=503,
-                                    content=_preempt_error_openai(),
-                                    headers=_preempt_retry_after_headers(),
-                                )
+                                    await watch_task
+                            post_task.cancel()
+                            with suppress(asyncio.CancelledError, Exception):
+                                await post_task
                             abort_task.cancel()
                             with suppress(asyncio.CancelledError, Exception):
                                 await abort_task
-                            resp = post_task.result()
-                        else:
-                            resp = await post_task
+                            record_active_request_error(request_id, "Interrupted for a voice request; retry later.")
+                            complete_active_request(request_id)
+                            _release_active_slot_sync(backend_model, request_id)
+                            admitted = False
+                            await _notify_active_lock_safe()
+                            return JSONResponse(
+                                status_code=503,
+                                content=_preempt_error_openai(),
+                                headers=_preempt_retry_after_headers(),
+                            )
+                        if watch_task is not None:
+                            if watch_task in done and not post_task.done():
+                                post_task.cancel()
+                                with suppress(asyncio.CancelledError, Exception):
+                                    await post_task
+                                if abort_task is not None:
+                                    abort_task.cancel()
+                                    with suppress(asyncio.CancelledError, Exception):
+                                        await abort_task
+                                with suppress(asyncio.CancelledError, Exception):
+                                    await watch_task
+                                stall_msg = (
+                                    f"Upstream llama-server sent no response within "
+                                    f"{UPSTREAM_RESPONSE_TIMEOUT_S:.0f}s (first-response watchdog); "
+                                    "the engine may be wedged"
+                                )
+                                if attempt < max_retries - 1:
+                                    logger.warning(f"{stall_msg}. Retrying recovery/load...")
+                                    await ensure_model(model_name)
+                                    continue
+                                logger.error(f"{stall_msg}; failing the request after {max_retries} attempts")
+                                recovery_task = asyncio.create_task(_ensure_model_skip_swap(model_name))
+                                recovery_task.set_name(f"watchdog-recovery-chat-{model_name}")
+                                recovery_task.add_done_callback(handle_background_task_result)
+                                await record_metrics("/v1/chat/completions", 0, error=True)
+                                record_active_request_error(request_id, stall_msg)
+                                complete_active_request(request_id, error=stall_msg)
+                                return JSONResponse(
+                                    status_code=503,
+                                    content={
+                                        "error": {
+                                            "message": stall_msg,
+                                            "type": "api_error",
+                                            "code": "upstream_timeout",
+                                        }
+                                    },
+                                    headers={"Retry-After": "5"},
+                                )
+                            watch_task.cancel()
+                            with suppress(asyncio.CancelledError, Exception):
+                                await watch_task
+                        if abort_task is not None:
+                            abort_task.cancel()
+                            with suppress(asyncio.CancelledError, Exception):
+                                await abort_task
+                        resp = post_task.result()
                         if resp.status_code != 200:
                             err_msg = resp.text
                             if attempt < max_retries - 1 and resp.status_code in (502, 503, 504):
@@ -12386,6 +12539,14 @@ async def wait_for_slot(
         "reason": "slot",
     }
     entry = _enqueue_slot_waiter(current_backend, priority, is_prompt_keeper, meta=queue_meta)
+    if not is_prompt_keeper:
+        # One INFO line per queued request: without it a request that later stalls
+        # (or a queue budget that never seems to expire) is invisible in the logs.
+        logger.info(
+            f"[QUEUE] Waiting for slot on {current_backend} (model={model_name or current_backend}, "
+            f"priority={priority_label(priority)}, budget={timeout:.0f}s) | Origin: {request_source}",
+            extra={"request_id": request_id or "N/A", "request_source": request_source},
+        )
 
     async def _client_gone() -> bool:
         if is_disconnected is None:
