@@ -27,6 +27,18 @@ Endpoints::
     GET  /api/jobs/{job_id}/status    compact job view with report content and log tail
     GET  /api/jobs/{job_id}/events    persisted events, ?after=&limit=&hide_heartbeats=
     POST /api/jobs/{job_id}/review   record a review verdict (round, decision)
+    POST /api/reminders               schedule a session reminder (201, or 200
+                                      when the idempotency_key already exists)
+    GET  /api/reminders               reminders, newest first, with filters
+    GET  /api/reminders/{id}          one reminder
+    DELETE /api/reminders/{id}        cancel a pending/queued reminder (409 once
+                                      delivering or delivered)
+    POST /api/jobs/{job_id}/reminders reminder targeted at one job
+    POST /api/subscriptions           subscribe a session to job events
+    GET  /api/subscriptions           subscriptions, newest first, with filters
+    GET  /api/subscriptions/{id}      one subscription
+    PATCH /api/subscriptions/{id}     pause or resume a subscription
+    DELETE /api/subscriptions/{id}    cancel a subscription
 
 Curating never spends money and never launches a harness: it only ranks.
 
@@ -46,9 +58,11 @@ from __future__ import annotations
 import heapq
 import hmac
 import itertools
+import json
 import logging
 import os
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -62,10 +76,10 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .api import (
+    HARNESS_NAMES,
     LOG_TAIL_DEFAULT,
     OVERVIEW_DEFAULT_LIMIT,
     PROBE_TIERS,
-    HARNESS_NAMES,
     CuratorAPI,
     LocalProbeBusy,
     RunRequest,
@@ -75,12 +89,25 @@ from .api import (
 )
 from .catalog import LOCAL_OPENCODE_PROVIDER, LOCAL_PRIVACY_CLASS, _strip_local_prefix
 from .harness import OpenCodeClient
+from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route
 from .scheduler import JobDispatcher
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
-from .store import Store, utc_now_iso
+from .store import (
+    MAX_REMINDER_METADATA_BYTES,
+    MAX_REMINDER_TEXT_CHARS,
+    MAX_REPEAT_S,
+    MIN_REPEAT_S,
+    REMINDER_DELIVERIES,
+    REMINDER_HARNESSES,
+    SUBSCRIPTION_DELIVERIES,
+    Store,
+    epoch_to_iso,
+    iso_to_epoch,
+    utc_now_iso,
+)
 from .supervisor import TERMINAL_STATES
 
 DEFAULT_HOST = "127.0.0.1"
@@ -374,6 +401,183 @@ async def optional_json_body(request: Request) -> dict[str, Any]:
     return body
 
 
+# ---------------------------------------------------------- notification API
+# Reminder and subscription fields a caller may set (docs/MODEL_CURATOR.md
+# section 16). An unknown field is a 422, matching the job submission style.
+REMINDER_FIELDS = {
+    "harness", "session_id", "cwd", "job_id", "subscription_id", "text", "description",
+    "metadata", "delivery", "resume", "due_at", "delay_s", "repeat_s", "repeat_until",
+    "expires_at", "idempotency_key", "requested_by", "created_by",
+}
+SUBSCRIPTION_FIELDS = {
+    "harness", "session_id", "cwd", "label", "job_id", "events", "delivery",
+    "urgent_delivery", "resume", "digest_interval_s",
+}
+# delay_s is bounded to 30 days; a longer horizon belongs to repeat_s.
+MAX_DELAY_S = 30 * 86400
+
+
+def _str_field(body: dict[str, Any], name: str, *, required: bool = False, default: str = "") -> str:
+    value = body.get(name, default)
+    if value is None:
+        value = default
+    if not isinstance(value, str):
+        raise HTTPException(status_code=422, detail=f"{name} must be a string")
+    value = value.strip()
+    if required and not value:
+        raise HTTPException(status_code=422, detail=f"{name} is required")
+    return value
+
+
+def _bool_field(body: dict[str, Any], name: str, default: bool) -> bool:
+    value = body.get(name, default)
+    if not isinstance(value, bool):
+        raise HTTPException(status_code=422, detail=f"{name} must be true or false")
+    return value
+
+
+def _iso_field(body: dict[str, Any], name: str) -> str | None:
+    """An ISO-8601 timestamp, re-emitted in the store's canonical UTC form.
+
+    Claim and ordering SQL compares timestamps as strings, so every persisted
+    value must use the same ``+00:00`` microseconds form (a ``Z`` suffix or a
+    different precision would sort wrongly).
+    """
+    value = body.get(name)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip() or iso_to_epoch(value.strip()) is None:
+        raise HTTPException(status_code=422, detail=f"{name} must be an ISO-8601 UTC timestamp")
+    return epoch_to_iso(iso_to_epoch(value.strip()) or 0.0)
+
+
+def reminder_from_body(body: dict[str, Any]) -> dict[str, Any]:
+    """Validate a reminder submission into ``create_reminder`` kwargs.
+
+    ``due_at`` or ``delay_s`` picks the first occurrence; with neither, the
+    reminder is due now. An ``idempotency_key`` is passed through so a retry
+    returns the existing reminder instead of duplicating it.
+    """
+    unknown = sorted(set(body) - REMINDER_FIELDS)
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"unknown reminder fields: {', '.join(unknown)}")
+    harness = _str_field(body, "harness", required=True)
+    if harness not in REMINDER_HARNESSES:
+        raise HTTPException(
+            status_code=422, detail=f"harness must be one of: {', '.join(REMINDER_HARNESSES)}"
+        )
+    session_id = _str_field(body, "session_id", required=True)
+    text = _str_field(body, "text", required=True)
+    if len(text) > MAX_REMINDER_TEXT_CHARS:
+        raise HTTPException(
+            status_code=422, detail=f"text is bounded to {MAX_REMINDER_TEXT_CHARS} characters"
+        )
+    metadata = body.get("metadata", {})
+    if not isinstance(metadata, dict):
+        raise HTTPException(status_code=422, detail="metadata must be a JSON object")
+    meta_bytes = len(json.dumps(metadata, sort_keys=True).encode("utf-8"))
+    if meta_bytes > MAX_REMINDER_METADATA_BYTES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"metadata is bounded to {MAX_REMINDER_METADATA_BYTES} bytes",
+        )
+    delivery = _str_field(body, "delivery", default="queue") or "queue"
+    if delivery not in REMINDER_DELIVERIES:
+        raise HTTPException(
+            status_code=422, detail=f"delivery must be one of: {', '.join(REMINDER_DELIVERIES)}"
+        )
+    resume = _bool_field(body, "resume", True)
+    description = _str_field(body, "description", default="Curator reminder") or "Curator reminder"
+    cwd = _str_field(body, "cwd") or None
+    repeat_s = _int_field(body, "repeat_s", None, MIN_REPEAT_S, MAX_REPEAT_S)
+    due_at = _iso_field(body, "due_at")
+    delay_s = body.get("delay_s")
+    if delay_s is not None and (
+        isinstance(delay_s, bool) or not isinstance(delay_s, (int, float)) or not 0 <= delay_s <= MAX_DELAY_S
+    ):
+        raise HTTPException(
+            status_code=422, detail=f"delay_s must be a number of seconds from 0 to {MAX_DELAY_S}"
+        )
+    if due_at is None:
+        # Neither given: the reminder is due now; delay_s pushes it out.
+        due_at = epoch_to_iso(time.time() + float(delay_s or 0.0))
+    repeat_until = _iso_field(body, "repeat_until")
+    if repeat_until is not None and iso_to_epoch(repeat_until) <= iso_to_epoch(due_at):
+        raise HTTPException(status_code=422, detail="repeat_until must be after due_at")
+    expires_at = _iso_field(body, "expires_at")
+    idempotency_key = _str_field(body, "idempotency_key") or None
+    job_id = _str_field(body, "job_id") or None
+    subscription_id = _str_field(body, "subscription_id") or None
+    created_by = _str_field(body, "created_by") or _str_field(body, "requested_by") or "http"
+    return {
+        "harness": harness,
+        "session_id": session_id,
+        "text": text,
+        "due_at": due_at,
+        "cwd": cwd,
+        "job_id": job_id,
+        "subscription_id": subscription_id,
+        "description": description,
+        "metadata": metadata,
+        "delivery": delivery,
+        "resume": resume,
+        "repeat_s": repeat_s,
+        "repeat_until": repeat_until,
+        "idempotency_key": idempotency_key,
+        "source": "api",
+        "created_by": created_by,
+        "expires_at": expires_at,
+    }
+
+
+def subscription_from_body(body: dict[str, Any]) -> dict[str, Any]:
+    """Validate a subscription submission into ``create_subscription`` kwargs.
+
+    ``events`` None (omitted) selects the default meaningful set the notifier
+    applies; a provided list is validated against the known event names so a
+    typo fails here instead of silently matching nothing.
+    """
+    unknown = sorted(set(body) - SUBSCRIPTION_FIELDS)
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"unknown subscription fields: {', '.join(unknown)}")
+    harness = _str_field(body, "harness", required=True)
+    if harness not in REMINDER_HARNESSES:
+        raise HTTPException(
+            status_code=422, detail=f"harness must be one of: {', '.join(REMINDER_HARNESSES)}"
+        )
+    session_id = _str_field(body, "session_id", required=True)
+    events = body.get("events")
+    if events is not None:
+        if not isinstance(events, list) or not events:
+            raise HTTPException(status_code=422, detail="events must be a non-empty list of event names")
+        invalid = sorted({str(e) for e in events if not isinstance(e, str) or e not in KNOWN_EVENT_NAMES})
+        if invalid:
+            raise HTTPException(status_code=422, detail=f"unknown event names: {', '.join(invalid)}")
+    delivery = _str_field(body, "delivery", default="queue") or "queue"
+    if delivery not in SUBSCRIPTION_DELIVERIES:
+        raise HTTPException(
+            status_code=422, detail=f"delivery must be one of: {', '.join(SUBSCRIPTION_DELIVERIES)}"
+        )
+    urgent_delivery = _str_field(body, "urgent_delivery", default="steer") or "steer"
+    if urgent_delivery not in SUBSCRIPTION_DELIVERIES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"urgent_delivery must be one of: {', '.join(SUBSCRIPTION_DELIVERIES)}",
+        )
+    return {
+        "harness": harness,
+        "session_id": session_id,
+        "cwd": _str_field(body, "cwd") or None,
+        "label": _str_field(body, "label") or None,
+        "job_id": _str_field(body, "job_id") or None,
+        "events": list(events) if events is not None else None,
+        "delivery": delivery,
+        "urgent_delivery": urgent_delivery,
+        "resume": _bool_field(body, "resume", True),
+        "digest_interval_s": _int_field(body, "digest_interval_s", 600, 0, 7 * 86400),
+    }
+
+
 # One sweep probes at most this many routes (each is a short tool-call request
 # on a free tier); the rest wait for the next sweep.
 SWEEP_MAX_PROBES = 40
@@ -428,6 +632,12 @@ def create_app(
         )
     runner = job_runner or harness_job_runner
     briefs = Path(brief_dir or os.environ.get("CURATOR_BRIEF_DIR", "data/curator/briefs"))
+    # Session notifications (docs/MODEL_CURATOR.md section 16): a daemon
+    # thread delivers due reminders and fans job events out to subscriptions.
+    # It is independent of the sweep interval; CURATOR_REMINDER_POLL_S=0
+    # disables it entirely (tests and lifecycle checks rely on that).
+    notifier = build_notifier(curator.store, curator.harnesses)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         resume_interrupted()
@@ -437,8 +647,12 @@ def create_app(
             threading.Thread(
                 target=sweep_loop, args=(stop_sweep, interval), name="curator-sweep", daemon=True
             ).start()
+        if notifier is not None:
+            notifier.start()
         yield
         stop_sweep.set()
+        if notifier is not None:
+            notifier.stop()
         jobs_pool.shutdown(wait=False, cancel_futures=True)
         close = getattr(curator.harness, "close", None)
         if callable(close):
@@ -448,6 +662,22 @@ def create_app(
 
     app = FastAPI(title="Alpaca curator", version=__version__, lifespan=lifespan)
     app.state.curator = curator
+    app.state.notifier = notifier
+
+    def process_reminders_once(now: float | None = None) -> dict[str, int]:
+        """Test hook: one deterministic reminder pass (section 16 tests)."""
+        if notifier is None:
+            raise RuntimeError("reminder polling is disabled: set CURATOR_REMINDER_POLL_S")
+        return notifier.process_reminders_once(now)
+
+    def process_subscriptions_once(now: float | None = None) -> int:
+        """Test hook: one deterministic subscription fan-out pass."""
+        if notifier is None:
+            raise RuntimeError("reminder polling is disabled: set CURATOR_REMINDER_POLL_S")
+        return notifier.process_subscriptions_once(now)
+
+    app.state.process_reminders_once = process_reminders_once
+    app.state.process_subscriptions_once = process_subscriptions_once
     # Parallel job execution, bounded by capacity gates: one job per
     # worktree, local (GPU) jobs one at a time, online jobs limited by their
     # provider account's capacity. Entries wait in lane/priority order until
@@ -1107,6 +1337,125 @@ def create_app(
     def reconcile_cancelling() -> dict[str, Any]:
         """Cancel jobs stuck in 'cancelling' whose run is no longer alive."""
         return {"reconciled": reconcile_cancelling_jobs(curator)}
+
+    # ------------------------------------------------------- notifications
+    # Session reminders and job-event subscriptions (docs/MODEL_CURATOR.md
+    # section 16). A new reminder answers 201; an idempotency_key that already
+    # exists answers 200 with the existing row, never a duplicate.
+
+    @app.post("/api/reminders", dependencies=auth, status_code=201)
+    async def create_reminder_endpoint(request: Request) -> JSONResponse:
+        body = await optional_json_body(request)
+        row, created = curator.store.create_reminder(**reminder_from_body(body))
+        return JSONResponse(status_code=201 if created else 200, content=row)
+
+    @app.get("/api/reminders", dependencies=auth)
+    def list_reminders_endpoint(
+        status: str | None = None,
+        harness: str | None = None,
+        session_id: str | None = None,
+        job_id: str | None = None,
+        subscription_id: str | None = None,
+        kind: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        clamped = max(1, min(500, limit))
+        rows = curator.store.list_reminders(
+            status=status,
+            harness=harness,
+            session_id=session_id,
+            job_id=job_id,
+            subscription_id=subscription_id,
+            kind=kind,
+            limit=clamped,
+        )
+        return {"count": len(rows), "reminders": rows}
+
+    @app.get("/api/reminders/{reminder_id}", dependencies=auth)
+    def get_reminder_endpoint(reminder_id: str) -> dict[str, Any]:
+        row = curator.store.get_reminder(reminder_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="no such reminder")
+        return row
+
+    @app.delete("/api/reminders/{reminder_id}", dependencies=auth)
+    def delete_reminder_endpoint(reminder_id: str) -> dict[str, Any]:
+        """Cancel a pending, queued, or failed reminder; idempotent.
+
+        A delivering or delivered reminder answers 409: a message in flight
+        or already delivered cannot be unsent.
+        """
+        row = curator.store.get_reminder(reminder_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="no such reminder")
+        cancelled = curator.store.cancel_reminder(reminder_id)
+        if cancelled is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"reminder is {row['status']}; only pending, queued, or failed reminders can be cancelled",
+            )
+        return cancelled
+
+    @app.post("/api/jobs/{job_id}/reminders", dependencies=auth, status_code=201)
+    async def create_job_reminder_endpoint(job_id: str, request: Request) -> JSONResponse:
+        """Reminder targeted at one job; the job's worktree is its delivery cwd."""
+        if curator.job(job_id) is None:
+            raise HTTPException(status_code=404, detail="no such job")
+        body = await optional_json_body(request)
+        kwargs = reminder_from_body(body)
+        kwargs["job_id"] = job_id
+        row, created = curator.store.create_reminder(**kwargs)
+        return JSONResponse(status_code=201 if created else 200, content=row)
+
+    @app.post("/api/subscriptions", dependencies=auth, status_code=201)
+    async def create_subscription_endpoint(request: Request) -> dict[str, Any]:
+        body = await optional_json_body(request)
+        return curator.store.create_subscription(**subscription_from_body(body))
+
+    @app.get("/api/subscriptions", dependencies=auth)
+    def list_subscriptions_endpoint(
+        status: str | None = None,
+        session_id: str | None = None,
+        job_id: str | None = None,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        clamped = max(1, min(500, limit))
+        rows = curator.store.list_subscriptions(
+            status=status, session_id=session_id, job_id=job_id, limit=clamped
+        )
+        return {"count": len(rows), "subscriptions": rows}
+
+    @app.get("/api/subscriptions/{subscription_id}", dependencies=auth)
+    def get_subscription_endpoint(subscription_id: str) -> dict[str, Any]:
+        row = curator.store.get_subscription(subscription_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="no such subscription")
+        return row
+
+    @app.patch("/api/subscriptions/{subscription_id}", dependencies=auth)
+    async def patch_subscription_endpoint(subscription_id: str, request: Request) -> dict[str, Any]:
+        """Pause or resume a subscription; cancelling is DELETE."""
+        body = await optional_json_body(request)
+        unknown = sorted(set(body) - {"status"})
+        if unknown:
+            raise HTTPException(
+                status_code=422, detail=f"unknown subscription fields: {', '.join(unknown)}"
+            )
+        status = _str_field(body, "status", required=True)
+        if status not in ("active", "paused"):
+            raise HTTPException(status_code=422, detail="status must be active or paused")
+        row = curator.store.set_subscription_status(subscription_id, status)
+        if row is None:
+            raise HTTPException(status_code=404, detail="no such subscription")
+        return row
+
+    @app.delete("/api/subscriptions/{subscription_id}", dependencies=auth)
+    def delete_subscription_endpoint(subscription_id: str) -> dict[str, Any]:
+        """Cancel a subscription; idempotent for an already cancelled row."""
+        row = curator.store.cancel_subscription(subscription_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="no such subscription")
+        return row
 
     @app.exception_handler(KeyError)
     async def missing(_request: Request, exc: KeyError) -> JSONResponse:

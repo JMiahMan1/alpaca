@@ -398,6 +398,69 @@ def _migration_008(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_009(conn: sqlite3.Connection) -> None:
+    # Session notifications: scheduled reminders and durable job-event
+    # subscriptions (the outbox). Reminders carry one delivery each; progress
+    # digests are reminder rows with kind='digest' whose text merges until due.
+    conn.executescript(
+        """
+        CREATE TABLE reminders (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL DEFAULT 'reminder',
+            harness TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            cwd TEXT,
+            job_id TEXT,
+            subscription_id TEXT,
+            text TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT 'Curator reminder',
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            delivery TEXT NOT NULL DEFAULT 'queue',
+            resume INTEGER NOT NULL DEFAULT 1,
+            due_at TEXT NOT NULL,
+            repeat_s INTEGER,
+            repeat_until TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            next_attempt_at TEXT,
+            idempotency_key TEXT UNIQUE,
+            source TEXT NOT NULL DEFAULT 'api',
+            created_by TEXT,
+            expires_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            delivered_at TEXT
+        );
+        CREATE INDEX reminders_due ON reminders(status, due_at);
+        CREATE INDEX reminders_session ON reminders(harness, session_id);
+        CREATE INDEX reminders_job ON reminders(job_id);
+        CREATE INDEX reminders_subscription ON reminders(subscription_id);
+        CREATE TABLE job_subscriptions (
+            id TEXT PRIMARY KEY,
+            harness TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            cwd TEXT,
+            label TEXT,
+            job_id TEXT,
+            events_json TEXT,
+            delivery TEXT NOT NULL DEFAULT 'queue',
+            urgent_delivery TEXT NOT NULL DEFAULT 'steer',
+            resume INTEGER NOT NULL DEFAULT 1,
+            digest_interval_s INTEGER NOT NULL DEFAULT 600,
+            status TEXT NOT NULL DEFAULT 'active',
+            last_event_rowid INTEGER NOT NULL DEFAULT 0,
+            last_digest_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX job_subscriptions_status ON job_subscriptions(status);
+        CREATE INDEX job_subscriptions_session ON job_subscriptions(harness, session_id);
+        CREATE INDEX job_subscriptions_job ON job_subscriptions(job_id);
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -407,7 +470,45 @@ _MIGRATIONS: Sequence = (
     _migration_006,
     _migration_007,
     _migration_008,
+    _migration_009,
 )
+
+# The harnesses a reminder or subscription may target. Mirrors
+# ``curator.api.HARNESS_NAMES``; the store validates without importing the API
+# layer, which imports this module.
+REMINDER_HARNESSES = ("opencode", "pi")
+
+# Reminder bounds enforced by the store; the HTTP layer validates first so a
+# violation surfaces as a 422 instead of a 500.
+MAX_REMINDER_TEXT_CHARS = 4000
+MAX_REMINDER_METADATA_BYTES = 8192
+REMINDER_DELIVERIES = ("steer", "queue", "follow_up")
+REMINDER_KINDS = ("reminder", "digest")
+REMINDER_SOURCES = ("api", "subscription", "manual")
+SUBSCRIPTION_DELIVERIES = ("steer", "queue")
+SUBSCRIPTION_STATUSES = ("active", "paused", "cancelled")
+# A recurring reminder may not repeat faster than this (docs/MODEL_CURATOR.md).
+MIN_REPEAT_S = 30
+MAX_REPEAT_S = 60 * 60 * 24
+
+
+def _decode_reminder(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A reminder row with its metadata parsed; None stays None."""
+    if row is None:
+        return None
+    out = dict(row)
+    out["metadata"] = json.loads(out.pop("metadata_json") or "{}")
+    return out
+
+
+def _decode_subscription(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A subscription row with its event list parsed; None stays None."""
+    if row is None:
+        return None
+    out = dict(row)
+    events_json = out.pop("events_json", None)
+    out["events"] = json.loads(events_json) if events_json else None
+    return out
 
 
 class Store:
@@ -584,6 +685,537 @@ class Store:
     # --------------------------------------------------------------- jobs
     def job(self, job_id: str) -> dict[str, Any] | None:
         return self.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+
+    # -------------------------------------------------------- notifications
+    def create_reminder(
+        self,
+        *,
+        harness: str,
+        session_id: str,
+        text: str,
+        due_at: str,
+        cwd: str | None = None,
+        job_id: str | None = None,
+        subscription_id: str | None = None,
+        description: str = "Curator reminder",
+        metadata: dict[str, Any] | None = None,
+        delivery: str = "queue",
+        resume: bool = True,
+        repeat_s: int | None = None,
+        repeat_until: str | None = None,
+        idempotency_key: str | None = None,
+        source: str = "api",
+        created_by: str | None = None,
+        expires_at: str | None = None,
+        kind: str = "reminder",
+        now: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Insert one reminder; returns ``(row, created)``.
+
+        A repeated ``idempotency_key`` is a no-op returning the existing row
+        with ``created=False``: a retried POST must never double-schedule.
+        Bounds and enumerations are enforced here so every writer (HTTP, CLI,
+        notifier) gets the same guarantee.
+        """
+        if harness not in REMINDER_HARNESSES:
+            raise StoreError(f"harness must be one of: {', '.join(REMINDER_HARNESSES)}")
+        if not str(session_id or "").strip():
+            raise StoreError("session_id is required")
+        if kind not in REMINDER_KINDS:
+            raise StoreError(f"kind must be one of: {', '.join(REMINDER_KINDS)}")
+        if delivery not in REMINDER_DELIVERIES:
+            raise StoreError(f"delivery must be one of: {', '.join(REMINDER_DELIVERIES)}")
+        if source not in REMINDER_SOURCES:
+            raise StoreError(f"source must be one of: {', '.join(REMINDER_SOURCES)}")
+        if not str(text or "").strip():
+            raise StoreError("text is required")
+        if len(text) > MAX_REMINDER_TEXT_CHARS:
+            raise StoreError(f"text is bounded to {MAX_REMINDER_TEXT_CHARS} characters")
+        meta = metadata if metadata is not None else {}
+        if not isinstance(meta, dict):
+            raise StoreError("metadata must be an object")
+        meta_json = json.dumps(meta, sort_keys=True)
+        if len(meta_json.encode("utf-8")) > MAX_REMINDER_METADATA_BYTES:
+            raise StoreError(f"metadata is bounded to {MAX_REMINDER_METADATA_BYTES} bytes")
+        stamp = now or utc_now_iso()
+        reminder_id = new_id("rem")
+        if idempotency_key is not None:
+            existing = self.find_reminder_by_idempotency_key(idempotency_key)
+            if existing is not None:
+                return existing, False
+        try:
+            self.execute(
+                "INSERT INTO reminders (id, kind, harness, session_id, cwd, job_id, subscription_id,"
+                " text, description, metadata_json, delivery, resume, due_at, repeat_s, repeat_until,"
+                " status, attempts, idempotency_key, source, created_by, expires_at, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,?,?,?,?,?,?)",
+                (
+                    reminder_id, kind, harness, session_id, cwd, job_id, subscription_id, text,
+                    description, meta_json, delivery, int(bool(resume)), due_at, repeat_s,
+                    repeat_until, idempotency_key, source, created_by, expires_at, stamp, stamp,
+                ),
+            )
+        except sqlite3.IntegrityError:
+            # A concurrent writer won the idempotency race: return its row.
+            existing = (
+                self.find_reminder_by_idempotency_key(idempotency_key)
+                if idempotency_key is not None
+                else None
+            )
+            if existing is not None:
+                return existing, False
+            raise
+        row = self.get_reminder(reminder_id)
+        assert row is not None  # just inserted on this connection
+        return row, True
+
+    def get_reminder(self, reminder_id: str) -> dict[str, Any] | None:
+        return _decode_reminder(self.fetchone("SELECT * FROM reminders WHERE id=?", (reminder_id,)))
+
+    def find_reminder_by_idempotency_key(self, idempotency_key: str) -> dict[str, Any] | None:
+        return _decode_reminder(
+            self.fetchone("SELECT * FROM reminders WHERE idempotency_key=?", (idempotency_key,))
+        )
+
+    def list_reminders(
+        self,
+        *,
+        status: str | None = None,
+        harness: str | None = None,
+        session_id: str | None = None,
+        job_id: str | None = None,
+        subscription_id: str | None = None,
+        kind: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Reminders matching every given filter, newest first."""
+        sql = "SELECT * FROM reminders WHERE 1=1"
+        params: list[Any] = []
+        for column, value in (
+            ("status", status),
+            ("harness", harness),
+            ("session_id", session_id),
+            ("job_id", job_id),
+            ("subscription_id", subscription_id),
+            ("kind", kind),
+        ):
+            if value is not None:
+                sql += f" AND {column}=?"
+                params.append(value)
+        sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+        params.append(int(limit))
+        return [_decode_reminder(row) for row in self.fetchall(sql, params)]
+
+    def cancel_reminder(self, reminder_id: str) -> dict[str, Any] | None:
+        """Cancel a pending, queued, or failed reminder; idempotent.
+
+        Returns None when the reminder does not exist or is delivering or
+        delivered: a message in flight or already delivered cannot be unsent.
+        """
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM reminders WHERE id=?", (reminder_id,)).fetchone()
+            if row is None:
+                return None
+            row = dict(row)
+            if row["status"] in ("delivering", "delivered"):
+                return None
+            if row["status"] != "cancelled":
+                conn.execute(
+                    "UPDATE reminders SET status='cancelled', updated_at=? WHERE id=?",
+                    (utc_now_iso(), reminder_id),
+                )
+            return _decode_reminder(
+                conn.execute("SELECT * FROM reminders WHERE id=?", (reminder_id,)).fetchone()
+            )
+
+    def claim_due_reminders(self, now_iso: str, limit: int = 20) -> list[dict[str, Any]]:
+        """Atomically claim up to ``limit`` due reminders for delivery.
+
+        Claimed rows move pending -> delivering and their attempt counter is
+        incremented here, so a crash mid-delivery cannot lose an attempt.
+        Expired rows and rows waiting out a delivery backoff are skipped.
+        """
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT id FROM reminders WHERE status='pending' AND due_at <= ?"
+                " AND (expires_at IS NULL OR expires_at > ?)"
+                " AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
+                " ORDER BY due_at, rowid LIMIT ?",
+                (now_iso, now_iso, now_iso, int(limit)),
+            ).fetchall()
+            claimed: list[dict[str, Any]] = []
+            for row in rows:
+                conn.execute(
+                    "UPDATE reminders SET status='delivering', attempts=attempts+1, updated_at=?"
+                    " WHERE id=? AND status='pending'",
+                    (now_iso, row["id"]),
+                )
+                fresh = conn.execute(
+                    "SELECT * FROM reminders WHERE id=?", (row["id"],)
+                ).fetchone()
+                if fresh is not None:
+                    claimed.append(_decode_reminder(fresh) or {})
+        return claimed
+
+    def mark_reminder_delivered(
+        self, reminder_id: str, now_iso: str, *, now_epoch: float | None = None
+    ) -> dict[str, Any] | None:
+        """Record a delivered reminder; a recurring one schedules its next occurrence.
+
+        The next occurrence is deterministic: the same row keeps its id and
+        ``due_at`` advances by ``repeat_s`` until it is in the future, so a
+        service outage never fires a burst of stale occurrences. The delivery
+        id the harness sees is derived from the reminder id and the occurrence
+        due time, so retrying the same occurrence is idempotent. When
+        ``repeat_until`` has passed, the series finishes as delivered.
+        """
+        import time as _time
+
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM reminders WHERE id=?", (reminder_id,)).fetchone()
+            if row is None:
+                return None
+            row = dict(row)
+            repeat_s = int(row["repeat_s"] or 0)
+            if repeat_s <= 0:
+                conn.execute(
+                    "UPDATE reminders SET status='delivered', delivered_at=?, updated_at=?"
+                    " WHERE id=?",
+                    (now_iso, now_iso, reminder_id),
+                )
+                return _decode_reminder(
+                    conn.execute("SELECT * FROM reminders WHERE id=?", (reminder_id,)).fetchone()
+                )
+            if now_epoch is None:
+                now_epoch = iso_to_epoch(now_iso)
+            if now_epoch is None:
+                now_epoch = _time.time()
+            due_epoch = iso_to_epoch(row["due_at"])
+            if due_epoch is None:
+                due_epoch = now_epoch
+            guard = 0
+            while due_epoch <= now_epoch and guard < 100_000:
+                due_epoch += repeat_s
+                guard += 1
+            repeat_until_epoch = iso_to_epoch(row.get("repeat_until"))
+            if repeat_until_epoch is not None and due_epoch > repeat_until_epoch:
+                conn.execute(
+                    "UPDATE reminders SET status='delivered', delivered_at=?, updated_at=?"
+                    " WHERE id=?",
+                    (now_iso, now_iso, reminder_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE reminders SET status='pending', due_at=?, attempts=0,"
+                    " next_attempt_at=NULL, delivered_at=NULL, updated_at=? WHERE id=?",
+                    (epoch_to_iso(due_epoch), now_iso, reminder_id),
+                )
+            return _decode_reminder(
+                conn.execute("SELECT * FROM reminders WHERE id=?", (reminder_id,)).fetchone()
+            )
+
+    def mark_reminder_queued(self, reminder_id: str, now_iso: str) -> dict[str, Any] | None:
+        """Park a reminder whose harness has no live injection (PI today).
+
+        Queued is terminal for delivery: the row stays listed for a future
+        transport to pick up, and is never marked failed for it.
+        """
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM reminders WHERE id=?", (reminder_id,)).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE reminders SET status='queued', updated_at=? WHERE id=?",
+                (now_iso, reminder_id),
+            )
+            return _decode_reminder(
+                conn.execute("SELECT * FROM reminders WHERE id=?", (reminder_id,)).fetchone()
+            )
+
+    def mark_reminder_failed(
+        self, reminder_id: str, error: str, next_attempt_at: str | None
+    ) -> dict[str, Any] | None:
+        """Record a failed delivery.
+
+        ``next_attempt_at`` None means the attempt budget is exhausted and the
+        reminder is finished (status 'failed'); otherwise it returns to
+        pending to retry at that time. The attempt counter was already
+        incremented when the reminder was claimed.
+        """
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM reminders WHERE id=?", (reminder_id,)).fetchone()
+            if row is None:
+                return None
+            status = "pending" if next_attempt_at is not None else "failed"
+            conn.execute(
+                "UPDATE reminders SET status=?, last_error=?, next_attempt_at=?, updated_at=?"
+                " WHERE id=?",
+                (status, str(error or "")[:500], next_attempt_at, utc_now_iso(), reminder_id),
+            )
+            return _decode_reminder(
+                conn.execute("SELECT * FROM reminders WHERE id=?", (reminder_id,)).fetchone()
+            )
+
+    def cancel_expired_reminders(self, now_iso: str) -> int:
+        """Cancel pending or queued reminders past their ``expires_at``."""
+        cur = self.execute(
+            "UPDATE reminders SET status='cancelled', last_error='expired', updated_at=?"
+            " WHERE status IN ('pending','queued') AND expires_at IS NOT NULL AND expires_at <= ?",
+            (now_iso, now_iso),
+        )
+        return cur.rowcount
+
+    def list_queued_pi_reminders(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        """Queued PI reminders, oldest due first, for a future RPC transport."""
+        sql = "SELECT * FROM reminders WHERE harness='pi' AND status='queued'"
+        params: list[Any] = []
+        if session_id:
+            sql += " AND session_id=?"
+            params.append(session_id)
+        sql += " ORDER BY due_at, rowid"
+        return [_decode_reminder(row) for row in self.fetchall(sql, params)]
+
+    def find_pending_digest(self, subscription_id: str, job_id: str) -> dict[str, Any] | None:
+        """The open progress digest for one subscription and job, if any."""
+        return _decode_reminder(
+            self.fetchone(
+                "SELECT * FROM reminders WHERE kind='digest' AND subscription_id=?"
+                " AND job_id=? AND status='pending' ORDER BY due_at, rowid",
+                (subscription_id, job_id),
+            )
+        )
+
+    def append_to_digest(self, reminder_id: str, line: str, now_iso: str) -> dict[str, Any] | None:
+        """Coalesce one more line into a pending digest, bounded.
+
+        The first line is the digest header and stays; when the text would
+        exceed :data:`MAX_REMINDER_TEXT_CHARS` the oldest coalesced lines are
+        dropped so the newest progress always survives.
+        """
+        row = self.get_reminder(reminder_id)
+        if row is None:
+            return None
+        text = str(row["text"])
+        if len(text) + len(line) + 1 <= MAX_REMINDER_TEXT_CHARS:
+            merged = f"{text}\n{line}"
+        else:
+            lines = text.splitlines()
+            header, body = lines[0], lines[1:]
+            while body and (
+                len(header)
+                + 1
+                + sum(len(item) + 1 for item in body[1:])
+                + len(line)
+                + 1
+                > MAX_REMINDER_TEXT_CHARS
+            ):
+                body = body[1:]
+            merged = "\n".join([header, *body, line])[:MAX_REMINDER_TEXT_CHARS]
+        self.execute(
+            "UPDATE reminders SET text=?, updated_at=? WHERE id=?", (merged, now_iso, reminder_id)
+        )
+        return self.get_reminder(reminder_id)
+
+    def flush_digest(self, reminder_id: str, now_iso: str) -> dict[str, Any] | None:
+        """Make a pending digest due now (a terminal event arrived)."""
+        self.execute(
+            "UPDATE reminders SET due_at=?, updated_at=? WHERE id=? AND status='pending'",
+            (now_iso, now_iso, reminder_id),
+        )
+        return self.get_reminder(reminder_id)
+
+    def create_reminders_bulk(self, specs: Sequence[dict[str, Any]]) -> int:
+        """Insert reminder rows in one transaction; returns rows inserted.
+
+        Used to fan one job event out to every matching subscription
+        atomically. A spec whose ``idempotency_key`` already exists is
+        skipped, so a replay never double-enqueues.
+        """
+        inserted = 0
+        with self.transaction() as conn:
+            for spec in specs:
+                key = spec.get("idempotency_key")
+                if key is not None:
+                    exists = conn.execute(
+                        "SELECT 1 FROM reminders WHERE idempotency_key=?", (key,)
+                    ).fetchone()
+                    if exists is not None:
+                        continue
+                conn.execute(
+                    "INSERT INTO reminders (id, kind, harness, session_id, cwd, job_id,"
+                    " subscription_id, text, description, metadata_json, delivery, resume,"
+                    " due_at, repeat_s, repeat_until, status, attempts, idempotency_key,"
+                    " source, created_by, expires_at, created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,?,?,?,?,?,?)",
+                    (
+                        new_id("rem"),
+                        spec.get("kind", "reminder"),
+                        spec["harness"],
+                        spec["session_id"],
+                        spec.get("cwd"),
+                        spec.get("job_id"),
+                        spec.get("subscription_id"),
+                        spec["text"],
+                        spec.get("description", "Curator reminder"),
+                        json.dumps(spec.get("metadata") or {}, sort_keys=True),
+                        spec.get("delivery", "queue"),
+                        int(bool(spec.get("resume", True))),
+                        spec["due_at"],
+                        spec.get("repeat_s"),
+                        spec.get("repeat_until"),
+                        key,
+                        spec.get("source", "subscription"),
+                        spec.get("created_by"),
+                        spec.get("expires_at"),
+                        spec.get("now") or utc_now_iso(),
+                        spec.get("now") or utc_now_iso(),
+                    ),
+                )
+                inserted += 1
+        return inserted
+
+    # ------------------------------------------------------- subscriptions
+    def create_subscription(
+        self,
+        *,
+        harness: str,
+        session_id: str,
+        cwd: str | None = None,
+        label: str | None = None,
+        job_id: str | None = None,
+        events: list[str] | None = None,
+        delivery: str = "queue",
+        urgent_delivery: str = "steer",
+        resume: bool = True,
+        digest_interval_s: int = 600,
+        now: str | None = None,
+    ) -> dict[str, Any]:
+        """Register a durable job-event subscription.
+
+        ``job_id`` None subscribes to every job. ``events`` None selects the
+        default event set the notifier applies. The durable cursor starts at
+        zero: events appended before the subscription exist are never
+        replayed, only events after it.
+        """
+        if harness not in REMINDER_HARNESSES:
+            raise StoreError(f"harness must be one of: {', '.join(REMINDER_HARNESSES)}")
+        if not str(session_id or "").strip():
+            raise StoreError("session_id is required")
+        if delivery not in SUBSCRIPTION_DELIVERIES:
+            raise StoreError(f"delivery must be one of: {', '.join(SUBSCRIPTION_DELIVERIES)}")
+        if urgent_delivery not in SUBSCRIPTION_DELIVERIES:
+            raise StoreError(f"urgent_delivery must be one of: {', '.join(SUBSCRIPTION_DELIVERIES)}")
+        if (
+            isinstance(digest_interval_s, bool)
+            or not isinstance(digest_interval_s, int)
+            or not 0 <= digest_interval_s <= 7 * 86400
+        ):
+            raise StoreError("digest_interval_s must be an integer from 0 to 604800")
+        if events is not None and (
+            not isinstance(events, list) or any(not isinstance(item, str) for item in events)
+        ):
+            raise StoreError("events must be a list of event names")
+        stamp = now or utc_now_iso()
+        subscription_id = new_id("sub")
+        self.execute(
+            "INSERT INTO job_subscriptions (id, harness, session_id, cwd, label, job_id,"
+            " events_json, delivery, urgent_delivery, resume, digest_interval_s, status,"
+            " last_event_rowid, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,'active',0,?,?)",
+            (
+                subscription_id, harness, session_id, cwd, label, job_id,
+                json.dumps(sorted(set(events))) if events is not None else None,
+                delivery, urgent_delivery, int(bool(resume)), digest_interval_s, stamp, stamp,
+            ),
+        )
+        row = self.get_subscription(subscription_id)
+        assert row is not None
+        return row
+
+    def get_subscription(self, subscription_id: str) -> dict[str, Any] | None:
+        return _decode_subscription(
+            self.fetchone("SELECT * FROM job_subscriptions WHERE id=?", (subscription_id,))
+        )
+
+    def list_subscriptions(
+        self,
+        *,
+        status: str | None = None,
+        session_id: str | None = None,
+        job_id: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Subscriptions matching every given filter, newest first."""
+        sql = "SELECT * FROM job_subscriptions WHERE 1=1"
+        params: list[Any] = []
+        for column, value in (
+            ("status", status),
+            ("session_id", session_id),
+            ("job_id", job_id),
+        ):
+            if value is not None:
+                sql += f" AND {column}=?"
+                params.append(value)
+        sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+        params.append(int(limit))
+        return [_decode_subscription(row) for row in self.fetchall(sql, params)]
+
+    def subscriptions_for_job(self, job_id: str) -> list[dict[str, Any]]:
+        """Active subscriptions watching one job: job-specific plus all-jobs."""
+        rows = self.fetchall(
+            "SELECT * FROM job_subscriptions WHERE status='active' AND (job_id IS NULL OR job_id=?)"
+            " ORDER BY created_at, rowid",
+            (job_id,),
+        )
+        return [_decode_subscription(row) for row in rows]
+
+    def set_subscription_status(
+        self, subscription_id: str, status: str, now_iso: str | None = None
+    ) -> dict[str, Any] | None:
+        """Pause, resume, or cancel one subscription."""
+        if status not in SUBSCRIPTION_STATUSES:
+            raise StoreError(f"status must be one of: {', '.join(SUBSCRIPTION_STATUSES)}")
+        stamp = now_iso or utc_now_iso()
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM job_subscriptions WHERE id=?", (subscription_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE job_subscriptions SET status=?, updated_at=? WHERE id=?",
+                (status, stamp, subscription_id),
+            )
+        return self.get_subscription(subscription_id)
+
+    def cancel_subscription(self, subscription_id: str) -> dict[str, Any] | None:
+        """Cancel a subscription; idempotent for an already cancelled row."""
+        return self.set_subscription_status(subscription_id, "cancelled")
+
+    def advance_subscription_cursor(
+        self, subscription_id: str, rowid: int, now_iso: str
+    ) -> None:
+        """Move the durable cursor forward; never backwards."""
+        self.execute(
+            "UPDATE job_subscriptions SET last_event_rowid=MAX(last_event_rowid, ?), updated_at=?"
+            " WHERE id=?",
+            (int(rowid), now_iso, subscription_id),
+        )
+
+    def events_since_rowid(self, after_rowid: int, limit: int = 500) -> list[dict[str, Any]]:
+        """Job events after a durable cursor, oldest first, bounded.
+
+        The cursor is ``job_events.rowid``, which is stable across restarts,
+        so a subscriber resumes exactly where it stopped and never replays.
+        """
+        rows = self.fetchall(
+            "SELECT rowid, job_id, sequence, type, payload_json, created_at FROM job_events"
+            " WHERE rowid > ? ORDER BY rowid LIMIT ?",
+            (int(after_rowid), int(limit)),
+        )
+        for row in rows:
+            row["payload"] = json.loads(row.pop("payload_json") or "{}")
+        return rows
 
     # ------------------------------------------------------------- retention
     def retention_sweep(self, now_epoch: float | None = None) -> dict[str, int]:

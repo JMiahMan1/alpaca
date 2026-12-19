@@ -31,6 +31,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import quote
 
 OPENCODE_BIN = os.environ.get("OPENCODE_BIN", "opencode")
 
@@ -335,9 +336,52 @@ class OpenCodeClient:
         result = self.runner([self.binary, "api", "GET", path], cwd=cwd, to_file=True, timeout=60.0)
         return parse_api_json(result.stdout)
 
-    def api_post(self, path: str, *, cwd: str) -> Any:
-        result = self.runner([self.binary, "api", "POST", path], cwd=cwd, timeout=60.0)
+    def api_post(self, path: str, *, cwd: str, body: dict[str, Any] | None = None) -> Any:
+        """POST through the CLI. ``body`` None keeps the exact legacy argv;
+        a body is appended as one compact-JSON ``--data`` argument, never a
+        shell string, so no argument is ever split or expanded."""
+        argv = [self.binary, "api", "POST", path]
+        if body is not None:
+            argv += ["--data", json.dumps(body, separators=(",", ":"))]
+        result = self.runner(argv, cwd=cwd, timeout=60.0)
         return parse_api_json(result.stdout)
+
+    def send_synthetic_message(
+        self,
+        session_id: str,
+        *,
+        cwd: str,
+        text: str,
+        message_id: str,
+        description: str = "Curator reminder",
+        metadata: dict[str, Any] | None = None,
+        delivery: str = "queue",
+        resume: bool = True,
+    ) -> Any:
+        """Deliver one message into a live session via the synthetic API.
+
+        ``delivery`` maps ``follow_up`` to ``queue`` (OpenCode accepts steer
+        and queue); ``message_id`` is deterministic per occurrence so a retry
+        of the same occurrence is idempotent. Fails cleanly before spawning
+        anything when the session id or working directory is missing.
+        """
+        if not str(session_id or "").strip():
+            raise ValueError("a session id is required to send a synthetic message")
+        if not str(cwd or "").strip():
+            raise ValueError("a working directory is required to send a synthetic message")
+        if delivery == "follow_up":
+            delivery = "queue"
+        body = {
+            "id": message_id,
+            "text": text,
+            "description": description,
+            "metadata": metadata or {},
+            "delivery": delivery,
+            "resume": bool(resume),
+        }
+        return self.api_post(
+            f"/api/session/{quote(session_id, safe='')}/synthetic", cwd=cwd, body=body
+        )
 
     def list_sessions(self, *, cwd: str) -> list[dict[str, Any]]:
         data = self.api_get("/api/session", cwd=cwd)

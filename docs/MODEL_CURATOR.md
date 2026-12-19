@@ -767,4 +767,174 @@ Each phase is one bounded agent job with tests and a reviewable diff. Phase 1 is
 
 The first production cutover is therefore Phase 1, not a dashboard or a local-model experiment. All reference scripts remain in place until the fake-harness suite, the fake-provider suite, and the read-only parity soak pass. There is no automatic fallback from a supervisor bug to the old paid-first exception, and a failing parity check blocks the cutover rather than silently keeping both systems able to dispatch.
 
+## 16. Session notifications: reminders and job-event subscriptions
+
+The curator is an event hub for agent sessions. Two capabilities share one
+durable scheduler (migration 009 adds the `reminders` and `job_subscriptions`
+tables):
+
+1. **Scheduled session reminders**: deliver a message to a specific OpenCode or
+   PI session now or later, optionally recurring, with delivery semantics.
+2. **Job-event subscriptions (a durable outbox)**: a designated "main" session
+   subscribes to curator jobs and receives concise notifications when work
+   progresses or hits an issue, without polling or manual timer loops.
+
+### 16.1 The reminder thread
+
+The service runs a daemon thread named `curator-reminders` from the app
+lifespan, independent of the six-hour sweep (`CURATOR_SWEEP_S` is unchanged).
+Each tick it delivers due reminders (claim -> deliver -> mark delivered,
+rescheduled, queued, or failed) and fans new job events out to active
+subscriptions. Environment:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CURATOR_REMINDER_POLL_S` | 5 | Tick interval; `0` disables the thread entirely |
+| `CURATOR_REMINDER_BATCH` | 20 | Maximum reminders claimed per tick |
+| `CURATOR_REMINDER_MAX_ATTEMPTS` | 5 | Delivery attempts before a reminder fails |
+
+Delivery is atomic: `claim_due_reminders` moves rows `pending -> delivering`
+and increments the attempt counter inside one `BEGIN IMMEDIATE` transaction, so
+two ticks can never deliver the same row. A failed delivery records the error,
+backs off exponentially (30s base, doubling, capped at 600s), and after the
+attempt budget the row finishes as `failed`. One broken target never stops the
+scheduler: every reminder and every subscription is processed in isolation.
+
+### 16.2 Delivery semantics (OpenCode)
+
+Reminders reach OpenCode sessions through
+`POST /api/session/{sessionID}/synthetic` with a compact JSON `--data` body
+(one argv element, never a shell string). Fields:
+
+* `delivery="steer"` injects before the next model call even while the session
+  is working; `delivery="queue"` waits until the current turn ends.
+  `follow_up` is accepted and mapped to `queue` for OpenCode.
+* `resume=false` leaves the message in the session inbox without starting the
+  agent; the default `true` continues the session normally.
+* `id` is a deterministic idempotency key: the reminder id for one-shot
+  reminders, `"<reminder id>:<due epoch>"` for a recurring occurrence. A retry
+  of the same occurrence carries the same id, so the harness dedupes it.
+* `metadata` carries machine-readable fields
+  (`{"kind": "curator.reminder", "reminder_id", "job_id", "event_type",
+  "subscription_id"}`) and is stored, not shown to the model.
+
+The delivery `cwd` comes from the reminder, else the targeted job's worktree;
+with neither, the delivery fails cleanly with a clear error instead of
+guessing a directory.
+
+### 16.3 PI phase-1 behavior: queued, never injected
+
+PI 0.83.0 has no HTTP API and `PiClient` is one-shot, so a due PI reminder is
+parked with `status='queued'` and listed for the next PI session or resume to
+consume (`list_queued_pi_reminders`, and `GET /api/reminders?harness=pi&status=queued`).
+The curator never spawns a second `pi` process against a possibly-active
+session and never appends to PI session JSONL files; a queued reminder is
+never marked failed for that reason. Live PI `steer`/`follow_up` needs a
+future RPC transport (`pi --mode rpc`, `streamingBehavior: steer|followUp`);
+that is a documented follow-up, isolated behind the same adapter boundary.
+
+### 16.4 Event types and subscription behavior
+
+A subscription names a harness session (and optionally one job; `job_id` null
+means all jobs) and receives notifications as durable reminder rows. Event
+selection:
+
+* `HEARTBEAT` and healthy `STALL_CHECK` events are always skipped
+  (`store.is_noise_event`): the outbox never spams heartbeats.
+* **Issue/urgent** (`STALLED`, `FAILED`, `NEEDS_HUMAN`, `AI_REVIEW_FINDINGS`,
+  `NO_PROGRESS`, `ROUTE_HEALTH_PERSIST_FAILED`, `SILENT_ROUTE`, `CANCELLED`,
+  `CANCEL_REQUESTED`) deliver immediately with `urgent_delivery` (default
+  `steer`).
+* **Terminal/milestone** (`DONE`, `FAILED`, `CANCELLED`, `NEEDS_HUMAN`,
+  `REVIEWED`, `AI_REVIEW_APPROVED`, `AI_REVIEW_FALLBACK`) deliver immediately
+  with `delivery` (default `queue`).
+* **Progress** (`JOB_STARTED`, `ATTEMPT_STARTED`, `COMMIT`, `LOOP_STEERED`,
+  `NUDGED`, `RESTARTED`, `RESUMED`, `FALLTHROUGH_AFTER_STALL`, and similar)
+  coalesce into one bounded digest row per subscription and job, delivered at
+  most once per `digest_interval_s` (default 600; `0` disables digesting and
+  delivers each progress event on its own). A terminal event flushes the open
+  digest immediately.
+* The default event list (when `events` is omitted) covers starts, commits,
+  issues, terminals, and review findings/approval; a caller may override it
+  with an explicit list of known event names.
+
+Message text is concise by design: `[Curator]` prefix, job id, kind, event
+type, state, and a short detail (commit subject/sha, truncated failure
+reason). Full logs and secrets are never included.
+
+### 16.5 Durable, idempotent outbox
+
+Each subscription keeps a durable cursor (`last_event_rowid` over the
+`job_events` rowid), so a restart resumes exactly where it stopped: no loss,
+no replay. Every generated notification carries an idempotency key
+(`sub:<subscription>:<job>:<sequence>`), so the same event processed twice -
+a replayed cursor, a retried request - produces at most one delivery.
+Recurring reminders reschedule in place: the next occurrence is deterministic
+and a service outage never fires a burst of stale occurrences.
+
+### 16.6 HTTP API
+
+Every route below is bearer-protected like the rest of the service
+(`CURATOR_TOKEN`); none is unauthenticated.
+
+```bash
+# Schedule a reminder (201; 200 when the idempotency_key already exists)
+curl -s -X POST http://127.0.0.1:11436/api/reminders \
+  -H "Authorization: Bearer $CURATOR_TOKEN" -H "Content-Type: application/json" \
+  -d '{"harness": "opencode", "session_id": "ses_main", "text": "check the build",
+       "delivery": "queue", "due_at": "2026-12-18T12:00:00+00:00",
+       "repeat_s": 3600, "idempotency_key": "build-check-1"}'
+
+# List, fetch, cancel (cancel answers 409 once delivering or delivered)
+curl -s "http://127.0.0.1:11436/api/reminders?status=pending&limit=50" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+curl -s -X DELETE http://127.0.0.1:11436/api/reminders/rem_abc123 \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+
+# Subscribe the main session to job events (job_id omitted = all jobs)
+curl -s -X POST http://127.0.0.1:11436/api/subscriptions \
+  -H "Authorization: Bearer $CURATOR_TOKEN" -H "Content-Type: application/json" \
+  -d '{"harness": "opencode", "session_id": "ses_main", "label": "main session",
+       "digest_interval_s": 600}'
+curl -s "http://127.0.0.1:11436/api/subscriptions?status=active" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+curl -s -X DELETE http://127.0.0.1:11436/api/subscriptions/sub_abc123 \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+```
+
+`PATCH /api/subscriptions/{id}` pauses or resumes; `DELETE` cancels
+idempotently. `POST /api/jobs/{job_id}/reminders` is the job-scoped shortcut
+(404 when the job is missing). Validation is strict: unknown fields, unknown
+harnesses, unknown event names, bad timestamps, out-of-range repeats, and
+oversized text or metadata are all 422s. Reminder text is bounded to 4000
+characters and metadata to 8192 bytes; timestamps are normalized to the
+store's canonical UTC form.
+
+A small CLI covers the same store directly:
+`python -m curator reminders list|create|cancel|subscriptions`.
+
+### 16.7 Security notes
+
+* All notification routes require the curator bearer token; no route is open
+  except `/health`, which exposes no notification data.
+* Notification text and metadata are bounded and sanitized by convention:
+  the notifier includes only job ids, event types, states, and short details;
+  tokens, logs, and secrets never enter a reminder.
+* Curator workers never write directly to another session's files: delivery
+  goes through the harness adapter (OpenCode synthetic API) or, for PI, the
+  queued outbox only.
+
+### 16.8 Tests
+
+`tests/test_curator_notifier.py` covers migration 009 (fresh and upgraded
+databases), the reminder and subscription stores (bounds, idempotency, atomic
+claims, recurrence, backoff), the OpenCode adapter (legacy argv, compact
+`--data`, URL encoding, `follow_up` mapping), the scheduler (single delivery,
+PI queued without any subprocess, thread lifecycle), and the outbox (noise
+skipping, event filters, job scoping, digest coalescing and flushing, replay
+dedup). `tests/test_curator_notifications_api.py` covers the HTTP surface:
+401 on every new route without a token, CRUD, 404/422 validation,
+idempotent duplicate POSTs, OpenCode and PI acceptance through the injected
+hooks, and the untouched existing endpoints.
+
 <!-- CONTINUE -->

@@ -11,6 +11,7 @@ Phase 1 commands::
     python -m curator events <job-id>
     python -m curator sweep [--dry-run]
     python -m curator serve [--host 127.0.0.1] [--port 11436]
+    python -m curator reminders list|create|cancel|subscriptions
 
 The run command is an API client, not a second database writer. It accepts a
 preferred free model and never a paid first model. Events are persisted first
@@ -107,6 +108,30 @@ def build_parser() -> argparse.ArgumentParser:
     serve = sub.add_parser("serve", help="run the curator HTTP service (default 127.0.0.1:11436)")
     serve.add_argument("--host", default=None, help="bind address (default $CURATOR_HOST or 127.0.0.1)")
     serve.add_argument("--port", type=int, default=None, help="port (default $CURATOR_PORT or 11436)")
+
+    reminders = sub.add_parser("reminders", help="session reminders and job-event subscriptions")
+    reminders_sub = reminders.add_subparsers(dest="reminders_command", required=True)
+    reminders_list = reminders_sub.add_parser("list", help="list reminders, newest first")
+    reminders_list.add_argument("--status", default=None)
+    reminders_list.add_argument("--harness", default=None, choices=list(HARNESS_NAMES))
+    reminders_list.add_argument("--session-id", default=None)
+    reminders_list.add_argument("--job-id", default=None)
+    reminders_list.add_argument("--limit", type=int, default=50)
+    reminders_create = reminders_sub.add_parser("create", help="schedule one reminder")
+    reminders_create.add_argument("--harness", required=True, choices=list(HARNESS_NAMES))
+    reminders_create.add_argument("--session-id", required=True)
+    reminders_create.add_argument("--text", required=True)
+    reminders_create.add_argument("--cwd", default=None, help="delivery working directory")
+    reminders_create.add_argument("--job-id", default=None)
+    reminders_create.add_argument("--delivery", default="queue", choices=["steer", "queue", "follow_up"])
+    reminders_create.add_argument("--due-in", type=float, default=None, help="seconds from now (default: now)")
+    reminders_create.add_argument("--repeat-s", type=int, default=None, help="repeat every N seconds")
+    reminders_create.add_argument("--created-by", default="cli")
+    reminders_cancel = reminders_sub.add_parser("cancel", help="cancel a pending or queued reminder")
+    reminders_cancel.add_argument("reminder_id")
+    subs_list = reminders_sub.add_parser("subscriptions", help="list job-event subscriptions")
+    subs_list.add_argument("--status", default=None)
+    subs_list.add_argument("--session-id", default=None)
     return parser
 
 
@@ -365,6 +390,55 @@ def cmd_serve(args: argparse.Namespace, store: Store) -> int:
     return 0
 
 
+def cmd_reminders(args: argparse.Namespace, store: Store) -> int:
+    """Reminders and subscriptions straight from the store (section 16)."""
+    import time as _time
+
+    from .store import epoch_to_iso
+
+    if args.reminders_command == "list":
+        rows = store.list_reminders(
+            status=args.status,
+            harness=args.harness,
+            session_id=args.session_id,
+            job_id=args.job_id,
+            limit=args.limit,
+        )
+        for row in rows:
+            _print_json({"event": "REMINDER", **row})
+        return 0
+    if args.reminders_command == "create":
+        row, created = store.create_reminder(
+            harness=args.harness,
+            session_id=args.session_id,
+            text=args.text,
+            cwd=args.cwd,
+            job_id=args.job_id,
+            delivery=args.delivery,
+            due_at=epoch_to_iso(_time.time() + float(args.due_in or 0.0)),
+            repeat_s=args.repeat_s,
+            source="manual",
+            created_by=args.created_by,
+        )
+        _print_json({"event": "REMINDER_CREATED", "created": created, **row})
+        return 0
+    if args.reminders_command == "cancel":
+        existing = store.get_reminder(args.reminder_id)
+        if existing is None:
+            print("no such reminder", flush=True)
+            return 1
+        row = store.cancel_reminder(args.reminder_id)
+        if row is None:
+            print(f"reminder is {existing['status']}; it cannot be cancelled", flush=True)
+            return 1
+        _print_json({"event": "REMINDER_CANCELLED", **row})
+        return 0
+    rows = store.list_subscriptions(status=args.status, session_id=args.session_id)
+    for row in rows:
+        _print_json({"event": "SUBSCRIPTION", **row})
+    return 0
+
+
 COMMANDS = {
     "run": cmd_run,
     "watch": cmd_watch,
@@ -375,6 +449,7 @@ COMMANDS = {
     "events": cmd_events,
     "sweep": cmd_sweep,
     "serve": cmd_serve,
+    "reminders": cmd_reminders,
 }
 
 

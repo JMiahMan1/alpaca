@@ -49,6 +49,8 @@ class FakeHarness:
         self.deleted: list[str] = []
         self.probes: list[tuple[str, str]] = []
         self.api_gets: list[str] = []
+        self.api_posts: list[dict[str, Any]] = []
+        self.synthetic: list[dict[str, Any]] = []
         self.next_message_id = 0
 
     # ------------------------------------------------------------------ setup
@@ -115,7 +117,37 @@ class FakeHarness:
             return getattr(self, "api_data", default)
         return None
 
-    def api_post(self, path: str, *, cwd: str) -> Any:
+    def api_post(self, path: str, *, cwd: str, body: dict[str, Any] | None = None) -> Any:
+        self.api_posts = getattr(self, "api_posts", [])
+        self.api_posts.append({"path": path, "cwd": cwd, "body": body})
+        return {"data": {}}
+
+    def send_synthetic_message(
+        self,
+        session_id: str,
+        *,
+        cwd: str,
+        text: str,
+        message_id: str,
+        description: str = "Curator reminder",
+        metadata: dict[str, Any] | None = None,
+        delivery: str = "queue",
+        resume: bool = True,
+    ) -> Any:
+        """Record one synthetic delivery; the notifier's OpenCode adapter."""
+        self.synthetic = getattr(self, "synthetic", [])
+        self.synthetic.append(
+            {
+                "session_id": session_id,
+                "cwd": cwd,
+                "text": text,
+                "message_id": message_id,
+                "description": description,
+                "metadata": metadata,
+                "delivery": delivery,
+                "resume": resume,
+            }
+        )
         return {"data": {}}
 
     def list_sessions(self, *, cwd: str) -> list[dict[str, Any]]:
