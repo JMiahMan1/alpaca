@@ -320,6 +320,16 @@ Each attempt has one structured terminal result. The runner examines that result
 
 Every routing change is tested with a fake harness before use with real providers. Fixtures cover exit codes, stdout and stderr interleaving, successful text containing quota words, transport errors, partial streams, 429 responses, and stale sessions.
 
+### 6.4 Capacity fallback and capable-model recheck
+
+A job is never left queued behind one provider group while any other eligible free route, hosted or local, has capacity. The requested model is the first preference, never a hard pin:
+
+- Every submission records the ordered list of capacity groups the job is eligible for, derived from the same policy selection the run applies (privacy, free-only, route health, probe states, capability floor). The requested model's group leads; every other eligible group follows.
+- The dispatcher starts the job as soon as ANY eligible group has a free lease slot. A periodic rescan (`CURATOR_DISPATCH_RESCAN_S`, default 5 seconds) re-evaluates waiting entries when a lease releases, a capacity is raised, or a lease expires. The rescan is a cheap local pass over the waiting entries: no provider calls.
+- A run whose every eligible route was skipped for capacity returns to `queued` with a `CAPACITY_REQUEUE` event instead of a terminal failure. No lease and no attempt row leaks across the requeue.
+- Before queueing or failing a job that found no model, the curator runs one bounded capable-model recheck: a single catalog refresh pass, throttled by a 30 second cooldown so a burst of jobs cannot storm the providers with discovery passes, plus a full re-selection across every provider and the local models under the job's constraints. The outcome is observable as a `CAPABLE_MODEL_RECHECK` event carrying the capable routes, the exclusions, and whether any group has capacity.
+- The recheck never loosens a guard. Privacy (private means local only), free-only, the paid guard, and the capability floor apply to the recheck selection exactly as they apply to the first one.
+
 ## 7. API
 
 ### 7.1 Recommendations
@@ -474,7 +484,7 @@ The scheduler replaces `queue_run.sh` and `lane.sh` with durable state instead o
 
 - Lanes are ordered by priority: 1 harness and correctness fixes, 2 CI and test repair, 3 UI and feature work, 4 documentation and research. Each lane runs one job at a time. Lane order decides who receives scarce strong capacity, and no lane runs a second job while its current job is active.
 - Per-provider and per-account concurrency caps from the registry are hard limits. The scheduler never exceeds them to keep a lane busy. One job per worktree is a separate hard limit enforced by the worktree lease.
-- For each job, the scheduler builds a strength-ordered candidate list for the job kind. It starts the job on the first candidate that answers now, not on the strongest candidate that might return later. A route at its limit is skipped for this pass; the whole list is rechecked every three minutes. "Nothing should wait on one model's limit" is a scheduler invariant, not a best effort.
+- For each job, the scheduler builds a strength-ordered candidate list for the job kind. It starts the job on the first candidate that answers now, not on the strongest candidate that might return later. A route at its limit is skipped for this pass; the whole list is rechecked every three minutes. "Nothing should wait on one model's limit" is a scheduler invariant, not a best effort. The mechanism that enforces it is the multi-group gate and periodic rescan described in section 6.4: a job queues against every eligible capacity group and starts on the first group with a free slot.
 - Focus mode runs when the number of answering strong routes is smaller than the number of active lanes. The strongest answering routes go to the highest-priority lanes, and lower lanes pause at a safe checkpoint instead of starting on weak models. A paused job keeps its worktree, branch, and history; it is not abandoned and it never triggers paid spend. It resumes when capacity returns or when it becomes the highest-priority waiting job.
 - Weak models are used only for small, well-specified edits with a clear verification command. A large feature, a migration, or a multi-file refactor is not scheduled on a weak route just because it answered a probe.
 - Automatic paid fallback does not exist at any layer. A queue that cannot start waits and rechecks. Only the documented paid guard with a current free exhaustion certificate and a human approval can dispatch a paid attempt.
