@@ -228,6 +228,23 @@ OPENCODE_SKIP_PROVIDERS = frozenset(
 )
 
 
+def opencode_allow_private_providers() -> frozenset[str]:
+    """OpenCode provider IDs explicitly allowed past the LAN/private guard.
+
+    Comma separated in ``CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS``: entries
+    are trimmed, lowercased for case-insensitive matching, and empty entries
+    are ignored. Read at call time (not import time) so an environment change
+    takes effect on the next discovery without reloading the module. Default
+    empty, which keeps the default posture: every private/LAN OpenCode
+    provider stays excluded.
+    """
+    return frozenset(
+        name.strip().lower()
+        for name in os.environ.get("CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS", "").split(",")
+        if name.strip()
+    )
+
+
 def _points_at_the_lan(base_url: Any) -> bool:
     """True for a loopback, private or .local provider address.
 
@@ -248,7 +265,9 @@ def _points_at_the_lan(base_url: Any) -> bool:
 
 
 def _route_from_opencode_entry(
-    entry: dict[str, Any], skip_providers: frozenset[str] = OPENCODE_SKIP_PROVIDERS
+    entry: dict[str, Any],
+    skip_providers: frozenset[str] = OPENCODE_SKIP_PROVIDERS,
+    allow_private_providers: frozenset[str] | None = None,
 ) -> DiscoveredRoute | None:
     """One catalog row as a route, for both OpenCode API shapes.
 
@@ -257,13 +276,25 @@ def _route_from_opencode_entry(
     with ``limit``, ``capabilities`` and ``cost`` beside it. A 2.x row that
     reports a non-zero price is paid whatever its provider, so the free-only
     guard never lets a paid OpenCode model through as free.
+
+    A provider whose baseURL points at the LAN (loopback, private, link-local,
+    ``.local``/``.lan``/``.internal``, ``host.docker.internal``) is skipped by
+    default: those are machines on this network. Only a provider explicitly
+    listed in ``CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS`` (see
+    :func:`opencode_allow_private_providers`) gets past that guard, and a
+    skipped provider stays skipped even when it is also allowlisted.
     """
     if entry.get("enabled") is False:
         return None
     provider_id = str(entry.get("providerID") or "").strip()
     settings = entry.get("settings") if isinstance(entry.get("settings"), dict) else {}
-    if provider_id in skip_providers or _points_at_the_lan(settings.get("baseURL")):
+    if provider_id in skip_providers:
         return None
+    if _points_at_the_lan(settings.get("baseURL")):
+        if allow_private_providers is None:
+            allow_private_providers = opencode_allow_private_providers()
+        if provider_id.lower() not in allow_private_providers:
+            return None
     model_id = str(entry.get("modelID") or entry.get("id") or entry.get("name") or "").strip()
     if provider_id and model_id:
         native_id = f"{provider_id}/{model_id}"

@@ -592,6 +592,10 @@ services:
       CURATOR_SWEEP_S: "${CURATOR_SWEEP_S:-21600}"
       # OpenCode providers that are the household's own servers: never a route.
       CURATOR_OPENCODE_SKIP_PROVIDERS: "${CURATOR_OPENCODE_SKIP_PROVIDERS:-jarvis-server}"
+      # OpenCode providers explicitly allowed despite a loopback/private/LAN
+      # baseURL (for example a local guard bridge). Comma-separated provider
+      # IDs; default empty keeps the default rejection of private providers.
+      CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS: "${CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS:-}"
       PROXY_URL: "http://host.docker.internal:11434"
       # Auto AI review of finished jobs: on in live compose, off unless set in tests.
       CURATOR_AUTO_AI_REVIEW: "1"

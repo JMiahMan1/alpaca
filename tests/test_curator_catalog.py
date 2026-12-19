@@ -264,6 +264,94 @@ def test_opencode_providers_on_the_lan_are_not_hosted_routes():
     assert _route_from_opencode_entry(hosted).native_id == "opencode/big-pickle"
 
 
+def test_private_provider_is_excluded_unless_allowlisted(monkeypatch):
+    from curator.catalog import _route_from_opencode_entry
+
+    monkeypatch.delenv("CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS", raising=False)
+    duck = _v2_row("duckai", "gpt-6-luna", base_url="http://172.18.0.1:18081/v1")
+    freepi = _v2_row("freepi", "some-model", base_url="https://inference.freepi.ai/v1")
+    assert _route_from_opencode_entry(duck) is None
+    assert _route_from_opencode_entry(freepi).native_id == "freepi/some-model"
+
+
+def test_allowlisted_private_provider_is_discovered_with_hosted_privacy(monkeypatch):
+    from curator.catalog import _route_from_opencode_entry
+
+    monkeypatch.setenv("CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS", "duckai")
+    duck = _v2_row("duckai", "gpt-6-luna", base_url="http://172.18.0.1:18081/v1")
+    no_tools = _v2_row("duckai", "toolless", tools=False, base_url="http://172.18.0.1:18081/v1")
+    other = _v2_row("sneaky-box", "qwen3", base_url="http://192.168.2.43:11434/v1")
+    route = _route_from_opencode_entry(duck)
+    assert route is not None
+    assert route.native_id == "duckai/gpt-6-luna"
+    # The OpenCode adapter/provider convention is unchanged for allowed rows.
+    assert route.adapter == "opencode_cli" and route.provider == "opencode"
+    assert route.free and route.tool_support
+    # The privacy class stays hosted: only dev/hosted policy jobs may select it.
+    assert route.privacy_class == "hosted" and not route.is_local
+    assert not _route_from_opencode_entry(no_tools).tool_support
+    assert _route_from_opencode_entry(other) is None
+
+
+def test_discover_opencode_reads_the_allowlist_at_discovery_time(monkeypatch):
+    from curator.catalog import discover_opencode
+
+    # The env is set only now, long after the module was imported: the
+    # allowlist must be read at discovery time, not cached at import.
+    monkeypatch.setenv("CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS", "duckai")
+    harness = FakeHarness()
+    harness.api_data = {
+        "data": [
+            _v2_row("duckai", "gpt-6-luna", base_url="http://172.18.0.1:18081/v1"),
+            _v2_row("box", "qwen3", base_url="http://192.168.2.43:11434/v1"),
+        ]
+    }
+    routes, source = discover_opencode(harness, cwd="/tmp", retry_delay=0)
+    assert [route.native_id for route in routes] == ["duckai/gpt-6-luna"]
+    assert source.errors == []
+
+
+def test_allowlist_entries_are_trimmed_case_insensitive_and_ignore_blanks(monkeypatch):
+    from curator.catalog import _route_from_opencode_entry
+
+    monkeypatch.setenv("CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS", " DuckAI ,, other-box ")
+    duck = _v2_row("duckai", "gpt-6-luna", base_url="http://172.18.0.1:18081/v1")
+    other = _v2_row("other-box", "m", base_url="http://10.0.0.5:8080/v1")
+    assert _route_from_opencode_entry(duck) is not None
+    assert _route_from_opencode_entry(other) is not None
+
+
+def test_skip_provider_wins_over_the_allowlist(monkeypatch):
+    from curator.catalog import _route_from_opencode_entry
+
+    monkeypatch.setenv("CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS", "duckai")
+    duck = _v2_row("duckai", "gpt-6-luna", base_url="http://172.18.0.1:18081/v1")
+    assert _route_from_opencode_entry(duck, skip_providers=frozenset({"duckai"})) is None
+    assert _route_from_opencode_entry(duck, skip_providers=frozenset()) is not None
+
+
+def test_loopback_and_local_hostnames_stay_blocked_unless_allowlisted(monkeypatch):
+    from curator.catalog import _route_from_opencode_entry
+
+    monkeypatch.delenv("CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS", raising=False)
+    rows = [
+        ("loop", "http://127.0.0.1:18081/v1"),
+        ("localhost", "http://localhost:11434/v1"),
+        ("nas", "http://nas.local:8080/v1"),
+        ("box", "http://box.lan:8080/v1"),
+        ("svc", "http://svc.internal:8080/v1"),
+        ("docker", "http://host.docker.internal:11434/v1"),
+    ]
+    for provider, url in rows:
+        assert _route_from_opencode_entry(_v2_row(provider, "m", base_url=url)) is None, url
+    # The allowlist opens exactly the listed providers, loopback included.
+    monkeypatch.setenv("CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS", "loop,nas")
+    assert _route_from_opencode_entry(_v2_row("loop", "m", base_url="http://127.0.0.1:18081/v1")) is not None
+    assert _route_from_opencode_entry(_v2_row("nas", "m", base_url="http://nas.local:8080/v1")) is not None
+    assert _route_from_opencode_entry(_v2_row("localhost", "m", base_url="http://localhost:11434/v1")) is None
+    assert _route_from_opencode_entry(_v2_row("docker", "m", base_url="http://host.docker.internal:11434/v1")) is None
+
+
 def test_local_discovery_uses_per_model_context_from_models(tmp_path):
     store = Store(tmp_path / "curator.db")
 
