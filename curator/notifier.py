@@ -41,8 +41,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from .store import (
-    MAX_REMINDER_TEXT_CHARS,
     Store,
+    bounded_digest_text,
     epoch_to_iso,
     is_noise_event,
     iso_to_epoch,
@@ -159,6 +159,11 @@ class NotifierConfig:
     batch: int = 20
     max_attempts: int = 5
     backoff_s: float = 30.0
+    # A 'delivering' claim older than this (and older than the delivery
+    # timeout) is treated as orphaned by a crash and recovered. Must stay
+    # comfortably above the harness send timeout so a live claim is never
+    # stolen.
+    stale_claim_s: float = 300.0
 
 
 class Notifier:
@@ -224,6 +229,15 @@ class Notifier:
         now_epoch = float(now) if now is not None else float(self.clock())
         now_iso = epoch_to_iso(now_epoch)
         self.store.cancel_expired_reminders(now_iso)
+        # Recover rows a crash left in 'delivering': a claim older than the
+        # stale threshold returns to pending for retry, or fails once the
+        # attempt budget is exhausted. Runs before claiming so a recovered row
+        # is eligible this tick.
+        self.store.recover_stale_claims(
+            now_iso,
+            older_than_s=self.config.stale_claim_s,
+            max_attempts=self.config.max_attempts,
+        )
         claimed = self.store.claim_due_reminders(now_iso, self.config.batch)
         counts = {"delivered": 0, "queued": 0, "failed": 0}
         for row in claimed:
@@ -333,7 +347,12 @@ class Notifier:
         sub_id = str(sub["id"])
         cursor = int(sub.get("last_event_rowid") or 0)
         events = self.store.events_since_rowid(cursor, limit=EVENT_SCAN_LIMIT)
-        wanted = sub.get("events")  # None selects the default set
+        wanted = sub.get("events")
+        # An omitted (None) or empty event list selects the default set; an
+        # explicit list of known event names overrides it. The noise filter
+        # below still runs first, so heartbeats and healthy stall checks stay
+        # suppressed even if a subscription names them explicitly.
+        selected = wanted if wanted else DEFAULT_SUBSCRIPTION_EVENTS
         sub_job = sub.get("job_id")
         max_rowid = cursor
         enqueued = 0
@@ -346,7 +365,7 @@ class Notifier:
             event_type = str(event["type"])
             if is_noise_event(event):
                 continue
-            if wanted is not None and event_type not in wanted:
+            if event_type not in selected:
                 continue
             if event_type in PROGRESS_EVENTS and event_type not in ISSUE_EVENTS:
                 enqueued += self._coalesce_progress(sub, job_id, event, now_epoch, now_iso)
@@ -398,38 +417,56 @@ class Notifier:
     def _coalesce_progress(
         self, sub: dict[str, Any], job_id: str, event: dict[str, Any], now_epoch: float, now_iso: str
     ) -> int:
-        """A progress event: merge into the open digest, or open one."""
+        """A progress event: merge into the open digest, or open one.
+
+        The digest mutation and the event receipt commit in one transaction, so
+        a crash between the two cannot re-append the same line on replay: the
+        receipt (keyed by subscription, job, and event rowid) makes any
+        reprocessed event a no-op.
+        """
         sub_id = str(sub["id"])
         event_type = str(event["type"])
         payload = event.get("payload") or {}
         interval = int(sub.get("digest_interval_s") or 0)
         if interval <= 0:
             # Digesting disabled: the progress event is delivered on its own.
+            # That path is already idempotent via the outbox idempotency key.
             return self._enqueue_immediate(sub, job_id, event, now_iso)
-        job = self.store.job(job_id)
-        line = digest_line(event_type, payload)
-        digest = self.store.find_pending_digest(sub_id, job_id)
-        if digest is None:
-            text = f"{digest_header(job)}\n{line}"[:MAX_REMINDER_TEXT_CHARS]
-            self.store.create_reminder(
-                harness=str(sub["harness"]),
-                session_id=str(sub["session_id"]),
-                cwd=sub.get("cwd"),
-                job_id=job_id,
-                subscription_id=sub_id,
-                text=text,
-                description="Curator progress digest",
-                metadata={"subscription_id": sub_id, "job_id": job_id},
-                delivery=str(sub.get("delivery") or "queue"),
-                resume=bool(sub.get("resume", 1)),
-                due_at=epoch_to_iso(now_epoch + interval),
-                kind="digest",
-                source="subscription",
-                now=now_iso,
-            )
-            return 1
-        self.store.append_to_digest(str(digest["id"]), line, now_iso)
-        return 0
+        event_rowid = int(event["rowid"])
+        # Fast path: an event already folded into the digest is skipped without
+        # opening a transaction (the replay case after a cursor rewind).
+        if self.store.event_receipt_exists(sub_id, job_id, event_rowid):
+            return 0
+        with self.store.transaction():
+            # Re-check inside the transaction: a concurrent writer may have
+            # recorded the receipt between the fast path and this commit.
+            if self.store.event_receipt_exists(sub_id, job_id, event_rowid):
+                return 0
+            self.store.record_event_receipt(sub_id, job_id, event_rowid, now_iso)
+            job = self.store.job(job_id)
+            line = digest_line(event_type, payload)
+            digest = self.store.find_pending_digest(sub_id, job_id)
+            if digest is None:
+                text = bounded_digest_text(digest_header(job), [], line)
+                self.store.create_reminder(
+                    harness=str(sub["harness"]),
+                    session_id=str(sub["session_id"]),
+                    cwd=sub.get("cwd"),
+                    job_id=job_id,
+                    subscription_id=sub_id,
+                    text=text,
+                    description="Curator progress digest",
+                    metadata={"subscription_id": sub_id, "job_id": job_id},
+                    delivery=str(sub.get("delivery") or "queue"),
+                    resume=bool(sub.get("resume", 1)),
+                    due_at=epoch_to_iso(now_epoch + interval),
+                    kind="digest",
+                    source="subscription",
+                    now=now_iso,
+                )
+                return 1
+            self.store.append_to_digest(str(digest["id"]), line, now_iso)
+            return 0
 
     def _flush_digest(self, sub_id: str, job_id: str, now_iso: str) -> None:
         """A terminal event flushes the open digest: it is due now."""
@@ -460,15 +497,24 @@ def build_notifier(store: Store, harnesses: Mapping[str, Any] | None = None) -> 
 
     Environment (docs/MODEL_CURATOR.md section 16): ``CURATOR_REMINDER_POLL_S``
     (default 5, 0 disables the thread), ``CURATOR_REMINDER_BATCH`` (default
-    20), ``CURATOR_REMINDER_MAX_ATTEMPTS`` (default 5).
+    20), ``CURATOR_REMINDER_MAX_ATTEMPTS`` (default 5),
+    ``CURATOR_REMINDER_STALE_CLAIM_S`` (default 300, the age after which a
+    'delivering' claim is treated as orphaned and recovered; must stay above
+    the harness send timeout so a live claim is never stolen).
     """
     poll_s = _env_int("CURATOR_REMINDER_POLL_S", 5, low=0, high=3600)
     batch = _env_int("CURATOR_REMINDER_BATCH", 20, low=1, high=500)
     max_attempts = _env_int("CURATOR_REMINDER_MAX_ATTEMPTS", 5, low=1, high=100)
+    stale_claim_s = _env_int("CURATOR_REMINDER_STALE_CLAIM_S", 300, low=121, high=86400)
     if poll_s <= 0:
         return None
     return Notifier(
         store,
         harnesses,
-        config=NotifierConfig(poll_s=float(poll_s), batch=batch, max_attempts=max_attempts),
+        config=NotifierConfig(
+            poll_s=float(poll_s),
+            batch=batch,
+            max_attempts=max_attempts,
+            stale_claim_s=float(stale_claim_s),
+        ),
     )

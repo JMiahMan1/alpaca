@@ -84,8 +84,8 @@ class PartialHarness:
         return {"data": {}}
 
 
-# ------------------------------------------------------------- migration 009
-def test_migration_009_upgrades_a_database_at_version_8(tmp_path):
+# --------------------------------------------------------- migrations 009/010
+def test_migration_chain_upgrades_a_database_at_version_8(tmp_path):
     path = str(tmp_path / "old.db")
     conn = sqlite3.connect(path)
     for migration in store_mod._MIGRATIONS[:8]:
@@ -96,17 +96,20 @@ def test_migration_009_upgrades_a_database_at_version_8(tmp_path):
     conn.commit()
     conn.close()
     store = Store(path)
-    assert store.schema_version == 9
+    # Opening the database runs every later migration, through 010.
+    assert store.schema_version == 10
     tables = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert {"reminders", "job_subscriptions"} <= tables
+    assert {"reminders", "job_subscriptions", "subscription_event_receipts"} <= tables
     indexes = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='index'")}
     assert {"reminders_due", "reminders_session", "reminders_job", "reminders_subscription"} <= indexes
     store.close()
 
 
-def test_migrations_tuple_registers_009_last():
-    assert len(store_mod._MIGRATIONS) == 9
-    assert store_mod._MIGRATIONS[-1] is store_mod._migration_009
+def test_migrations_tuple_registers_010_last():
+    assert len(store_mod._MIGRATIONS) == 10
+    assert store_mod._MIGRATIONS[-1] is store_mod._migration_010
+    # Migration 009 is preserved untouched; 010 is appended after it.
+    assert store_mod._MIGRATIONS[8] is store_mod._migration_009
     # The first eight are untouched by phase two.
     assert store_mod._MIGRATIONS[:8] == (
         store_mod._migration_001,
@@ -252,27 +255,51 @@ def test_failure_backoff_then_failed(store):
 
 # ---------------------------------------------------------- subscription CRUD
 def test_subscription_crud_and_cursor(store):
-    sub = store.create_subscription(harness="opencode", session_id="ses-main", label="main")
-    assert sub["status"] == "active" and sub["events"] is None and sub["last_event_rowid"] == 0
-    assert store.get_subscription(sub["id"])["id"] == sub["id"]
-    assert store.list_subscriptions(session_id="ses-main")[0]["id"] == sub["id"]
-
     make_job(store)
     store.append_event("job_1", "COMMIT", {"sha": "a" * 40}, now=NOW)
-    events = store.events_since_rowid(0)
-    assert len(events) == 1
-    store.advance_subscription_cursor(sub["id"], events[0]["rowid"], NOW)
-    assert store.get_subscription(sub["id"])["last_event_rowid"] == events[0]["rowid"]
+    history = store.events_since_rowid(0)
+    assert len(history) == 1
+
+    # A new subscription captures the current high-water mark as its starting
+    # cursor in the same transaction, so it never replays historical events.
+    sub = store.create_subscription(harness="opencode", session_id="ses-main", label="main")
+    assert sub["status"] == "active" and sub["events"] is None
+    assert sub["last_event_rowid"] == history[0]["rowid"]
+    assert store.get_subscription(sub["id"])["id"] == sub["id"]
+    assert store.list_subscriptions(session_id="ses-main")[0]["id"] == sub["id"]
+    # Nothing already on the bus is visible from the fresh cursor.
+    assert store.events_since_rowid(sub["last_event_rowid"]) == []
+
+    # The cursor still advances forward and never moves backwards.
+    store.append_event("job_1", "DONE", {"note": "ship"}, now=NOW)
+    fresh = store.events_since_rowid(sub["last_event_rowid"])
+    assert len(fresh) == 1
+    store.advance_subscription_cursor(sub["id"], fresh[0]["rowid"], NOW)
+    assert store.get_subscription(sub["id"])["last_event_rowid"] == fresh[0]["rowid"]
     # The cursor never moves backwards.
     store.advance_subscription_cursor(sub["id"], 1, NOW)
-    assert store.get_subscription(sub["id"])["last_event_rowid"] == events[0]["rowid"]
-    assert store.events_since_rowid(events[0]["rowid"]) == []
+    assert store.get_subscription(sub["id"])["last_event_rowid"] == fresh[0]["rowid"]
 
     assert store.cancel_subscription(sub["id"])["status"] == "cancelled"
     assert store.cancel_subscription(sub["id"])["status"] == "cancelled"
     assert store.cancel_subscription("sub_missing") is None
     paused = store.set_subscription_status(sub["id"], "paused")
     assert paused["status"] == "paused"
+
+
+def test_new_subscription_cursor_captures_high_water_atomically(store):
+    # Historical events exist before the subscription is created.
+    make_job(store)
+    for index in range(3):
+        store.append_event("job_1", "COMMIT", {"sha": f"{index}" * 40}, now=NOW)
+    high_water = store.fetchone("SELECT MAX(rowid) AS m FROM job_events")["m"]
+
+    sub = store.create_subscription(harness="opencode", session_id="ses-main")
+    assert sub["last_event_rowid"] == high_water
+
+    # A second subscription on the same bus captures the same high-water mark.
+    twin = store.create_subscription(harness="opencode", session_id="ses-twin")
+    assert twin["last_event_rowid"] == high_water
 
 
 def test_subscription_validation(store):
@@ -589,11 +616,12 @@ def test_progress_coalesces_into_one_digest_and_terminal_flushes(store):
     assert digest["due_at"] == epoch_to_iso(base + 600)
     assert digest["text"].startswith("[Curator] job_1")
     assert "ATTEMPT_STARTED" in digest["text"] and "land it" in digest["text"]
-    # More progress merges into the same open digest.
-    store.append_event("job_1", "NUDGED", {"nudge": 1, "why": "quiet"}, now=NOW)
+    # More progress merges into the same open digest. NUDGED is not in the
+    # default event set, so use a default progress event (a second commit).
+    store.append_event("job_1", "COMMIT", {"sha": "e" * 40, "subject": "land it too"}, now=NOW)
     notifier.process_subscriptions_once(base + 10)
     digests = store.list_reminders(subscription_id=sub["id"], kind="digest")
-    assert len(digests) == 1 and "NUDGED" in digests[0]["text"]
+    assert len(digests) == 1 and "land it too" in digests[0]["text"]
     # A terminal event flushes the digest: it is due immediately.
     store.append_event("job_1", "DONE", {}, now=NOW)
     notifier.process_subscriptions_once(base + 20)
@@ -662,3 +690,210 @@ def test_default_subscription_events_cover_the_brief():
     # Heartbeats are never in any subscription list.
     assert "HEARTBEAT" not in DEFAULT_SUBSCRIPTION_EVENTS
     assert "STALL_CHECK" not in DEFAULT_SUBSCRIPTION_EVENTS
+
+
+# ------------------------------------------------- fixup regression tests
+def test_new_subscription_does_not_replay_history(store):
+    # FIX 1: a subscription created after events already exist must not replay
+    # the historical events; it starts at the high-water mark.
+    fake = FakeHarness(worktree="/w")
+    notifier = make_notifier(store, {"opencode": fake})
+    make_job(store)
+    store.append_event("job_1", "JOB_STARTED", {"worktree": "/w"}, now=NOW)
+    store.append_event("job_1", "COMMIT", {"sha": "a" * 40, "subject": "old work"}, now=NOW)
+    store.append_event("job_1", "DONE", {}, now=NOW)
+    sub = make_sub(store, digest_interval_s=0)
+    # Processing delivers nothing: the whole backlog predates the subscription.
+    assert notifier.process_subscriptions_once(NOW_EPOCH) == 0
+    assert store.list_reminders(subscription_id=sub["id"]) == []
+    # An event appended after creation is delivered exactly once.
+    store.append_event("job_1", "COMMIT", {"sha": "b" * 40, "subject": "the new commit"}, now=NOW)
+    assert notifier.process_subscriptions_once(NOW_EPOCH + 1) == 1
+    rows = store.list_reminders(subscription_id=sub["id"])
+    assert len(rows) == 1
+    assert "the new commit" in rows[0]["text"] and "old work" not in rows[0]["text"]
+
+
+def test_default_event_set_skips_non_default_and_unknown(store):
+    # FIX 2: with events omitted, only the default set is delivered.
+    notifier = make_notifier(store, {"opencode": FakeHarness()})
+    make_job(store)
+    sub = make_sub(store, digest_interval_s=0)
+    # NUDGED and ROUTES_DEMOTED are progress events outside the default set;
+    # an unknown type is not a subscription event at all.
+    store.append_event("job_1", "NUDGED", {"nudge": 1}, now=NOW)
+    store.append_event("job_1", "ROUTES_DEMOTED", {"route": "r1"}, now=NOW)
+    store.append_event("job_1", "TOTALLY_UNKNOWN_EVENT", {}, now=NOW)
+    assert notifier.process_subscriptions_once(NOW_EPOCH) == 0
+    assert store.list_reminders(subscription_id=sub["id"]) == []
+    # A default-set event is delivered.
+    store.append_event("job_1", "COMMIT", {"sha": "c" * 40, "subject": "kept"}, now=NOW)
+    assert notifier.process_subscriptions_once(NOW_EPOCH + 1) == 1
+    rows = store.list_reminders(subscription_id=sub["id"])
+    assert len(rows) == 1 and "kept" in rows[0]["text"]
+
+
+def test_explicit_event_list_overrides_default(store):
+    # FIX 2: an explicit list overrides the default set, even for a non-default
+    # event such as ROUTES_DEMOTED.
+    notifier = make_notifier(store, {"opencode": FakeHarness()})
+    make_job(store)
+    sub = make_sub(store, events=["ROUTES_DEMOTED"], digest_interval_s=0)
+    store.append_event("job_1", "ROUTES_DEMOTED", {"route": "r1", "reason": "slow"}, now=NOW)
+    # COMMIT is in the default set but not in this explicit list, so it is skipped.
+    store.append_event("job_1", "COMMIT", {"sha": "d" * 40, "subject": "ignored"}, now=NOW)
+    assert notifier.process_subscriptions_once(NOW_EPOCH) == 1
+    rows = store.list_reminders(subscription_id=sub["id"])
+    assert len(rows) == 1
+    assert "ROUTES_DEMOTED" in rows[0]["text"] and "ignored" not in rows[0]["text"]
+
+
+def test_noise_suppressed_even_when_explicitly_listed(store):
+    # FIX 2: the noise filter runs before the event-list filter, so heartbeats
+    # and healthy stall checks stay suppressed even when named explicitly.
+    notifier = make_notifier(store, {"opencode": FakeHarness()})
+    make_job(store)
+    sub = make_sub(store, events=["HEARTBEAT", "STALL_CHECK", "COMMIT"], digest_interval_s=0)
+    store.append_event("job_1", "HEARTBEAT", {}, now=NOW)
+    store.append_event("job_1", "STALL_CHECK", {"ok": True}, now=NOW)
+    assert notifier.process_subscriptions_once(NOW_EPOCH) == 0
+    assert store.list_reminders(subscription_id=sub["id"]) == []
+    store.append_event("job_1", "COMMIT", {"sha": "e" * 40, "subject": "loud"}, now=NOW)
+    assert notifier.process_subscriptions_once(NOW_EPOCH + 1) == 1
+
+
+def test_digest_truncation_keeps_newest_and_ellipses(store):
+    # FIX 3: bounded construction keeps the header and the newest line, drops
+    # the oldest first, and never exceeds the bound.
+    header = "H" * 500
+    body = [f"line-{i}: " + "y" * 200 for i in range(50)]
+    newest = "NEWEST " + "z" * 100
+    text = store_mod.bounded_digest_text(header, body, newest)
+    assert len(text) <= store_mod.MAX_REMINDER_TEXT_CHARS
+    assert text.startswith("H" * 500)  # the header is preserved verbatim
+    assert text.endswith(newest)  # the newest line survives in full
+    assert "line-0:" not in text  # the oldest body line is dropped
+    # When the newest line alone exceeds the remaining budget it is truncated
+    # with a trailing ellipsis so it stays present and readable.
+    huge = "Q" * (store_mod.MAX_REMINDER_TEXT_CHARS + 100)
+    out = store_mod.bounded_digest_text("hdr", [], huge)
+    assert len(out) <= store_mod.MAX_REMINDER_TEXT_CHARS
+    assert out.startswith("hdr\n")
+    assert out.endswith("...")
+
+
+def test_append_to_digest_long_header_keeps_newest(store):
+    # FIX 3: a long header plus many long lines keeps the newest line and drops
+    # the oldest, staying within the bound.
+    long_header = "HEAD " + "h" * 600
+    row, _ = store.create_reminder(
+        harness="opencode", session_id="s", text=long_header, due_at=NOW, kind="digest"
+    )
+    for index in range(60):
+        store.append_to_digest(row["id"], f"- EVENT_{index}: " + "x" * 120, NOW)
+    text = store.get_reminder(row["id"])["text"]
+    assert len(text) <= store_mod.MAX_REMINDER_TEXT_CHARS
+    assert text.startswith(long_header)  # the long header is preserved
+    assert "EVENT_59" in text  # the newest line survives
+    assert "EVENT_0:" not in text  # the oldest line is dropped
+
+
+def test_stale_claim_is_recovered_and_redelivered(store):
+    # FIX 4: a 'delivering' row left behind by a crash is recovered and retried
+    # while attempts remain.
+    fake = FakeHarness(worktree="/w")
+    notifier = make_notifier(store, {"opencode": fake}, stale_claim_s=300.0)
+    make_job(store)
+    row, _ = store.create_reminder(
+        harness="opencode", session_id="ses-main", text="stale task",
+        due_at=epoch_to_iso(NOW_EPOCH - 100), cwd="/w",
+    )
+    # Simulate a crash: the row is claimed (delivering) but the worker died.
+    claimed = store.claim_due_reminders(epoch_to_iso(NOW_EPOCH - 50))
+    assert len(claimed) == 1
+    assert store.get_reminder(row["id"])["status"] == "delivering"
+    # Backdate the claim timestamp so it looks older than the stale threshold.
+    store.execute(
+        "UPDATE reminders SET updated_at=? WHERE id=?",
+        (epoch_to_iso(NOW_EPOCH - 1000), row["id"]),
+    )
+    # The next tick recovers the stale claim and delivers it.
+    counts = notifier.process_reminders_once(NOW_EPOCH)
+    assert counts["delivered"] == 1
+    assert store.get_reminder(row["id"])["status"] == "delivered"
+    assert any(s["text"] == "stale task" for s in fake.synthetic)
+
+
+def test_stale_claim_exhausted_marks_failed(store):
+    # FIX 4: a stale claim with the attempt budget exhausted is failed, not
+    # retried forever.
+    notifier = make_notifier(store, {"opencode": FakeHarness()})
+    make_job(store)
+    row, _ = store.create_reminder(
+        harness="opencode", session_id="ses-main", text="doomed",
+        due_at=epoch_to_iso(NOW_EPOCH - 100), cwd="/w",
+    )
+    store.execute(
+        "UPDATE reminders SET status='delivering', attempts=5, updated_at=? WHERE id=?",
+        (epoch_to_iso(NOW_EPOCH - 1000), row["id"]),
+    )
+    counts = notifier.process_reminders_once(NOW_EPOCH)
+    assert counts["delivered"] == 0
+    failed = store.get_reminder(row["id"])
+    assert failed["status"] == "failed"
+    assert "attempt budget exhausted" in (failed["last_error"] or "")
+
+
+def test_fresh_claim_not_recovered(store):
+    # FIX 4: a claim made moments ago is not stale and must not be stolen.
+    row, _ = store.create_reminder(
+        harness="opencode", session_id="ses-main", text="fresh",
+        due_at=epoch_to_iso(NOW_EPOCH - 10), cwd="/w",
+    )
+    claimed = store.claim_due_reminders(epoch_to_iso(NOW_EPOCH))
+    assert len(claimed) == 1
+    assert store.get_reminder(row["id"])["status"] == "delivering"
+    result = store.recover_stale_claims(epoch_to_iso(NOW_EPOCH), older_than_s=300, max_attempts=5)
+    assert result == {"recovered": 0, "failed": 0}
+    assert store.get_reminder(row["id"])["status"] == "delivering"
+
+
+def test_progress_digest_not_duplicated_on_replay(store):
+    # FIX 5: a crash after the digest write but before the cursor advance must
+    # not re-append the same event on replay; the event receipt dedupes it.
+    notifier = make_notifier(store, {"opencode": FakeHarness()})
+    make_job(store)
+    sub = make_sub(store, digest_interval_s=600)
+    base = NOW_EPOCH
+    store.append_event("job_1", "COMMIT", {"sha": "a" * 40, "subject": "dupcheck"}, now=NOW)
+    assert notifier.process_subscriptions_once(base) == 1
+    digests = store.list_reminders(subscription_id=sub["id"], kind="digest")
+    assert len(digests) == 1
+    assert digests[0]["text"].count("dupcheck") == 1
+    # Simulate a crash before the cursor commit: rewind the cursor directly and
+    # reprocess the very same event.
+    store.execute("UPDATE job_subscriptions SET last_event_rowid=0 WHERE id=?", (sub["id"],))
+    assert notifier.process_subscriptions_once(base + 10) == 0
+    digests = store.list_reminders(subscription_id=sub["id"], kind="digest")
+    assert len(digests) == 1
+    # The replayed event did not append a duplicate digest line.
+    assert store.get_reminder(digests[0]["id"])["text"].count("dupcheck") == 1
+
+
+def test_migration_010_upgrades_a_database_at_version_9(tmp_path):
+    # FIX 5: migration 010 runs on a database already at version 9 (009
+    # applied) and creates the event receipt table.
+    path = str(tmp_path / "v9.db")
+    conn = sqlite3.connect(path)
+    for migration in store_mod._MIGRATIONS[:9]:
+        migration(conn)
+    conn.execute("PRAGMA user_version=9")
+    conn.commit()
+    conn.close()
+    store = Store(path)
+    assert store.schema_version == 10
+    tables = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "subscription_event_receipts" in tables
+    cols = {row["name"] for row in store.fetchall("PRAGMA table_info(subscription_event_receipts)")}
+    assert {"subscription_id", "job_id", "event_rowid", "created_at"} <= cols
+    store.close()

@@ -771,7 +771,7 @@ The first production cutover is therefore Phase 1, not a dashboard or a local-mo
 
 The curator is an event hub for agent sessions. Two capabilities share one
 durable scheduler (migration 009 adds the `reminders` and `job_subscriptions`
-tables):
+tables; migration 010 adds the `subscription_event_receipts` dedupe table):
 
 1. **Scheduled session reminders**: deliver a message to a specific OpenCode or
    PI session now or later, optionally recurring, with delivery semantics.
@@ -792,6 +792,7 @@ subscriptions. Environment:
 | `CURATOR_REMINDER_POLL_S` | 5 | Tick interval; `0` disables the thread entirely |
 | `CURATOR_REMINDER_BATCH` | 20 | Maximum reminders claimed per tick |
 | `CURATOR_REMINDER_MAX_ATTEMPTS` | 5 | Delivery attempts before a reminder fails |
+| `CURATOR_REMINDER_STALE_CLAIM_S` | 300 | Age after which a `delivering` row is treated as an abandoned claim (minimum 121, above the harness send timeout) |
 
 Delivery is atomic: `claim_due_reminders` moves rows `pending -> delivering`
 and increments the attempt counter inside one `BEGIN IMMEDIATE` transaction, so
@@ -799,6 +800,15 @@ two ticks can never deliver the same row. A failed delivery records the error,
 backs off exponentially (30s base, doubling, capped at 600s), and after the
 attempt budget the row finishes as `failed`. One broken target never stops the
 scheduler: every reminder and every subscription is processed in isolation.
+
+Crash recovery: a claim stamped older than `CURATOR_REMINDER_STALE_CLAIM_S`
+(can be tuned per tick via `NotifierConfig.stale_claim_s`) means the process
+died mid-delivery, because a live claim can never outlive the harness send
+timeout. Before each claim pass, `store.recover_stale_claims` re-queues those
+rows to `pending` for retry when attempts remain (the deterministic delivery
+id makes the retry safe), or marks them `failed` with a clear
+`last_error` when the attempt budget is exhausted. A fresh claim is never
+stolen, so two live schedulers cannot double-deliver.
 
 ### 16.2 Delivery semantics (OpenCode)
 
@@ -854,9 +864,17 @@ selection:
   most once per `digest_interval_s` (default 600; `0` disables digesting and
   delivers each progress event on its own). A terminal event flushes the open
   digest immediately.
-* The default event list (when `events` is omitted) covers starts, commits,
-  issues, terminals, and review findings/approval; a caller may override it
-  with an explicit list of known event names.
+* When `events` is omitted (or stored as null/empty), the default event set
+  `DEFAULT_SUBSCRIPTION_EVENTS` applies: starts (`JOB_STARTED`,
+  `ATTEMPT_STARTED`), commits, issues, terminals, and review
+  findings/approval. Progress-only events outside that set (`NUDGED`,
+  `ROUTES_DEMOTED`, `RESTARTED`, and similar) are not delivered until a
+  caller opts in.
+* A caller may override the default with an explicit list of known event
+  names; the explicit list replaces the default entirely (for example
+  `["ROUTES_DEMOTED"]` delivers demotions and nothing else). Unknown event
+  names are never delivered. Noise filtering runs first, so `HEARTBEAT` and
+  healthy `STALL_CHECK` stay suppressed even when explicitly listed.
 
 Message text is concise by design: `[Curator]` prefix, job id, kind, event
 type, state, and a short detail (commit subject/sha, truncated failure
@@ -866,11 +884,32 @@ reason). Full logs and secrets are never included.
 
 Each subscription keeps a durable cursor (`last_event_rowid` over the
 `job_events` rowid), so a restart resumes exactly where it stopped: no loss,
-no replay. Every generated notification carries an idempotency key
+no replay. A new subscription captures the current high-water mark
+(`MAX(rowid)` of `job_events`) inside the same transaction that inserts the
+subscription row, so creating a subscription never replays historical events;
+only events appended after creation are delivered. The cursor only moves
+forward (`advance_subscription_cursor` applies `MAX`), so a rewind can never
+skip events.
+
+Every generated notification carries an idempotency key
 (`sub:<subscription>:<job>:<sequence>`), so the same event processed twice -
 a replayed cursor, a retried request - produces at most one delivery.
+Progress digests get the same guarantee from an event receipt table
+(`subscription_event_receipts`, keyed by subscription, job, and event rowid):
+the receipt is recorded in the same transaction that mutates the digest, so
+a crash between the digest update and the cursor advance cannot duplicate a
+digest line on replay. Immediate notifications stay protected by their
+idempotency key alone.
+
+Digest text is bounded deterministically (`store.bounded_digest_text`,
+capped at `MAX_REMINDER_TEXT_CHARS` = 4000): the header is always kept, the
+newest lines are kept, and the oldest body lines are dropped first. If the
+newest line alone exceeds the remaining budget it is truncated with an ASCII
+`...` suffix, never a partial silent cut.
+
 Recurring reminders reschedule in place: the next occurrence is deterministic
-and a service outage never fires a burst of stale occurrences.
+and a service outage never fires a burst of stale occurrences. A successful
+delivery or reschedule clears any previous `last_error`.
 
 ### 16.6 HTTP API
 
@@ -926,13 +965,21 @@ A small CLI covers the same store directly:
 
 ### 16.8 Tests
 
-`tests/test_curator_notifier.py` covers migration 009 (fresh and upgraded
-databases), the reminder and subscription stores (bounds, idempotency, atomic
-claims, recurrence, backoff), the OpenCode adapter (legacy argv, compact
-`--data`, URL encoding, `follow_up` mapping), the scheduler (single delivery,
-PI queued without any subprocess, thread lifecycle), and the outbox (noise
-skipping, event filters, job scoping, digest coalescing and flushing, replay
-dedup). `tests/test_curator_notifications_api.py` covers the HTTP surface:
+`tests/test_curator_notifier.py` covers the migration chain through 010
+(fresh, version-8, and version-9 upgraded databases), the reminder and
+subscription stores (bounds, idempotency, atomic claims, recurrence, backoff,
+stale-claim recovery), the OpenCode adapter (legacy argv, compact `--data`,
+URL encoding, `follow_up` mapping), the scheduler (single delivery, PI queued
+without any subprocess, thread lifecycle), and the outbox (noise skipping,
+event filters, job scoping, digest coalescing and flushing, replay dedup).
+The fixup regression tests cover: new subscriptions not replaying historical
+events (high-water cursor), the default event set skipping non-default and
+unknown events, explicit event lists overriding the default, noise staying
+suppressed when explicitly listed, digest truncation preserving the newest
+line (with the ellipsis case), stale `delivering` claims being recovered or
+failed instead of sticking, fresh claims never being stolen, and progress
+digests not duplicating lines after a cursor rewind.
+`tests/test_curator_notifications_api.py` covers the HTTP surface:
 401 on every new route without a token, CRUD, 404/422 validation,
 idempotent duplicate POSTs, OpenCode and PI acceptance through the injected
 hooks, and the untouched existing endpoints.

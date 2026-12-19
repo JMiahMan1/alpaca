@@ -12,7 +12,7 @@ from curator.store import Store
 
 def test_migrations_apply_in_order_and_record_version(tmp_path):
     store = Store(tmp_path / "curator.db")
-    assert store.schema_version == 9
+    assert store.schema_version == 10
     tables = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='table'")}
     for required in (
         "providers",
@@ -36,6 +36,7 @@ def test_migrations_apply_in_order_and_record_version(tmp_path):
         "route_health",
         "reminders",
         "job_subscriptions",
+        "subscription_event_receipts",
     ):
         assert required in tables
     store.close()
@@ -49,7 +50,7 @@ def test_migrations_are_idempotent_on_reopen(tmp_path):
     )
     first.close()
     second = Store(path)
-    assert second.schema_version == 9
+    assert second.schema_version == 10
     # Migration 007: the harness column, defaulted for every pre-existing row.
     assert second.job("job_1")["worktree"] == "/w"
     assert second.job("job_1")["harness"] == "opencode"

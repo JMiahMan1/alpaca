@@ -461,6 +461,25 @@ def _migration_009(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_010(conn: sqlite3.Connection) -> None:
+    # Durable per-event receipts so a progress digest is idempotent across a
+    # crash between the digest mutation and the cursor advance. A receipt row
+    # records that one event rowid was already folded into a subscription's
+    # digest, so replaying the event after a cursor rewind is a no-op.
+    conn.executescript(
+        """
+        CREATE TABLE subscription_event_receipts (
+            subscription_id TEXT NOT NULL,
+            job_id TEXT NOT NULL,
+            event_rowid INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (subscription_id, job_id, event_rowid)
+        );
+        CREATE INDEX subscription_event_receipts_job ON subscription_event_receipts(job_id);
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -471,6 +490,7 @@ _MIGRATIONS: Sequence = (
     _migration_007,
     _migration_008,
     _migration_009,
+    _migration_010,
 )
 
 # The harnesses a reminder or subscription may target. Mirrors
@@ -509,6 +529,40 @@ def _decode_subscription(row: dict[str, Any] | None) -> dict[str, Any] | None:
     events_json = out.pop("events_json", None)
     out["events"] = json.loads(events_json) if events_json else None
     return out
+
+
+def bounded_digest_text(header: str, body: Sequence[str], new_line: str) -> str:
+    """Build a bounded digest text: header plus the newest lines, oldest first dropped.
+
+    The header (first line) is always kept verbatim. The existing ``body`` lines
+    and the incoming ``new_line`` are kept newest-first: the oldest body lines
+    are dropped first until the joined text fits within
+    :data:`MAX_REMINDER_TEXT_CHARS`. The newest line is never left as a partial
+    truncation in the middle of the text. If ``new_line`` alone exceeds the
+    remaining budget after the header, it is truncated with a trailing ellipsis
+    (``...``) so it stays present and readable. The result never exceeds the
+    bound, and the header is never truncated unless it alone exceeds it.
+    """
+    limit = MAX_REMINDER_TEXT_CHARS
+    lines = [header, *body, new_line]
+    # Fast path: everything fits within the bound.
+    if sum(len(item) + 1 for item in lines) - 1 <= limit:
+        return "\n".join(lines)
+    # Drop the oldest body lines (never the header or the newest line) until it
+    # fits. This keeps the newest progress and discards the stalest first.
+    kept_body = list(body)
+    while kept_body:
+        candidate = [header, *kept_body, new_line]
+        if sum(len(item) + 1 for item in candidate) - 1 <= limit:
+            return "\n".join(candidate)
+        kept_body = kept_body[1:]
+    # Only the header and the newest line remain and they still do not fit: the
+    # newest line is longer than the budget, so truncate it with an ellipsis.
+    keep = limit - len(header) - 1 - 3
+    if keep <= 0:
+        # Defensive: the header alone consumes the whole budget.
+        return header[:limit]
+    return header + "\n" + new_line[:keep] + "..."
 
 
 class Store:
@@ -727,6 +781,26 @@ class Store:
             raise StoreError(f"delivery must be one of: {', '.join(REMINDER_DELIVERIES)}")
         if source not in REMINDER_SOURCES:
             raise StoreError(f"source must be one of: {', '.join(REMINDER_SOURCES)}")
+        # Mirror the HTTP bounds so every writer (HTTP, CLI, notifier) gets the
+        # same guarantee. The HTTP layer validates first, so a valid request is
+        # never rejected here.
+        if repeat_s is not None and (
+            isinstance(repeat_s, bool)
+            or not isinstance(repeat_s, int)
+            or not MIN_REPEAT_S <= repeat_s <= MAX_REPEAT_S
+        ):
+            raise StoreError(
+                f"repeat_s must be an integer from {MIN_REPEAT_S} to {MAX_REPEAT_S}"
+            )
+        if repeat_until is not None:
+            due_epoch = iso_to_epoch(due_at)
+            until_epoch = iso_to_epoch(repeat_until)
+            if (
+                due_epoch is not None
+                and until_epoch is not None
+                and until_epoch <= due_epoch
+            ):
+                raise StoreError("repeat_until must be after due_at")
         if not str(text or "").strip():
             raise StoreError("text is required")
         if len(text) > MAX_REMINDER_TEXT_CHARS:
@@ -857,6 +931,54 @@ class Store:
                     claimed.append(_decode_reminder(fresh) or {})
         return claimed
 
+    def recover_stale_claims(
+        self, now_iso: str, *, older_than_s: float, max_attempts: int
+    ) -> dict[str, int]:
+        """Recover rows stuck in 'delivering' after a crash or restart.
+
+        A claim moves a row to status='delivering' and stamps ``updated_at``.
+        If the service dies mid-delivery the row stays 'delivering' forever and
+        is never retried. This scans for rows whose claim timestamp is older
+        than ``older_than_s`` (a threshold safely longer than the delivery
+        timeout, so a live in-flight claim is never stolen) and, while the
+        attempt budget remains, returns the row to pending for retry; otherwise
+        it marks the row failed with a clear ``last_error``. The harness
+        delivery id is derived from the reminder, so a retry is idempotent.
+
+        Returns a count of rows recovered to pending and rows marked failed.
+        """
+        now_epoch = iso_to_epoch(now_iso)
+        if now_epoch is None:
+            return {"recovered": 0, "failed": 0}
+        cutoff = epoch_to_iso(now_epoch - float(older_than_s))
+        recovered = 0
+        failed = 0
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT id, attempts FROM reminders WHERE status='delivering'"
+                " AND updated_at <= ? ORDER BY due_at, rowid",
+                (cutoff,),
+            ).fetchall()
+            for row in rows:
+                attempts = int(row["attempts"] or 0)
+                if attempts >= int(max_attempts):
+                    conn.execute(
+                        "UPDATE reminders SET status='failed',"
+                        " last_error='delivery attempt budget exhausted after stale claim',"
+                        " next_attempt_at=NULL, updated_at=? WHERE id=? AND status='delivering'",
+                        (now_iso, row["id"]),
+                    )
+                    failed += 1
+                else:
+                    conn.execute(
+                        "UPDATE reminders SET status='pending',"
+                        " last_error='recovered stale delivering claim',"
+                        " next_attempt_at=?, updated_at=? WHERE id=? AND status='delivering'",
+                        (now_iso, now_iso, row["id"]),
+                    )
+                    recovered += 1
+        return {"recovered": recovered, "failed": failed}
+
     def mark_reminder_delivered(
         self, reminder_id: str, now_iso: str, *, now_epoch: float | None = None
     ) -> dict[str, Any] | None:
@@ -879,8 +1001,8 @@ class Store:
             repeat_s = int(row["repeat_s"] or 0)
             if repeat_s <= 0:
                 conn.execute(
-                    "UPDATE reminders SET status='delivered', delivered_at=?, updated_at=?"
-                    " WHERE id=?",
+                    "UPDATE reminders SET status='delivered', delivered_at=?,"
+                    " last_error=NULL, updated_at=? WHERE id=?",
                     (now_iso, now_iso, reminder_id),
                 )
                 return _decode_reminder(
@@ -900,14 +1022,15 @@ class Store:
             repeat_until_epoch = iso_to_epoch(row.get("repeat_until"))
             if repeat_until_epoch is not None and due_epoch > repeat_until_epoch:
                 conn.execute(
-                    "UPDATE reminders SET status='delivered', delivered_at=?, updated_at=?"
-                    " WHERE id=?",
+                    "UPDATE reminders SET status='delivered', delivered_at=?,"
+                    " last_error=NULL, updated_at=? WHERE id=?",
                     (now_iso, now_iso, reminder_id),
                 )
             else:
                 conn.execute(
                     "UPDATE reminders SET status='pending', due_at=?, attempts=0,"
-                    " next_attempt_at=NULL, delivered_at=NULL, updated_at=? WHERE id=?",
+                    " next_attempt_at=NULL, delivered_at=NULL, last_error=NULL, updated_at=?"
+                    " WHERE id=?",
                     (epoch_to_iso(due_epoch), now_iso, reminder_id),
                 )
             return _decode_reminder(
@@ -990,27 +1113,18 @@ class Store:
 
         The first line is the digest header and stays; when the text would
         exceed :data:`MAX_REMINDER_TEXT_CHARS` the oldest coalesced lines are
-        dropped so the newest progress always survives.
+        dropped so the newest progress always survives. The bound is enforced
+        deterministically by :func:`bounded_digest_text`, which never leaves a
+        truncated partial newest line in the middle of the text.
         """
         row = self.get_reminder(reminder_id)
         if row is None:
             return None
         text = str(row["text"])
-        if len(text) + len(line) + 1 <= MAX_REMINDER_TEXT_CHARS:
-            merged = f"{text}\n{line}"
-        else:
-            lines = text.splitlines()
-            header, body = lines[0], lines[1:]
-            while body and (
-                len(header)
-                + 1
-                + sum(len(item) + 1 for item in body[1:])
-                + len(line)
-                + 1
-                > MAX_REMINDER_TEXT_CHARS
-            ):
-                body = body[1:]
-            merged = "\n".join([header, *body, line])[:MAX_REMINDER_TEXT_CHARS]
+        lines = text.splitlines()
+        header = lines[0] if lines else ""
+        body = lines[1:] if lines else []
+        merged = bounded_digest_text(header, body, line)
         self.execute(
             "UPDATE reminders SET text=?, updated_at=? WHERE id=?", (merged, now_iso, reminder_id)
         )
@@ -1023,6 +1137,38 @@ class Store:
             (now_iso, now_iso, reminder_id),
         )
         return self.get_reminder(reminder_id)
+
+    def event_receipt_exists(
+        self, subscription_id: str, job_id: str, event_rowid: int
+    ) -> bool:
+        """True if this event rowid was already folded into a subscription's digest.
+
+        Progress-digest coalescing has no per-event idempotency key (only the
+        immediate outbox does), so a crash between the digest mutation and the
+        cursor advance would otherwise re-append the same line on replay. The
+        receipt makes that replay a no-op.
+        """
+        row = self.fetchone(
+            "SELECT 1 FROM subscription_event_receipts WHERE subscription_id=?"
+            " AND job_id=? AND event_rowid=?",
+            (subscription_id, job_id, int(event_rowid)),
+        )
+        return row is not None
+
+    def record_event_receipt(
+        self, subscription_id: str, job_id: str, event_rowid: int, now_iso: str
+    ) -> None:
+        """Record that an event rowid was folded into a subscription's digest.
+
+        Idempotent: a repeat insert is ignored. Callers fold this write into the
+        same transaction as the digest mutation so the receipt and the digest
+        text commit together or not at all.
+        """
+        self.execute(
+            "INSERT OR IGNORE INTO subscription_event_receipts"
+            " (subscription_id, job_id, event_rowid, created_at) VALUES (?,?,?,?)",
+            (subscription_id, job_id, int(event_rowid), now_iso),
+        )
 
     def create_reminders_bulk(self, specs: Sequence[dict[str, Any]]) -> int:
         """Insert reminder rows in one transaction; returns rows inserted.
@@ -1094,8 +1240,10 @@ class Store:
 
         ``job_id`` None subscribes to every job. ``events`` None selects the
         default event set the notifier applies. The durable cursor starts at
-        zero: events appended before the subscription exist are never
-        replayed, only events after it.
+        the high-water mark of ``job_events`` captured atomically in the same
+        transaction that inserts the row, so events appended before the
+        subscription exist are never replayed; only events after it are
+        delivered.
         """
         if harness not in REMINDER_HARNESSES:
             raise StoreError(f"harness must be one of: {', '.join(REMINDER_HARNESSES)}")
@@ -1117,17 +1265,25 @@ class Store:
             raise StoreError("events must be a list of event names")
         stamp = now or utc_now_iso()
         subscription_id = new_id("sub")
-        self.execute(
-            "INSERT INTO job_subscriptions (id, harness, session_id, cwd, label, job_id,"
-            " events_json, delivery, urgent_delivery, resume, digest_interval_s, status,"
-            " last_event_rowid, created_at, updated_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,'active',0,?,?)",
-            (
-                subscription_id, harness, session_id, cwd, label, job_id,
-                json.dumps(sorted(set(events))) if events is not None else None,
-                delivery, urgent_delivery, int(bool(resume)), digest_interval_s, stamp, stamp,
-            ),
-        )
+        events_json = json.dumps(sorted(set(events))) if events is not None else None
+        with self.transaction() as conn:
+            # Capture the high-water mark of job_events in the same transaction
+            # that inserts the subscription, so a new subscription never replays
+            # historical events: its cursor starts at the newest event rowid.
+            cursor = int(
+                conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM job_events").fetchone()[0]
+            )
+            conn.execute(
+                "INSERT INTO job_subscriptions (id, harness, session_id, cwd, label, job_id,"
+                " events_json, delivery, urgent_delivery, resume, digest_interval_s, status,"
+                " last_event_rowid, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,'active',?,?,?)",
+                (
+                    subscription_id, harness, session_id, cwd, label, job_id,
+                    events_json, delivery, urgent_delivery, int(bool(resume)),
+                    digest_interval_s, cursor, stamp, stamp,
+                ),
+            )
         row = self.get_subscription(subscription_id)
         assert row is not None
         return row
