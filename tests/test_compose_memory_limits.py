@@ -126,6 +126,18 @@ def test_sd_server_cap_leaves_room_for_the_rest_of_the_stack(services):
     assert cap <= 28 * 1024**3, "sd-server's cap leaves too little headroom for the rest of the stack"
 
 
+def test_curator_cap_has_headroom_for_parallel_jobs_without_container_swap(services):
+    """Parallel Curator jobs need more than the old one-job 6g cap; no cgroup swap."""
+    service = services["alpaca-curator"]
+    cap = _as_bytes(_declared_caps(service)["mem_limit"])
+    assert cap >= 16 * 1024**3, "two parallel OpenCode/test toolchains need more than the old 6g cap"
+    assert "memswap_limit" in service and _as_bytes(service["memswap_limit"]) == cap, (
+        "memswap_limit must equal mem_limit so a runaway job is OOM-killed inside the cgroup "
+        "rather than driving the host into swap"
+    )
+    assert service["environment"]["CURATOR_MAX_ACTIVE_JOBS"] == "${CURATOR_MAX_ACTIVE_JOBS:-2}"
+
+
 def test_the_compose_comment_does_not_assert_a_compose_behaviour_it_has_not_proven(compose):
     """The comment is the thing that misled me. Keep it honest.
 

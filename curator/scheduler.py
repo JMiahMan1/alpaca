@@ -255,7 +255,9 @@ class JobDispatcher:
     submission order:
 
     * one job per worktree (a worktree holds one checkout, full stop);
-    * local (GPU) jobs run at most ``local_cap`` at a time;
+    * at most ``max_active`` jobs run at once when configured (0 = unlimited);
+    * local (GPU) jobs run at most ``local_cap`` at a time, and still respect
+      a local-group lease held by an online job using a local fallback;
     * online jobs respect the capacity of every provider account group they
       are eligible for, counted across lease holders (durable, cross-process)
       and entries this dispatcher is actively running. A job starts when ANY
@@ -277,9 +279,11 @@ class JobDispatcher:
         local_cap: int = LOCAL_GPU_CAP,
         thread_name_prefix: str = "curator-job",
         rescan_s: float = DISPATCH_RESCAN_S,
+        max_active: int = 0,
     ) -> None:
         self._leases = leases
         self._local_cap = max(1, int(local_cap))
+        self._max_active = max(0, int(max_active))
         self._thread_name_prefix = thread_name_prefix
         self._lock = threading.RLock()
         self._queued: list[QueueEntry] = []
@@ -429,15 +433,23 @@ class JobDispatcher:
             for active in self._active.values():
                 if active.wt_key and active.wt_key == entry.wt_key:
                     return False
+        if self._max_active > 0 and len(self._active) >= self._max_active:
+            return False
         if entry.is_local:
             active_local = sum(1 for active in self._active.values() if active.is_local)
-            return active_local < self._local_cap
+            if active_local >= self._local_cap:
+                return False
         if self._leases is not None:
             # Capacity-aware dispatch: the job may start on ANY eligible
             # group that has a free slot, so one full group (often the
             # requested model's) never strands it. With no eligible groups
             # the run's own router decides, exactly as before.
             groups = entry.groups or ((entry.group,) if entry.group else ())
+            if entry.is_local:
+                # A local job must also wait for the local GPU group's lease:
+                # an online job using a local fallback holds that group while
+                # ``is_local`` stays False, so active_local alone cannot see it.
+                groups = tuple(name for name in groups if name.startswith("local:"))
             if groups:
                 return any(
                     len(self._group_holders_locked(name)) < self._leases.capacity(name)

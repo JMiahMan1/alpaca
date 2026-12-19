@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
 from curator.scheduler import (
@@ -9,6 +12,7 @@ from curator.scheduler import (
     LANE_NAMES,
     PROVIDER_CAPS,
     RECHECK_S,
+    JobDispatcher,
     JobView,
     LaneScheduler,
     LeaseManager,
@@ -138,6 +142,60 @@ def test_a_stale_fencing_token_cannot_release_a_reclaimed_slot(store):
     # The current holder releases its own lease with its own token.
     leases.release(second)
     assert leases.holders("account:openrouter") == []
+
+
+def test_dispatcher_max_active_caps_parallel_jobs_even_on_free_groups(store):
+    leases = LeaseManager(store)
+    leases.set_capacity("account:provA", 3)
+    release = threading.Event()
+    started = [threading.Event() for _ in range(3)]
+    dispatcher = JobDispatcher(leases=leases, rescan_s=0, max_active=2)
+    try:
+        for index in range(3):
+            def run(i=index):
+                started[i].set()
+                release.wait(5)
+
+            dispatcher.submit(
+                run,
+                job_id=f"job-{index}",
+                worktree=f"/w/{index}",
+                group="account:provA",
+                groups=["account:provA"],
+            )
+        assert started[0].wait(5) and started[1].wait(5)
+        time.sleep(0.1)
+        assert not started[2].is_set(), "third job must wait for the global active-job cap"
+        assert dispatcher.active_count() == 2 and dispatcher.pending_count() == 1
+        release.set()
+        assert started[2].wait(5)
+    finally:
+        release.set()
+        dispatcher.shutdown(wait=True)
+
+
+def test_local_job_waits_for_local_lease_held_by_online_fallback(store):
+    leases = LeaseManager(store)
+    leases.set_capacity("local:single-gpu", 1)
+    holder = leases.acquire("local:single-gpu", "online-fallback-job")
+    assert holder is not None
+    started = threading.Event()
+    dispatcher = JobDispatcher(leases=leases, local_cap=1, rescan_s=0.02)
+    try:
+        dispatcher.submit(
+            started.set,
+            job_id="local-job",
+            worktree="/w/local",
+            is_local=True,
+            group="local:single-gpu",
+            groups=["local:single-gpu"],
+        )
+        time.sleep(0.15)
+        assert not started.is_set(), "local job must wait while an online job holds the local lease"
+        leases.release(holder)
+        assert started.wait(5)
+    finally:
+        dispatcher.shutdown(wait=True)
 
 
 def test_jobs_load_as_scheduler_views(store):

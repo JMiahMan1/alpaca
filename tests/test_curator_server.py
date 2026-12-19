@@ -1222,6 +1222,40 @@ def test_two_online_jobs_on_different_worktrees_run_in_parallel(api, tmp_path, m
     assert sorted(finished) == sorted([one["job_id"], two["job_id"]])
 
 
+def test_curator_max_active_jobs_env_caps_parallel_jobs(api, tmp_path, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    root = tmp_path / "worktrees"
+    (root / "repo").mkdir(parents=True)
+    (root / "repo2").mkdir(parents=True)
+    monkeypatch.setenv("CURATOR_WORKTREE_ROOTS", str(root))
+    monkeypatch.setenv("CURATOR_MAX_ACTIVE_JOBS", "1")
+    release = threading.Event()
+    first_started = threading.Event()
+    seen: list[str] = []
+    running, peak = [0], [0]
+    lock = threading.Lock()
+
+    def runner(_curator, _request, job_id):
+        with lock:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+            seen.append(job_id)
+        first_started.set()
+        release.wait(5)
+        with lock:
+            running[0] -= 1
+
+    client = job_client(api, tmp_path, runner)
+    one = client.post("/api/jobs", json={"worktree": str(root / "repo"), "brief": "one", "privacy": "dev"}).json()
+    assert first_started.wait(5)
+    two = client.post("/api/jobs", json={"worktree": str(root / "repo2"), "brief": "two", "privacy": "dev"}).json()
+    assert two["state"] == "queued"
+    assert len(seen) == 1
+    release.set()
+    assert wait_for(lambda: len(seen) == 2)
+    assert peak[0] == 1 and sorted(seen) == sorted([one["job_id"], two["job_id"]])
+
+
 def test_local_jobs_stay_serialized_even_on_different_worktrees(api, tmp_path, monkeypatch):
     # privacy 'private' means local-only routes (policy), so both jobs are
     # gated on the single local GPU slot.

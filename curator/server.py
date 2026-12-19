@@ -662,6 +662,23 @@ def _dispatch_rescan_s() -> float:
         return DISPATCH_RESCAN_S
 
 
+def _max_active_jobs() -> int:
+    """Global active-job cap; 0 (the default) leaves capacity gates in charge.
+
+    Parallel agentic jobs are memory-heavy (OpenCode plus test toolchains), so
+    compose sets ``CURATOR_MAX_ACTIVE_JOBS=2`` to bound the container's peak
+    even when several provider groups have free lease slots.
+    """
+    raw = os.environ.get("CURATOR_MAX_ACTIVE_JOBS", "").strip()
+    if not raw:
+        return 0
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        log.warning("CURATOR_MAX_ACTIVE_JOBS=%r is not an integer; disabling the cap", raw)
+        return 0
+
+
 def create_app(
     api: CuratorAPI | None = None,
     *,
@@ -742,6 +759,7 @@ def create_app(
         leases=curator.leases,
         thread_name_prefix="curator-job",
         rescan_s=_dispatch_rescan_s(),
+        max_active=_max_active_jobs(),
     )
     app.state.jobs_pool = jobs_pool
     pending: set[str] = set()

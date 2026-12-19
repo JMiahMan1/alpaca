@@ -231,7 +231,15 @@ def _exclude_from_git(worktree: str, name: str) -> None:
         ).stdout.strip()
         exclude = Path(out if Path(out).is_absolute() else Path(worktree) / out)
         lines = exclude.read_text(encoding="utf-8").splitlines() if exclude.exists() else []
-        pattern = f"/{rel_str}/" if target.is_dir() else f"/{rel_str}"
+        # Excludes are written before the worker creates the report folder, so
+        # an absolute path that does not exist yet and has no suffix is a
+        # directory (e.g. .curator-reports). A brief file has its suffix.
+        is_directory = (
+            str(name).endswith(("/", "\\"))
+            or target.is_dir()
+            or (not target.exists() and not target.suffix)
+        )
+        pattern = f"/{rel_str}/" if is_directory else f"/{rel_str}"
         if pattern not in lines:
             exclude.parent.mkdir(parents=True, exist_ok=True)
             exclude.write_text("\n".join([*lines, pattern]) + "\n", encoding="utf-8")

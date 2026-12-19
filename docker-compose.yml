@@ -552,8 +552,16 @@ services:
     # Each job runs OpenCode here plus the worker's own checks (type checks,
     # unit tests, a headless browser). At 512m the kernel killed OpenCode 46
     # times in one evening (2026-12-11) and every attempt failed at once with
-    # "ECONNRESET", which read like a network fault. 6g leaves room for one job.
-    mem_limit: 6g
+    # "ECONNRESET", which read like a network fault. 6g left room for one job,
+    # but parallel dispatch can run two jobs and their toolchains at once: on
+    # 2026-12-19 a 6g/12g cgroup hit its limit with three jobs active and
+    # OOM-killed a 4GB Python test worker while the 64GB host still had free
+    # RAM. 16g gives two jobs headroom; memswap_limit matches mem_limit to
+    # disable container swap, so a runaway job is OOM-killed inside the cgroup
+    # rather than driving the host into swap. Recreate the container to apply
+    # (docker compose up -d alpaca-curator) and verify with docker inspect.
+    mem_limit: 16g
+    memswap_limit: 16g
     ports:
       - "${CURATOR_BIND_HOST:-127.0.0.1}:11436:11436"
     volumes:
@@ -590,6 +598,9 @@ services:
       # Every 6 hours: rediscover models and tool-probe the free ones not yet
       # tried, so new and stealth models are found and used without a person.
       CURATOR_SWEEP_S: "${CURATOR_SWEEP_S:-21600}"
+      # Global cap on concurrently running jobs inside the container. Provider
+      # group caps still apply; this bounds total memory from parallel jobs.
+      CURATOR_MAX_ACTIVE_JOBS: "${CURATOR_MAX_ACTIVE_JOBS:-2}"
       # OpenCode providers that are the household's own servers: never a route.
       CURATOR_OPENCODE_SKIP_PROVIDERS: "${CURATOR_OPENCODE_SKIP_PROVIDERS:-jarvis-server}"
       # OpenCode providers explicitly allowed despite a loopback/private/LAN
