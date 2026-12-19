@@ -1984,3 +1984,62 @@ def test_dispatch_routes_persists_route_health_and_skips_cooled_route_across_job
     health_b2 = store.fetchone("SELECT * FROM route_health WHERE route_id=?", (str(route_b["id"]),))
     assert health_b2["success_count"] == 2
     assert health_b2["cooldown_until"] is None
+
+
+def test_exclude_from_git_handles_task_brief_files(worktree, tmp_path):
+    import subprocess
+
+    from curator.supervisor import _exclude_from_git
+
+    brief = Path(worktree, "task-brief.md")
+    brief.write_text("instructions\n", encoding="utf-8")
+    report_dir = Path(worktree, ".curator-reports")
+    report_dir.mkdir()
+    Path(report_dir, "report.json").write_text("{}\n", encoding="utf-8")
+
+    _exclude_from_git(str(worktree), str(brief))
+    _exclude_from_git(str(worktree), str(report_dir))
+    _exclude_from_git(str(worktree), str(tmp_path / "outside-brief.md"))
+
+    result = subprocess.run(
+        ["git", "-C", str(worktree), "check-ignore", "task-brief.md",
+         ".curator-reports/report.json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0
+    assert "task-brief.md" in result.stdout
+    assert ".curator-reports/report.json" in result.stdout
+
+
+def test_commit_a_correct_edit_refuses_task_brief_files(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), clock)
+    base_sha = git_head(worktree)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path), base_sha=base_sha)
+    job = supervisor.job(job_id) or {}
+    Path(worktree, "leaked-brief.md").write_text("instructions\n", encoding="utf-8")
+
+    result = supervisor.commit_a_correct_edit(job)
+
+    assert result["committed"] is False
+    assert "task brief" in result["reason"]
+    assert git_head(worktree) == base_sha
+
+
+def test_verify_completion_rejects_committed_task_brief_files(store, worktree, harness, tmp_path, monkeypatch):
+    from curator.supervisor import WorkerReport
+
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), clock)
+    base_sha = git_head(worktree)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path), base_sha=base_sha)
+    job = supervisor.job(job_id) or {}
+    sha = commit_file(worktree, "leaked-brief.md", "instructions\n", "Curator: leak brief")
+    report_path = write_worker_report(job_dir(tmp_path, job_id), commit_sha=sha)
+
+    ok, reasons = supervisor.verify_completion(job, WorkerReport.load(report_path), "")
+
+    assert ok is False
+    assert any("task brief" in reason for reason in reasons)

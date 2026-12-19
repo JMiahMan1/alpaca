@@ -31,6 +31,7 @@ venv/
 node_modules/
 .tmp/
 .tmp/
+/*-brief.md
 
 # editor / tooling noise
 .DS_Store

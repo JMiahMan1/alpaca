@@ -207,18 +207,62 @@ def loop_prompt(brief_path: str, call: str) -> str:
 
 def _exclude_from_git(worktree: str, name: str) -> None:
     """Add ``name`` to the worktree's git exclude file, so ``git add -A`` skips it."""
-    if not worktree:
+    if not worktree or not name:
         return
     try:
-        out = subprocess.run(["git", "-C", worktree, "rev-parse", "--git-path", "info/exclude"],
-                             capture_output=True, text=True, timeout=10, check=True).stdout.strip()
+        wt = Path(worktree).resolve()
+        target = Path(name).expanduser()
+        if not target.is_absolute():
+            target = wt / target
+        target = target.resolve()
+        try:
+            rel = target.relative_to(wt)
+        except ValueError:
+            return
+        rel_str = rel.as_posix().strip("/")
+        if not rel_str:
+            return
+        out = subprocess.run(
+            ["git", "-C", worktree, "rev-parse", "--git-path", "info/exclude"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        ).stdout.strip()
         exclude = Path(out if Path(out).is_absolute() else Path(worktree) / out)
         lines = exclude.read_text(encoding="utf-8").splitlines() if exclude.exists() else []
-        if f"/{name}/" not in lines:
+        pattern = f"/{rel_str}/" if target.is_dir() else f"/{rel_str}"
+        if pattern not in lines:
             exclude.parent.mkdir(parents=True, exist_ok=True)
-            exclude.write_text("\n".join([*lines, f"/{name}/"]) + "\n", encoding="utf-8")
+            exclude.write_text("\n".join([*lines, pattern]) + "\n", encoding="utf-8")
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+def _task_brief_artifacts(worktree: str, brief_path: str, paths: list[str] | None) -> list[str]:
+    """Paths in ``paths`` that look like Curator task briefs for this job."""
+    if not worktree or not paths:
+        return []
+    try:
+        wt = Path(worktree).resolve()
+    except OSError:
+        return []
+    brief_rel = ""
+    if brief_path:
+        try:
+            brief_rel = Path(brief_path).expanduser().resolve().relative_to(wt).as_posix()
+        except (OSError, ValueError):
+            brief_rel = ""
+    leaked: set[str] = set()
+    for raw_path in paths:
+        path = str(raw_path).replace("\\", "/").strip("/")
+        if not path or path.startswith(".curator-reports/"):
+            continue
+        name = path.rsplit("/", 1)[-1].lower()
+        if (brief_rel and path == brief_rel) or name.endswith("-brief.md"):
+            leaked.add(path)
+    return sorted(leaked)
+
 
 # Banned weak-model artifacts (section 9.3 item 7).
 LINE_NUMBER_PREFIX = re.compile(r"^\s*\+\s*(\d{1,4}):\s+\S")
@@ -438,6 +482,19 @@ class GitRepo:
                 continue
             texts[path] = (old, new)
         return texts
+
+    def changed_paths(self, base_sha: str | None) -> list[str]:
+        args = ["diff", "--name-only", "--diff-filter=ACMRTU", base_sha] if base_sha else [
+            "diff", "--name-only", "--diff-filter=ACMRTU", "HEAD"
+        ]
+        result = self._git(*args)
+        paths = [line.strip() for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
+        status = self._git("status", "--porcelain", "--untracked-files=all")
+        if status.returncode == 0:
+            for line in status.stdout.splitlines():
+                if line.startswith("?? "):
+                    paths.append(line[3:].strip())
+        return sorted(set(paths))
 
     def diff_text(self, base_sha: str | None = None) -> str:
         args = ["diff", base_sha] if base_sha else ["diff", "HEAD"]
@@ -1465,6 +1522,7 @@ class Supervisor:
         brief_path = job.get("brief_path") or ""
         report_path = worker_report_path(job)
         _exclude_from_git(job.get("worktree") or "", REPORT_DIR)
+        _exclude_from_git(job.get("worktree") or "", brief_path)
         watchdog = StallWatchdog(
             self.harness,
             self.clock,
@@ -2064,6 +2122,13 @@ class Supervisor:
                                                files=git.changed_file_texts(base_sha))
         if findings:
             reasons.append(f"weak-model diff artifacts: {', '.join(findings)}")
+        leaks = _task_brief_artifacts(
+            worktree,
+            job.get("brief_path") or "",
+            git.changed_paths(base_sha),
+        )
+        if leaks:
+            reasons.append(f"task brief files leaked into diff: {', '.join(leaks)}")
 
         # A log tail that stopped on a context limit or a failed compaction.
         # Matched precisely: a healthy log that merely mentions compressing
@@ -2095,6 +2160,18 @@ class Supervisor:
             return {"committed": False, "reason": f"weak-model artifacts: {', '.join(findings)}", "diff_sha": diff_sha}
         if not git.status_porcelain():
             return {"committed": False, "reason": "no edit to commit", "diff_sha": diff_sha}
+        leaks = _task_brief_artifacts(
+            job["worktree"],
+            job.get("brief_path") or "",
+            git.changed_paths(job.get("base_sha")),
+        )
+        if leaks:
+            return {
+                "committed": False,
+                "reason": f"task brief files present: {', '.join(leaks)}",
+                "diff_sha": diff_sha,
+                "brief_artifacts": leaks,
+            }
         commit_message = message or self.config.commit_message
         sha = git.commit(commit_message, job.get("requested_by") or "Curator")
         if sha is None:
