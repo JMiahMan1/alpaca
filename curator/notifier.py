@@ -92,6 +92,8 @@ PROGRESS_EVENTS = frozenset(
         "TRANSPORT_RETRY",
         "LOOP_DETECTED",
         "VERIFY_FIXUP",
+        "CAPABLE_MODEL_RECHECK",
+        "CAPACITY_REQUEUE",
     }
 )
 # Routine ticks, never notified (store.is_noise_event decides the stall check).

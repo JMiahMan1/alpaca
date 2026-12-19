@@ -122,6 +122,13 @@ TITLE_MAX_CHARS = 120
 # history, and a log tail never returns more than LOG_TAIL_MAX lines nor reads
 # more than LOG_TAIL_MAX_BYTES off a log file.
 OVERVIEW_DEFAULT_LIMIT = 30
+
+# Minimum seconds between two recheck-triggered catalog refreshes. The
+# capable-model recheck runs once per job that finds no available model;
+# without this cooldown a burst of such jobs would storm the providers with
+# discovery passes. The re-selection itself always runs against the catalog
+# as it stands, so a throttled refresh only skips the discovery pass.
+RECHECK_REFRESH_COOLDOWN_S = 30.0
 OVERVIEW_MAX_LIMIT = 200
 LOG_TAIL_DEFAULT = 20
 LOG_TAIL_MAX = 200
@@ -355,6 +362,9 @@ class CuratorAPI:
         # One on-demand sweep at a time: a second request while the first runs
         # is refused rather than queued, so probes never stack up.
         self._probe_sweep_lock = threading.Lock()
+        # Epoch of the last recheck-triggered catalog refresh, for the
+        # recheck refresh cooldown (RECHECK_REFRESH_COOLDOWN_S).
+        self._last_recheck_refresh = 0.0
         # Per-concurrency-group probe locks: at most one probe per group at a
         # time. Local routes share ``local:single-gpu``, so this serializes all
         # local probes on the single GPU and prevents GGUF VRAM thrashing.
@@ -1798,6 +1808,77 @@ class CuratorAPI:
         return {str(route["id"]): self.probes.state_for(str(route["id"])) for route in routes}
 
     # ------------------------------------------------------------------- run
+    def capable_model_recheck(self, job_id: str, request: RunRequest, *, reason: str) -> Selection:
+        """One bounded fresh recheck of every capable route before queueing or failing.
+
+        Re-discovers the catalog (bounded: one refresh pass, no probes, no
+        retries) and re-runs the same policy selection the run applies -
+        privacy, free-only, route health, probe states, and the capability
+        floor - across every provider and the local models. Emits a
+        CAPABLE_MODEL_RECHECK event so the outcome is observable in the job's
+        event log: which routes are capable now, and whether any of them has
+        a free capacity slot. Never raises: a failed refresh still rechecks
+        against the catalog as it stands.
+        """
+        constraints = request.constraints()
+        refreshed = False
+        now = self.clock()
+        cooldown_left = RECHECK_REFRESH_COOLDOWN_S - (now - self._last_recheck_refresh)
+        if cooldown_left <= 0:
+            try:
+                self.refresh_catalog()
+                refreshed = True
+                self._last_recheck_refresh = now
+            except Exception:
+                log.exception("capable-model recheck: catalog refresh failed for job %s", job_id)
+        routes = list(request.routes) if request.routes is not None else self.catalog.routes()
+        probe_states = request.probe_states if request.probe_states is not None else self._probe_states(routes)
+        from .policy import bootstrap_scores
+
+        scores = bootstrap_scores(self.store, routes)
+        free_rows = [row for row in routes if row.get("free")]
+        selection = select(
+            self.store,
+            constraints,
+            routes,
+            probe_states,
+            scores,
+            purpose="agent_job",
+            failed_free_attempts=request.failed_free_attempts,
+            approvals=request.approvals,
+            free_routes_for_certificate=free_rows,
+        )
+        free_group = self._first_group_with_capacity(selection)
+        self.supervisor.emit(
+            job_id,
+            "CAPABLE_MODEL_RECHECK",
+            {
+                "job_id": job_id,
+                "reason": reason,
+                "catalog_refreshed": refreshed,
+                "refresh_throttled": cooldown_left > 0,
+                "capable_routes": [candidate.route.get("native_id") for candidate in selection.ranked],
+                "excluded": [item.as_dict() for item in selection.excluded],
+                "found": bool(selection.ranked),
+                "group_with_capacity": free_group,
+            },
+        )
+        return selection
+
+    def _first_group_with_capacity(self, selection: Selection) -> str:
+        """The first ranked route's group with a free lease slot, or ''."""
+        if self.leases is None:
+            return ""
+        for candidate in selection.ranked:
+            route = candidate.route
+            group = str(route.get("concurrency_group") or "")
+            if not group:
+                provider = str(route.get("provider_id") or "")
+                group = f"account:{provider}" if provider else ""
+            if group and len(self.leases.holders(group)) < self.leases.capacity(group):
+                return group
+        return ""
+
     def run_job(self, request: RunRequest, job_id: str | None = None) -> RunOutcome:
         """Create the job (unless one is given), select routes under policy, and supervise the run."""
         supervisor = self.supervisor
@@ -1848,6 +1929,12 @@ class CuratorAPI:
             },
         )
         if not selection.ranked:
+            # One final fresh recheck of all capable models before declaring
+            # none available: a route may have come back between the first
+            # selection and now. Bounded: one catalog refresh, one re-selection,
+            # no probes, and the outcome is recorded as CAPABLE_MODEL_RECHECK.
+            selection = self.capable_model_recheck(job_id, request, reason="no_eligible_model")
+        if not selection.ranked:
             supervisor.emit(
                 job_id,
                 "FAILED",
@@ -1858,6 +1945,14 @@ class CuratorAPI:
             )
             return RunOutcome(job_id, "failed", selection, {"reason": "no_eligible_model"}, str(report_path))
         result = supervisor.run(job_id, selection)
+        if str(result.get("status")) == "requeued":
+            # Every eligible route was at capacity: the job went back to the
+            # waiting pool without an attempt. One fresh recheck of all
+            # capable models before leaving it queued; if a route now has
+            # capacity, run the job on it. Bounded: one recheck, no retry loop.
+            recheck = self.capable_model_recheck(job_id, request, reason="capacity_requeue")
+            if recheck.ranked and self._first_group_with_capacity(recheck):
+                result = supervisor.run(job_id, recheck)
         self._post_run_sweep(job_id)
         status = str(result.get("status"))
         if status == "awaiting_review" and env_flag("CURATOR_AUTO_AI_REVIEW", default=False):

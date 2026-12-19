@@ -1134,6 +1134,11 @@ class Supervisor:
         # account group and defers the throttled group behind a cooldown.
         throttled_groups: set[str] = set()
         carry_fixup: list[str] | None = None
+        # Capacity tracking: a job whose every eligible route was skipped for
+        # capacity never got an attempt in. Capacity is temporary, so that job
+        # returns to the waiting pool instead of ending in a terminal failure.
+        capacity_skips = 0
+        attempted_routes = 0
         while remaining:
             entry = remaining.pop(0)
             # Persisted and in-memory cooldowns are honored across jobs and
@@ -1179,12 +1184,14 @@ class Supervisor:
                 )
                 self.sleep(THROTTLE_COOLDOWN_S)
             if not self.router.acquire(entry, self.leases, job_id):
+                capacity_skips += 1
                 self.emit(
                     job_id,
                     "ROUTE_SKIPPED_CAPACITY",
                     {"native_id": entry.native_id, "group": entry.concurrency_group},
                 )
                 continue
+            attempted_routes += 1
             try:
                 while True:
                     if self._cancel_requested(job_id):
@@ -1309,6 +1316,28 @@ class Supervisor:
                     break
             finally:
                 self.router.release(entry)
+        if attempted_routes == 0 and capacity_skips > 0:
+            # Every eligible route was skipped for capacity: the job never got
+            # an attempt in. Capacity is temporary, so this is NOT a terminal
+            # failure: the job returns to the waiting pool ('queued') and the
+            # dispatcher re-evaluates it when a lease is released or capacity
+            # changes. No leases or pending entries leak: the router released
+            # nothing it held, and the worker's finally clears the pending set.
+            self._set_state(job_id, "queued")
+            reason = "every eligible route was at capacity; requeued without an attempt"
+            self.emit(
+                job_id,
+                "CAPACITY_REQUEUE",
+                {"job_id": job_id, "reason": reason, "capacity_skips": capacity_skips,
+                 "attempts": attempts},
+            )
+            return {
+                "status": "requeued",
+                "reason": reason,
+                "attempts": attempts,
+                "fallthroughs": fallthroughs,
+                "capacity_skips": capacity_skips,
+            }
         self._set_state(job_id, "failed")
         reason = "every eligible route recorded a terminal outcome"
         self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})

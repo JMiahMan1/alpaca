@@ -93,7 +93,7 @@ from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route
-from .scheduler import JobDispatcher
+from .scheduler import DISPATCH_RESCAN_S, JobDispatcher
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
 from .store import (
     MAX_REMINDER_METADATA_BYTES,
@@ -324,12 +324,14 @@ def harness_job_runner(curator: CuratorAPI, request: RunRequest, job_id: str) ->
 
 
 def classify_job(curator: CuratorAPI, request: RunRequest) -> tuple[bool, str]:
-    """Decide whether a submitted job runs on the local GPU, and its provider group.
+    """Decide whether a submitted job runs on the local GPU, and its preferred group.
 
-    The dispatcher gates parallel starts on this: local (GPU) jobs run one at
-    a time; online jobs respect their provider account's capacity. ``model``
-    is the route's native_id; with no model, policy's privacy rule decides
-    ('private' means local-only routes, 'dev' allows any free route).
+    The returned group is the job's FIRST preference (the requested model's
+    group when one was set), not a hard pin: :func:`eligible_groups` lists
+    every group the job may run on, and the dispatcher starts the job as soon
+    as ANY of them has capacity. Local (GPU) jobs still run one at a time.
+    ``model`` is the route's native_id; with no model, policy's privacy rule
+    decides ('private' means local-only routes, 'dev' allows any free route).
     """
     model = (request.model or "").strip()
     if model:
@@ -354,6 +356,44 @@ def classify_job(curator: CuratorAPI, request: RunRequest) -> tuple[bool, str]:
     if request.privacy == "private":
         return True, "local:single-gpu"
     return False, ""
+
+
+def eligible_groups(curator: CuratorAPI, request: RunRequest) -> list[str]:
+    """Every capacity group a submitted job may run on, preferred first.
+
+    Capacity-aware dispatch: the dispatcher gates a job on this ordered list
+    instead of pinning it to the single group of its requested model. The job
+    may start as soon as ANY of these groups has a free lease slot, so a full
+    requested group can never strand a job that another eligible route (local
+    or hosted) could run.
+
+    The list comes from the same policy selection the run itself applies
+    (privacy, free-only, health, probe states, capability floor), with the
+    requested model ranked first when it is eligible, so a group is never
+    offered here that the run could not use there. An empty list means policy
+    found no eligible route at all; the run then fails with no_eligible_model
+    rather than waiting forever. Local groups are included: they are real
+    capacity the job may use, and the local GPU cap is enforced through the
+    same lease accounting.
+    """
+    try:
+        selection = curator.curate(request.constraints())
+    except Exception:
+        # A precheck failure must never strand a submission: fall back to the
+        # requested model's own group (the historical single-group gate).
+        log.exception("eligible-group precheck failed; gating on the requested group only")
+        _is_local, group = classify_job(curator, request)
+        return [group] if group else []
+    groups: list[str] = []
+    for candidate in selection.ranked:
+        route = candidate.route
+        group = str(route.get("concurrency_group") or "")
+        if not group:
+            provider = str(route.get("provider_id") or "")
+            group = f"account:{provider}" if provider else ""
+        if group and group not in groups:
+            groups.append(group)
+    return groups
 
 
 def _token() -> str:
@@ -606,6 +646,22 @@ def reconcile_cancelling_jobs(curator: Any) -> list[str]:
     return reconciled
 
 
+def _dispatch_rescan_s() -> float:
+    """Dispatcher gate re-evaluation cadence (seconds); 0 disables the tick.
+
+    A malformed value falls back to the default rather than crashing the
+    service at startup.
+    """
+    raw = os.environ.get("CURATOR_DISPATCH_RESCAN_S", "").strip()
+    if not raw:
+        return DISPATCH_RESCAN_S
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        log.warning("CURATOR_DISPATCH_RESCAN_S=%r is not a number; using %s", raw, DISPATCH_RESCAN_S)
+        return DISPATCH_RESCAN_S
+
+
 def create_app(
     api: CuratorAPI | None = None,
     *,
@@ -682,7 +738,11 @@ def create_app(
     # worktree, local (GPU) jobs one at a time, online jobs limited by their
     # provider account's capacity. Entries wait in lane/priority order until
     # their gates open; a blocked entry never freezes the jobs behind it.
-    jobs_pool = JobDispatcher(leases=curator.leases, thread_name_prefix="curator-job")
+    jobs_pool = JobDispatcher(
+        leases=curator.leases,
+        thread_name_prefix="curator-job",
+        rescan_s=_dispatch_rescan_s(),
+    )
     app.state.jobs_pool = jobs_pool
     pending: set[str] = set()
     pending_lock = threading.Lock()
@@ -691,7 +751,32 @@ def create_app(
     ai_review_lock = threading.Lock()
     ai_review_in_progress: set[str] = set()
 
+    def requeue_submitted(request: RunRequest, job_id: str) -> None:
+        """Put a capacity-requeued job back in the dispatcher's waiting pool.
+
+        The run returned without an attempt because every eligible route was
+        at capacity. The job goes back to the queue (never a terminal state)
+        and is re-evaluated whenever a lease is released or capacity changes:
+        the dispatcher gate keeps it waiting while every eligible group is
+        full, and starts it the moment any group has a free slot.
+        """
+        is_local, group = classify_job(curator, request)
+        groups = eligible_groups(curator, request)
+        with pending_lock:
+            pending.add(job_id)
+        jobs_pool.submit(
+            lambda _run=request, _job_id=job_id: run_submitted(_run, _job_id),
+            lane=request.lane,
+            priority=request.priority,
+            job_id=job_id,
+            worktree=request.worktree,
+            is_local=is_local,
+            group=group,
+            groups=groups,
+        )
+
     def run_submitted(request: RunRequest, job_id: str) -> None:
+        requeued = False
         try:
             # A job cancelled while it waited in the queue must never start:
             # the cancel may have landed between the dispatcher's gate check
@@ -702,7 +787,11 @@ def create_app(
             if current in TERMINAL_STATES:
                 log.info("curator job %s ended as %s before starting; not running it", job_id, current)
                 return
-            runner(curator, request, job_id)
+            outcome = runner(curator, request, job_id)
+            # Every eligible route was at capacity: the run ended without an
+            # attempt and the job is back to 'queued'. Re-enter the waiting
+            # pool so a released lease starts it; never leave it stranded.
+            requeued = str(getattr(outcome, "status", "") or "") == "requeued"
         except Exception as exc:  # a crashed run must still end as failed, never stay queued
             log.exception("curator job %s crashed", job_id)
             # A crash must never flip a job out of 'cancelling': a cancel was
@@ -740,6 +829,11 @@ def create_app(
                     log.exception("auto AI review trigger failed for job %s", job_id)
             with pending_lock:
                 pending.discard(job_id)
+        if requeued:
+            # Back in the waiting pool: requeue_submitted re-adds the job to
+            # the pending set and the dispatcher queue, where the capacity
+            # gates hold it until some eligible group has a free slot.
+            requeue_submitted(request, job_id)
 
     def queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int) -> None:
         """Re-queue an AI fixup run on the job's worktree through the priority queue.
@@ -773,6 +867,7 @@ def create_app(
             (brief_path, utc_now_iso(), job_id),
         )
         is_local, group = classify_job(curator, fixup_run)
+        groups = eligible_groups(curator, fixup_run)
         with pending_lock:
             pending.add(job_id)
         jobs_pool.submit(
@@ -783,6 +878,7 @@ def create_app(
             worktree=fixup_run.worktree,
             is_local=is_local,
             group=group,
+            groups=groups,
         )
 
     def trigger_auto_ai_review(job_id: str) -> None:
@@ -864,6 +960,7 @@ def create_app(
             # for its capacity gates like any fresh submission.
             curator.store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
             is_local, group = classify_job(curator, run)
+            groups = eligible_groups(curator, run)
             curator.supervisor.emit(job_id, "RESUMED", {"job_id": job_id, "reason": "curator restarted"})
             with pending_lock:
                 pending.add(job_id)
@@ -875,6 +972,7 @@ def create_app(
                 worktree=run.worktree,
                 is_local=is_local,
                 group=group,
+                groups=groups,
             )
             resumed.append(job_id)
         if resumed:
@@ -1191,6 +1289,7 @@ def create_app(
         # starts it; until then it holds no leases and makes no attempts.
         curator.store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
         is_local, group = classify_job(curator, run)
+        groups = eligible_groups(curator, run)
         with pending_lock:
             ahead = len(pending)
             pending.add(job_id)
@@ -1202,6 +1301,7 @@ def create_app(
             worktree=run.worktree,
             is_local=is_local,
             group=group,
+            groups=groups,
         )
         job = curator.job(job_id) or {}
         return {

@@ -32,6 +32,12 @@ LOCAL_GPU_CAP = 1
 RECHECK_S = 180
 LEASE_TTL_S = 900
 
+# How often the dispatcher re-evaluates the gates of queued entries. Leases
+# release and capacity changes happen outside the dispatcher (another process,
+# an expired lease, a recovery raise); without this tick a waiting job would
+# only be looked at again on the next submission or completion.
+DISPATCH_RESCAN_S = 5.0
+
 # Lanes ordered by priority. Each lane runs one job at a time; lane order
 # decides who receives scarce strong capacity.
 LANE_NAMES: dict[int, str] = {
@@ -233,6 +239,11 @@ class QueueEntry:
     wt_key: str = ""
     is_local: bool = False
     group: str = ""
+    # Every capacity group the job is eligible to run on, preferred first.
+    # A job starts when ANY of these groups has a free lease slot; ``group``
+    # alone (the requested model's group) is only the first preference, never
+    # a hard pin. Empty means no group gate: the run's own router decides.
+    groups: tuple[str, ...] = ()
     thread: threading.Thread | None = field(default=None, repr=False)
 
 
@@ -245,9 +256,12 @@ class JobDispatcher:
 
     * one job per worktree (a worktree holds one checkout, full stop);
     * local (GPU) jobs run at most ``local_cap`` at a time;
-    * online jobs sharing a provider account group respect that group's
-      capacity, counted across lease holders (durable, cross-process) and
-      entries this dispatcher is actively running.
+    * online jobs respect the capacity of every provider account group they
+      are eligible for, counted across lease holders (durable, cross-process)
+      and entries this dispatcher is actively running. A job starts when ANY
+      eligible group has a free slot; the requested model's group is only the
+      first preference, never a hard pin, so one full group can never strand a
+      job that could run somewhere else.
 
     Queued entries hold no leases and make no attempts: leases and attempts
     start only when execution begins. A blocked entry stays queued while later
@@ -262,6 +276,7 @@ class JobDispatcher:
         leases: LeaseManager | None = None,
         local_cap: int = LOCAL_GPU_CAP,
         thread_name_prefix: str = "curator-job",
+        rescan_s: float = DISPATCH_RESCAN_S,
     ) -> None:
         self._leases = leases
         self._local_cap = max(1, int(local_cap))
@@ -272,6 +287,18 @@ class JobDispatcher:
         self._seq = itertools.count()
         self._thread_n = itertools.count(1)
         self._closed = False
+        self._rescan_s = max(0.0, float(rescan_s))
+        self._rescan_stop = threading.Event()
+        if self._rescan_s > 0:
+            # A queued job waits on capacity that changes outside the
+            # dispatcher: another run releases its lease, a recovery raises a
+            # cap, an expired lease stops counting. This tick re-evaluates the
+            # gates so a waiting job starts without another submission.
+            threading.Thread(
+                target=self._rescan_loop,
+                name=f"{self._thread_name_prefix}-rescan",
+                daemon=True,
+            ).start()
 
     # ------------------------------------------------------------- submitting
     def submit(
@@ -284,8 +311,13 @@ class JobDispatcher:
         worktree: str = "",
         is_local: bool = False,
         group: str = "",
+        groups: Sequence[str] = (),
     ) -> QueueEntry | None:
         """Queue ``fn`` and start it now if its gates pass, else wait in line.
+
+        ``groups`` lists every capacity group the job may run on, preferred
+        first (the requested model's group leads when one was set). The job
+        starts as soon as ANY of them has a free slot.
 
         Returns the entry, or None when the dispatcher is shut down (the job
         stays queued in the database and the next startup resumes it).
@@ -294,6 +326,10 @@ class JobDispatcher:
             if self._closed:
                 log.warning("dispatcher closed; job %s stays queued for the next start", job_id or "?")
                 return None
+            ordered_groups: list[str] = []
+            for candidate in (str(group or ""), *(str(g or "") for g in groups)):
+                if candidate and candidate not in ordered_groups:
+                    ordered_groups.append(candidate)
             entry = QueueEntry(
                 job_id=str(job_id or ""),
                 fn=fn,
@@ -304,6 +340,7 @@ class JobDispatcher:
                 wt_key=self._canonical_worktree(str(worktree or "")),
                 is_local=bool(is_local),
                 group=str(group or ""),
+                groups=tuple(ordered_groups),
             )
             # Synchronous bookkeeping: the entry counts as active before
             # submit returns, so a second submission for the same worktree or
@@ -332,6 +369,7 @@ class JobDispatcher:
                 # Queued entries stay queued in the database state; the next
                 # startup's resume_interrupted() picks them up.
                 self._queued.clear()
+        self._rescan_stop.set()
         if not wait:
             return
         while True:
@@ -373,6 +411,19 @@ class JobDispatcher:
                 entry.thread = thread
                 thread.start()
 
+    def _rescan_loop(self) -> None:
+        """Periodic gate re-evaluation for queued entries (daemon thread).
+
+        Bounded and cheap: one pass over the waiting entries every
+        ``rescan_s`` seconds, no provider calls. A released lease, a raised
+        capacity, or an expired lease starts a waiting job on the next tick.
+        """
+        while not self._rescan_stop.wait(self._rescan_s):
+            if self._closed:
+                return
+            with self._lock:
+                self._rescan_locked()
+
     def _gates_open_locked(self, entry: QueueEntry) -> bool:
         if entry.wt_key:
             for active in self._active.values():
@@ -381,10 +432,17 @@ class JobDispatcher:
         if entry.is_local:
             active_local = sum(1 for active in self._active.values() if active.is_local)
             return active_local < self._local_cap
-        if self._leases is not None and entry.group:
-            used = len(self._group_holders_locked(entry.group))
-            if used >= self._leases.capacity(entry.group):
-                return False
+        if self._leases is not None:
+            # Capacity-aware dispatch: the job may start on ANY eligible
+            # group that has a free slot, so one full group (often the
+            # requested model's) never strands it. With no eligible groups
+            # the run's own router decides, exactly as before.
+            groups = entry.groups or ((entry.group,) if entry.group else ())
+            if groups:
+                return any(
+                    len(self._group_holders_locked(name)) < self._leases.capacity(name)
+                    for name in groups
+                )
         return True
 
     def _group_holders_locked(self, group: str) -> set[str]:
@@ -393,12 +451,14 @@ class JobDispatcher:
         Durable lease holders (owner_id is the job id, set by the router when
         an attempt starts) unioned with entries this dispatcher is actively
         running for the same group, so a job that started but has not acquired
-        its first attempt lease yet still counts against the cap.
+        its first attempt lease yet still counts against the cap. An active
+        entry counts against every group it is eligible for: it may yet take
+        a slot in any of them.
         """
         assert self._leases is not None
         holders = set(self._leases.holders(group))
         for active in self._active.values():
-            if active.group == group and active.job_id:
+            if active.job_id and (active.group == group or group in active.groups):
                 holders.add(active.job_id)
         return holders
 
