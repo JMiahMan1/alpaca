@@ -436,13 +436,13 @@ def test_recurring_occurrence_uses_distinct_delivery_ids(store):
 
 
 def test_pi_reminders_are_queued_without_any_subprocess(store):
-    # The PI harness is never called; a raising stand-in proves it, and no
-    # subprocess runner or session file is touched anywhere in the path.
-    class NoPi:
+    # No live PI RPC session exists: the harness adapter reports no live
+    # transport, so the reminder is parked as queued (not failed, not spawned).
+    class NoLivePi:
         def send_synthetic_message(self, *args, **kwargs):
-            raise AssertionError("PI must never receive a live delivery")
+            raise RuntimeError("no live PI RPC session for 'pi-session'")
 
-    notifier = make_notifier(store, {"opencode": FakeHarness(), "pi": NoPi()})
+    notifier = make_notifier(store, {"opencode": FakeHarness(), "pi": NoLivePi()})
     row, _ = store.create_reminder(harness="pi", session_id="pi-session", text="pi task", due_at=NOW)
     counts = notifier.process_reminders_once(NOW_EPOCH)
     assert counts == {"delivered": 0, "queued": 1, "failed": 0}

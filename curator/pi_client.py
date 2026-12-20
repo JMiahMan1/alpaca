@@ -1,31 +1,27 @@
 """PI CLI transport: the same HarnessClient contract, over PI session files.
 
-PI has no HTTP API and no daemon: ``pi --print --mode json`` runs one prompt
-and writes JSONL events to stdout, and every session is a ``.jsonl`` file under
-the agent directory (``~/.pi/agent/sessions/<group>/<timestamp>_<id>.jsonl`` by
-default). This client therefore reads session state from disk instead of
-querying a server:
+PI has no HTTP API and no daemon. For one-shot probe/legacy runs it can use
+``pi --print --mode json``; for live sessions (job execution, operator chat,
+reminders) it uses ``pi --mode rpc`` (JSONL stdin/stdout, see
+curator.pi_rpc). Every session is also persisted as a ``.jsonl`` file under the
+agent directory, so file-based reads remain the fallback and the source of
+truth for session discovery.
 
-- ``list_sessions`` enumerates the session files and reads each header (id,
-  creation cwd, timestamp), synthesizing the raw dict shape the shared helpers
-  expect (``location.directory``, ``time.updated`` in milliseconds).
+- ``list_sessions`` enumerates the session files and reads each header.
 - ``last_message`` / ``recent_messages`` convert PI message entries into the
-  OpenCode-shaped message the stall watchdog already understands: text,
-  thinking, and tool-call parts with ``state.status``, ``state.input``,
-  ``state.output``, and ``state.time.start``. A tool call with no matching
-  ``toolResult`` entry is still running, so the long-tool exemption works.
-- ``run`` launches ``pi --provider ... --model ... --print --mode json`` with
-  the prompt as the trailing positional argument and streams stdout to the
-  attempt log; ``--session <id>`` resumes an existing session.
-- ``interrupt_session`` reports whether the session file exists: a PI session
-  with no live writer is already quiesced, and the caller stops the client
-  process itself through the run handle.
+  OpenCode-shaped message the stall watchdog already understands. When a live
+  RPC session exists for the session id, ``recent_messages`` prefers the live
+  RPC ``get_messages`` view.
+- ``run`` launches a live PI RPC process, sends the initial prompt, and returns
+  a RunHandle compatible with the supervisor. The process stays alive (and
+  steerable via RPC) until the prompted work completes, then exits.
+- ``send_synthetic_message`` delivers steer/follow_up/prompt to a live RPC
+  session.
+- ``interrupt_session`` aborts a live RPC session when present; otherwise it
+  reports whether the session file exists.
 
-Provider prefixes: catalog model IDs carry an Alpaca provider prefix (for
-example ``openrouter/...``, ``nvidia/...``, ``orcarouter/...``). PI takes the
-provider and the model separately (``--provider`` / ``--model``); known
-Alpaca prefixes are mapped to PI provider names, and an unknown prefix is
-passed through so a provider the host configured for PI still resolves.
+Provider prefixes: catalog model IDs carry an Alpaca provider prefix; known
+prefixes map to PI provider names, unknown prefixes pass through.
 """
 
 from __future__ import annotations
@@ -33,7 +29,8 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import subprocess
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -46,6 +43,7 @@ from .harness import (
     session_directory,
     subprocess_runner,
 )
+from .pi_rpc import PiRpcSession, start_pi_rpc_process
 
 #: The PI binary. Pinned in Dockerfile.curator; overridable for tests.
 PI_BIN = os.environ.get("PI_BIN", "pi")
@@ -118,6 +116,22 @@ def pi_command(binary: str, native_id: str, session_id: str | None = None) -> li
     if provider:
         argv += ["--provider", provider]
     argv += ["--model", model, "--print", "--mode", "json"]
+    if session_id:
+        argv += ["--session", str(session_id)]
+    return argv
+
+
+def pi_rpc_command(binary: str, native_id: str, session_id: str | None = None) -> list[str]:
+    """The PI argv for a live RPC session (no prompt; commands go over stdin).
+
+    ``--mode rpc`` speaks JSONL on stdin/stdout. ``--session`` resumes an
+    existing session file/id when provided.
+    """
+    provider, model = split_model(native_id)
+    argv = [binary]
+    if provider:
+        argv += ["--provider", provider]
+    argv += ["--model", model, "--mode", "rpc"]
     if session_id:
         argv += ["--session", str(session_id)]
     return argv
@@ -243,6 +257,23 @@ def _content_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
+def _rpc_message_to_entry(message: dict[str, Any], index: int) -> dict[str, Any]:
+    """Normalize an RPC get_messages message into the session-entry shape."""
+    if "message" in message and isinstance(message.get("message"), dict):
+        # Already an entry-like shape.
+        entry = dict(message)
+        if "type" not in entry:
+            entry["type"] = "message"
+        return entry
+    return {
+        "type": "message",
+        "id": str(message.get("id") or f"rpc-{index}"),
+        "parentId": "",
+        "timestamp": message.get("timestamp") or 0,
+        "message": message,
+    }
+
+
 def _assistant_message(
     entry: dict[str, Any], message: dict[str, Any], results: dict[str, tuple[str, bool]]
 ) -> dict[str, Any]:
@@ -302,6 +333,14 @@ def _assistant_message(
     }
 
 
+class _PiRpcRunHandle(RunHandle):
+    """RunHandle for a live RPC process, with the RPC session attached."""
+
+    def __init__(self, rpc: PiRpcSession, log_path: str | None = None) -> None:
+        super().__init__(rpc.proc, log_path)
+        self.rpc = rpc
+
+
 class PiClient:
     """The PI CLI transport, as a :class:`~curator.harness.HarnessClient`."""
 
@@ -318,6 +357,82 @@ class PiClient:
         self.sessions_dir = (
             Path(sessions_dir).expanduser() if sessions_dir is not None else default_sessions_dir(self.agent_dir)
         )
+        self._rpc_lock = threading.Lock()
+        self._rpc_sessions: dict[str, PiRpcSession] = {}  # session_id -> live rpc
+        self._rpc_by_file: dict[str, PiRpcSession] = {}    # session file path -> live rpc
+        self._rpc_unbound: list[PiRpcSession] = []          # started but session id unknown yet
+
+    # ------------------------------------------------------------- live rpc
+    def _register_rpc(self, rpc: PiRpcSession) -> None:
+        with self._rpc_lock:
+            if rpc.session_id:
+                self._rpc_sessions[rpc.session_id] = rpc
+            if rpc.session_file:
+                self._rpc_by_file[str(Path(rpc.session_file))] = rpc
+            if not rpc.session_id and not rpc.session_file and rpc not in self._rpc_unbound:
+                self._rpc_unbound.append(rpc)
+
+    def _bind_rpc(self, rpc: PiRpcSession, *, session_id: str | None = None, session_file: str | None = None) -> None:
+        with self._rpc_lock:
+            if session_id:
+                rpc.session_id = str(session_id)
+                self._rpc_sessions[rpc.session_id] = rpc
+            if session_file:
+                rpc.session_file = str(session_file)
+                self._rpc_by_file[str(Path(session_file))] = rpc
+            if rpc.session_id or rpc.session_file:
+                self._rpc_unbound = [item for item in self._rpc_unbound if item is not rpc]
+
+    def _forget_rpc(self, rpc: PiRpcSession) -> None:
+        with self._rpc_lock:
+            if rpc.session_id:
+                self._rpc_sessions.pop(rpc.session_id, None)
+            if rpc.session_file:
+                self._rpc_by_file.pop(str(Path(rpc.session_file)), None)
+            self._rpc_unbound = [item for item in self._rpc_unbound if item is not rpc]
+
+    def live_rpc_for_session(self, session_id: str) -> PiRpcSession | None:
+        target = str(session_id or "").strip()
+        if not target:
+            return None
+        with self._rpc_lock:
+            rpc = self._rpc_sessions.get(target)
+            if rpc is not None and rpc.is_alive():
+                return rpc
+            # A session file may be known; try to match by file name containing id.
+            for candidate in list(self._rpc_unbound):
+                if candidate.is_alive():
+                    continue
+                self._rpc_unbound = [item for item in self._rpc_unbound if item is not candidate]
+        # Fall back: look up by session file path.
+        path = self.find_session_file(target)
+        if path is not None:
+            with self._rpc_lock:
+                rpc = self._rpc_by_file.get(str(path))
+                if rpc is not None and rpc.is_alive():
+                    return rpc
+        return None
+
+    def any_live_rpc(self) -> list[PiRpcSession]:
+        with self._rpc_lock:
+            items = list(self._rpc_sessions.values()) + list(self._rpc_unbound)
+        seen: set[int] = set()
+        out: list[PiRpcSession] = []
+        for item in items:
+            ident = id(item)
+            if ident in seen:
+                continue
+            seen.add(ident)
+            if item.is_alive():
+                out.append(item)
+        return out
+
+    def close(self) -> None:
+        """Close all live RPC processes (service shutdown)."""
+        for rpc in self.any_live_rpc():
+            with contextlib.suppress(Exception):
+                rpc.close()
+            self._forget_rpc(rpc)
 
     # ------------------------------------------------------------- session io
     def find_session_file(self, session_id: str) -> Path | None:
@@ -412,7 +527,42 @@ class PiClient:
         return None
 
     def recent_messages(self, session_id: str, *, cwd: str, limit: int = 40) -> list[dict[str, Any]]:
-        """The newest assistant messages, converted for loop detection."""
+        """The newest assistant messages, converted for loop detection.
+
+        Prefers live RPC get_messages when a live session exists (so operator
+        chat sees the current in-memory state), falls back to session file.
+        """
+        rpc = self.live_rpc_for_session(session_id)
+        if rpc is not None:
+            try:
+                raw = rpc.get_messages(timeout=15.0)
+                entries = [_rpc_message_to_entry(msg, i) for i, msg in enumerate(raw)]
+                results = _collect_tool_results(entries)
+                messages: list[dict[str, Any]] = []
+                for entry in entries:
+                    if entry.get("type") != "message":
+                        continue
+                    message = _message_of(entry)
+                    role = str(message.get("role") or "")
+                    if role == "assistant":
+                        messages.append(_assistant_message(entry, message, results))
+                    elif role in {"user", "toolResult"}:
+                        # Preserve non-assistant turns for chat history.
+                        text = ""
+                        if role == "toolResult":
+                            text = _tool_result_text(message)
+                        else:
+                            blocks = _content_blocks(message)
+                            text = "".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
+                        parts = [{"type": "text", "text": text}] if text else []
+                        if role == "toolResult":
+                            parts = [{"type": "tool", "tool": str(message.get("toolName") or message.get("tool") or ""), "state": {"status": "error" if message.get("isError") else "completed", "input": {}, "output": text, "time": {"start": 0}}}]
+                        messages.append({"id": str(entry.get("id") or f"rpc-{role}"), "role": role, "parts": parts})
+                if limit and limit > 0:
+                    messages = messages[-limit:]
+                return messages
+            except Exception:
+                pass
         path = self.find_session_file(session_id)
         if path is None:
             return []
@@ -455,15 +605,21 @@ class PiClient:
         return best
 
     def interrupt_session(self, session_id: str, *, cwd: str) -> bool:
-        """True when the session file exists, live or dead.
+        """Interrupt a live RPC session when present, else report file existence.
 
-        A PI session is a file plus the client process that may be writing it.
-        With no live writer the session is already quiesced, and the live case
-        is stopped by the caller through the run handle's process-group
-        terminate. Reporting the file's existence is what makes the pre-flight
-        exclusions work: an old session of this worktree is a stopped session,
-        not a writer.
+        For a live RPC session this sends ``abort`` (and is treated as success if
+        the command is accepted). For a file-only session the file's existence
+        means there is no live writer to stop (the caller terminates the run
+        handle's process group).
         """
+        rpc = self.live_rpc_for_session(session_id)
+        if rpc is not None:
+            try:
+                rpc.abort(timeout=10.0)
+                return True
+            except Exception:
+                # Fall back to file existence; the caller may terminate process.
+                pass
         return self.find_session_file(session_id) is not None
 
     def delete_session(self, session_id: str, *, cwd: str) -> bool:
@@ -496,18 +652,146 @@ class PiClient:
     def run(
         self, model: str, prompt: str, *, cwd: str, log_path: str | None = None, session_id: str | None = None
     ) -> RunHandle:
-        argv = [*pi_command(self.binary, model, session_id=session_id), prompt]
-        with open(log_path, "ab") if log_path else contextlib.nullcontext(subprocess.DEVNULL) as handle:
-            proc = subprocess.Popen(
-                argv,
-                cwd=cwd,
-                stdin=subprocess.DEVNULL,
-                stdout=handle,
-                stderr=subprocess.STDOUT,
-                text=True,
-                start_new_session=True,
-            )
-        return RunHandle(proc, log_path)
+        """Run a prompt as a live PI RPC session.
+
+        Starts ``pi --mode rpc``, sends the initial prompt, and returns a
+        RunHandle. The process stays alive (steerable) while the prompt runs and
+        exits once the agent becomes idle after completion, so the supervisor can
+        wait() on it as before. The live RPC session is registered for notifier
+        delivery.
+        """
+        argv = pi_rpc_command(self.binary, model, session_id=session_id)
+        rpc = start_pi_rpc_process(argv, cwd=cwd, log_path=log_path)
+        # If resuming a known session, bind immediately.
+        if session_id:
+            self._bind_rpc(rpc, session_id=str(session_id))
+            # Also try to bind the session file path.
+            path = self.find_session_file(str(session_id))
+            if path is not None:
+                self._bind_rpc(rpc, session_file=str(path))
+        else:
+            self._register_rpc(rpc)
+
+        def _on_event(_event: dict[str, Any]) -> None:
+            # Opportunistically bind session identity from get_state responses.
+            if rpc.session_id or rpc.session_file:
+                self._bind_rpc(rpc, session_id=rpc.session_id, session_file=rpc.session_file)
+
+        rpc.add_event_listener(_on_event)
+
+        # Discover session identity early (best effort).
+        def _bootstrap() -> None:
+            try:
+                state = rpc.get_state(timeout=15.0)
+                sid = str(state.get("sessionId") or "").strip()
+                sfile = str(state.get("sessionFile") or "").strip()
+                if sid or sfile:
+                    self._bind_rpc(rpc, session_id=sid or None, session_file=sfile or None)
+            except Exception:
+                pass
+            # Send the initial prompt.
+            try:
+                rpc.prompt(prompt, timeout=30.0)
+            except Exception:
+                # If prompt fails, close so supervisor does not hang.
+                with contextlib.suppress(Exception):
+                    rpc.close()
+                return
+            # Watch for completion: when agent becomes idle after prompt, exit.
+            self._watch_run_completion(rpc)
+
+        threading.Thread(target=_bootstrap, name="pi-rpc-bootstrap", daemon=True).start()
+        return _PiRpcRunHandle(rpc, log_path)
+
+    def _watch_run_completion(self, rpc: PiRpcSession) -> None:
+        """Close the RPC process once the prompted work is idle/complete.
+
+        Keeps the process alive while running (so notifier can steer) but makes
+        run() compatible with supervisor wait() by exiting when done.
+        """
+        saw_streaming = False
+        idle_polls = 0
+        deadline = time.time() + 24 * 3600  # safety bound; supervisor has its own limits
+        while time.time() < deadline and rpc.is_alive():
+            try:
+                state = rpc.get_state(timeout=10.0)
+                streaming = bool(state.get("isStreaming"))
+                pending = int(state.get("pendingMessageCount") or 0)
+                sid = str(state.get("sessionId") or "").strip()
+                sfile = str(state.get("sessionFile") or "").strip()
+                if sid or sfile:
+                    self._bind_rpc(rpc, session_id=sid or None, session_file=sfile or None)
+                if streaming:
+                    saw_streaming = True
+                    idle_polls = 0
+                elif pending == 0:
+                    idle_polls += 1
+                else:
+                    idle_polls = 0
+
+                # Completion: was streaming, now idle.
+                if saw_streaming and not streaming and pending == 0:
+                    time.sleep(0.2)  # let final events flush
+                    break
+                # Quick completion: never observed streaming but has been idle
+                # for several polls after prompt was sent.
+                if (not saw_streaming) and (not streaming) and pending == 0 and idle_polls >= 3:
+                    break
+            except Exception:
+                if not rpc.is_alive():
+                    break
+            time.sleep(1.0)
+        with contextlib.suppress(Exception):
+            rpc.close()
+        self._forget_rpc(rpc)
+
+    def send_synthetic_message(
+        self,
+        session_id: str,
+        *,
+        cwd: str,
+        text: str,
+        message_id: str,
+        description: str = "Curator reminder",
+        metadata: dict[str, Any] | None = None,
+        delivery: str = "queue",
+        resume: bool = True,
+    ) -> Any:
+        """Deliver a message to a live PI RPC session.
+
+        Maps curator delivery semantics to PI RPC:
+        - ``steer`` -> RPC ``steer`` (interrupts current turn)
+        - ``queue``/``follow_up`` -> RPC ``follow_up`` (runs after current turn)
+        - when idle, either is delivered as ``follow_up``/``prompt`` safely.
+
+        Returns the RPC response dict. Raises when no live session exists or the
+        RPC command fails.
+        """
+        if not str(session_id or "").strip():
+            raise ValueError("a session id is required to send a synthetic message")
+        rpc = self.live_rpc_for_session(str(session_id))
+        if rpc is None:
+            raise RuntimeError(f"no live PI RPC session for {session_id!r}")
+        state: dict[str, Any] = {}
+        try:
+            state = rpc.get_state(timeout=10.0)
+        except Exception:
+            state = {}
+        streaming = bool(state.get("isStreaming"))
+        mode = str(delivery or "queue")
+        if mode == "follow_up":
+            mode = "queue"
+        # Prefer explicit RPC commands.
+        if mode == "steer":
+            if streaming:
+                return rpc.steer(text, timeout=30.0)
+            # Idle: follow_up queues it; prompt would also work. follow_up is safe.
+            return rpc.follow_up(text, timeout=30.0)
+        # queue/follow_up semantics
+        if streaming:
+            return rpc.follow_up(text, timeout=30.0)
+        # Idle: send as follow_up (queued) so it runs next; RPC will process it.
+        return rpc.follow_up(text, timeout=30.0)
 
     def sessions_in_worktree(self, worktree: str, *, cwd: str | None = None) -> list[dict[str, Any]]:
         sessions = self.list_sessions(cwd=cwd or worktree)

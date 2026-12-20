@@ -44,6 +44,103 @@ printf '{"type":"agent_end","messages":[]}\\n'
 exit 0
 """
 
+# Fake PI RPC: speaks JSONL commands/responses on stdin/stdout, writes a session
+# file, and records argv/commands for assertions.
+FAKE_PI_RPC = r"""#!/usr/bin/env python3
+import json, os, sys, time, threading
+argv_file = os.environ["PI_TEST_ARGV_FILE"]
+sessions = os.environ["PI_TEST_SESSIONS"]
+cmd_log = os.environ.get("PI_TEST_CMD_LOG")
+session_id = os.environ.get("PI_TEST_SESSION_ID", "rpc-session-1")
+cwd = os.getcwd()
+with open(argv_file, "w") as f:
+    for a in sys.argv[1:]:
+        f.write(a + "\n")
+session_dir = os.path.join(sessions, "--fake-group--")
+os.makedirs(session_dir, exist_ok=True)
+session_file = os.path.join(session_dir, f"2026-01-01T00-00-00_{session_id}.jsonl")
+now = "2026-01-01T00:00:00.000Z"
+with open(session_file, "w") as f:
+    f.write(json.dumps({"type":"session","version":3,"id":session_id,"timestamp":now,"cwd":cwd}) + "\n")
+    f.write(json.dumps({"type":"message","id":"e1","parentId":"","timestamp":now,"message":{"role":"user","content":[{"type":"text","text":"hi"}]}}) + "\n")
+    f.write(json.dumps({"type":"message","id":"e2","parentId":"e1","timestamp":now,"message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}) + "\n")
+
+streaming = False
+prompt_seen = False
+lock = threading.Lock()
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+def log_cmd(obj):
+    if not cmd_log:
+        return
+    with open(cmd_log, "a") as f:
+        f.write(json.dumps(obj, separators=(",", ":")) + "\n")
+
+def finish_prompt():
+    global streaming
+    time.sleep(0.1)
+    emit({"type":"agent_start"})
+    time.sleep(0.1)
+    emit({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hello"}})
+    time.sleep(0.1)
+    emit({"type":"agent_end","messages":[]})
+    with lock:
+        streaming = False
+
+for line in sys.stdin:
+    line=line.strip()
+    if not line:
+        continue
+    try:
+        cmd = json.loads(line)
+    except Exception:
+        continue
+    log_cmd(cmd)
+    typ = cmd.get("type")
+    cid = cmd.get("id")
+    if typ == "get_state":
+        with lock:
+            st = streaming
+        emit({"type":"response","id":cid,"command":"get_state","success":True,"data":{"model":None,"thinkingLevel":"off","isStreaming":st,"isCompacting":False,"steeringMode":"all","followUpMode":"all","sessionFile":session_file,"sessionId":session_id,"autoCompactionEnabled":True,"messageCount":2,"pendingMessageCount":0}})
+    elif typ == "prompt":
+        with lock:
+            streaming = True
+            prompt_seen = True
+        emit({"type":"response","id":cid,"command":"prompt","success":True})
+        threading.Thread(target=finish_prompt, daemon=True).start()
+    elif typ == "steer":
+        emit({"type":"response","id":cid,"command":"steer","success":True})
+    elif typ == "follow_up":
+        emit({"type":"response","id":cid,"command":"follow_up","success":True})
+    elif typ == "abort":
+        with lock:
+            streaming = False
+        emit({"type":"response","id":cid,"command":"abort","success":True})
+    elif typ == "get_messages":
+        msgs = [
+            {"role":"user","content":[{"type":"text","text":"hi"}],"timestamp":1},
+            {"role":"assistant","content":[{"type":"text","text":"hello"}],"provider":"openrouter","model":"test","api":"openai","usage":{"input":1,"output":1,"totalTokens":2},"stopReason":"stop","timestamp":2},
+        ]
+        emit({"type":"response","id":cid,"command":"get_messages","success":True,"data":{"messages":msgs}})
+    elif typ == "set_model":
+        emit({"type":"response","id":cid,"command":"set_model","success":True,"data":{"provider":cmd.get("provider"),"id":cmd.get("modelId")}})
+    elif typ == "set_thinking_level":
+        emit({"type":"response","id":cid,"command":"set_thinking_level","success":True})
+    elif typ == "set_steering_mode":
+        emit({"type":"response","id":cid,"command":"set_steering_mode","success":True})
+    elif typ == "set_follow_up_mode":
+        emit({"type":"response","id":cid,"command":"set_follow_up_mode","success":True})
+    elif typ == "switch_session":
+        emit({"type":"response","id":cid,"command":"switch_session","success":True,"data":{"cancelled":False}})
+    elif typ == "new_session":
+        emit({"type":"response","id":cid,"command":"new_session","success":True,"data":{"cancelled":False}})
+    else:
+        emit({"type":"response","id":cid,"command":typ,"success":False,"error":f"unsupported:{typ}"})
+"""
+
 
 def fake_pi(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sessions_dir: Path) -> tuple[Path, Path]:
     """Install a fake ``pi`` binary; returns (binary path, argv capture path)."""
@@ -54,6 +151,20 @@ def fake_pi(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sessions_dir: Path)
     monkeypatch.setenv("PI_TEST_ARGV_FILE", str(argv_file))
     monkeypatch.setenv("PI_TEST_SESSIONS", str(sessions_dir))
     return binary, argv_file
+
+
+def fake_pi_rpc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sessions_dir: Path, *, session_id: str = "rpc-session-1") -> tuple[Path, Path, Path]:
+    """Install a fake ``pi`` RPC binary; returns (binary, argv capture, command log)."""
+    binary = tmp_path / "fake-pi-rpc"
+    binary.write_text(FAKE_PI_RPC, encoding="utf-8")
+    binary.chmod(binary.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    argv_file = tmp_path / "pi-rpc-argv.txt"
+    cmd_log = tmp_path / "pi-rpc-cmds.jsonl"
+    monkeypatch.setenv("PI_TEST_ARGV_FILE", str(argv_file))
+    monkeypatch.setenv("PI_TEST_SESSIONS", str(sessions_dir))
+    monkeypatch.setenv("PI_TEST_CMD_LOG", str(cmd_log))
+    monkeypatch.setenv("PI_TEST_SESSION_ID", session_id)
+    return binary, argv_file, cmd_log
 
 
 def write_session(
@@ -180,7 +291,7 @@ def test_run_streams_events_to_the_log_and_creates_a_session(tmp_path: Path, mon
     worktree = tmp_path / "wt"
     worktree.mkdir()
     sessions_dir = tmp_path / "sessions"
-    binary, argv_file = fake_pi(tmp_path, monkeypatch, sessions_dir)
+    binary, argv_file, cmd_log = fake_pi_rpc(tmp_path, monkeypatch, sessions_dir, session_id="rpc-session-1")
     client = PiClient(binary=str(binary), agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
     log_path = tmp_path / "attempt.log"
     handle = client.run("openrouter/test-model", "do the thing", cwd=str(worktree), log_path=str(log_path))
@@ -188,13 +299,19 @@ def test_run_streams_events_to_the_log_and_creates_a_session(tmp_path: Path, mon
     log = log_path.read_text(encoding="utf-8")
     assert "agent_start" in log and "agent_end" in log
     argv = argv_file.read_text(encoding="utf-8").splitlines()
-    assert argv[-1] == "do the thing"
-    assert "--session" not in argv
+    # RPC mode: no --print, prompt is sent over stdin (not argv).
+    assert argv[:2] == ["--provider", "openrouter"]
+    assert "--model" in argv and "test-model" in argv
+    assert "--mode" in argv and "rpc" in argv
+    assert "--print" not in argv
+    assert "do the thing" not in argv
+    cmds = [json.loads(line) for line in cmd_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any(c.get("type") == "prompt" and c.get("message") == "do the thing" for c in cmds)
     # The session the fake PI wrote is discoverable through the client.
     sessions = client.list_sessions(cwd=str(worktree))
     assert len(sessions) == 1
     raw = sessions[0]
-    assert raw["id"] == "fake-session-1"
+    assert raw["id"] == "rpc-session-1"
     assert canonical(worktree) and raw["location"]["directory"]
     assert client.sessions_in_worktree(str(worktree)) == sessions
     # The watchdog's session helpers read the synthesized raw shape.
@@ -206,20 +323,23 @@ def test_run_streams_events_to_the_log_and_creates_a_session(tmp_path: Path, mon
 
 def test_run_resume_passes_the_session_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     sessions_dir = tmp_path / "sessions"
-    binary, argv_file = fake_pi(tmp_path, monkeypatch, sessions_dir)
+    binary, argv_file, _cmd_log = fake_pi_rpc(tmp_path, monkeypatch, sessions_dir, session_id="old-session")
     client = PiClient(binary=str(binary), agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
     handle = client.run(
         "openrouter/test-model", "continue", cwd=str(tmp_path), session_id="old-session"
     )
     handle.wait(timeout=20.0)
     argv = argv_file.read_text(encoding="utf-8").splitlines()
-    # The prompt stays the trailing positional; --session precedes it.
-    assert argv[-3:] == ["--session", "old-session", "continue"]
+    # RPC mode keeps --session; prompt is not a positional arg.
+    assert "--session" in argv
+    assert argv[argv.index("--session") + 1] == "old-session"
+    assert "continue" not in argv
+    assert "--mode" in argv and "rpc" in argv
 
 
 def test_run_without_log_path_still_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     sessions_dir = tmp_path / "sessions"
-    binary, _argv_file = fake_pi(tmp_path, monkeypatch, sessions_dir)
+    binary, _argv_file, _cmd_log = fake_pi_rpc(tmp_path, monkeypatch, sessions_dir)
     client = PiClient(binary=str(binary), agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
     handle = client.run("plain-model", "hello", cwd=str(tmp_path), log_path=None)
     assert handle.wait(timeout=20.0) == 0

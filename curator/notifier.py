@@ -153,6 +153,12 @@ def digest_line(event_type: str, payload: Mapping[str, Any]) -> str:
     return f"- {event_type}: {detail}" if detail else f"- {event_type}"
 
 
+def _is_no_live_pi_session(exc: BaseException) -> bool:
+    """True when delivery failed only because no live PI RPC session exists."""
+    msg = str(exc or "").lower()
+    return "no live pi rpc session" in msg or "no live pi session" in msg
+
+
 @dataclass
 class NotifierConfig:
     """Notifier tuning; the service reads these from the environment."""
@@ -255,16 +261,33 @@ class Notifier:
 
     def _deliver_reminder(self, row: dict[str, Any], now_epoch: float, now_iso: str) -> str:
         harness_name = str(row["harness"])
-        if harness_name == "pi":
-            # PI has no live injection: park the row, never spawn, never fail.
-            self.store.mark_reminder_queued(str(row["id"]), now_iso)
-            return "queued"
         harness = self.harnesses.get(harness_name)
         if harness is None:
+            if harness_name == "pi":
+                self.store.mark_reminder_queued(str(row["id"]), now_iso)
+                return "queued"
             raise RuntimeError(f"no harness client registered for {harness_name!r}")
         send = getattr(harness, "send_synthetic_message", None)
         if not callable(send):
+            if harness_name == "pi":
+                self.store.mark_reminder_queued(str(row["id"]), now_iso)
+                return "queued"
             raise RuntimeError(f"harness {harness_name!r} cannot deliver messages")
+
+        # PI: queue when there is no live RPC session/transport. Do this before
+        # resolving cwd so a parked reminder does not fail on missing cwd.
+        if harness_name == "pi":
+            live_for = getattr(harness, "live_rpc_for_session", None)
+            has_live = False
+            if callable(live_for):
+                try:
+                    has_live = live_for(str(row.get("session_id") or "")) is not None
+                except Exception:
+                    has_live = False
+            if not has_live:
+                self.store.mark_reminder_queued(str(row["id"]), now_iso)
+                return "queued"
+
         cwd = self._resolve_cwd(row)
         due_epoch = iso_to_epoch(row["due_at"])
         if row.get("repeat_s") and due_epoch is not None:
@@ -283,16 +306,23 @@ class Notifier:
                 "subscription_id": row.get("subscription_id"),
             }
         )
-        send(
-            str(row["session_id"]),
-            cwd=cwd,
-            text=str(row["text"]),
-            message_id=message_id,
-            description=str(row.get("description") or "Curator reminder"),
-            metadata=metadata,
-            delivery=str(row.get("delivery") or "queue"),
-            resume=bool(row.get("resume", 1)),
-        )
+        try:
+            send(
+                str(row["session_id"]),
+                cwd=cwd,
+                text=str(row["text"]),
+                message_id=message_id,
+                description=str(row.get("description") or "Curator reminder"),
+                metadata=metadata,
+                delivery=str(row.get("delivery") or "queue"),
+                resume=bool(row.get("resume", 1)),
+            )
+        except Exception as exc:
+            if harness_name == "pi" and _is_no_live_pi_session(exc):
+                # No live RPC transport for this PI session: park for later.
+                self.store.mark_reminder_queued(str(row["id"]), now_iso)
+                return "queued"
+            raise
         self.store.mark_reminder_delivered(str(row["id"]), now_iso, now_epoch=now_epoch)
         return "delivered"
 

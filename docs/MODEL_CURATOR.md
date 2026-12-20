@@ -845,16 +845,54 @@ The delivery `cwd` comes from the reminder, else the targeted job's worktree;
 with neither, the delivery fails cleanly with a clear error instead of
 guessing a directory.
 
-### 16.3 PI phase-1 behavior: queued, never injected
+### 16.3 PI live RPC transport and fallback
 
-PI 0.83.0 has no HTTP API and `PiClient` is one-shot, so a due PI reminder is
-parked with `status='queued'` and listed for the next PI session or resume to
-consume (`list_queued_pi_reminders`, and `GET /api/reminders?harness=pi&status=queued`).
-The curator never spawns a second `pi` process against a possibly-active
-session and never appends to PI session JSONL files; a queued reminder is
-never marked failed for that reason. Live PI `steer`/`follow_up` needs a
-future RPC transport (`pi --mode rpc`, `streamingBehavior: steer|followUp`);
-that is a documented follow-up, isolated behind the same adapter boundary.
+PI 0.83.0 supports a live RPC mode (`pi --mode rpc`) that speaks JSONL commands
+on stdin and JSONL responses/events on stdout (see the installed PI package
+docs `docs/rpc.md` and `dist/modes/rpc/rpc-types.*`). Curator uses this as the
+first-class live transport for PI sessions.
+
+`PiClient` starts live sessions with `pi --mode rpc --provider <provider> --model <model>`
+(`--session <id>` when resuming). The initial prompt is sent as an RPC `prompt`
+command; while the run is active the process stays alive and is registered so
+the notifier can deliver live reminders. When the prompted work becomes idle,
+the run closes cleanly so supervisor job execution remains process/wait based.
+
+Notifier delivery for PI:
+
+* If a live PI RPC session exists for the target session id, Curator delivers
+  over RPC and marks the reminder delivered only after the RPC command
+  succeeds.
+* `delivery="steer"` maps to RPC `steer` (interrupts the current turn when
+  streaming; when idle it is delivered as a follow-up so it still runs).
+* `delivery="queue"` / `follow_up` maps to RPC `follow_up`
+  (`streamingBehavior` follow-up semantics) so the message runs after the
+  current turn.
+* If no live PI RPC session/transport exists, the reminder is parked with
+  `status='queued'` (never spawned as a second uncontrolled process, never
+  appended to session JSONL) for later consumption/attach.
+* Malformed JSONL lines, RPC errors, timeouts, and process exits fail the live
+  delivery attempt cleanly (with backoff/retry by the normal reminder path)
+  instead of corrupting session state. stderr is captured as bounded redacted
+  diagnostics.
+
+Chat/history for PI sessions:
+
+* Session listing still reads PI session files on disk.
+* Recent message reads prefer live RPC `get_messages` when a live session is
+  registered, and fall back to the session file otherwise.
+* `/api/chat/*` uses the same reminder delivery path, so operator chat reaches a
+  live PI session automatically and falls back to queued delivery when no live
+  transport exists.
+
+Configuration/limits:
+
+* `PI_BIN` (or `CURATOR_PI_BIN` env override in the environment) selects the PI
+  binary; provider/model come from the existing route/native-id selection.
+* Existing `CURATOR_PI_HOME` / PI session-dir env vars still control session
+  file discovery.
+* No secrets are logged; command payload text is not written to logs, and stderr
+  diagnostics are redacted/bounded.
 
 ### 16.4 Event types and subscription behavior
 
@@ -1091,9 +1129,10 @@ their subscription, not through this endpoint.
   seconds (in-process sliding window; a restart clears it, which only relaxes
   the bound briefly). A rejected send is 429 with a retry hint and is never
   persisted.
-* **PI sessions** appear in the list with `can_chat: false` when no PI client
-  is registered. A message to a PI session is accepted and parked by the
-  notifier as `queued` (section 16.3); PI has no live injection yet.
+* **PI sessions** are listed from session files. When a live PI RPC session is
+  registered, chat/reminder delivery is injected over RPC (steer/follow_up).
+  When no live PI RPC transport exists for the target session, the message is
+  accepted and parked by the notifier as `queued` (section 16.3).
 
 ### 17.4 Tests
 
