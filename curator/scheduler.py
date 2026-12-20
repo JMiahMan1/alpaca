@@ -461,16 +461,23 @@ class JobDispatcher:
         """Who holds a slot of this group right now.
 
         Durable lease holders (owner_id is the job id, set by the router when
-        an attempt starts) unioned with entries this dispatcher is actively
-        running for the same group, so a job that started but has not acquired
-        its first attempt lease yet still counts against the cap. An active
-        entry counts against every group it is eligible for: it may yet take
-        a slot in any of them.
+        an attempt starts) always count against their actual leased group. An
+        active entry that has not acquired a provider lease yet reserves only
+        its first preferred group until the router picks a real route; it does
+        not count against every eligible fallback group, otherwise one running
+        job would make every provider look full and strand queued work.
         """
         assert self._leases is not None
         holders = set(self._leases.holders(group))
         for active in self._active.values():
-            if active.job_id and (active.group == group or group in active.groups):
+            if not active.job_id:
+                continue
+            groups = active.groups or ((active.group,) if active.group else ())
+            if not groups:
+                continue
+            if any(active.job_id in self._leases.holders(name) for name in groups):
+                continue
+            if groups[0] == group:
                 holders.add(active.job_id)
         return holders
 

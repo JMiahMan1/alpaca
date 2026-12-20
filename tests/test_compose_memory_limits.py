@@ -135,7 +135,7 @@ def test_curator_cap_has_headroom_for_parallel_jobs_without_container_swap(servi
         "memswap_limit must equal mem_limit so a runaway job is OOM-killed inside the cgroup "
         "rather than driving the host into swap"
     )
-    assert service["environment"]["CURATOR_MAX_ACTIVE_JOBS"] == "${CURATOR_MAX_ACTIVE_JOBS:-2}"
+    assert service["environment"]["CURATOR_MAX_ACTIVE_JOBS"] == "${CURATOR_MAX_ACTIVE_JOBS:-0}"
 
 
 def test_the_compose_comment_does_not_assert_a_compose_behaviour_it_has_not_proven(compose):

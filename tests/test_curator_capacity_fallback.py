@@ -448,3 +448,33 @@ def test_recheck_refresh_is_cooldown_throttled(store, tmp_path, monkeypatch):
     assert events[0]["payload"]["refresh_throttled"] is False
     assert events[1]["payload"]["catalog_refreshed"] is False
     assert events[1]["payload"]["refresh_throttled"] is True
+
+
+def test_active_jobs_reserve_only_preferred_group_so_fallback_capacity_stays_free(store):
+    """Active jobs must not reserve every eligible provider group at once."""
+    leases = LeaseManager(store)
+    leases.set_capacity("account:provA", 2)
+    leases.set_capacity("account:provB", 2)
+    release = threading.Event()
+    third_started = threading.Event()
+    dispatcher = JobDispatcher(leases=leases, rescan_s=0)
+    try:
+        for job_id in ("job-a", "job-b"):
+            dispatcher.submit(
+                lambda: release.wait(5),
+                job_id=job_id,
+                group="account:provA",
+                groups=["account:provA", "account:provB"],
+            )
+        assert wait_for(lambda: dispatcher.active_count() == 2)
+        entry = dispatcher.submit(
+            lambda: third_started.set(),
+            job_id="job-c",
+            group="account:provA",
+            groups=["account:provA", "account:provB"],
+        )
+        assert entry is not None
+        assert third_started.wait(5), "free fallback group must not be reserved by active jobs"
+    finally:
+        release.set()
+        dispatcher.shutdown()

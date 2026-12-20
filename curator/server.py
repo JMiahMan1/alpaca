@@ -663,11 +663,12 @@ def _dispatch_rescan_s() -> float:
 
 
 def _max_active_jobs() -> int:
-    """Global active-job cap; 0 (the default) leaves capacity gates in charge.
+    """Optional global active-job cap; 0 (the compose default) leaves capacity gates in charge.
 
-    Parallel agentic jobs are memory-heavy (OpenCode plus test toolchains), so
-    compose sets ``CURATOR_MAX_ACTIVE_JOBS=2`` to bound the container's peak
-    even when several provider groups have free lease slots.
+    Provider-account and local-GPU leases bound concurrency by resource, so
+    remote-model work can spread across available providers instead of waiting
+    behind an unrelated job-count cap. Operators can still set a positive
+    ``CURATOR_MAX_ACTIVE_JOBS`` as an explicit safety backstop.
     """
     raw = os.environ.get("CURATOR_MAX_ACTIVE_JOBS", "").strip()
     if not raw:

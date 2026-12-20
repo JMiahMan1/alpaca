@@ -598,9 +598,10 @@ services:
       # Every 6 hours: rediscover models and tool-probe the free ones not yet
       # tried, so new and stealth models are found and used without a person.
       CURATOR_SWEEP_S: "${CURATOR_SWEEP_S:-21600}"
-      # Global cap on concurrently running jobs inside the container. Provider
-      # group caps still apply; this bounds total memory from parallel jobs.
-      CURATOR_MAX_ACTIVE_JOBS: "${CURATOR_MAX_ACTIVE_JOBS:-2}"
+      # Optional global cap on concurrently running jobs inside the container.
+      # Provider account-group/local-GPU leases bound concurrency by default
+      # (0 = no global job cap); set a positive value only if needed.
+      CURATOR_MAX_ACTIVE_JOBS: "${CURATOR_MAX_ACTIVE_JOBS:-0}"
       # OpenCode providers that are the household's own servers: never a route.
       CURATOR_OPENCODE_SKIP_PROVIDERS: "${CURATOR_OPENCODE_SKIP_PROVIDERS:-jarvis-server}"
       # OpenCode providers explicitly allowed despite a loopback/private/LAN
