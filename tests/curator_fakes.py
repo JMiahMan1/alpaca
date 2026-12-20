@@ -52,6 +52,12 @@ class FakeHarness:
         self.api_posts: list[dict[str, Any]] = []
         self.synthetic: list[dict[str, Any]] = []
         self.next_message_id = 0
+        # Chat history surface (curator/chat.py): a per-session message list,
+        # the calls made against it, and a flag that simulates an unreachable
+        # harness.
+        self.chat_history: dict[str, list[dict[str, Any]]] = {}
+        self.recent_message_calls: list[dict[str, Any]] = []
+        self.fail_recent_messages = False
 
     # ------------------------------------------------------------------ setup
     def add_session(self, session_id: str, directory: str | None = None, updated_epoch: float | None = None) -> None:
@@ -161,6 +167,16 @@ class FakeHarness:
 
     def last_message(self, session_id: str, *, cwd: str) -> dict[str, Any] | None:
         return self.messages.get(session_id)
+
+    def recent_messages(self, session_id: str, *, cwd: str, limit: int = 40) -> list[dict[str, Any]]:
+        """Scripted chat history: the newest ``limit`` stored messages."""
+        self.recent_message_calls.append({"session_id": session_id, "cwd": cwd, "limit": limit})
+        if self.fail_recent_messages:
+            raise RuntimeError("opencode server is not reachable")
+        history = list(self.chat_history.get(session_id, []))
+        if limit and limit > 0:
+            history = history[-limit:]
+        return history
 
     def interrupt_session(self, session_id: str, *, cwd: str) -> bool:
         self.interrupted.append(session_id)

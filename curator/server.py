@@ -39,6 +39,10 @@ Endpoints::
     GET  /api/subscriptions/{id}      one subscription
     PATCH /api/subscriptions/{id}     pause or resume a subscription
     DELETE /api/subscriptions/{id}    cancel a subscription
+    GET  /api/chat/sessions                    chat-capable sessions (jobs + subscriptions)
+    GET  /api/chat/sessions/{session_id}/messages  redacted turn history (?limit=&harness=)
+    POST /api/chat/sessions/{session_id}/messages  send a chat message (durable reminder)
+    GET  /api/chat/sessions/{session_id}/events    job events for a bound session
 
 Curating never spends money and never launches a harness: it only ranks.
 
@@ -88,6 +92,18 @@ from .api import (
     make_harness_launcher,
 )
 from .catalog import LOCAL_OPENCODE_PROVIDER, LOCAL_PRIVACY_CLASS, _strip_local_prefix
+from .chat import (
+    CHAT_MAX_DESCRIPTION_CHARS,
+    CHAT_MAX_IDEMPOTENCY_KEY_CHARS,
+    CHAT_MAX_MESSAGE_CHARS,
+    CHAT_MESSAGES_LIMIT_DEFAULT,
+    CHAT_MESSAGES_LIMIT_MAX,
+    ChatError,
+    ChatRateLimiter,
+    list_chat_sessions,
+    resolve_chat_target,
+    sanitize_messages,
+)
 from .harness import OpenCodeClient
 from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
@@ -1575,6 +1591,205 @@ def create_app(
         if row is None:
             raise HTTPException(status_code=404, detail="no such subscription")
         return row
+
+    # ---------------------------------------------------------- session chat
+    # The Curator page talks to job and operator sessions through the curator
+    # (docs/MODEL_CURATOR.md section 17): list the chat-capable sessions the
+    # curator already knows, read their redacted history through the harness,
+    # and send messages as durable reminders the notifier thread delivers.
+    # The browser never holds CURATOR_TOKEN and never reaches OpenCode itself.
+    chat_rate_limiter = ChatRateLimiter()
+    app.state.chat_rate_limiter = chat_rate_limiter
+
+    def resolve_chat_or_404(session_id: str, harness: str | None) -> Any:
+        """Resolve a path session id, mapping chat refusals to HTTP errors."""
+        try:
+            return resolve_chat_target(curator.store, session_id, harness=harness)
+        except ChatError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    @app.get("/api/chat/sessions", dependencies=auth)
+    def chat_sessions() -> dict[str, Any]:
+        """Chat-capable sessions: job sessions plus active subscriptions."""
+        rows = list_chat_sessions(curator.store, registered=curator.harnesses)
+        return {"count": len(rows), "sessions": rows}
+
+    @app.get("/api/chat/sessions/{session_id}/messages", dependencies=auth)
+    def chat_session_messages(
+        session_id: str,
+        limit: int = CHAT_MESSAGES_LIMIT_DEFAULT,
+        harness: str | None = None,
+    ) -> dict[str, Any]:
+        """Recent turn history for one known session, redacted and bounded.
+
+        Read through the harness client (OpenCode message API, or the PI
+        session files). Reasoning parts and tool inputs/outputs never leave:
+        tool parts are reduced to name and status, text is redacted with the
+        API layer's secret patterns and truncated.
+        """
+        target = resolve_chat_or_404(session_id, harness)
+        client = curator.harness_for(target.harness)
+        if client is None:
+            raise HTTPException(
+                status_code=503, detail=f"no harness client registered for {target.harness!r}"
+            )
+        read = getattr(client, "recent_messages", None)
+        if not callable(read):
+            raise HTTPException(
+                status_code=501, detail=f"harness {target.harness!r} cannot read session messages"
+            )
+        clamped = max(1, min(CHAT_MESSAGES_LIMIT_MAX, limit))
+        try:
+            rows = read(target.session_id, cwd=target.cwd, limit=clamped)
+        except Exception as exc:
+            # A harness the operator can still reach usually degrades to an
+            # empty list inside the client; this is the hard-failure path.
+            log.warning("chat history read for %s failed: %s", target.session_id, str(exc)[:200])
+            raise HTTPException(
+                status_code=502, detail="harness is not reachable; try again shortly"
+            ) from exc
+        messages = sanitize_messages(rows if isinstance(rows, list) else [])
+        return {
+            "session_id": target.session_id,
+            "harness": target.harness,
+            "job_id": target.job_id,
+            "count": len(messages),
+            "messages": messages,
+        }
+
+    # Fields a chat message may set. ``harness`` disambiguates a session id
+    # that matches several harnesses; it is a selector, not a reminder field.
+    CHAT_MESSAGE_FIELDS = {
+        "text", "delivery", "resume", "description", "idempotency_key",
+        "created_by", "requested_by", "harness",
+    }
+
+    @app.post("/api/chat/sessions/{session_id}/messages", dependencies=auth, status_code=201)
+    async def chat_send_message(session_id: str, request: Request) -> JSONResponse:
+        """Send one chat message to a known session through the reminder thread.
+
+        The message is a durable reminder due now (source ``api``, metadata
+        channel ``chat``): the notifier delivers it with the session's own
+        delivery semantics, retries it on failure, and parks PI messages as
+        queued until PI grows a live injection. An ``idempotency_key`` makes a
+        retried POST return the existing reminder instead of duplicating it.
+        """
+        body = await optional_json_body(request)
+        unknown = sorted(set(body) - CHAT_MESSAGE_FIELDS)
+        if unknown:
+            raise HTTPException(
+                status_code=422, detail=f"unknown chat message fields: {', '.join(unknown)}"
+            )
+        harness_hint = _str_field(body, "harness") or None
+        if harness_hint is not None and harness_hint not in REMINDER_HARNESSES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"harness must be one of: {', '.join(REMINDER_HARNESSES)}",
+            )
+        target = resolve_chat_or_404(session_id, harness_hint)
+        text = _str_field(body, "text", required=True)
+        if len(text) > CHAT_MAX_MESSAGE_CHARS:
+            raise HTTPException(
+                status_code=422, detail=f"text is bounded to {CHAT_MAX_MESSAGE_CHARS} characters"
+            )
+        delivery = _str_field(body, "delivery", default="queue") or "queue"
+        if delivery not in REMINDER_DELIVERIES:
+            raise HTTPException(
+                status_code=422, detail=f"delivery must be one of: {', '.join(REMINDER_DELIVERIES)}"
+            )
+        resume = _bool_field(body, "resume", True)
+        description = (
+            _str_field(body, "description", default="Curator chat message")
+            or "Curator chat message"
+        )
+        if len(description) > CHAT_MAX_DESCRIPTION_CHARS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"description is bounded to {CHAT_MAX_DESCRIPTION_CHARS} characters",
+            )
+        idempotency_key = _str_field(body, "idempotency_key") or None
+        if idempotency_key is not None and len(idempotency_key) > CHAT_MAX_IDEMPOTENCY_KEY_CHARS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"idempotency_key is bounded to {CHAT_MAX_IDEMPOTENCY_KEY_CHARS} characters",
+            )
+        created_by = _str_field(body, "created_by") or _str_field(body, "requested_by") or "chat"
+        rate_key = f"{target.harness}:{target.session_id}"
+        if not chat_rate_limiter.allow(rate_key):
+            retry_after = chat_rate_limiter.retry_after_s(rate_key)
+            raise HTTPException(
+                status_code=429,
+                detail=f"chat rate limit reached for this session; retry in about {retry_after:.0f}s",
+            )
+        row, created = curator.store.create_reminder(
+            harness=target.harness,
+            session_id=target.session_id,
+            text=text,
+            due_at=utc_now_iso(),
+            cwd=target.cwd,
+            job_id=target.job_id,
+            description=description,
+            metadata={"channel": "chat", "origin": "http"},
+            delivery=delivery,
+            resume=resume,
+            idempotency_key=idempotency_key,
+            source="api",
+            created_by=created_by[:64],
+        )
+        return JSONResponse(
+            status_code=201 if created else 200,
+            content={
+                "reminder": row,
+                "session": {
+                    "harness": target.harness,
+                    "session_id": target.session_id,
+                    "cwd": target.cwd,
+                    "job_id": target.job_id,
+                },
+                "delivery": {
+                    "mode": delivery,
+                    "via": "reminder thread",
+                    "note": "the notifier delivers due reminders on its next tick",
+                },
+            },
+        )
+
+    @app.get("/api/chat/sessions/{session_id}/events", dependencies=auth)
+    def chat_session_events(
+        session_id: str,
+        after: int = 0,
+        limit: int | None = None,
+        harness: str | None = None,
+    ) -> dict[str, Any]:
+        """Job events for a chat session bound to a job (heartbeat-free).
+
+        A session without a job (a pure operator session) answers with an
+        empty window and a note: it receives job-event notifications through
+        its subscription, not through this endpoint.
+        """
+        target = resolve_chat_or_404(session_id, harness)
+        if not target.job_id:
+            return {
+                "session_id": target.session_id,
+                "harness": target.harness,
+                "job_id": None,
+                "count": 0,
+                "events": [],
+                "next_after": max(0, after),
+                "total_events": 0,
+                "omitted_heartbeats": 0,
+                "note": "this session is not bound to a job",
+            }
+        clamped = None if limit is None else max(1, min(500, limit))
+        window = curator.store.event_window(
+            target.job_id, max(0, after), limit=clamped, hide_heartbeats=True
+        )
+        return {
+            "session_id": target.session_id,
+            "harness": target.harness,
+            "job_id": target.job_id,
+            **window,
+        }
 
     @app.exception_handler(KeyError)
     async def missing(_request: Request, exc: KeyError) -> JSONResponse:

@@ -997,4 +997,117 @@ digests not duplicating lines after a cursor rewind.
 idempotent duplicate POSTs, OpenCode and PI acceptance through the injected
 hooks, and the untouched existing endpoints.
 
+## 17. Curator page session chat (backend)
+
+The Curator page can chat with the sessions the curator already manages. This
+slice is backend-only: four authenticated routes under `/api/chat` in
+`curator/server.py`, backed by `curator/chat.py`. The page never holds
+`CURATOR_TOKEN`, never talks to OpenCode or PI itself, and never supplies a
+working directory: it lists, reads, and sends through the curator, which
+resolves everything from its own state and reuses the section 16 reminder
+thread for delivery (no parallel notification stack).
+
+### 17.1 What counts as a chat session
+
+A session is chat-capable when it exists in curator state, from either source:
+
+* **Job sessions**: rows in `sessions` joined to their `attempts` and `jobs`
+  (interrupt-only rows with no attempt are excluded), not deleted.
+* **Operator subscriptions**: rows in `job_subscriptions` with `status='active'`.
+
+`GET /api/chat/sessions` merges both sources into one entry per
+`(harness, session_id)` with `sources: ["job"]`, `["subscription"]`, or both,
+plus the job id/state/kind, the subscription label, the recorded working
+directory, and `can_chat` (whether a harness client is registered for that
+harness in this service).
+
+### 17.2 HTTP API
+
+Every route is bearer-protected like the rest of the service
+(`CURATOR_TOKEN`); none is unauthenticated.
+
+```bash
+# Chat-capable sessions (jobs + active subscriptions)
+curl -s http://127.0.0.1:11436/api/chat/sessions \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+
+# Redacted recent history for one session (limit 1..200, default 40)
+curl -s "http://127.0.0.1:11436/api/chat/sessions/ses_main/messages?limit=20" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+
+# Send a chat message (201; 200 when the idempotency_key already exists)
+curl -s -X POST http://127.0.0.1:11436/api/chat/sessions/ses_main/messages \
+  -H "Authorization: Bearer $CURATOR_TOKEN" -H "Content-Type: application/json" \
+  -d '{"text": "what is the status?", "delivery": "queue",
+       "idempotency_key": "chat-1"}'
+
+# Job events for a session bound to a job (heartbeat-free, after-cursor paging)
+curl -s "http://127.0.0.1:11436/api/chat/sessions/ses_main/events?after=0&limit=50" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+```
+
+`POST` body fields (anything else is 422): `text` (required, 1..4000
+characters), `delivery` (`steer`, `queue`, or `follow_up`; default `queue`),
+`resume` (boolean, default true), `description` (default "Curator chat
+message", bounded to 200 characters), `idempotency_key` (bounded to 200
+characters), `created_by`/`requested_by` (default `chat`), and `harness`
+(only to disambiguate a session id that matches several harnesses; it is a
+selector, never a reminder field).
+
+Sending creates a durable reminder due now (`source=api`,
+`metadata={"channel": "chat", "origin": "http"}`) and returns the reminder
+row, the resolved session (`harness`, `session_id`, `cwd`, `job_id`), and the
+delivery mode. The existing notifier thread delivers it on its next tick
+through the section 16 primitives, with the same retry, backoff, attempt
+budget, and idempotent delivery semantics. A `GET` of the same
+`idempotency_key` returns the existing reminder instead of duplicating it.
+
+`GET .../events` reuses `store.event_window` on the session's bound job with
+`hide_heartbeats=true` and the same `after`/`limit` paging as the job events
+route. A session without a job (a pure operator session) answers with an
+empty window and a `note`; such sessions receive job notifications through
+their subscription, not through this endpoint.
+
+### 17.3 Scoping, redaction, and limits
+
+* **Only known sessions resolve.** The path `session_id` must match curator
+  state (17.1). A malformed id (anything outside `[A-Za-z0-9_.:-]`, longer
+  than 128 characters, or not starting alphanumeric) is 422; an unknown id is
+  404; an id matching several harnesses or several working directories is 409
+  unless `harness=` names one. No route accepts a command, a cwd, or a target
+  path from the caller: the delivery directory is the recorded session
+  directory, else the subscription cwd, else the job worktree.
+* **History is sanitized before it leaves.** Text parts are redacted with the
+  API layer's secret patterns (`curator/api.py` bearer/key rules) and
+  truncated to 4000 characters; tool parts are reduced to tool name and
+  status (inputs and outputs never leave); reasoning and other part types are
+  dropped. History is read through the harness client (`recent_messages`),
+  never by touching session files.
+* **Graceful unavailability.** A harness that cannot be reached answers 502
+  on history reads (the client's own empty-list degradation still applies);
+  an unregistered harness answers 503. Sending never fails on harness
+  availability: the reminder is durable and the notifier retries it.
+* **Rate limiting.** Sends are capped per session at 10 messages per 60
+  seconds (in-process sliding window; a restart clears it, which only relaxes
+  the bound briefly). A rejected send is 429 with a retry hint and is never
+  persisted.
+* **PI sessions** appear in the list with `can_chat: false` when no PI client
+  is registered. A message to a PI session is accepted and parked by the
+  notifier as `queued` (section 16.3); PI has no live injection yet.
+
+### 17.4 Tests
+
+`tests/test_curator_chat_api.py` covers the HTTP surface with the fake
+harness and synthetic sessions only: 401 on every route without a token,
+merged listing (job + subscription sources, cancelled/deleted rows excluded,
+`can_chat` for unregistered harnesses), history reads through the harness
+with redaction, tool-part reduction, reasoning drop, and truncation, 404/422/409
+session resolution including the harness filter and multi-cwd ambiguity,
+send-to-reminder with notifier delivery (metadata `channel: chat` survives),
+subscription-cwd resolution, idempotent duplicate sends, field validation
+(including rejection of a caller-supplied `cwd`), rate limiting, PI queued
+without delivery, and the events endpoint (heartbeat-free paging, unbound
+session note). Unit tests cover the rate limiter window and the sanitizer
+bounds.
+
 <!-- CONTINUE -->
