@@ -449,17 +449,23 @@ class PiClient:
 
     def _session_raw(self, path: Path, header: dict[str, Any]) -> dict[str, Any]:
         """The raw session dict shape the shared helpers read (location, time)."""
-        created = iso_to_epoch(header.get("timestamp"))
+        created = iso_to_epoch(header.get("timestamp") or header.get("time"))
         try:
             updated_ms = int(path.stat().st_mtime * 1000)
         except OSError:
             updated_ms = 0
+        cwd = str(header.get("cwd") or header.get("directory") or header.get("workingDirectory") or "")
+        session_id = str(header.get("id") or header.get("sessionId") or "")
+        # Keep both shapes: shared helpers read location.directory/time.updated,
+        # and some callers/tests may provide or expect the flat fields.
         return {
-            "id": str(header.get("id") or ""),
-            "location": {"directory": str(header.get("cwd") or "")},
+            "id": session_id,
+            "sessionID": session_id,
+            "location": {"directory": cwd},
+            "directory": cwd,
             "time": {
-                "created": int(created * 1000) if created else 0,
-                "updated": updated_ms,
+                "created": int(created * 1000) if created else updated_ms,
+                "updated": updated_ms or (int(created * 1000) if created else 0),
             },
             "file": str(path),
         }

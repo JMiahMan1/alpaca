@@ -12,6 +12,7 @@ import ast
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -89,6 +90,45 @@ SILENT_MEMORY_S = 24 * 3600
 LOOP_CHECK_S = 120
 #: How many times one route is told it is looping before the job moves on.
 MAX_LOOP_STEERS = 2
+
+# Post-commit verification failures for the same commit before the job stops
+# routing to more models. A fix-up is only useful when the model can act on the
+# reason; repeating it across routes burns time (Dec 2026: 14 attempts, 44 min).
+# Configurable so operators can tighten or relax it without code changes.
+_DEFAULT_MAX_VERIFICATION_FAILURES = 2
+
+
+def max_verification_failures() -> int:
+    raw = os.environ.get("CURATOR_MAX_VERIFICATION_FAILURES", "").strip()
+    if not raw:
+        return _DEFAULT_MAX_VERIFICATION_FAILURES
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_MAX_VERIFICATION_FAILURES
+    return max(1, value)
+
+
+def watchdog_config_from_env() -> dict[str, int]:
+    """Thresholds for the stuck-job watchdog. Sensible defaults, no hardcoded IDs."""
+
+    def _int(name: str, default: int, minimum: int = 1) -> int:
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            return default
+        try:
+            return max(minimum, int(raw))
+        except ValueError:
+            return default
+
+    return {
+        "max_runtime_s": _int("CURATOR_JOB_MAX_RUNTIME_S", 3600, 60),
+        "no_progress_s": _int("CURATOR_JOB_NO_PROGRESS_S", 1800, 60),
+        "max_fallthroughs": _int("CURATOR_JOB_MAX_FALLTHROUGHS", 20, 1),
+        "max_attempts": _int("CURATOR_JOB_MAX_ATTEMPTS_TOTAL", 30, 1),
+        "max_requeue_loops": _int("CURATOR_JOB_MAX_REQUEUE_LOOPS", 10, 1),
+        "stuck_queued_s": _int("CURATOR_JOB_STUCK_QUEUED_S", 1800, 60),
+    }
 #: An attempt that changes no file and makes no commit for this long while it
 #: keeps reading is told to stop exploring and write (Dec 2026: two Wander
 #: jobs spent 40+ minutes re-reading the same files between commits).
@@ -738,7 +778,7 @@ Launcher = Callable[[PlanEntry, str, bool, AttemptState], Any]
 
 
 # A job in one of these states is over; cancelling it changes nothing.
-TERMINAL_STATES = frozenset({"done", "failed", "awaiting_review", "cancelled", "rejected"})
+TERMINAL_STATES = frozenset({"done", "failed", "awaiting_review", "cancelled", "rejected", "needs_human"})
 
 
 def process_group_alive(pgid_text: str | None) -> bool:
@@ -1013,6 +1053,163 @@ class Supervisor:
             (utc_now_iso(), error_class, job_id),
         )
 
+    def watchdog_tick(self, config: dict[str, int] | None = None) -> list[dict[str, Any]]:
+        """Inspect running/queued jobs and escalate stuck ones.
+
+        A job that finished between read and action is never overwritten: every
+        transition is a conditional update that matches the observed state.
+        """
+        cfg = config or watchdog_config_from_env()
+        now = self.clock()
+        actions: list[dict[str, Any]] = []
+        rows = self.store.fetchall(
+            "SELECT * FROM jobs WHERE state IN ('running', 'queued') ORDER BY updated_at ASC"
+        )
+        for job in rows:
+            action = self._watchdog_check_job(job, now, cfg)
+            if action:
+                actions.append(action)
+        return actions
+
+    def _watchdog_check_job(self, job: dict[str, Any], now: float, cfg: dict[str, int]) -> dict[str, Any] | None:
+        job_id = str(job["id"])
+        state = str(job["state"])
+        reasons: list[str] = []
+
+        attempts = self.store.fetchall(
+            "SELECT id, started_at, ended_at, error_class FROM attempts WHERE job_id=? ORDER BY started_at ASC",
+            (job_id,),
+        )
+        attempt_count = len(attempts)
+        fallthroughs = self.store.fetchall(
+            "SELECT 1 FROM job_events WHERE job_id=? AND type='ROUTE_FALLTHROUGH'", (job_id,)
+        )
+        fallthrough_count = len(fallthroughs)
+        requeues = self.store.fetchall(
+            "SELECT 1 FROM job_events WHERE job_id=? AND type='CAPACITY_REQUEUE'", (job_id,)
+        )
+        requeue_count = len(requeues)
+        verification_failures = self.store.fetchall(
+            "SELECT payload_json, created_at FROM job_events WHERE job_id=? AND type='VERIFICATION_FAILED' ORDER BY sequence ASC",
+            (job_id,),
+        )
+        repeated_identical_verification = 0
+        last_verification_reason = None
+        for row in verification_failures:
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except Exception:
+                payload = {}
+            reason_key = json.dumps(payload.get("reasons") or payload.get("detail") or "", sort_keys=True)
+            if reason_key == last_verification_reason:
+                repeated_identical_verification += 1
+            else:
+                repeated_identical_verification = 1
+                last_verification_reason = reason_key
+
+        # Last meaningful progress: commit, or any non-noise state transition.
+        progress_row = self.store.fetchone(
+            "SELECT created_at FROM job_events WHERE job_id=? AND type NOT IN ('HEARTBEAT','STALL_CHECK','WATCH_NOTE')"
+            " ORDER BY sequence DESC LIMIT 1",
+            (job_id,),
+        )
+        progress_at = iso_to_epoch(progress_row["created_at"]) if progress_row and progress_row.get("created_at") else None
+        commit_row = self.store.fetchone(
+            "SELECT created_at FROM job_events WHERE job_id=? AND type='COMMIT' ORDER BY sequence DESC LIMIT 1",
+            (job_id,),
+        )
+        last_commit_at = iso_to_epoch(commit_row["created_at"]) if commit_row and commit_row.get("created_at") else None
+        reference = progress_at or iso_to_epoch(job.get("updated_at")) or iso_to_epoch(job.get("created_at")) or now
+        age_s = max(0.0, now - reference)
+        runtime_s = max(0.0, now - (iso_to_epoch(job.get("created_at")) or now))
+
+        if state == "running":
+            if age_s >= cfg["no_progress_s"]:
+                reasons.append(f"no progress for {int(age_s)}s (limit {cfg['no_progress_s']}s)")
+            if runtime_s >= cfg["max_runtime_s"] and last_commit_at is None:
+                reasons.append(f"running for {int(runtime_s)}s without a commit (limit {cfg['max_runtime_s']}s)")
+            if attempt_count >= cfg["max_attempts"]:
+                reasons.append(f"{attempt_count} attempts recorded (limit {cfg['max_attempts']})")
+            if fallthrough_count >= cfg["max_fallthroughs"]:
+                reasons.append(f"{fallthrough_count} route fallthroughs (limit {cfg['max_fallthroughs']})")
+            if repeated_identical_verification >= max_verification_failures():
+                reasons.append(
+                    f"repeated identical verification failures ({repeated_identical_verification}, limit {max_verification_failures()})"
+                )
+        elif state == "queued":
+            if requeue_count >= cfg["max_requeue_loops"]:
+                reasons.append(f"requeued {requeue_count} times (limit {cfg['max_requeue_loops']})")
+            if age_s >= cfg["stuck_queued_s"] and requeue_count > 0:
+                reasons.append(f"queued without progress for {int(age_s)}s after {requeue_count} requeues (limit {cfg['stuck_queued_s']}s)")
+
+        if not reasons:
+            return None
+
+        reason = "; ".join(reasons)
+        logger = logging.getLogger(__name__)
+        logger.warning("curator watchdog escalating job %s (%s): %s", job_id, state, reason)
+        self.emit(
+            job_id,
+            "JOB_WATCHDOG",
+            {
+                "job_id": job_id,
+                "state": state,
+                "reason": reason,
+                "reasons": reasons,
+                "attempts": attempt_count,
+                "fallthroughs": fallthrough_count,
+                "requeue_loops": requeue_count,
+                "runtime_s": int(runtime_s),
+                "age_s": int(age_s),
+                "last_commit_at": epoch_to_iso(last_commit_at) if last_commit_at else None,
+            },
+        )
+
+        # Only transition if the job is still in the state we observed.
+        cursor = self.store.execute(
+            "UPDATE jobs SET state=?, updated_at=? WHERE id=? AND state=?",
+            ("needs_human", utc_now_iso(), job_id, state),
+        )
+        if getattr(cursor, "rowcount", 0) <= 0:
+            return None
+
+        self.emit(
+            job_id,
+            "JOB_NEEDS_HUMAN",
+            {"job_id": job_id, "reason": reason, "reasons": reasons, "source": "watchdog", "previous_state": state},
+        )
+
+        # If no live supervisor/worker remains, clean up now. A live worker
+        # will observe the needs_human state and exit its own watch loop.
+        if state == "running" and not self._cancel_observer_alive({"id": job_id, "state": "running"}):
+            try:
+                interrupt_active_in_worktree(
+                    self.harness,
+                    str(job.get("worktree") or ""),
+                    now=now,
+                    cwd=str(job.get("worktree") or ""),
+                    store=self.store,
+                    job_id=job_id,
+                    harness=str(job.get("harness") or "opencode"),
+                )
+            except Exception:
+                logger.exception("watchdog could not interrupt sessions for job %s", job_id)
+            self.close_orphaned_attempts(job_id, "needs_human")
+            if self.leases is not None:
+                try:
+                    self.store.execute("DELETE FROM leases WHERE owner_id=?", (job_id,))
+                except Exception:
+                    logger.exception("watchdog could not release leases for job %s", job_id)
+        elif state == "queued":
+            self.close_orphaned_attempts(job_id, "needs_human")
+            if self.leases is not None:
+                try:
+                    self.store.execute("DELETE FROM leases WHERE owner_id=?", (job_id,))
+                except Exception:
+                    logger.exception("watchdog could not release leases for job %s", job_id)
+
+        return {"job_id": job_id, "state": state, "action": "needs_human", "reason": reason}
+
     def _cancel_observer_alive(self, job: dict[str, Any]) -> bool:
         """True when something could still see the cancel and act on it.
 
@@ -1087,7 +1284,7 @@ class Supervisor:
 
     def _cancel_requested(self, job_id: str) -> bool:
         row = self.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
-        return bool(row) and row["state"] in ("cancelling", "cancelled")
+        return bool(row) and row["state"] in ("cancelling", "cancelled", "needs_human")
 
     def run(self, job_id: str, selection: Any) -> dict[str, Any]:
         """Supervise the job to a terminal state, projecting events as it goes."""
@@ -1095,9 +1292,13 @@ class Supervisor:
             return self._run(job_id, selection)
         except JobCancelled:
             # The reconcile path may already have closed this job out; only
-            # finish the cancel when the row is not terminal yet.
+            # finish the cancel when the row is not terminal yet. Preserve a
+            # terminal state set by an external guard (e.g. needs_human).
             row = self.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
-            if row is None or row["state"] != "cancelled":
+            state = str(row["state"]) if row else ""
+            if state in TERMINAL_STATES and state != "cancelling":
+                return {"status": state}
+            if state != "cancelled":
                 self._set_state(job_id, "cancelled")
                 self.emit(job_id, "CANCELLED", {"job_id": job_id, "was": "running"})
             return {"status": "cancelled"}
@@ -1204,6 +1405,9 @@ class Supervisor:
         # returns to the waiting pool instead of ending in a terminal failure.
         capacity_skips = 0
         attempted_routes = 0
+        # Post-commit verification failures per commit. A model that commits but
+        # cannot clear verification must not rotate forever across the fleet.
+        verification_failures: dict[str, int] = {}
         while remaining:
             entry = remaining.pop(0)
             # Persisted and in-memory cooldowns are honored across jobs and
@@ -1337,15 +1541,65 @@ class Supervisor:
                     self._persist_route_outcome(
                         job_id, entry, outcome, ok=False, classification=classification
                     )
+                    reasons = list(outcome.terminal.evidence.get("reasons") or [])
                     self.emit(
                         job_id,
                         "ROUTE_FALLTHROUGH",
-                        {"native_id": entry.native_id, "classification": classification},
+                        {
+                            "native_id": entry.native_id,
+                            "classification": classification,
+                            "detail": outcome.terminal.detail or "",
+                            "reasons": reasons,
+                        },
                     )
                     if classification == "verification_failed" and self.git(worktree).commits_since(job["base_sha"]):
                         # The next route starts from the committed work and
                         # the reasons, not from the top of the brief.
-                        carry_fixup = list(outcome.terminal.evidence.get("reasons") or []) or None
+                        carry_fixup = reasons or None
+                        head = self.git(worktree).head() or ""
+                        commit_key = head or str(job.get("base_sha") or "")
+                        verification_failures[commit_key] = verification_failures.get(commit_key, 0) + 1
+                        count = verification_failures[commit_key]
+                        limit = max_verification_failures()
+                        self.emit(
+                            job_id,
+                            "VERIFICATION_FAILED",
+                            {
+                                "native_id": entry.native_id,
+                                "commit": head,
+                                "count": count,
+                                "limit": limit,
+                                "reasons": reasons,
+                                "detail": outcome.terminal.detail or "",
+                            },
+                        )
+                        if count >= limit:
+                            reason = (
+                                f"post-commit verification failed {count} time(s) for commit {head[:12] or '?'}"
+                                f" (limit {limit}): {'; '.join(reasons) or outcome.terminal.detail or 'verification_failed'}"
+                            )
+                            self._set_state(job_id, "needs_human")
+                            self.emit(
+                                job_id,
+                                "VERIFICATION_CIRCUIT_BREAKER",
+                                {
+                                    "job_id": job_id,
+                                    "commit": head,
+                                    "count": count,
+                                    "limit": limit,
+                                    "reasons": reasons,
+                                    "native_id": entry.native_id,
+                                },
+                            )
+                            self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "needs_human": True})
+                            return {
+                                "status": "needs_human",
+                                "reason": reason,
+                                "attempts": attempts,
+                                "fallthroughs": fallthroughs,
+                                "commit": head,
+                                "verification_reasons": reasons,
+                            }
                     if classification in THROTTLE_SCOPE_STATES:
                         remaining, skipped = rotate_after_throttle(remaining, entry, classification)
                         # Apply throttle at the narrowest proven scope
@@ -1575,6 +1829,29 @@ class Supervisor:
                 },
             )
             restart, stall_exhausted = self._watch_attempt(job, state, watchdog)
+            if not state.session_id:
+                state.session_id = self._resolve_session(job["worktree"], state)
+                if state.session_id:
+                    self.store.execute(
+                        "UPDATE attempts SET session_id=? WHERE id=?",
+                        (state.session_id, state.attempt_id),
+                    )
+                    self.store.execute(
+                        "INSERT OR REPLACE INTO sessions (id, attempt_id, harness, harness_session_id,"
+                        " directory, last_progress_at, progress_fingerprint, state, deleted_at)"
+                        " VALUES (?,?,?,?,?,?,?,?,?)",
+                        (
+                            f"sess_{state.session_id}",
+                            state.attempt_id,
+                            str(job.get("harness") or "opencode"),
+                            state.session_id,
+                            job["worktree"],
+                            utc_now_iso(),
+                            "",
+                            "active",
+                            None,
+                        ),
+                    )
             if state.session_id:
                 # The session a same-route retry must quiesce before relaunching.
                 self._last_session[entry.route_id] = (state.session_id, job["worktree"])
@@ -1679,6 +1956,29 @@ class Supervisor:
                 self._close_attempt(job, state, -1, "cancelled")
                 raise JobCancelled(job_id)
             if handle is not None and handle.poll() is not None:
+                if not state.session_id:
+                    state.session_id = self._resolve_session(worktree, state)
+                    if state.session_id:
+                        self.store.execute(
+                            "UPDATE attempts SET session_id=? WHERE id=?",
+                            (state.session_id, state.attempt_id),
+                        )
+                        self.store.execute(
+                            "INSERT OR REPLACE INTO sessions (id, attempt_id, harness, harness_session_id,"
+                            " directory, last_progress_at, progress_fingerprint, state, deleted_at)"
+                            " VALUES (?,?,?,?,?,?,?,?,?)",
+                            (
+                                f"sess_{state.session_id}",
+                                state.attempt_id,
+                                str(job.get("harness") or "opencode"),
+                                state.session_id,
+                                worktree,
+                                utc_now_iso(),
+                                "",
+                                "active",
+                                None,
+                            ),
+                        )
                 return False, False
             now = self.clock()
             if not state.session_id:
@@ -1943,10 +2243,23 @@ class Supervisor:
         sessions = list_sessions(self.harness, cwd=worktree)
         candidates = [session for session in sessions if session.directory == canonical(worktree)]
         if state is not None:
-            candidates = [
-                session for session in candidates
-                if (created := _session_created(session.raw)) is None or created >= state.started_at - 2.0
-            ]
+            known: set[str] = set()
+            if state.attempt_id:
+                rows = self.store.fetchall(
+                    "SELECT a2.session_id FROM attempts a1"
+                    " JOIN attempts a2 ON a2.job_id = a1.job_id"
+                    " WHERE a1.id=? AND a2.session_id IS NOT NULL",
+                    (state.attempt_id,),
+                )
+                known = {str(r["session_id"]) for r in rows if r["session_id"]}
+            fresh = []
+            for session in candidates:
+                if session.id in known:
+                    continue
+                created = _session_created(session.raw)
+                if created is None or created >= state.started_at - 2.0:
+                    fresh.append(session)
+            candidates = fresh
         if not candidates:
             return ""
         newest = max(

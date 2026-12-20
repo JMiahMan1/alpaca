@@ -1100,6 +1100,7 @@ def test_a_rejected_finish_is_sent_back_with_its_reasons_in_the_same_session(
 
 def test_the_next_route_starts_from_the_committed_work_and_the_reasons(store, worktree, harness, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CURATOR_MAX_VERIFICATION_FAILURES", "10")
     clock = Clock()
     behaviors: list[Any] = []
     launcher = scripted_launcher(behaviors)

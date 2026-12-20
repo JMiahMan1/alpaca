@@ -1,0 +1,323 @@
+"""Stuck-job guards: verification circuit breaker and watchdog."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from curator.pi_client import PiClient
+from curator.router import Router
+from curator.sessions import verify_no_writer
+from curator.store import Store
+from curator.supervisor import (
+    Supervisor,
+    SupervisorConfig,
+    max_verification_failures,
+    watchdog_config_from_env,
+)
+from tests.curator_fakes import (
+    Clock,
+    FakeHarness,
+    commit_file,
+    init_worktree,
+    local_route_row,
+    scripted_launcher,
+    write_worker_report,
+)
+
+MODEL_A = "model-a--free"
+MODEL_B = "model-b--free"
+
+
+class ScriptedHandle:
+    def __init__(self, on_poll, *, exit_code: int = 0) -> None:
+        self.on_poll = on_poll
+        self.exit_code = exit_code
+        self.polls = 0
+        self.terminated = False
+        self._final: int | None = None
+
+    def poll(self) -> int | None:
+        if self._final is not None:
+            return self._final
+        self.polls += 1
+        code = self.on_poll(self.polls)
+        if code is not None:
+            self._final = code
+        return code
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self._final if self._final is not None else self.exit_code
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+
+@pytest.fixture
+def store(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    yield store
+    store.close()
+
+
+@pytest.fixture
+def worktree(tmp_path):
+    return init_worktree(tmp_path / "wt")
+
+
+@pytest.fixture
+def harness(worktree):
+    return FakeHarness(worktree=worktree)
+
+
+def make_supervisor(store: Store, harness: FakeHarness, launcher: Any, clock: Clock, **overrides: Any) -> Supervisor:
+    config = SupervisorConfig(poll_s=60, **overrides)
+    return Supervisor(
+        store,
+        harness,
+        launcher,
+        router=Router(sleep=lambda _seconds: None),
+        clock=clock,
+        sleep=lambda seconds: clock.advance(seconds),
+        config=config,
+    )
+
+
+def create_job(supervisor: Supervisor, worktree: str, brief: Path, *, base_sha: str | None = None) -> str:
+    return supervisor.create_job(worktree=worktree, brief_path=str(brief), kind="backend_agentic", base_sha=base_sha)
+
+
+def selection(*routes: dict[str, Any]) -> Any:
+    return SimpleNamespace(ranked=[SimpleNamespace(route=route) for route in routes])
+
+
+def job_dir(tmp_path: Path, job_id: str) -> Path:
+    return tmp_path / "data" / "curator" / "jobs" / job_id
+
+
+def event_types(store: Store, job_id: str) -> list[str]:
+    return [event["type"] for event in store.events(job_id)]
+
+
+def write_brief(tmp_path: Path, name: str = "brief.md") -> Path:
+    brief = tmp_path / name
+    brief.write_text("fix the parser\n", encoding="utf-8")
+    return brief
+
+
+def post_commit_no_report_worker(worktree: str) -> Any:
+    """Commits real work but never writes a report: post-commit verification fails."""
+
+    def behavior(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        def on_poll(polls: int) -> int | None:
+            if polls < 2:
+                return None
+            commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+            return 0
+
+        return ScriptedHandle(on_poll)
+
+    return behavior
+
+
+def test_verification_circuit_breaker_stops_after_threshold(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CURATOR_MAX_VERIFICATION_FAILURES", "1")
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    # Two routes would both fail post-commit verification; the breaker must stop
+    # after the first failure for the same commit and not route to the second.
+    supervisor.launcher = scripted_launcher([
+        post_commit_no_report_worker(worktree),
+        post_commit_no_report_worker(worktree),
+    ])
+    result = supervisor.run(job_id, selection(local_route_row(MODEL_A), local_route_row(MODEL_B)))
+
+    assert result["status"] == "needs_human"
+    assert "verification failed" in result["reason"].lower()
+    assert result["verification_reasons"]
+    job = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert job["state"] == "needs_human"
+    # Only one route was actually attempted (the breaker stopped rerouting).
+    attempts = store.fetchall("SELECT * FROM attempts WHERE job_id=? ORDER BY started_at", (job_id,))
+    assert len(attempts) == 1
+    types = event_types(store, job_id)
+    assert "VERIFICATION_FAILED" in types
+    assert "VERIFICATION_CIRCUIT_BREAKER" in types
+    breaker = next(e for e in store.events(job_id) if e["type"] == "VERIFICATION_CIRCUIT_BREAKER")
+    assert breaker["payload"]["reasons"]
+    assert breaker["payload"]["commit"]
+    assert breaker["payload"]["count"] == 1
+    assert breaker["payload"]["limit"] == 1
+
+
+def test_verification_circuit_breaker_env_parsing(monkeypatch):
+    monkeypatch.delenv("CURATOR_MAX_VERIFICATION_FAILURES", raising=False)
+    assert max_verification_failures() == 2
+    monkeypatch.setenv("CURATOR_MAX_VERIFICATION_FAILURES", "1")
+    assert max_verification_failures() == 1
+    monkeypatch.setenv("CURATOR_MAX_VERIFICATION_FAILURES", "0")
+    assert max_verification_failures() == 1
+    monkeypatch.setenv("CURATOR_MAX_VERIFICATION_FAILURES", "bogus")
+    assert max_verification_failures() == 2
+
+
+def test_normal_success_unaffected_by_circuit_breaker(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CURATOR_MAX_VERIFICATION_FAILURES", "1")
+    clock = Clock()
+    job_id_holder: dict[str, str] = {}
+
+    def behavior(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        def on_poll(polls: int) -> int | None:
+            if polls < 2:
+                return None
+            sha = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+            write_worker_report(job_dir(tmp_path, job_id_holder["id"]), commit_sha=sha)
+            return 0
+
+        return ScriptedHandle(on_poll)
+
+    supervisor = make_supervisor(store, harness, scripted_launcher([behavior]), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    job_id_holder["id"] = job_id
+    result = supervisor.run(job_id, selection(local_route_row(MODEL_A)))
+
+    assert result["status"] == "awaiting_review"
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "awaiting_review"
+    assert "VERIFICATION_CIRCUIT_BREAKER" not in event_types(store, job_id)
+
+
+def test_watchdog_marks_stuck_running_job_needs_human(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CURATOR_JOB_NO_PROGRESS_S", "60")
+    monkeypatch.setenv("CURATOR_JOB_MAX_RUNTIME_S", "120")
+    monkeypatch.setenv("CURATOR_JOB_MAX_FALLTHROUGHS", "2")
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    # Simulate a running job that has been idle with no progress.
+    store.execute("UPDATE jobs SET state='running', updated_at='2000-01-01T00:00:00+00:00', created_at='2000-01-01T00:00:00+00:00' WHERE id=?", (job_id,))
+    store.append_event(job_id, "ATTEMPT_STARTED", {"attempt_id": "att_1"})
+
+    actions = supervisor.watchdog_tick()
+
+    assert actions
+    assert actions[0]["job_id"] == job_id
+    job = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert job["state"] == "needs_human"
+    types = event_types(store, job_id)
+    assert "JOB_WATCHDOG" in types
+    assert "JOB_NEEDS_HUMAN" in types
+    watchdog_event = next(e for e in store.events(job_id) if e["type"] == "JOB_WATCHDOG")
+    assert watchdog_event["payload"]["reason"]
+    assert watchdog_event["payload"]["reasons"]
+
+
+def test_watchdog_catches_requeue_loop(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CURATOR_JOB_MAX_REQUEUE_LOOPS", "2")
+    monkeypatch.setenv("CURATOR_JOB_STUCK_QUEUED_S", "60")
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    store.execute("UPDATE jobs SET state='queued', updated_at='2000-01-01T00:00:00+00:00', created_at='2000-01-01T00:00:00+00:00' WHERE id=?", (job_id,))
+    for i in range(3):
+        store.append_event(job_id, "CAPACITY_REQUEUE", {"n": i})
+
+    actions = supervisor.watchdog_tick()
+
+    assert any(a["job_id"] == job_id for a in actions)
+    job = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert job["state"] == "needs_human"
+    reasons = next(e for e in store.events(job_id) if e["type"] == "JOB_NEEDS_HUMAN")["payload"]["reasons"]
+    assert any("requeued" in r for r in reasons)
+
+
+def test_watchdog_does_not_touch_just_completed_job(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    store.execute("UPDATE jobs SET state='done', updated_at='2000-01-01T00:00:00+00:00' WHERE id=?", (job_id,))
+
+    actions = supervisor.watchdog_tick()
+
+    assert actions == []
+    job = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert job["state"] == "done"
+
+
+def test_watchdog_config_env_parsing(monkeypatch):
+    monkeypatch.delenv("CURATOR_JOB_MAX_RUNTIME_S", raising=False)
+    cfg = watchdog_config_from_env()
+    assert cfg["max_runtime_s"] == 3600
+    monkeypatch.setenv("CURATOR_JOB_MAX_RUNTIME_S", "120")
+    monkeypatch.setenv("CURATOR_JOB_NO_PROGRESS_S", "90")
+    monkeypatch.setenv("CURATOR_JOB_MAX_FALLTHROUGHS", "5")
+    monkeypatch.setenv("CURATOR_JOB_MAX_ATTEMPTS_TOTAL", "7")
+    monkeypatch.setenv("CURATOR_JOB_MAX_REQUEUE_LOOPS", "3")
+    monkeypatch.setenv("CURATOR_JOB_STUCK_QUEUED_S", "61")
+    cfg = watchdog_config_from_env()
+    assert cfg["max_runtime_s"] == 120
+    assert cfg["no_progress_s"] == 90
+    assert cfg["max_fallthroughs"] == 5
+    assert cfg["max_attempts"] == 7
+    assert cfg["max_requeue_loops"] == 3
+    assert cfg["stuck_queued_s"] == 61
+
+
+def test_pi_session_normalization_and_verify_no_writer_excludes_own(tmp_path):
+    sessions_dir = tmp_path / "sessions"
+    proj = sessions_dir / "proj"
+    proj.mkdir(parents=True)
+    session_file = proj / "2026-01-01_ses123.jsonl"
+    header = {
+        "type": "session",
+        "id": "ses123",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "cwd": str(tmp_path / "worktree"),
+    }
+    session_file.write_text(json.dumps(header) + "\n", encoding="utf-8")
+
+    client = PiClient(sessions_dir=sessions_dir)
+    rows = client.list_sessions(cwd=str(tmp_path / "worktree"))
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["id"] == "ses123"
+    assert row["location"]["directory"] == str(tmp_path / "worktree")
+    assert row["time"]["updated"] > 0
+    assert row["time"]["created"] > 0
+
+    # verify_no_writer excludes the job's own session id.
+    # Simulate a recent session (mtime is "now") that belongs to this worktree.
+    worktree = str(tmp_path / "worktree")
+    os.makedirs(worktree, exist_ok=True)
+    # The session's cwd matches the worktree, so without exclusion it is a writer.
+    assert verify_no_writer(client, worktree, now=session_file.stat().st_mtime + 10, exclude=["ses123"]) is True
+    # A different (non-owned) active session in the same worktree is a writer.
+    assert verify_no_writer(client, worktree, now=session_file.stat().st_mtime + 10, exclude=[]) is False
+
+
+def test_verify_no_writer_excludes_owned_session_with_missing_updated(tmp_path):
+    # A session record missing updated/created should not be treated as an active
+    # writer when excluded by id; normalization must keep ids stable.
+    sessions_dir = tmp_path / "sessions"
+    proj = sessions_dir / "proj"
+    proj.mkdir(parents=True)
+    session_file = proj / "2026-01-01_ses456.jsonl"
+    session_file.write_text(json.dumps({"type": "session", "id": "ses456", "cwd": str(tmp_path / "wt")}) + "\n", encoding="utf-8")
+    client = PiClient(sessions_dir=sessions_dir)
+    rows = client.list_sessions(cwd=str(tmp_path / "wt"))
+    assert rows[0]["id"] == "ses456"
+    # directory is normalized from header cwd
+    assert rows[0]["location"]["directory"] == str(tmp_path / "wt")
+    # updated falls back to file mtime
+    assert rows[0]["time"]["updated"] > 0

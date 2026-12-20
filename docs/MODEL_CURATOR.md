@@ -1150,3 +1150,54 @@ session note). Unit tests cover the rate limiter window and the sanitizer
 bounds.
 
 <!-- CONTINUE -->
+
+## 18. Stuck-job and verification-loop guards
+
+Two guards stop the supervisor from burning time on a job that cannot make
+progress.
+
+### 18.1 Verification-failure circuit breaker
+
+When an attempt commits work but post-commit verification fails, the supervisor
+already gives the same session a bounded in-session fix-up (existing behavior).
+If the failure still remains and the attempt falls through to another route, the
+supervisor now counts post-commit verification failures per commit. After
+`CURATOR_MAX_VERIFICATION_FAILURES` failures for the same commit (default 2,
+minimum 1), it stops rerouting to more models, marks the job `needs_human`, and
+emits durable `VERIFICATION_FAILED` and `VERIFICATION_CIRCUIT_BREAKER` events
+with the verification reasons, commit, count, and limit. `ROUTE_FALLTHROUGH`
+events also carry the verification reason(s) and detail so the reason is visible
+in logs and the event stream, not only the classification.
+
+This prevents the "committed once, then rotated forever" loop while preserving
+normal successful jobs and the existing in-session verify-fixup path.
+
+### 18.2 Stuck-job watchdog
+
+The server runs a periodic watchdog loop (`CURATOR_WATCHDOG_S`, default 60
+seconds; 0 disables). Each tick inspects running and queued jobs and escalates
+jobs that show:
+
+- no meaningful progress for `CURATOR_JOB_NO_PROGRESS_S` seconds (default 1800)
+- running with no commit for `CURATOR_JOB_MAX_RUNTIME_S` seconds (default 3600)
+- excessive attempts (`CURATOR_JOB_MAX_ATTEMPTS_TOTAL`, default 30)
+- excessive route fallthroughs (`CURATOR_JOB_MAX_FALLTHROUGHS`, default 20)
+- repeated identical verification failures (uses `CURATOR_MAX_VERIFICATION_FAILURES`)
+- capacity requeue loops (`CURATOR_JOB_MAX_REQUEUE_LOOPS`, default 10) or a queued
+  job stuck after requeues for `CURATOR_JOB_STUCK_QUEUED_S` seconds (default 1800)
+
+On escalation the watchdog emits a durable `JOB_WATCHDOG` warning event with the
+reason(s) and counters, then marks the job `needs_human` with a `JOB_NEEDS_HUMAN`
+event (only when the job is still in the observed running/queued state, so a
+just-completed job is never overwritten). A running supervisor observes the
+`needs_human` state and stops the attempt cleanly; if no live worker/lease
+remains, the watchdog closes orphaned attempts and releases leases.
+
+### 18.3 PI session tracking
+
+PI session records are normalized with stable id, directory, and updated/created
+timestamps (falling back to file mtime when needed) so session resolution and the
+writer check see the same session identity. The supervisor resolves and records a
+session id before/after process exit so PI attempts do not end with
+`session_id = None`, and `verify_no_writer` excludes the current attempt's own
+recorded session ids. OpenCode session behavior is unchanged.

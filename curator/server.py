@@ -737,6 +737,11 @@ def create_app(
             threading.Thread(
                 target=sweep_loop, args=(stop_sweep, interval), name="curator-sweep", daemon=True
             ).start()
+        watchdog_s = int(os.environ.get("CURATOR_WATCHDOG_S") or 60)
+        if watchdog_s > 0:
+            threading.Thread(
+                target=watchdog_loop, args=(stop_sweep, watchdog_s), name="curator-watchdog", daemon=True
+            ).start()
         if notifier is not None:
             notifier.start()
         yield
@@ -1119,7 +1124,22 @@ def create_app(
             if stop.wait(interval):
                 return
 
+    def watchdog_loop(stop: threading.Event, interval: int) -> None:
+        # Give jobs a moment to start before the first inspection.
+        if stop.wait(min(interval, 30)):
+            return
+        while True:
+            try:
+                actions = curator.supervisor.watchdog_tick()
+                for action in actions:
+                    log.warning("curator watchdog escalated job: %s", action)
+            except Exception:
+                log.exception("curator watchdog failed")
+            if stop.wait(interval):
+                return
+
     app.state.sweep_once = sweep_once
+    app.state.watchdog_tick = lambda: curator.supervisor.watchdog_tick()
 
     auth = [Depends(require_token)]
 

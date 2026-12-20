@@ -61,11 +61,15 @@ class FakeHarness:
 
     # ------------------------------------------------------------------ setup
     def add_session(self, session_id: str, directory: str | None = None, updated_epoch: float | None = None) -> None:
+        epoch = updated_epoch if updated_epoch is not None else time.time()
         self.sessions.append(
             {
                 "id": session_id,
                 "location": {"directory": directory or self.worktree},
-                "time": {"updated": int((updated_epoch if updated_epoch is not None else time.time()) * 1000)},
+                "time": {
+                    "updated": int(epoch * 1000),
+                    "created": int(epoch * 1000),
+                },
             }
         )
 
