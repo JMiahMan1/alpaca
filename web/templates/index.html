@@ -1576,6 +1576,25 @@
                          #view-curator .curator-inspector-kv th { width:190px; color:#94a3b8; font-weight:500; }
                          #view-curator .curator-inspector-caps { display:flex; flex-wrap:wrap; gap:0.35rem; }
                          #view-curator .curator-cost-table th { width:220px; color:#94a3b8; font-weight:500; }
+
+                         #view-curator .curator-kpi-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:0.8rem; margin-bottom:1.1rem; }
+                         #view-curator .curator-kpi { background:rgba(15,23,42,0.75); border:1px solid rgba(148,163,184,0.14); border-radius:12px; padding:0.85rem 1rem; display:flex; flex-direction:column; gap:0.2rem; text-align:left; }
+                         #view-curator .curator-kpi-btn { cursor:pointer; font:inherit; color:inherit; transition:border-color 0.15s ease, background 0.15s ease; }
+                         #view-curator .curator-kpi-btn:hover { border-color:rgba(45,212,191,0.5); background:rgba(20,184,166,0.08); }
+                         #view-curator .curator-kpi-active { border-color:rgba(56,189,248,0.45); background:rgba(14,165,233,0.08); }
+                         #view-curator .curator-kpi-amber { border-color:rgba(245,158,11,0.45); background:rgba(245,158,11,0.07); }
+                         #view-curator .curator-kpi-teal { border-color:rgba(20,184,166,0.45); }
+                         #view-curator .curator-kpi-green { border-color:rgba(16,185,129,0.35); }
+                         #view-curator .curator-kpi-label { font-size:0.68rem; font-weight:600; text-transform:uppercase; letter-spacing:0.06em; color:#94a3b8; }
+                         #view-curator .curator-kpi-value { font-size:1.4rem; font-weight:700; color:#f8fafc; line-height:1.2; letter-spacing:-0.02em; }
+                         #view-curator .curator-kpi-sub { font-size:0.74rem; color:#94a3b8; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+                         #view-curator .curator-grid { display:grid; grid-template-columns:minmax(0, 1.35fr) minmax(0, 1fr); gap:1.1rem; align-items:start; }
+                         #view-curator .curator-col-main, #view-curator .curator-col-side { min-width:0; }
+                         #view-curator .curator-recent-list { max-height:640px; overflow-y:auto; padding-right:0.25rem; }
+                         @media (max-width: 1080px) {
+                             #view-curator .curator-grid { grid-template-columns:1fr; }
+                             #view-curator .curator-recent-list { max-height:none; }
+                         }
                          @media (max-width: 640px) {
                              #view-curator .curator-actions { width:100%; }
                              #view-curator .curator-actions .btn { flex:1 1 0; }
@@ -3853,7 +3872,7 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
     {% if whats_new_enabled %}
     <script src="{{ url_for('static', filename='js/whats_new.js') }}"></script>
     {% endif %}
-    <script src="{{ url_for('static', filename='js/curator.js', v='20261221') }}"></script>
+    <script src="{{ url_for('static', filename='js/curator.js', v='20261221b') }}"></script>
     <script>
     // Responsive layout controller:
     // - Mobile & tablet (<=1024px): off-canvas slide-over controls drawer with quick shortcuts, backdrop, scroll lock & auto-close

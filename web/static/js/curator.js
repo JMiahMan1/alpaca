@@ -868,7 +868,7 @@ if (typeof document !== 'undefined') {
                 return `<div class="curator-card"><div class="curator-card-title">Recent jobs</div><div class="curator-empty">No recent jobs.</div></div>`;
             }
             const rows = recentJobs.map((job) => renderRecentItem(job)).join('');
-            return `<div class="curator-card"><div class="curator-card-title">Recent jobs (${recentJobs.length})</div>${rows}</div>`;
+            return `<div class="curator-card"><div class="curator-card-title">Recent jobs (${recentJobs.length})</div><div class="curator-recent-list">${rows}</div></div>`;
         }
 
         function renderAiIssues(job) {
@@ -1438,6 +1438,55 @@ if (typeof document !== 'undefined') {
             if (el) el.remove();
         }
 
+        function renderKpiBar(jobs, health, costSummary, providerStatus) {
+            const breakdown = providerBreakdown(jobs, health);
+            const cost = costSummary || costSummaryFromJobs(jobs || []);
+            const totalTokens = (cost && cost.total_tokens) || {};
+            const totalTok = Number(totalTokens.total) || 0;
+            const totalWould = Number(cost && cost.total_would_have_cost_usd) || 0;
+            const providers = (providerStatus && providerStatus.providers) || [];
+            const healthyProviders = providers.filter((p) => String((p && p.state) || '').toLowerCase() === 'ok').length;
+            const totalJobs = (jobs || []).length;
+            const runningSub = breakdown.running.length
+                ? breakdown.running.map((r) => `${escapeHtml(r.provider)}: ${r.count}`).join(' · ')
+                : 'Idle';
+            const queuedCard = breakdown.queued > 0
+                ? `<button type="button" class="curator-kpi curator-kpi-btn curator-kpi-teal curator-queued-summary-btn" data-queued-summary="1" aria-expanded="false" title="Click for queued reasons">
+                    <span class="curator-kpi-label">Queued</span>
+                    <span class="curator-kpi-value">${breakdown.queued}</span>
+                    <span class="curator-kpi-sub">Click for reasons</span>
+                   </button>`
+                : `<div class="curator-kpi">
+                    <span class="curator-kpi-label">Queued</span>
+                    <span class="curator-kpi-value">0</span>
+                    <span class="curator-kpi-sub">Queue clear</span>
+                   </div>`;
+            const reviewCls = breakdown.awaitingReview > 0 ? 'curator-kpi curator-kpi-amber' : 'curator-kpi';
+            return `<div class="curator-kpi-grid" aria-label="Curator overview">
+                <div class="curator-kpi ${breakdown.runningTotal > 0 ? 'curator-kpi-active' : ''}">
+                    <span class="curator-kpi-label">Running</span>
+                    <span class="curator-kpi-value">${breakdown.runningTotal}</span>
+                    <span class="curator-kpi-sub">${runningSub}</span>
+                </div>
+                ${queuedCard}
+                <div class="${reviewCls}">
+                    <span class="curator-kpi-label">Awaiting Review</span>
+                    <span class="curator-kpi-value">${breakdown.awaitingReview}</span>
+                    <span class="curator-kpi-sub">${totalJobs} recent tracked</span>
+                </div>
+                <div class="curator-kpi curator-kpi-green">
+                    <span class="curator-kpi-label">Est. Cloud Saved</span>
+                    <span class="curator-kpi-value">${escapeHtml(formatUsd(totalWould))}</span>
+                    <span class="curator-kpi-sub">${escapeHtml(formatTokens(totalTok))} tokens · $0.00 spend</span>
+                </div>
+                <div class="curator-kpi">
+                    <span class="curator-kpi-label">Providers</span>
+                    <span class="curator-kpi-value">${healthyProviders}/${providers.length}</span>
+                    <span class="curator-kpi-sub">Healthy</span>
+                </div>
+            </div>`;
+        }
+
         function renderAll(payload) {
             const jobs = (payload.jobs && payload.jobs.jobs) || [];
             const parts = splitJobs(jobs);
@@ -1445,14 +1494,23 @@ if (typeof document !== 'undefined') {
             const jobsSummary = (payload.jobs && payload.jobs.summary) || null;
             const costSummary = (jobsSummary && jobsSummary.cost) ? jobsSummary.cost : costSummaryFromJobs(jobs);
             const pricingSummary = payload.pricingSummary || { models: [] };
+            const health = payload.health || {};
+            const providerStatus = payload.providerStatus || {};
             return renderBanner()
+                + renderKpiBar(jobs, health, costSummary, providerStatus)
                 + renderModelInspector()
-                + renderNow(parts.now, payload.health || {}, costSummary)
-                + renderRecent(parts.recent)
-                + renderModels(payload.trackRecord || {}, jobs, pricingSummary)
-                + renderProviders(payload.providerStatus || {})
-                + renderPreview()
-                + renderRoutes(payload.health || {}, routes, pricingSummary);
+                + `<div class="curator-grid">
+                    <div class="curator-col-main">
+                        ${renderNow(parts.now, health, costSummary)}
+                        ${renderRecent(parts.recent)}
+                    </div>
+                    <div class="curator-col-side">
+                        ${renderModels(payload.trackRecord || {}, jobs, pricingSummary)}
+                        ${renderProviders(providerStatus)}
+                        ${renderPreview()}
+                        ${renderRoutes(health, routes, pricingSummary)}
+                    </div>
+                </div>`;
         }
 
         function renderRoutes(health, rows, pricingSummary) {
