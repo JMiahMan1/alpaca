@@ -838,7 +838,7 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-def watchdog_config_from_env() -> SupervisorConfig:
+def supervisor_config_from_env() -> SupervisorConfig:
     """Build watchdog configuration from environment variables.
 
     Every variable is optional: unset or unparseable values keep the

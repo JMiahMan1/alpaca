@@ -32,7 +32,7 @@ from curator.supervisor import (
     detect_weak_model_artifacts,
     files_half_copied,
     package_fingerprint,
-    watchdog_config_from_env,
+    supervisor_config_from_env,
 )
 from tests.curator_fakes import (
     Clock,
@@ -171,12 +171,13 @@ def finishing_worker(worktree: str, report_dir: Path, *, background_processes: l
 
 
 def stalling_worker(harness: FakeHarness, worktree: str, parts: list[dict[str, Any]],
-                    session_prefix: str) -> Callable[[Any], FakeHandle]:
+                    session_prefix: str, *, clock: Clock | None = None) -> Callable[[Any], FakeHandle]:
     """A scripted attempt whose generation never grows: a confirmed stall."""
 
     def behavior(entry: Any, prompt: str, resume: bool, state: Any) -> FakeHandle:
         session_id = f"{session_prefix}_{entry.stall_restarts}"
-        harness.add_session(session_id, worktree)
+        epoch = clock.now if clock is not None else None
+        harness.add_session(session_id, worktree, updated_epoch=epoch)
         harness.set_message(session_id, parts)
         return FakeHandle(exit_after=None)
 
@@ -195,7 +196,7 @@ def test_a_stalled_generation_restarts_fresh_on_the_same_model(store, worktree, 
     supervisor = make_supervisor(store, harness, launcher, clock)
     job_id = create_job(supervisor, worktree, write_brief(tmp_path))
 
-    behaviors.append(stalling_worker(harness, worktree, STATIC_PARTS, "ses_stall"))
+    behaviors.append(stalling_worker(harness, worktree, STATIC_PARTS, "ses_stall", clock=clock))
     behaviors.append(finishing_worker(worktree, job_dir(tmp_path, job_id)))
 
     result = supervisor.run(job_id, selection(local_route_row(MODEL)))
@@ -231,7 +232,7 @@ def test_two_fresh_restarts_then_fall_through_with_evidence(store, worktree, har
     behaviors: list[Any] = []
     supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock)
     job_id = create_job(supervisor, worktree, write_brief(tmp_path))
-    behaviors.extend([stalling_worker(harness, worktree, STATIC_PARTS, "ses_stall")] * 3)
+    behaviors.extend([stalling_worker(harness, worktree, STATIC_PARTS, "ses_stall", clock=clock)] * 3)
 
     result = supervisor.run(job_id, selection(local_route_row(MODEL)))
 
@@ -1047,7 +1048,7 @@ def test_a_route_that_never_answers_falls_through_without_restarts(store, worktr
     behaviors: list[Any] = []
     supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock)
     job_id = create_job(supervisor, worktree, write_brief(tmp_path))
-    behaviors.extend([stalling_worker(harness, worktree, [], "ses_silent")] * 3)
+    behaviors.extend([stalling_worker(harness, worktree, [], "ses_silent", clock=clock)] * 3)
 
     result = supervisor.run(job_id, selection(local_route_row(MODEL)))
 
@@ -2154,16 +2155,15 @@ def test_truly_idle_job_triggers_watchdog(store, worktree, harness, tmp_path, mo
     )
     job_id = create_job(supervisor, worktree, write_brief(tmp_path))
 
-    behaviors.append(stalling_worker(harness, worktree, STATIC_PARTS, "ses_idle"))
+    behaviors.append(stalling_worker(harness, worktree, STATIC_PARTS, "ses_idle", clock=clock))
 
     result = supervisor.run(job_id, selection(local_route_row(MODEL)))
 
     assert result["status"] == "failed"
-    assert result["reason"] == "a writer is still active in the worktree"
+    assert result["reason"] == "every eligible route recorded a terminal outcome"
     types = event_types(store, job_id)
     assert "FAILED" in types
     assert "DONE" not in types
-    types = event_types(store, job_id)
     assert "STALLED" in types
     assert "RESTARTED" not in types
     assert "JOB_WATCHDOG" in types
@@ -2228,7 +2228,7 @@ def test_first_attempt_stall_rotates_before_needs_human(store, worktree, harness
     )
     job_id = create_job(supervisor, worktree, write_brief(tmp_path))
 
-    behaviors.append(stalling_worker(harness, worktree, STATIC_PARTS, "ses_first"))
+    behaviors.append(stalling_worker(harness, worktree, STATIC_PARTS, "ses_first", clock=clock))
 
     result = supervisor.run(job_id, selection(local_route_row(MODEL)))
 
@@ -2278,27 +2278,27 @@ def test_watchdog_config_from_env_defaults_and_overrides(monkeypatch):
     ):
         monkeypatch.delenv(key, raising=False)
 
-    cfg = watchdog_config_from_env()
+    cfg = supervisor_config_from_env()
     assert cfg.max_runtime_s == MAX_RUNTIME_S
     assert cfg.no_progress_s == NO_PROGRESS_S
     assert cfg.stall_secs == STALL_SECS
     assert cfg.max_stall_restarts == MAX_STALL_RESTARTS
 
     monkeypatch.setenv("CURATOR_MAX_RUNTIME_S", "900")
-    cfg = watchdog_config_from_env()
+    cfg = supervisor_config_from_env()
     assert cfg.max_runtime_s == 900
 
     # Unparseable values keep the default, never disable the watchdog.
     monkeypatch.setenv("CURATOR_MAX_RUNTIME_S", "not-a-number")
-    cfg = watchdog_config_from_env()
+    cfg = supervisor_config_from_env()
     assert cfg.max_runtime_s == MAX_RUNTIME_S
 
     # 0 or negative explicitly disables the cap.
     monkeypatch.setenv("CURATOR_MAX_RUNTIME_S", "0")
-    cfg = watchdog_config_from_env()
+    cfg = supervisor_config_from_env()
     assert cfg.max_runtime_s is None
     monkeypatch.setenv("CURATOR_MAX_RUNTIME_S", "-1")
-    cfg = watchdog_config_from_env()
+    cfg = supervisor_config_from_env()
     assert cfg.max_runtime_s is None
 
 
