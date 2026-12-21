@@ -1505,10 +1505,12 @@ if (typeof document !== 'undefined') {
                         ${renderRecent(parts.recent)}
                     </div>
                     <div class="curator-col-side">
-                        ${renderModels(payload.trackRecord || {}, jobs, pricingSummary)}
                         ${renderProviders(providerStatus)}
                         ${renderPreview()}
                         ${renderRoutes(health, routes, pricingSummary)}
+                    </div>
+                    <div class="curator-col-full">
+                        ${renderModels(payload.trackRecord || {}, jobs, pricingSummary)}
                     </div>
                 </div>`;
         }
