@@ -478,3 +478,68 @@ def test_client_honours_env_agent_dir(tmp_path: Path, monkeypatch: pytest.Monkey
     assert client.agent_dir == tmp_path / "env-agent"
     assert client.sessions_dir == tmp_path / "env-agent" / "sessions"
     monkeypatch.delenv("CURATOR_PI_HOME")
+
+
+def test_session_detail_aggregates_pi_token_usage(tmp_path: Path):
+    sessions_dir = tmp_path / "sessions"
+    client = PiClient(agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
+    write_session(
+        sessions_dir,
+        "sess-tokens",
+        "/some/worktree",
+        [
+            {
+                "type": "message",
+                "id": "a1",
+                "parentId": "",
+                "timestamp": "2026-01-01T00:00:01.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "hi"}],
+                    "usage": {"input": 10, "output": 5, "cacheRead": 2, "cacheWrite": 1, "totalTokens": 18},
+                },
+            },
+            {
+                "type": "message",
+                "id": "u1",
+                "parentId": "a1",
+                "timestamp": "2026-01-01T00:00:02.000Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "again"}]},
+            },
+            {
+                "type": "message",
+                "id": "a2",
+                "parentId": "u1",
+                "timestamp": "2026-01-01T00:00:03.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {
+                        "input": 3,
+                        "output": 7,
+                        "reasoning": 4,
+                        "cacheRead": 1,
+                        "cacheWrite": 0,
+                        "totalTokens": 15,
+                    },
+                },
+            },
+        ],
+    )
+    detail = client.session_detail("sess-tokens", cwd="/some/worktree")
+    assert detail is not None
+    assert detail["tokens"] == {
+        "input": 13,
+        "output": 12,
+        "reasoning": 4,
+        "cache": {"read": 3, "write": 1},
+    }
+    from curator.pricing import extract_session_tokens
+
+    assert extract_session_tokens(detail) == {
+        "input": 13,
+        "output": 12,
+        "reasoning": 4,
+        "cache_read": 3,
+        "cache_write": 1,
+    }

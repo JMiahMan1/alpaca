@@ -809,6 +809,7 @@ def create_app(
     # The dispatcher is the source of truth for why a queued job has not
     # started; the API reads it through this hook when enriching job rows.
     curator.wait_reason_for = jobs_pool.wait_reason
+    curator.queued_reason_for = jobs_pool.queued_reason
     pending: set[str] = set()
     pending_lock = threading.Lock()
     # Auto AI review of finished/pushed jobs (CURATOR_AUTO_AI_REVIEW).
@@ -1145,6 +1146,38 @@ def create_app(
                     trigger_auto_ai_review(picked)
             except Exception:
                 log.exception("curator sweep auto-review of pushed jobs failed")
+
+        # 3) Conservative merged-worktree cleanup (never crashes the sweep).
+        try:
+            from .worktree_cleanup import cleanup_merged_worktrees
+
+            roots: list[Path] = []
+            seen_roots: set[str] = set()
+            for row in curator.store.fetchall("SELECT worktree FROM jobs WHERE worktree IS NOT NULL AND worktree != ''"):
+                wt = str(row.get("worktree") or "").strip()
+                if not wt:
+                    continue
+                try:
+                    parent = str(Path(wt).expanduser().resolve().parent)
+                except OSError:
+                    continue
+                if parent not in seen_roots:
+                    seen_roots.add(parent)
+                    roots.append(Path(parent))
+            for candidate in (Path("/app/data"), Path("/app/data/curator/worktrees")):
+                try:
+                    resolved = str(candidate.expanduser().resolve())
+                except OSError:
+                    resolved = str(candidate)
+                if resolved not in seen_roots:
+                    seen_roots.add(resolved)
+                    roots.append(candidate)
+            cleanup = cleanup_merged_worktrees(curator.store, roots)
+            removed = cleanup.get("removed") or []
+            if removed:
+                log.info("curator sweep cleaned %d worktrees: %s", len(removed), [r.get("path") for r in removed])
+        except Exception:
+            log.exception("curator sweep worktree cleanup failed")
 
         return {"routes": report.routes, "probed": probed, "waiting": max(0, len(candidates) - max_probes)}
 
@@ -1567,6 +1600,39 @@ def create_app(
     def reconcile_cancelling() -> dict[str, Any]:
         """Cancel jobs stuck in 'cancelling' whose run is no longer alive."""
         return {"reconciled": reconcile_cancelling_jobs(curator)}
+
+    @app.post("/api/worktrees/cleanup", dependencies=auth)
+    async def worktrees_cleanup(request: Request) -> dict[str, Any]:
+        """Remove merged/superseded curator worktrees (conservative, dry-run supported)."""
+        body = await optional_json_body(request)
+        dry_run = bool((body or {}).get("dry_run", False))
+        roots_raw = (body or {}).get("roots")
+        roots: list[Path] = []
+        if isinstance(roots_raw, list):
+            for item in roots_raw:
+                if isinstance(item, str) and item.strip():
+                    roots.append(Path(item).expanduser())
+        if not roots:
+            seen: set[str] = set()
+            for row in curator.store.fetchall("SELECT worktree FROM jobs WHERE worktree IS NOT NULL AND worktree != ''"):
+                wt = str(row.get("worktree") or "").strip()
+                if not wt:
+                    continue
+                parent = str(Path(wt).expanduser().resolve().parent)
+                if parent not in seen:
+                    seen.add(parent)
+                    roots.append(Path(parent))
+            for candidate in (Path("/app/data"), Path("/app/data/curator/worktrees")):
+                try:
+                    resolved = str(candidate.expanduser().resolve())
+                except OSError:
+                    resolved = str(candidate)
+                if resolved not in seen:
+                    seen.add(resolved)
+                    roots.append(candidate)
+        from .worktree_cleanup import cleanup_merged_worktrees
+
+        return cleanup_merged_worktrees(curator.store, roots, dry_run=dry_run)
 
     # ------------------------------------------------------- notifications
     # Session reminders and job-event subscriptions (docs/MODEL_CURATOR.md

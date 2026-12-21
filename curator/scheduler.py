@@ -428,34 +428,95 @@ class JobDispatcher:
             with self._lock:
                 self._rescan_locked()
 
-    def _gates_open_locked(self, entry: QueueEntry) -> bool:
+    def wait_reason(self, job_id: str) -> str | None:
+        """Why this queued job has not started yet, or None if not queued.
+
+        Returns a short human-readable reason (e.g. "worktree busy") for a
+        job that is still waiting in the dispatcher queue. Returns None when
+        the job is not queued (it is active, finished, or never submitted),
+        which callers render as "no wait reason".
+        """
+        info = self.queued_reason(job_id)
+        if info is None:
+            return None
+        return str(info.get("reason") or "waiting for capacity")
+
+    def queued_reasons(self) -> dict[str, dict[str, Any]]:
+        """Structured wait reasons for every queued job, keyed by job_id."""
+        with self._lock:
+            out: dict[str, dict[str, Any]] = {}
+            for index, entry in enumerate(self._queued, start=1):
+                out[entry.job_id] = self._queued_reason_locked(entry, queue_position=index)
+            return out
+
+    def queued_reason(self, job_id: str) -> dict[str, Any] | None:
+        """Structured wait reason for one queued job, or None if not queued."""
+        job_id = str(job_id or "")
+        with self._lock:
+            for index, entry in enumerate(self._queued, start=1):
+                if entry.job_id == job_id:
+                    return self._queued_reason_locked(entry, queue_position=index)
+            return None
+
+    def _queued_reason_locked(self, entry: QueueEntry, *, queue_position: int) -> dict[str, Any]:
+        code, reason, blocking_job_id, busy_groups = self._blocked_info_locked(entry)
+        return {
+            "code": code,
+            "reason": reason,
+            "blocking_job_id": blocking_job_id,
+            "queue_position": queue_position,
+            "details": {
+                "worktree": entry.worktree or None,
+                "blocking_job_id": blocking_job_id,
+                "active_jobs": len(self._active),
+                "max_active": self._max_active,
+                "busy_groups": busy_groups,
+                "queue_position": queue_position,
+            },
+        }
+
+    def _blocked_info_locked(self, entry: QueueEntry) -> tuple[str, str, str | None, list[str]]:
+        """(code, reason, blocking_job_id, busy_groups) for a queued entry."""
         if entry.wt_key:
             for active in self._active.values():
                 if active.wt_key and active.wt_key == entry.wt_key:
-                    return False
+                    return ("worktree_busy", "worktree busy", active.job_id or None, [])
         if self._max_active > 0 and len(self._active) >= self._max_active:
-            return False
+            return ("max_active_limit", "active job cap reached", None, [])
         if entry.is_local:
             active_local = sum(1 for active in self._active.values() if active.is_local)
             if active_local >= self._local_cap:
-                return False
+                return ("local_gpu_busy", "local GPU slot busy", None, [])
         if self._leases is not None:
-            # Capacity-aware dispatch: the job may start on ANY eligible
-            # group that has a free slot, so one full group (often the
-            # requested model's) never strands it. With no eligible groups
-            # the run's own router decides, exactly as before.
             groups = entry.groups or ((entry.group,) if entry.group else ())
             if entry.is_local:
-                # A local job must also wait for the local GPU group's lease:
-                # an online job using a local fallback holds that group while
-                # ``is_local`` stays False, so active_local alone cannot see it.
                 groups = tuple(name for name in groups if name.startswith("local:"))
             if groups:
-                return any(
-                    len(self._group_holders_locked(name)) < self._leases.capacity(name)
+                busy_groups = [
+                    name
                     for name in groups
-                )
-        return True
+                    if len(self._group_holders_locked(name)) >= self._leases.capacity(name)
+                ]
+                if len(busy_groups) < len(groups):
+                    # At least one eligible group has room; not blocked by capacity.
+                    return ("queued", "waiting for capacity", None, [])
+                return ("provider_capacity", "provider capacity full", None, busy_groups)
+        return ("queued", "waiting for capacity", None, [])
+
+    def _gates_open_locked(self, entry: QueueEntry) -> bool:
+        return self._blocked_reason_locked(entry) is None
+
+    def _blocked_reason_locked(self, entry: QueueEntry) -> str | None:
+        """The first closed gate blocking this entry, as a short label.
+
+        Mirrors ``_gates_open_locked`` gate for gate so the operator-facing
+        wait reason always matches the gate that actually holds the job back.
+        """
+        code, reason, _blocking_job_id, _busy_groups = self._blocked_info_locked(entry)
+        if code == "queued":
+            # "queued" means no blocking gate was found (waiting for capacity / ready).
+            return None
+        return reason
 
     def _group_holders_locked(self, group: str) -> set[str]:
         """Who holds a slot of this group right now.

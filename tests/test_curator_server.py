@@ -1686,3 +1686,142 @@ def test_multiline_explicit_title_is_collapsed(api, tmp_path, worktree, monkeypa
     assert "\t" not in brief_text.split("\n", 1)[0]
     job = client.get(f"/api/jobs/{body['job_id']}").json()
     assert job["title"] == "Fix the widget"
+
+
+def test_queued_job_fallback_reports_worktree_busy(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path)))
+    now = utc_now_iso()
+    store.execute(
+        "INSERT INTO jobs (id, title, brief_path, worktree, branch, harness, state, priority, lane, kind,"
+        " branch_generation, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("job_running", "Running job", "/tmp/a.md", str(tmp_path / "wt"), "curator/a", "opencode", "running", 1, 1,
+         "backend_agentic", 1, now, now),
+    )
+    store.execute(
+        "INSERT INTO jobs (id, title, brief_path, worktree, branch, harness, state, priority, lane, kind,"
+        " branch_generation, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("job_waiting", "Waiting job", "/tmp/b.md", str(tmp_path / "wt"), "curator/b", "opencode", "queued", 1, 1,
+         "backend_agentic", 1, now, now),
+    )
+    rows = {row["id"]: row for row in api.jobs(limit=10)}
+    waiting = rows["job_waiting"]
+    assert waiting["wait_reason"] == "worktree busy"
+    assert waiting["queued_reason"] == "worktree busy"
+    assert waiting["queued_reason_code"] == "worktree_busy"
+    assert waiting["queued_blocking_job_id"] == "job_running"
+    assert waiting["queued_blocking_title"] == "Running job"
+    assert waiting["queue_position"] == 1
+    assert waiting["queued_details"]["worktree"] == str(tmp_path / "wt")
+    assert waiting["queued_details"]["blocking_job_id"] == "job_running"
+    store.close()
+
+
+def test_non_queued_job_has_no_queued_reason_fields(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path)))
+    now = utc_now_iso()
+    store.execute(
+        "INSERT INTO jobs (id, title, brief_path, worktree, branch, harness, state, priority, lane, kind,"
+        " branch_generation, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("job_done", "Done job", "/tmp/a.md", str(tmp_path / "wt"), "curator/a", "opencode", "done", 1, 1,
+         "backend_agentic", 1, now, now),
+    )
+    row = api.job("job_done")
+    assert row is not None
+    assert row["wait_reason"] is None
+    assert row["queued_reason"] is None
+    assert row["queued_reason_code"] is None
+    assert row["queued_blocking_job_id"] is None
+    assert row["queued_blocking_title"] is None
+    assert row["queue_position"] is None
+    assert row["queued_details"] is None
+    store.close()
+
+
+def test_dispatcher_reports_max_active_and_provider_capacity(tmp_path):
+    from curator.scheduler import JobDispatcher, LeaseManager, QueueEntry
+
+    store = Store(tmp_path / "curator.db")
+    leases = LeaseManager(store)
+    leases.set_capacity("account:openrouter", 1)
+    dispatcher = JobDispatcher(leases=leases, local_cap=1, max_active=1, rescan_s=0)
+
+    # Fake active entry to consume max_active.
+    active = QueueEntry(job_id="job_active", fn=lambda: None, lane=1, priority=1, seq=999, is_local=False, group="account:openrouter", groups=("account:openrouter",))
+    with dispatcher._lock:
+        dispatcher._active[123] = active
+        dispatcher._queued.append(QueueEntry(job_id="job_cap", fn=lambda: None, lane=1, priority=1, seq=1, is_local=False, group="account:openrouter", groups=("account:openrouter",)))
+    reason = dispatcher.queued_reason("job_cap")
+    assert reason is not None
+    assert reason["code"] == "max_active_limit"
+    assert reason["reason"] == "active job cap reached"
+    assert reason["details"]["max_active"] == 1
+
+    # Remove active cap pressure but make provider capacity full.
+    with dispatcher._lock:
+        dispatcher._active.clear()
+        dispatcher._max_active = 0
+        # Hold the only slot.
+        leases.acquire("account:openrouter", "other_job")
+    reason = dispatcher.queued_reason("job_cap")
+    assert reason is not None
+    assert reason["code"] == "provider_capacity"
+    assert reason["reason"] == "provider capacity full"
+    assert "account:openrouter" in reason["details"]["busy_groups"]
+    store.close()
+
+
+def test_backfill_attempt_tokens_does_not_double_provider_prefix(tmp_path):
+    store = Store(tmp_path / "curator.db")
+
+    class DetailHarness(FakeHarness):
+        def session_detail(self, session_id, *, cwd):
+            return {
+                "tokens": {
+                    "input": 10,
+                    "output": 20,
+                    "reasoning": 0,
+                    "cache": {"read": 0, "write": 0},
+                }
+            }
+
+    api = CuratorAPI(store, harness=DetailHarness(worktree=str(tmp_path)))
+    now = utc_now_iso()
+    store.execute(
+        "INSERT INTO jobs (id, title, brief_path, worktree, branch, harness, state, priority, lane, kind,"
+        " branch_generation, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("job1", "t", "/tmp/a.md", str(tmp_path), "curator/a", "opencode", "done", 1, 1,
+         "backend_agentic", 1, now, now),
+    )
+    seed_route(
+        store,
+        "route_openrouter_qwen",
+        provider_id="openrouter",
+        native_id="openrouter/qwen/qwen3.6-plus:free",
+        free=0,
+        privacy_class="hosted_paid",
+        access_type="paid_api",
+        tool_support=1,
+        enabled=1,
+        tombstoned=0,
+        price_in_microusd=1000,
+        price_out_microusd=2000,
+    )
+    store.execute(
+        "INSERT INTO attempts (id, job_id, route_id, attempt_number, started_at, session_id, result_class)"
+        " VALUES (?,?,?,?,?,?,?)",
+        ("att1", "job1", "route_openrouter_qwen", 1, now, "sess-1", "finished"),
+    )
+
+    result = api.backfill_attempt_tokens(limit=10)
+    assert result["updated"] == 1
+    row = store.fetchone("SELECT estimated_cost_source FROM attempts WHERE id='att1'")
+    assert row is not None
+    assert row["estimated_cost_source"] == "openrouter/qwen/qwen3.6-plus:free"
+    assert not row["estimated_cost_source"].startswith("openrouter/openrouter/")
+    store.close()

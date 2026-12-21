@@ -1,0 +1,492 @@
+"""Automatic cleanup of merged Curator worktrees and their curator/* branches.
+
+This is conservative: a worktree is removed only when every safety check
+passes, so dirty or unmerged work is never lost and active jobs are never
+disturbed. Used by the periodic sweep and the manual cleanup endpoint.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .harness import canonical
+from .store import Store, iso_to_epoch
+
+log = logging.getLogger("curator.worktree_cleanup")
+
+DEFAULT_GRACE_S = 300
+GRACE_ENV = "CURATOR_WORKTREE_CLEANUP_GRACE_S"
+
+# States that mean a job is still occupying or waiting on its worktree.
+ACTIVE_JOB_STATES = frozenset({"queued", "running", "cancelling", "awaiting_review", "needs_human"})
+
+# Review decisions that count as "accepted" for the superseded/cherry-picked path.
+ACCEPTED_REVIEW_DECISIONS = frozenset({"accepted", "accepted_with_fixes", "committed_and_pushed"})
+
+# Branches that must never be deleted automatically.
+PROTECTED_BRANCHES = frozenset({"main", "master", "microservices"})
+
+
+@dataclass
+class CmdResult:
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+def _run_git(args: list[str], *, cwd: str | Path | None = None, timeout: float = 30.0) -> CmdResult:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd) if cwd is not None else None,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return CmdResult(proc.returncode, proc.stdout or "", proc.stderr or "")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return CmdResult(1, "", str(exc))
+
+
+def cleanup_grace_s() -> int:
+    raw = os.environ.get(GRACE_ENV, "").strip()
+    if not raw:
+        return DEFAULT_GRACE_S
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning("%s=%r is not an integer; using %s", GRACE_ENV, raw, DEFAULT_GRACE_S)
+        return DEFAULT_GRACE_S
+    return max(0, value)
+
+
+def _is_linked_worktree(path: Path) -> bool:
+    """True only for a git linked worktree (a .git file), never a base repo."""
+    git_entry = path / ".git"
+    # A linked worktree has .git as a file pointing at the main repo's
+    # worktrees metadata. A base repo has .git as a directory.
+    return git_entry.is_file()
+
+
+def _is_git_dir(path: Path) -> bool:
+    git_entry = path / ".git"
+    return git_entry.is_dir() or git_entry.is_file()
+
+
+def discover_candidate_worktrees(roots: list[Path]) -> list[Path]:
+    """Child linked worktrees under roots, skipping hidden/non-git/base repos."""
+    found: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        try:
+            root = root.resolve()
+        except OSError:
+            continue
+        if not root.is_dir():
+            continue
+        try:
+            children = sorted(root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for child in children:
+            name = child.name
+            if name.startswith("."):
+                continue
+            try:
+                if not child.is_dir():
+                    continue
+            except OSError:
+                continue
+            if not _is_linked_worktree(child):
+                # Skips base repos (.git directory), non-git dirs, and anything else.
+                continue
+            key = canonical(str(child))
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(child)
+    return found
+
+
+def _base_repo_for_worktree(worktree: Path) -> Path | None:
+    """Resolve the base repository that owns this linked worktree."""
+    common = _run_git(["-C", str(worktree), "rev-parse", "--git-common-dir"])
+    if common.returncode != 0:
+        return None
+    raw = common.stdout.strip()
+    if not raw:
+        return None
+    common_path = Path(raw)
+    if not common_path.is_absolute():
+        common_path = (worktree / common_path).resolve()
+    else:
+        common_path = common_path.resolve()
+    # common dir is usually <base>/.git; the base repo is its parent.
+    if common_path.name == ".git":
+        return common_path.parent
+    # In some layouts (bare-ish or unusual), fall back to --show-toplevel of common.
+    return common_path.parent
+
+
+def _worktree_branch(worktree: Path) -> str | None:
+    res = _run_git(["-C", str(worktree), "rev-parse", "--abbrev-ref", "HEAD"])
+    if res.returncode != 0:
+        return None
+    branch = res.stdout.strip()
+    if not branch or branch == "HEAD":
+        return None
+    return branch
+
+
+def _head_sha(worktree: Path) -> str | None:
+    res = _run_git(["-C", str(worktree), "rev-parse", "HEAD"])
+    if res.returncode != 0:
+        return None
+    sha = res.stdout.strip()
+    return sha or None
+
+
+def _is_dirty(worktree: Path) -> bool:
+    res = _run_git(["-C", str(worktree), "status", "--porcelain"])
+    if res.returncode != 0:
+        # Unknown status is unsafe to delete.
+        return True
+    return bool(res.stdout.strip())
+
+
+def _jobs_for_worktree(store: Store, worktree: Path) -> list[dict[str, Any]]:
+    target = canonical(str(worktree))
+    rows = store.fetchall(
+        "SELECT id, worktree, state, updated_at, created_at, kind, brief_path FROM jobs ORDER BY updated_at DESC"
+    )
+    matched: list[dict[str, Any]] = []
+    for row in rows:
+        wt = row.get("worktree") or ""
+        if wt and canonical(str(wt)) == target:
+            matched.append(dict(row))
+    return matched
+
+
+def _newest_job(jobs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not jobs:
+        return None
+    # rows already ordered by updated_at DESC, but be explicit/robust.
+    def key(row: dict[str, Any]) -> str:
+        return str(row.get("updated_at") or row.get("created_at") or "")
+    return max(jobs, key=key)
+
+
+def _job_updated_epoch(job: dict[str, Any]) -> float | None:
+    for key in ("updated_at", "created_at"):
+        raw = job.get(key)
+        if not raw:
+            continue
+        ts = iso_to_epoch(str(raw))
+        if ts is not None:
+            return ts
+    return None
+
+
+def _grace_elapsed(newest: dict[str, Any] | None, grace_s: int, *, now: float | None = None) -> bool:
+    if grace_s <= 0:
+        return True
+    if newest is None:
+        return True
+    updated = _job_updated_epoch(newest)
+    if updated is None:
+        # Unknown age is unsafe to delete.
+        return False
+    now_ts = time.time() if now is None else now
+    return (now_ts - updated) >= grace_s
+
+
+def _list_worktrees(base_repo: Path) -> list[dict[str, str]]:
+    res = _run_git(["-C", str(base_repo), "worktree", "list", "--porcelain"])
+    if res.returncode != 0:
+        return []
+    entries: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        if not line.strip():
+            if current:
+                entries.append(current)
+                current = {}
+            continue
+        if line.startswith("worktree "):
+            current["worktree"] = line[len("worktree "):].strip()
+        elif line.startswith("HEAD "):
+            current["head"] = line[len("HEAD "):].strip()
+        elif line.startswith("branch "):
+            current["branch"] = line[len("branch "):].strip()
+        elif line == "detached":
+            current["detached"] = "1"
+    if current:
+        entries.append(current)
+    return entries
+
+
+def _gitdir_points_into(candidate: Path, other_worktree: Path) -> bool:
+    """True if other_worktree's .git gitdir reference resolves inside candidate."""
+    git_entry = other_worktree / ".git"
+    try:
+        if not git_entry.is_file():
+            return False
+        raw = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    if not raw.lower().startswith("gitdir:"):
+        return False
+    target = raw.split(":", 1)[1].strip()
+    if not target:
+        return False
+    target_path = Path(target)
+    if not target_path.is_absolute():
+        target_path = (other_worktree / target_path).resolve()
+    else:
+        target_path = target_path.resolve()
+    try:
+        cand = candidate.resolve()
+    except OSError:
+        cand = candidate
+    try:
+        target_path.relative_to(cand)
+        return True
+    except ValueError:
+        return False
+
+
+def _other_worktree_references(candidate: Path, base_repo: Path) -> str | None:
+    """Reason string if any other worktree's .git gitdir points into candidate."""
+    try:
+        cand = candidate.resolve()
+    except OSError:
+        cand = candidate
+    for entry in _list_worktrees(base_repo):
+        other = entry.get("worktree")
+        if not other:
+            continue
+        try:
+            other_path = Path(other).resolve()
+        except OSError:
+            other_path = Path(other)
+        if other_path == cand:
+            continue
+        if _gitdir_points_into(candidate, other_path):
+            return f"referenced by other worktree {other}"
+    # Fallback: scan common sibling dirs for .git files pointing into candidate.
+    # This catches worktrees not registered in the base repo's list but still linked.
+    for root in [candidate.parent, base_repo.parent]:
+        try:
+            children = list(root.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            try:
+                if not child.is_dir():
+                    continue
+                other_path = child.resolve()
+            except OSError:
+                continue
+            if other_path == cand:
+                continue
+            git_entry = child / ".git"
+            if not git_entry.exists() or not git_entry.is_file():
+                continue
+            if _gitdir_points_into(candidate, child):
+                return f"referenced by other worktree {child}"
+    return None
+
+
+def _default_refs(base_repo: Path) -> list[str]:
+    refs: list[str] = []
+    # Preferred explicit refs in order.
+    for name in ("origin/microservices", "origin/main", "microservices", "main"):
+        res = _run_git(["-C", str(base_repo), "rev-parse", "--verify", "--quiet", name])
+        if res.returncode == 0 and res.stdout.strip():
+            refs.append(name)
+    # Base repo HEAD as fallback (resolved to SHA so it is unambiguous when
+    # evaluated from inside another worktree).
+    head = _run_git(["-C", str(base_repo), "rev-parse", "--verify", "--quiet", "HEAD"])
+    if head.returncode == 0 and head.stdout.strip():
+        refs.append(head.stdout.strip())
+    # Deduplicate while preserving order.
+    seen: set[str] = set()
+    out: list[str] = []
+    for ref in refs:
+        if ref in seen:
+            continue
+        seen.add(ref)
+        out.append(ref)
+    return out
+
+
+def _is_ancestor(worktree: Path, ref: str) -> bool:
+    res = _run_git(["-C", str(worktree), "merge-base", "--is-ancestor", "HEAD", ref])
+    return res.returncode == 0
+
+
+def _commit_subjects(repo: Path, rev_range: str, *, limit: int = 400) -> list[str]:
+    res = _run_git(["-C", str(repo), "log", "--format=%s", f"--max-count={limit}", rev_range])
+    if res.returncode != 0:
+        return []
+    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+
+def _subjects_present_in_ref(worktree: Path, ref: str, base_repo: Path) -> bool:
+    # All commits in <ref>..HEAD present in <ref> by matching commit subject (last 400 commits).
+    subjects = _commit_subjects(worktree, f"{ref}..HEAD", limit=400)
+    if not subjects:
+        # No commits ahead means nothing to verify as superseded; treat as not "superseded by subjects".
+        return False
+    ref_subjects = set(_commit_subjects(base_repo, ref, limit=400))
+    if not ref_subjects:
+        return False
+    return all(subject in ref_subjects for subject in subjects)
+
+
+def _latest_job_review_accepted(store: Store, job_id: str) -> bool:
+    row = store.fetchone(
+        "SELECT decision FROM reviews WHERE job_id=? ORDER BY round DESC, created_at DESC LIMIT 1",
+        (job_id,),
+    )
+    if row is None:
+        return False
+    return str(row.get("decision") or "") in ACCEPTED_REVIEW_DECISIONS
+
+
+def _is_merged_or_superseded(worktree: Path, base_repo: Path, store: Store, jobs: list[dict[str, Any]]) -> tuple[bool, str]:
+    refs = _default_refs(base_repo)
+    if not refs:
+        return False, "no base ref found"
+    for ref in refs:
+        if _is_ancestor(worktree, ref):
+            return True, f"merged into {ref}"
+    # Superseded/cherry-picked path.
+    newest = _newest_job(jobs)
+    if newest is None:
+        return False, "no jobs for worktree"
+    if str(newest.get("state") or "") != "done":
+        return False, f"latest job state is {newest.get('state')!r}"
+    if not _latest_job_review_accepted(store, str(newest.get("id") or "")):
+        return False, "latest job review not accepted"
+    for ref in refs:
+        if _subjects_present_in_ref(worktree, ref, base_repo):
+            return True, f"superseded into {ref} (subjects matched)"
+    return False, "not merged or superseded into base ref"
+
+
+def _remove_worktree(base_repo: Path, worktree: Path) -> tuple[bool, str]:
+    res = _run_git(["-C", str(base_repo), "worktree", "remove", "--force", str(worktree)])
+    if res.returncode != 0:
+        # Fallback: try plain remove without --force (should already be clean), then prune.
+        res2 = _run_git(["-C", str(base_repo), "worktree", "remove", str(worktree)])
+        if res2.returncode != 0:
+            return False, (res.stderr or res.stdout or res2.stderr or res2.stdout).strip() or "worktree remove failed"
+    _run_git(["-C", str(base_repo), "worktree", "prune"])
+    # If directory still exists (metadata removed but dir left), remove only if it's not a git dir.
+    if worktree.exists() and not _is_git_dir(worktree):
+        try:
+            import shutil
+            shutil.rmtree(worktree)
+        except OSError:
+            pass
+    return True, "removed"
+
+
+def _delete_branch_if_safe(base_repo: Path, branch: str | None) -> tuple[bool, str]:
+    if not branch:
+        return False, "no branch"
+    if branch in PROTECTED_BRANCHES:
+        return False, f"protected branch {branch}"
+    if not branch.startswith("curator/"):
+        return False, f"non-curator branch {branch}"
+    # Never delete if it's currently checked out anywhere.
+    for entry in _list_worktrees(base_repo):
+        b = str(entry.get("branch") or "")
+        if b.startswith("refs/heads/"):
+            b = b[len("refs/heads/"):]
+        if b == branch:
+            return False, f"branch checked out at {entry.get('worktree')}"
+    res = _run_git(["-C", str(base_repo), "branch", "-D", branch])
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout).strip() or "branch delete failed"
+    return True, "deleted"
+
+
+def cleanup_merged_worktrees(
+    store: Store,
+    roots: list[Path],
+    *,
+    grace_s: int | None = None,
+    dry_run: bool = False,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Remove merged/superseded curator worktrees under roots.
+
+    Returns {"removed": [...], "skipped": [{"path": ..., "reason": ...}], "dry_run": bool}.
+    """
+    grace = cleanup_grace_s() if grace_s is None else max(0, int(grace_s))
+    removed: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    for worktree in discover_candidate_worktrees(roots):
+        wt_path = str(worktree)
+        try:
+            jobs = _jobs_for_worktree(store, worktree)
+            # 1. No active/occupying job.
+            active = [j for j in jobs if str(j.get("state") or "") in ACTIVE_JOB_STATES]
+            if active:
+                skipped.append({"path": wt_path, "reason": f"active jobs: {sorted({str(j.get('state')) for j in active})}"})
+                continue
+            # 2. Grace period elapsed.
+            newest = _newest_job(jobs)
+            if not _grace_elapsed(newest, grace, now=now):
+                skipped.append({"path": wt_path, "reason": "grace period not elapsed"})
+                continue
+            # 3. Clean working tree.
+            if _is_dirty(worktree):
+                skipped.append({"path": wt_path, "reason": "dirty working tree"})
+                continue
+            # Resolve base repo (needed for checks 4,5 and removal).
+            base_repo = _base_repo_for_worktree(worktree)
+            if base_repo is None or not base_repo.exists():
+                skipped.append({"path": wt_path, "reason": "base repo not found"})
+                continue
+            # 4. No other worktree's .git gitdir file points into this directory.
+            ref_reason = _other_worktree_references(worktree, base_repo)
+            if ref_reason:
+                skipped.append({"path": wt_path, "reason": ref_reason})
+                continue
+            # 5. Verified merged/superseded.
+            merged, reason = _is_merged_or_superseded(worktree, base_repo, store, jobs)
+            if not merged:
+                skipped.append({"path": wt_path, "reason": reason})
+                continue
+            branch = _worktree_branch(worktree)
+            if dry_run:
+                removed.append({"path": wt_path, "branch": branch, "reason": reason, "dry_run": True})
+                continue
+            ok, msg = _remove_worktree(base_repo, worktree)
+            if not ok:
+                skipped.append({"path": wt_path, "reason": f"remove failed: {msg}"})
+                continue
+            branch_deleted, branch_msg = _delete_branch_if_safe(base_repo, branch)
+            removed.append(
+                {
+                    "path": wt_path,
+                    "branch": branch,
+                    "reason": reason,
+                    "branch_deleted": branch_deleted,
+                    "branch_note": branch_msg,
+                }
+            )
+        except Exception as exc:
+            log.warning("worktree cleanup skipped %s: %s", wt_path, exc)
+            skipped.append({"path": wt_path, "reason": f"error: {exc}"})
+    return {"removed": removed, "skipped": skipped, "dry_run": bool(dry_run)}

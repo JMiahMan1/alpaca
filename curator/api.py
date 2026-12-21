@@ -432,6 +432,9 @@ class CuratorAPI:
         # (job_id) -> short reason or None. Set by the HTTP service to the
         # live JobDispatcher; without it a worktree/capacity fallback is used.
         self.wait_reason_for: Callable[[str], str | None] | None = None
+        # Optional callback that returns a structured queued reason dict for a
+        # queued job, or None when not queued. Set by the HTTP service.
+        self.queued_reason_for: Callable[[str], dict[str, Any] | None] | None = None
         self.catalog = Catalog(self.store, clock=clock)
         self.opencode_config_dir = opencode_config_dir
         self.probes = ProbeRunner(self.store, executor=probe_executor, clock=clock)
@@ -463,6 +466,7 @@ class CuratorAPI:
             printer=printer,
             on_event=on_event,
             probe_runner=self.probes,
+            harness_for=self.harness_for,
         )
 
     def _quiesce_entry(self, entry: Any) -> None:
@@ -895,9 +899,15 @@ class CuratorAPI:
                 computed = calculate_cost_microusd(tokens, representative)
                 if computed is not None:
                     would_have_cost_usd = round(computed / 1_000_000, 6)
-                rate_source = rate_source or (
-                    f"{representative.get('provider_id')}/{representative.get('native_id')}" if representative.get("provider_id") else representative.get("native_id")
-                )
+                if not rate_source:
+                    rep_native = str(representative.get("native_id") or "")
+                    rep_prov = str(representative.get("provider_id") or "")
+                    if rep_native and "/" in rep_native:
+                        rate_source = rep_native
+                    elif rep_prov and rep_native:
+                        rate_source = f"{rep_prov}/{rep_native}"
+                    else:
+                        rate_source = rep_native or rep_prov or None
                 rate_kind = rate_kind or pricing.get("rate_kind")
                 rate_per_1m = {
                     "input": representative.get("price_in_microusd"),
@@ -1028,11 +1038,14 @@ class CuratorAPI:
                 estimated_cost = calculate_cost_microusd(tokens, representative)
                 source = None
                 if representative:
-                    source = (
-                        f"{representative.get('provider_id')}/{representative.get('native_id')}"
-                        if representative.get("provider_id")
-                        else representative.get("native_id")
-                    )
+                    rep_native = str(representative.get("native_id") or "")
+                    rep_prov = str(representative.get("provider_id") or "")
+                    if rep_native and "/" in rep_native:
+                        source = rep_native
+                    elif rep_prov and rep_native:
+                        source = f"{rep_prov}/{rep_native}"
+                    else:
+                        source = rep_native or rep_prov or None
                 self.store.execute(
                     "UPDATE attempts SET tokens_in=?, tokens_out=?, tokens_reasoning=?, tokens_cache_read=?,"
                     " tokens_cache_write=?, estimated_cost_microusd=?, estimated_cost_source=?, estimated_rate_kind=?"
@@ -1637,22 +1650,66 @@ class CuratorAPI:
         fallback runs: another active job on the same worktree means the
         worktree gate, otherwise the job is simply waiting for capacity.
         """
+        info = self._queued_reason_for_row(row, rows)
+        if info is None:
+            return None
+        return str(info.get("reason") or "waiting for capacity")
+
+    def _queued_reason_for_row(self, row: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Structured wait reason for a queued/requested job, or None otherwise."""
         state = row.get("state")
         if state not in ("requested", "queued"):
             return None
-        if self.wait_reason_for is not None:
+        job_id = str(row.get("id") or "")
+        if self.queued_reason_for is not None:
             try:
-                return self.wait_reason_for(str(row["id"]))
+                info = self.queued_reason_for(job_id)
+                if info is not None:
+                    return info
             except Exception:
-                pass  # Fall through to the derivation below; never fail a read.
-        worktree = row.get("worktree")
-        if worktree:
+                pass
+        # Fallback when no dispatcher is attached.
+        try:
+            from .harness import canonical
+        except Exception:
+            canonical = lambda value: str(value or "")  # type: ignore[assignment]
+        worktree = str(row.get("worktree") or "")
+        wt_key = canonical(worktree) if worktree else ""
+        blocking_job_id = None
+        if wt_key:
             for other in rows:
                 if other is row:
                     continue
-                if other.get("worktree") == worktree and other.get("state") in RUNNING_JOB_STATES:
-                    return "worktree busy"
-        return "waiting for capacity"
+                other_wt = str(other.get("worktree") or "")
+                if other_wt and canonical(other_wt) == wt_key and other.get("state") in RUNNING_JOB_STATES:
+                    blocking_job_id = str(other.get("id") or "") or None
+                    break
+        queued_rows = [r for r in rows if r.get("state") in ("requested", "queued")]
+        queue_position = None
+        for index, queued in enumerate(queued_rows, start=1):
+            if queued is row or str(queued.get("id") or "") == job_id:
+                queue_position = index
+                break
+        if blocking_job_id:
+            code = "worktree_busy"
+            reason = "worktree busy"
+        else:
+            code = "queued"
+            reason = "waiting for capacity"
+        return {
+            "code": code,
+            "reason": reason,
+            "blocking_job_id": blocking_job_id,
+            "queue_position": queue_position,
+            "details": {
+                "worktree": worktree or None,
+                "blocking_job_id": blocking_job_id,
+                "active_jobs": sum(1 for r in rows if r.get("state") in RUNNING_JOB_STATES),
+                "max_active": 0,
+                "busy_groups": [],
+                "queue_position": queue_position,
+            },
+        }
 
     def _enrich_jobs(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Add per-job summaries with a few set-based queries, not per-field loops.
@@ -1788,12 +1845,32 @@ class CuratorAPI:
             # heading; historical jobs with no stored title fall back to the
             # heading, then to the first meaningful brief line.
             title = stored or heading or fallback
+            queued_info = self._queued_reason_for_row(row, rows)
+            blocking_title = None
+            if queued_info and queued_info.get("blocking_job_id"):
+                blocking_id = str(queued_info.get("blocking_job_id"))
+                for other in rows:
+                    if str(other.get("id") or "") == blocking_id:
+                        blocking_title = other.get("title")
+                        if blocking_title is None:
+                            # Compute a lightweight title for the blocking job if missing.
+                            other_brief = other.get("brief_path")
+                            if other_brief:
+                                heading, fallback = _brief_heading_and_fallback(other_brief)
+                                blocking_title = (other.get("title") or "").strip() or heading or fallback
+                        break
             row.update(
                 {
                     "model": model,
                     "model_provider_id": provider_id,
                     "provider": provider_id,
-                    "wait_reason": self._wait_reason_for_row(row, rows),
+                    "wait_reason": (queued_info or {}).get("reason") if queued_info is not None else None,
+                    "queued_reason": (queued_info or {}).get("reason") if queued_info is not None else None,
+                    "queued_reason_code": (queued_info or {}).get("code") if queued_info is not None else None,
+                    "queued_blocking_job_id": (queued_info or {}).get("blocking_job_id") if queued_info is not None else None,
+                    "queued_blocking_title": blocking_title,
+                    "queue_position": (queued_info or {}).get("queue_position") if queued_info is not None else None,
+                    "queued_details": (queued_info or {}).get("details") if queued_info is not None else None,
                     "attempts": len(job_attempts),
                     "started_at": started_at,
                     "ended_at": ended_at,

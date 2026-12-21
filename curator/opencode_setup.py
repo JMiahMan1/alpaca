@@ -175,10 +175,10 @@ def _load_opencode_config(config_dir: Path) -> dict[str, Any]:
     """
     jsonc = config_dir / "opencode.jsonc"
     json_file = config_dir / "opencode.json"
-    target = jsonc if jsonc.exists() else json_file
-    if not target or not target.exists():
-        return {}
     try:
+        target = jsonc if jsonc.exists() else json_file
+        if not target.exists():
+            return {}
         return json.loads(_strip_jsonc(target.read_text()))
     except (OSError, ValueError):
         return {}
@@ -304,8 +304,8 @@ def sync_local_provider(
     # Write back valid JSON to the file that existed, otherwise opencode.jsonc.
     jsonc = config_dir / "opencode.jsonc"
     json_file = config_dir / "opencode.json"
-    target = jsonc if jsonc.exists() else (json_file if json_file.exists() else jsonc)
     try:
+        target = jsonc if jsonc.exists() else (json_file if json_file.exists() else jsonc)
         tmp = target.with_name(target.name + ".tmp")
         tmp.write_text(json.dumps(config, indent=2) + "\n")
         os.replace(tmp, target)

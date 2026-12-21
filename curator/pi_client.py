@@ -370,7 +370,44 @@ class PiClient:
         if path is None:
             return None
         header = _first_entry(path)
-        return self._session_raw(path, header or {}) if header else None
+        if header is None:
+            return None
+        raw = self._session_raw(path, header)
+        entries = read_entries(path)
+        inp = out = reasoning = cache_read = cache_write = 0
+        saw_usage = False
+        for entry in entries:
+            if entry.get("type") != "message":
+                continue
+            message = _message_of(entry)
+            if message.get("role") != "assistant":
+                continue
+            usage = message.get("usage")
+            if not isinstance(usage, dict):
+                continue
+            saw_usage = True
+
+            def _int(value: Any) -> int:
+                try:
+                    if value is None or isinstance(value, bool):
+                        return 0
+                    return int(value)
+                except (TypeError, ValueError):
+                    return 0
+
+            inp += _int(usage.get("input"))
+            out += _int(usage.get("output"))
+            reasoning += _int(usage.get("reasoning"))
+            cache_read += _int(usage.get("cacheRead"))
+            cache_write += _int(usage.get("cacheWrite"))
+        if saw_usage:
+            raw["tokens"] = {
+                "input": inp,
+                "output": out,
+                "reasoning": reasoning,
+                "cache": {"read": cache_read, "write": cache_write},
+            }
+        return raw
 
     def last_message(self, session_id: str, *, cwd: str) -> dict[str, Any] | None:
         """The newest activity of a session, in the watchdog's message shape.

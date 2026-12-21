@@ -803,9 +803,11 @@ class Supervisor:
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         probe_runner: ProbeRunner | None = None,
         git_factory: Callable[[str], GitRepo] | None = None,
+        harness_for: Callable[[str], HarnessClient | None] | None = None,
     ) -> None:
         self.store = store
         self.harness = harness
+        self.harness_for = harness_for
         self.launcher = launcher
         # Per job: sessions its pre-flight interrupted. They belong to earlier
         # runs (a cancelled job, a restart); interrupting them made them look
@@ -2312,7 +2314,16 @@ class Supervisor:
         if not session_id:
             return
         try:
-            detail = self.harness.session_detail(session_id, cwd=job.get("worktree") or "")
+            harness_name = str(job.get("harness") or "opencode")
+            harness = self.harness
+            if self.harness_for is not None:
+                try:
+                    resolved = self.harness_for(harness_name)
+                except Exception:
+                    resolved = None
+                if resolved is not None:
+                    harness = resolved
+            detail = harness.session_detail(session_id, cwd=job.get("worktree") or "")
             tokens = extract_session_tokens(detail)
             if not tokens:
                 return
@@ -2328,7 +2339,14 @@ class Supervisor:
             estimated_cost = calculate_cost_microusd(tokens, representative)
             source = None
             if representative:
-                source = f"{representative.get('provider_id')}/{representative.get('native_id')}" if representative.get("provider_id") else representative.get("native_id")
+                rep_native = str(representative.get("native_id") or "")
+                rep_prov = str(representative.get("provider_id") or "")
+                if rep_native and "/" in rep_native:
+                    source = rep_native
+                elif rep_prov and rep_native:
+                    source = f"{rep_prov}/{rep_native}"
+                else:
+                    source = rep_native or rep_prov or None
             self.store.execute(
                 "UPDATE attempts SET tokens_in=?, tokens_out=?, tokens_reasoning=?, tokens_cache_read=?,"
                 " tokens_cache_write=?, estimated_cost_microusd=?, estimated_cost_source=?, estimated_rate_kind=?"
