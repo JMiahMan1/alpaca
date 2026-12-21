@@ -1495,6 +1495,8 @@
                          #view-curator .curator-queued { background:rgba(45,212,191,0.12); color:#2dd4bf; border-color:rgba(45,212,191,0.3); }
                          #view-curator .curator-now-item { display:flex; flex-wrap:wrap; gap:0.75rem; align-items:flex-start; justify-content:space-between; padding:0.6rem 0; border-bottom:1px solid rgba(148,163,184,0.12); min-height:44px; }
                          #view-curator .curator-now-main { flex:1 1 220px; min-width:0; }
+                         #view-curator button.curator-now-main { background:none; border:none; padding:0; margin:0; text-align:left; color:inherit; cursor:pointer; font:inherit; display:block; }
+                         #view-curator .curator-now-summary { display:flex; flex-wrap:wrap; gap:0.35rem 0.5rem; align-items:center; margin:0 0 0.5rem 0; }
                          #view-curator .curator-now-title { color:#e2e8f0; font-size:0.85rem; font-weight:500; margin-bottom:0.2rem; word-break:break-word; }
                          #view-curator .curator-now-meta { display:flex; flex-wrap:wrap; gap:0.35rem 0.6rem; align-items:center; }
                          #view-curator .curator-now-commit { margin-top:0.25rem; word-break:break-word; }
@@ -1546,6 +1548,29 @@
                          #view-curator .curator-preview-rank { color:#7dd3fc; font-family:monospace; font-size:0.75rem; }
                          #view-curator .curator-probe-btn { min-height:38px; padding:0.3rem 0.7rem; font-size:0.72rem; width:auto; }
                          #view-curator .curator-events-meta { margin-top:0.2rem; }
+                         #view-curator .curator-model-link { background:none; border:none; padding:0; margin:0; color:#7dd3fc; cursor:pointer; font:inherit; text-decoration:underline; text-underline-offset:2px; min-height:44px; display:inline-flex; align-items:center; }
+                         #view-curator .curator-model-link:hover { color:#bae6fd; }
+                         #view-curator .curator-model-link-table { min-height:44px; }
+                         #view-curator .curator-queued-btn { cursor:pointer; min-height:44px; display:inline-flex; align-items:center; }
+                         #view-curator .curator-queued-btn:hover { filter:brightness(1.1); }
+                         #view-curator .curator-queued-popover { margin:0.25rem 0 0.5rem 0; padding:0.6rem 0.75rem; border:1px solid rgba(45,212,191,0.25); border-radius:8px; background:rgba(15,23,42,0.9); }
+                         #view-curator .curator-queued-popover-top { display:flex; flex-wrap:wrap; gap:0.4rem 0.6rem; align-items:center; margin-bottom:0.35rem; }
+                         #view-curator .curator-queued-details { margin:0.35rem 0 0 0; white-space:pre-wrap; word-break:break-word; font-size:0.7rem; color:#94a3b8; }
+                         #view-curator .curator-queued-summary-row { padding:0.35rem 0; border-bottom:1px solid rgba(148,163,184,0.1); }
+                         #view-curator .curator-queued-summary-row:last-child { border-bottom:none; }
+                         #view-curator .curator-cost { background:rgba(52,211,153,0.12); color:#6ee7b7; border-color:rgba(52,211,153,0.3); }
+                         #view-curator .curator-cost-saved { font-weight:600; }
+                         #view-curator .curator-cost-unpriced { background:rgba(148,163,184,0.12); color:#94a3b8; border-color:rgba(148,163,184,0.25); }
+                         #view-curator .curator-inspector { border-left-color:#7dd3fc; }
+                         #view-curator .curator-inspector-header { display:flex; flex-wrap:wrap; gap:0.5rem 0.75rem; align-items:center; justify-content:space-between; margin-bottom:0.5rem; }
+                         #view-curator .curator-inspector-actions { display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center; }
+                         #view-curator .curator-inspector-close { min-height:44px; min-width:88px; }
+                         #view-curator .curator-inspector-body { display:flex; flex-direction:column; gap:0.75rem; }
+                         #view-curator .curator-inspector-section { padding-top:0.25rem; }
+                         #view-curator .curator-inspector-desc { margin-top:0.5rem; }
+                         #view-curator .curator-inspector-kv th { width:180px; color:#94a3b8; font-weight:500; }
+                         #view-curator .curator-inspector-caps { display:flex; flex-wrap:wrap; gap:0.3rem; }
+                         #view-curator .curator-cost-table th { width:220px; color:#94a3b8; font-weight:500; }
                          @media (max-width: 640px) {
                              #view-curator .curator-actions { width:100%; }
                              #view-curator .curator-actions .btn { flex:1 1 0; }

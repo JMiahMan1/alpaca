@@ -89,7 +89,7 @@ def test_the_sweep_probes_untried_free_models_first(store, tmp_path, monkeypatch
     states = {"tried": RouteProbeState("tried", tool_state="ok", tool_at=1.0)}
     monkeypatch.setattr(api.probes, "state_for", lambda rid: states.get(rid, RouteProbeState(rid)))
     monkeypatch.setattr(api.probes, "due", lambda rid, tier, now=None, idle=False: False)
-    monkeypatch.setattr(api, "refresh_catalog", lambda: SimpleNamespace(routes=5))
+    monkeypatch.setattr(api, "refresh_catalog", lambda: SimpleNamespace(routes=5, new_routes=[], new_free_routes=[]))
     probed: list[str] = []
 
     def fake_probe(route_id, tier):

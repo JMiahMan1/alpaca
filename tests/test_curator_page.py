@@ -445,3 +445,390 @@ assert.deepEqual(c.nowCounts([{state: 'running'}]), {running: 1, queued: 0});
 def test_curator_view_has_queued_pill_style():
     html = INDEX_HTML.read_text()
     assert "#view-curator .curator-queued {" in html
+
+def test_provider_of_prefers_declared_provider_then_model_prefix():
+    run_node(
+        """
+assert.equal(c.providerOf({model_provider_id: 'openrouter', model: 'openrouter/free/model'}), 'openrouter');
+assert.equal(c.providerOf({model: 'nvidia/some/model'}), 'nvidia');
+assert.equal(c.providerOf({model: 'opencode/big-pickle'}), 'opencode');
+assert.equal(c.providerOf({model: 'local-model.gguf'}), '');
+assert.equal(c.providerOf({model: ''}), '');
+assert.equal(c.providerOf(null), '');
+"""
+    )
+
+
+def test_provider_badge_renders_pill_and_keeps_full_model_title():
+    run_node(
+        """
+const badge = c.providerBadge({model_provider_id: 'openrouter', model: 'openrouter/free/model'});
+assert.match(badge, /curator-provider/);
+assert.match(badge, />openrouter</);
+assert.match(badge, /title="openrouter\\/free\\/model"/);
+assert.equal(c.providerBadge({model: 'local-model.gguf'}), '');
+"""
+    )
+
+
+def test_provider_breakdown_counts_running_by_provider_and_queued_separately():
+    run_node(
+        """
+const jobs = [
+  {id: 'a', state: 'running', model: 'opencode/big-pickle', model_provider_id: 'opencode'},
+  {id: 'b', state: 'queued', model: 'opencode/big-pickle', model_provider_id: 'opencode'},
+  {id: 'c', state: 'running', model: 'openrouter/free/model', model_provider_id: 'openrouter'},
+  {id: 'd', state: 'starting', model: 'opencode/other', model_provider_id: 'opencode'},
+  {id: 'e', state: 'requested', model: 'nvidia/foo', model_provider_id: 'nvidia'},
+  {id: 'f', state: 'done', model: 'opencode/old', model_provider_id: 'opencode'},
+];
+const b = c.providerBreakdown(jobs, {awaiting_review_count: 3});
+assert.deepEqual(b.running, [
+  {provider: 'opencode', count: 2},
+  {provider: 'openrouter', count: 1},
+]);
+assert.equal(b.runningTotal, 3);
+assert.equal(b.queued, 2);
+assert.equal(b.awaitingReview, 3);
+"""
+    )
+
+
+def test_worktree_name_and_lane_priority_label():
+    run_node(
+        """
+assert.equal(c.worktreeName('/app/data/curator/worktrees/SharedLLM-weather-dedup-fix'), 'SharedLLM-weather-dedup-fix');
+assert.equal(c.worktreeName('C:\\\\worktrees\\\\foo\\\\'), 'foo');
+assert.equal(c.worktreeName(''), '');
+assert.equal(c.worktreeName(null), '');
+assert.equal(c.lanePriorityLabel({lane: 1, priority: 2}), 'L1 P2');
+assert.equal(c.lanePriorityLabel({lane: 0, priority: 0}), 'L0 P0');
+assert.equal(c.lanePriorityLabel({lane: null, priority: 2}), '');
+assert.equal(c.lanePriorityLabel(null), '');
+"""
+    )
+
+
+def test_elapsed_text_uses_injected_clock():
+    run_node(
+        """
+const now = Date.parse('2026-01-01T00:10:00Z');
+assert.equal(c.elapsedText('2026-01-01T00:09:15Z', now), '45s');
+assert.equal(c.elapsedText('2026-01-01T00:00:00Z', now), '10m');
+assert.equal(c.elapsedText(null, now), 'waiting');
+assert.equal(c.elapsedText('not-a-date', now), 'waiting');
+"""
+    )
+
+
+def test_render_now_item_shows_provider_model_harness_worktree_elapsed_attempts_commits_wait_reason():
+    run_node(
+        """
+const html = c.renderNowItem({
+  id: 'job_1',
+  title: 'Fix weather dedup',
+  state: 'running',
+  model: 'openrouter/free/model-a',
+  model_provider_id: 'openrouter',
+  harness: 'opencode',
+  kind: 'curator_job',
+  lane: 2,
+  priority: 1,
+  worktree: '/app/data/curator/worktrees/SharedLLM-weather-dedup-fix',
+  started_at: '2026-01-01T00:00:00Z',
+  attempts: 3,
+  commits: 2,
+  wait_reason: null,
+  last_commit: {subject: 'Fix dedup'},
+}, {nowMs: Date.parse('2026-01-01T00:12:00Z'), cancelPending: false});
+assert.match(html, /curator-provider/);
+assert.match(html, />openrouter</);
+assert.match(html, /model-a/);
+assert.match(html, /harness opencode/);
+assert.match(html, /curator_job/);
+assert.match(html, /L2 P1/);
+assert.match(html, /SharedLLM-weather-dedup-fix/);
+assert.match(html, /elapsed/);
+assert.match(html, /12m/);
+assert.match(html, /attempts 3/);
+assert.match(html, /commits 2/);
+assert.match(html, /Fix dedup/);
+assert.match(html, /curator-now-toggle/);
+assert.match(html, /curator-events-job_1/);
+assert.doesNotMatch(html, /waiting for capacity/);
+"""
+    )
+
+
+def test_render_now_item_shows_wait_reason_for_queued_job():
+    run_node(
+        """
+const html = c.renderNowItem({
+  id: 'job_q',
+  title: 'Queued job',
+  state: 'queued',
+  model: 'opencode/big-pickle',
+  model_provider_id: 'opencode',
+  worktree: '/x/y/my-worktree',
+  started_at: null,
+  attempts: 0,
+  commits: 0,
+  wait_reason: 'worktree busy',
+}, {nowMs: Date.parse('2026-01-01T00:00:00Z')});
+assert.match(html, />opencode</);
+assert.match(html, /my-worktree/);
+assert.match(html, /worktree busy/);
+assert.match(html, /curator-now-toggle/);
+"""
+    )
+
+
+def test_render_recent_item_shows_provider_badge_and_metadata():
+    run_node(
+        """
+const html = c.renderRecentItem({
+  id: 'job_r',
+  title: 'Recent job',
+  state: 'done',
+  model: 'nvidia/some/model-x',
+  model_provider_id: 'nvidia',
+  harness: 'opencode',
+  worktree: '/srv/worktrees/repo-fix',
+  run_seconds: 90,
+  attempts: 2,
+  commits: 1,
+  fixups: ['one'],
+  review: {decision: 'accepted'},
+  last_commit: 'done',
+});
+assert.match(html, /curator-provider/);
+assert.match(html, />nvidia</);
+assert.match(html, /model-x/);
+assert.match(html, /repo-fix/);
+assert.match(html, /attempts 2/);
+assert.match(html, /commits 1/);
+"""
+    )
+
+
+def test_render_now_summary_shows_active_by_provider_breakdown():
+    run_node(
+        """
+const html = c.renderNowSummary([
+  {state: 'running', model: 'opencode/a', model_provider_id: 'opencode'},
+  {state: 'running', model: 'opencode/b', model_provider_id: 'opencode'},
+  {state: 'running', model: 'openrouter/c', model_provider_id: 'openrouter'},
+  {state: 'queued', model: 'openrouter/d', model_provider_id: 'openrouter'},
+], {awaiting_review_count: 1});
+assert.match(html, /curator-now-summary/);
+assert.match(html, /opencode: 2/);
+assert.match(html, /openrouter: 1/);
+assert.match(html, /queued: 1/);
+assert.match(html, /awaiting review: 1/);
+assert.doesNotMatch(html, /done: 1/);
+"""
+    )
+
+def test_format_usd():
+    run_node(
+        """
+assert.equal(c.formatUsd(0), '$0.00');
+assert.equal(c.formatUsd(0.0), '$0.00');
+assert.equal(c.formatUsd(0.0042), '$0.0042');
+assert.equal(c.formatUsd(0.14), '$0.14');
+assert.equal(c.formatUsd(12.48), '$12.48');
+assert.equal(c.formatUsd(null), '--');
+assert.equal(c.formatUsd(undefined), '--');
+"""
+    )
+
+
+def test_format_tokens():
+    run_node(
+        """
+assert.equal(c.formatTokens(0), '0');
+assert.equal(c.formatTokens(999), '999');
+assert.equal(c.formatTokens(1200), '1.2k');
+assert.equal(c.formatTokens(465000), '465k');
+assert.equal(c.formatTokens(2400000), '2.4M');
+assert.equal(c.formatTokens(null), '0');
+"""
+    )
+
+
+def test_queued_reason_category_labels():
+    run_node(
+        """
+assert.equal(c.queuedReasonCategory('worktree_busy'), 'Worktree Lock');
+assert.equal(c.queuedReasonCategory('max_active_limit'), 'Concurrency Limit');
+assert.equal(c.queuedReasonCategory('local_gpu_busy'), 'Local GPU Busy');
+assert.equal(c.queuedReasonCategory('provider_capacity'), 'Provider Capacity');
+assert.equal(c.queuedReasonCategory('queued'), 'Queue Order');
+assert.equal(c.queuedReasonCategory('something_else'), 'something else');
+"""
+    )
+
+
+def test_cost_summary_from_jobs_fallback():
+    run_node(
+        """
+const summary = c.costSummaryFromJobs([
+  {tokens: {input: 100, output: 20, reasoning: 0, cache_read: 0, cache_write: 0, total: 120}, would_have_cost_usd: 0.01},
+  {tokens: {input: 10, output: 5, reasoning: 0, cache_read: 0, cache_write: 0, total: 15}, would_have_cost_usd: null, would_have_cost_rate_kind: 'unpriced'},
+  {tokens: {total: 0}, would_have_cost_usd: null},
+]);
+assert.equal(summary.total_tokens.total, 135);
+assert.equal(summary.total_tokens.input, 110);
+assert.equal(summary.total_would_have_cost_usd, 0.01);
+assert.equal(summary.priced_jobs, 1);
+assert.equal(summary.unpriced_jobs, 1);
+"""
+    )
+
+
+def test_job_cost_pill_renders_commercial_and_unpriced():
+    run_node(
+        """
+const priced = c.jobCostPill({tokens: {total: 1200}, would_have_cost_usd: 0.0042, would_have_cost_source: 'openrouter/deepseek/deepseek-chat', would_have_cost_rate_kind: 'exact'});
+assert.match(priced, /~\\$0\\.0042 commercial/);
+assert.match(priced, /1\\.2k tok/);
+assert.match(priced, /openrouter\\/deepseek\\/deepseek-chat/);
+assert.match(priced, /exact/);
+
+const unpriced = c.jobCostPill({tokens: {total: 465000}, would_have_cost_usd: null, would_have_cost_rate_kind: 'unpriced'});
+assert.match(unpriced, /465k tok \\(unpriced\\)/);
+
+const none = c.jobCostPill({tokens: {total: 0}, would_have_cost_usd: null});
+assert.equal(none, '');
+"""
+    )
+
+
+def test_render_cost_breakdown_shows_tokens_rates_and_attempts():
+    run_node(
+        """
+const html = c.renderCostBreakdown({
+  tokens: {input: 1000, output: 500, reasoning: 100, cache_read: 2000, cache_write: 10, total: 3610},
+  actual_cost_usd: 0,
+  would_have_cost_usd: 0.13,
+  would_have_cost_source: 'openrouter/qwen/qwen3-35b-a3b',
+  would_have_cost_rate_kind: 'exact',
+  attempt_costs: [
+    {attempt_number: 1, model: 'openrouter/qwen/qwen3-35b-a3b', provider: 'openrouter', tokens: {total: 3610}, would_have_cost_usd: 0.13, rate_kind: 'exact', rate_source: 'openrouter/qwen/qwen3-35b-a3b', rate_per_1m: {input: 20000, output: 150000, cache_read: 10000, cache_write: 0}}
+  ]
+});
+assert.match(html, /Cost (&amp;|&) Token Breakdown/);
+assert.match(html, /Input tokens/);
+assert.match(html, /Cache read tokens/);
+assert.match(html, /Output tokens/);
+assert.match(html, /Reasoning tokens/);
+assert.match(html, /Cache write tokens/);
+assert.match(html, /Actual cost/);
+assert.match(html, /\\$0\\.00/);
+assert.match(html, /Would have cost/);
+assert.match(html, /~\\$0\\.13/);
+assert.match(html, /openrouter\\/qwen\\/qwen3-35b-a3b/);
+assert.match(html, /Per-attempt/);
+"""
+    )
+
+
+def test_render_now_item_shows_cost_pill_and_clickable_model():
+    run_node(
+        """
+const html = c.renderNowItem({
+  id: 'job_cost_1',
+  title: 'Cost job',
+  state: 'running',
+  model: 'openrouter/free/model-a',
+  model_provider_id: 'openrouter',
+  started_at: '2026-01-01T00:00:00Z',
+  attempts: 1,
+  commits: 0,
+  tokens: {total: 2400},
+  would_have_cost_usd: 0.12,
+  would_have_cost_source: 'openrouter/free/model-a-paid',
+  would_have_cost_rate_kind: 'exact',
+}, {nowMs: Date.parse('2026-01-01T00:01:00Z')});
+assert.match(html, /~\\$0\\.12 commercial/);
+assert.match(html, /2\\.4k tok/);
+assert.match(html, /curator-model-link/);
+assert.match(html, /data-model-id="openrouter\\/free\\/model-a"/);
+"""
+    )
+
+
+def test_render_recent_item_shows_cost_pill_and_clickable_model():
+    run_node(
+        """
+const html = c.renderRecentItem({
+  id: 'job_cost_2',
+  title: 'Recent cost job',
+  state: 'done',
+  model: 'nvidia/some/model-x',
+  model_provider_id: 'nvidia',
+  run_seconds: 90,
+  attempts: 2,
+  commits: 1,
+  tokens: {total: 500},
+  would_have_cost_usd: null,
+  would_have_cost_rate_kind: 'unpriced',
+});
+assert.match(html, /500 tok \\(unpriced\\)/);
+assert.match(html, /curator-model-link/);
+assert.match(html, /data-model-id="nvidia\\/some\\/model-x"/);
+"""
+    )
+
+
+def test_render_now_item_queued_reason_button_and_popover_container():
+    run_node(
+        """
+const html = c.renderNowItem({
+  id: 'job_q2',
+  title: 'Queued job',
+  state: 'queued',
+  model: 'opencode/big-pickle',
+  model_provider_id: 'opencode',
+  queued_reason: 'Waiting for worktree lock',
+  queued_reason_code: 'worktree_busy',
+  queue_position: 2,
+  queued_blocking_job_id: 'job_1',
+  queued_blocking_title: 'Other job',
+  queued_details: {worktree: '/tmp/wt'},
+}, {nowMs: Date.parse('2026-01-01T00:00:00Z')});
+assert.match(html, /curator-queued-btn/);
+assert.match(html, /data-queued-job="job_q2"/);
+assert.match(html, /Waiting for worktree lock/);
+assert.match(html, /curator-queued-popover/);
+assert.match(html, /curator-queued-popover-job_q2/);
+"""
+    )
+
+
+def test_render_now_summary_includes_cost_badge_and_interactive_queued_button():
+    run_node(
+        """
+const html = c.renderNowSummary([
+  {state: 'running', model: 'opencode/a', model_provider_id: 'opencode', tokens: {total: 1000}, would_have_cost_usd: 0.5},
+  {state: 'queued', model: 'openrouter/d', model_provider_id: 'openrouter', queued_reason: 'Provider capacity', queued_reason_code: 'provider_capacity', queue_position: 1},
+], {awaiting_review_count: 0}, {total_tokens: {total: 1000}, total_would_have_cost_usd: 0.5});
+assert.match(html, /Saved ~\\$0\\.50/);
+assert.match(html, /1k tok/);
+assert.match(html, /curator-queued-summary-btn/);
+assert.match(html, /queued: 1/);
+"""
+    )
+
+
+def test_pricing_badge_renders_free_and_paid():
+    run_node(
+        """
+const paid = c.pricingBadge({free_providers: [{provider_id: 'opencode'}], paid_providers: [{provider_id: 'openrouter'}], cheapest_paid: {provider_id: 'openrouter', native_id: 'openrouter/m', price_in_usd_per_1m: 0.02, price_out_usd_per_1m: 0.15}});
+assert.match(paid, /\\$0\\.02 \\/ \\$0\\.15 per 1M/);
+assert.match(paid, /1 free \\/ 1 paid/);
+const freeOnly = c.pricingBadge({free_providers: [{provider_id: 'opencode'}], paid_providers: [], cheapest_paid: null});
+assert.match(freeOnly, /Free/);
+assert.match(freeOnly, /1 free \\/ 0 paid/);
+"""
+    )

@@ -291,7 +291,7 @@ def test_http_harness_is_validated_and_persisted(store: Store, tmp_path: Path, w
 
     client = TestClient(create_app(api, job_runner=runner, brief_dir=tmp_path / "briefs"))
     resp = client.post(
-        "/api/jobs", json={"worktree": str(worktree_root), "brief": "fix it", "harness": "pi"}
+        "/api/jobs", json={"title": "Test job", "worktree": str(worktree_root), "brief": "fix it", "harness": "pi"}
     )
     assert resp.status_code == 202
     job_id = resp.json()["job_id"]
@@ -312,7 +312,7 @@ def test_http_default_harness_is_opencode(store: Store, tmp_path: Path, worktree
         done.set()
 
     client = TestClient(create_app(api, job_runner=runner, brief_dir=tmp_path / "briefs"))
-    resp = client.post("/api/jobs", json={"worktree": str(worktree_root), "brief": "fix it"})
+    resp = client.post("/api/jobs", json={"title": "Test job", "worktree": str(worktree_root), "brief": "fix it"})
     assert resp.status_code == 202
     assert done.wait(5)
     assert seen[0].harness == "opencode"
@@ -325,7 +325,7 @@ def test_http_rejects_an_invalid_harness(store: Store, tmp_path: Path, worktree_
     api, _oc, _pi = two_harness_api(store, tmp_path)
     client = TestClient(create_app(api, job_runner=lambda *_a: None, brief_dir=tmp_path / "briefs"))
     resp = client.post(
-        "/api/jobs", json={"worktree": str(worktree_root), "brief": "fix it", "harness": bad}
+        "/api/jobs", json={"title": "Test job", "worktree": str(worktree_root), "brief": "fix it", "harness": bad}
     )
     assert resp.status_code == 422, bad
     assert "harness" in resp.json()["detail"]
@@ -339,7 +339,7 @@ def test_http_default_runner_refuses_an_unregistered_harness(
     api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path)))
     client = TestClient(create_app(api, brief_dir=tmp_path / "briefs"))
     job_id = client.post(
-        "/api/jobs", json={"worktree": str(worktree_root), "brief": "fix it", "harness": "pi"}
+        "/api/jobs", json={"title": "Test job", "worktree": str(worktree_root), "brief": "fix it", "harness": "pi"}
     ).json()["job_id"]
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:

@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import time
 from collections.abc import Callable, Iterable, Sequence
@@ -28,6 +29,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .harness import HarnessClient
+from .pricing import parse_opencode_cost_microusd, parse_openrouter_price_microusd
 from .store import Store, utc_now_iso
 
 PROXY_BASE_URL = os.environ.get("PROXY_URL", "http://127.0.0.1:11434")
@@ -76,12 +78,15 @@ class DiscoveredRoute:
     output_tokens: int | None = None
     price_in_microusd: int | None = None
     price_out_microusd: int | None = None
+    price_cache_read_microusd: int | None = None
+    price_cache_write_microusd: int | None = None
     price_observed_at: str | None = None
     tool_support: bool = True
     vision: bool | None = None
     modalities: tuple[str, ...] = ("text",)
     privacy_class: str = "hosted"
     engine: str = ""
+    card_json: str | None = None
 
     @property
     def is_local(self) -> bool:
@@ -153,9 +158,12 @@ def route_from_native(
     display_name: str = "",
     price_in_microusd: int | None = None,
     price_out_microusd: int | None = None,
+    price_cache_read_microusd: int | None = None,
+    price_cache_write_microusd: int | None = None,
     price_observed_at: str | None = None,
     family: str = "",
     snapshot: str = "",
+    card_json: str | None = None,
 ) -> DiscoveredRoute:
     """Build a route from a bare native ID, inferring adapter and provider."""
     adapter, provider, bare = parse_native_id(native_id)
@@ -179,10 +187,13 @@ def route_from_native(
         output_tokens=output_tokens,
         price_in_microusd=price_in_microusd,
         price_out_microusd=price_out_microusd,
+        price_cache_read_microusd=price_cache_read_microusd,
+        price_cache_write_microusd=price_cache_write_microusd,
         price_observed_at=price_observed_at,
         tool_support=tool_support,
         vision=vision,
         privacy_class="hosted",
+        card_json=card_json,
     )
 
 
@@ -310,6 +321,31 @@ def _route_from_opencode_entry(
     lowered = native_id.lower()
     vision = bool("image" in inputs or entry.get("attachment") or "vision" in lowered or "vl" in lowered)
     tool_support = bool(caps.get("tools")) if "tools" in caps else bool(entry.get("tool_call", True))
+
+    cost = entry.get("cost")
+    parsed_cost = parse_opencode_cost_microusd(cost)
+    price_observed_at = utc_now_iso() if cost is not None else None
+
+    released_at = None
+    time_info = entry.get("time")
+    if isinstance(time_info, dict):
+        released_at = time_info.get("released")
+    elif isinstance(time_info, (int, float)):
+        released_at = time_info
+    card = {
+        "name": str(entry.get("name") or native_id),
+        "family": str(entry.get("family") or ""),
+        "capabilities": caps,
+        "variants": entry.get("variants"),
+        "limit": limit,
+        "context_tokens": context,
+        "output_tokens": output,
+        "released_at": released_at,
+        "status": entry.get("status"),
+        "source": "opencode",
+    }
+    card_json = json.dumps(card, sort_keys=True)
+
     route = route_from_native(
         native_id,
         context_tokens=context,
@@ -318,8 +354,15 @@ def _route_from_opencode_entry(
         vision=vision,
         tool_support=tool_support,
         display_name=str(entry.get("name") or native_id),
+        price_in_microusd=parsed_cost.get("input"),
+        price_out_microusd=parsed_cost.get("output"),
+        price_cache_read_microusd=parsed_cost.get("cache_read"),
+        price_cache_write_microusd=parsed_cost.get("cache_write"),
+        price_observed_at=price_observed_at,
+        family=str(entry.get("family") or ""),
+        card_json=card_json,
     )
-    if route.free and _reports_a_price(entry.get("cost")):
+    if route.free and _reports_a_price(cost):
         route = replace(route, free=False)
     return route
 
@@ -459,6 +502,121 @@ def _engine_ctx(http_get: HttpGet, engine_url: str) -> tuple[dict[str, int], int
             ctx = _int_or_none(props.get("n_ctx"))
         global_ctx = ctx
     return per_model, global_ctx
+
+
+def discover_openrouter_public(
+    http_get: HttpGet = urllib_http_get,
+    *,
+    url: str = "https://openrouter.ai/api/v1/models",
+) -> tuple[list[DiscoveredRoute], SourceReport]:
+    """Public OpenRouter model catalog (no API key). Failure-tolerant."""
+    report = SourceReport(source="openrouter_public", count=0, observed_at=utc_now_iso())
+    routes: list[DiscoveredRoute] = []
+    try:
+        response = http_get(url, timeout=20.0)
+    except Exception as exc:
+        report.errors.append(f"openrouter public fetch failed: {exc}")
+        return routes, report
+    if response.status != 200:
+        report.errors.append(f"openrouter public returned {response.status}")
+        return routes, report
+    try:
+        payload = json.loads(response.body)
+    except json.JSONDecodeError as exc:
+        report.errors.append(f"openrouter public was not JSON: {exc}")
+        return routes, report
+    data = payload.get("data")
+    if not isinstance(data, list):
+        report.errors.append("openrouter public payload missing data list")
+        return routes, report
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        model_id = str(item.get("id") or "").strip()
+        if not model_id:
+            continue
+        native_id = f"openrouter/{model_id}"
+        pricing = item.get("pricing") if isinstance(item.get("pricing"), dict) else {}
+        prompt = parse_openrouter_price_microusd(pricing.get("prompt"))
+        completion = parse_openrouter_price_microusd(pricing.get("completion"))
+        cache_read = parse_openrouter_price_microusd(pricing.get("input_cache_read"))
+        cache_write = parse_openrouter_price_microusd(pricing.get("input_cache_write"))
+        # Determine free: endswith :free or both prompt==0 and completion==0
+        is_free = model_id.endswith(":free")
+        if not is_free:
+            prompt_val = _float_or_none(pricing.get("prompt"))
+            completion_val = _float_or_none(pricing.get("completion"))
+            if prompt_val == 0.0 and completion_val == 0.0:
+                is_free = True
+        top_provider = item.get("top_provider") if isinstance(item.get("top_provider"), dict) else {}
+        context_tokens = _int_or_none(item.get("context_length") or item.get("context_tokens"))
+        output_tokens = _int_or_none(top_provider.get("max_completion_tokens") or item.get("max_output_tokens"))
+        architecture = item.get("architecture") if isinstance(item.get("architecture"), dict) else item.get("architecture")
+        supported_parameters = item.get("supported_parameters")
+        created = item.get("created")
+        card = {
+            "name": str(item.get("name") or native_id),
+            "description": item.get("description"),
+            "context_tokens": context_tokens,
+            "output_tokens": output_tokens,
+            "architecture": architecture,
+            "supported_parameters": supported_parameters,
+            "created": created,
+            "source": "openrouter",
+        }
+        route = route_from_native(
+            native_id,
+            context_tokens=context_tokens,
+            context_provenance="reported" if context_tokens else "unknown",
+            output_tokens=output_tokens,
+            vision=_openrouter_vision(item),
+            tool_support=True,
+            display_name=str(item.get("name") or native_id),
+            price_in_microusd=prompt,
+            price_out_microusd=completion,
+            price_cache_read_microusd=cache_read,
+            price_cache_write_microusd=cache_write,
+            price_observed_at=utc_now_iso() if pricing else None,
+            family=str(model_id.split("/")[0] if "/" in model_id else model_id.split(":")[0]),
+            card_json=json.dumps(card, sort_keys=True),
+        )
+        # route_from_native infers free from is_paid(native_id) which checks :free for openrouter.
+        # Override when pricing says it's free (prompt==0 and completion==0).
+        if is_free and not route.free:
+            route = replace(route, free=True)
+        elif not is_free and route.free:
+            # endswith :free but pricing non-zero would be weird; trust is_paid? keep is_paid result.
+            pass
+        routes.append(route)
+    report.count = len(routes)
+    return routes, report
+
+
+def _float_or_none(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f):
+        return None
+    return f
+
+
+def _openrouter_vision(item: dict[str, Any]) -> bool | None:
+    arch = item.get("architecture")
+    if isinstance(arch, dict):
+        modality = str(arch.get("modality") or "").lower()
+        input_modalities = arch.get("input_modalities")
+        if "image" in modality:
+            return True
+        if isinstance(input_modalities, list) and any(str(x).lower() == "image" for x in input_modalities):
+            return True
+    lowered = str(item.get("id") or "").lower()
+    if "vision" in lowered or "vl" in lowered:
+        return True
+    return None
 
 
 def discover_online_providers(
@@ -612,6 +770,8 @@ class RefreshReport:
     routes: int = 0
     sources: list[SourceReport] = field(default_factory=list)
     observed_at: str = ""
+    new_routes: list[str] = field(default_factory=list)
+    new_free_routes: list[str] = field(default_factory=list)
 
 
 class Catalog:
@@ -631,6 +791,7 @@ class Catalog:
         engines: Sequence[tuple[str, str]] = (("main", LLAMA_SERVER_URL),),
         opencode_config_dir: str | Path | None = None,
         proxy_url: str | None = None,
+        include_openrouter_public: bool = True,
     ) -> RefreshReport:
         rows: list[DiscoveredRoute] = []
         reports: list[SourceReport] = []
@@ -643,6 +804,12 @@ class Catalog:
         routes, report = discover_online_providers(online_provider_factory)
         rows.extend(routes)
         reports.append(report)
+        # OpenRouter public catalog: unauthenticated pricing/model-card source.
+        # Skipped for hermetic/local-only refreshes.
+        if include_openrouter_public:
+            routes, report = discover_openrouter_public(http_get)
+            rows.extend(routes)
+            reports.append(report)
         local_routes, report = discover_local(http_get, engines=engines)
         rows.extend(local_routes)
         reports.append(report)
@@ -671,6 +838,83 @@ class Catalog:
             routes=counts["routes"],
             sources=reports,
             observed_at=utc_now_iso(),
+            new_routes=counts.get("new_routes", []),
+            new_free_routes=counts.get("new_free_routes", []),
+        )
+
+    @staticmethod
+    def _merge_routes(existing: DiscoveredRoute, incoming: DiscoveredRoute) -> DiscoveredRoute:
+        """Merge two discoveries for the same route, preferring richer data.
+
+        Non-null prices and card metadata win; a richer description/display name
+        wins; context wins when one side is unknown.
+        """
+        def pick(a: Any, b: Any) -> Any:
+            return b if b is not None else a
+        def pick_text(a: str, b: str) -> str:
+            return b if len(b or "") > len(a or "") else a
+        # Prefer a non-unknown context provenance.
+        if incoming.context_provenance != "unknown" and existing.context_provenance == "unknown":
+            context_tokens = incoming.context_tokens
+            context_provenance = incoming.context_provenance
+        else:
+            context_tokens = existing.context_tokens if existing.context_tokens is not None else incoming.context_tokens
+            context_provenance = existing.context_provenance if existing.context_provenance != "unknown" else incoming.context_provenance
+        card_json = existing.card_json
+        if incoming.card_json:
+            if not existing.card_json:
+                card_json = incoming.card_json
+            else:
+                # Merge card json: prefer non-null/non-empty values from incoming.
+                try:
+                    old_card = json.loads(existing.card_json)
+                    new_card = json.loads(incoming.card_json)
+                    if isinstance(old_card, dict) and isinstance(new_card, dict):
+                        merged_card = dict(old_card)
+                        for k, v in new_card.items():
+                            if v is None or v == "" or v == []:
+                                continue
+                            if k not in merged_card or merged_card[k] in (None, "", []):
+                                merged_card[k] = v
+                            elif k == "description":
+                                merged_card[k] = pick_text(str(merged_card.get(k) or ""), str(v))
+                            elif k == "name" and not merged_card.get("name"):
+                                merged_card[k] = v
+                        card_json = json.dumps(merged_card, sort_keys=True)
+                    else:
+                        card_json = incoming.card_json
+                except Exception:
+                    card_json = incoming.card_json or existing.card_json
+        # Free if either says free? No: trust explicit pricing/free signal.
+        # If incoming reports an explicit price, it may flip free-ness; prefer incoming's free when it has price info.
+        free = existing.free
+        incoming_has_price = any(
+            v is not None for v in (
+                incoming.price_in_microusd, incoming.price_out_microusd,
+                incoming.price_cache_read_microusd, incoming.price_cache_write_microusd,
+            )
+        )
+        if incoming_has_price or incoming.free != existing.free:
+            # Prefer incoming's free determination when it carries fresh info.
+            free = incoming.free
+        return replace(
+            existing,
+            display_name=pick_text(existing.display_name, incoming.display_name),
+            family=existing.family or incoming.family,
+            snapshot=existing.snapshot or incoming.snapshot,
+            context_tokens=context_tokens,
+            context_provenance=context_provenance,
+            output_tokens=pick(existing.output_tokens, incoming.output_tokens),
+            price_in_microusd=pick(existing.price_in_microusd, incoming.price_in_microusd),
+            price_out_microusd=pick(existing.price_out_microusd, incoming.price_out_microusd),
+            price_cache_read_microusd=pick(existing.price_cache_read_microusd, incoming.price_cache_read_microusd),
+            price_cache_write_microusd=pick(existing.price_cache_write_microusd, incoming.price_cache_write_microusd),
+            price_observed_at=pick(existing.price_observed_at, incoming.price_observed_at),
+            tool_support=existing.tool_support or incoming.tool_support,
+            vision=existing.vision if existing.vision is not None else incoming.vision,
+            modalities=existing.modalities if len(existing.modalities) > len(incoming.modalities) else incoming.modalities,
+            card_json=card_json,
+            free=free,
         )
 
     def reconcile(
@@ -690,14 +934,20 @@ class Catalog:
         stamp = now or utc_now_iso()
         merged: dict[str, DiscoveredRoute] = {}
         for row in rows:
-            merged[row.route_id] = row
+            existing = merged.get(row.route_id)
+            if existing is None:
+                merged[row.route_id] = row
+            else:
+                merged[row.route_id] = self._merge_routes(existing, row)
         inserted = updated = 0
         seen: set[str] = set()
+        new_routes: list[str] = []
+        new_free_routes: list[str] = []
         with self.store.transaction() as conn:
             for route in merged.values():
                 seen.add(route.route_id)
                 existing = conn.execute(
-                    "SELECT id FROM routes WHERE provider_id=? AND native_id=?",
+                    "SELECT id, free FROM routes WHERE provider_id=? AND native_id=?",
                     (route.provider, route.native_id),
                 ).fetchone()
                 provider_id = self._upsert_provider(conn, route, stamp)
@@ -705,10 +955,11 @@ class Catalog:
                 if existing is None:
                     conn.execute(
                         "INSERT INTO routes (id, provider_id, model_id, native_id, display_name, access_type, free,"
-                        " price_in_microusd, price_out_microusd, price_observed_at, quota_group, concurrency_group,"
+                        " price_in_microusd, price_out_microusd, price_cache_read_microusd, price_cache_write_microusd,"
+                        " price_observed_at, quota_group, concurrency_group,"
                         " privacy_class, context_tokens, context_provenance, tool_support, vision, modalities_json,"
-                        " enabled, tombstoned, first_seen_at, last_seen_at)"
-                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,?,?)",
+                        " card_json, enabled, tombstoned, first_seen_at, last_seen_at)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,?,?)",
                         (
                             route.route_id,
                             provider_id,
@@ -719,6 +970,8 @@ class Catalog:
                             int(route.free),
                             route.price_in_microusd,
                             route.price_out_microusd,
+                            route.price_cache_read_microusd,
+                            route.price_cache_write_microusd,
                             route.price_observed_at,
                             quota_group(route),
                             concurrency_group(route),
@@ -728,31 +981,43 @@ class Catalog:
                             int(route.tool_support),
                             int(route.vision) if route.vision is not None else 0,
                             json.dumps(list(route.modalities)),
+                            route.card_json,
                             stamp,
                             stamp,
                         ),
                     )
                     inserted += 1
+                    new_routes.append(route.native_id)
+                    if route.free:
+                        new_free_routes.append(route.native_id)
                 else:
+                    was_free = bool(existing["free"])
                     # Known values survive a discovery that reports less: a
                     # source that does not price a model does not un-price it,
                     # and an unknown context never erases a measured one.
+                    # An explicit price (including 0) updates stored prices.
                     conn.execute(
                         "UPDATE routes SET model_id=?, display_name=COALESCE(NULLIF(?, ''), display_name),"
-                        " access_type=?, free=?, price_in_microusd=COALESCE(?, price_in_microusd),"
-                        " price_out_microusd=COALESCE(?, price_out_microusd),"
+                        " access_type=?, free=?,"
+                        " price_in_microusd=CASE WHEN ? IS NOT NULL THEN ? ELSE price_in_microusd END,"
+                        " price_out_microusd=CASE WHEN ? IS NOT NULL THEN ? ELSE price_out_microusd END,"
+                        " price_cache_read_microusd=CASE WHEN ? IS NOT NULL THEN ? ELSE price_cache_read_microusd END,"
+                        " price_cache_write_microusd=CASE WHEN ? IS NOT NULL THEN ? ELSE price_cache_write_microusd END,"
                         " price_observed_at=COALESCE(?, price_observed_at), quota_group=?, concurrency_group=?,"
                         " privacy_class=?, context_tokens=COALESCE(?, context_tokens),"
                         " context_provenance=CASE WHEN ? = 'unknown' THEN context_provenance ELSE ? END,"
                         " tool_support=?, vision=COALESCE(?, vision), modalities_json=COALESCE(?, modalities_json),"
+                        " card_json=COALESCE(?, card_json),"
                         " tombstoned=0, last_seen_at=? WHERE id=?",
                         (
                             model_id,
                             route.display_name,
                             route.access_type,
                             int(route.free),
-                            route.price_in_microusd,
-                            route.price_out_microusd,
+                            route.price_in_microusd, route.price_in_microusd,
+                            route.price_out_microusd, route.price_out_microusd,
+                            route.price_cache_read_microusd, route.price_cache_read_microusd,
+                            route.price_cache_write_microusd, route.price_cache_write_microusd,
                             route.price_observed_at,
                             quota_group(route),
                             concurrency_group(route),
@@ -763,11 +1028,14 @@ class Catalog:
                             int(route.tool_support),
                             int(route.vision) if route.vision is not None else None,
                             json.dumps(list(route.modalities)),
+                            route.card_json,
                             stamp,
                             existing["id"],
                         ),
                     )
                     updated += 1
+                    if route.free and not was_free:
+                        new_free_routes.append(route.native_id)
             tombstoned = 0
             # Prefixed local model names discovered this pass, used to tombstone
             # any stale bare local_proxy route (no ``alpaca-local/`` prefix) that
@@ -808,6 +1076,8 @@ class Catalog:
             "updated": updated,
             "tombstoned": tombstoned,
             "routes": len(merged),
+            "new_routes": new_routes,
+            "new_free_routes": new_free_routes,
         }
 
     def _upsert_provider(self, conn: Any, route: DiscoveredRoute, stamp: str) -> str:

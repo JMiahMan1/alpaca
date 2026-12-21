@@ -38,6 +38,7 @@ from .harness import (
     session_directory,
 )
 from .harness import session_id as raw_session_id
+from .pricing import calculate_cost_microusd, extract_session_tokens, resolve_commercial_rates
 from .probes import ProbeRunner, classify_output
 from .router import (
     THROTTLE_COOLDOWN_S,
@@ -72,6 +73,10 @@ HEARTBEAT_S = 600
 IDLE_S = 900
 MAX_STALL_RESTARTS = 2
 LEASE_TTL_S = 900
+# After interrupting leftover sessions the OpenCode server can take a moment to
+# flip them from busy to interrupted; poll briefly before failing a new job.
+SETTLE_AFTER_INTERRUPT_POLLS = 5
+SETTLE_AFTER_INTERRUPT_S = 1.0
 
 # Compatibility lines projected from persisted events. They are projections,
 # never the source of truth.
@@ -838,9 +843,11 @@ class Supervisor:
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         probe_runner: ProbeRunner | None = None,
         git_factory: Callable[[str], GitRepo] | None = None,
+        harness_for: Callable[[str], HarnessClient | None] | None = None,
     ) -> None:
         self.store = store
         self.harness = harness
+        self.harness_for = harness_for
         self.launcher = launcher
         # Per job: sessions its pre-flight interrupted. They belong to earlier
         # runs (a cancelled job, a restart); interrupting them made them look
@@ -960,6 +967,7 @@ class Supervisor:
         small_fix: bool = False,
         owner_scope: str = "",
         harness: str = "opencode",
+        title: str | None = None,
     ) -> str:
         """Create a durable job row with its brief hash and supervisor identity.
 
@@ -976,8 +984,8 @@ class Supervisor:
             "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
             " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
             " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
-            " owner_scope, harness)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " owner_scope, harness, title)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 job_id,
                 "local",
@@ -1004,6 +1012,7 @@ class Supervisor:
                 int(small_fix),
                 owner_scope or None,
                 harness or "opencode",
+                (title or "").strip()[:120] or None,
             ),
         )
         return job_id
@@ -1286,6 +1295,24 @@ class Supervisor:
         row = self.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
         return bool(row) and row["state"] in ("cancelling", "cancelled", "needs_human")
 
+    def _wait_no_writer(self, worktree: str, *, exclude: Iterable[str] = (), settle: bool = False) -> bool:
+        """Confirm no other writer is active.
+
+        After interrupting leftover sessions the OpenCode server can take a
+        moment to flip them from busy to interrupted, so when ``settle`` is
+        true poll briefly (bounded, with the injectable sleep) before
+        declaring a real writer.
+        """
+        if verify_no_writer(self.harness, worktree, now=self.clock(), exclude=exclude):
+            return True
+        if not settle:
+            return False
+        for _ in range(SETTLE_AFTER_INTERRUPT_POLLS):
+            self.sleep(SETTLE_AFTER_INTERRUPT_S)
+            if verify_no_writer(self.harness, worktree, now=self.clock(), exclude=exclude):
+                return True
+        return False
+
     def run(self, job_id: str, selection: Any) -> dict[str, Any]:
         """Supervise the job to a terminal state, projecting events as it goes."""
         try:
@@ -1356,7 +1383,9 @@ class Supervisor:
         # The sessions just interrupted are stopped, not writers; interrupting
         # them made them look recent, which failed every job run again after
         # a restart (its own earlier sessions were still in the worktree).
-        if not verify_no_writer(self.harness, worktree, now=self.clock(), exclude=stopped):
+        # When sessions were interrupted, the server can take a moment to flip
+        # them from busy to interrupted, so wait briefly before failing.
+        if not self._wait_no_writer(worktree, exclude=stopped, settle=bool(stopped)):
             self._set_state(job_id, "failed")
             reason = "a writer is still active in the worktree"
             self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
@@ -2590,6 +2619,66 @@ class Supervisor:
             "UPDATE attempts SET ended_at=?, exit_code=?, error_class=?, result_class=? WHERE id=?",
             (utc_now_iso(), exit_code, error_class, "finished", state.attempt_id),
         )
+        self._capture_attempt_tokens(job, state)
+
+    def _capture_attempt_tokens(self, job: dict[str, Any], state: AttemptState) -> None:
+        """Best-effort token capture and commercial-cost estimate for an attempt."""
+        session_id = state.session_id
+        if not session_id:
+            return
+        try:
+            harness_name = str(job.get("harness") or "opencode")
+            harness = self.harness
+            if self.harness_for is not None:
+                try:
+                    resolved = self.harness_for(harness_name)
+                except Exception:
+                    resolved = None
+                if resolved is not None:
+                    harness = resolved
+            detail = harness.session_detail(session_id, cwd=job.get("worktree") or "")
+            tokens = extract_session_tokens(detail)
+            if not tokens:
+                return
+            # Resolve commercial rate from current catalog routes.
+            routes = self.store.fetchall(
+                "SELECT id, provider_id, native_id, free, price_in_microusd, price_out_microusd,"
+                " price_cache_read_microusd, price_cache_write_microusd, price_observed_at, tombstoned"
+                " FROM routes"
+            )
+            # normalize route dicts for resolver (it expects provider_id/native_id/free/price_* and id/route_id)
+            rate_info = resolve_commercial_rates(state.entry.native_id, routes)
+            representative = rate_info.get("representative")
+            estimated_cost = calculate_cost_microusd(tokens, representative)
+            source = None
+            if representative:
+                rep_native = str(representative.get("native_id") or "")
+                rep_prov = str(representative.get("provider_id") or "")
+                if rep_native and "/" in rep_native:
+                    source = rep_native
+                elif rep_prov and rep_native:
+                    source = f"{rep_prov}/{rep_native}"
+                else:
+                    source = rep_native or rep_prov or None
+            self.store.execute(
+                "UPDATE attempts SET tokens_in=?, tokens_out=?, tokens_reasoning=?, tokens_cache_read=?,"
+                " tokens_cache_write=?, estimated_cost_microusd=?, estimated_cost_source=?, estimated_rate_kind=?"
+                " WHERE id=?",
+                (
+                    int(tokens.get("input") or 0),
+                    int(tokens.get("output") or 0),
+                    int(tokens.get("reasoning") or 0),
+                    int(tokens.get("cache_read") or 0),
+                    int(tokens.get("cache_write") or 0),
+                    estimated_cost,
+                    source,
+                    rate_info.get("rate_kind"),
+                    state.attempt_id,
+                ),
+            )
+        except Exception:
+            # Never fail a job if token capture fails.
+            return
 
     def _note_once(self, job_id: str, session_id: str, note: str, payload: dict[str, Any]) -> None:
         self.emit(

@@ -1,0 +1,242 @@
+"""Conservative merged-worktree cleanup (hermetic, local git repos only)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from curator.api import CuratorAPI
+from curator.server import create_app
+from curator.store import Store, utc_now_iso
+from curator.worktree_cleanup import cleanup_merged_worktrees
+from tests.curator_fakes import FakeHarness
+
+
+def git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def init_repo(path: Path, *, branch: str = "main") -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "-b", branch)
+    git(path, "config", "user.email", "test@example.com")
+    git(path, "config", "user.name", "Test User")
+    (path / "README.md").write_text("base\n", encoding="utf-8")
+    git(path, "add", "README.md")
+    git(path, "commit", "-m", "init")
+    return path
+
+
+def add_worktree(repo: Path, worktree: Path, branch: str) -> Path:
+    git(repo, "worktree", "add", "-b", branch, str(worktree))
+    return worktree
+
+
+def commit_file(repo: Path, name: str, content: str, message: str) -> str:
+    (repo / name).write_text(content, encoding="utf-8")
+    git(repo, "add", name)
+    git(repo, "commit", "-m", message)
+    return git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+def make_job(store: Store, *, worktree: str, state: str, updated_at: str, title: str = "job") -> str:
+    job_id = f"job_{abs(hash((worktree, state, updated_at, title))) & 0xFFFFFFFF:x}"
+    store.execute(
+        "INSERT INTO jobs (id, title, brief_path, worktree, branch, harness, state, priority, lane, kind,"
+        " branch_generation, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            job_id,
+            title,
+            "/tmp/brief.md",
+            worktree,
+            "curator/test",
+            "opencode",
+            state,
+            3,
+            3,
+            "backend_agentic",
+            1,
+            updated_at,
+            updated_at,
+        ),
+    )
+    return job_id
+
+
+def seed_review(store: Store, job_id: str, decision: str) -> None:
+    store.execute(
+        "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at) VALUES (?,?,?,?,?)",
+        (job_id, 1, decision, json.dumps({"note": "ok"}), utc_now_iso()),
+    )
+
+
+def test_cleanup_removes_merged_worktree_and_curator_branch(tmp_path: Path):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt = add_worktree(repo, tmp_path / "repo-wt-merged", "curator/merged")
+    commit_file(wt, "x.txt", "x\n", "merged change")
+    git(repo, "merge", "--no-ff", "curator/merged", "-m", "merge curator branch")
+    job_id = make_job(store, worktree=str(wt), state="done", updated_at="2000-01-01T00:00:00+00:00")
+    seed_review(store, job_id, "accepted")
+
+    result = cleanup_merged_worktrees(store, [tmp_path], grace_s=0)
+
+    assert any(r["path"] == str(wt.resolve()) or r["path"] == str(wt) for r in result["removed"])
+    assert not wt.exists()
+    branches = git(repo, "branch", "--list", "curator/merged").stdout.strip()
+    assert branches == ""
+    store.close()
+
+
+def test_cleanup_dry_run_does_not_remove(tmp_path: Path):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt = add_worktree(repo, tmp_path / "repo-wt-dry", "curator/dry")
+    commit_file(wt, "x.txt", "x\n", "merged change")
+    git(repo, "merge", "--no-ff", "curator/dry", "-m", "merge curator branch")
+    job_id = make_job(store, worktree=str(wt), state="done", updated_at="2000-01-01T00:00:00+00:00")
+    seed_review(store, job_id, "accepted_with_fixes")
+
+    result = cleanup_merged_worktrees(store, [tmp_path], grace_s=0, dry_run=True)
+
+    assert result["dry_run"] is True
+    assert any(r["path"] in {str(wt), str(wt.resolve())} for r in result["removed"])
+    assert wt.exists()
+    branches = git(repo, "branch", "--list", "curator/dry").stdout.strip()
+    assert "curator/dry" in branches
+    store.close()
+
+
+def test_cleanup_skips_dirty_worktree(tmp_path: Path):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt = add_worktree(repo, tmp_path / "repo-wt-dirty", "curator/dirty")
+    commit_file(wt, "x.txt", "x\n", "merged change")
+    git(repo, "merge", "--no-ff", "curator/dirty", "-m", "merge curator branch")
+    (wt / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+    job_id = make_job(store, worktree=str(wt), state="done", updated_at="2000-01-01T00:00:00+00:00")
+    seed_review(store, job_id, "accepted")
+
+    result = cleanup_merged_worktrees(store, [tmp_path], grace_s=0)
+
+    assert wt.exists()
+    assert any(s["path"] in {str(wt), str(wt.resolve())} and "dirty" in s["reason"] for s in result["skipped"])
+    store.close()
+
+
+def test_cleanup_skips_unmerged_worktree(tmp_path: Path):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt = add_worktree(repo, tmp_path / "repo-wt-unmerged", "curator/unmerged")
+    commit_file(wt, "x.txt", "x\n", "unmerged change")
+    job_id = make_job(store, worktree=str(wt), state="done", updated_at="2000-01-01T00:00:00+00:00")
+    seed_review(store, job_id, "accepted")
+
+    result = cleanup_merged_worktrees(store, [tmp_path], grace_s=0)
+
+    assert wt.exists()
+    assert any(s["path"] in {str(wt), str(wt.resolve())} and "not merged" in s["reason"].lower() for s in result["skipped"])
+    store.close()
+
+
+def test_cleanup_skips_active_and_needs_human_worktrees(tmp_path: Path):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt_active = add_worktree(repo, tmp_path / "repo-wt-active", "curator/active")
+    commit_file(wt_active, "a.txt", "a\n", "merged change")
+    git(repo, "merge", "--no-ff", "curator/active", "-m", "merge active")
+    make_job(store, worktree=str(wt_active), state="running", updated_at="2000-01-01T00:00:00+00:00")
+
+    wt_human = add_worktree(repo, tmp_path / "repo-wt-human", "curator/human")
+    commit_file(wt_human, "b.txt", "b\n", "merged change")
+    git(repo, "merge", "--no-ff", "curator/human", "-m", "merge human")
+    make_job(store, worktree=str(wt_human), state="needs_human", updated_at="2000-01-01T00:00:00+00:00")
+
+    result = cleanup_merged_worktrees(store, [tmp_path], grace_s=0)
+
+    assert wt_active.exists()
+    assert wt_human.exists()
+    reasons = {s["path"]: s["reason"] for s in result["skipped"]}
+    assert str(wt_active) in reasons or str(wt_active.resolve()) in reasons
+    assert str(wt_human) in reasons or str(wt_human.resolve()) in reasons
+    store.close()
+
+
+def test_cleanup_skips_when_other_worktree_gitdir_points_into_candidate(tmp_path: Path):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt = add_worktree(repo, tmp_path / "repo-wt-parent", "curator/parent")
+    commit_file(wt, "x.txt", "x\n", "merged change")
+    git(repo, "merge", "--no-ff", "curator/parent", "-m", "merge parent")
+    job_id = make_job(store, worktree=str(wt), state="done", updated_at="2000-01-01T00:00:00+00:00")
+    seed_review(store, job_id, "committed_and_pushed")
+
+    # Simulate another worktree whose .git file points into the candidate directory.
+    other = tmp_path / "repo-wt-child"
+    other.mkdir()
+    target_gitdir = wt / "fake-gitdir-inside-candidate"
+    target_gitdir.mkdir(parents=True, exist_ok=True)
+    (other / ".git").write_text(f"gitdir: {target_gitdir}\n", encoding="utf-8")
+
+    result = cleanup_merged_worktrees(store, [tmp_path], grace_s=0)
+
+    assert wt.exists()
+    assert any(
+        s["path"] in {str(wt), str(wt.resolve())} and "referenced by other worktree" in s["reason"]
+        for s in result["skipped"]
+    )
+    store.close()
+
+
+def test_cleanup_never_deletes_protected_branch_name(tmp_path: Path):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo", branch="main")
+    # Create a linked worktree on a non-curator branch name (simulate odd case) by hand.
+    wt = tmp_path / "repo-wt-mainlike"
+    # Make a real linked worktree but then force branch name check via protected list logic.
+    add_worktree(repo, wt, "curator/tmp-branch")
+    commit_file(wt, "x.txt", "x\n", "merged change")
+    git(repo, "merge", "--no-ff", "curator/tmp-branch", "-m", "merge tmp")
+    # Rename branch to a protected name? Easier: create a worktree on 'main' is impossible since main is checked out.
+    # Instead verify protected logic by calling helper directly.
+    from curator.worktree_cleanup import _delete_branch_if_safe
+
+    for name in ("main", "master", "microservices"):
+        deleted, reason = _delete_branch_if_safe(repo, name)
+        assert deleted is False
+        assert "protected" in reason
+    store.close()
+
+
+def test_cleanup_endpoint_dry_run(tmp_path: Path, monkeypatch):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt = add_worktree(repo, tmp_path / "repo-wt-endpoint", "curator/endpoint")
+    commit_file(wt, "x.txt", "x\n", "merged change")
+    git(repo, "merge", "--no-ff", "curator/endpoint", "-m", "merge endpoint")
+    job_id = make_job(store, worktree=str(wt), state="done", updated_at="2000-01-01T00:00:00+00:00")
+    seed_review(store, job_id, "accepted")
+
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path)))
+    client = TestClient(create_app(api))
+
+    response = client.post("/api/worktrees/cleanup", json={"dry_run": True, "roots": [str(tmp_path)]})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["dry_run"] is True
+    assert any(r["path"] in {str(wt), str(wt.resolve())} for r in body["removed"])
+    assert wt.exists()
+    store.close()

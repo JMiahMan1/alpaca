@@ -480,6 +480,33 @@ def _migration_010(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_011(conn: sqlite3.Connection) -> None:
+    # Optional explicit title supplied at submission time. Historical jobs and
+    # jobs whose brief carries a '# ' heading still resolve their title from
+    # the brief; this column preserves a title when the brief_path cannot be
+    # annotated (e.g. brief_path submissions).
+    conn.executescript("ALTER TABLE jobs ADD COLUMN title TEXT;")
+
+
+def _migration_012(conn: sqlite3.Connection) -> None:
+    # Live pricing cache, model card metadata, and per-attempt token/cost capture.
+    conn.executescript(
+        """
+        ALTER TABLE routes ADD COLUMN price_cache_read_microusd INTEGER;
+        ALTER TABLE routes ADD COLUMN price_cache_write_microusd INTEGER;
+        ALTER TABLE routes ADD COLUMN card_json TEXT;
+        ALTER TABLE attempts ADD COLUMN tokens_in INTEGER;
+        ALTER TABLE attempts ADD COLUMN tokens_out INTEGER;
+        ALTER TABLE attempts ADD COLUMN tokens_reasoning INTEGER;
+        ALTER TABLE attempts ADD COLUMN tokens_cache_read INTEGER;
+        ALTER TABLE attempts ADD COLUMN tokens_cache_write INTEGER;
+        ALTER TABLE attempts ADD COLUMN estimated_cost_microusd INTEGER;
+        ALTER TABLE attempts ADD COLUMN estimated_cost_source TEXT;
+        ALTER TABLE attempts ADD COLUMN estimated_rate_kind TEXT;
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -491,6 +518,8 @@ _MIGRATIONS: Sequence = (
     _migration_008,
     _migration_009,
     _migration_010,
+    _migration_011,
+    _migration_012,
 )
 
 # The harnesses a reminder or subscription may target. Mirrors

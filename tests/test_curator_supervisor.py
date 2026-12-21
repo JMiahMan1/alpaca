@@ -2044,3 +2044,63 @@ def test_verify_completion_rejects_committed_task_brief_files(store, worktree, h
 
     assert ok is False
     assert any("task brief" in reason for reason in reasons)
+
+
+def test_interrupted_leftover_session_settles_before_writer_check(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    behaviors.append(finishing_worker(worktree, job_dir(tmp_path, job_id)))
+
+    calls = {"interrupt": 0, "verify": 0, "excludes": []}
+
+    def fake_interrupt(client, wt, **kwargs):
+        calls["interrupt"] += 1
+        assert wt == worktree
+        return ["ses_leftover"]
+
+    def fake_verify(client, wt, *, now=None, window_s=900, cwd=None, exclude=()):
+        calls["verify"] += 1
+        calls["excludes"].append(list(exclude))
+        # First check: the interrupted session still looks busy. Next poll: settled.
+        return calls["verify"] >= 2
+
+    monkeypatch.setattr("curator.supervisor.interrupt_active_in_worktree", fake_interrupt)
+    monkeypatch.setattr("curator.supervisor.verify_no_writer", fake_verify)
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "awaiting_review"
+    assert calls["interrupt"] == 1
+    assert calls["verify"] >= 2
+    assert all("ses_leftover" in ex for ex in calls["excludes"])
+    types = event_types(store, job_id)
+    assert "FAILED" not in types
+    assert "DONE" in types
+
+
+def test_writer_still_active_after_settle_wait_fails(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    def fake_interrupt(client, wt, **kwargs):
+        return ["ses_leftover"]
+
+    def fake_verify(client, wt, *, now=None, window_s=900, cwd=None, exclude=()):
+        # A genuinely active writer never settles.
+        return False
+
+    monkeypatch.setattr("curator.supervisor.interrupt_active_in_worktree", fake_interrupt)
+    monkeypatch.setattr("curator.supervisor.verify_no_writer", fake_verify)
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "failed"
+    assert result["reason"] == "a writer is still active in the worktree"
+    types = event_types(store, job_id)
+    assert "FAILED" in types
+    assert "DONE" not in types
