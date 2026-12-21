@@ -93,6 +93,9 @@ MAX_LOOP_STEERS = 2
 #: keeps reading is told to stop exploring and write (Dec 2026: two Wander
 #: jobs spent 40+ minutes re-reading the same files between commits).
 NO_PROGRESS_S = 25 * 60
+#: Upper safety cap on one attempt's wall-clock runtime. A looping attempt
+#: cannot run forever even if it keeps producing log chatter.
+MAX_RUNTIME_S = 30 * 60
 #: How many such nudges one route gets; after that it is left to work.
 MAX_NUDGES = 2
 #: A model still streaming (a long planning step, stored empty until it ends)
@@ -451,11 +454,14 @@ class GitRepo:
     def untracked(self) -> list[str]:
         return [line[3:] for line in self.status_porcelain() if line.startswith("??")]
 
-    def newest_change_mtime(self) -> float | None:
+    def newest_change_mtime(self, *, exclude: set[str] | None = None) -> float | None:
         """Newest modification time of tracked and untracked non-ignored files."""
+        excluded = exclude or set()
         latest: float | None = None
         for line in self.status_porcelain():
             path = line[3:].strip()
+            if path in excluded:
+                continue
             candidate = Path(self.worktree) / path
             try:
                 mtime = candidate.stat().st_mtime
@@ -463,6 +469,83 @@ class GitRepo:
                 continue
             latest = mtime if latest is None else max(latest, mtime)
         return latest
+
+    def worktree_fingerprint(
+        self, *, max_file_bytes: int = 1_000_000, exclude: set[str] | None = None
+    ) -> str:
+        """Deterministic hash of the worktree's current state.
+
+        Includes HEAD, porcelain status, tracked diffs, and content hashes of
+        untracked non-ignored files. Used to detect real net-new progress and
+        ignore oscillating edits that return to a previously seen state.
+        """
+        excluded = exclude or set()
+        digest = hashlib.sha256()
+        head_result = self._git("rev-parse", "HEAD")
+        head = head_result.stdout.strip() if head_result.returncode == 0 else ""
+        digest.update(b"head\0")
+        digest.update(head.encode("utf-8", errors="replace"))
+        digest.update(b"\0")
+
+        status = self._git("status", "--porcelain")
+        status_text = status.stdout if status.returncode == 0 else ""
+        status_lines: list[str] = []
+        for line in status_text.splitlines():
+            rel = line[3:].strip() if len(line) >= 4 else line.strip()
+            if rel in excluded:
+                continue
+            status_lines.append(line)
+        filtered_status = "\n".join(status_lines)
+        if status_lines:
+            filtered_status += "\n"
+        digest.update(b"status\0")
+        digest.update(filtered_status.encode("utf-8", errors="replace"))
+        digest.update(b"\0")
+
+        # Diff against HEAD captures both staged and unstaged tracked changes.
+        # Exclude noisy/log paths from the patch when possible.
+        diff_args = ["diff", "HEAD", "--"]
+        if excluded:
+            diff_args.extend([".", *[f":(exclude){path}" for path in sorted(excluded)]])
+        diff = self._git(*diff_args)
+        diff_text = diff.stdout if diff.returncode == 0 else ""
+        if diff.returncode != 0:
+            diff = self._git("diff", "HEAD")
+            diff_text = diff.stdout if diff.returncode == 0 else ""
+        digest.update(b"diff\0")
+        digest.update(diff_text.encode("utf-8", errors="replace"))
+        digest.update(b"\0")
+
+        # Hash untracked non-ignored files so new untracked edits are visible
+        # and oscillations back to prior content are detected.
+        for line in status_lines:
+            if not line.startswith("??"):
+                continue
+            rel = line[3:].strip()
+            if not rel or rel in excluded:
+                continue
+            path = Path(self.worktree) / rel
+            digest.update(b"untracked\0")
+            digest.update(rel.encode("utf-8", errors="replace"))
+            digest.update(b"\0")
+            try:
+                if path.is_file():
+                    size = path.stat().st_size
+                    digest.update(str(size).encode())
+                    digest.update(b"\0")
+                    if size <= max_file_bytes:
+                        digest.update(hashlib.sha256(path.read_bytes()).digest())
+                    else:
+                        # Large file: hash size + mtime as a stable-enough proxy.
+                        digest.update(str(path.stat().st_mtime_ns).encode())
+                elif path.is_dir():
+                    digest.update(b"dir\0")
+                else:
+                    digest.update(b"other\0")
+            except OSError:
+                digest.update(b"missing\0")
+            digest.update(b"\0")
+        return digest.hexdigest()
 
     def changed_file_texts(self, base_sha: str | None) -> dict[str, tuple[str | None, str | None]]:
         """Each changed text file as (text at ``base_sha``, text in the worktree).
@@ -692,6 +775,43 @@ class SupervisorConfig:
     max_stall_restarts: int = MAX_STALL_RESTARTS
     lease_ttl_s: int = LEASE_TTL_S
     commit_message: str = "Curator: supervised job progress"
+    #: Upper safety cap on one attempt's wall-clock runtime, in seconds.
+    #: 0 or negative disables the cap (an explicit opt-out). A looping
+    #: attempt cannot run forever by default even if it keeps writing log
+    #: chatter; the attempt is halted and the job rotates to the next route.
+    max_runtime_s: int | None = MAX_RUNTIME_S
+
+
+def _env_int(name: str, default: int) -> int:
+    """Read an integer env var, keeping the default on any parse error.
+
+    A misconfigured watchdog variable must never disable the watchdog.
+    """
+    try:
+        return int(os.environ.get(name, ""))
+    except (TypeError, ValueError):
+        return default
+
+
+def watchdog_config_from_env() -> SupervisorConfig:
+    """Build watchdog configuration from environment variables.
+
+    Every variable is optional: unset or unparseable values keep the
+    compiled-in default. ``CURATOR_MAX_RUNTIME_S`` is the upper safety cap;
+    0 or negative disables it explicitly.
+    """
+    max_runtime_s_raw = _env_int("CURATOR_MAX_RUNTIME_S", MAX_RUNTIME_S)
+    return SupervisorConfig(
+        stall_secs=_env_int("CURATOR_STALL_SECS", STALL_SECS),
+        poll_s=_env_int("CURATOR_WATCHDOG_POLL_S", WATCHDOG_POLL_S),
+        tool_max_secs=_env_int("CURATOR_TOOL_MAX_SECS", TOOL_MAX_SECS),
+        heartbeat_s=_env_int("CURATOR_HEARTBEAT_S", HEARTBEAT_S),
+        idle_s=_env_int("CURATOR_IDLE_S", IDLE_S),
+        no_progress_s=_env_int("CURATOR_NO_PROGRESS_S", NO_PROGRESS_S),
+        max_stall_restarts=_env_int("CURATOR_MAX_STALL_RESTARTS", MAX_STALL_RESTARTS),
+        lease_ttl_s=_env_int("CURATOR_LEASE_TTL_S", LEASE_TTL_S),
+        max_runtime_s=max_runtime_s_raw if max_runtime_s_raw > 0 else None,
+    )
 
 
 def package_fingerprint() -> str:
@@ -975,6 +1095,40 @@ class Supervisor:
         self.store.execute(
             "UPDATE jobs SET state=?, updated_at=? WHERE id=?", (state, utc_now_iso(), job_id)
         )
+
+    def close_superseded_needs_human(self, job_id: str) -> int:
+        """Close ``needs_human`` jobs on the same worktree superseded by a completed job.
+
+        A newly finished job makes earlier ``needs_human`` jobs on the same
+        worktree obsolete: mark them cancelled (terminal, out of the
+        needs-human queue) with a clear reason and event, so they do not
+        linger awaiting a review a newer job has already made moot.
+        Returns the number of jobs closed.
+        """
+        job = self.job(job_id)
+        if job is None:
+            return 0
+        worktree = job.get("worktree") or ""
+        if not worktree:
+            return 0
+        closed = 0
+        for row in self.store.fetchall(
+            "SELECT id FROM jobs WHERE worktree=? AND state='needs_human' AND id<>?",
+            (worktree, job_id),
+        ):
+            self._set_state(row["id"], "cancelled")
+            self.emit(
+                row["id"],
+                "CANCELLED",
+                {
+                    "job_id": row["id"],
+                    "was": "needs_human",
+                    "reason": f"superseded by job {job_id} on same worktree",
+                },
+                dedupe=f"needs_human_superseded:{row['id']}:{job_id}",
+            )
+            closed += 1
+        return closed
 
     # ------------------------------------------------------------------ run
     def cancel(self, job_id: str) -> str:
@@ -1284,6 +1438,10 @@ class Supervisor:
                             "DONE",
                             {"job_id": job_id, "native_id": entry.native_id, "worktree": worktree},
                         )
+                        # A completed job supersedes any older needs_human jobs
+                        # on the same worktree: close them so they do not clutter
+                        # the needs-human queue.
+                        self.close_superseded_needs_human(job_id)
                         return {
                             "status": "awaiting_review",
                             "native_id": entry.native_id,
@@ -1648,6 +1806,50 @@ class Supervisor:
                 )
             return outcome
 
+    def _halt_attempt(self, job: dict[str, Any], state: AttemptState, handle: Any) -> bool:
+        """Interrupt the attempt's session and wait for it to stop writing.
+
+        Returns True once the worktree is writer-free: the interrupted session
+        is no longer a writer, or it is this job's own / pre-flight-stopped
+        session (which are never counted as writers).
+        """
+        worktree = job["worktree"]
+        if state.session_id:
+            self.harness.interrupt_session(state.session_id, cwd=worktree)
+        if handle is not None:
+            handle.terminate()
+        return self._settle_interrupted(job, state, handle)
+
+    def _emit_job_watchdog(
+        self,
+        job_id: str,
+        worktree: str,
+        state: AttemptState,
+        action: str,
+        *,
+        last_commit_at: float | None,
+        last_worktree_edit_at: float | None,
+        last_log_at: float | None,
+        last_progress_at: float | None,
+        now: float,
+    ) -> None:
+        """Record structured JOB_WATCHDOG evidence for a stall/nudge/cap decision."""
+        self.emit(
+            job_id,
+            "JOB_WATCHDOG",
+            {
+                "session_id": state.session_id,
+                "native_id": state.entry.native_id,
+                "worktree": worktree,
+                "action": action,
+                "last_commit_at": epoch_to_iso(last_commit_at) if last_commit_at else None,
+                "last_worktree_edit_at": epoch_to_iso(last_worktree_edit_at) if last_worktree_edit_at else None,
+                "last_log_at": epoch_to_iso(last_log_at) if last_log_at else None,
+                "last_progress_at": epoch_to_iso(last_progress_at) if last_progress_at else None,
+                "run_s": round(now - state.started_at, 1),
+            },
+        )
+
     def _watch_attempt(
         self,
         job: dict[str, Any],
@@ -1669,6 +1871,27 @@ class Supervisor:
         idle_emitted = False
         last_loop_check = started
         last_progress = started
+        last_commit_at: float | None = None
+        last_worktree_edit_at: float | None = None
+        last_log_at: float | None = None
+        # Seed with the attempt's starting state so oscillation back to it
+        # is recognized as not-new progress.
+        def _excludes() -> set[str]:
+            excludes: set[str] = set()
+            if state.log_path:
+                try:
+                    rel = str(Path(state.log_path).resolve().relative_to(Path(worktree).resolve()))
+                except Exception:
+                    rel = ""
+                if rel and rel != ".":
+                    excludes.add(rel)
+            return excludes
+
+        def _fp() -> str:
+            return self.git(worktree).worktree_fingerprint(exclude=_excludes())
+
+        seen_fingerprints: set[str] = {_fp()}
+        last_mtime_seen: float | None = None
         while True:
             handle = state.handle
             if self._cancel_requested(job_id):
@@ -1681,6 +1904,23 @@ class Supervisor:
             if handle is not None and handle.poll() is not None:
                 return False, False
             now = self.clock()
+            if self.config.max_runtime_s is not None and now - started >= self.config.max_runtime_s:
+                # Upper safety cap: an infinite loop cannot run forever even if it
+                # keeps writing log chatter. Halt the attempt and rotate routes.
+                self._emit_job_watchdog(
+                    job_id,
+                    worktree,
+                    state,
+                    "runtime_cap",
+                    last_commit_at=last_commit_at,
+                    last_worktree_edit_at=last_worktree_edit_at,
+                    last_log_at=last_log_at,
+                    last_progress_at=last_progress,
+                    now=now,
+                )
+                if not self._halt_attempt(job, state, handle):
+                    raise WriterSurvived(job_id)
+                return False, True
             if not state.session_id:
                 state.session_id = self._resolve_session(worktree, state)
                 if state.session_id:
@@ -1749,15 +1989,20 @@ class Supervisor:
                         },
                         dedupe=f"stalled:{job_id}:{state.session_id}:{int(started)}",
                     )
+                    self._emit_job_watchdog(
+                        job_id,
+                        worktree,
+                        state,
+                        "stall",
+                        last_commit_at=last_commit_at,
+                        last_worktree_edit_at=last_worktree_edit_at,
+                        last_log_at=last_log_at,
+                        last_progress_at=last_progress,
+                        now=now,
+                    )
                     # Interrupt the session by ID first, then the client:
                     # killing the client alone leaves the server session alive.
-                    self.harness.interrupt_session(state.session_id, cwd=worktree)
-                    if handle is not None:
-                        handle.terminate()
-                    # Settle before the restart (or the fallthrough): the
-                    # interrupted session must no longer be a writer, or the
-                    # next model would edit the worktree beside a live one.
-                    if not self._settle_interrupted(job, state, handle):
+                    if not self._halt_attempt(job, state, handle):
                         raise WriterSurvived(job_id)
                     if not watchdog.saw_output:
                         # The model never produced a word: a provider that
@@ -1817,9 +2062,23 @@ class Supervisor:
                 last_head = head
                 idle_emitted = False
                 last_progress = now
-            mtime = self.git(worktree).newest_change_mtime()
-            if mtime is not None and mtime > last_progress:
-                last_progress = mtime
+                last_commit_at = now
+                seen_fingerprints.add(_fp())
+            mtime = self.git(worktree).newest_change_mtime(exclude=_excludes())
+            if mtime is not None and mtime != last_mtime_seen:
+                last_mtime_seen = mtime
+                fingerprint = _fp()
+                if fingerprint not in seen_fingerprints:
+                    seen_fingerprints.add(fingerprint)
+                    last_progress = now
+                    last_worktree_edit_at = now
+            if state.log_path:
+                try:
+                    log_mtime = Path(state.log_path).stat().st_mtime
+                except OSError:
+                    log_mtime = None
+                if log_mtime is not None:
+                    last_log_at = log_mtime
             if (
                 state.session_id
                 and now - last_progress >= self.config.no_progress_s
@@ -1835,6 +2094,17 @@ class Supervisor:
                     job_id,
                     "NO_PROGRESS",
                     {"native_id": state.entry.native_id, "session_id": state.session_id, "minutes": minutes},
+                )
+                self._emit_job_watchdog(
+                    job_id,
+                    worktree,
+                    state,
+                    "nudge",
+                    last_commit_at=last_commit_at,
+                    last_worktree_edit_at=last_worktree_edit_at,
+                    last_log_at=last_log_at,
+                    last_progress_at=last_progress,
+                    now=now,
                 )
                 self.harness.interrupt_session(state.session_id, cwd=worktree)
                 if handle is not None:

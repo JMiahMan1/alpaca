@@ -19,6 +19,10 @@ from curator.router import Router
 from curator.scheduler import LeaseManager
 from curator.store import Store
 from curator.supervisor import (
+    MAX_RUNTIME_S,
+    MAX_STALL_RESTARTS,
+    NO_PROGRESS_S,
+    STALL_SECS,
     TOOL_MAX_SECS,
     StallWatchdog,
     Supervisor,
@@ -28,6 +32,7 @@ from curator.supervisor import (
     detect_weak_model_artifacts,
     files_half_copied,
     package_fingerprint,
+    watchdog_config_from_env,
 )
 from tests.curator_fakes import (
     Clock,
@@ -2043,3 +2048,364 @@ def test_verify_completion_rejects_committed_task_brief_files(store, worktree, h
 
     assert ok is False
     assert any("task brief" in reason for reason in reasons)
+
+
+# ----------------------------------------------------------- watchdog progress
+def test_active_file_and_log_activity_prevent_false_no_progress(store, worktree, harness, tmp_path, monkeypatch):
+    # A worker that edits files and writes log chatter but does not commit yet
+    # must not be killed as "no progress" even though last_commit_at is None.
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock, no_progress_s=60)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    def busy_without_committing(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
+        harness.add_session("ses_busy", worktree)
+        harness.set_message("ses_busy", [FakeHarness.text_part("working")])
+
+        def on_poll(polls: int) -> int | None:
+            if state.log_path is None:
+                state.log_path = str(Path(worktree) / "attempt.log")
+            # Real work: edit a file and append log chatter on every poll.
+            Path(worktree, "scratch.txt").write_text(f"poll {polls}\n", encoding="utf-8")
+            Path(state.log_path).write_text(f"chatter {polls}\n", encoding="utf-8")
+            # Align file mtimes with the fake clock so newest_change_mtime()
+            # agrees with now = self.clock() in the watchdog loop.
+            os.utime(Path(worktree, "scratch.txt"), (clock.now, clock.now))
+            os.utime(state.log_path, (clock.now, clock.now))
+            if polls >= 5:
+                sha = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+                write_worker_report(job_dir(tmp_path, job_id), commit_sha=sha)
+                return 0
+            return None
+
+        return ScriptedHandle(on_poll)
+
+    behaviors.append(busy_without_committing)
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "awaiting_review"
+    types = event_types(store, job_id)
+    assert "NO_PROGRESS" not in types
+    assert "STALLED" not in types
+    assert types[-1] == "DONE"
+
+
+def test_truly_idle_job_triggers_watchdog(store, worktree, harness, tmp_path, monkeypatch):
+    # No commits, no file edits, no log updates: the watchdog still fires cleanly
+    # and records JOB_WATCHDOG evidence with every progress timestamp unset.
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(
+        store, harness, scripted_launcher(behaviors), clock, stall_secs=60, max_stall_restarts=0
+    )
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    behaviors.append(stalling_worker(harness, worktree, STATIC_PARTS, "ses_idle"))
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "failed"
+    types = event_types(store, job_id)
+    assert "STALLED" in types
+    assert "RESTARTED" not in types
+    assert "JOB_WATCHDOG" in types
+    jw = next(e for e in store.events(job_id) if e["type"] == "JOB_WATCHDOG")
+    assert jw["payload"]["action"] == "stall"
+    assert jw["payload"]["last_commit_at"] is None
+    assert jw["payload"]["last_worktree_edit_at"] is None
+    assert jw["payload"]["last_log_at"] is None
+
+
+def test_max_runtime_s_caps_runaway_job(store, worktree, harness, tmp_path, monkeypatch):
+    # A runaway attempt that keeps writing log chatter but never exits or
+    # commits is halted by the upper runtime cap instead of running forever.
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(
+        store,
+        harness,
+        scripted_launcher(behaviors),
+        clock,
+        max_runtime_s=60,
+        stall_secs=60,
+        max_stall_restarts=0,
+    )
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    def runaway(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
+        harness.add_session("ses_runaway", worktree)
+        harness.set_message("ses_runaway", [FakeHarness.text_part("still going")])
+
+        def on_poll(polls: int) -> int | None:
+            if state.log_path is None:
+                state.log_path = str(Path(worktree) / "runaway.log")
+            Path(state.log_path).write_text(f"chatter {polls}\n", encoding="utf-8")
+            return None
+
+        return ScriptedHandle(on_poll)
+
+    behaviors.append(runaway)
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "failed"
+    types = event_types(store, job_id)
+    assert "JOB_WATCHDOG" in types
+    cap = next(
+        e
+        for e in store.events(job_id)
+        if e["type"] == "JOB_WATCHDOG" and e["payload"]["action"] == "runtime_cap"
+    )
+    assert cap is not None
+
+
+def test_first_attempt_stall_rotates_before_needs_human(store, worktree, harness, tmp_path, monkeypatch):
+    # A genuine stall on the first attempt rotates (max_stall_restarts=0) instead
+    # of restarting forever or escalating to needs_human.
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(
+        store, harness, scripted_launcher(behaviors), clock, stall_secs=60, max_stall_restarts=0
+    )
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    behaviors.append(stalling_worker(harness, worktree, STATIC_PARTS, "ses_first"))
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "failed"
+    types = event_types(store, job_id)
+    assert "STALLED" in types
+    assert "RESTARTED" not in types
+    assert "JOB_WATCHDOG" in types
+    jw = next(e for e in store.events(job_id) if e["type"] == "JOB_WATCHDOG")
+    assert jw["payload"]["action"] == "stall"
+    assert "needs_human" not in types
+    fallthroughs = result["fallthroughs"]
+    assert len(fallthroughs) == 1
+    assert fallthroughs[0]["classification"] == "stalled_exhausted"
+
+
+def test_close_superseded_needs_human_on_same_worktree(store, worktree, harness, tmp_path, monkeypatch):
+    # When a new job reaches DONE on a worktree, older needs_human jobs on that
+    # worktree are closed so they do not clutter the needs-human queue.
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock)
+    base_sha = git_head(worktree)
+
+    older = create_job(supervisor, worktree, write_brief(tmp_path), base_sha=base_sha)
+    store.execute("UPDATE jobs SET state='needs_human' WHERE id=?", (older,))
+
+    newer = create_job(supervisor, worktree, write_brief(tmp_path), base_sha=base_sha)
+    behaviors.append(finishing_worker(worktree, job_dir(tmp_path, newer)))
+    result = supervisor.run(newer, selection(local_route_row(MODEL)))
+    assert result["status"] == "awaiting_review"
+
+    # The DONE path closed the superseded needs_human job on the same worktree.
+    assert (supervisor.job(older) or {})["state"] == "cancelled"
+    cancelled = [e for e in store.events(older) if e["type"] == "CANCELLED"]
+    assert len(cancelled) == 1
+    assert "superseded" in cancelled[0]["payload"]["reason"]
+    assert (supervisor.job(newer) or {})["state"] == "awaiting_review"
+
+
+def test_watchdog_config_from_env_defaults_and_overrides(monkeypatch):
+    for key in (
+        "CURATOR_STALL_SECS",
+        "CURATOR_NO_PROGRESS_S",
+        "CURATOR_MAX_RUNTIME_S",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    cfg = watchdog_config_from_env()
+    assert cfg.max_runtime_s == MAX_RUNTIME_S
+    assert cfg.no_progress_s == NO_PROGRESS_S
+    assert cfg.stall_secs == STALL_SECS
+    assert cfg.max_stall_restarts == MAX_STALL_RESTARTS
+
+    monkeypatch.setenv("CURATOR_MAX_RUNTIME_S", "900")
+    cfg = watchdog_config_from_env()
+    assert cfg.max_runtime_s == 900
+
+    # Unparseable values keep the default, never disable the watchdog.
+    monkeypatch.setenv("CURATOR_MAX_RUNTIME_S", "not-a-number")
+    cfg = watchdog_config_from_env()
+    assert cfg.max_runtime_s == MAX_RUNTIME_S
+
+    # 0 or negative explicitly disables the cap.
+    monkeypatch.setenv("CURATOR_MAX_RUNTIME_S", "0")
+    cfg = watchdog_config_from_env()
+    assert cfg.max_runtime_s is None
+    monkeypatch.setenv("CURATOR_MAX_RUNTIME_S", "-1")
+    cfg = watchdog_config_from_env()
+    assert cfg.max_runtime_s is None
+
+
+def test_novel_file_edits_prevent_premature_no_progress(store, worktree, harness, tmp_path, monkeypatch):
+    # A worker that makes genuinely novel file edits (A -> B -> C) is making
+    # real progress and must not be nudged as no-progress.
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock, no_progress_s=60)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    def novel_edits(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
+        harness.add_session("ses_novel", worktree)
+        harness.set_message("ses_novel", [FakeHarness.text_part("working")])
+
+        def on_poll(polls: int) -> int | None:
+            # Each poll writes different content: A -> B -> C (novel fingerprints).
+            path = Path(worktree, "scratch.txt")
+            path.write_text(f"novel content version {polls}\n", encoding="utf-8")
+            os.utime(path, (clock.now, clock.now))
+            if polls >= 5:
+                sha = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+                write_worker_report(job_dir(tmp_path, job_id), commit_sha=sha)
+                return 0
+            return None
+
+        return ScriptedHandle(on_poll)
+
+    behaviors.append(novel_edits)
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "awaiting_review"
+    types = event_types(store, job_id)
+    assert "NO_PROGRESS" not in types
+    assert "STALLED" not in types
+
+
+def test_oscillating_edits_do_not_reset_no_progress(store, worktree, harness, tmp_path, monkeypatch):
+    # An agent oscillating A -> B -> A -> B changes mtimes but not net state.
+    # Once fingerprints repeat, last_progress must not advance and NO_PROGRESS
+    # must fire.
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(
+        store,
+        harness,
+        scripted_launcher(behaviors),
+        clock,
+        no_progress_s=60,
+        stall_secs=300,
+        max_stall_restarts=0,
+        max_runtime_s=600,
+    )
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    attempt = {"n": 0}
+
+    def oscillating(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
+        attempt["n"] += 1
+        sid = f"ses_osc_{attempt['n']}"
+        harness.add_session(sid, worktree)
+        harness.set_message(sid, [FakeHarness.text_part("working")])
+
+        def on_poll(polls: int) -> int | None:
+            content = "state A\n" if polls % 2 == 0 else "state B\n"
+            path = Path(worktree, "scratch.txt")
+            path.write_text(content, encoding="utf-8")
+            os.utime(path, (clock.now, clock.now))
+            return None
+
+        return ScriptedHandle(on_poll)
+
+    # Enough behaviors for nudge restarts (MAX_NUDGES=2) plus initial attempt.
+    behaviors.extend([oscillating, oscillating, oscillating, oscillating])
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "failed"
+    types = event_types(store, job_id)
+    assert "NO_PROGRESS" in types
+
+
+def test_log_chatter_without_novel_edits_does_not_prevent_no_progress(
+    store, worktree, harness, tmp_path, monkeypatch
+):
+    # Log chatter alone must not count as real progress. Without novel file
+    # edits or commits, NO_PROGRESS must fire.
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(
+        store,
+        harness,
+        scripted_launcher(behaviors),
+        clock,
+        no_progress_s=60,
+        stall_secs=300,
+        max_stall_restarts=0,
+        max_runtime_s=600,
+    )
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    def log_only(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
+        harness.add_session("ses_logonly", worktree)
+        harness.set_message("ses_logonly", [FakeHarness.text_part("working")])
+
+        def on_poll(polls: int) -> int | None:
+            if state.log_path is None:
+                state.log_path = str(Path(worktree) / "attempt.log")
+            Path(state.log_path).write_text(f"chatter {polls}\n", encoding="utf-8")
+            os.utime(state.log_path, (clock.now, clock.now))
+            return None
+
+        return ScriptedHandle(on_poll)
+
+    behaviors.extend([log_only, log_only, log_only, log_only])
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "failed"
+    types = event_types(store, job_id)
+    assert "NO_PROGRESS" in types
+
+
+def test_default_max_runtime_s_halts_runaway_attempt(store, worktree, harness, tmp_path, monkeypatch):
+    # Default config sets a runtime cap so a runaway attempt cannot loop forever
+    # even when it keeps making novel edits.
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    behaviors: list[Any] = []
+    # Use default config (no max_runtime_s override) to prove the default applies.
+    supervisor = make_supervisor(
+        store,
+        harness,
+        scripted_launcher(behaviors),
+        clock,
+        stall_secs=3600,
+        no_progress_s=3600,
+    )
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    def runaway_novel(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
+        harness.add_session("ses_runaway_default", worktree)
+        harness.set_message("ses_runaway_default", [FakeHarness.text_part("working")])
+
+        def on_poll(polls: int) -> int | None:
+            path = Path(worktree, "scratch.txt")
+            path.write_text(f"novel {polls}\n", encoding="utf-8")
+            os.utime(path, (clock.now, clock.now))
+            return None
+
+        return ScriptedHandle(on_poll)
+
+    behaviors.append(runaway_novel)
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert SupervisorConfig().max_runtime_s == MAX_RUNTIME_S
+    assert result["status"] == "failed"
+    types = event_types(store, job_id)
+    assert "JOB_WATCHDOG" in types
+    cap = next(
+        e
+        for e in store.events(job_id)
+        if e["type"] == "JOB_WATCHDOG" and e["payload"]["action"] == "runtime_cap"
+    )
+    assert cap is not None
