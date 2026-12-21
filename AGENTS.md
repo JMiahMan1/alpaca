@@ -178,3 +178,8 @@ python alpaca-puller.py migrate model_name --to vision
 | [docs/family_games.md](docs/family_games.md) | Family Games hub, Checkers, Jubilee!, Party games/TV stage, gate/sync rules, mobile contract, robustness details |
 | [docs/whats_new.md](docs/whats_new.md) | Optional "What's New" dashboard tab: sections, env kill switch, cache/refresh, removal hooks |
 | [docs/WAKE_WORD_TRAINING.md](docs/WAKE_WORD_TRAINING.md) | Household "Hey Jarvis" wake word pipeline: TTS positives, child shifts, family import, negatives, features, guarded MixedNet training, evaluation, HomeHub packaging |
+
+## Mandatory UI Viewport & Responsive Gate
+- Every change to `web/templates/` or `web/static/` MUST be verified across **desktop (`1440x900`)**, **tablet (`820x1180`)**, and **mobile (`390x844`)** viewports using Playwright before committing:
+  - `document.documentElement.scrollWidth <= window.innerWidth` (`0` overflowing elements).
+  - Visual screenshot inspection confirming clean spacing, readable typography, no overlapping controls, and `>= 44px` touch targets on mobile.
