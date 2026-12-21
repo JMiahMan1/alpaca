@@ -97,7 +97,7 @@ def test_migration_chain_upgrades_a_database_at_version_8(tmp_path):
     conn.close()
     store = Store(path)
     # Opening the database runs every later migration, through 010.
-    assert store.schema_version == 10
+    assert store.schema_version == 12
     tables = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"reminders", "job_subscriptions", "subscription_event_receipts"} <= tables
     indexes = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='index'")}
@@ -105,10 +105,10 @@ def test_migration_chain_upgrades_a_database_at_version_8(tmp_path):
     store.close()
 
 
-def test_migrations_tuple_registers_010_last():
-    assert len(store_mod._MIGRATIONS) == 10
-    assert store_mod._MIGRATIONS[-1] is store_mod._migration_010
-    # Migration 009 is preserved untouched; 010 is appended after it.
+def test_migrations_tuple_registers_012_last():
+    assert len(store_mod._MIGRATIONS) == 12
+    assert store_mod._MIGRATIONS[-1] is store_mod._migration_012
+    # Migration 009 is preserved untouched; 010+ are appended after it.
     assert store_mod._MIGRATIONS[8] is store_mod._migration_009
     # The first eight are untouched by phase two.
     assert store_mod._MIGRATIONS[:8] == (
@@ -891,7 +891,7 @@ def test_migration_010_upgrades_a_database_at_version_9(tmp_path):
     conn.commit()
     conn.close()
     store = Store(path)
-    assert store.schema_version == 10
+    assert store.schema_version == 12
     tables = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='table'")}
     assert "subscription_event_receipts" in tables
     cols = {row["name"] for row in store.fetchall("PRAGMA table_info(subscription_event_receipts)")}

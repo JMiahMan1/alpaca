@@ -178,3 +178,82 @@ def test_review_refuses_unknown_decisions_and_unknown_jobs(client: TestClient, a
 
     missing = client.post("/api/jobs/job_nope/review", json={"decision": "accepted"})
     assert missing.status_code == 404
+
+
+def test_job_summary_exposes_provider_wait_reason_session_and_brief_summary(api, store, tmp_path):
+    job_id, _ = _seed_finished_job(api, store, tmp_path)
+    # Simulate a latest attempt session id.
+    store.execute(
+        "UPDATE attempts SET session_id=? WHERE job_id=? AND attempt_number=2",
+        ("sess-123", job_id),
+    )
+
+    row = api.job(job_id)
+    assert row["model_provider_id"] == "opencode"
+    assert row["provider"] == "opencode"
+    assert row["wait_reason"] is None
+    assert row["session_id"] == "sess-123"
+    assert row["brief_summary"] is not None
+    assert "Places chunk 3" in row["brief_summary"]
+
+
+def test_job_without_attempt_gets_provider_from_model_prefix_and_wait_reason(api, store, tmp_path):
+    # A queued job with no attempts but a model-like id in the route is unusual;
+    # provider falls back to model prefix parsing when no attempt route exists.
+    job_id = api.supervisor.create_job(worktree=str(tmp_path), brief_path=_write_brief(tmp_path))
+    row = api.job(job_id)
+    assert row["model"] is None
+    assert row["model_provider_id"] is None
+    assert row["session_id"] is None
+    # No other active job holds this worktree; requested/queued means waiting.
+    assert row["state"] in ("requested", "queued")
+    assert row["wait_reason"] == "waiting for capacity"
+
+
+def test_provider_from_model_parses_prefix_without_known_list():
+    from curator.api import provider_from_model
+
+    assert provider_from_model("vendor/model-name") == "vendor"
+    assert provider_from_model("a/b/c") == "a"
+    assert provider_from_model("local-model.gguf") is None
+    assert provider_from_model("") is None
+    assert provider_from_model(None) is None
+
+
+def test_jobs_endpoint_includes_provider_counts_summary(client: TestClient, api, store, tmp_path):
+    job_id, _ = _seed_finished_job(api, store, tmp_path)
+    # Make it look running so it appears in running_by_provider.
+    store.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+
+    res = client.get("/api/jobs", params={"limit": 10})
+    assert res.status_code == 200
+    body = res.json()
+    assert "summary" in body
+    summary = body["summary"]
+    assert summary["provider_counts"] == {"opencode": 1}
+    assert summary["running_by_provider"] == {"opencode": 1}
+    assert summary["running_total"] == 1
+    assert summary["queued"] == 0
+
+    # The per-job row still exposes provider.
+    row = next(r for r in body["jobs"] if r["id"] == job_id)
+    assert row["provider"] == "opencode"
+    assert row["model_provider_id"] == "opencode"
+
+
+def test_brief_title_falls_back_to_first_nonempty_line_for_historical_briefs(tmp_path):
+    from curator.api import _brief_title
+
+    brief = tmp_path / "old.md"
+    brief.write_text("\n\n- Fix the legacy widget\n\nMore details\n", encoding="utf-8")
+    assert _brief_title(str(brief)) == "Fix the legacy widget"
+
+
+def test_job_summary_uses_fallback_title_for_historical_brief_without_heading(api, store, tmp_path):
+    seed_route(store, ROUTE_ID, native_id=LOCAL)
+    brief = tmp_path / "legacy.md"
+    brief.write_text("\nDo the migration safely\n\nDetails...\n", encoding="utf-8")
+    job_id = api.supervisor.create_job(worktree=str(tmp_path), brief_path=str(brief))
+
+    row = api.job(job_id)
+    assert row["title"] == "Do the migration safely"

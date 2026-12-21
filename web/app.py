@@ -3983,9 +3983,10 @@ CURATOR_TOKEN = os.environ.get("CURATOR_TOKEN", "").strip()
 #: Curator paths the dashboard may call, by method. Anything else is a 404, so
 #: the web app never becomes an open relay to the curator.
 _CURATOR_GET = re.compile(
-    r"^(health|routes|route-health|provider-status|track-record|jobs"
-    r"|jobs/[A-Za-z0-9_-]+|jobs/[A-Za-z0-9_-]+/events)$"
+    r"^(health|routes|route-health|provider-status|track-record|pricing|models/detail|jobs"
+    r"|jobs/[A-Za-z0-9_-]+|jobs/[A-Za-z0-9_-]+/events|jobs/[A-Za-z0-9_-]+/status)$"
 )
+_CURATOR_MODEL_RE = re.compile(r"^[A-Za-z0-9/_.:\-@~+]{1,200}$")
 _CURATOR_POST = re.compile(
     r"^(curate|catalog/refresh|probes/run|jobs/[A-Za-z0-9_-]+/cancel|jobs/[A-Za-z0-9_-]+/review"
     r"|jobs/[A-Za-z0-9_-]+/ai-review|jobs/reconcile-pushed)$"
@@ -3994,8 +3995,9 @@ _CURATOR_POST = re.compile(
 #: ``route_<hex>``), so a dot or a slash can never ride along as a traversal.
 _CURATOR_ROUTE_PROBE = re.compile(r"^routes/([A-Za-z0-9_-]{1,128})/probe$")
 #: Query args relayed to the curator events endpoint, and the values ``limit``
-#: and ``hide_heartbeats`` must take to be forwarded at all.
-_CURATOR_EVENT_PARAMS = ("after", "limit", "hide_heartbeats")
+#: and ``hide_heartbeats`` must take to be forwarded at all. ``log_lines``
+#: rides to the per-job status endpoint and must be digits only.
+_CURATOR_EVENT_PARAMS = ("after", "limit", "hide_heartbeats", "log_lines")
 _CURATOR_BOOL_PARAMS = {"true", "false", "1", "0"}
 
 
@@ -4039,8 +4041,15 @@ def curator_proxy_api(sub: str):
             params = {key: request.args[key] for key in _CURATOR_EVENT_PARAMS if key in request.args}
             if "limit" in params and not params["limit"].isdigit():
                 del params["limit"]
+            if "log_lines" in params and not params["log_lines"].isdigit():
+                del params["log_lines"]
             if "hide_heartbeats" in params and params["hide_heartbeats"].lower() not in _CURATOR_BOOL_PARAMS:
                 del params["hide_heartbeats"]
+            # Forward the model query for models/detail (safe chars only, no traversal).
+            if sub == "models/detail" and "model" in request.args:
+                model = request.args.get("model", "")
+                if _CURATOR_MODEL_RE.fullmatch(model) and ".." not in model and "//" not in model:
+                    params["model"] = model
             resp = httpx.get(target, headers=headers, params=params or None, timeout=timeout)
         else:
             resp = httpx.post(target, headers=headers, json=request.get_json(silent=True) or {}, timeout=timeout)

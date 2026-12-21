@@ -445,3 +445,186 @@ assert.deepEqual(c.nowCounts([{state: 'running'}]), {running: 1, queued: 0});
 def test_curator_view_has_queued_pill_style():
     html = INDEX_HTML.read_text()
     assert "#view-curator .curator-queued {" in html
+
+def test_provider_of_prefers_declared_provider_then_model_prefix():
+    run_node(
+        """
+assert.equal(c.providerOf({model_provider_id: 'openrouter', model: 'openrouter/free/model'}), 'openrouter');
+assert.equal(c.providerOf({model: 'nvidia/some/model'}), 'nvidia');
+assert.equal(c.providerOf({model: 'opencode/big-pickle'}), 'opencode');
+assert.equal(c.providerOf({model: 'local-model.gguf'}), '');
+assert.equal(c.providerOf({model: ''}), '');
+assert.equal(c.providerOf(null), '');
+"""
+    )
+
+
+def test_provider_badge_renders_pill_and_keeps_full_model_title():
+    run_node(
+        """
+const badge = c.providerBadge({model_provider_id: 'openrouter', model: 'openrouter/free/model'});
+assert.match(badge, /curator-provider/);
+assert.match(badge, />openrouter</);
+assert.match(badge, /title="openrouter\\/free\\/model"/);
+assert.equal(c.providerBadge({model: 'local-model.gguf'}), '');
+"""
+    )
+
+
+def test_provider_breakdown_counts_running_by_provider_and_queued_separately():
+    run_node(
+        """
+const jobs = [
+  {id: 'a', state: 'running', model: 'opencode/big-pickle', model_provider_id: 'opencode'},
+  {id: 'b', state: 'queued', model: 'opencode/big-pickle', model_provider_id: 'opencode'},
+  {id: 'c', state: 'running', model: 'openrouter/free/model', model_provider_id: 'openrouter'},
+  {id: 'd', state: 'starting', model: 'opencode/other', model_provider_id: 'opencode'},
+  {id: 'e', state: 'requested', model: 'nvidia/foo', model_provider_id: 'nvidia'},
+  {id: 'f', state: 'done', model: 'opencode/old', model_provider_id: 'opencode'},
+];
+const b = c.providerBreakdown(jobs, {awaiting_review_count: 3});
+assert.deepEqual(b.running, [
+  {provider: 'opencode', count: 2},
+  {provider: 'openrouter', count: 1},
+]);
+assert.equal(b.runningTotal, 3);
+assert.equal(b.queued, 2);
+assert.equal(b.awaitingReview, 3);
+"""
+    )
+
+
+def test_worktree_name_and_lane_priority_label():
+    run_node(
+        """
+assert.equal(c.worktreeName('/app/data/curator/worktrees/SharedLLM-weather-dedup-fix'), 'SharedLLM-weather-dedup-fix');
+assert.equal(c.worktreeName('C:\\\\worktrees\\\\foo\\\\'), 'foo');
+assert.equal(c.worktreeName(''), '');
+assert.equal(c.worktreeName(null), '');
+assert.equal(c.lanePriorityLabel({lane: 1, priority: 2}), 'L1 P2');
+assert.equal(c.lanePriorityLabel({lane: 0, priority: 0}), 'L0 P0');
+assert.equal(c.lanePriorityLabel({lane: null, priority: 2}), '');
+assert.equal(c.lanePriorityLabel(null), '');
+"""
+    )
+
+
+def test_elapsed_text_uses_injected_clock():
+    run_node(
+        """
+const now = Date.parse('2026-01-01T00:10:00Z');
+assert.equal(c.elapsedText('2026-01-01T00:09:15Z', now), '45s');
+assert.equal(c.elapsedText('2026-01-01T00:00:00Z', now), '10m');
+assert.equal(c.elapsedText(null, now), 'waiting');
+assert.equal(c.elapsedText('not-a-date', now), 'waiting');
+"""
+    )
+
+
+def test_render_now_item_shows_provider_model_harness_worktree_elapsed_attempts_commits_wait_reason():
+    run_node(
+        """
+const html = c.renderNowItem({
+  id: 'job_1',
+  title: 'Fix weather dedup',
+  state: 'running',
+  model: 'openrouter/free/model-a',
+  model_provider_id: 'openrouter',
+  harness: 'opencode',
+  kind: 'curator_job',
+  lane: 2,
+  priority: 1,
+  worktree: '/app/data/curator/worktrees/SharedLLM-weather-dedup-fix',
+  started_at: '2026-01-01T00:00:00Z',
+  attempts: 3,
+  commits: 2,
+  wait_reason: null,
+  last_commit: {subject: 'Fix dedup'},
+}, {nowMs: Date.parse('2026-01-01T00:12:00Z'), cancelPending: false});
+assert.match(html, /curator-provider/);
+assert.match(html, />openrouter</);
+assert.match(html, /model-a/);
+assert.match(html, /harness opencode/);
+assert.match(html, /curator_job/);
+assert.match(html, /L2 P1/);
+assert.match(html, /SharedLLM-weather-dedup-fix/);
+assert.match(html, /elapsed/);
+assert.match(html, /12m/);
+assert.match(html, /attempts 3/);
+assert.match(html, /commits 2/);
+assert.match(html, /Fix dedup/);
+assert.match(html, /curator-now-toggle/);
+assert.match(html, /curator-events-job_1/);
+assert.doesNotMatch(html, /waiting for capacity/);
+"""
+    )
+
+
+def test_render_now_item_shows_wait_reason_for_queued_job():
+    run_node(
+        """
+const html = c.renderNowItem({
+  id: 'job_q',
+  title: 'Queued job',
+  state: 'queued',
+  model: 'opencode/big-pickle',
+  model_provider_id: 'opencode',
+  worktree: '/x/y/my-worktree',
+  started_at: null,
+  attempts: 0,
+  commits: 0,
+  wait_reason: 'worktree busy',
+}, {nowMs: Date.parse('2026-01-01T00:00:00Z')});
+assert.match(html, />opencode</);
+assert.match(html, /my-worktree/);
+assert.match(html, /worktree busy/);
+assert.match(html, /curator-now-toggle/);
+"""
+    )
+
+
+def test_render_recent_item_shows_provider_badge_and_metadata():
+    run_node(
+        """
+const html = c.renderRecentItem({
+  id: 'job_r',
+  title: 'Recent job',
+  state: 'done',
+  model: 'nvidia/some/model-x',
+  model_provider_id: 'nvidia',
+  harness: 'opencode',
+  worktree: '/srv/worktrees/repo-fix',
+  run_seconds: 90,
+  attempts: 2,
+  commits: 1,
+  fixups: ['one'],
+  review: {decision: 'accepted'},
+  last_commit: 'done',
+});
+assert.match(html, /curator-provider/);
+assert.match(html, />nvidia</);
+assert.match(html, /model-x/);
+assert.match(html, /repo-fix/);
+assert.match(html, /attempts 2/);
+assert.match(html, /commits 1/);
+"""
+    )
+
+
+def test_render_now_summary_shows_active_by_provider_breakdown():
+    run_node(
+        """
+const html = c.renderNowSummary([
+  {state: 'running', model: 'opencode/a', model_provider_id: 'opencode'},
+  {state: 'running', model: 'opencode/b', model_provider_id: 'opencode'},
+  {state: 'running', model: 'openrouter/c', model_provider_id: 'openrouter'},
+  {state: 'queued', model: 'openrouter/d', model_provider_id: 'openrouter'},
+], {awaiting_review_count: 1});
+assert.match(html, /curator-now-summary/);
+assert.match(html, /opencode: 2/);
+assert.match(html, /openrouter: 1/);
+assert.match(html, /queued: 1/);
+assert.match(html, /awaiting review: 1/);
+assert.doesNotMatch(html, /done: 1/);
+"""
+    )

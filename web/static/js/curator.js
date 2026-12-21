@@ -274,6 +274,195 @@ function renderAiIssues(job) {
     return `<div class="curator-detail-block"><div class="curator-detail-label">AI review issues</div><ul class="curator-fixup-list">${aiIssueList}</ul></div>`;
 }
 
+// The provider of a job: the route's provider id when the API knows it,
+// otherwise the prefix of the model id (everything before the first '/').
+// Never a hardcoded provider list, so a brand-new provider shows up with no
+// code change. Empty when neither source names one (a bare local model id).
+function providerOf(job) {
+    if (!job) return '';
+    const declared = job.model_provider_id != null && String(job.model_provider_id) !== ''
+        ? job.model_provider_id
+        : job.provider;
+    if (declared != null && String(declared) !== '') return String(declared);
+    const model = String(job.model == null ? '' : job.model);
+    const slash = model.indexOf('/');
+    if (slash <= 0) return '';
+    return model.slice(0, slash);
+}
+
+// A provider badge rendered beside the model name. The full model id rides in
+// the title tooltip, so the badge never hides what actually ran.
+function providerBadge(job) {
+    const provider = providerOf(job);
+    if (!provider) return '';
+    const model = job && job.model != null ? String(job.model) : '';
+    return `<span class="curator-pill curator-provider" title="${escapeHtml(model)}">${escapeHtml(provider)}</span>`;
+}
+
+// The at-a-glance breakdown for the Now header: running count per provider,
+// the queued count, and the awaiting-review count from the health payload.
+// Queued jobs are never counted as running.
+function providerBreakdown(jobs, health) {
+    const counts = {};
+    let runningTotal = 0;
+    let queued = 0;
+    (jobs || []).forEach((job) => {
+        const state = job && job.state;
+        if (isQueuedState(state)) {
+            queued += 1;
+            return;
+        }
+        if (!['running', 'cancelling', 'paused_checking', 'starting'].includes(state)) return;
+        runningTotal += 1;
+        const provider = providerOf(job) || 'unknown';
+        counts[provider] = (counts[provider] || 0) + 1;
+    });
+    const running = Object.keys(counts)
+        .map((provider) => ({ provider, count: counts[provider] }))
+        .sort((a, b) => (b.count - a.count) || a.provider.localeCompare(b.provider));
+    return { running, runningTotal, queued, awaitingReview: reviewBadge(health).count };
+}
+
+// The worktree basename: the operator sees SharedLLM-weather-dedup-fix, never
+// a full server path. Handles both slash styles and trailing separators.
+function worktreeName(path) {
+    const text = String(path == null ? '' : path);
+    if (!text) return '';
+    const parts = text.split(/[/\\]+/).filter((part) => part !== '');
+    return parts.length ? parts[parts.length - 1] : '';
+}
+
+// The lane/priority label, e.g. "L1 P1", or '' when either value is missing.
+function lanePriorityLabel(job) {
+    if (!job) return '';
+    const lane = job.lane;
+    const priority = job.priority;
+    if (lane == null || lane === '' || priority == null || priority === '') return '';
+    return `L${lane} P${priority}`;
+}
+
+// The subject of a job's last commit, from the string or object shapes the
+// API may return.
+function commitSubject(job) {
+    const value = job && job.last_commit;
+    if (value == null) return '';
+    if (typeof value === 'string') return value;
+    return String(value.subject || value.message || value.id || '');
+}
+
+// Elapsed wall time since a job started. nowMs is injectable so the tests can
+// freeze the clock; a job without a start time is still waiting.
+function elapsedText(startedAt, nowMs) {
+    if (!startedAt) return 'waiting';
+    const then = new Date(startedAt).getTime();
+    if (Number.isNaN(then)) return 'waiting';
+    const now = nowMs == null ? Date.now() : nowMs;
+    return formatDuration(Math.max(0, Math.floor((now - then) / 1000)));
+}
+
+// One Now card item: the full operational picture (provider, model, harness,
+// kind, lane/priority, worktree basename, state, elapsed, attempts, commits,
+// wait reason, last commit) with the cancel action beside it and a hidden
+// events box that the same toggle machinery as Recent jobs fills on demand,
+// so a running job is inspectable while it runs.
+function renderNowItem(job, options) {
+    const opts = options || {};
+    const nowMs = opts.nowMs == null ? Date.now() : opts.nowMs;
+    const id = escapeHtml(job.id || '');
+    const title = escapeHtml((job.title || '').trim() || job.id || '');
+    const fullModel = job.model != null ? String(job.model) : '';
+    const model = escapeHtml(shortModel(job.model) || fullModel);
+    const started = job.started_at || '';
+    const elapsed = escapeHtml(elapsedText(started, nowMs));
+    const attempts = Number(job.attempts) || 0;
+    const commits = Number(job.commits) || 0;
+    const subject = escapeHtml(commitSubject(job));
+    const pending = !!opts.cancelPending;
+    const cancelLabel = pending ? 'Confirm cancel' : 'Cancel';
+    const cancelClass = pending ? 'curator-cancel-confirm' : '';
+    const worktree = worktreeName(job.worktree);
+    const lanePriority = lanePriorityLabel(job);
+    const wait = isQueuedState(job.state) && job.wait_reason ? escapeHtml(String(job.wait_reason)) : '';
+    const meta = [
+        providerBadge(job),
+        `<span class="curator-model" title="${escapeHtml(fullModel)}">${model}</span>`,
+        job.harness ? `<span class="curator-muted">harness ${escapeHtml(String(job.harness))}</span>` : '',
+        job.kind ? `<span class="curator-muted">${escapeHtml(String(job.kind))}</span>` : '',
+        lanePriority ? `<span class="curator-muted">${escapeHtml(lanePriority)}</span>` : '',
+        worktree ? `<span class="curator-muted curator-worktree" title="${escapeHtml(String(job.worktree || ''))}">${escapeHtml(worktree)}</span>` : '',
+        `<span class="curator-pill ${jobStateClass(job.state)}">${escapeHtml(jobStateLabel(job.state))}</span>`,
+        `<span class="curator-muted">elapsed <span class="curator-elapsed" data-started-at="${escapeHtml(started)}">${elapsed}</span></span>`,
+        `<span class="curator-muted">attempts ${attempts}</span>`,
+        commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : '',
+        wait ? `<span class="curator-pill curator-queued" title="waiting to start">${wait}</span>` : '',
+    ].filter(Boolean).join(' ');
+    return `<div class="curator-now-item" data-job="${id}">
+        <button type="button" class="curator-now-main curator-now-toggle" data-job="${id}" title="${escapeHtml(fullModel)}">
+            <span class="curator-now-title">${title}</span>
+            <span class="curator-now-meta">${meta}</span>
+            ${subject ? `<span class="curator-muted curator-now-commit">last commit: ${subject}</span>` : ''}
+        </button>
+        <div class="curator-now-actions">
+            <button type="button" class="btn btn-secondary curator-cancel-btn ${cancelClass}" data-cancel-job="${id}">${cancelLabel}</button>
+        </div>
+    </div>
+    <div class="curator-events d-none" id="curator-events-${id}"></div>`;
+}
+
+// One Recent jobs row: state pill, title, provider badge beside the model,
+// harness, worktree basename, duration, attempts, commits, fix-ups and review
+// pills, plus the hidden events box the toggle fills.
+function renderRecentItem(job) {
+    const id = escapeHtml(job.id || '');
+    const title = escapeHtml((job.title || '').trim() || job.id || '');
+    const fullModel = job.model != null ? String(job.model) : '';
+    const model = escapeHtml(shortModel(job.model) || fullModel);
+    const runTime = job.run_seconds == null ? '-' : formatDuration(job.run_seconds);
+    const attempts = Number(job.attempts) || 0;
+    const commits = Number(job.commits) || 0;
+    const worktree = worktreeName(job.worktree);
+    const fixups = Array.isArray(job.fixups) ? job.fixups : [];
+    const fixupPill = fixups.length > 0 ? `<span class="curator-pill curator-fixup">Fix-ups ${fixups.length}</span>` : '';
+    const review = reviewLabel(job.review);
+    const needsReview = job.state === 'awaiting_review' && !job.review;
+    const reviewPill = needsReview ? '<span class="curator-pill curator-throttled">Needs review</span>' : '';
+    return `<button type="button" class="curator-job" data-job="${id}" title="${escapeHtml(fullModel)}">
+            <span class="curator-job-line1">
+                <span class="curator-pill ${jobStateClass(job.state)}">${escapeHtml(jobStateLabel(job.state))}</span>
+                <span class="curator-job-title">${title}</span>
+            </span>
+            <span class="curator-job-line2">
+                ${providerBadge(job)}
+                <span class="curator-muted curator-model">${model}</span>
+                ${job.harness ? `<span class="curator-muted">harness ${escapeHtml(String(job.harness))}</span>` : ''}
+                ${worktree ? `<span class="curator-muted curator-worktree" title="${escapeHtml(String(job.worktree || ''))}">${escapeHtml(worktree)}</span>` : ''}
+                <span class="curator-muted">${escapeHtml(runTime)}</span>
+                <span class="curator-muted">attempts ${attempts}</span>
+                ${commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : ''}
+                ${fixupPill}
+                ${reviewPill}
+                <span class="curator-pill ${reviewPillClass(review)}">${escapeHtml(review)}</span>
+            </span>
+        </button>
+        <div class="curator-events d-none" id="curator-events-${id}"></div>`;
+}
+
+// The Now header strip: running count per provider, the queued count, and the
+// awaiting-review count. Empty when nothing is active, so the strip vanishes.
+function renderNowSummary(jobs, health) {
+    const breakdown = providerBreakdown(jobs, health);
+    if (!breakdown.runningTotal && !breakdown.queued && !breakdown.awaitingReview) return '';
+    const pills = breakdown.running.map((row) =>
+        `<span class="curator-pill curator-throttled" title="running now">${escapeHtml(row.provider)}: ${row.count}</span>`);
+    if (breakdown.queued > 0) {
+        pills.push(`<span class="curator-pill curator-queued" title="waiting for capacity">queued: ${breakdown.queued}</span>`);
+    }
+    if (breakdown.awaitingReview > 0) {
+        pills.push(`<span class="curator-pill curator-fixup" title="finished jobs awaiting human review">awaiting review: ${breakdown.awaitingReview}</span>`);
+    }
+    return `<div class="curator-now-summary">${pills.join(' ')}</div>`;
+}
+
 if (typeof module !== 'undefined' && module.exports) module.exports = {
     shortModel,
     formatDuration,
@@ -297,6 +486,16 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {
     escapeHtml,
     reviewPillClass,
     renderAiIssues,
+    providerOf,
+    providerBadge,
+    providerBreakdown,
+    worktreeName,
+    lanePriorityLabel,
+    commitSubject,
+    elapsedText,
+    renderNowItem,
+    renderRecentItem,
+    renderNowSummary,
 };
 
 if (typeof document !== 'undefined') {
@@ -361,19 +560,8 @@ if (typeof document !== 'undefined') {
             return row.tool_state || row.text_state || row.state || 'unknown';
         }
 
-        function commitSubject(job) {
-            const value = job && job.last_commit;
-            if (value == null) return '';
-            if (typeof value === 'string') return value;
-            return String(value.subject || value.message || value.id || '');
-        }
-
-        function elapsedText(startedAt) {
-            if (!startedAt) return 'waiting';
-            const then = new Date(startedAt).getTime();
-            if (Number.isNaN(then)) return 'waiting';
-            return formatDuration(Math.max(0, Math.floor((Date.now() - then) / 1000)));
-        }
+        // commitSubject and elapsedText come from the pure section above; they
+        // are shared with the node tests and take an injectable clock.
 
         function relTime(iso) {
             const then = new Date(iso).getTime();
@@ -419,75 +607,29 @@ if (typeof document !== 'undefined') {
             return `<div class="curator-card"><div class="curator-error">Curator unavailable: ${escapeHtml(errorMessage)}</div></div>`;
         }
 
-        function renderNow(nowJobs) {
+        function renderNow(nowJobs, health) {
             if (!nowJobs.length) {
                 return `<div class="curator-card"><div class="curator-card-title">Now</div><div class="curator-empty">Nothing running.</div></div>`;
             }
-            const rows = nowJobs.map((job) => {
-                const title = (job.title || '').trim() || job.id || '';
-                const model = shortModel(job.model) || (job.model || '');
-                const started = job.started_at || '';
-                const elapsed = elapsedText(started);
-                const attempts = Number(job.attempts) || 0;
-                const subject = commitSubject(job);
-                const pending = pendingCancels.has(job.id);
-                const cancelLabel = pending ? 'Confirm cancel' : 'Cancel';
-                const cancelClass = pending ? 'curator-cancel-confirm' : '';
-                return `<div class="curator-now-item" data-job="${escapeHtml(job.id)}">
-                    <div class="curator-now-main">
-                        <div class="curator-now-title">${escapeHtml(title)}</div>
-                        <div class="curator-now-meta">
-                            <span class="curator-model">${escapeHtml(model)}</span>
-                            <span class="curator-pill ${jobStateClass(job.state)}">${escapeHtml(jobStateLabel(job.state))}</span>
-                            <span class="curator-muted">elapsed <span class="curator-elapsed" data-started-at="${escapeHtml(started)}">${escapeHtml(elapsed)}</span></span>
-                            <span class="curator-muted">attempts ${attempts}</span>
-                            ${job.harness ? `<span class="curator-muted">harness ${escapeHtml(String(job.harness))}</span>` : ''}
-                        </div>
-                        ${subject ? `<div class="curator-muted curator-now-commit">last commit: ${escapeHtml(subject)}</div>` : ''}
-                    </div>
-                    <div class="curator-now-actions">
-                        <button type="button" class="btn btn-secondary curator-cancel-btn ${cancelClass}" data-cancel-job="${escapeHtml(job.id)}">${cancelLabel}</button>
-                    </div>
-                </div>`;
-            }).join('');
+            const rows = nowJobs.map((job) => renderNowItem(job, {
+                nowMs: Date.now(),
+                cancelPending: pendingCancels.has(job.id),
+            })).join('');
             // Queued jobs are never counted as running: the header separates
             // the two counts whenever anything is waiting.
             const counts = nowCounts(nowJobs);
             const title = counts.queued > 0
                 ? `Now (${counts.running} running, ${counts.queued} queued)`
                 : `Now (${nowJobs.length})`;
-            return `<div class="curator-card"><div class="curator-card-title">${escapeHtml(title)}</div>${rows}</div>`;
+            const summary = renderNowSummary(nowJobs, health || {});
+            return `<div class="curator-card"><div class="curator-card-title">${escapeHtml(title)}</div>${summary}${rows}</div>`;
         }
 
         function renderRecent(recentJobs) {
             if (!recentJobs.length) {
                 return `<div class="curator-card"><div class="curator-card-title">Recent jobs</div><div class="curator-empty">No recent jobs.</div></div>`;
             }
-            const rows = recentJobs.map((job) => {
-                const title = (job.title || '').trim() || job.id || '';
-                const model = shortModel(job.model) || (job.model || '');
-                const runTime = job.run_seconds == null ? '-' : formatDuration(job.run_seconds);
-                const fixups = Array.isArray(job.fixups) ? job.fixups : [];
-                const fixupPill = fixups.length > 0 ? `<span class="curator-pill curator-fixup">Fix-ups ${fixups.length}</span>` : '';
-                const review = reviewLabel(job.review);
-                const needsReview = job.state === 'awaiting_review' && !job.review;
-                const reviewPill = needsReview ? '<span class="curator-pill curator-throttled">Needs review</span>' : '';
-                return `<button type="button" class="curator-job" data-job="${escapeHtml(job.id)}">
-                        <span class="curator-job-line1">
-                            <span class="curator-pill ${jobStateClass(job.state)}">${escapeHtml(jobStateLabel(job.state))}</span>
-                            <span class="curator-job-title">${escapeHtml(title)}</span>
-                        </span>
-                        <span class="curator-job-line2">
-                            <span class="curator-muted curator-model">${escapeHtml(model)}</span>
-                            ${job.harness ? `<span class="curator-muted">harness ${escapeHtml(String(job.harness))}</span>` : ''}
-                            <span class="curator-muted">${escapeHtml(runTime)}</span>
-                            ${fixupPill}
-                            ${reviewPill}
-                            <span class="curator-pill ${reviewPillClass(review)}">${escapeHtml(review)}</span>
-                        </span>
-                    </button>
-                    <div class="curator-events d-none" id="curator-events-${escapeHtml(job.id)}"></div>`;
-            }).join('');
+            const rows = recentJobs.map((job) => renderRecentItem(job)).join('');
             return `<div class="curator-card"><div class="curator-card-title">Recent jobs (${recentJobs.length})</div>${rows}</div>`;
         }
 
@@ -496,6 +638,21 @@ if (typeof document !== 'undefined') {
             if (!aiIssues.length) return '';
             const aiIssueList = aiIssues.map((issue) => `<li><span class="curator-pill curator-throttled">${escapeHtml(String(issue.severity))}</span> ${escapeHtml(String(issue.file || ''))}: ${escapeHtml(String(issue.detail || ''))}</li>`).join('');
             return `<div class="curator-detail-block"><div class="curator-detail-label">AI review issues</div><ul class="curator-fixup-list">${aiIssueList}</ul></div>`;
+        }
+
+        function renderJobMeta(job) {
+            if (!job) return '';
+            const rows = [];
+            if (job.worktree) {
+                rows.push(`<div class="curator-detail-block"><div class="curator-detail-label">Worktree path</div><div class="curator-note curator-path">${escapeHtml(String(job.worktree))}</div></div>`);
+            }
+            if (job.session_id) {
+                rows.push(`<div class="curator-detail-block"><div class="curator-detail-label">Session ID</div><div class="curator-note">${escapeHtml(String(job.session_id))}</div></div>`);
+            }
+            if (job.brief_summary) {
+                rows.push(`<div class="curator-detail-block"><div class="curator-detail-label">Brief summary</div><div class="curator-note">${escapeHtml(String(job.brief_summary))}</div></div>`);
+            }
+            return rows.join('');
         }
 
         function renderReviewControls(job) {
@@ -571,7 +728,7 @@ if (typeof document !== 'undefined') {
         function renderJobDetail(jobId, box) {
             const job = findJob(jobId);
             const previous = eventsHtml.has(jobId) ? eventsHtml.get(jobId) : null;
-            box.innerHTML = `${renderReviewControls(job)}${renderAiIssues(job)}${renderFixupReasons(job)}${renderReviewNote(job)}${renderLastCommit(job)}
+            box.innerHTML = `${renderReviewControls(job)}${renderJobMeta(job)}${renderAiIssues(job)}${renderFixupReasons(job)}${renderReviewNote(job)}${renderLastCommit(job)}
                 <div class="curator-detail-block curator-events-block">
                     <div class="curator-detail-label">Events</div>
                     <div class="curator-event-list">${previous == null ? '<div class="curator-muted">Loading events...</div>' : previous}</div>
@@ -787,7 +944,7 @@ if (typeof document !== 'undefined') {
             const parts = splitJobs(jobs);
             const routes = (payload.routes && payload.routes.routes) || [];
             return renderBanner()
-                + renderNow(parts.now)
+                + renderNow(parts.now, payload.health || {})
                 + renderRecent(parts.recent)
                 + renderModels(payload.trackRecord || {}, jobs)
                 + renderProviders(payload.providerStatus || {})
@@ -1137,6 +1294,11 @@ if (typeof document !== 'undefined') {
             const jobBtn = target.closest('.curator-job');
             if (jobBtn && jobBtn.dataset.job) {
                 toggleJob(jobBtn.dataset.job);
+                return;
+            }
+            const nowBtn = target.closest('.curator-now-toggle');
+            if (nowBtn && nowBtn.dataset.job) {
+                toggleJob(nowBtn.dataset.job);
             }
         }
 

@@ -61,6 +61,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -80,6 +81,7 @@ from .api import (
     LOG_TAIL_DEFAULT,
     OVERVIEW_DEFAULT_LIMIT,
     PROBE_TIERS,
+    TITLE_MAX_CHARS,
     CuratorAPI,
     LocalProbeBusy,
     RunRequest,
@@ -125,10 +127,12 @@ log = logging.getLogger("curator.server")
 JOB_FIELDS = {
     "brief", "brief_path", "worktree", "kind", "lane", "priority", "privacy", "model",
     "min_context", "needs_vision", "small_fix", "owner_scope", "requested_by", "harness",
+    "title",
 }
 PAID_FIELDS = {"free_only", "allow_paid", "max_cost_microusd"}
 PRIVACY_VALUES = ("private", "dev")
 MAX_BRIEF_CHARS = 200_000
+JOB_ID_TITLE_RE = re.compile(r"^job_[0-9a-f]+$", re.IGNORECASE)
 
 
 class JobQueue:
@@ -266,17 +270,40 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
             status_code=422, detail=f"harness must be one of: {', '.join(HARNESS_NAMES)}"
         )
 
+    raw_title = body.get("title")
+    if raw_title is not None and not isinstance(raw_title, str):
+        raise HTTPException(status_code=422, detail="title must be a string")
+    # Collapse every run of whitespace (newlines and tabs included) so a
+    # multiline title cannot split the written "# {title}" line or store raw
+    # newlines in jobs.title.
+    explicit_title = " ".join(raw_title.split())[:TITLE_MAX_CHARS] if isinstance(raw_title, str) else ""
+
     brief, brief_path = body.get("brief"), body.get("brief_path")
     if (brief is None) == (brief_path is None):
         raise HTTPException(status_code=422, detail="give exactly one of brief (text) or brief_path")
     if brief is not None:
         if not isinstance(brief, str) or not brief.strip() or len(brief) > MAX_BRIEF_CHARS:
             raise HTTPException(status_code=422, detail=f"brief must be text of 1 to {MAX_BRIEF_CHARS} characters")
+        heading_title = ""
+        for line in brief.splitlines():
+            if line.startswith("# "):
+                heading_title = line[2:].strip()[:TITLE_MAX_CHARS]
+                break
+        effective_title = explicit_title or heading_title
+        if not effective_title or len(effective_title.replace(" ", "").replace("\t", "")) < 3 or JOB_ID_TITLE_RE.fullmatch(effective_title.strip()):
+            raise HTTPException(
+                status_code=422,
+                detail='job title is required: provide "title" or start the brief with a "# Heading" (at least 3 non-whitespace chars, not a raw job_<hex> id)',
+            )
+        brief_text = brief
+        if explicit_title and not brief.lstrip().startswith("# "):
+            brief_text = f"# {explicit_title}\n\n{brief}"
         brief_dir.mkdir(parents=True, exist_ok=True)
         # Absolute: OpenCode runs in the worktree, so a relative path would
         # point the agent at a file that is not there.
         path = (brief_dir / f"{uuid.uuid4().hex}.md").resolve()
-        path.write_text(brief, encoding="utf-8")
+        path.write_text(brief_text, encoding="utf-8")
+        stored_title = effective_title
     else:
         if not isinstance(brief_path, str) or not brief_path.strip():
             raise HTTPException(status_code=422, detail="brief_path must be a path")
@@ -284,6 +311,22 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         path = (path if path.is_absolute() else worktree / path).resolve()
         if not _inside(path, [worktree, *roots]) or not path.is_file():
             raise HTTPException(status_code=422, detail="brief_path must be a file inside the worktree")
+        heading_title = ""
+        try:
+            with open(path, encoding="utf-8") as handle:
+                for line in handle:
+                    if line.startswith("# "):
+                        heading_title = line[2:].strip()[:TITLE_MAX_CHARS]
+                        break
+        except OSError:
+            heading_title = ""
+        effective_title = explicit_title or heading_title
+        if not effective_title or len(effective_title.replace(" ", "").replace("\t", "")) < 3 or JOB_ID_TITLE_RE.fullmatch(effective_title.strip()):
+            raise HTTPException(
+                status_code=422,
+                detail='job title is required: provide "title" or start the brief with a "# Heading" (at least 3 non-whitespace chars, not a raw job_<hex> id)',
+            )
+        stored_title = explicit_title or None
 
     return RunRequest(
         brief_path=str(path),
@@ -301,6 +344,7 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         owner_scope=str(body.get("owner_scope") or ""),
         requested_by=str(body.get("requested_by") or "http")[:64],
         harness=harness,
+        title=stored_title,
     )
 
 
@@ -762,6 +806,9 @@ def create_app(
         max_active=_max_active_jobs(),
     )
     app.state.jobs_pool = jobs_pool
+    # The dispatcher is the source of truth for why a queued job has not
+    # started; the API reads it through this hook when enriching job rows.
+    curator.wait_reason_for = jobs_pool.wait_reason
     pending: set[str] = set()
     pending_lock = threading.Lock()
     # Auto AI review of finished/pushed jobs (CURATOR_AUTO_AI_REVIEW).
@@ -1038,12 +1085,23 @@ def create_app(
         routes go first, then routes whose last tool probe is due again.
         """
         report = curator.refresh_catalog()
+        if report.new_routes:
+            log.info("curator sweep: new routes discovered: %s", report.new_routes)
+        if report.new_free_routes:
+            log.info("curator sweep: newly free routes: %s", report.new_free_routes)
         # 0) Jobs stuck in 'cancelling' with no live run: a run killed outside
         # the server never sees its cancel, so finish it here.
         try:
             reconcile_cancelling_jobs(curator)
         except Exception:
             log.exception("curator sweep reconcile of cancelling jobs failed")
+        # Best-effort token/cost backfill for historical attempts.
+        try:
+            backfill = getattr(curator, "backfill_attempt_tokens", None)
+            if callable(backfill):
+                backfill(limit=15)
+        except Exception:
+            log.exception("curator sweep token backfill failed")
         candidates: list[tuple[int, dict[str, Any]]] = []
         for route in curator.catalog.routes():
             native = str(route.get("native_id") or "")
@@ -1166,6 +1224,17 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/pricing", dependencies=auth)
+    def pricing() -> dict[str, Any]:
+        return curator.pricing_summary()
+
+    @app.get("/api/models/detail", dependencies=auth)
+    def model_detail(model: str = "") -> dict[str, Any]:
+        detail = curator.model_detail(model)
+        if detail is None:
+            raise HTTPException(status_code=404, detail="no such model")
+        return detail
 
     @app.get("/api/route-health", dependencies=auth)
     def route_health() -> dict[str, Any]:
@@ -1301,6 +1370,7 @@ def create_app(
             small_fix=run.small_fix,
             owner_scope=run.owner_scope,
             harness=run.harness,
+            title=run.title,
         )
         # Explicit queued state: the job is submitted to the scheduler but is
         # not executing yet. It turns 'running' atomically when a worker
@@ -1327,7 +1397,49 @@ def create_app(
             "state": job.get("state", "queued"),
             "jobs_ahead": ahead,
             "brief_path": run.brief_path,
+            "title": job.get("title") or run.title,
             "links": {"job": f"/api/jobs/{job_id}", "events": f"/api/jobs/{job_id}/events"},
+        }
+
+    def _jobs_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        running_by_provider: dict[str, int] = {}
+        queued = 0
+        total_tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}
+        total_actual_cost_usd = 0.0
+        total_would_have_cost_usd = 0.0
+        priced_jobs = 0
+        unpriced_jobs = 0
+        for row in rows:
+            state = row.get("state")
+            if state in ("requested", "queued"):
+                queued += 1
+            elif state in ("running", "cancelling", "paused_checking", "starting"):
+                provider = str(row.get("provider") or row.get("model_provider_id") or "unknown")
+                running_by_provider[provider] = running_by_provider.get(provider, 0) + 1
+            tokens = row.get("tokens") or {}
+            for key in ("input", "output", "reasoning", "cache_read", "cache_write", "total"):
+                total_tokens[key] += int(tokens.get(key) or 0)
+            total_actual_cost_usd += float(row.get("actual_cost_usd") or 0.0)
+            would = row.get("would_have_cost_usd")
+            if would is None:
+                # Count as unpriced only when there were tokens to price? If no tokens, it's not "unpriced job".
+                if int((tokens or {}).get("total") or 0) > 0:
+                    unpriced_jobs += 1
+            else:
+                total_would_have_cost_usd += float(would)
+                priced_jobs += 1
+        return {
+            "running_by_provider": running_by_provider,
+            "provider_counts": running_by_provider,
+            "queued": queued,
+            "running_total": sum(running_by_provider.values()),
+            "cost": {
+                "total_tokens": total_tokens,
+                "total_actual_cost_usd": round(total_actual_cost_usd, 6),
+                "total_would_have_cost_usd": round(total_would_have_cost_usd, 6),
+                "priced_jobs": priced_jobs,
+                "unpriced_jobs": unpriced_jobs,
+            },
         }
 
     @app.get("/api/jobs", dependencies=auth)
@@ -1336,7 +1448,7 @@ def create_app(
         # run was killed outside the server, without waiting for the sweep.
         reconcile_cancelling_jobs(curator)
         rows = curator.jobs(limit=max(1, min(500, limit)))
-        return {"count": len(rows), "jobs": rows}
+        return {"count": len(rows), "jobs": rows, "summary": _jobs_summary(rows)}
 
     @app.get("/api/jobs/overview", dependencies=auth)
     def jobs_overview(
@@ -1354,7 +1466,7 @@ def create_app(
         rows = curator.jobs_overview(
             limit=limit, active_only=active_only, state=state, log_lines=log_lines
         )
-        return {"count": len(rows), "jobs": rows}
+        return {"count": len(rows), "jobs": rows, "summary": _jobs_summary(rows)}
 
     @app.get("/api/jobs/{job_id}", dependencies=auth)
     def job(job_id: str) -> dict[str, Any]:

@@ -36,6 +36,13 @@ from .policy import (
     is_denied,
     select,
 )
+from .pricing import (
+    calculate_cost_microusd,
+    canonical_model_key,
+    extract_session_tokens,
+    family_model_key,
+    resolve_commercial_rates,
+)
 from .probes import ProbeRunner, RouteProbeState
 from .provider_status import ProviderRegistry, provider_vision_caveat
 from .reviewer import (
@@ -176,6 +183,28 @@ def is_local_model(model: str | None, provider_id: str | None = None) -> bool:
     return bool(provider_id) and str(provider_id) in LOCAL_PROVIDER_IDS
 
 
+def provider_from_model(model: str | None) -> str | None:
+    """The provider prefix of a native model id, or None when there is none.
+
+    Online model ids are ``provider/model`` (e.g. ``vendor/model-name``).
+    The prefix is whatever sits before the first ``/``; no known-provider
+    list is consulted, so a new provider needs no code change. Ids without
+    a ``/`` (local models, bare quant names) have no provider prefix.
+    """
+    if not model:
+        return None
+    text = str(model)
+    head, sep, _tail = text.partition("/")
+    if not sep or not head:
+        return None
+    return head
+
+
+#: Job states that mean a job occupies its worktree right now. Used to derive
+#: a wait reason for queued jobs when the dispatcher cannot answer directly.
+RUNNING_JOB_STATES = frozenset({"running", "cancelling", "paused_checking", "starting"})
+
+
 class LocalProbeBusy(RuntimeError):
     """A local single-GPU probe is already running; the single-GPU slot is busy.
 
@@ -200,19 +229,62 @@ def _parse_iso(value: str) -> datetime:
     return stamp
 
 
-def _brief_title(brief_path: str) -> str | None:
-    """First '# ' heading of the brief file, cut to 120 characters.
+def _brief_heading_and_fallback(brief_path: str) -> tuple[str | None, str | None]:
+    """Return (heading_title, fallback_title) from a brief file.
 
-    ``None`` when the file cannot be read or carries no top heading.
+    The heading is the first '# ' line. The fallback is the first non-empty
+    meaningful line with leading markdown markers stripped, used for historical
+    briefs that have no '# ' heading.
     """
     try:
         with open(brief_path, encoding="utf-8") as handle:
-            for line in handle:
-                if line.startswith("# "):
-                    return line[2:].strip()[:TITLE_MAX_CHARS]
+            lines = handle.readlines()
+    except OSError:
+        return None, None
+    heading = None
+    for line in lines:
+        if line.startswith("# "):
+            heading = line[2:].strip()[:TITLE_MAX_CHARS] or None
+            break
+    fallback = None
+    for line in lines:
+        cleaned = line.lstrip("#-* \t").strip()
+        if cleaned:
+            fallback = cleaned[:TITLE_MAX_CHARS] or None
+            break
+    return heading, fallback
+
+
+def _brief_title(brief_path: str) -> str | None:
+    """First '# ' heading of the brief file, cut to 120 characters.
+
+    For historical briefs with no '# ' heading, falls back to the first
+    non-empty meaningful line (leading '#', '-', '*', and whitespace stripped)
+    so older jobs still display a readable title instead of a raw job id.
+    ``None`` when the file cannot be read or carries no meaningful text.
+    """
+    heading, fallback = _brief_heading_and_fallback(brief_path)
+    return heading or fallback
+
+
+def _brief_summary(brief_path: str | None, max_chars: int = 4000) -> str | None:
+    """The brief's text content, truncated, or None when unreadable/empty.
+
+    Returned so the operator can see what a job was asked to do without
+    opening the worktree. Bounded to ``max_chars`` to keep payloads small.
+    """
+    if not brief_path:
+        return None
+    try:
+        text = Path(brief_path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    return None
+    text = text.strip()
+    if not text:
+        return None
+    if len(text) > max_chars:
+        return text[:max_chars] + "\n...[truncated]"
+    return text
 
 
 @dataclass
@@ -234,6 +306,7 @@ class RunRequest:
     requested_by: str = "cli"
     owner_scope: str = ""
     harness: str = "opencode"  # the harness this job runs on (see HARNESS_NAMES)
+    title: str | None = None  # explicit job title; falls back to the brief heading
     routes: Sequence[dict[str, Any]] | None = None  # pre-discovered, for tests
     probe_states: dict[str, RouteProbeState] | None = None
     approvals: Sequence[dict[str, Any]] | None = None
@@ -355,6 +428,10 @@ class CuratorAPI:
         # back onto the job queue: (job, fixup_brief_path, fixup_round). Set by
         # the HTTP service so fixups re-enter the priority queue.
         self.on_queue_fixup: Callable[[dict[str, Any], str, int], Any] | None = None
+        # Optional callback that answers why a queued job has not started:
+        # (job_id) -> short reason or None. Set by the HTTP service to the
+        # live JobDispatcher; without it a worktree/capacity fallback is used.
+        self.wait_reason_for: Callable[[str], str | None] | None = None
         self.catalog = Catalog(self.store, clock=clock)
         self.opencode_config_dir = opencode_config_dir
         self.probes = ProbeRunner(self.store, executor=probe_executor, clock=clock)
@@ -409,9 +486,13 @@ class CuratorAPI:
         kwargs: dict[str, Any] = {"opencode_client": self.harness}
         if engines is not None:
             kwargs["engines"] = engines
+            # Hermetic local-only refresh: no real network calls.
+            kwargs["include_openrouter_public"] = False
+            kwargs["online_provider_factory"] = lambda: type("_Empty", (), {"get_available_models": lambda self: []})()
         if os.environ.get("CURATOR_NO_ONLINE"):
             # A hermetic refresh: no hosted discovery, local routes only.
-            kwargs["online_provider_factory"] = lambda: []
+            kwargs["online_provider_factory"] = lambda: type("_Empty", (), {"get_available_models": lambda self: []})()
+            kwargs["include_openrouter_public"] = False
         kwargs["opencode_config_dir"] = self.opencode_config_dir
         kwargs["proxy_url"] = os.environ.get("PROXY_URL")
         return self.catalog.refresh(**kwargs)
@@ -771,16 +852,590 @@ class CuratorAPI:
                 age_s = None
         return {"awaiting_review_count": count, "oldest_unreviewed_age_s": age_s}
 
+    def _route_rows_for_pricing(self) -> list[dict[str, Any]]:
+        return self.store.fetchall(
+            "SELECT id, provider_id, native_id, free, price_in_microusd, price_out_microusd,"
+            " price_cache_read_microusd, price_cache_write_microusd, price_observed_at, tombstoned,"
+            " display_name, context_tokens, context_provenance, tool_support, vision, modalities_json, card_json,"
+            " last_seen_at, enabled FROM routes"
+        )
+
+    def _pricing_for_native(self, native_id: str | None, routes: list[dict[str, Any]]) -> dict[str, Any]:
+        if not native_id:
+            return {"canonical_key": "", "rate_kind": "unpriced", "representative": None,
+                    "min_rate": None, "median_rate": None, "max_rate": None,
+                    "paid_providers": [], "free_providers": []}
+        return resolve_commercial_rates(str(native_id), routes)
+
+    def _attempt_cost_row(self, attempt: dict[str, Any], route_native: str | None, routes: list[dict[str, Any]]) -> dict[str, Any]:
+        tokens = None
+        if attempt.get("tokens_in") is not None:
+            tokens = {
+                "input": int(attempt.get("tokens_in") or 0),
+                "output": int(attempt.get("tokens_out") or 0),
+                "reasoning": int(attempt.get("tokens_reasoning") or 0),
+                "cache_read": int(attempt.get("tokens_cache_read") or 0),
+                "cache_write": int(attempt.get("tokens_cache_write") or 0),
+            }
+            tokens["total"] = tokens["input"] + tokens["output"] + tokens["reasoning"] + tokens["cache_read"] + tokens["cache_write"]
+        actual_cost_usd = None
+        if attempt.get("cost_microusd") is not None:
+            actual_cost_usd = round(int(attempt.get("cost_microusd") or 0) / 1_000_000, 6)
+        else:
+            actual_cost_usd = 0.0
+        would_have_cost_usd = None
+        rate_source = attempt.get("estimated_cost_source")
+        rate_kind = attempt.get("estimated_rate_kind")
+        rate_per_1m = None
+        if tokens is not None:
+            # Dynamically compute when tokens exist, even if estimated_cost_microusd was NULL.
+            pricing = self._pricing_for_native(route_native, routes)
+            representative = pricing.get("representative")
+            if representative:
+                computed = calculate_cost_microusd(tokens, representative)
+                if computed is not None:
+                    would_have_cost_usd = round(computed / 1_000_000, 6)
+                rate_source = rate_source or (
+                    f"{representative.get('provider_id')}/{representative.get('native_id')}" if representative.get("provider_id") else representative.get("native_id")
+                )
+                rate_kind = rate_kind or pricing.get("rate_kind")
+                rate_per_1m = {
+                    "input": representative.get("price_in_microusd"),
+                    "output": representative.get("price_out_microusd"),
+                    "cache_read": representative.get("price_cache_read_microusd"),
+                    "cache_write": representative.get("price_cache_write_microusd"),
+                }
+            else:
+                # no priced representative
+                rate_kind = rate_kind or pricing.get("rate_kind") or "unpriced"
+        return {
+            "attempt_id": attempt.get("id"),
+            "attempt_number": attempt.get("attempt_number"),
+            "model": route_native,
+            "provider": (route_native.split("/", 1)[0] if route_native and "/" in route_native else None),
+            "tokens": tokens,
+            "actual_cost_usd": actual_cost_usd,
+            "would_have_cost_usd": would_have_cost_usd,
+            "rate_source": rate_source,
+            "rate_kind": rate_kind,
+            "rate_per_1m": rate_per_1m,
+        }
+
+    def _enrich_job_costs(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not rows:
+            return rows
+        job_ids = [row["id"] for row in rows]
+        marks = ", ".join("?" for _ in job_ids)
+        attempts = self.store.fetchall(
+            "SELECT id, job_id, route_id, attempt_number, cost_microusd, tokens_in, tokens_out, tokens_reasoning,"
+            " tokens_cache_read, tokens_cache_write, estimated_cost_microusd, estimated_cost_source, estimated_rate_kind"
+            f" FROM attempts WHERE job_id IN ({marks}) ORDER BY job_id, attempt_number",
+            job_ids,
+        )
+        by_job: dict[str, list[dict[str, Any]]] = {}
+        route_ids: set[str] = set()
+        for attempt in attempts:
+            by_job.setdefault(str(attempt["job_id"]), []).append(attempt)
+            if attempt.get("route_id"):
+                route_ids.add(str(attempt["route_id"]))
+        route_native: dict[str, str] = {}
+        if route_ids:
+            rmarks = ", ".join("?" for _ in route_ids)
+            for r in self.store.fetchall(f"SELECT id, native_id FROM routes WHERE id IN ({rmarks})", sorted(route_ids)):
+                route_native[str(r["id"])] = str(r["native_id"])
+        pricing_routes = self._route_rows_for_pricing()
+
+        for row in rows:
+            job_attempts = by_job.get(row["id"], [])
+            attempt_costs = []
+            total_tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}
+            actual_cost_microusd = 0
+            would_cost_microusd_total = 0
+            would_have_any = False
+            would_source = None
+            would_kind = None
+            for attempt in job_attempts:
+                native = route_native.get(str(attempt.get("route_id") or ""))
+                cost_row = self._attempt_cost_row(attempt, native, pricing_routes)
+                attempt_costs.append(cost_row)
+                tok = cost_row.get("tokens")
+                if tok:
+                    for k in ("input", "output", "reasoning", "cache_read", "cache_write", "total"):
+                        total_tokens[k] += int(tok.get(k) or 0)
+                actual_cost_microusd += int(attempt.get("cost_microusd") or 0)
+                if cost_row.get("would_have_cost_usd") is not None:
+                    would_have_any = True
+                    # reconstruct microusd from usd for summation precision? use representative calculation
+                    # easier: sum via usd then round
+                    would_cost_microusd_total += round(float(cost_row["would_have_cost_usd"]) * 1_000_000)
+                    would_source = would_source or cost_row.get("rate_source")
+                    would_kind = would_kind or cost_row.get("rate_kind")
+                elif cost_row.get("rate_kind"):
+                    would_kind = would_kind or cost_row.get("rate_kind")
+            row["tokens"] = total_tokens
+            row["actual_cost_usd"] = round(actual_cost_microusd / 1_000_000, 6)
+            row["would_have_cost_usd"] = round(would_cost_microusd_total / 1_000_000, 6) if would_have_any else None
+            row["would_have_cost_source"] = would_source
+            row["would_have_cost_rate_kind"] = would_kind
+            row["attempt_costs"] = attempt_costs
+        return rows
+
     def jobs(self, limit: int = 100) -> list[dict[str, Any]]:
-        return self._enrich_jobs(
+        rows = self._enrich_jobs(
             self.store.fetchall("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,))
         )
+        return self._enrich_job_costs(rows)
 
     def job(self, job_id: str) -> dict[str, Any] | None:
         row = self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
         if row is None:
             return None
-        return self._enrich_jobs([row])[0]
+        enriched = self._enrich_jobs([row])
+        enriched = self._enrich_job_costs(enriched)
+        return enriched[0]
+
+    def backfill_attempt_tokens(self, limit: int = 25) -> dict[str, int]:
+        """Backfill token counts and commercial cost for recent attempts missing them."""
+        rows = self.store.fetchall(
+            "SELECT a.id, a.job_id, a.session_id, a.route_id, j.worktree, j.harness, r.native_id"
+            " FROM attempts a"
+            " JOIN jobs j ON j.id=a.job_id"
+            " LEFT JOIN routes r ON r.id=a.route_id"
+            " WHERE a.session_id IS NOT NULL AND a.tokens_in IS NULL"
+            " ORDER BY a.started_at DESC LIMIT ?",
+            (max(1, int(limit)),),
+        )
+        routes = self._route_rows_for_pricing()
+        updated = 0
+        scanned = 0
+        for row in rows:
+            scanned += 1
+            session_id = str(row.get("session_id") or "")
+            if not session_id:
+                continue
+            harness_name = str(row.get("harness") or "opencode")
+            harness = self.harness_for(harness_name) or self.harness
+            if harness is None:
+                continue
+            try:
+                detail = harness.session_detail(session_id, cwd=str(row.get("worktree") or ""))
+                tokens = extract_session_tokens(detail)
+                if not tokens:
+                    continue
+                native_id = str(row.get("native_id") or "")
+                pricing = self._pricing_for_native(native_id, routes) if native_id else {"rate_kind": "unpriced", "representative": None}
+                representative = pricing.get("representative")
+                estimated_cost = calculate_cost_microusd(tokens, representative)
+                source = None
+                if representative:
+                    source = (
+                        f"{representative.get('provider_id')}/{representative.get('native_id')}"
+                        if representative.get("provider_id")
+                        else representative.get("native_id")
+                    )
+                self.store.execute(
+                    "UPDATE attempts SET tokens_in=?, tokens_out=?, tokens_reasoning=?, tokens_cache_read=?,"
+                    " tokens_cache_write=?, estimated_cost_microusd=?, estimated_cost_source=?, estimated_rate_kind=?"
+                    " WHERE id=? AND tokens_in IS NULL",
+                    (
+                        int(tokens.get("input") or 0),
+                        int(tokens.get("output") or 0),
+                        int(tokens.get("reasoning") or 0),
+                        int(tokens.get("cache_read") or 0),
+                        int(tokens.get("cache_write") or 0),
+                        estimated_cost,
+                        source,
+                        pricing.get("rate_kind"),
+                        row["id"],
+                    ),
+                )
+                updated += 1
+            except Exception:
+                continue
+        return {"scanned": scanned, "updated": updated}
+
+    def pricing_summary(self) -> dict[str, Any]:
+        """All canonical models with free/paid providers and observed rates."""
+        routes = self._route_rows_for_pricing()
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for route in routes:
+            if route.get("tombstoned"):
+                continue
+            native = str(route.get("native_id") or "")
+            canonical = canonical_model_key(native)
+            groups.setdefault(canonical, []).append(route)
+
+        models: list[dict[str, Any]] = []
+        for canonical, members in sorted(groups.items()):
+            pricing = resolve_commercial_rates(canonical, members)
+            # context/capabilities: prefer richest card/route
+            context_tokens = None
+            capabilities: set[str] = set()
+            last_seen_at = None
+            for r in members:
+                ctx = r.get("context_tokens")
+                if isinstance(ctx, int) and (context_tokens is None or ctx > context_tokens):
+                    context_tokens = ctx
+                ls = r.get("last_seen_at")
+                if ls and (last_seen_at is None or str(ls) > str(last_seen_at)):
+                    last_seen_at = ls
+                card_json = r.get("card_json")
+                if isinstance(card_json, str) and card_json:
+                    try:
+                        card = json.loads(card_json)
+                        caps = card.get("capabilities") if isinstance(card, dict) else None
+                        if isinstance(caps, dict):
+                            for k, v in caps.items():
+                                if v:
+                                    capabilities.add(str(k))
+                        elif isinstance(caps, list):
+                            for c in caps:
+                                capabilities.add(str(c))
+                    except Exception:
+                        pass
+                # also basic capabilities from route
+                if r.get("tool_support"):
+                    capabilities.add("tools")
+                if r.get("vision"):
+                    capabilities.add("vision")
+            def _usd(rate_val: Any) -> float | None:
+                if isinstance(rate_val, int) and not isinstance(rate_val, bool):
+                    return round(rate_val / 1_000_000, 6)
+                return None
+            paid_providers = []
+            for p in pricing.get("paid_providers", []):
+                paid_providers.append({
+                    "provider_id": p.get("provider_id"),
+                    "native_id": p.get("native_id"),
+                    "route_id": p.get("route_id"),
+                    "price_in_usd_per_1m": _usd(p.get("price_in_microusd")),
+                    "price_out_usd_per_1m": _usd(p.get("price_out_microusd")),
+                    "price_cache_read_usd_per_1m": _usd(p.get("price_cache_read_microusd")),
+                    "price_observed_at": p.get("price_observed_at"),
+                })
+            cheapest = pricing.get("representative")
+            cheapest_paid = None
+            if cheapest:
+                cheapest_paid = {
+                    "provider_id": cheapest.get("provider_id"),
+                    "native_id": cheapest.get("native_id"),
+                    "price_in_usd_per_1m": _usd(cheapest.get("price_in_microusd")),
+                    "price_out_usd_per_1m": _usd(cheapest.get("price_out_microusd")),
+                    "price_cache_read_usd_per_1m": _usd(cheapest.get("price_cache_read_microusd")),
+                    "price_observed_at": cheapest.get("price_observed_at"),
+                }
+            models.append({
+                "canonical_key": canonical,
+                "free_providers": pricing.get("free_providers", []),
+                "paid_providers": paid_providers,
+                "cheapest_paid": cheapest_paid,
+                "context_tokens": context_tokens,
+                "capabilities": sorted(capabilities),
+                "last_seen_at": last_seen_at,
+            })
+        return {"count": len(models), "models": models}
+
+    def model_detail(self, model_query: str) -> dict[str, Any] | None:
+        """Model card + live usage + comparison for one model/canonical key."""
+        query = str(model_query or "").strip()
+        if not query:
+            return None
+        routes = self._route_rows_for_pricing()
+        query_canonical = canonical_model_key(query)
+        query_family = family_model_key(query_canonical)
+        # Match by exact canonical key, or by native_id exact, or by family? Prefer canonical.
+        members = [r for r in routes if canonical_model_key(str(r.get("native_id") or "")) == query_canonical]
+        if not members:
+            # try family match
+            members = [r for r in routes if family_model_key(canonical_model_key(str(r.get("native_id") or ""))) == query_family]
+        if not members:
+            # try raw native_id contains/equals
+            members = [r for r in routes if str(r.get("native_id") or "") == query]
+        if not members:
+            return None
+
+        # Merge model card metadata from all matching routes.
+        providers: list[dict[str, Any]] = []
+        context_tokens = None
+        output_tokens = None
+        name = None
+        description = None
+        family = None
+        modalities: list[Any] = []
+        capabilities: dict[str, Any] = {}
+        variants = None
+        released_at = None
+        for r in members:
+            card_json = r.get("card_json")
+            card = {}
+            if isinstance(card_json, str) and card_json:
+                try:
+                    parsed = json.loads(card_json)
+                    if isinstance(parsed, dict):
+                        card = parsed
+                except Exception:
+                    card = {}
+            name = name or card.get("name") or r.get("display_name") or r.get("native_id")
+            if not description and card.get("description"):
+                description = card.get("description")
+            if not family and (card.get("family") or r.get("native_id")):
+                family = card.get("family") or family
+            ctx = card.get("context_tokens") or r.get("context_tokens")
+            if isinstance(ctx, int) and (context_tokens is None or ctx > context_tokens):
+                context_tokens = ctx
+            out = card.get("output_tokens")
+            if isinstance(out, int) and (output_tokens is None or out > output_tokens):
+                output_tokens = out
+            caps = card.get("capabilities")
+            if isinstance(caps, dict):
+                for k, v in caps.items():
+                    if k not in capabilities or capabilities[k] in (None, False, ""):
+                        capabilities[k] = v
+            if variants is None and card.get("variants") is not None:
+                variants = card.get("variants")
+            if released_at is None and card.get("released_at") is not None:
+                released_at = card.get("released_at")
+            card_modalities = card.get("modalities")
+            if isinstance(card_modalities, list):
+                for m in card_modalities:
+                    if m not in modalities:
+                        modalities.append(m)
+            providers.append({
+                "provider_id": r.get("provider_id"),
+                "native_id": r.get("native_id"),
+                "route_id": r.get("id"),
+                "free": bool(r.get("free")),
+                "price_in_usd_per_1m": round(r["price_in_microusd"] / 1_000_000, 6) if isinstance(r.get("price_in_microusd"), int) else None,
+                "price_out_usd_per_1m": round(r["price_out_microusd"] / 1_000_000, 6) if isinstance(r.get("price_out_microusd"), int) else None,
+                "price_cache_read_usd_per_1m": round(r["price_cache_read_microusd"] / 1_000_000, 6) if isinstance(r.get("price_cache_read_microusd"), int) else None,
+                "price_cache_write_usd_per_1m": round(r["price_cache_write_microusd"] / 1_000_000, 6) if isinstance(r.get("price_cache_write_microusd"), int) else None,
+                "price_observed_at": r.get("price_observed_at"),
+                "context_tokens": r.get("context_tokens"),
+                "enabled": bool(r.get("enabled", 1)),
+                "tombstoned": bool(r.get("tombstoned")),
+            })
+
+        pricing = resolve_commercial_rates(query_canonical, members)
+        cheapest = pricing.get("representative")
+        cheapest_paid = None
+        if cheapest:
+            cheapest_paid = {
+                "provider_id": cheapest.get("provider_id"),
+                "native_id": cheapest.get("native_id"),
+                "price_in_usd_per_1m": round(cheapest["price_in_microusd"] / 1_000_000, 6) if isinstance(cheapest.get("price_in_microusd"), int) else None,
+                "price_out_usd_per_1m": round(cheapest["price_out_microusd"] / 1_000_000, 6) if isinstance(cheapest.get("price_out_microusd"), int) else None,
+            }
+
+        # Live usage from DB
+        route_ids = [str(r.get("id")) for r in members if r.get("id")]
+        marks = ", ".join("?" for _ in route_ids) if route_ids else "''"
+        attempts = self.store.fetchall(
+            f"SELECT * FROM attempts WHERE route_id IN ({marks}) ORDER BY started_at DESC",
+            route_ids,
+        ) if route_ids else []
+        job_ids = sorted({str(a.get("job_id")) for a in attempts if a.get("job_id")})
+        jobs_by_id: dict[str, dict[str, Any]] = {}
+        if job_ids:
+            jmarks = ", ".join("?" for _ in job_ids)
+            for j in self.store.fetchall(f"SELECT * FROM jobs WHERE id IN ({jmarks})", job_ids):
+                jobs_by_id[str(j["id"])] = j
+
+        attempts_total = len(attempts)
+        attempts_failed = 0
+        error_classes: dict[str, int] = {}
+        total_tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}
+        actual_cost_microusd = 0
+        would_cost_microusd = 0
+        would_any = False
+        durations: list[float] = []
+        observed_peak_input = 0
+        for a in attempts:
+            err = a.get("error_class")
+            if err:
+                attempts_failed += 1
+                key = str(err)
+                error_classes[key] = error_classes.get(key, 0) + 1
+            else:
+                # no error_class counts as success-ish attempt
+                pass
+            if a.get("tokens_in") is not None:
+                tin = int(a.get("tokens_in") or 0)
+                tout = int(a.get("tokens_out") or 0)
+                tr = int(a.get("tokens_reasoning") or 0)
+                tcr = int(a.get("tokens_cache_read") or 0)
+                tcw = int(a.get("tokens_cache_write") or 0)
+                total_tokens["input"] += tin
+                total_tokens["output"] += tout
+                total_tokens["reasoning"] += tr
+                total_tokens["cache_read"] += tcr
+                total_tokens["cache_write"] += tcw
+                total_tokens["total"] += tin + tout + tr + tcr + tcw
+                observed_peak_input = max(observed_peak_input, tin + tcr + tcw)
+                # dynamic would-have cost
+                rep = pricing.get("representative")
+                if rep:
+                    c = calculate_cost_microusd({"input": tin, "output": tout, "reasoning": tr, "cache_read": tcr, "cache_write": tcw}, rep)
+                    if c is not None:
+                        would_cost_microusd += c
+                        would_any = True
+            actual_cost_microusd += int(a.get("cost_microusd") or 0)
+            started = a.get("started_at")
+            ended = a.get("ended_at")
+            if started and ended:
+                try:
+                    from datetime import datetime
+                    s = datetime.fromisoformat(str(started))
+                    e = datetime.fromisoformat(str(ended))
+                    durations.append(max(0.0, (e - s).total_seconds()))
+                except Exception:
+                    pass
+        # derive succeeded/failed more defensibly
+        succeeded = attempts_total - attempts_failed
+
+        # Jobs aggregation
+        jobs_total = len(job_ids)
+        jobs_done = sum(1 for j in jobs_by_id.values() if j.get("state") == "done")
+        jobs_accepted = sum(1 for j in jobs_by_id.values() if j.get("state") in ("done", "accepted") or j.get("review_status") == "accepted")
+        jobs_rejected = sum(1 for j in jobs_by_id.values() if j.get("state") == "rejected" or j.get("review_status") == "rejected")
+        success_rate = round(succeeded / attempts_total, 4) if attempts_total else None
+        acceptance_rate = round(jobs_accepted / jobs_total, 4) if jobs_total else None
+        avg_duration_s = round(sum(durations) / len(durations), 2) if durations else None
+        avg_tokens_per_attempt = round(total_tokens["total"] / attempts_total, 2) if attempts_total else None
+
+        # probes
+        probes_out: list[dict[str, Any]] = []
+        for r in members:
+            rid = str(r.get("id") or "")
+            state = self.probes.state_for(rid)
+            probes_out.append({
+                "route_id": rid,
+                "native_id": r.get("native_id"),
+                "provider": r.get("provider_id"),
+                "tool_call": state.tool_state,
+                "vision": getattr(state, "vision_state", "unknown"),
+                "context": r.get("context_tokens"),
+                "last_seen_at": r.get("last_seen_at"),
+            })
+
+        recent_jobs = []
+        for a in attempts:
+            jid = str(a.get("job_id") or "")
+            j = jobs_by_id.get(jid)
+            if not j:
+                continue
+            # avoid duplicates, keep order by attempt recency
+            if any(x["id"] == jid for x in recent_jobs):
+                continue
+            # sum tokens for this job among these attempts
+            j_tokens = 0
+            j_would = 0
+            j_would_any = False
+            for aa in attempts:
+                if str(aa.get("job_id") or "") != jid:
+                    continue
+                if aa.get("tokens_in") is not None:
+                    tin = int(aa.get("tokens_in") or 0); tout = int(aa.get("tokens_out") or 0); tr = int(aa.get("tokens_reasoning") or 0); tcr = int(aa.get("tokens_cache_read") or 0); tcw = int(aa.get("tokens_cache_write") or 0)
+                    j_tokens += tin + tout + tr + tcr + tcw
+                    rep = pricing.get("representative")
+                    if rep:
+                        c = calculate_cost_microusd({"input": tin, "output": tout, "reasoning": tr, "cache_read": tcr, "cache_write": tcw}, rep)
+                        if c is not None:
+                            j_would += c
+                            j_would_any = True
+            recent_jobs.append({
+                "id": jid,
+                "title": j.get("title"),
+                "state": j.get("state"),
+                "tokens_total": j_tokens,
+                "would_have_cost_usd": round(j_would / 1_000_000, 6) if j_would_any else None,
+                "updated_at": j.get("updated_at"),
+            })
+            if len(recent_jobs) >= 10:
+                break
+
+        model_card = {
+            "name": name,
+            "canonical_key": query_canonical,
+            "family": family,
+            "description": description,
+            "context_tokens": context_tokens,
+            "output_tokens": output_tokens,
+            "modalities": modalities,
+            "capabilities": capabilities,
+            "variants": variants,
+            "released_at": released_at,
+            "providers": providers,
+            "cheapest_paid": cheapest_paid,
+        }
+        live_usage = {
+            "probes": probes_out,
+            "attempts_total": attempts_total,
+            "attempts_succeeded": succeeded,
+            "attempts_failed": attempts_failed,
+            "error_classes": error_classes,
+            "jobs_total": jobs_total,
+            "jobs_done": jobs_done,
+            "jobs_accepted": jobs_accepted,
+            "jobs_rejected": jobs_rejected,
+            "success_rate": success_rate,
+            "acceptance_rate": acceptance_rate,
+            "avg_duration_s": avg_duration_s,
+            "total_tokens": total_tokens,
+            "avg_tokens_per_attempt": avg_tokens_per_attempt,
+            "actual_cost_usd": round(actual_cost_microusd / 1_000_000, 6),
+            "would_have_cost_usd": round(would_cost_microusd / 1_000_000, 6) if would_any else None,
+            "recent_jobs": recent_jobs,
+        }
+
+        # Comparison rows
+        comparison = []
+        cheapest_str = None
+        if cheapest_paid:
+            cheapest_str = f"${cheapest_paid.get('price_in_usd_per_1m')}/1M in, ${cheapest_paid.get('price_out_usd_per_1m')}/1M out"
+        comparison.append({
+            "aspect": "pricing",
+            "model_card": cheapest_str or "No paid rate observed",
+            "live_usage": f"$0.00 actual; would-have ${live_usage['would_have_cost_usd'] if live_usage['would_have_cost_usd'] is not None else 'n/a'}",
+            "delta": f"saved ${live_usage['would_have_cost_usd'] if live_usage['would_have_cost_usd'] is not None else 'n/a'} vs commercial",
+        })
+        claimed_tools = None
+        if isinstance(capabilities, dict):
+            if "tools" in capabilities:
+                claimed_tools = capabilities.get("tools")
+            elif "tool_call" in capabilities:
+                claimed_tools = capabilities.get("tool_call")
+        tool_probe_states = [p.get("tool_call") for p in probes_out]
+        comparison.append({
+            "aspect": "tools",
+            "model_card": claimed_tools,
+            "live_usage": tool_probe_states,
+            "delta": None,
+        })
+        vision_probe_states = [p.get("vision") for p in probes_out]
+        comparison.append({
+            "aspect": "vision",
+            "model_card": capabilities.get("vision") if isinstance(capabilities, dict) else None,
+            "live_usage": vision_probe_states,
+            "delta": None,
+        })
+        comparison.append({
+            "aspect": "context_window",
+            "model_card": context_tokens,
+            "live_usage": {"published": context_tokens, "observed_peak_input_tokens": observed_peak_input},
+            "delta": None,
+        })
+        comparison.append({
+            "aspect": "availability",
+            "model_card": "published",
+            "live_usage": {"success_rate": success_rate, "attempts_total": attempts_total, "error_classes": error_classes},
+            "delta": None,
+        })
+
+        return {
+            "model_card": model_card,
+            "live_usage": live_usage,
+            "comparison": comparison,
+        }
 
     # ------------------------------------------------- monitoring overview
 
@@ -875,9 +1530,18 @@ class CuratorAPI:
             "id": job["id"],
             "state": job.get("state"),
             "model": job.get("model"),
+            "model_provider_id": job.get("model_provider_id"),
+            "provider": job.get("provider") or job.get("model_provider_id"),
+            "wait_reason": job.get("wait_reason"),
             "requested_by": job.get("requested_by"),
             "worktree": job.get("worktree"),
             "brief": os.path.basename(brief_path) if brief_path else None,
+            "brief_summary": _brief_summary(brief_path) if brief_path else None,
+            "session_id": job.get("session_id"),
+            "lane": job.get("lane"),
+            "priority": job.get("priority"),
+            "kind": job.get("kind"),
+            "harness": job.get("harness"),
             "created_at": job.get("created_at"),
             "updated_at": job.get("updated_at"),
             "run_seconds": job.get("run_seconds"),
@@ -965,12 +1629,38 @@ class CuratorAPI:
             job_id, after_sequence, limit=limit, hide_heartbeats=hide_heartbeats
         )
 
+    def _wait_reason_for_row(self, row: dict[str, Any], rows: list[dict[str, Any]]) -> str | None:
+        """Why a requested/queued job has not started, or None for every other state.
+
+        The live dispatcher is the source of truth when the HTTP service has
+        wired :attr:`wait_reason_for` to it. Without that hook a cheap
+        fallback runs: another active job on the same worktree means the
+        worktree gate, otherwise the job is simply waiting for capacity.
+        """
+        state = row.get("state")
+        if state not in ("requested", "queued"):
+            return None
+        if self.wait_reason_for is not None:
+            try:
+                return self.wait_reason_for(str(row["id"]))
+            except Exception:
+                pass  # Fall through to the derivation below; never fail a read.
+        worktree = row.get("worktree")
+        if worktree:
+            for other in rows:
+                if other is row:
+                    continue
+                if other.get("worktree") == worktree and other.get("state") in RUNNING_JOB_STATES:
+                    return "worktree busy"
+        return "waiting for capacity"
+
     def _enrich_jobs(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Add per-job summaries with a few set-based queries, not per-field loops.
 
-        Every existing column is kept; ``model``, ``attempts``, ``started_at``,
-        ``ended_at``, ``run_seconds``, ``fixups``, ``commits``, ``last_commit``,
-        ``title`` and ``review`` are added.
+        Every existing column is kept; ``model``, ``model_provider_id``,
+        ``wait_reason``, ``attempts``, ``started_at``, ``ended_at``,
+        ``run_seconds``, ``fixups``, ``commits``, ``last_commit``, ``title``
+        and ``review`` are added.
         """
         if not rows:
             return []
@@ -978,7 +1668,7 @@ class CuratorAPI:
         marks = ", ".join("?" for _ in job_ids)
 
         attempts = self.store.fetchall(
-            "SELECT job_id, route_id, attempt_number, started_at, ended_at"
+            "SELECT job_id, route_id, attempt_number, started_at, ended_at, session_id"
             f" FROM attempts WHERE job_id IN ({marks})",
             job_ids,
         )
@@ -1022,7 +1712,7 @@ class CuratorAPI:
         )
         latest_reviews = {review["job_id"]: review for review in reviews}
 
-        titles: dict[str, str | None] = {}
+        titles: dict[str, tuple[str | None, str | None]] = {}
 
         for row in rows:
             job_id = row["id"]
@@ -1070,7 +1760,7 @@ class CuratorAPI:
 
             brief_path = row.get("brief_path")
             if brief_path and brief_path not in titles:
-                titles[brief_path] = _brief_title(brief_path)
+                titles[brief_path] = _brief_heading_and_fallback(brief_path)
 
             review_row = latest_reviews.get(job_id)
             review = None
@@ -1083,10 +1773,27 @@ class CuratorAPI:
                     "created_at": review_row["created_at"],
                 }
 
+            model = models.get(latest["route_id"]) if latest is not None else None
+            provider_id = model_providers.get(latest["route_id"]) if latest is not None else None
+            if not provider_id:
+                # A job with no attempt yet (or a route without a provider)
+                # still names its provider through the model id prefix.
+                provider_id = provider_from_model(model)
+
+            session_id = latest.get("session_id") if latest is not None else None
+            heading, fallback = titles.get(brief_path, (None, None)) if brief_path else (None, None)
+            stored = (row.get("title") or "").strip()
+            stored = stored[:TITLE_MAX_CHARS] or None
+            # An explicit title given at submission wins over the brief's own
+            # heading; historical jobs with no stored title fall back to the
+            # heading, then to the first meaningful brief line.
+            title = stored or heading or fallback
             row.update(
                 {
-                    "model": models.get(latest["route_id"]) if latest is not None else None,
-                    "model_provider_id": model_providers.get(latest["route_id"]) if latest is not None else None,
+                    "model": model,
+                    "model_provider_id": provider_id,
+                    "provider": provider_id,
+                    "wait_reason": self._wait_reason_for_row(row, rows),
                     "attempts": len(job_attempts),
                     "started_at": started_at,
                     "ended_at": ended_at,
@@ -1094,9 +1801,11 @@ class CuratorAPI:
                     "fixups": fixups,
                     "commits": commits,
                     "last_commit": last_commit,
-                    "title": titles.get(brief_path) if brief_path else None,
+                    "title": title,
+                    "brief_summary": _brief_summary(brief_path) if brief_path else None,
                     "review": review,
                     "ai_issues": findings_by_job.get(job_id, [])[-1] if findings_by_job.get(job_id) else None,
+                    "session_id": session_id,
                 }
             )
         return rows

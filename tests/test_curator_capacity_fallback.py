@@ -251,7 +251,7 @@ def test_all_eligible_groups_full_stays_queued_until_a_lease_releases(api, store
         release.wait(5)
 
     client = TestClientFactory(api, tmp_path, runner)
-    job = client.post("/api/jobs", json={"worktree": str(root / "repo"), "brief": "one",
+    job = client.post("/api/jobs", json={"title": "Test job", "worktree": str(root / "repo"), "brief": "one",
                                          "privacy": "dev", "model": native}).json()
     job_id = job["job_id"]
     time.sleep(0.3)
