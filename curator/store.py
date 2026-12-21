@@ -799,6 +799,11 @@ class Store:
         with ``created=False``: a retried POST must never double-schedule.
         Bounds and enumerations are enforced here so every writer (HTTP, CLI,
         notifier) gets the same guarantee.
+
+        ``cwd`` is optional informational metadata for OpenCode delivery:
+        reminders can be created without it, and a stale, moved, or absent
+        cwd is accepted as-is. Delivery is keyed by session id; the harness
+        resolves a stable existing runtime directory at send time.
         """
         if harness not in REMINDER_HARNESSES:
             raise StoreError(f"harness must be one of: {', '.join(REMINDER_HARNESSES)}")
@@ -1273,6 +1278,11 @@ class Store:
         transaction that inserts the row, so events appended before the
         subscription exist are never replayed; only events after it are
         delivered.
+
+        ``cwd`` is optional informational metadata for OpenCode delivery:
+        subscriptions can be created without it, and a stale, moved, or
+        absent cwd is accepted as-is. Delivery is keyed by session id; the
+        harness resolves a stable existing runtime directory at send time.
         """
         if harness not in REMINDER_HARNESSES:
             raise StoreError(f"harness must be one of: {', '.join(REMINDER_HARNESSES)}")

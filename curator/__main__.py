@@ -121,7 +121,11 @@ def build_parser() -> argparse.ArgumentParser:
     reminders_create.add_argument("--harness", required=True, choices=list(HARNESS_NAMES))
     reminders_create.add_argument("--session-id", required=True)
     reminders_create.add_argument("--text", required=True)
-    reminders_create.add_argument("--cwd", default=None, help="delivery working directory")
+    reminders_create.add_argument(
+        "--cwd",
+        default=None,
+        help="optional informational delivery working directory (resolved at send time)",
+    )
     reminders_create.add_argument("--job-id", default=None)
     reminders_create.add_argument("--delivery", default="queue", choices=["steer", "queue", "follow_up"])
     reminders_create.add_argument("--due-in", type=float, default=None, help="seconds from now (default: now)")

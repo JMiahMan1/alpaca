@@ -8,14 +8,17 @@ network, no OpenCode CLI, no PI process, no session-file writes.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import tempfile
 import threading
 import time
 
 import pytest
 
+from curator import harness as harness_mod
 from curator import store as store_mod
-from curator.harness import CommandResult, OpenCodeClient
+from curator.harness import CommandResult, OpenCodeClient, SessionUnavailableError
 from curator.notifier import (
     DEFAULT_SUBSCRIPTION_EVENTS,
     Notifier,
@@ -51,16 +54,19 @@ def make_job(store: Store, job_id: str = "job_1", **overrides) -> dict:
 
 
 class RecordingRunner:
-    """A CommandRunner that records argv and answers with canned JSON."""
+    """A CommandRunner that records argv and cwd, answering with canned JSON."""
 
-    def __init__(self, stdout: str = "{}", returncode: int = 0) -> None:
+    def __init__(self, stdout: str = "{}", returncode: int = 0, stderr: str = "") -> None:
         self.calls: list[list[str]] = []
+        self.cwds: list[str | None] = []
         self.stdout = stdout
         self.returncode = returncode
+        self.stderr = stderr
 
     def __call__(self, argv, *, cwd=None, timeout=None, **kwargs) -> CommandResult:
         self.calls.append(list(argv))
-        return CommandResult(list(argv), self.returncode, self.stdout, "")
+        self.cwds.append(cwd)
+        return CommandResult(list(argv), self.returncode, self.stdout, self.stderr)
 
 
 class ExplodingHarness:
@@ -365,14 +371,163 @@ def test_send_synthetic_message_payload_and_encoding():
     }
 
 
-def test_send_synthetic_message_fails_cleanly_without_session_or_cwd():
+def test_send_synthetic_message_requires_only_a_session_id(tmp_path):
+    # The session id is the only required field: a blank one fails cleanly
+    # before spawning anything, but a missing or blank cwd resolves to a
+    # stable existing runtime directory instead of raising.
     runner = RecordingRunner()
     client = OpenCodeClient(runner=runner, binary="opencode")
     with pytest.raises(ValueError):
         client.send_synthetic_message("", cwd="/w", text="t", message_id="m")
-    with pytest.raises(ValueError):
-        client.send_synthetic_message("ses_1", cwd="  ", text="t", message_id="m")
-    assert runner.calls == []  # nothing spawned
+    assert runner.calls == []  # nothing spawned without a session id
+    client.send_synthetic_message("ses_1", text="t", message_id="m")
+    client.send_synthetic_message("ses_1", cwd="  ", text="t", message_id="m")
+    assert len(runner.calls) == 2
+    assert all(cwd and os.path.isdir(cwd) for cwd in runner.cwds)
+    # A VALID supplied cwd passes through unchanged (no fallback rewrites
+    # it): resolve_runtime_cwd returns it verbatim and the runner is invoked
+    # with exactly that directory.
+    valid = tmp_path / "valid"
+    valid.mkdir()
+    assert harness_mod.resolve_runtime_cwd(str(valid)) == str(valid)
+    client.send_synthetic_message("ses_1", cwd=str(valid), text="t", message_id="m3")
+    assert runner.cwds[-1] == str(valid)
+
+
+def test_send_synthetic_message_falls_back_when_cwd_is_stale(tmp_path):
+    # A cwd that does not exist (a host path absent in this container, a
+    # worktree moved or deleted after the subscription was created) never
+    # reaches Popen: the delivery runs from an existing runtime directory
+    # instead of raising FileNotFoundError.
+    stale = str(tmp_path / "gone")
+    runner = RecordingRunner()
+    client = OpenCodeClient(runner=runner, binary="opencode")
+    result = client.send_synthetic_message("ses_1", cwd=stale, text="t", message_id="m")
+    assert result == {}
+    assert len(runner.calls) == 1
+    used = runner.cwds[0]
+    assert used != stale and os.path.isdir(used)
+
+
+def test_send_synthetic_message_uses_a_temp_dir_when_process_cwd_is_gone(tmp_path, monkeypatch):
+    # Even with no usable process cwd (deleted out from under the service),
+    # the delivery resolves a stable existing temp directory and reuses it.
+    fallback_dir = tmp_path / "stable"
+    fallback_dir.mkdir()
+    monkeypatch.setattr(harness_mod, "_current_process_cwd", lambda: "")
+    monkeypatch.setattr(harness_mod, "_stable_temp_cwd", lambda: str(fallback_dir))
+    runner = RecordingRunner()
+    client = OpenCodeClient(runner=runner, binary="opencode")
+    client.send_synthetic_message("ses_1", cwd=str(tmp_path / "gone"), text="t", message_id="m")
+    client.send_synthetic_message("ses_1", text="t", message_id="m2")
+    assert runner.cwds == [str(fallback_dir), str(fallback_dir)]
+
+
+def test_stable_temp_cwd_is_reused_and_recreated(tmp_path, monkeypatch):
+    created: list[str] = []
+
+    def fake_mkdtemp(prefix: str) -> str:
+        path = tmp_path / f"temp{len(created)}"
+        path.mkdir()
+        created.append(str(path))
+        return str(path)
+
+    monkeypatch.setattr(harness_mod.tempfile, "mkdtemp", fake_mkdtemp)
+    harness_mod._TEMP_CWD = ""  # reset the module cache
+    try:
+        first = harness_mod._stable_temp_cwd()
+        second = harness_mod._stable_temp_cwd()
+        assert first == second and len(created) == 1  # reused, not leaked per call
+        os.rmdir(first)
+        third = harness_mod._stable_temp_cwd()  # gone: recreated on demand
+        assert third != first and len(created) == 2 and os.path.isdir(third)
+    finally:
+        harness_mod._TEMP_CWD = ""
+
+
+def test_stable_temp_cwd_raises_a_clear_error_when_the_temp_root_is_unusable(monkeypatch):
+    # An unusable temp root (a synthetic path that does not exist, standing
+    # in for a TMPDIR pointing at a nonexistent directory) must raise a clear
+    # RuntimeError saying the runtime directory is unavailable, explicitly
+    # NOT a cwd or reminder-directory error.
+    monkeypatch.setattr(tempfile, "tempdir", "/nonexistent/synthetic/temp/root")
+    monkeypatch.setattr(harness_mod, "_TEMP_CWD", "")
+    try:
+        with pytest.raises(RuntimeError) as excinfo:
+            harness_mod._stable_temp_cwd()
+        message = str(excinfo.value)
+        assert "runtime temporary directory is unavailable" in message
+        assert "not a cwd" in message and "reminder-directory problem" in message
+    finally:
+        harness_mod._TEMP_CWD = ""
+
+
+def test_send_synthetic_message_raises_session_unavailable_when_session_is_gone():
+    # A non-zero exit whose output says the session is gone is a session
+    # error, clearly distinct from any directory problem.
+    runner = RecordingRunner(returncode=1, stderr="error: session ses_gone not found")
+    client = OpenCodeClient(runner=runner, binary="opencode")
+    with pytest.raises(SessionUnavailableError) as excinfo:
+        client.send_synthetic_message("ses_gone", cwd="/w", text="t", message_id="m")
+    assert excinfo.value.session_id == "ses_gone"
+    assert "not available" in str(excinfo.value)
+    assert "cwd" not in str(excinfo.value).lower()
+
+
+def test_send_synthetic_message_generic_failure_is_not_a_session_error():
+    # A non-zero exit without a session-gone signal is a transport failure:
+    # a RuntimeError, not a SessionUnavailableError and not a cwd error.
+    runner = RecordingRunner(returncode=2, stderr="connection refused")
+    client = OpenCodeClient(runner=runner, binary="opencode")
+    with pytest.raises(RuntimeError) as excinfo:
+        client.send_synthetic_message("ses_1", cwd="/w", text="t", message_id="m")
+    assert not isinstance(excinfo.value, SessionUnavailableError)
+    assert "exit 2" in str(excinfo.value)
+
+
+def test_a_generic_transport_404_near_the_word_session_is_not_session_gone():
+    # A bare 404 near the word "session" (a generic transport failure that
+    # happens to mention sessions) is not a session-gone verdict: without
+    # the session id and a not-found phrase it stays a transport failure.
+    runner = RecordingRunner(
+        returncode=1,
+        stderr="error: GET /api/session returned 404 while listing sessions",
+    )
+    client = OpenCodeClient(runner=runner, binary="opencode")
+    with pytest.raises(RuntimeError) as excinfo:
+        client.send_synthetic_message("ses_1", cwd="/w", text="t", message_id="m")
+    assert not isinstance(excinfo.value, SessionUnavailableError)
+
+
+def test_a_404_without_the_session_id_is_not_session_gone():
+    # The 404 alone (even with a not-found phrase) is not a verdict: the
+    # session id must be present in the output.
+    runner = RecordingRunner(returncode=1, stderr="error: 404 not found")
+    client = OpenCodeClient(runner=runner, binary="opencode")
+    with pytest.raises(RuntimeError) as excinfo:
+        client.send_synthetic_message("ses_1", cwd="/w", text="t", message_id="m")
+    assert not isinstance(excinfo.value, SessionUnavailableError)
+
+
+def test_session_id_alone_without_a_not_found_signal_is_not_session_gone():
+    # The session id present but no not-found phrase (and no tied 404) is
+    # not a session-gone verdict.
+    runner = RecordingRunner(
+        returncode=1, stderr="error: session ses_1 is busy with another request"
+    )
+    client = OpenCodeClient(runner=runner, binary="opencode")
+    with pytest.raises(RuntimeError) as excinfo:
+        client.send_synthetic_message("ses_1", cwd="/w", text="t", message_id="m")
+    assert not isinstance(excinfo.value, SessionUnavailableError)
+
+
+def test_a_404_on_the_same_line_as_the_session_id_is_session_gone():
+    # A 404 clearly tied to the session id (same line) is a session-gone
+    # verdict even without a not-found phrase.
+    runner = RecordingRunner(returncode=1, stderr="error: 404 for session ses_404")
+    client = OpenCodeClient(runner=runner, binary="opencode")
+    with pytest.raises(SessionUnavailableError):
+        client.send_synthetic_message("ses_404", cwd="/w", text="t", message_id="m")
 
 
 def test_send_synthetic_message_errors_propagate():
@@ -455,6 +610,39 @@ def test_pi_reminders_are_queued_without_any_subprocess(store):
     assert store.get_reminder(row["id"])["status"] == "queued"
 
 
+def test_pi_reminder_with_a_stale_cwd_is_parked_before_any_cwd_resolution(store, monkeypatch):
+    # Regression: PI parking happens before any cwd resolution. A stale or
+    # nonexistent cwd on a PI reminder is never inspected or resolved: the
+    # row parks as queued with zero subprocess calls, and neither cwd seam
+    # (the notifier's own resolution nor the harness runtime resolution) runs.
+    resolution_calls: list[str] = []
+
+    def record_notifier_resolution(self, row):  # pragma: no cover - must not run
+        resolution_calls.append("notifier")
+        return row.get("cwd")
+
+    def record_harness_resolution(*args, **kwargs):  # pragma: no cover - must not run
+        resolution_calls.append("harness")
+        return ""
+
+    monkeypatch.setattr(Notifier, "_resolve_cwd", record_notifier_resolution)
+    monkeypatch.setattr(harness_mod, "resolve_runtime_cwd", record_harness_resolution)
+    runner = RecordingRunner()
+    client = OpenCodeClient(runner=runner, binary="opencode")
+    notifier = make_notifier(store, {"opencode": client})
+    stale = "/nonexistent/synthetic/stale/cwd"
+    row, _ = store.create_reminder(
+        harness="pi", session_id="pi-session", text="pi task", due_at=NOW, cwd=stale
+    )
+    counts = notifier.process_reminders_once(NOW_EPOCH)
+    assert counts == {"delivered": 0, "queued": 1, "failed": 0}
+    queued = store.get_reminder(row["id"])
+    assert queued["status"] == "queued" and queued["last_error"] is None
+    assert queued["cwd"] == stale  # the stale cwd stays informational metadata
+    assert resolution_calls == []  # no cwd resolution attempted at all
+    assert runner.calls == []  # zero subprocess calls
+
+
 def test_delivery_failure_backs_off_and_isolates_rows(store):
     harness = PartialHarness(bad_session="ses_bad")
     notifier = make_notifier(store, {"opencode": harness}, max_attempts=2)
@@ -479,13 +667,36 @@ def test_delivery_failure_backs_off_and_isolates_rows(store):
     assert store.get_reminder(bad["id"])["attempts"] == 2
 
 
-def test_reminder_without_cwd_or_job_fails_cleanly(store):
-    notifier = make_notifier(store, {"opencode": FakeHarness()})
+def test_reminder_without_cwd_or_job_still_delivers(store):
+    # Delivery is keyed by the session id: with neither a reminder cwd nor a
+    # job worktree, the notifier passes no directory and the harness resolves
+    # a stable existing runtime directory at send time. The row delivers.
+    fake = FakeHarness()
+    notifier = make_notifier(store, {"opencode": fake})
     row, _ = store.create_reminder(harness="opencode", session_id="ses", text="t", due_at=NOW)
     counts = notifier.process_reminders_once(NOW_EPOCH)
-    assert counts["failed"] == 1
+    assert counts == {"delivered": 1, "queued": 0, "failed": 0}
+    assert len(fake.synthetic) == 1
+    assert fake.synthetic[0]["session_id"] == "ses"
+    assert fake.synthetic[0]["cwd"] is None  # the harness resolves the directory
+    assert store.get_reminder(row["id"])["status"] == "delivered"
+
+
+def test_session_unavailable_failure_is_recorded_as_a_session_error(store):
+    # A vanished session surfaces as a clear session error in the row, never
+    # misclassified as a directory/cwd failure.
+    runner = RecordingRunner(returncode=1, stderr="error: session ses_gone not found")
+    client = OpenCodeClient(runner=runner, binary="opencode")
+    notifier = make_notifier(store, {"opencode": client})
+    row, _ = store.create_reminder(
+        harness="opencode", session_id="ses_gone", text="t", due_at=NOW, cwd="/w"
+    )
+    counts = notifier.process_reminders_once(NOW_EPOCH)
+    assert counts == {"delivered": 0, "queued": 0, "failed": 1}
     stored = store.get_reminder(row["id"])
-    assert stored["status"] == "pending" and "no cwd" in stored["last_error"]
+    assert stored["status"] == "pending"
+    assert "not available" in stored["last_error"] and "session" in stored["last_error"]
+    assert "cwd" not in stored["last_error"].lower()
 
 
 def test_thread_starts_and_stops_cleanly(store):
@@ -528,6 +739,36 @@ def make_sub(store: Store, **overrides) -> dict:
     defaults = {"harness": "opencode", "session_id": "ses-main", "cwd": "/w"}
     defaults.update(overrides)
     return store.create_subscription(**defaults)
+
+
+@pytest.mark.parametrize("mutation", ["deleted", "moved"])
+def test_subscription_directory_deleted_or_moved_after_creation_still_delivers(
+    store, tmp_path, mutation
+):
+    # The subscription was created with a real directory that is then deleted
+    # (or moved away) before delivery. The real OpenCodeClient must never see
+    # the stale path: it resolves an existing runtime directory at send time,
+    # so the fan-out reminder delivers instead of failing with FileNotFoundError.
+    original = tmp_path / "worktree"
+    original.mkdir()
+    make_job(store, worktree=str(original))
+    sub = make_sub(store, cwd=str(original))
+    store.append_event("job_1", "DONE", {}, now=NOW)
+    runner = RecordingRunner()
+    client = OpenCodeClient(runner=runner, binary="opencode")
+    notifier = make_notifier(store, {"opencode": client})
+    assert notifier.process_subscriptions_once(NOW_EPOCH) == 1
+    if mutation == "deleted":
+        original.rmdir()
+    else:
+        original.rename(tmp_path / "moved")
+    counts = notifier.process_reminders_once(NOW_EPOCH)
+    assert counts == {"delivered": 1, "queued": 0, "failed": 0}
+    assert len(runner.calls) == 1
+    used = runner.cwds[0]
+    assert used != str(original) and os.path.isdir(used)
+    rows = store.list_reminders(subscription_id=sub["id"])
+    assert rows and rows[0]["status"] == "delivered"
 
 
 def test_meaningful_events_enqueue_and_noise_is_skipped(store):

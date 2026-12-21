@@ -136,7 +136,7 @@ class FakeHarness:
         self,
         session_id: str,
         *,
-        cwd: str,
+        cwd: str | None = None,
         text: str,
         message_id: str,
         description: str = "Curator reminder",

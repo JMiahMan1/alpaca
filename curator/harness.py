@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import signal
@@ -34,6 +35,8 @@ from typing import Any, Protocol
 from urllib.parse import quote
 
 OPENCODE_BIN = os.environ.get("OPENCODE_BIN", "opencode")
+
+log = logging.getLogger("curator.harness")
 
 # Tool names that are long-running foreground shell work (a test suite, a
 # build, a linter). Only these get the long-tool stall exemption; a running
@@ -58,6 +61,132 @@ class CommandResult:
 
 
 CommandRunner = Callable[..., CommandResult]
+
+
+class SessionUnavailableError(RuntimeError):
+    """The target session is not visible to the OpenCode server.
+
+    Notifications are keyed by session id, never by a directory: this is a
+    session problem, never a working-directory problem, and callers must not
+    treat it as a cwd error.
+    """
+
+    def __init__(self, session_id: str, detail: str = "") -> None:
+        self.session_id = str(session_id)
+        message = f"session {self.session_id} is not available to the OpenCode server"
+        if detail:
+            message = f"{message}: {detail}"
+        super().__init__(message)
+
+
+# Not-found phrasings that, together with the session id itself present in
+# the output, mean "the server does not see this session".
+_NOT_FOUND_PHRASE = re.compile(
+    r"not\s*found|does\s*not\s*exist|no\s+such|unknown",
+    re.IGNORECASE,
+)
+_HTTP_404 = re.compile(r"\b404\b")
+
+
+def _session_gone(output: str, session_id: str) -> bool:
+    """True only when the output clearly says the server does not see this session.
+
+    A session-gone verdict requires the session id itself present in the
+    output AND a not-found phrase, or a 404 clearly tied to that session id
+    (on the same line). A generic transport 404 that merely mentions
+    "session", or a bare 404 near the word "session", is not a session-gone
+    verdict: those stay transport failures.
+    """
+    text = output or ""
+    needle = str(session_id or "").strip()
+    if not needle:
+        return False
+    low_needle = needle.lower()
+    if low_needle not in text.lower():
+        return False
+    if _NOT_FOUND_PHRASE.search(text):
+        return True
+    # A 404 counts only when it clearly refers to this session: on the same
+    # line as the session id, never a bare 404 near the word "session".
+    return any(
+        low_needle in line.lower() and _HTTP_404.search(line) for line in text.splitlines()
+    )
+
+
+def _excerpt(output: str, limit: int = 200) -> str:
+    """A bounded single-line excerpt of CLI output for error messages.
+
+    Only the CLI's own error text is included, never environment values.
+    """
+    text = " ".join((output or "").split())
+    if not text:
+        return ""
+    if len(text) > limit:
+        text = text[: limit - 1] + "..."
+    return f": {text}"
+
+
+def _current_process_cwd() -> str:
+    """The process working directory, or "" when it is gone (test seam)."""
+    try:
+        return os.getcwd()
+    except OSError:
+        return ""
+
+
+_TEMP_CWD_LOCK = threading.Lock()
+_TEMP_CWD = ""
+
+
+def _stable_temp_cwd() -> str:
+    """One reusable temp directory for synthetic deliveries (test seam).
+
+    Created on first use and re-created if it disappears, so callers always
+    get an existing directory without leaking one per delivery. An unusable
+    temp root (for example a TMPDIR pointing at a nonexistent directory)
+    raises a clear RuntimeError saying the runtime directory is unavailable:
+    that is explicitly NOT a cwd or reminder-directory problem, and callers
+    must not report it as one.
+    """
+    global _TEMP_CWD
+    with _TEMP_CWD_LOCK:
+        if not _TEMP_CWD or not os.path.isdir(_TEMP_CWD):
+            try:
+                _TEMP_CWD = tempfile.mkdtemp(prefix="curator-synthetic-cwd-")
+            except OSError as exc:
+                raise RuntimeError(
+                    "the runtime temporary directory is unavailable "
+                    f"({type(exc).__name__} while creating it; check the "
+                    "configured temp root, e.g. TMPDIR); this is a "
+                    "runtime-directory problem, not a cwd or "
+                    "reminder-directory problem"
+                ) from exc
+        return _TEMP_CWD
+
+
+def resolve_runtime_cwd(preferred: str | None = None) -> str:
+    """An existing directory to run a synthetic delivery from, at send time.
+
+    Notification delivery is keyed by session id, never by a directory: the
+    ``cwd`` carried by a reminder or subscription is informational and may be
+    stale (a host path absent in this container, a worktree moved or deleted
+    after the subscription was created). This returns the first existing
+    directory of: the preferred cwd, the Curator process working directory, a
+    reusable temporary directory. The stale path is never echoed into logs.
+    """
+    candidate = str(preferred or "").strip()
+    if candidate and os.path.isdir(candidate):
+        return candidate
+    process_cwd = _current_process_cwd()
+    if process_cwd and os.path.isdir(process_cwd):
+        if candidate:
+            log.warning(
+                "synthetic delivery cwd is not usable; falling back to the process working directory"
+            )
+        return process_cwd
+    if candidate:
+        log.warning("synthetic delivery cwd is not usable; falling back to a temporary directory")
+    return _stable_temp_cwd()
 
 
 def _kill_process_group(proc: subprocess.Popen[str]) -> None:
@@ -340,17 +469,22 @@ class OpenCodeClient:
         """POST through the CLI. ``body`` None keeps the exact legacy argv;
         a body is appended as one compact-JSON ``--data`` argument, never a
         shell string, so no argument is ever split or expanded."""
+        return parse_api_json(self._api_post_raw(path, cwd=cwd, body=body).stdout)
+
+    def _api_post_raw(
+        self, path: str, *, cwd: str, body: dict[str, Any] | None = None
+    ) -> CommandResult:
+        """The raw CLI result, so the delivery path can inspect the exit code."""
         argv = [self.binary, "api", "POST", path]
         if body is not None:
             argv += ["--data", json.dumps(body, separators=(",", ":"))]
-        result = self.runner(argv, cwd=cwd, timeout=60.0)
-        return parse_api_json(result.stdout)
+        return self.runner(argv, cwd=cwd, timeout=60.0)
 
     def send_synthetic_message(
         self,
         session_id: str,
         *,
-        cwd: str,
+        cwd: str | None = None,
         text: str,
         message_id: str,
         description: str = "Curator reminder",
@@ -360,15 +494,18 @@ class OpenCodeClient:
     ) -> Any:
         """Deliver one message into a live session via the synthetic API.
 
+        Only the session id is required: delivery is keyed by session, never
+        by a directory. ``cwd`` is informational and may be stale, absent, or
+        moved; :func:`resolve_runtime_cwd` picks an existing runtime directory
+        at send time, so a stale cwd can never fail the delivery here.
         ``delivery`` maps ``follow_up`` to ``queue`` (OpenCode accepts steer
         and queue); ``message_id`` is deterministic per occurrence so a retry
-        of the same occurrence is idempotent. Fails cleanly before spawning
-        anything when the session id or working directory is missing.
+        of the same occurrence is idempotent. A session the server does not
+        see raises :class:`SessionUnavailableError`, distinct from any
+        directory failure.
         """
         if not str(session_id or "").strip():
             raise ValueError("a session id is required to send a synthetic message")
-        if not str(cwd or "").strip():
-            raise ValueError("a working directory is required to send a synthetic message")
         if delivery == "follow_up":
             delivery = "queue"
         body = {
@@ -379,8 +516,19 @@ class OpenCodeClient:
             "delivery": delivery,
             "resume": bool(resume),
         }
-        return self.api_post(
-            f"/api/session/{quote(session_id, safe='')}/synthetic", cwd=cwd, body=body
+        result = self._api_post_raw(
+            f"/api/session/{quote(session_id, safe='')}/synthetic",
+            cwd=resolve_runtime_cwd(cwd),
+            body=body,
+        )
+        if result.returncode == 0:
+            return parse_api_json(result.stdout)
+        output = f"{result.stdout}\n{result.stderr}".strip()
+        if _session_gone(output, str(session_id)):
+            raise SessionUnavailableError(str(session_id), _excerpt(output))
+        raise RuntimeError(
+            f"synthetic message to session {session_id} failed "
+            f"(exit {result.returncode}){_excerpt(output)}"
         )
 
     def list_sessions(self, *, cwd: str) -> list[dict[str, Any]]:

@@ -11,6 +11,10 @@ The notifier is a small daemon thread beside the six-hour sweep (its own
 
 Delivery semantics (docs/MODEL_CURATOR.md section 16):
 
+* Delivery is keyed by the session id, never by a directory: the reminder or
+  subscription ``cwd`` is informational, and the OpenCode harness resolves a
+  stable existing runtime directory at send time, so a stale, moved, or
+  missing cwd never fails an OpenCode delivery.
 * ``steer`` interrupts the session's current turn, ``queue`` waits for the
   next turn, ``follow_up`` is accepted and mapped to ``queue`` for OpenCode.
 * ``resume`` decides whether the session continues its prior context.
@@ -326,8 +330,14 @@ class Notifier:
         self.store.mark_reminder_delivered(str(row["id"]), now_iso, now_epoch=now_epoch)
         return "delivered"
 
-    def _resolve_cwd(self, row: dict[str, Any]) -> str:
-        """The reminder's cwd, else the targeted job's worktree, else an error."""
+    def _resolve_cwd(self, row: dict[str, Any]) -> str | None:
+        """The reminder's cwd, else the targeted job's worktree, else None.
+
+        Delivery is keyed by the session id, never by a directory: None means
+        "no directory is known", and the OpenCode harness resolves a stable
+        existing runtime directory at send time, so a missing or stale cwd
+        never fails the delivery. PI parking happens before this is called.
+        """
         cwd = row.get("cwd")
         if cwd and str(cwd).strip():
             return str(cwd)
@@ -336,10 +346,7 @@ class Notifier:
             job = self.store.job(str(job_id))
             if job and str(job.get("worktree") or "").strip():
                 return str(job["worktree"])
-        raise ValueError(
-            f"reminder {row.get('id')} has no cwd and no job worktree to deliver in; "
-            "set cwd on the reminder or target a job"
-        )
+        return None
 
     def _record_failure(self, row: dict[str, Any], exc: BaseException, now_epoch: float) -> None:
         reminder_id = str(row.get("id"))
