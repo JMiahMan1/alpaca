@@ -321,3 +321,48 @@ async def test_admin_slots_reports_offline_when_main_is_offline(monkeypatch):
     assert "offline" in result["message"]
     assert result["slots"] == []
     assert result["total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_optional_alt_engines_unconfigured_by_default(monkeypatch):
+    for eng in (
+        alpaca_proxy.ENGINE_BASALT,
+        alpaca_proxy.ENGINE_STRATA,
+        alpaca_proxy.ENGINE_IK_LLAMA,
+        alpaca_proxy.ENGINE_PXA,
+    ):
+        assert eng in alpaca_proxy.VALID_ENGINES
+        assert not alpaca_proxy.engine_is_configured(eng)
+        assert not alpaca_proxy.engine_uses_gpu(eng)
+        assert await alpaca_proxy._fetch_router_models_best_effort(eng) == []
+
+
+@pytest.mark.asyncio
+async def test_openai_protocol_engine_discovery_and_action_noop(monkeypatch):
+    monkeypatch.setattr(alpaca_proxy, "BASALT_SERVER_URL", "http://basalt.test:8085")
+    http = MockHTTPClient(get_payload={"data": [{"id": "qwen4-basalt-nvfp4"}]})
+    alpaca_proxy.client_httpx = http
+
+    assert alpaca_proxy.engine_is_configured(alpaca_proxy.ENGINE_BASALT)
+    assert alpaca_proxy.engine_protocol(alpaca_proxy.ENGINE_BASALT) == "openai"
+    assert alpaca_proxy.router_models_url_for_engine(alpaca_proxy.ENGINE_BASALT) == "http://basalt.test:8085/v1/models"
+
+    models = await alpaca_proxy._fetch_router_models_best_effort(alpaca_proxy.ENGINE_BASALT)
+    assert models == [{"id": "qwen4-basalt-nvfp4", "status": {"value": "loaded"}}]
+
+    res = await alpaca_proxy.post_router_model_action(
+        "load", "qwen4-basalt-nvfp4", engine=alpaca_proxy.ENGINE_BASALT
+    )
+    assert res["protocol"] == "openai"
+    assert all(call["method"] != "POST" for call in http.calls)
+
+
+def test_register_extra_engines_dynamic(monkeypatch):
+    names = alpaca_proxy.register_extra_engines([
+        {"name": "rusting-strata", "url": "http://localhost:8091", "protocol": "openai", "uses_gpu": True}
+    ])
+    assert "rusting-strata" in names
+    assert alpaca_proxy.engine_is_configured("rusting-strata")
+    assert alpaca_proxy.engine_url_for_engine("rusting-strata") == "http://localhost:8091"
+    alpaca_proxy.ENGINE_TABLE.pop("rusting-strata", None)
+    alpaca_proxy.register_extra_engines("")

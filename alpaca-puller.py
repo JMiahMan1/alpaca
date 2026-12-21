@@ -54,7 +54,19 @@ VISION_ROUTER_MODELS_DIR = os.getenv(
 ENGINE_MAIN = "main"
 ENGINE_PRISM = "prism"
 ENGINE_VISION = "vision"
-SUPPORTED_ENGINES = (ENGINE_MAIN, ENGINE_PRISM, ENGINE_VISION)
+ENGINE_BASALT = "basalt"
+ENGINE_STRATA = "strata"
+ENGINE_IK_LLAMA = "ik_llama"
+ENGINE_PXA = "pxa"
+SUPPORTED_ENGINES = (
+    ENGINE_MAIN,
+    ENGINE_PRISM,
+    ENGINE_VISION,
+    ENGINE_BASALT,
+    ENGINE_STRATA,
+    ENGINE_IK_LLAMA,
+    ENGINE_PXA,
+)
 
 # The vision engine's GPU use is a service-wide setting, not a profile key.
 # ``auto`` writes both a CPU preset and a hidden GPU twin; the proxy picks one
@@ -117,6 +129,10 @@ _ENGINE_CONTAINER_DIRS = {
     ENGINE_MAIN: "/router-models",
     ENGINE_PRISM: "/router-models-prism",
     ENGINE_VISION: "/router-models-vision",
+    ENGINE_BASALT: "/router-models-basalt",
+    ENGINE_STRATA: "/router-models-strata",
+    ENGINE_IK_LLAMA: "/router-models-ik-llama",
+    ENGINE_PXA: "/router-models-pxa",
 }
 _ENGINE = ENGINE_MAIN
 HUGGING_FACE_BASE = os.getenv("HUGGING_FACE_BASE", "https://huggingface.co")

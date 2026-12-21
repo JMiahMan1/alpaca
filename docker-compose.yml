@@ -320,6 +320,13 @@ services:
       VISION_LLAMA_SERVER_URL: "http://localhost:8084"
       VISION_ROUTER_MODELS_DIR: "/router-models-vision"
       VISION_LLAMA_DOCKER_CONTAINER: "llama-server-vision"
+      # Optional alternative inference engines (Basalt, Strata, ik_llama.cpp, PXA,
+      # or custom JSON entries via ALPACA_EXTRA_ENGINES). Empty = disabled.
+      BASALT_SERVER_URL: "${BASALT_SERVER_URL:-}"
+      STRATA_SERVER_URL: "${STRATA_SERVER_URL:-}"
+      IK_LLAMA_SERVER_URL: "${IK_LLAMA_SERVER_URL:-}"
+      PXA_SERVER_URL: "${PXA_SERVER_URL:-}"
+      ALPACA_EXTRA_ENGINES: "${ALPACA_EXTRA_ENGINES:-}"
       SD_SERVER_URL: "http://localhost:8081"
       SD_CONTAINER_NAME: "sd-server"
       # Keep the assistant model resident. The card is an 8 GB RTX 4060, so only
@@ -415,6 +422,11 @@ services:
       # here, but the CPU-only router can be inspected without another mount.
       VISION_LLAMA_SERVER_URL: "http://llama-server-vision:8084"
       VISION_ROUTER_MODELS_DIR: "/router-models-vision"
+      BASALT_SERVER_URL: "${BASALT_SERVER_URL:-}"
+      STRATA_SERVER_URL: "${STRATA_SERVER_URL:-}"
+      IK_LLAMA_SERVER_URL: "${IK_LLAMA_SERVER_URL:-}"
+      PXA_SERVER_URL: "${PXA_SERVER_URL:-}"
+      ALPACA_EXTRA_ENGINES: "${ALPACA_EXTRA_ENGINES:-}"
       PATH: "/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
     extra_hosts:
       - "host.docker.internal:host-gateway"

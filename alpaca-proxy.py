@@ -404,7 +404,20 @@ LOADED_MODELS_STATE_FILE = os.path.join(ROUTER_MODELS_DIR, ".loaded-models.json"
 ENGINE_MAIN = "main"
 ENGINE_PRISM = "prism"
 ENGINE_VISION = "vision"
-VALID_ENGINES = (ENGINE_MAIN, ENGINE_PRISM, ENGINE_VISION)
+ENGINE_BASALT = "basalt"
+ENGINE_STRATA = "strata"
+ENGINE_IK_LLAMA = "ik_llama"
+ENGINE_PXA = "pxa"
+BUILTIN_ENGINES = (
+    ENGINE_MAIN,
+    ENGINE_PRISM,
+    ENGINE_VISION,
+    ENGINE_BASALT,
+    ENGINE_STRATA,
+    ENGINE_IK_LLAMA,
+    ENGINE_PXA,
+)
+VALID_ENGINES = BUILTIN_ENGINES
 
 PRISM_LLAMA_SERVER_URL = os.getenv("PRISM_LLAMA_SERVER_URL", "http://llama-server-prism:8082")
 PRISM_ROUTER_MODELS_DIR = os.getenv("PRISM_ROUTER_MODELS_DIR", "/router-models-prism")
@@ -415,6 +428,24 @@ PRISM_LLAMA_DOCKER_CONTAINER = os.getenv("PRISM_LLAMA_DOCKER_CONTAINER", "llama-
 VISION_LLAMA_SERVER_URL = os.getenv("VISION_LLAMA_SERVER_URL", "http://llama-server-vision:8084")
 VISION_ROUTER_MODELS_DIR = os.getenv("VISION_ROUTER_MODELS_DIR", "/router-models-vision")
 VISION_LLAMA_DOCKER_CONTAINER = os.getenv("VISION_LLAMA_DOCKER_CONTAINER", "llama-server-vision")
+
+# Optional alternative engines (default unconfigured = empty URL so existing
+# stacks are unaffected until enabled via Compose profile or env URL).
+BASALT_SERVER_URL = os.getenv("BASALT_SERVER_URL", "")
+BASALT_ROUTER_MODELS_DIR = os.getenv("BASALT_ROUTER_MODELS_DIR", "/router-models-basalt")
+BASALT_DOCKER_CONTAINER = os.getenv("BASALT_DOCKER_CONTAINER", "basalt-server")
+
+STRATA_SERVER_URL = os.getenv("STRATA_SERVER_URL", "")
+STRATA_ROUTER_MODELS_DIR = os.getenv("STRATA_ROUTER_MODELS_DIR", "/router-models-strata")
+STRATA_DOCKER_CONTAINER = os.getenv("STRATA_DOCKER_CONTAINER", "strata-server")
+
+IK_LLAMA_SERVER_URL = os.getenv("IK_LLAMA_SERVER_URL", "")
+IK_LLAMA_ROUTER_MODELS_DIR = os.getenv("IK_LLAMA_ROUTER_MODELS_DIR", "/router-models-ik-llama")
+IK_LLAMA_DOCKER_CONTAINER = os.getenv("IK_LLAMA_DOCKER_CONTAINER", "ik-llama-server")
+
+PXA_SERVER_URL = os.getenv("PXA_SERVER_URL", "")
+PXA_ROUTER_MODELS_DIR = os.getenv("PXA_ROUTER_MODELS_DIR", "/router-models-pxa")
+PXA_DOCKER_CONTAINER = os.getenv("PXA_DOCKER_CONTAINER", "pxa-server")
 
 VISION_GPU_MODES = ("auto", "cpu", "gpu")
 GPU_VARIANT_SUFFIX = "@gpu"
@@ -473,6 +504,8 @@ ENGINE_TABLE: dict[str, dict[str, Any]] = {
         "container_global": "_LLAMA_CONTAINER",
         "container_fallback": "llama-server",
         "uses_gpu": True,
+        "protocol": "llamacpp",
+        "optional": False,
     },
     ENGINE_PRISM: {
         "url_global": "PRISM_LLAMA_SERVER_URL",
@@ -480,6 +513,8 @@ ENGINE_TABLE: dict[str, dict[str, Any]] = {
         "container_global": "PRISM_LLAMA_DOCKER_CONTAINER",
         "container_fallback": "llama-server-prism",
         "uses_gpu": True,
+        "protocol": "llamacpp",
+        "optional": True,
     },
     ENGINE_VISION: {
         "url_global": "VISION_LLAMA_SERVER_URL",
@@ -487,10 +522,95 @@ ENGINE_TABLE: dict[str, dict[str, Any]] = {
         "container_global": "VISION_LLAMA_DOCKER_CONTAINER",
         "container_fallback": "llama-server-vision",
         "uses_gpu": False,
+        "protocol": "llamacpp",
+        "optional": True,
+    },
+    ENGINE_BASALT: {
+        "url_global": "BASALT_SERVER_URL",
+        "router_dir_global": "BASALT_ROUTER_MODELS_DIR",
+        "container_global": "BASALT_DOCKER_CONTAINER",
+        "container_fallback": "basalt-server",
+        "uses_gpu": True,
+        "protocol": "openai",
+        "optional": True,
+    },
+    ENGINE_STRATA: {
+        "url_global": "STRATA_SERVER_URL",
+        "router_dir_global": "STRATA_ROUTER_MODELS_DIR",
+        "container_global": "STRATA_DOCKER_CONTAINER",
+        "container_fallback": "strata-server",
+        "uses_gpu": True,
+        "protocol": "openai",
+        "optional": True,
+    },
+    ENGINE_IK_LLAMA: {
+        "url_global": "IK_LLAMA_SERVER_URL",
+        "router_dir_global": "IK_LLAMA_ROUTER_MODELS_DIR",
+        "container_global": "IK_LLAMA_DOCKER_CONTAINER",
+        "container_fallback": "ik-llama-server",
+        "uses_gpu": True,
+        "protocol": "llamacpp",
+        "optional": True,
+    },
+    ENGINE_PXA: {
+        "url_global": "PXA_SERVER_URL",
+        "router_dir_global": "PXA_ROUTER_MODELS_DIR",
+        "container_global": "PXA_DOCKER_CONTAINER",
+        "container_fallback": "pxa-server",
+        "uses_gpu": True,
+        "protocol": "openai",
+        "optional": True,
     },
 }
 # Historical name kept for callers that just want the registry.
 ENGINES = ENGINE_TABLE
+
+
+def register_extra_engines(raw: str | list | dict | None = None) -> tuple[str, ...]:
+    """Register custom llama.cpp/OpenAI-compatible engines from ``ALPACA_EXTRA_ENGINES``."""
+    global VALID_ENGINES
+    raw_val = os.getenv("ALPACA_EXTRA_ENGINES", "") if raw is None else raw
+    entries: list[dict[str, Any]] = []
+    if isinstance(raw_val, str) and raw_val.strip():
+        try:
+            parsed = json.loads(raw_val)
+            if isinstance(parsed, dict):
+                for name, cfg in parsed.items():
+                    if isinstance(cfg, dict):
+                        entries.append({"name": name, **cfg})
+            elif isinstance(parsed, list):
+                entries.extend(item for item in parsed if isinstance(item, dict))
+        except Exception as exc:
+            logger.warning(f"Invalid ALPACA_EXTRA_ENGINES JSON ignored: {exc}")
+    elif isinstance(raw_val, dict):
+        for name, cfg in raw_val.items():
+            if isinstance(cfg, dict):
+                entries.append({"name": name, **cfg})
+    elif isinstance(raw_val, list):
+        entries.extend(item for item in raw_val if isinstance(item, dict))
+
+    for item in entries:
+        name = str(item.get("name") or "").strip().lower()
+        if not name or name in BUILTIN_ENGINES:
+            continue
+        proto = str(item.get("protocol") or "openai").strip().lower()
+        if proto not in ("llamacpp", "openai"):
+            proto = "openai"
+        ENGINE_TABLE[name] = {
+            "url": str(item.get("url") or "").strip(),
+            "router_dir": str(item.get("router_dir") or f"/router-models-{name}").strip(),
+            "container": str(item.get("container") or f"{name}-server").strip(),
+            "container_fallback": f"{name}-server",
+            "uses_gpu": bool(item.get("uses_gpu", True)),
+            "protocol": proto,
+            "optional": True,
+            "api_key": str(item.get("api_key") or "").strip(),
+        }
+    VALID_ENGINES = tuple(ENGINE_TABLE.keys())
+    return VALID_ENGINES
+
+
+register_extra_engines()
 
 
 def engine_spec(engine: str) -> dict[str, Any]:
@@ -515,6 +635,8 @@ def engine_uses_gpu(engine: str) -> bool:
     vision isolated, ``gpu`` makes it a peer, and ``auto`` reports GPU only
     while a vision model is actually running from its hidden GPU preset.
     """
+    if engine_spec(engine).get("optional") and not engine_is_configured(engine):
+        return False
     if engine == ENGINE_VISION:
         mode = vision_gpu_mode()
         if mode == "gpu":
@@ -707,26 +829,69 @@ async def _choose_vision_variant(backend_model: str, engine: str, entry: dict | 
     return "cpu", f"GPU busy: {busy_id} loaded"
 
 
+def engine_protocol(engine: str) -> str:
+    """Wire protocol for an engine: ``llamacpp`` or ``openai``."""
+    return str(engine_spec(engine).get("protocol") or "llamacpp")
+
+
 def engine_url_for_engine(engine: str) -> str:
-    """Base URL of the llama.cpp engine. Unknown names fall back to main."""
+    """Base URL of the engine. Optional unconfigured engines return ``""``."""
     spec = engine_spec(engine)
-    return str(_engine_global(spec["url_global"], LLAMA_SERVER_URL))
+    if "url" in spec:
+        return str(spec.get("url") or "").strip()
+    url_global = spec.get("url_global")
+    if spec.get("optional"):
+        return str(globals().get(url_global) or "").strip()
+    return str(_engine_global(url_global, LLAMA_SERVER_URL))
+
+
+def engine_is_configured(engine: str) -> bool:
+    """True when an engine has a non-empty base URL."""
+    return bool(engine_url_for_engine(engine).strip())
+
+
+def engine_headers(engine: str) -> dict[str, str]:
+    """Optional auth headers for custom OpenAI-compatible engines."""
+    api_key = str(engine_spec(engine).get("api_key") or "").strip()
+    return {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
 
 def router_dir_for_engine(engine: str) -> str:
     """Router symlink/models directory for an engine."""
     spec = engine_spec(engine)
+    if "router_dir" in spec:
+        return str(spec.get("router_dir") or ROUTER_MODELS_DIR)
     return str(_engine_global(spec["router_dir_global"], ROUTER_MODELS_DIR))
 
 
 def router_models_url_for_engine(engine: str) -> str:
-    """``/models`` endpoint for an engine (never crosses engines)."""
-    return f"{engine_url_for_engine(engine).rstrip('/')}/models"
+    """Models listing endpoint for an engine (``/models`` for llamacpp, ``/v1/models`` for openai)."""
+    base = engine_url_for_engine(engine).rstrip("/")
+    suffix = "/v1/models" if engine_protocol(engine) == "openai" else "/models"
+    return f"{base}{suffix}"
+
+
+def _normalize_router_models_payload(engine: str, payload: Any) -> list[dict[str, Any]]:
+    """Normalize ``/models`` (llamacpp) or ``/v1/models`` (openai) into router entries."""
+    entries = (payload or {}).get("data") or [] if isinstance(payload, dict) else []
+    if engine_protocol(engine) != "openai":
+        return entries
+    normalized: list[dict[str, Any]] = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        if "status" not in entry:
+            entry["status"] = {"value": "loaded"}
+        normalized.append(entry)
+    return normalized
 
 
 def container_for_engine(engine: str) -> str:
-    """Docker container running an engine's llama-server."""
+    """Docker container running an engine."""
     spec = engine_spec(engine)
+    if "container" in spec:
+        return str(spec.get("container") or spec.get("container_fallback") or "")
     # Preserve `_LLAMA_CONTAINER` for main: the VRAM helpers patch it in tests.
     return str(_engine_global(spec["container_global"], spec["container_fallback"]))
 
@@ -3362,17 +3527,20 @@ async def fetch_router_models(reload=False, engine: str = ENGINE_MAIN):
         logger.debug("client_httpx not yet initialized; returning empty router models list")
         return []
 
-    params = {"reload": "1"} if reload else None
+    if not engine_is_configured(engine):
+        return []
+    params = {"reload": "1"} if (reload and engine_protocol(engine) == "llamacpp") else None
     url = router_models_url_for_engine(engine)
+    headers = engine_headers(engine)
     try:
-        resp = await client_httpx.get(url, params=params)
+        resp = await client_httpx.get(url, params=params, headers=headers or None)
         resp.raise_for_status()
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.HTTPStatusError, httpx.HTTPError) as exc:
         logger.warning(
             f"Connection/request to {engine} llama-server failed: {exc}. Waiting for server to become responsive..."
         )
         if await _wait_for_engine(engine):
-            resp = await client_httpx.get(url, params=params)
+            resp = await client_httpx.get(url, params=params, headers=headers or None)
             resp.raise_for_status()
         else:
             if engine != ENGINE_MAIN:
@@ -3382,7 +3550,7 @@ async def fetch_router_models(reload=False, engine: str = ENGINE_MAIN):
                 ) from exc
             raise
     data = resp.json()
-    return data.get("data") or []
+    return _normalize_router_models_payload(engine, data)
 
 
 async def _fetch_router_models_best_effort(
@@ -3399,19 +3567,21 @@ async def _fetch_router_models_best_effort(
     """
     if engine == ENGINE_MAIN:
         return await fetch_router_models(reload=reload)
-    if client_httpx is None:
+    if client_httpx is None or not engine_is_configured(engine):
         return []
     try:
         # ONE bounded request. Never call fetch_router_models here: it waits up
         # to 300 s for the engine, and a stopped fork must not delay listings.
+        headers = engine_headers(engine)
         resp = await client_httpx.get(
             router_models_url_for_engine(engine),
-            params={"reload": "1"} if reload else None,
+            params={"reload": "1"} if (reload and engine_protocol(engine) == "llamacpp") else None,
+            headers=headers or None,
             timeout=httpx.Timeout(timeout, connect=0.5),
         )
         if getattr(resp, "status_code", 200) >= 400:
             return []
-        return (resp.json() or {}).get("data") or []
+        return _normalize_router_models_payload(engine, resp.json())
     except Exception as exc:
         logger.debug(f"Router listing unavailable for the {engine} engine: {exc}")
         return []
@@ -3547,6 +3717,10 @@ async def post_router_model_action(action, payload, engine: str | None = None):
     # "main") always wins, as the docstring promises.
     if engine is None:
         engine = _engine_from_action_payload(payload)
+    if engine_protocol(engine) == "openai":
+        # OpenAI-compatible engines (Basalt, Strata, PXA, vLLM, etc.) manage
+        # residency directly and do not expose llama.cpp /models/{load,unload}.
+        return {"status": "ok", "protocol": "openai", "action": action}
     url = f"{router_models_url_for_engine(engine)}/{action}"
 
     # If payload is just a string, wrap it. If it's a dict, use it as is.
@@ -7690,10 +7864,14 @@ async def admin_health():
     # rewrite the main engine's health, so each check is isolated and the overall
     # status stays keyed to the main engine (the household's default).
     for engine in VALID_ENGINES:
+        if not engine_is_configured(engine):
+            health["engines"][engine] = {"status": "unconfigured", "configured": False, "url": ""}
+            continue
         url = engine_url_for_engine(engine)
-        status: dict[str, Any] = {"status": "unknown", "url": url}
+        status: dict[str, Any] = {"status": "unknown", "configured": True, "url": url}
         try:
-            resp = await client_httpx.get(f"{url}/health", timeout=httpx.Timeout(5.0))
+            health_path = "/v1/models" if engine_protocol(engine) == "openai" else "/health"
+            resp = await client_httpx.get(f"{url}{health_path}", headers=engine_headers(engine) or None, timeout=httpx.Timeout(5.0))
             status["status"] = "ok" if resp.status_code == 200 else "error"
             status["http_status"] = resp.status_code
         except Exception as e:
@@ -8636,6 +8814,8 @@ async def admin_slots(fail_on_no_slot: int = 0):
 
     slots: list[dict] = []
     for engine in VALID_ENGINES:
+        if engine_protocol(engine) != "llamacpp" or not engine_is_configured(engine):
+            continue
         for backend_model in loaded_by_engine[engine]:
             url = engine_url_for_engine(engine)
             try:

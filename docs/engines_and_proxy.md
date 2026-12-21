@@ -97,3 +97,20 @@ Measured by `settings_scan.py` (decode tok/s on the long probe; peak VRAM incl. 
 | Proxy unreachable from telemetry | Proxy on `host` network, telemetry on compose | Add `extra_hosts` + `PROXY_URL=http://host.docker.internal:11434` |
 | Download hangs/stuck | `readline()` blocks forever | Use `select.select()` with 1s timeout |
 | Stop marker blocks new pulls | Leftover `.alpaca-stop/{model}` file | Clean up on pull failure/completion |
+
+
+## Alternative Backends (`basalt`, `strata`, `ik_llama`, `pxa`, and `ALPACA_EXTRA_ENGINES`)
+
+- `ENGINE_TABLE` in `alpaca-proxy.py` and `SUPPORTED_ENGINES` in `alpaca-puller.py` also register optional engines for alternatives to `llama.cpp`:
+  - **`basalt`** (`BASALT_SERVER_URL`, `protocol: "openai"`): NVIDIA Blackwell (`sm_120`/`sm_121`) NVFP4 + hybrid MoE + MTP engine (`jesdga95/basalt`).
+  - **`strata`** (`STRATA_SERVER_URL`, `protocol: "openai"`): Tiered VRAM/RAM/storage MoE engine (`Niko1221/Strata` / `RustingStrata`).
+  - **`ik_llama`** (`IK_LLAMA_SERVER_URL`, `protocol: "llamacpp"`): Pascal/low-bit-optimized `llama.cpp` fork (`ik_llama.cpp`).
+  - **`pxa`** (`PXA_SERVER_URL`, `protocol: "openai"`): Pascal/Volta HBM2 CUDA engine (`pxq`) built for Tesla P100 / V100 GPUs lacking `dp4a` and Tensor Cores.
+  - **`ALPACA_EXTRA_ENGINES`**: JSON array or object of additional custom engines (`name`, `url`, `protocol`=`"openai"|"llamacpp"`, `uses_gpu`, `container`, `router_dir`, `api_key`), e.g. `vllm`, `sglang`, `tabbyapi`, or remote GPU nodes.
+- All optional engines default to an empty URL (`""`): when unconfigured, `engine_is_configured(engine)` returns `False`, `_fetch_router_models_best_effort` returns `[]` with zero network wait, `gpu_engines()` excludes them, and `/health` reports `{"status": "unconfigured"}` without affecting `main`.
+- For `protocol == "openai"` engines, `/v1/models` responses are normalized to router entries (`status.value = "loaded"`), `post_router_model_action` treats `load`/`unload` as a no-op, and `/admin/slots` skips `/slots`.
+
+### Tesla P100 (`sm_60`) Notes
+
+- On an **NVIDIA Tesla P100** (16 GB HBM2, Pascal `sm_60`, no `dp4a`, no Tensor Cores), avoid `vLLM`, `SGLang`, `ExLlamaV2`, and `ExLlamaV3` (dropped `sm_60` or missing instruction fallbacks).
+- Prefer **`ik_llama`** (custom `sm_60` FP16 HFMA2 / `GGML_CUDA_P60_MMVQ=1` kernels + multi-GPU `tensor-split` with the RTX 4060), **`pxa`** (custom Pascal HBM2 CUDA kernels), or **`strata` / `RustingStrata`** for MoE tiering.
