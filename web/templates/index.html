@@ -1471,7 +1471,10 @@
                  <!-- VIEW: MODEL CURATOR (alpaca-curator service) -->
                  <div id="view-curator" class="tab-view d-none">
                      <style>
-                         #view-curator { overflow-x: hidden; max-width: 1360px; margin: 0 auto; padding: 0.5rem 0.25rem 2.5rem 0.25rem; font-family: inherit; }
+                         #view-curator, #view-curator *, #view-curator *::before, #view-curator *::after { box-sizing: border-box; }
+                         #view-curator { width:100%; max-width:1360px; margin:0 auto; padding:0.5rem 0.25rem 2.5rem 0.25rem; overflow-x:hidden; font-family:inherit; }
+                         #view-curator .curator-card, #view-curator .curator-kpi, #view-curator .curator-now-item, #view-curator .curator-job, #view-curator .curator-events, #view-curator .curator-table-wrap, #view-curator .curator-queued-popover { max-width:100%; min-width:0; }
+                         #view-curator .curator-now-title, #view-curator .curator-job-title, #view-curator .curator-note, #view-curator .curator-path, #view-curator .curator-model, #view-curator .curator-queued-details, #view-curator .curator-meta code { overflow-wrap:anywhere; word-break:break-word; }
                          #view-curator .curator-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.75rem 1.25rem; margin-bottom:1.25rem; padding:0.9rem 1.25rem; background:rgba(15,23,42,0.75); border:1px solid rgba(148,163,184,0.14); border-radius:14px; backdrop-filter:blur(8px); }
                          #view-curator .curator-title { color:#f8fafc; font-size:1.25rem; font-weight:700; letter-spacing:-0.015em; display:flex; align-items:center; gap:0.5rem; }
                          #view-curator .curator-actions { display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center; }
@@ -1481,10 +1484,10 @@
                          #view-curator .curator-card-title { color:#f8fafc; font-size:0.98rem; font-weight:600; letter-spacing:-0.01em; margin-bottom:0.85rem; padding-bottom:0.5rem; border-bottom:1px solid rgba(148,163,184,0.1); display:flex; align-items:center; justify-content:space-between; gap:0.5rem; }
                          #view-curator .curator-meta, #view-curator .curator-muted { color:#94a3b8; font-size:0.78rem; line-height:1.5; }
                          #view-curator .curator-meta code { font-size:0.75rem; word-break:break-all; background:rgba(30,41,59,0.75); padding:0.12rem 0.4rem; border-radius:5px; color:#e2e8f0; border:1px solid rgba(148,163,184,0.12); }
-                         #view-curator .curator-table-wrap { overflow-x:auto; -webkit-overflow-scrolling:touch; border:1px solid rgba(148,163,184,0.12); border-radius:10px; background:rgba(2,6,23,0.25); }
-                         #view-curator .curator-table { width:100%; border-collapse:collapse; font-size:0.81rem; color:#e2e8f0; min-width:520px; }
+                         #view-curator .curator-table-wrap { width:100%; max-width:100%; overflow-x:auto; -webkit-overflow-scrolling:touch; border:1px solid rgba(148,163,184,0.12); border-radius:10px; background:rgba(2,6,23,0.25); }
+                         #view-curator .curator-table { width:100%; border-collapse:collapse; font-size:0.81rem; color:#e2e8f0; }
                          #view-curator .curator-table th { text-align:left; color:#94a3b8; font-weight:600; font-size:0.7rem; text-transform:uppercase; letter-spacing:0.05em; padding:0.65rem 0.85rem; background:rgba(30,41,59,0.6); border-bottom:1px solid rgba(148,163,184,0.14); white-space:nowrap; }
-                         #view-curator .curator-table td { padding:0.6rem 0.85rem; border-bottom:1px solid rgba(148,163,184,0.08); white-space:nowrap; vertical-align:middle; }
+                         #view-curator .curator-table td { padding:0.55rem 0.7rem; border-bottom:1px solid rgba(148,163,184,0.08); vertical-align:middle; }
                          #view-curator .curator-table tbody tr:hover { background:rgba(56,189,248,0.05); }
                          #view-curator .curator-table tbody tr:last-child td { border-bottom:none; }
                          #view-curator .curator-model { color:#f1f5f9; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:0.78rem; word-break:break-all; white-space:normal; }
@@ -1578,7 +1581,7 @@
                          #view-curator .curator-cost-table th { width:220px; color:#94a3b8; font-weight:500; }
 
                          #view-curator .curator-kpi-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:0.8rem; margin-bottom:1.1rem; }
-                         #view-curator .curator-kpi { background:rgba(15,23,42,0.75); border:1px solid rgba(148,163,184,0.14); border-radius:12px; padding:0.85rem 1rem; display:flex; flex-direction:column; gap:0.2rem; text-align:left; }
+                         #view-curator .curator-kpi { background:rgba(15,23,42,0.75); border:1px solid rgba(148,163,184,0.14); border-radius:12px; padding:0.85rem 1rem; display:flex; flex-direction:column; gap:0.2rem; text-align:left; min-width:0; overflow:hidden; }
                          #view-curator .curator-kpi-btn { cursor:pointer; font:inherit; color:inherit; transition:border-color 0.15s ease, background 0.15s ease; }
                          #view-curator .curator-kpi-btn:hover { border-color:rgba(45,212,191,0.5); background:rgba(20,184,166,0.08); }
                          #view-curator .curator-kpi-active { border-color:rgba(56,189,248,0.45); background:rgba(14,165,233,0.08); }
