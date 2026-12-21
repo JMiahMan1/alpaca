@@ -504,11 +504,26 @@ function renderNowItem(job, options) {
         ? `<div class="curator-queued-popover d-none" id="curator-queued-popover-${id}" data-queued-popover="${id}"></div>`
         : '';
     return `<div class="curator-now-item" data-job="${id}">
-        <button type="button" class="curator-now-main curator-now-toggle" data-job="${id}" title="${escapeHtml(fullModel)}">
-            <span class="curator-now-title">${title}</span>
-            <span class="curator-now-meta">${meta}</span>
-            ${subject ? `<span class="curator-muted curator-now-commit">last commit: ${subject}</span>` : ''}
-        </button>
+        <div role="button" tabindex="0" class="curator-now-main curator-now-toggle" data-job="${id}" title="${escapeHtml(fullModel)}">
+            <div class="curator-now-head">
+                ${queuedPill}
+                <span class="curator-now-title">${title}</span>
+                ${commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : ''}
+            </div>
+            <div class="curator-now-meta">${[
+                providerBadge(job),
+                `<button type="button" class="curator-model curator-model-link" data-model-id="${escapeHtml(fullModel)}" title="${escapeHtml(fullModel)}">${escapeHtml(modelLabel)}</button>`,
+                job.harness ? `<span class="curator-muted">harness ${escapeHtml(String(job.harness))}</span>` : '',
+                job.kind ? `<span class="curator-muted">${escapeHtml(String(job.kind))}</span>` : '',
+                lanePriority ? `<span class="curator-muted">${escapeHtml(lanePriority)}</span>` : '',
+                worktree ? `<span class="curator-muted curator-worktree" title="${escapeHtml(String(job.worktree || ''))}">${escapeHtml(worktree)}</span>` : '',
+                `<span class="curator-muted">elapsed <span class="curator-elapsed" data-started-at="${escapeHtml(started)}">${elapsed}</span></span>`,
+                `<span class="curator-muted">attempts ${attempts}</span>`,
+                costPill,
+                (wait && !queueReason) ? `<span class="curator-pill curator-queued" title="waiting to start">${wait}</span>` : '',
+            ].filter(Boolean).join('<span class="curator-dot">·</span>')}</div>
+            ${subject ? `<div class="curator-muted curator-now-commit">last commit: ${subject}</div>` : ''}
+        </div>
         <div class="curator-now-actions">
             <button type="button" class="btn btn-secondary curator-cancel-btn ${cancelClass}" data-cancel-job="${id}">${cancelLabel}</button>
         </div>
@@ -535,25 +550,24 @@ function renderRecentItem(job) {
     const needsReview = job.state === 'awaiting_review' && !job.review;
     const reviewPill = needsReview ? '<span class="curator-pill curator-throttled">Needs review</span>' : '';
     const costPill = jobCostPill(job);
-    return `<button type="button" class="curator-job" data-job="${id}" title="${escapeHtml(fullModel)}">
-            <span class="curator-job-line1">
+    const reviewBadge = (review && review !== 'Unreviewed') ? `<span class="curator-pill ${reviewPillClass(review)}">${escapeHtml(review)}</span>` : '';
+    const recentMeta = [
+        providerBadge(job),
+        `<button type="button" class="curator-model curator-model-link" data-model-id="${escapeHtml(fullModel)}" title="${escapeHtml(fullModel)}">${model}</button>`,
+        job.harness ? `<span class="curator-muted">harness ${escapeHtml(String(job.harness))}</span>` : '',
+        worktree ? `<span class="curator-muted curator-worktree" title="${escapeHtml(String(job.worktree || ''))}">${escapeHtml(worktree)}</span>` : '',
+        `<span class="curator-muted">${escapeHtml(runTime)}</span>`,
+        `<span class="curator-muted">attempts ${attempts}</span>`,
+        costPill,
+    ].filter(Boolean).join('<span class="curator-dot">·</span>');
+    return `<div role="button" tabindex="0" class="curator-job" data-job="${id}" title="${escapeHtml(fullModel)}">
+            <div class="curator-job-line1">
                 <span class="curator-pill ${jobStateClass(job.state)}">${escapeHtml(jobStateLabel(job.state))}</span>
                 <span class="curator-job-title">${title}</span>
-            </span>
-            <span class="curator-job-line2">
-                ${providerBadge(job)}
-                <button type="button" class="curator-muted curator-model curator-model-link" data-model-id="${escapeHtml(fullModel)}" title="${escapeHtml(fullModel)}">${model}</button>
-                ${costPill}
-                ${job.harness ? `<span class="curator-muted">harness ${escapeHtml(String(job.harness))}</span>` : ''}
-                ${worktree ? `<span class="curator-muted curator-worktree" title="${escapeHtml(String(job.worktree || ''))}">${escapeHtml(worktree)}</span>` : ''}
-                <span class="curator-muted">${escapeHtml(runTime)}</span>
-                <span class="curator-muted">attempts ${attempts}</span>
-                ${commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : ''}
-                ${fixupPill}
-                ${reviewPill}
-                <span class="curator-pill ${reviewPillClass(review)}">${escapeHtml(review)}</span>
-            </span>
-        </button>
+                <span class="curator-job-badges">${commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : ''}${fixupPill}${reviewPill}${reviewBadge}</span>
+            </div>
+            <div class="curator-job-line2">${recentMeta}</div>
+        </div>
         <div class="curator-events d-none" id="curator-events-${id}"></div>`;
 }
 
@@ -1115,7 +1129,7 @@ if (typeof document !== 'undefined') {
                         ${caveat}
                     </div>`;
             }).join('');
-            return `<div class="curator-card"><div class="curator-card-title">Providers (${rows.length})</div>${items}</div>`;
+            return `<div class="curator-card"><div class="curator-card-title">Providers (${rows.length})</div><div class="curator-providers-grid">${items}</div></div>`;
         }
 
         function renderPreview() {
@@ -1186,6 +1200,7 @@ if (typeof document !== 'undefined') {
 
         let inspectorModelId = '';
         let inspectorLoading = false;
+        let activeSubtab = 'jobs';
         let inspectorError = '';
         let inspectorData = null;
 
@@ -1487,6 +1502,18 @@ if (typeof document !== 'undefined') {
             </div>`;
         }
 
+        function renderSubtabs(parts, providerStatus, trackRecord) {
+            const jobsCount = (parts.now || []).length + (parts.recent || []).length;
+            const modelsCount = ((trackRecord && trackRecord.models) || []).length;
+            const provCount = ((providerStatus && providerStatus.providers) || []).length;
+            const tabBtn = (id, label, count) => `<button type="button" class="curator-subtab ${activeSubtab === id ? 'active' : ''}" data-curator-subtab="${id}">${label} <span class="curator-subtab-count">${count}</span></button>`;
+            return `<div class="curator-subtabs" role="tablist" aria-label="Curator sections">
+                ${tabBtn('jobs', 'Jobs', jobsCount)}
+                ${tabBtn('models', 'Models & Pricing', modelsCount)}
+                ${tabBtn('providers', 'Providers & Routing', provCount)}
+            </div>`;
+        }
+
         function renderAll(payload) {
             const jobs = (payload.jobs && payload.jobs.jobs) || [];
             const parts = splitJobs(jobs);
@@ -1496,22 +1523,22 @@ if (typeof document !== 'undefined') {
             const pricingSummary = payload.pricingSummary || { models: [] };
             const health = payload.health || {};
             const providerStatus = payload.providerStatus || {};
+            const trackRecord = payload.trackRecord || {};
             return renderBanner()
                 + renderKpiBar(jobs, health, costSummary, providerStatus)
+                + renderSubtabs(parts, providerStatus, trackRecord)
                 + renderModelInspector()
-                + `<div class="curator-grid">
-                    <div class="curator-col-main">
-                        ${renderNow(parts.now, health, costSummary)}
-                        ${renderRecent(parts.recent)}
-                    </div>
-                    <div class="curator-col-side">
-                        ${renderProviders(providerStatus)}
-                        ${renderPreview()}
-                        ${renderRoutes(health, routes, pricingSummary)}
-                    </div>
-                    <div class="curator-col-full">
-                        ${renderModels(payload.trackRecord || {}, jobs, pricingSummary)}
-                    </div>
+                + `<div class="curator-panel ${activeSubtab === 'jobs' ? '' : 'd-none'}" data-curator-panel="jobs">
+                    ${renderNow(parts.now, health, costSummary)}
+                    ${renderRecent(parts.recent)}
+                </div>
+                <div class="curator-panel ${activeSubtab === 'models' ? '' : 'd-none'}" data-curator-panel="models">
+                    ${renderModels(trackRecord, jobs, pricingSummary)}
+                </div>
+                <div class="curator-panel ${activeSubtab === 'providers' ? '' : 'd-none'}" data-curator-panel="providers">
+                    ${renderProviders(providerStatus)}
+                    ${renderPreview()}
+                    ${renderRoutes(health, routes, pricingSummary)}
                 </div>`;
         }
 
@@ -1892,6 +1919,17 @@ if (typeof document !== 'undefined') {
         async function onRootClick(event) {
             const target = event.target instanceof Element ? event.target : null;
             if (!target) return;
+            const subtabBtn = target.closest('[data-curator-subtab]');
+            if (subtabBtn) {
+                event.preventDefault();
+                activeSubtab = subtabBtn.getAttribute('data-curator-subtab') || 'jobs';
+                const root = document.getElementById(ROOT_ID);
+                if (root) {
+                    root.querySelectorAll('[data-curator-subtab]').forEach((b) => b.classList.toggle('active', b.getAttribute('data-curator-subtab') === activeSubtab));
+                    root.querySelectorAll('[data-curator-panel]').forEach((p) => p.classList.toggle('d-none', p.getAttribute('data-curator-panel') !== activeSubtab));
+                }
+                return;
+            }
             const inspectorClose = target.closest('#curator-inspector-close');
             if (inspectorClose) {
                 event.preventDefault();
