@@ -1596,13 +1596,20 @@
                              #view-curator .curator-recent-list { max-height:none; }
                          }
                          @media (max-width: 640px) {
+                             #view-curator { padding: 0.25rem 0 2rem 0; }
+                             #view-curator .curator-header { padding:0.75rem 0.9rem; border-radius:12px; }
+                             #view-curator .curator-card { padding:0.9rem 0.95rem; border-radius:12px; }
+                             #view-curator .curator-kpi-grid { grid-template-columns:repeat(2, minmax(0, 1fr)); gap:0.55rem; }
+                             #view-curator .curator-kpi { padding:0.7rem 0.75rem; }
+                             #view-curator .curator-kpi-value { font-size:1.15rem; }
                              #view-curator .curator-actions { width:100%; }
-                             #view-curator .curator-actions .btn { flex:1 1 0; }
+                             #view-curator .curator-actions .btn { flex:1 1 calc(50% - 0.25rem); min-height:44px; }
                              #view-curator #curator-status-wrap { flex-basis:100%; }
-                             #view-curator .curator-job { flex-direction:column; align-items:flex-start; }
+                             #view-curator .curator-job { flex-direction:column; align-items:flex-start; min-height:44px; padding:0.7rem 0.45rem; }
                              #view-curator .curator-job-line1, #view-curator .curator-job-line2 { width:100%; flex:0 0 auto; }
+                             #view-curator .curator-when { margin-left:0; }
                              #view-curator .curator-now-actions { width:100%; }
-                             #view-curator .curator-now-actions .btn { width:100%; }
+                             #view-curator .curator-now-actions .btn, #view-curator .curator-cancel-btn { width:100%; min-height:44px; }
                          }
                      </style>
                      <div class="curator-header">
