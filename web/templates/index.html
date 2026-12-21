@@ -1486,7 +1486,9 @@
                          #view-curator .curator-meta code { font-size:0.75rem; word-break:break-all; background:rgba(30,41,59,0.75); padding:0.12rem 0.4rem; border-radius:5px; color:#e2e8f0; border:1px solid rgba(148,163,184,0.12); }
                          #view-curator .curator-table-wrap { width:100%; max-width:100%; overflow-x:auto; -webkit-overflow-scrolling:touch; border:1px solid rgba(148,163,184,0.12); border-radius:10px; background:rgba(2,6,23,0.25); }
                          #view-curator .curator-table { width:100%; border-collapse:collapse; font-size:0.81rem; color:#e2e8f0; }
-                         #view-curator .curator-table th { text-align:left; color:#94a3b8; font-weight:600; font-size:0.69rem; text-transform:uppercase; letter-spacing:0.04em; padding:0.6rem 0.75rem; background:rgba(30,41,59,0.6); border-bottom:1px solid rgba(148,163,184,0.14); white-space:nowrap; }
+                         #view-curator .curator-table th { text-align:left; color:#94a3b8; font-weight:600; font-size:0.68rem; text-transform:uppercase; letter-spacing:0.04em; padding:0.55rem 0.65rem; background:rgba(30,41,59,0.6); border-bottom:1px solid rgba(148,163,184,0.14); white-space:normal; line-height:1.25; }
+                         #view-curator .curator-models-table td:first-child { min-width:190px; white-space:nowrap; word-break:normal; }
+                         #view-curator .curator-models-table td:first-child .curator-model-link { white-space:nowrap; }
                          #view-curator .curator-table td { padding:0.5rem 0.6rem; border-bottom:1px solid rgba(148,163,184,0.08); vertical-align:middle; white-space:normal; word-break:break-word; }
                          #view-curator .curator-table tbody tr:hover { background:rgba(56,189,248,0.05); }
                          #view-curator .curator-table tbody tr:last-child td { border-bottom:none; }
@@ -3887,7 +3889,7 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
     {% if whats_new_enabled %}
     <script src="{{ url_for('static', filename='js/whats_new.js') }}"></script>
     {% endif %}
-    <script src="{{ url_for('static', filename='js/curator.js', v='20261221c') }}"></script>
+    <script src="{{ url_for('static', filename='js/curator.js', v='20261221d') }}"></script>
     <script>
     // Responsive layout controller:
     // - Mobile & tablet (<=1024px): off-canvas slide-over controls drawer with quick shortcuts, backdrop, scroll lock & auto-close
