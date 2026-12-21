@@ -497,6 +497,10 @@ def reminder_from_body(body: dict[str, Any]) -> dict[str, Any]:
     ``due_at`` or ``delay_s`` picks the first occurrence; with neither, the
     reminder is due now. An ``idempotency_key`` is passed through so a retry
     returns the existing reminder instead of duplicating it.
+
+    ``cwd`` is optional informational metadata: delivery is keyed by session
+    id, and the OpenCode harness resolves a stable existing runtime directory
+    at send time, so a stale or absent cwd never breaks creation or delivery.
     """
     unknown = sorted(set(body) - REMINDER_FIELDS)
     if unknown:
@@ -576,6 +580,10 @@ def subscription_from_body(body: dict[str, Any]) -> dict[str, Any]:
     ``events`` None (omitted) selects the default meaningful set the notifier
     applies; a provided list is validated against the known event names so a
     typo fails here instead of silently matching nothing.
+
+    ``cwd`` is optional informational metadata: delivery is keyed by session
+    id, and the OpenCode harness resolves a stable existing runtime directory
+    at send time, so a stale or absent cwd never breaks creation or delivery.
     """
     unknown = sorted(set(body) - SUBSCRIPTION_FIELDS)
     if unknown:
@@ -1516,7 +1524,8 @@ def create_app(
 
     @app.post("/api/jobs/{job_id}/reminders", dependencies=auth, status_code=201)
     async def create_job_reminder_endpoint(job_id: str, request: Request) -> JSONResponse:
-        """Reminder targeted at one job; the job's worktree is its delivery cwd."""
+        """Reminder targeted at one job; the job's worktree is the preferred
+        delivery cwd, resolved at send time with a stable fallback when absent."""
         if curator.job(job_id) is None:
             raise HTTPException(status_code=404, detail="no such job")
         body = await optional_json_body(request)

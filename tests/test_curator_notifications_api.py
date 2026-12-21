@@ -236,6 +236,37 @@ def test_subscription_crud_over_http(client):
     assert client.delete("/api/subscriptions/sub_missing").status_code == 404
 
 
+def test_reminders_and_subscriptions_can_be_created_without_cwd(client):
+    # cwd is optional for OpenCode notifications: delivery is keyed by session
+    # id, and the harness resolves a stable runtime directory at send time.
+    reminder = client.post(
+        "/api/reminders",
+        json={"harness": "opencode", "session_id": "ses_main", "text": "ping"},
+    )
+    assert reminder.status_code == 201 and reminder.json()["cwd"] is None
+    subscription = client.post(
+        "/api/subscriptions",
+        json={"harness": "opencode", "session_id": "ses_main"},
+    )
+    assert subscription.status_code == 201 and subscription.json()["cwd"] is None
+
+
+def test_stale_cwd_is_accepted_as_informational_metadata(client):
+    # A cwd that does not exist here (synthetic host path, moved worktree) is
+    # accepted as-is: it is informational metadata, never a creation gate.
+    stale = "/nonexistent/synthetic/host/path"
+    reminder = client.post(
+        "/api/reminders",
+        json={"harness": "opencode", "session_id": "ses_main", "text": "ping", "cwd": stale},
+    )
+    assert reminder.status_code == 201 and reminder.json()["cwd"] == stale
+    subscription = client.post(
+        "/api/subscriptions",
+        json={"harness": "opencode", "session_id": "ses_main", "cwd": stale},
+    )
+    assert subscription.status_code == 201 and subscription.json()["cwd"] == stale
+
+
 def test_subscription_validation_rejects_bad_input(client):
     bad_bodies = [
         {"harness": "bogus", "session_id": "s"},

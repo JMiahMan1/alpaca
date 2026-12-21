@@ -524,7 +524,7 @@ The composer writes and hashes a brief with this exact structure:
 4. What exists: exact files, symbols, line hints, and related tests. For large files, instruct `grep first` and reads of at most 150 lines at a time.
 5. Numbered, bounded fixes and an inventory of existing features that must remain reachable.
 6. Tests to add first, using generic harness behavior and unrelated fictional fixtures.
-7. Exact foreground verification commands: full suites for touched services, repository-wide unit tests, the real CI typecheck and lint commands, and the repository's text-character check where applicable.
+7. Exact foreground verification commands: full suites for touched services, repository-wide unit tests, the real CI typecheck and lint commands, and the repository's character check where applicable (Alpaca: `bash scripts/check_no_dashes.sh`).
 8. The required commit message and locally configured author identity, with instructions not to push and to report test counts, commit SHA, remaining issues, and background processes.
 9. A local context watermark and checkpoint procedure.
 
@@ -745,7 +745,7 @@ This section is the completeness check for the design. Every lesson from the ope
 | Quality | A tiny job that churns while a correct edit exists is reviewed and committed by the supervisor. | `supervisor.py` | Bounded `commit_a_correct_edit` action. | Churn fixture with a correct diff is committed and reviewed. |
 | Quality | Subagents inherit provider limits; briefs forbid them. | `composer.py`, `supervisor.py` | Brief rule and stall classification. | Stalled task tool is treated as a stall. |
 | Review | Read the diff against the brief for feature loss, privacy leaks, destructive changes, and false assumptions. | Reviewer | Structured checklist over the full diff. | Golden diffs with one defect each. |
-| Review | Run full suites for touched services, repo-wide unit tests, real CI typecheck and lint, and the text-character check. | Reviewer | Reviewed command manifest. | Manifest test for each repository type. |
+| Review | Run full suites for touched services, repo-wide unit tests, real CI typecheck and lint, and the repository's character check (Alpaca: `bash scripts/check_no_dashes.sh`). | Reviewer | Reviewed command manifest. | Manifest test for each repository type. |
 | Review | Lint and typecheck are invoked exactly as CI does, with file lists as separate arguments. | Reviewer | Exact argument form stored in the manifest. | zsh argument test. |
 | Review | Exercise the change on real data before merge. | Reviewer | Real-data validation step and fixture capture. | Real alert fixture reproduces the old defect. |
 | Review | Run every suite that can see the change, including `services/tests` and `tests/unit`. | Reviewer | Impact map from changed paths to suites. | A deploy-script change selects both suites. |
@@ -841,9 +841,17 @@ Reminders reach OpenCode sessions through
   (`{"kind": "curator.reminder", "reminder_id", "job_id", "event_type",
   "subscription_id"}`) and is stored, not shown to the model.
 
-The delivery `cwd` comes from the reminder, else the targeted job's worktree;
-with neither, the delivery fails cleanly with a clear error instead of
-guessing a directory.
+Notifications are keyed by the session id, never by a directory. The `cwd`
+carried by a reminder or subscription is optional informational metadata:
+delivery prefers the reminder's `cwd`, else the targeted job's worktree, and
+the OpenCode harness resolves a stable existing runtime directory at send
+time (the Curator process working directory, or a reusable temporary
+directory) whenever the supplied path is absent, moved, or was never given.
+A stale, moved, or missing `cwd` therefore never fails an OpenCode delivery
+with a directory error, and reminders and subscriptions can be created
+without one. A session the server does not see fails with a clear
+session-unavailable error (`SessionUnavailableError`), distinct from any
+directory problem and never misclassified as one.
 
 ### 16.3 PI phase-1 behavior: queued, never injected
 
@@ -962,6 +970,11 @@ oversized text or metadata are all 422s. Reminder text is bounded to 4000
 characters and metadata to 8192 bytes; timestamps are normalized to the
 store's canonical UTC form.
 
+`cwd` is optional on the reminder and subscription routes: it is
+informational metadata only, never a creation gate, and OpenCode delivery
+resolves a stable existing runtime directory at send time (section 16.2). A
+stale, moved, or nonexistent `cwd` is accepted as-is.
+
 A small CLI covers the same store directly:
 `python -m curator reminders list|create|cancel|subscriptions`.
 
@@ -982,7 +995,9 @@ A small CLI covers the same store directly:
 (fresh, version-8, and version-9 upgraded databases), the reminder and
 subscription stores (bounds, idempotency, atomic claims, recurrence, backoff,
 stale-claim recovery), the OpenCode adapter (legacy argv, compact `--data`,
-URL encoding, `follow_up` mapping), the scheduler (single delivery, PI queued
+URL encoding, `follow_up` mapping, session-keyed cwd resolution with stale,
+missing, and deleted-or-moved directories, and the session-unavailable
+error), the scheduler (single delivery, PI queued
 without any subprocess, thread lifecycle), and the outbox (noise skipping,
 event filters, job scoping, digest coalescing and flushing, replay dedup).
 The fixup regression tests cover: new subscriptions not replaying historical
@@ -994,7 +1009,9 @@ failed instead of sticking, fresh claims never being stolen, and progress
 digests not duplicating lines after a cursor rewind.
 `tests/test_curator_notifications_api.py` covers the HTTP surface:
 401 on every new route without a token, CRUD, 404/422 validation,
-idempotent duplicate POSTs, OpenCode and PI acceptance through the injected
-hooks, and the untouched existing endpoints.
+idempotent duplicate POSTs, reminder and subscription creation without a
+`cwd` (and acceptance of a stale `cwd` as informational metadata), OpenCode
+and PI acceptance through the injected hooks, and the untouched existing
+endpoints.
 
 <!-- CONTINUE -->
