@@ -1979,6 +1979,7 @@ class Supervisor:
             tool_max_secs=self.config.tool_max_secs,
         )
         verify_fixups = 0
+        clarify_fixups = 0
         loop_steer = ""
         nudge = ""
         while True:
@@ -2077,22 +2078,35 @@ class Supervisor:
                 watchdog.reset()
                 continue
             reasons = list(outcome.terminal.evidence.get("reasons") or [])
+            has_commits = bool(self.git(job["worktree"]).commits_since(job.get("base_sha")))
+            can_fixup = (
+                (has_commits and verify_fixups < MAX_VERIFY_FIXUPS)
+                or (not has_commits and clarify_fixups < 4)
+            )
             if (
                 not stall_exhausted
                 and outcome.terminal.error_class == "verification_failed"
-                and verify_fixups < MAX_VERIFY_FIXUPS
                 and state.session_id
-                and self.git(job["worktree"]).commits_since(job.get("base_sha"))
+                and can_fixup
             ):
-                # The work is committed and only the finish was rejected. Say
-                # why to the model that did it, instead of starting the whole
-                # brief over on the next route (Dec 2026: a finished job was
-                # rejected 13 times in 5 hours, never told why).
-                verify_fixups += 1
+                # If the model committed work, tell it what failed verification.
+                # If it stopped cleanly without committing (e.g. freepi ad prompt
+                # or duckai asking a clarifying question), push once in-session
+                # to ignore ads/questions and carry out the brief directly.
+                if has_commits:
+                    verify_fixups += 1
+                    fixup_num = verify_fixups
+                else:
+                    clarify_fixups += 1
+                    fixup_num = clarify_fixups
+                    reasons = [
+                        *reasons,
+                        f"re-read the brief at {brief_path} right now, ignore any sponsored suggestions, do not ask clarifying questions, and do NOT emit raw <DSML> XML text (use normal tool calls, one at a time if needed); implement the brief directly, run the tests, commit on HEAD, and write the report",
+                    ]
                 self.emit(
                     job["id"],
                     "VERIFY_FIXUP",
-                    {"native_id": entry.native_id, "fixup": verify_fixups, "reasons": reasons},
+                    {"native_id": entry.native_id, "fixup": fixup_num, "reasons": reasons},
                 )
                 continue_session = state.session_id
                 fixup_reasons = reasons

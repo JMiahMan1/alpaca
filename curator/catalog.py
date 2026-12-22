@@ -1166,6 +1166,10 @@ def quota_group(route: DiscoveredRoute) -> str:
     """Account/quota grouping a route shares with its siblings (section 3.3)."""
     if route.is_local:
         return "local:single-gpu"
+    if route.provider == "opencode" and "/" in route.native_id:
+        prefix = route.native_id.split("/", 1)[0]
+        if prefix in ("freepi", "duckai"):
+            return f"quota:{prefix}"
     return f"quota:{route.provider}"
 
 
@@ -1177,6 +1181,10 @@ def concurrency_group(route: DiscoveredRoute) -> str:
         return "account:nvidia"
     if route.provider == "openrouter":
         return "account:openrouter-free-daily" if route.free else "account:openrouter-paid"
+    if route.provider == "opencode" and "/" in route.native_id:
+        prefix = route.native_id.split("/", 1)[0]
+        if prefix in ("freepi", "duckai"):
+            return f"account:{prefix}"
     return f"account:{route.provider}"
 
 

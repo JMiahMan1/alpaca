@@ -113,6 +113,7 @@ from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_cavea
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route
 from .scheduler import DISPATCH_RESCAN_S, JobDispatcher
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
+from .task_files import register_task_file, summarize_task_file, tick_all_task_files, tick_task_file
 from .store import (
     MAX_REMINDER_METADATA_BYTES,
     MAX_REMINDER_TEXT_CHARS,
@@ -796,6 +797,15 @@ def create_app(
             ).start()
         if notifier is not None:
             notifier.start()
+        tf_poll_s = int(os.environ.get("CURATOR_TASK_FILE_POLL_S", "30") or 0)
+        if tf_poll_s > 0:
+            def _task_file_loop() -> None:
+                while not stop_sweep.wait(tf_poll_s):
+                    try:
+                        tick_all_task_files(curator.store, submit_job_payload)
+                    except Exception:
+                        log.exception("task-files tick failed")
+            threading.Thread(target=_task_file_loop, name="curator-task-files", daemon=True).start()
         yield
         stop_sweep.set()
         if notifier is not None:
@@ -1425,14 +1435,7 @@ def create_app(
             result["lane"] = lane
         return result
 
-    @app.post("/api/jobs", dependencies=auth, status_code=202)
-    async def submit_job(request: Request) -> dict[str, Any]:
-        try:
-            body = await request.json()
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail="body must be a JSON object") from exc
-        if not isinstance(body, dict):
-            raise HTTPException(status_code=422, detail="body must be a JSON object")
+    def submit_job_payload(body: dict[str, Any]) -> dict[str, Any]:
         run = run_request_from(body, curator.known_kinds(), briefs)
         job_id = curator.supervisor.create_job(
             worktree=run.worktree,
@@ -1478,6 +1481,16 @@ def create_app(
             "title": job.get("title") or run.title,
             "links": {"job": f"/api/jobs/{job_id}", "events": f"/api/jobs/{job_id}/events"},
         }
+
+    @app.post("/api/jobs", dependencies=auth, status_code=202)
+    async def submit_job(request: Request) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="body must be a JSON object") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="body must be a JSON object")
+        return submit_job_payload(body)
 
     def _jobs_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
         running_by_provider: dict[str, int] = {}
@@ -1997,6 +2010,121 @@ def create_app(
             "job_id": target.job_id,
             **window,
         }
+
+    @app.post("/api/task-files", dependencies=auth, status_code=201)
+    async def register_task_file_endpoint(request: Request) -> dict[str, Any]:
+        body = await optional_json_body(request)
+        raw_path = _str_field(body, "path", required=True)
+        roots = worktree_roots()
+        if not roots:
+            raise HTTPException(status_code=403, detail="job submission is off: set CURATOR_WORKTREE_ROOTS")
+        md_path = Path(raw_path).expanduser().resolve()
+        if not md_path.is_file():
+            raise HTTPException(status_code=422, detail="path is not a file the curator can see")
+        if not _inside(md_path, roots):
+            raise HTTPException(status_code=403, detail="path is outside CURATOR_WORKTREE_ROOTS")
+        raw_repo = _str_field(body, "repo_root")
+        repo_root = Path(raw_repo).expanduser().resolve() if raw_repo else md_path.parent.parent
+        if not (repo_root / ".git").exists():
+            # Walk up to find git root inside CURATOR_WORKTREE_ROOTS
+            for parent in [md_path.parent, *md_path.parents]:
+                if (parent / ".git").exists() and _inside(parent, roots):
+                    repo_root = parent
+                    break
+        if not repo_root.is_dir() or not _inside(repo_root, roots):
+            raise HTTPException(status_code=422, detail="repo_root must be a directory inside CURATOR_WORKTREE_ROOTS")
+        privacy = _str_field(body, "privacy", default="dev") or "dev"
+        if privacy not in PRIVACY_VALUES:
+            raise HTTPException(status_code=422, detail="privacy must be private (local models) or dev")
+        kind = _str_field(body, "kind", default="backend_agentic") or "backend_agentic"
+        harness = _str_field(body, "harness", default="opencode") or "opencode"
+        model = _str_field(body, "model") or None
+        lane = _int_field(body, "lane", 3, 0, 9) or 3
+        priority = _int_field(body, "priority", 3, 0, 9) or 3
+        max_concurrent = _int_field(body, "max_concurrent", 2, 1, 8) or 2
+        enabled = _bool_field(body, "enabled", True)
+        worktree_prefix = _str_field(body, "worktree_prefix") or None
+        row = register_task_file(
+            curator.store,
+            path=str(md_path),
+            repo_root=str(repo_root),
+            worktree_prefix=worktree_prefix,
+            privacy=privacy,
+            kind=kind,
+            harness=harness,
+            model=model,
+            lane=lane,
+            priority=priority,
+            max_concurrent=max_concurrent,
+            enabled=enabled,
+        )
+        tick_res = tick_task_file(curator.store, str(row["id"]), submit_job_payload)
+        updated = curator.store.fetchone("SELECT * FROM task_files WHERE id=?", (row["id"],))
+        return {
+            "task_file": summarize_task_file(curator.store, dict(updated)) if updated else row,
+            "tick": tick_res,
+        }
+
+    @app.get("/api/task-files", dependencies=auth)
+    def list_task_files_endpoint() -> dict[str, Any]:
+        rows = curator.store.fetchall("SELECT * FROM task_files ORDER BY created_at ASC")
+        files = [summarize_task_file(curator.store, dict(r)) for r in rows]
+        return {"count": len(files), "task_files": files}
+
+    @app.get("/api/task-files/{task_file_id}", dependencies=auth)
+    def get_task_file_endpoint(task_file_id: str) -> dict[str, Any]:
+        row = curator.store.fetchone("SELECT * FROM task_files WHERE id=?", (task_file_id,))
+        if row is None:
+            raise HTTPException(status_code=404, detail="no such task file")
+        items = [
+            dict(r)
+            for r in curator.store.fetchall(
+                "SELECT id, task_key, title, status, job_id, worktree, created_at, updated_at FROM task_file_items WHERE task_file_id=? ORDER BY created_at ASC",
+                (task_file_id,),
+            )
+        ]
+        return {"task_file": summarize_task_file(curator.store, dict(row)), "items": items}
+
+    @app.patch("/api/task-files/{task_file_id}", dependencies=auth)
+    async def patch_task_file_endpoint(task_file_id: str, request: Request) -> dict[str, Any]:
+        row = curator.store.fetchone("SELECT * FROM task_files WHERE id=?", (task_file_id,))
+        if row is None:
+            raise HTTPException(status_code=404, detail="no such task file")
+        body = await optional_json_body(request)
+        updates: list[str] = []
+        params: list[Any] = []
+        if "enabled" in body:
+            updates.append("enabled=?")
+            params.append(1 if _bool_field(body, "enabled", True) else 0)
+        if "max_concurrent" in body:
+            mc = _int_field(body, "max_concurrent", 2, 1, 8)
+            updates.append("max_concurrent=?")
+            params.append(mc)
+        if "model" in body:
+            updates.append("model=?")
+            params.append(_str_field(body, "model") or None)
+        if updates:
+            updates.append("updated_at=?")
+            params.append(utc_now_iso())
+            params.append(task_file_id)
+            curator.store.execute(f"UPDATE task_files SET {",".join(updates)} WHERE id=?", tuple(params))
+        fresh = curator.store.fetchone("SELECT * FROM task_files WHERE id=?", (task_file_id,))
+        return {"task_file": summarize_task_file(curator.store, dict(fresh))}
+
+    @app.post("/api/task-files/{task_file_id}/tick", dependencies=auth)
+    async def tick_task_file_endpoint(task_file_id: str, request: Request) -> dict[str, Any]:
+        body = await optional_json_body(request)
+        retry_failed = _bool_field(body, "retry_failed", False)
+        return tick_task_file(curator.store, task_file_id, submit_job_payload, retry_failed=retry_failed)
+
+    @app.delete("/api/task-files/{task_file_id}", dependencies=auth)
+    def delete_task_file_endpoint(task_file_id: str) -> dict[str, Any]:
+        row = curator.store.fetchone("SELECT id FROM task_files WHERE id=?", (task_file_id,))
+        if row is None:
+            raise HTTPException(status_code=404, detail="no such task file")
+        curator.store.execute("DELETE FROM task_file_items WHERE task_file_id=?", (task_file_id,))
+        curator.store.execute("DELETE FROM task_files WHERE id=?", (task_file_id,))
+        return {"deleted": task_file_id}
 
     @app.exception_handler(KeyError)
     async def missing(_request: Request, exc: KeyError) -> JSONResponse:

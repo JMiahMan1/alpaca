@@ -507,6 +507,47 @@ def _migration_012(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_013(conn: sqlite3.Connection) -> None:
+    # Markdown task-file feeds so Curator can continuously work through a task
+    # list in a .md file without duplicating items across ticks/restarts.
+    conn.executescript(
+        """
+        CREATE TABLE task_files (
+            id TEXT PRIMARY KEY,
+            path TEXT NOT NULL,
+            repo_root TEXT NOT NULL,
+            worktree_prefix TEXT,
+            privacy TEXT NOT NULL DEFAULT 'dev',
+            kind TEXT NOT NULL DEFAULT 'backend_agentic',
+            harness TEXT NOT NULL DEFAULT 'opencode',
+            model TEXT,
+            lane INTEGER NOT NULL DEFAULT 3,
+            priority INTEGER NOT NULL DEFAULT 3,
+            max_concurrent INTEGER NOT NULL DEFAULT 2,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            last_tick_at TEXT,
+            last_error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX idx_task_files_path ON task_files(path);
+        CREATE TABLE task_file_items (
+            id TEXT PRIMARY KEY,
+            task_file_id TEXT NOT NULL REFERENCES task_files(id) ON DELETE CASCADE,
+            task_key TEXT NOT NULL,
+            title TEXT NOT NULL,
+            brief TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            job_id TEXT REFERENCES jobs(id),
+            worktree TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(task_file_id, task_key)
+        );
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -520,6 +561,7 @@ _MIGRATIONS: Sequence = (
     _migration_010,
     _migration_011,
     _migration_012,
+    _migration_013,
 )
 
 # The harnesses a reminder or subscription may target. Mirrors

@@ -21,6 +21,7 @@ _PROVIDER_PREFIXES = (
     "nvidia/",
     "opencode/",
     "freepi/",
+    "duckai/",
     "cloudflare-ai-gateway/",
     "cloudflare-workers-ai/",
     "ollama-cloud/",
