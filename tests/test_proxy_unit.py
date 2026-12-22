@@ -1664,13 +1664,21 @@ async def test_admin_slots_direct_child_query():
     mock_slots_resp.status_code = 200
     mock_slots_resp.json.return_value = [{"id": 0, "is_processing": True, "n_ctx": 4096, "prompt": [1, 2]}]
 
-    mock_get = AsyncMock(
-        side_effect=[mock_models_resp, mock_prism_models_resp, mock_vision_models_resp, mock_slots_resp]
-    )
+    # Provide responses for 7 engines' /models calls (1 main + 6 optional) + 1 /slots call
+    models_responses = [
+        mock_models_resp,       # main
+        mock_prism_models_resp, # prism
+        mock_vision_models_resp, # vision
+        mock_prism_models_resp, # basalt (503)
+        mock_prism_models_resp, # strata (503)
+        mock_prism_models_resp, # ik (503)
+        mock_prism_models_resp, # pxa (503)
+    ]
+    mock_get = AsyncMock(side_effect=[*models_responses, mock_slots_resp])
 
     # Apply patches directly on alpaca_proxy
     original_client = alpaca_proxy.client_httpx
-    alpaca_proxy.client_httpx = MagicMock()
+    alpaca_proxy.client_httpx = AsyncMock()
     alpaca_proxy.client_httpx.get = mock_get
 
     # Call slots
