@@ -2431,31 +2431,88 @@ class CuratorAPI:
                     continue
         return None
 
-    def _create_detached_review_worktree(self, repo_dir: str, commit_sha: str) -> str | None:
-        """Create a temporary detached worktree at commit_sha for read-only review.
-
-        The worktree is created in a temporary directory and must be cleaned up
-        by the caller. Returns the path to the worktree, or None on failure.
-        """
-        import tempfile
-        temp_dir = Path(tempfile.mkdtemp(prefix="curator-review-"))
+    def _repo_dir_for_worktree(self, worktree: str) -> str | None:
+        """The base repository (common git dir's parent) owning a worktree."""
+        if not worktree or not Path(worktree).is_dir():
+            return None
         try:
             result = subprocess.run(
-                ["git", "worktree", "add", "--detach", str(temp_dir), commit_sha],
+                ["git", "rev-parse", "--git-common-dir"],
+                cwd=worktree,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if result.returncode != 0:
+                return None
+            common = result.stdout.strip()
+            if not common:
+                return None
+            common_path = Path(common)
+            if not common_path.is_absolute():
+                common_path = Path(worktree) / common_path
+            return str(common_path.parent)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def _create_detached_review_worktree(self, repo_dir: str, commit_sha: str, job_id: str) -> str | None:
+        """Create a temporary detached worktree at commit_sha for read-only review.
+
+        The path is deterministic per job (``curator-review-<job_id>`` under the
+        system temp dir), so a checkout left behind by a crash is removed and
+        replaced on the job's next review. ``git worktree prune`` clears stale
+        metadata first. Returns the worktree path, or None on failure.
+        """
+        import shutil
+        import tempfile
+
+        review_dir = Path(tempfile.gettempdir()) / f"curator-review-{job_id}"
+        # A checkout left by a previous (crashed) run of this job: remove it.
+        with contextlib.suppress(Exception):
+            shutil.rmtree(review_dir, ignore_errors=True)
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                ["git", "worktree", "prune"],
+                cwd=repo_dir,
+                capture_output=True,
+                timeout=30,
+            )
+        try:
+            result = subprocess.run(
+                ["git", "worktree", "add", "--detach", str(review_dir), commit_sha],
                 cwd=repo_dir,
                 capture_output=True,
                 text=True,
                 timeout=60,
             )
-            if result.returncode == 0 and temp_dir.exists():
-                return str(temp_dir)
+            if result.returncode == 0 and review_dir.exists():
+                return str(review_dir)
         except (OSError, subprocess.SubprocessError):
             pass
-        # Cleanup on failure.
         with contextlib.suppress(Exception):
-            import shutil
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            shutil.rmtree(review_dir, ignore_errors=True)
         return None
+
+    def _remove_review_worktree(self, review_worktree: str, repo_dir: str | None) -> None:
+        """Remove a temporary review checkout: git metadata first, then files."""
+        import shutil
+
+        with contextlib.suppress(Exception):
+            if repo_dir and Path(repo_dir).is_dir():
+                subprocess.run(
+                    ["git", "worktree", "remove", "--force", review_worktree],
+                    cwd=repo_dir,
+                    capture_output=True,
+                    timeout=30,
+                )
+                subprocess.run(
+                    ["git", "worktree", "prune"],
+                    cwd=repo_dir,
+                    capture_output=True,
+                    timeout=30,
+                )
+        with contextlib.suppress(Exception):
+            shutil.rmtree(review_worktree, ignore_errors=True)
 
     def _emit_ai_review_fallback(self, job_id: str, reviewer_model: str, reason: str, detail: str = "") -> None:
         self.store.append_event(
@@ -2690,24 +2747,30 @@ class CuratorAPI:
         repo_dir: str | None = None
         if not has_worktree_commit and commit_sha and commit_sha != base_sha:
             repo_dir = self._find_repo_dir_containing(commit_sha)
+        if repo_dir is None:
+            repo_dir = self._repo_dir_for_worktree(worktree)
 
-        # Create a temporary detached checkout for the review so it never counts
-        # as a writer and cannot change the job's files. Clean up afterwards.
+        # The review NEVER runs inside the job's worktree: it must not count as
+        # a writer and must not be able to change the job's files (Dec 2026: a
+        # review of an older job blocked a newer job for the same worktree with
+        # "a writer is still active"). It runs in a temporary detached checkout
+        # of the job's commit; when that cannot be created, an empty temporary
+        # directory is used (the diff is already in the prompt). The checkout is
+        # removed afterwards, and a leftover from a crash is removed on the next
+        # review of the same job.
         review_worktree: str | None = None
+        review_source_dir = repo_dir if repo_dir and Path(repo_dir).is_dir() else None
+        if review_source_dir and commit_sha:
+            review_worktree = self._create_detached_review_worktree(
+                review_source_dir, commit_sha, job_id
+            )
+        effective_worktree = review_worktree or ""
+        effective_repo_dir: str | None = review_source_dir if review_worktree else None
         try:
-            if repo_dir and Path(repo_dir).is_dir():
-                # Use the repo copy as the base for a detached worktree.
-                review_worktree = self._create_detached_review_worktree(repo_dir, commit_sha)
-                if review_worktree:
-                    # Use the review worktree for git operations; repo_dir for fallback.
-                    effective_worktree = review_worktree
-                    effective_repo_dir = repo_dir
-                else:
-                    effective_worktree = worktree
-                    effective_repo_dir = repo_dir
-            else:
-                effective_worktree = worktree
-                effective_repo_dir = repo_dir
+            if not review_worktree:
+                import tempfile
+
+                effective_worktree = tempfile.mkdtemp(prefix="curator-review-nogit-")
 
             ctx = collect_review_context(
                 effective_worktree,
@@ -2780,7 +2843,7 @@ class CuratorAPI:
                     auto_fixup,
                     max_fixup_rounds,
                     on_queue_fixup,
-                    effective_worktree,
+                    worktree,
                 )
                 if handled is not None:
                     return handled
@@ -2795,21 +2858,15 @@ class CuratorAPI:
             self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": tried})
             return {"status": "reviewer_failed", "reviewer_model": None, "tried": tried}
         finally:
-            # Clean up the temporary review worktree.
-            if review_worktree and Path(review_worktree).exists():
+            # Clean up the temporary review checkout (also removes a leftover
+            # from a crashed run, which the deterministic path replaced).
+            if review_worktree:
+                self._remove_review_worktree(review_worktree, review_source_dir)
+            if not review_worktree and effective_worktree and Path(effective_worktree).is_dir():
+                import shutil
+
                 with contextlib.suppress(Exception):
-                    # Remove the git worktree.
-                    base_repo = repo_dir
-                    if base_repo and Path(base_repo).exists():
-                        subprocess.run(
-                            ["git", "worktree", "remove", "--force", review_worktree],
-                            cwd=base_repo,
-                            capture_output=True,
-                            timeout=30,
-                        )
-                    # Remove the directory if it still exists.
-                    import shutil
-                    shutil.rmtree(review_worktree, ignore_errors=True)
+                    shutil.rmtree(effective_worktree, ignore_errors=True)
 
     # ---------------------------------------------------------------- curate
     def curate(
