@@ -1748,16 +1748,19 @@ class Supervisor:
                         # If this job was resumed after a restart and this is the first
                         # transport error, forgive it (don't count towards retry limit).
                         # The OpenCode server may still be starting up.
+                        # But forgive exactly ONE transport error after restart, then count.
                         job_resumed = self._was_resumed_after_restart(job_id)
                         first_transport_error = entry.transport_retries == 0
-                        if not (job_resumed and first_transport_error):
+                        already_forgiven = self._has_forgiven_transport_retry(job_id)
+                        forgive = job_resumed and first_transport_error and not already_forgiven
+                        if not forgive:
                             entry.transport_retries += 1
                         self.emit(
                             job_id,
                             "TRANSPORT_RETRY",
                             {"native_id": entry.native_id, "retry": entry.transport_retries,
                              "error_class": outcome.terminal.error_class,
-                             "forgiven": job_resumed and first_transport_error},
+                             "forgiven": forgive},
                         )
                         self.router.quiesce(entry)
                         self.router.pause(entry.transport_retries)
@@ -2065,6 +2068,16 @@ class Supervisor:
             "SELECT 1 FROM job_events WHERE job_id=? AND type='RESUMED' "
             "AND json_extract(payload_json, '$.reason') = 'curator restarted'"
             " ORDER BY created_at DESC LIMIT 1",
+            (job_id,),
+        )
+        return row is not None
+
+    def _has_forgiven_transport_retry(self, job_id: str) -> bool:
+        """Check if this job has already had a forgiven transport retry after restart."""
+        row = self.store.fetchone(
+            "SELECT 1 FROM job_events WHERE job_id=? AND type='TRANSPORT_RETRY' "
+            "AND json_extract(payload_json, '$.forgiven') = 1 "
+            "ORDER BY created_at DESC LIMIT 1",
             (job_id,),
         )
         return row is not None
