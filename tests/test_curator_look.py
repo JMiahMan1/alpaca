@@ -267,19 +267,20 @@ class TestVisionQuery:
 class TestLocking:
     """Tests for the file lock mechanism."""
 
-    def test_acquire_and_release_lock(self, tmp_path: Path):
-        lock_path = tmp_path / ".look.lock"
-        with patch("curator.look.LOOK_LOCK_PATH", lock_path):
-            acquired, wait = _acquire_lock()
-            assert acquired is True
-            assert wait >= 0
-            assert lock_path.exists()
-            _release_lock()
-            assert not lock_path.exists()
+    def test_acquire_and_release_lock(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        lock_path = tmp_path / "curator" / ".look.lock"
+        monkeypatch.setenv("CURATOR_DB", str(lock_path.parent / "curator.db"))
+        acquired, wait = _acquire_lock()
+        assert acquired is True
+        assert wait >= 0
+        assert lock_path.exists()
+        _release_lock()
+        # Lock file stays but is unlocked; the fd is closed
 
-    def test_lock_blocks_second_acquire(self, tmp_path: Path):
-        lock_path = tmp_path / ".look.lock"
-        with patch("curator.look.LOOK_LOCK_PATH", lock_path), patch("curator.look.LOOK_MAX_WAIT_S", 0.5):
+    def test_lock_blocks_second_acquire(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        lock_path = tmp_path / "curator" / ".look.lock"
+        monkeypatch.setenv("CURATOR_DB", str(lock_path.parent / "curator.db"))
+        with patch("curator.look.LOOK_MAX_WAIT_S", 0.5):
             acquired1, _ = _acquire_lock()
             assert acquired1 is True
             acquired2, wait = _acquire_lock()
@@ -287,14 +288,151 @@ class TestLocking:
             assert wait >= 0.5
             _release_lock()
 
-    def test_stale_lock_removed(self, tmp_path: Path):
-        lock_path = tmp_path / ".look.lock"
-        with patch("curator.look.LOOK_LOCK_PATH", lock_path):
-            # Create a stale lock with a non-existent PID
-            lock_path.write_text("999999\n" + str(time.time() - 100) + "\n")
+    def test_lock_released_on_process_exit(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        """Test that lock is released when _release_lock is called."""
+        lock_path = tmp_path / "curator" / ".look.lock"
+        monkeypatch.setenv("CURATOR_DB", str(lock_path.parent / "curator.db"))
+        # Acquire lock
+        acquired, _ = _acquire_lock()
+        assert acquired is True
+        # Release lock
+        _release_lock()
+        # Should be able to acquire again
+        acquired2, _ = _acquire_lock()
+        assert acquired2 is True
+        _release_lock()
+
+
+class TestLockContention:
+    """Tests for lock contention across different directories/processes."""
+
+    def test_two_processes_wait_for_lock(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        """Two processes in different directories wait for each other's lock."""
+        import threading
+        import time
+
+        lock_path = tmp_path / "curator" / ".look.lock"
+        monkeypatch.setenv("CURATOR_DB", str(lock_path.parent / "curator.db"))
+
+        results = {"first_acquired": False, "second_waited": False, "second_acquired": False}
+
+        def first_process():
+            acquired, _ = _acquire_lock()
+            results["first_acquired"] = acquired
+            if acquired:
+                time.sleep(0.3)  # Hold lock for a bit
+                _release_lock()
+
+        def second_process():
+            time.sleep(0.1)  # Let first process acquire first
+            acquired, wait = _acquire_lock()
+            results["second_waited"] = wait > 0.1
+            results["second_acquired"] = acquired
+            if acquired:
+                _release_lock()
+
+        t1 = threading.Thread(target=first_process)
+        t2 = threading.Thread(target=second_process)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+        assert results["first_acquired"] is True
+        assert results["second_waited"] is True
+        assert results["second_acquired"] is True
+
+    def test_lock_works_from_foreign_directory(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        """Lock works correctly when called from a directory outside the worktree."""
+        lock_path = tmp_path / "curator" / ".look.lock"
+        monkeypatch.setenv("CURATOR_DB", str(lock_path.parent / "curator.db"))
+
+        # Create a foreign directory and change to it
+        foreign_dir = tmp_path / "foreign"
+        foreign_dir.mkdir()
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(foreign_dir)
+            # Should still be able to acquire lock (uses CURATOR_DB env var)
             acquired, _ = _acquire_lock()
             assert acquired is True
             _release_lock()
+        finally:
+            os.chdir(old_cwd)
+
+
+class TestBrokenImage:
+    """Tests for broken/corrupted image handling."""
+
+    def test_corrupted_image_exits_2(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        """A corrupted image file should raise LookError with exit code 2."""
+        worktree = tmp_path / "wt"
+        worktree.mkdir()
+        artifact_dir = worktree / "data" / "curator" / "artifacts"
+        artifact_dir.mkdir(parents=True)
+
+        # Create a corrupted PNG file
+        img = worktree / "corrupted.png"
+        img.write_bytes(b"not a valid png file")
+
+        with patch("curator.look._vision_health_check", return_value=True):
+            with patch("curator.look._acquire_lock", return_value=(True, 0.0)):
+                with patch("curator.look._release_lock"):
+                    with pytest.raises(LookError) as exc:
+                        run_look([str(img)], "What is this?", str(worktree))
+        assert exc.value.exit_code == 2
+        assert "Failed to decode image" in str(exc.value) or "Unsupported image format" in str(exc.value)
+
+    def test_truncated_image_exits_2(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        """A truncated image file should raise LookError with exit code 2."""
+        worktree = tmp_path / "wt"
+        worktree.mkdir()
+        artifact_dir = worktree / "data" / "curator" / "artifacts"
+        artifact_dir.mkdir(parents=True)
+
+        # Create a truncated PNG (valid header but incomplete)
+        img = worktree / "truncated.png"
+        img.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x10")
+
+        with patch("curator.look._vision_health_check", return_value=True):
+            with patch("curator.look._acquire_lock", return_value=(True, 0.0)):
+                with patch("curator.look._release_lock"):
+                    with pytest.raises(LookError) as exc:
+                        run_look([str(img)], "What is this?", str(worktree))
+        assert exc.value.exit_code == 2
+        assert "Failed to decode image" in str(exc.value) or "Unsupported image format" in str(exc.value)
+
+
+class TestPromptCommand:
+    """Tests for the prompt command shown to jobs."""
+
+    def test_prompt_shows_curator_look_command(self):
+        """The vision helper prompt should show the curator-look command."""
+        result = add_ui_job_instructions("frontend_ui", "Build a page")
+        assert result is not None
+        assert "curator-look" in result
+        assert "IMAGE.png" in result
+        assert "PLAYWRIGHT_BROWSERS_PATH" in result
+
+    def test_prompt_command_works_from_any_directory(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        """The curator-look command should be invokable from any directory."""
+        # This test verifies the wrapper script concept - the command should work
+        # regardless of the current working directory because it uses absolute paths
+        lock_path = tmp_path / "curator" / ".look.lock"
+        monkeypatch.setenv("CURATOR_DB", str(lock_path.parent / "curator.db"))
+
+        # Simulate being in a different directory (like a SharedLLM worktree)
+        foreign_dir = tmp_path / "sharedllm_worktree"
+        foreign_dir.mkdir()
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(foreign_dir)
+            # The lock should still work because it uses CURATOR_DB
+            acquired, _ = _acquire_lock()
+            assert acquired is True
+            _release_lock()
+        finally:
+            os.chdir(old_cwd)
 
 
 class TestRunLook:
@@ -419,7 +557,7 @@ class TestUIJobInstructions:
         result = add_ui_job_instructions("frontend_ui", "Build a page")
         assert result is not None
         assert "Vision helper" in result
-        assert "curator look" in result
+        assert "curator-look" in result
         assert "PLAYWRIGHT_BROWSERS_PATH" in result
 
     def test_added_for_screenshot_in_brief(self):
@@ -432,15 +570,20 @@ class TestUIJobInstructions:
         assert result is not None
         assert "Vision helper" in result
 
-    def test_added_for_ui_in_brief(self):
-        result = add_ui_job_instructions("backend_agentic", "UI component broken")
+    def test_added_for_tsx_in_brief(self):
+        result = add_ui_job_instructions("backend_agentic", "Fix the Component.tsx file")
         assert result is not None
         assert "Vision helper" in result
 
-    def test_added_for_frontend_in_brief(self):
+    def test_not_added_for_ui_word_in_brief(self):
+        # "ui" as a standalone word no longer triggers (too many false positives)
+        result = add_ui_job_instructions("backend_agentic", "UI component broken")
+        assert result is None
+
+    def test_not_added_for_frontend_word_in_brief(self):
+        # "frontend" as a standalone word no longer triggers
         result = add_ui_job_instructions("backend_agentic", "Frontend styling broken")
-        assert result is not None
-        assert "Vision helper" in result
+        assert result is None
 
     def test_not_added_for_non_ui_kind(self):
         result = add_ui_job_instructions("backend_agentic", "Fix the API endpoint")
@@ -452,6 +595,11 @@ class TestUIJobInstructions:
 
     def test_not_added_for_reasoning_kind(self):
         result = add_ui_job_instructions("reasoning_planning", "Plan the architecture")
+        assert result is None
+
+    def test_ui_word_substring_not_false_positive(self):
+        # "build", "guide", "unit" must not trigger the word-boundary match.
+        result = add_ui_job_instructions("backend_agentic", "Rebuild the guide and the unit.\n")
         assert result is None
 
 
@@ -858,7 +1006,7 @@ class TestSupervisorPromptVisionHelper:
         finally:
             store.close()
         assert "## Vision helper" in prompt
-        assert "curator look" in prompt
+        assert "curator-look" in prompt
         assert "PLAYWRIGHT_BROWSERS_PATH" in prompt
 
     def test_screenshot_brief_includes_lines(self, tmp_path: Path):

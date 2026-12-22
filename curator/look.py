@@ -1,6 +1,6 @@
 """Vision model query tool for running jobs.
 
-``python -m curator look IMAGE [IMAGE2] \"question\"`` prints a plain-text answer
+``python -m curator look IMAGE [IMAGE2] "question"`` prints a plain-text answer
 from the local vision model. Usable from a job's shell inside its worktree.
 
 Images must resolve (after symlinks) inside the job's worktree or the job
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import fcntl
 import json
 import logging
 import os
@@ -30,7 +31,6 @@ except ImportError:
 
 log = logging.getLogger("curator.look")
 
-LOOK_LOCK_PATH = Path(".alpaca-router") / ".look.lock"
 LOOK_MAX_WAIT_S = 30.0
 LOOK_TIMEOUT_S = 90.0
 LOOK_HEALTH_TIMEOUT_S = 5.0
@@ -45,6 +45,14 @@ def _get_vision_server_url() -> str:
     return os.environ.get("VISION_LLAMA_SERVER_URL", "http://127.0.0.1:8084")
 
 
+def _get_lock_path() -> Path:
+    """Get the absolute path for the look lock file, beside the Curator database."""
+    # Use CURATOR_DB env var if set, otherwise default to data/curator/curator.db
+    db_path = os.environ.get("CURATOR_DB") or "data/curator/curator.db"
+    db_dir = Path(db_path).parent
+    return db_dir / ".look.lock"
+
+
 class LookError(Exception):
     """Raised when the look command fails with a specific exit code."""
 
@@ -56,6 +64,42 @@ class LookError(Exception):
 class VisionUnavailableError(LookError):
     """Vision server is not healthy; logged as unavailable, not failed."""
 
+
+_lock_fd: int | None = None
+
+
+def _acquire_lock() -> tuple[bool, float]:
+    """Try to acquire the look lock using fcntl.flock. Returns (acquired, wait_time)."""
+    global _lock_fd
+    lock_path = _get_lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    start = time.time()
+    while time.time() - start < LOOK_MAX_WAIT_S:
+        try:
+            # Open the lock file (create if needed)
+            fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY, 0o600)
+            # Try to acquire exclusive non-blocking lock
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Lock acquired
+            _lock_fd = fd
+            return True, time.time() - start
+        except (OSError, BlockingIOError):
+            # Lock not available, close fd and wait
+            with contextlib.suppress(Exception):
+                os.close(fd)
+            time.sleep(0.5)
+    return False, time.time() - start
+
+
+def _release_lock() -> None:
+    """Release the look lock."""
+    global _lock_fd
+    if _lock_fd is not None:
+        with contextlib.suppress(Exception):
+            fcntl.flock(_lock_fd, fcntl.LOCK_UN)
+            os.close(_lock_fd)
+        _lock_fd = None
 
 
 def _vision_health_check(timeout: float | None = None) -> bool:
@@ -76,7 +120,11 @@ def _vision_health_check(timeout: float | None = None) -> bool:
 
 
 def _encode_image(image_path: Path) -> tuple[str, str]:
-    """Encode an image as base64 and return (base64_string, mime_type)."""
+    """Encode an image as base64 and return (base64_string, mime_type).
+
+    Raises LookError with exit code 2 for unsupported formats, oversized images,
+    or corrupted/unreadable images.
+    """
     suffix = image_path.suffix.lower()
     if suffix == ".png":
         mime = "image/png"
@@ -98,13 +146,19 @@ def _encode_image(image_path: Path) -> tuple[str, str]:
         from PIL import Image
 
         img = Image.open(io.BytesIO(data))
+        # Force load to detect corruption early
+        img.load()
         if img.width > MAX_IMAGE_DIMENSION or img.height > MAX_IMAGE_DIMENSION:
             img.thumbnail((MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION))
             buf = io.BytesIO()
             img.save(buf, format=img.format or "PNG")
             data = buf.getvalue()
-    except ImportError:  # Pillow not available, just check size
+    except ImportError:
+        # Pillow not available, just check size
         pass
+    except Exception as exc:
+        # Corrupted or unreadable image
+        raise LookError(f"Failed to decode image: {exc}", 2) from exc
 
     return base64.b64encode(data).decode("ascii"), mime
 
@@ -141,46 +195,6 @@ def _resolve_image_path(path_str: str, worktree: Path, artifact_dir: Path) -> Pa
     return path
 
 
-def _acquire_lock() -> tuple[bool, float]:
-    """Try to acquire the look lock. Returns (acquired, wait_time)."""
-    LOOK_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    start = time.time()
-    while time.time() - start < LOOK_MAX_WAIT_S:
-        try:
-            # Try to create the lock file exclusively
-            fd = os.open(LOOK_LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.write(fd, f"{os.getpid()}\n{time.time()}\n".encode())
-            os.close(fd)
-            return True, time.time() - start
-        except FileExistsError:
-            # Check if the lock is stale (holder process dead)
-            try:
-                content = LOOK_LOCK_PATH.read_text().strip().splitlines()
-                if len(content) >= 2:
-                    pid = int(content[0])
-                    # Check if process exists
-                    try:
-                        os.kill(pid, 0)
-                        # Process exists, wait
-                        pass
-                    except (OSError, ProcessLookupError):
-                        # Process dead, remove stale lock
-                        LOOK_LOCK_PATH.unlink(missing_ok=True)
-                        continue
-            except Exception:
-                # Corrupted lock, remove it
-                LOOK_LOCK_PATH.unlink(missing_ok=True)
-                continue
-            time.sleep(0.5)
-    return False, time.time() - start
-
-
-def _release_lock() -> None:
-    """Release the look lock."""
-    with contextlib.suppress(Exception):
-        LOOK_LOCK_PATH.unlink(missing_ok=True)
-
-
 def _query_vision_model(
     images: list[tuple[str, str]],
     question: str,
@@ -193,7 +207,7 @@ def _query_vision_model(
         raise LookError("urllib not available", 3)
 
     # Build the OpenAI-compatible chat completion request
-    content = [{"type": "text", "text": question}]
+    content: list[dict[str, object]] = [{"type": "text", "text": question}]
     for b64_data, mime in images:
         content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64_data}"}})
 
@@ -250,6 +264,31 @@ def _log_call(status: str, duration: float, image_count: int, worktree: str) -> 
         image_count,
         worktree,
     )
+
+
+# Regex for UI job detection: only frontend_ui kind, "screenshot", "layout", and *.tsx mentions
+_UI_WORD_RE = re.compile(r"\b(?:screenshot|layout|\.tsx)\b", re.IGNORECASE)
+
+
+def add_ui_job_instructions(kind: str, brief_text: str | None = None) -> str | None:
+    """Return the two instruction lines to add to UI job briefs, or None if not a UI job.
+
+    Only for UI jobs (kind frontend_ui, or the brief mentions screenshot, layout or *.tsx).
+    """
+    is_ui = kind == "frontend_ui"
+    if not is_ui and brief_text:
+        lowered = brief_text.lower()
+        is_ui = _UI_WORD_RE.search(lowered) is not None
+
+    if not is_ui:
+        return None
+
+    lines = [
+        "",
+        "## Vision helper",
+        'You can ask the local vision model about a screenshot: `curator-look IMAGE.png "your question"` (or two images to compare). The answer is a hint to verify with DOM measurements, not proof. A headless Chromium is available through PLAYWRIGHT_BROWSERS_PATH.',
+    ]
+    return "\n".join(lines)
 
 
 def run_look(
@@ -329,30 +368,6 @@ def run_look(
         raise LookError(f"Unexpected error: {exc}", 3) from exc
     finally:
         _release_lock()
-
-
-_UI_WORD_RE = re.compile(r"\b(?:screenshot|layout|ui|frontend)\b")
-
-
-def add_ui_job_instructions(kind: str, brief_text: str | None = None) -> str | None:
-    """Return the two instruction lines to add to UI job briefs, or None if not a UI job.
-
-    Only for UI jobs (kind frontend_ui, or the brief mentions screenshot, layout or UI).
-    """
-    is_ui = kind == "frontend_ui"
-    if not is_ui and brief_text:
-        lowered = brief_text.lower()
-        is_ui = _UI_WORD_RE.search(lowered) is not None
-
-    if not is_ui:
-        return None
-
-    lines = [
-        "",
-        "## Vision helper",
-        'You can ask the local vision model about a screenshot: `python -m curator look IMAGE.png "your question"` (or two images to compare). The answer is a hint to verify with DOM measurements, not proof. A headless Chromium is available through PLAYWRIGHT_BROWSERS_PATH.',
-    ]
-    return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -87,6 +87,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends openssh-client 
     && rm -rf /var/lib/apt/lists/*
 COPY curator ./curator
 COPY online_providers.py .
+COPY curator/look_wrapper.sh /usr/local/bin/curator-look
+RUN chmod +x /usr/local/bin/curator-look
 # OpenCode writes to its config, data, state and cache directories. Create
 # them here, owned by the runtime user: otherwise the auth.json bind mount
 # makes Docker create ~/.local/share/opencode as root and every opencode call
