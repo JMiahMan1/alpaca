@@ -22,6 +22,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -269,6 +270,8 @@ class ProbeRunner:
         self.executor = executor
         self.clock = clock
         self.probe_cwd = probe_cwd
+        # At most DIRECT_PROBE_MAX_CONCURRENT direct probes run at once.
+        self._direct_probe_semaphore = threading.Semaphore(DIRECT_PROBE_MAX_CONCURRENT)
 
     # ------------------------------------------------------------- execution
     def execute(self, native_id: str, prompt: str, timeout: float) -> CommandResult:
@@ -353,18 +356,26 @@ class ProbeRunner:
         """Probe a route directly via the provider's OpenAI-compatible endpoint.
 
         Local failures (connection errors, timeouts) return "probe_failed" state
-        which does NOT demote or cool the route.
+        which does NOT demote or cool the route. At most DIRECT_PROBE_MAX_CONCURRENT
+        direct probes run at once; callers that cannot get a slot within the
+        window get a probe_failed outcome instead of stacking up.
         """
         native_id = _native_id(route)
         route_id = _route_row_id(route)
         provider = str(route.get("provider_id") or "").lower()
+
+        # A free-tier route that answered billing-required is marked paid_only
+        # and is never retried more than once a day.
+        cached = self._free_tier_paid_only_cached(route)
+        if cached is not None:
+            self.record_direct(route_id, tier, cached, provider=provider)
+            return cached
 
         endpoint = self._get_provider_endpoint_and_key(provider)
         if endpoint is None:
             return ProbeOutcome("probe_failed", "no_endpoint", "provider endpoint not configured")
 
         base_url, api_key = endpoint
-        # Build chat completions request
         url = f"{base_url}/chat/completions"
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -380,39 +391,66 @@ class ProbeRunner:
 
         started = self.clock()
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        if not self._direct_probe_semaphore.acquire(timeout=DIRECT_PROBE_TIMEOUT_S):
+            outcome = ProbeOutcome("probe_failed", "concurrency_limited", "direct probe concurrency limit reached", latency_ms=int((self.clock() - started) * 1000))
+            self.record_direct(route_id, tier, outcome, provider=provider)
+            return outcome
         try:
-            with urllib.request.urlopen(req, timeout=DIRECT_PROBE_TIMEOUT_S) as resp:
-                resp_body = resp.read().decode("utf-8", "replace")
-                resp_headers = dict(resp.headers)
+            try:
+                with urllib.request.urlopen(req, timeout=DIRECT_PROBE_TIMEOUT_S) as resp:
+                    resp_body = resp.read().decode("utf-8", "replace")
+                    resp_headers = dict(resp.headers)
+                    latency = int((self.clock() - started) * 1000)
+                    outcome = classify_http_probe(resp.status, resp_body, resp_headers, tier=tier, provider=provider)
+                    outcome.latency_ms = latency
+                    self.record_direct(route_id, tier, outcome, provider=provider)
+                    return outcome
+            except urllib.error.HTTPError as exc:
+                resp_body = exc.read().decode("utf-8", "replace") if exc.fp is not None else ""
+                resp_headers = dict(exc.headers or {})
                 latency = int((self.clock() - started) * 1000)
-                outcome = classify_http_probe(resp.status, resp_body, resp_headers, tier=tier, provider=provider)
+                outcome = classify_http_probe(exc.code, resp_body, resp_headers, tier=tier, provider=provider)
                 outcome.latency_ms = latency
-                # If successful and we learned max_request_tokens, record it
-                if outcome.state == "ok" and "max_request_tokens" in outcome.sanitized_error:
-                    pass  # max_request_tokens is in extra, not sanitized_error
                 self.record_direct(route_id, tier, outcome, provider=provider)
                 return outcome
-        except urllib.error.HTTPError as exc:
-            resp_body = exc.read().decode("utf-8", "replace") if exc.fp is not None else ""
-            resp_headers = dict(exc.headers or {})
-            latency = int((self.clock() - started) * 1000)
-            outcome = classify_http_probe(exc.code, resp_body, resp_headers, tier=tier, provider=provider)
-            outcome.latency_ms = latency
-            self.record_direct(route_id, tier, outcome, provider=provider)
-            return outcome
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
-            # Local failure: connection reset, timeout, DNS error, etc.
-            # This is "probe_failed" - does NOT demote or cool the route
-            latency = int((self.clock() - started) * 1000)
-            outcome = ProbeOutcome("probe_failed", "transport_error", sanitize_error(str(exc)), latency_ms=latency)
-            self.record_direct(route_id, tier, outcome, provider=provider)
-            return outcome
-        except Exception as exc:
-            # Any other unexpected error is also probe_failed
-            latency = int((self.clock() - started) * 1000)
-            outcome = ProbeOutcome("probe_failed", "error", sanitize_error(str(exc)), latency_ms=latency)
-            self.record_direct(route_id, tier, outcome, provider=provider)
-            return outcome
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+                # Local failure: connection reset, timeout, DNS error, etc.
+                # This is "probe_failed" - does NOT demote or cool the route
+                latency = int((self.clock() - started) * 1000)
+                outcome = ProbeOutcome("probe_failed", "transport_error", sanitize_error(str(exc)), latency_ms=latency)
+                self.record_direct(route_id, tier, outcome, provider=provider)
+                return outcome
+            except Exception as exc:
+                # Any other unexpected error is also probe_failed
+                latency = int((self.clock() - started) * 1000)
+                outcome = ProbeOutcome("probe_failed", "error", sanitize_error(str(exc)), latency_ms=latency)
+                self.record_direct(route_id, tier, outcome, provider=provider)
+                return outcome
+        finally:
+            self._direct_probe_semaphore.release()
+
+    def _free_tier_paid_only_cached(self, route: dict[str, Any] | Any) -> ProbeOutcome | None:
+        """A free-tier route marked paid_only today is not retried.
+
+        Returns a cached paid_only outcome when the mark is within 24h of now,
+        else None so the route is probed again. The mark is set by
+        record_direct when a free-tier route answers billing-required.
+        """
+        if not isinstance(route, dict):
+            return None
+        if not route.get("free_tier"):
+            return None
+        paid_only_at = route.get("free_tier_paid_only_at")
+        if not paid_only_at:
+            return None
+        try:
+            from datetime import datetime
+            marked = datetime.fromisoformat(str(paid_only_at).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+        if self.clock() - marked >= 86400:
+            return None
+        return ProbeOutcome("paid_only", "billing_required", "free-tier route already marked paid_only today")
 
     def probe_direct_text(self, route: dict[str, Any] | Any) -> ProbeOutcome:
         """Direct text probe to provider endpoint."""
@@ -476,6 +514,27 @@ class ProbeRunner:
                 route_id,
             ),
         )
+        # A free-tier route that answered billing-required is marked paid_only:
+        # it is never retried more than once a day. An existing mark older than
+        # 24h is refreshed; a fresh mark stays put so a check that re-marks it
+        # does not push the deadline forward forever.
+        if outcome.state == "paid_only":
+            row = self.store.fetchone("SELECT free_tier, free_tier_paid_only_at FROM routes WHERE id=?", (route_id,))
+            if row is not None and row.get("free_tier"):
+                existing = row.get("free_tier_paid_only_at")
+                already_fresh = False
+                if existing:
+                    try:
+                        from datetime import datetime
+                        marked = datetime.fromisoformat(str(existing).replace("Z", "+00:00")).timestamp()
+                        already_fresh = self.clock() - marked < 86400
+                    except ValueError:
+                        already_fresh = False
+                if not already_fresh:
+                    self.store.execute(
+                        "UPDATE routes SET free_tier_paid_only_at=? WHERE id=?",
+                        (epoch_to_iso(self.clock()), route_id),
+                    )
         return probe_id
 
     # ------------------------------------------------------------- recording

@@ -561,6 +561,17 @@ def _migration_014(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_016(conn: sqlite3.Connection) -> None:
+    # Free-tier billing-required mark: a free-tier route that answered
+    # billing-required is marked paid_only until the next day, and is never
+    # retried more than once per day.
+    conn.executescript(
+        """
+        ALTER TABLE routes ADD COLUMN free_tier_paid_only_at TEXT;
+        """
+    )
+
+
 def _migration_015(conn: sqlite3.Connection) -> None:
     # Free tier accounts and direct probe fields: free_tier flag for routes from
     # no-billing accounts, max_request_tokens for suitability, and probe tracking
@@ -594,6 +605,7 @@ _MIGRATIONS: Sequence = (
     _migration_013,
     _migration_014,
     _migration_015,
+    _migration_016,
 )
 
 # The harnesses a reminder or subscription may target. Mirrors
