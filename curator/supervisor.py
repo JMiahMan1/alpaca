@@ -123,6 +123,29 @@ REQUEUE_BACKOFF_MAX_S = 900.0
 REQUEUE_IDLE_MIN_S = 15.0
 REQUEUE_IDLE_MAX_S = 120.0
 
+#: Cooldown threshold for LOCAL_LAST: a route cooling down for more than this
+#: many seconds is considered EXHAUSTED (quota/outage), not BUSY (temporary).
+#: A route cooling down for this or less is BUSY and blocks local models.
+#: Controlled by CURATOR_LOCAL_LAST_COOLDOWN_THRESHOLD_S (default 30 minutes).
+_DEFAULT_LOCAL_LAST_COOLDOWN_THRESHOLD_S = 30 * 60
+
+
+def local_last_cooldown_threshold_s() -> int:
+    """Cooldown threshold for LOCAL_LAST in seconds.
+
+    A route with a cooldown longer than this is EXHAUSTED (quota/outage).
+    A route with a cooldown shorter than or equal to this is BUSY (temporary).
+    Controlled by CURATOR_LOCAL_LAST_COOLDOWN_THRESHOLD_S (default 30 minutes).
+    """
+    raw = os.environ.get("CURATOR_LOCAL_LAST_COOLDOWN_THRESHOLD_S", "").strip()
+    if not raw:
+        return _DEFAULT_LOCAL_LAST_COOLDOWN_THRESHOLD_S
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_LOCAL_LAST_COOLDOWN_THRESHOLD_S
+    return max(0, value)
+
 
 def watchdog_config_from_env() -> dict[str, int]:
     """Thresholds for the stuck-job watchdog. Sensible defaults, no hardcoded IDs."""
@@ -1599,32 +1622,42 @@ class Supervisor:
         # account group and defers the throttled group behind a cooldown.
         throttled_groups: set[str] = set()
         carry_fixup: list[str] | None = None
-        # Capacity tracking: a job whose every eligible route was skipped for
-        # capacity never got an attempt in. Capacity is temporary, so that job
-        # returns to the waiting pool instead of ending in a terminal failure.
-        capacity_skips = 0
-        cooldown_skips = 0
+        # Capacity/exhaustion tracking for LOCAL_LAST:
+        # - EXHAUSTED: quota_exhausted, unavailable, paid_only, too_large, safety_blocked, cooldown > threshold
+        # - BUSY: capacity_limited, rate_limited, cooldown <= threshold
+        # A local model runs only when ALL remote routes are EXHAUSTED.
+        # If ANY remote route is BUSY, wait (requeue).
+        exhausted_skips = 0
+        busy_skips = 0
+        exhausted_fallthroughs = 0
+        busy_fallthroughs = 0
         soonest_cooldown_s = float("inf")
         attempted_routes = 0
+        cooldown_threshold_s = local_last_cooldown_threshold_s()
         # Post-commit verification failures per commit. A model that commits but
         # cannot clear verification must not rotate forever across the fleet.
         verification_failures: dict[str, int] = {}
         while remaining:
             entry = remaining.pop(0)
+            is_local_route = str(entry.route.get("privacy_class") or "") == "local"
             # Persisted and in-memory cooldowns are honored across jobs and
             # attempts: a route that failed recently is skipped, not retried.
             # The persisted check is what lets a later job remember an earlier
             # job's failure (route_health), like Router.run_job does.
             now = self.clock()
             if entry.is_cooling(now):
+                cooldown_remaining = entry.cooldown_until - now
                 self.emit(
                     job_id,
                     "ROUTE_SKIPPED_COOLDOWN",
                     {"route_id": entry.route_id, "native_id": entry.native_id,
-                     "cooldown_remaining_s": round(entry.cooldown_until - now, 1)},
+                     "cooldown_remaining_s": round(cooldown_remaining, 1)},
                 )
-                cooldown_skips += 1
-                soonest_cooldown_s = min(soonest_cooldown_s, entry.cooldown_until - now)
+                if cooldown_remaining > cooldown_threshold_s:
+                    exhausted_skips += 1
+                else:
+                    busy_skips += 1
+                soonest_cooldown_s = min(soonest_cooldown_s, cooldown_remaining)
                 continue
             if is_route_cooling(self.store, entry.route_id, now):
                 health = self.store.fetchone(
@@ -1642,7 +1675,10 @@ class Supervisor:
                     {"route_id": entry.route_id, "native_id": entry.native_id,
                      "cooldown_remaining_s": round(cooldown_remaining, 1)},
                 )
-                cooldown_skips += 1
+                if cooldown_remaining > cooldown_threshold_s:
+                    exhausted_skips += 1
+                else:
+                    busy_skips += 1
                 soonest_cooldown_s = min(soonest_cooldown_s, cooldown_remaining)
                 continue
             # Check if this entry's route, quota group, or provider is throttled
@@ -1658,54 +1694,80 @@ class Supervisor:
                 )
                 self.sleep(THROTTLE_COOLDOWN_S)
             if not self.router.acquire(entry, self.leases, job_id):
-                capacity_skips += 1
+                # Capacity limit is BUSY (temporary)
+                busy_skips += 1
                 self.emit(
                     job_id,
                     "ROUTE_SKIPPED_CAPACITY",
                     {"native_id": entry.native_id, "group": entry.concurrency_group},
                 )
                 continue
-            # LOCAL_LAST: if this is a local route and we've skipped remote routes
-            # due to capacity or cooldown, requeue instead of running on local.
-            # Local GPU models are only used when all remote routes are truly
-            # exhausted (quota, outage), not merely at capacity or cooling down.
-            is_local_route = str(entry.route.get("privacy_class") or "") == "local"
-            if is_local_route and (capacity_skips > 0 or cooldown_skips > 0):
-                # Check if there are any remaining non-local routes that haven't been tried
-                remote_remaining = any(
-                    str(e.route.get("privacy_class") or "") != "local" for e in remaining
-                )
-                if not remote_remaining:
-                    # All remote routes were skipped for capacity/cooldown; wait for them.
-                    self.emit(
-                        job_id,
-                        "LOCAL_LAST_REQUEUE",
-                        {"job_id": job_id, "native_id": entry.native_id,
-                         "capacity_skips": capacity_skips, "cooldown_skips": cooldown_skips},
+            # LOCAL_LAST: if this is a local route, check if ALL remote routes are EXHAUSTED.
+            # If ANY remote route is BUSY, wait (requeue).
+            # Exception: quick vision questions to local vision model run normally.
+            if is_local_route:
+                needs_vision = bool(job.get("needs_vision"))
+                has_vision = bool(entry.route.get("vision"))
+                vision_exception = needs_vision and has_vision
+                if not vision_exception:
+                    # Count remote routes in remaining (not yet tried)
+                    remote_remaining = sum(
+                        1 for e in remaining if str(e.route.get("privacy_class") or "") != "local"
                     )
-                    self.router.release(entry)
-                    self._set_state(job_id, "queued")
-                    reason = (
-                        f"local model {entry.native_id} deferred: {capacity_skips} remote route(s) at capacity,"
-                        f" {cooldown_skips} cooling down; requeued to wait for remote capacity"
-                    )
-                    retry_after_s = min(
-                        REQUEUE_BACKOFF_MAX_S, REQUEUE_BACKOFF_S * 2 ** min(10, self._requeues_after_attempts(job_id))
-                    )
-                    self.emit(
-                        job_id,
-                        "CAPACITY_REQUEUE",
-                        {"job_id": job_id, "reason": reason, "capacity_skips": capacity_skips,
-                         "cooldown_skips": cooldown_skips, "attempts": attempts, "retry_after_s": retry_after_s},
-                    )
-                    return {
-                        "status": "requeued",
-                        "reason": reason,
-                        "attempts": attempts,
-                        "fallthroughs": fallthroughs,
-                        "capacity_skips": capacity_skips,
-                        "retry_after_s": retry_after_s,
-                    }
+                    # Count remote routes in fallthroughs (already tried)
+                    def _is_remote_fallthrough(f: dict[str, Any]) -> bool:
+                        native_id = str(f.get("native_id") or "")
+                        if not native_id:
+                            return False
+                        row = self.store.fetchone("SELECT privacy_class FROM routes WHERE native_id=?", (native_id,))
+                        if row is None:
+                            return False
+                        return str(row.get("privacy_class") or "") != "local"
+                    remote_fallthroughs = sum(1 for f in fallthroughs if _is_remote_fallthrough(f))
+                    total_remote = remote_remaining + remote_fallthroughs
+                    total_exhausted = exhausted_skips + exhausted_fallthroughs
+                    total_busy = busy_skips + busy_fallthroughs
+                    if total_remote > 0 and total_busy > 0:
+                        # At least one remote route is BUSY; wait for it.
+                        self.emit(
+                            job_id,
+                            "LOCAL_LAST_REQUEUE",
+                            {"job_id": job_id, "native_id": entry.native_id,
+                             "exhausted_skips": exhausted_skips, "busy_skips": busy_skips,
+                             "exhausted_fallthroughs": exhausted_fallthroughs,
+                             "busy_fallthroughs": busy_fallthroughs},
+                        )
+                        self.router.release(entry)
+                        self._set_state(job_id, "queued")
+                        reason = (
+                            f"local model {entry.native_id} deferred: {total_busy} remote route(s) busy,"
+                            f" {total_exhausted} exhausted; requeued to wait for remote capacity"
+                        )
+                        retry_after_s = min(
+                            REQUEUE_BACKOFF_MAX_S, REQUEUE_BACKOFF_S * 2 ** min(10, self._requeues_after_attempts(job_id))
+                        )
+                        # If we know the soonest cooldown, use it as a hint
+                        if soonest_cooldown_s != float("inf") and soonest_cooldown_s < retry_after_s:
+                            retry_after_s = min(retry_after_s, max(REQUEUE_IDLE_MIN_S, soonest_cooldown_s))
+                        self.emit(
+                            job_id,
+                            "CAPACITY_REQUEUE",
+                            {"job_id": job_id, "reason": reason,
+                             "exhausted_skips": exhausted_skips, "busy_skips": busy_skips,
+                             "exhausted_fallthroughs": exhausted_fallthroughs,
+                             "busy_fallthroughs": busy_fallthroughs,
+                             "attempts": attempts, "retry_after_s": retry_after_s},
+                        )
+                        return {
+                            "status": "requeued",
+                            "reason": reason,
+                            "attempts": attempts,
+                            "fallthroughs": fallthroughs,
+                            "retry_after_s": retry_after_s,
+                        }
+                    if total_remote > 0 and total_exhausted == total_remote:
+                        # All remote routes are EXHAUSTED; run local now.
+                        pass  # Continue to run local
             attempted_routes += 1
             try:
                 while True:
@@ -1897,29 +1959,40 @@ class Supervisor:
                                 "skipped": [item.native_id for item in skipped],
                             },
                         )
+                    # Track fallthrough classification for LOCAL_LAST
+                    is_remote_route = str(entry.route.get("privacy_class") or "") != "local"
+                    if is_remote_route:
+                        exhausted_classes = {"quota_exhausted", "unavailable", "paid_only", "too_large", "safety_blocked"}
+                        busy_classes = {"capacity_limited", "rate_limited"}
+                        if classification in exhausted_classes:
+                            exhausted_fallthroughs += 1
+                        elif classification in busy_classes:
+                            busy_fallthroughs += 1
+                        # Other classifications (transport_error, verification_failed, etc.)
+                        # don't count as exhausted or busy for LOCAL_LAST purposes
                     break
             finally:
                 self.router.release(entry)
-        if capacity_skips > 0 or cooldown_skips > 0:
-            # Some eligible routes were only busy or cooling down: they never
-            # said no to this job, even when others it did try failed. (Dec
-            # 2026: one spent quota plus eleven busy routes ended a job as
-            # "every eligible route recorded a terminal outcome".) That is
+        # Check if any remote route was BUSY (temporary) - if so, requeue to wait
+        if busy_skips > 0 or busy_fallthroughs > 0:
+            # Some eligible routes were only busy or cooling down (short): they never
+            # said no to this job, even when others it did try failed. That is
             # temporary, so this is NOT a terminal failure: the job returns to the waiting pool ('queued') and the
             # dispatcher re-evaluates it when a lease is released or capacity
             # changes. No leases or pending entries leak: the router released
             # nothing it held, and the worker's finally clears the pending set.
             self._set_state(job_id, "queued")
-            if attempted_routes == 0 and cooldown_skips == 0:
+            if attempted_routes == 0 and busy_skips == 0:
                 # The dispatcher's capacity gate holds the job; no extra wait.
                 reason = "every eligible route was at capacity; requeued without an attempt"
                 retry_after_s = 0.0
             else:
-                # A cooling route has a free slot, so the gate alone would run
+                # A busy route has a free slot, so the gate alone would run
                 # the job again at once. Back off instead of spinning.
+                total_skips = exhausted_skips + busy_skips
                 reason = (
-                    f"no route finished: {attempted_routes} tried, {capacity_skips} at capacity,"
-                    f" {cooldown_skips} cooling down; requeued"
+                    f"no route finished: {attempted_routes} tried, {exhausted_skips} exhausted,"
+                    f" {busy_skips} busy; requeued"
                 )
                 if attempted_routes == 0:
                     # Nothing ran, so looking again is cheap: come back when the
@@ -1932,15 +2005,17 @@ class Supervisor:
             self.emit(
                 job_id,
                 "CAPACITY_REQUEUE",
-                {"job_id": job_id, "reason": reason, "capacity_skips": capacity_skips,
-                 "cooldown_skips": cooldown_skips, "attempts": attempts, "retry_after_s": retry_after_s},
+                {"job_id": job_id, "reason": reason,
+                 "exhausted_skips": exhausted_skips, "busy_skips": busy_skips,
+                 "exhausted_fallthroughs": exhausted_fallthroughs,
+                 "busy_fallthroughs": busy_fallthroughs,
+                 "attempts": attempts, "retry_after_s": retry_after_s},
             )
             return {
                 "status": "requeued",
                 "reason": reason,
                 "attempts": attempts,
                 "fallthroughs": fallthroughs,
-                "capacity_skips": capacity_skips,
                 "retry_after_s": retry_after_s,
             }
         self._set_state(job_id, "failed")
