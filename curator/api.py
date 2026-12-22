@@ -29,6 +29,7 @@ from .events import event_line
 from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
 from .policy import (
     NOT_A_CHAT_MODEL,
+    is_free_route,
     Constraints,
     FreeExhaustionCertificate,
     Selection,
@@ -780,7 +781,7 @@ class CuratorAPI:
         accounts: dict[str, list[tuple[float, int, dict[str, Any]]]] = {}
         for route in self.catalog.routes():
             native, provider = str(route.get("native_id") or ""), str(route.get("provider_id") or "")
-            if not route.get("free") or not route.get("enabled", 1) or NOT_A_CHAT_MODEL.search(native):
+            if not is_free_route(route) or not route.get("enabled", 1) or NOT_A_CHAT_MODEL.search(native):
                 continue
             if str(route.get("privacy_class") or "") == "local" or is_denied(
                 native, provider, "", str(route.get("quota_group") or "")
@@ -836,7 +837,7 @@ class CuratorAPI:
         for route in self.catalog.routes():
             native = str(route.get("native_id") or "")
             provider = str(route.get("provider_id") or "")
-            if free_only and not route.get("free"):
+            if free_only and not is_free_route(route):
                 continue
             if not include_local and (
                 str(route.get("privacy_class") or "") == "local"
@@ -869,6 +870,7 @@ class CuratorAPI:
         result["native_id"] = route.get("native_id")
         result["provider"] = route.get("provider_id")
         result["free"] = bool(route.get("free"))
+        result["free_tier"] = bool(route.get("free_tier"))
         return result
 
     # ------------------------------------------------------- provider health
@@ -918,8 +920,8 @@ class CuratorAPI:
                     "provider": provider,
                     "label": PROVIDER_LABELS.get(provider, provider),
                     "total_routes": len(routes),
-                    "free_routes": sum(1 for route in routes if route.get("free")),
-                    "paid_routes": sum(1 for route in routes if not route.get("free")),
+                    "free_routes": sum(1 for route in routes if is_free_route(route)),
+                    "paid_routes": sum(1 for route in routes if not is_free_route(route)),
                     "states": states,
                     "earliest_reset_at": epoch_to_iso(min(resets)) if resets else None,
                     "status": status,
@@ -994,7 +996,7 @@ class CuratorAPI:
             elif last_answer == "unknown":
                 status = "unknown"
 
-            free_routes = sum(1 for r in routes if r.get("free"))
+            free_routes = sum(1 for r in routes if is_free_route(r))
             free_tier_routes = sum(1 for r in routes if r.get("free_tier"))
 
             summary.append({
@@ -2792,7 +2794,7 @@ class CuratorAPI:
         states = probe_states if probe_states is not None else self._probe_states(rows)
         if scores is None:
             scores = bootstrap_scores(self.store, rows)
-        free_rows = [row for row in rows if row.get("free")]
+        free_rows = [row for row in rows if is_free_route(row)]
         return select(
             self.store,
             constraints,
@@ -2838,7 +2840,7 @@ class CuratorAPI:
         from .policy import bootstrap_scores
 
         scores = bootstrap_scores(self.store, routes)
-        free_rows = [row for row in routes if row.get("free")]
+        free_rows = [row for row in routes if is_free_route(row)]
         selection = select(
             self.store,
             constraints,
@@ -2907,7 +2909,7 @@ class CuratorAPI:
         from .policy import bootstrap_scores
 
         scores = bootstrap_scores(self.store, routes)
-        free_rows = [row for row in routes if row.get("free")]
+        free_rows = [row for row in routes if is_free_route(row)]
         selection = select(
             self.store,
             constraints,

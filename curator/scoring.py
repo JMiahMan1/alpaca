@@ -255,6 +255,16 @@ def _parse_date(value: str) -> datetime | None:
     return None
 
 
+def is_free_route(route: dict[str, Any]) -> bool:
+    """True when the route is free or a free-tier route.
+
+    A free-tier route belongs to an account listed in CURATOR_FREE_TIER_ACCOUNTS
+    and is eligible as free although the catalog shows a list price. The flag
+    survives catalog refresh and is kept distinct from ``free`` in the API.
+    """
+    return bool(route.get("free")) or bool(route.get("free_tier"))
+
+
 def _family_of(native_id: str) -> str:
     family = native_id.split(":")[0]
     for prefix in ("opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/", "cohere/", "cline-pass/", "cloudflare-workers-ai/", "local/"):
@@ -449,7 +459,7 @@ class Candidate:
             "expected_latency_s": round(self.expected_latency_s, 1),
             "utility": round(self.utility, 3),
             "tier": self.tier,
-            "free": bool(self.route.get("free")),
+            "free": is_free_route(self.route),
             "reasons": list(self.reasons),
         }
 
@@ -558,7 +568,7 @@ def rank_candidates(
         utility = utility_for(kind, route, score_value, confidence, small_fix=small_fix, rank=rank)
         record = track.get(track_key(str(route.get("native_id") or "")))
         utility += track_points(record, reference)
-        free = bool(route.get("free"))
+        free = is_free_route(route)
         if not free and not paid_allowed:
             continue
         reasons = [
