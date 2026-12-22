@@ -114,14 +114,6 @@ from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_cavea
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route
 from .scheduler import DISPATCH_RESCAN_S, JobDispatcher
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
-from .task_files import (
-    ITEM_STATUSES,
-    register_task_file,
-    set_task_file_item,
-    summarize_task_file,
-    tick_all_task_files,
-    tick_task_file,
-)
 from .store import (
     MAX_REMINDER_METADATA_BYTES,
     MAX_REMINDER_TEXT_CHARS,
@@ -136,6 +128,14 @@ from .store import (
     utc_now_iso,
 )
 from .supervisor import TERMINAL_STATES
+from .task_files import (
+    ITEM_STATUSES,
+    register_task_file,
+    set_task_file_item,
+    summarize_task_file,
+    tick_all_task_files,
+    tick_task_file,
+)
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11436
@@ -2163,7 +2163,7 @@ def create_app(
             updates.append("updated_at=?")
             params.append(utc_now_iso())
             params.append(task_file_id)
-            curator.store.execute(f"UPDATE task_files SET {",".join(updates)} WHERE id=?", tuple(params))
+            curator.store.execute(f"UPDATE task_files SET {','.join(updates)} WHERE id=?", tuple(params))
         fresh = curator.store.fetchone("SELECT * FROM task_files WHERE id=?", (task_file_id,))
         return {"task_file": summarize_task_file(curator.store, dict(fresh))}
 
@@ -2207,9 +2207,33 @@ def create_app(
     return app
 
 
+def _log_memory_and_exit(signum: int | None = None, frame: Any | None = None) -> None:
+    """Log memory usage and exit code on shutdown."""
+    import resource
+    import sys
+    try:
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        # maxrss is in KB on Linux
+        max_rss_kb = usage.ru_maxrss
+        log.info("curator server shutdown: max_rss=%d KB (%.1f MB), signum=%s",
+                 max_rss_kb, max_rss_kb / 1024.0, signum)
+    except Exception:
+        log.exception("failed to log memory usage on shutdown")
+    if signum is not None:
+        sys.exit(128 + signum)
+
+
 def serve(host: str | None = None, port: int | None = None, store: Store | None = None) -> None:
     """Run the service with uvicorn (single process: SQLite is the state)."""
+    import contextlib
+    import signal
+
     import uvicorn
+
+    # Log memory usage on shutdown signals
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGQUIT):
+        with contextlib.suppress(ValueError, OSError):
+            signal.signal(sig, _log_memory_and_exit)
 
     app = create_app(store=store)
     uvicorn.run(
@@ -2218,3 +2242,5 @@ def serve(host: str | None = None, port: int | None = None, store: Store | None 
         port=int(port or os.environ.get("CURATOR_PORT", DEFAULT_PORT)),
         log_level="info",
     )
+    # Normal exit
+    _log_memory_and_exit()

@@ -738,6 +738,11 @@ def select(
             constraints=constraints,
         )
 
+    # LOCAL_LAST: local GPU models are only used when all remote free routes
+    # are truly exhausted (quota, outage), not just at capacity or cooling down.
+    # Controlled by CURATOR_LOCAL_LAST=1 (default). Quick vision questions are the exception.
+    import os
+    local_last = os.environ.get("CURATOR_LOCAL_LAST", "1").strip().lower() not in {"0", "false", "no"}
     ranked = rank_candidates(
         eligible,
         scores,
@@ -747,6 +752,8 @@ def select(
         probe_latencies=probe_latencies,
         paid_allowed=not constraints.free_only,
         track=job_track_record(store, now_epoch=now_epoch),
+        local_last=local_last,
+        needs_vision=constraints.needs_vision,
     )
     ranked, caveat_notes = demote_caveated_vision(ranked, constraints)
     free_ranked = [candidate for candidate in ranked if candidate.tier == "free"]

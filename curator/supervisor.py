@@ -18,7 +18,7 @@ import re
 import sqlite3
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -1665,6 +1665,47 @@ class Supervisor:
                     {"native_id": entry.native_id, "group": entry.concurrency_group},
                 )
                 continue
+            # LOCAL_LAST: if this is a local route and we've skipped remote routes
+            # due to capacity or cooldown, requeue instead of running on local.
+            # Local GPU models are only used when all remote routes are truly
+            # exhausted (quota, outage), not merely at capacity or cooling down.
+            is_local_route = str(entry.route.get("privacy_class") or "") == "local"
+            if is_local_route and (capacity_skips > 0 or cooldown_skips > 0):
+                # Check if there are any remaining non-local routes that haven't been tried
+                remote_remaining = any(
+                    str(e.route.get("privacy_class") or "") != "local" for e in remaining
+                )
+                if not remote_remaining:
+                    # All remote routes were skipped for capacity/cooldown; wait for them.
+                    self.emit(
+                        job_id,
+                        "LOCAL_LAST_REQUEUE",
+                        {"job_id": job_id, "native_id": entry.native_id,
+                         "capacity_skips": capacity_skips, "cooldown_skips": cooldown_skips},
+                    )
+                    self.router.release(entry)
+                    self._set_state(job_id, "queued")
+                    reason = (
+                        f"local model {entry.native_id} deferred: {capacity_skips} remote route(s) at capacity,"
+                        f" {cooldown_skips} cooling down; requeued to wait for remote capacity"
+                    )
+                    retry_after_s = min(
+                        REQUEUE_BACKOFF_MAX_S, REQUEUE_BACKOFF_S * 2 ** min(10, self._requeues_after_attempts(job_id))
+                    )
+                    self.emit(
+                        job_id,
+                        "CAPACITY_REQUEUE",
+                        {"job_id": job_id, "reason": reason, "capacity_skips": capacity_skips,
+                         "cooldown_skips": cooldown_skips, "attempts": attempts, "retry_after_s": retry_after_s},
+                    )
+                    return {
+                        "status": "requeued",
+                        "reason": reason,
+                        "attempts": attempts,
+                        "fallthroughs": fallthroughs,
+                        "capacity_skips": capacity_skips,
+                        "retry_after_s": retry_after_s,
+                    }
             attempted_routes += 1
             try:
                 while True:
@@ -1704,12 +1745,19 @@ class Supervisor:
                             "fallthroughs": fallthroughs,
                         }
                     if directive is Directive.RETRY_SAME:
-                        entry.transport_retries += 1
+                        # If this job was resumed after a restart and this is the first
+                        # transport error, forgive it (don't count towards retry limit).
+                        # The OpenCode server may still be starting up.
+                        job_resumed = self._was_resumed_after_restart(job_id)
+                        first_transport_error = entry.transport_retries == 0
+                        if not (job_resumed and first_transport_error):
+                            entry.transport_retries += 1
                         self.emit(
                             job_id,
                             "TRANSPORT_RETRY",
                             {"native_id": entry.native_id, "retry": entry.transport_retries,
-                             "error_class": outcome.terminal.error_class},
+                             "error_class": outcome.terminal.error_class,
+                             "forgiven": job_resumed and first_transport_error},
                         )
                         self.router.quiesce(entry)
                         self.router.pause(entry.transport_retries)
@@ -2011,6 +2059,16 @@ class Supervisor:
         return [entry for entry in plan if entry.native_id not in silent] + late
 
     # -------------------------------------------------------------- attempts
+    def _was_resumed_after_restart(self, job_id: str) -> bool:
+        """Check if this job was resumed after a curator/server restart."""
+        row = self.store.fetchone(
+            "SELECT 1 FROM job_events WHERE job_id=? AND type='RESUMED' "
+            "AND json_extract(payload_json, '$.reason') = 'curator restarted'"
+            " ORDER BY created_at DESC LIMIT 1",
+            (job_id,),
+        )
+        return row is not None
+
     def _supervise_attempt(
         self,
         job: dict[str, Any],

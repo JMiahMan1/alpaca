@@ -226,6 +226,23 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
         proc.kill()
 
 
+def _job_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build environment for job subprocesses: disable daemons, lower priority."""
+    base = os.environ.copy()
+    if env:
+        base.update(env)
+    base.update({
+        # Disable Gradle daemon (idle daemon used 4 GB in production)
+        "GRADLE_OPTS": "-Dorg.gradle.daemon=false " + base.get("GRADLE_OPTS", ""),
+        # Disable Kotlin daemon
+        "KOTLIN_DAEMON_ENABLED": "false",
+        # Disable other common daemons
+        "NPM_CONFIG_CACHE": "/tmp/.npm-cache",
+        "YARN_ENABLE_PERSISTENT_CACHE": "false",
+    })
+    return base
+
+
 def subprocess_runner(
     argv: list[str],
     *,
@@ -244,7 +261,9 @@ def subprocess_runner(
     The child is spawned with ``start_new_session=True`` (POSIX), so on
     ``TimeoutExpired`` the entire process group is killed (SIGTERM then
     SIGKILL) instead of leaving orphaned children holding a llama-server slot.
+    Job subprocesses run at nice 10 (below API) with daemons disabled.
     """
+    job_env = _job_env(env)
     if to_file:
         with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as handle:
             proc = subprocess.Popen(
@@ -254,8 +273,9 @@ def subprocess_runner(
                 stdout=handle,
                 stderr=subprocess.PIPE,
                 text=True,
-                env=env,
+                env=job_env,
                 start_new_session=True,
+                preexec_fn=lambda: os.nice(10),
             )
             try:
                 _unused_stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
@@ -273,8 +293,9 @@ def subprocess_runner(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env=env,
+        env=job_env,
         start_new_session=True,
+        preexec_fn=lambda: os.nice(10),
     )
     try:
         stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
@@ -618,6 +639,17 @@ class OpenCodeClient:
             # Continue an existing session on this model (throttle rotation).
             argv += ["-s", session_id]
         argv.append(prompt)
+        # Environment for job children: disable daemons, set nice level.
+        job_env = os.environ.copy()
+        job_env.update({
+            # Disable Gradle daemon (idle daemon used 4 GB in production)
+            "GRADLE_OPTS": "-Dorg.gradle.daemon=false " + job_env.get("GRADLE_OPTS", ""),
+            # Disable Kotlin daemon
+            "KOTLIN_DAEMON_ENABLED": "false",
+            # Disable other common daemons
+            "NPM_CONFIG_CACHE": "/tmp/.npm-cache",
+            "YARN_ENABLE_PERSISTENT_CACHE": "false",
+        })
         with open(log_path, "ab") if log_path else contextlib.nullcontext(subprocess.DEVNULL) as handle:
             proc = subprocess.Popen(
                 argv,
@@ -627,6 +659,9 @@ class OpenCodeClient:
                 stderr=subprocess.STDOUT,
                 text=True,
                 start_new_session=True,
+                env=job_env,
+                # Run at lower priority than the API server (nice 10)
+                preexec_fn=lambda: os.nice(10),
             )
         return RunHandle(proc, log_path)
 

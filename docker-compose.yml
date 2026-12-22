@@ -561,6 +561,7 @@ services:
       dockerfile: Dockerfile.curator
     container_name: alpaca-curator
     restart: always
+    init: true
     # Each job runs OpenCode here plus the worker's own checks (type checks,
     # unit tests, a headless browser). At 512m the kernel killed OpenCode 46
     # times in one evening (2026-12-11) and every attempt failed at once with
