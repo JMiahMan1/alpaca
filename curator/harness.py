@@ -233,10 +233,7 @@ def _job_env(env: dict[str, str] | None = None) -> dict[str, str]:
     os.environ). Only the daemon settings are added on top. If ``env`` is None,
     os.environ is inherited as the base.
     """
-    if env is not None:
-        base = dict(env)
-    else:
-        base = os.environ.copy()
+    base = dict(env) if env is not None else os.environ.copy()
     # Disable Gradle daemon (idle daemon used 4 GB in production)
     # Also disable Kotlin daemon via GRADLE_OPTS since KOTLIN_DAEMON_ENABLED
     # is not a recognized setting.
