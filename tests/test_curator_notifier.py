@@ -27,7 +27,7 @@ from curator.notifier import (
     event_detail,
     subscription_message,
 )
-from curator.store import Store, epoch_to_iso
+from curator.store import Store, epoch_to_iso, iso_to_epoch
 from tests.curator_fakes import FakeHarness
 
 NOW = "2026-12-18T00:00:00.000000+00:00"
@@ -697,6 +697,56 @@ def test_session_unavailable_failure_is_recorded_as_a_session_error(store):
     assert stored["status"] == "pending"
     assert "not available" in stored["last_error"] and "session" in stored["last_error"]
     assert "cwd" not in stored["last_error"].lower()
+
+
+def test_reminder_parked_after_three_failures_to_dead_session(store):
+    """After 3 delivery attempts to a dead session, the reminder is parked permanently.
+
+    The notifier catches SessionUnavailableError and tracks attempts. On the 3rd
+    failure, it marks the reminder as failed with "session unavailable after 3 attempts"
+    instead of requeueing for another retry. This prevents infinite retries for
+    sessions that will never reappear.
+    """
+    class DeadSessionHarness:
+        """Always raises SessionUnavailableError for the target session."""
+        def send_synthetic_message(self, session_id, **kwargs):
+            from curator.harness import SessionUnavailableError
+            raise SessionUnavailableError(session_id)
+
+    notifier = make_notifier(store, {"opencode": DeadSessionHarness()}, max_attempts=10)
+    row, _ = store.create_reminder(
+        harness="opencode", session_id="dead_session", text="t", due_at=NOW, cwd="/w"
+    )
+
+    # First attempt: fails, requeued with backoff
+    counts1 = notifier.process_reminders_once(NOW_EPOCH)
+    assert counts1 == {"delivered": 0, "queued": 0, "failed": 1}
+    stored1 = store.get_reminder(row["id"])
+    assert stored1["status"] == "pending"
+    assert stored1["attempts"] == 1
+
+    # Second attempt: after backoff, fails again
+    next_attempt = iso_to_epoch(stored1["next_attempt_at"])
+    counts2 = notifier.process_reminders_once(next_attempt)
+    assert counts2 == {"delivered": 0, "queued": 0, "failed": 1}
+    stored2 = store.get_reminder(row["id"])
+    assert stored2["status"] == "pending"
+    assert stored2["attempts"] == 2
+
+    # Third attempt: after backoff, fails and is PARKED permanently
+    next_attempt2 = iso_to_epoch(stored2["next_attempt_at"])
+    counts3 = notifier.process_reminders_once(next_attempt2)
+    assert counts3 == {"delivered": 0, "queued": 0, "failed": 1}
+    stored3 = store.get_reminder(row["id"])
+    assert stored3["status"] == "failed"
+    assert stored3["attempts"] == 3
+    assert "session unavailable after 3 attempts" in stored3["last_error"]
+    assert stored3["next_attempt_at"] is None  # no more retries
+
+    # Fourth tick: should not attempt delivery again (already parked)
+    counts4 = notifier.process_reminders_once(next_attempt2 + 60)
+    assert counts4 == {"delivered": 0, "queued": 0, "failed": 0}
+    assert store.get_reminder(row["id"])["status"] == "failed"
 
 
 def test_thread_starts_and_stops_cleanly(store):

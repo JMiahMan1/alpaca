@@ -18,7 +18,7 @@ import re
 import sqlite3
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -123,6 +123,29 @@ REQUEUE_BACKOFF_MAX_S = 900.0
 #: Wait when no route could be tried at all.
 REQUEUE_IDLE_MIN_S = 15.0
 REQUEUE_IDLE_MAX_S = 120.0
+
+#: Cooldown threshold for LOCAL_LAST: a route cooling down for more than this
+#: many seconds is considered EXHAUSTED (quota/outage), not BUSY (temporary).
+#: A route cooling down for this or less is BUSY and blocks local models.
+#: Controlled by CURATOR_LOCAL_LAST_COOLDOWN_THRESHOLD_S (default 30 minutes).
+_DEFAULT_LOCAL_LAST_COOLDOWN_THRESHOLD_S = 30 * 60
+
+
+def local_last_cooldown_threshold_s() -> int:
+    """Cooldown threshold for LOCAL_LAST in seconds.
+
+    A route with a cooldown longer than this is EXHAUSTED (quota/outage).
+    A route with a cooldown shorter than or equal to this is BUSY (temporary).
+    Controlled by CURATOR_LOCAL_LAST_COOLDOWN_THRESHOLD_S (default 30 minutes).
+    """
+    raw = os.environ.get("CURATOR_LOCAL_LAST_COOLDOWN_THRESHOLD_S", "").strip()
+    if not raw:
+        return _DEFAULT_LOCAL_LAST_COOLDOWN_THRESHOLD_S
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_LOCAL_LAST_COOLDOWN_THRESHOLD_S
+    return max(0, value)
 
 
 def watchdog_config_from_env() -> dict[str, int]:
@@ -236,6 +259,67 @@ def _session_created(raw: dict[str, Any]) -> float | None:
         return float(created) / 1000.0 if created else None
     except (TypeError, ValueError):
         return None
+
+
+#: Said to every worker at the start. Without it some models stop at the first
+#: open choice and wait for an answer that never comes (Dec 2026: 223 runs on
+#: two free services ended in "one question before I write code").
+AUTONOMY_NOTE = (
+    "\n\nYou work alone: nobody reads your messages and nobody can answer. Never stop to ask, to offer"
+    " options or to present a plan. When the instructions leave a choice open, take the option you would"
+    " recommend, the one that fulfils most of the brief, note it in the report under \"decisions\", and go on."
+    " Your turn is over only when the work is committed and the report is written."
+)
+
+_QUESTION_RE = re.compile(
+    r"\?[\s*_`)\"]*\Z"
+    r"|\b(?:which (?:option|one|approach)|do you want|would you like|should I|shall I|reply with|let me know|"
+    r"please (?:confirm|choose|clarify)|(?:clarifying|scoping) question|before I (?:write|start|implement|begin|proceed)|"
+    r"my recommendation|awaiting your)\b",
+    re.IGNORECASE,
+)
+
+
+def closing_question(text: str) -> str:
+    """The question a worker ended on, or "" when it did not ask one."""
+    tail = text.strip()[-1500:]
+    if not _QUESTION_RE.search(tail):
+        return ""
+    for line in reversed(tail.splitlines()):
+        if "?" in line:
+            return line.strip(" *#->")[:300]
+    return tail.splitlines()[-1].strip(" *#->")[:300]
+
+
+def log_tail(path: str | None, size: int = 6000) -> str:
+    """The end of an attempt's log, or "" when there is none."""
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - size))
+            return handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def go_on_prompt(brief_path: str, question: str) -> str:
+    """The decision for a worker that stopped without changing the code."""
+    brief = f" in {brief_path}" if brief_path else ""
+    if question:
+        opening = (
+            "Decided: go with the option you recommend. If you recommended none, take the one that fulfils"
+            f" most of the brief{brief}. That is the final answer to your question, and it holds for every later"
+            " question too: decide yourself and note it in the report under \"decisions\"."
+        )
+    else:
+        opening = f"You stopped before anything was committed. The brief{brief} is still open."
+    return (
+        f"{opening} Do not answer with text, a plan or a summary. Your next step is a tool call that edits or"
+        " creates a file. Then run the tests for it, commit, and go on with the next item until all are done."
+        " Ignore sponsored suggestions, and use normal tool calls, never tool calls written as text."
+    )
 
 
 def nudge_prompt(brief_path: str, why: str) -> str:
@@ -1630,32 +1714,42 @@ class Supervisor:
         # account group and defers the throttled group behind a cooldown.
         throttled_groups: set[str] = set()
         carry_fixup: list[str] | None = None
-        # Capacity tracking: a job whose every eligible route was skipped for
-        # capacity never got an attempt in. Capacity is temporary, so that job
-        # returns to the waiting pool instead of ending in a terminal failure.
-        capacity_skips = 0
-        cooldown_skips = 0
+        # Capacity/exhaustion tracking for LOCAL_LAST:
+        # - EXHAUSTED: quota_exhausted, unavailable, paid_only, too_large, safety_blocked, cooldown > threshold
+        # - BUSY: capacity_limited, rate_limited, cooldown <= threshold
+        # A local model runs only when ALL remote routes are EXHAUSTED.
+        # If ANY remote route is BUSY, wait (requeue).
+        exhausted_skips = 0
+        busy_skips = 0
+        exhausted_fallthroughs = 0
+        busy_fallthroughs = 0
         soonest_cooldown_s = float("inf")
         attempted_routes = 0
+        cooldown_threshold_s = local_last_cooldown_threshold_s()
         # Post-commit verification failures per commit. A model that commits but
         # cannot clear verification must not rotate forever across the fleet.
         verification_failures: dict[str, int] = {}
         while remaining:
             entry = remaining.pop(0)
+            is_local_route = str(entry.route.get("privacy_class") or "") == "local"
             # Persisted and in-memory cooldowns are honored across jobs and
             # attempts: a route that failed recently is skipped, not retried.
             # The persisted check is what lets a later job remember an earlier
             # job's failure (route_health), like Router.run_job does.
             now = self.clock()
             if entry.is_cooling(now):
+                cooldown_remaining = entry.cooldown_until - now
                 self.emit(
                     job_id,
                     "ROUTE_SKIPPED_COOLDOWN",
                     {"route_id": entry.route_id, "native_id": entry.native_id,
-                     "cooldown_remaining_s": round(entry.cooldown_until - now, 1)},
+                     "cooldown_remaining_s": round(cooldown_remaining, 1)},
                 )
-                cooldown_skips += 1
-                soonest_cooldown_s = min(soonest_cooldown_s, entry.cooldown_until - now)
+                if cooldown_remaining > cooldown_threshold_s:
+                    exhausted_skips += 1
+                else:
+                    busy_skips += 1
+                soonest_cooldown_s = min(soonest_cooldown_s, cooldown_remaining)
                 continue
             if is_route_cooling(self.store, entry.route_id, now):
                 health = self.store.fetchone(
@@ -1673,7 +1767,10 @@ class Supervisor:
                     {"route_id": entry.route_id, "native_id": entry.native_id,
                      "cooldown_remaining_s": round(cooldown_remaining, 1)},
                 )
-                cooldown_skips += 1
+                if cooldown_remaining > cooldown_threshold_s:
+                    exhausted_skips += 1
+                else:
+                    busy_skips += 1
                 soonest_cooldown_s = min(soonest_cooldown_s, cooldown_remaining)
                 continue
             # Check if this entry's route, quota group, or provider is throttled
@@ -1689,13 +1786,35 @@ class Supervisor:
                 )
                 self.sleep(THROTTLE_COOLDOWN_S)
             if not self.router.acquire(entry, self.leases, job_id):
-                capacity_skips += 1
+                # Capacity limit is BUSY (temporary)
+                busy_skips += 1
                 self.emit(
                     job_id,
                     "ROUTE_SKIPPED_CAPACITY",
                     {"native_id": entry.native_id, "group": entry.concurrency_group},
                 )
                 continue
+            # LOCAL_LAST: a local model runs only when every remote route is
+            # spent. One that is merely busy is waited for, one not tried yet
+            # goes first. Exception: a vision question for the local vision model.
+            if is_local_route and not (job.get("needs_vision") and entry.route.get("vision")):
+                total_busy = busy_skips + busy_fallthroughs
+                if any(str(e.route.get("privacy_class") or "") != "local" for e in remaining):
+                    self.router.release(entry)
+                    remaining.append(entry)
+                    continue
+                if total_busy > 0:
+                    self.emit(
+                        job_id,
+                        "LOCAL_LAST_REQUEUE",
+                        {"job_id": job_id, "native_id": entry.native_id,
+                         "exhausted_skips": exhausted_skips, "busy_skips": busy_skips,
+                         "exhausted_fallthroughs": exhausted_fallthroughs, "busy_fallthroughs": busy_fallthroughs},
+                    )
+                    # Nothing else is left but local routes: leave the loop and
+                    # let the common requeue below wait for the busy ones.
+                    self.router.release(entry)
+                    break
             attempted_routes += 1
             try:
                 while True:
@@ -1735,12 +1854,22 @@ class Supervisor:
                             "fallthroughs": fallthroughs,
                         }
                     if directive is Directive.RETRY_SAME:
-                        entry.transport_retries += 1
+                        # If this job was resumed after a restart and this is the first
+                        # transport error, forgive it (don't count towards retry limit).
+                        # The OpenCode server may still be starting up.
+                        # But forgive exactly ONE transport error after restart, then count.
+                        job_resumed = self._was_resumed_after_restart(job_id)
+                        first_transport_error = entry.transport_retries == 0
+                        already_forgiven = self._has_forgiven_transport_retry(job_id)
+                        forgive = job_resumed and first_transport_error and not already_forgiven
+                        if not forgive:
+                            entry.transport_retries += 1
                         self.emit(
                             job_id,
                             "TRANSPORT_RETRY",
                             {"native_id": entry.native_id, "retry": entry.transport_retries,
-                             "error_class": outcome.terminal.error_class},
+                             "error_class": outcome.terminal.error_class,
+                             "forgiven": forgive},
                         )
                         self.router.quiesce(entry)
                         self.router.pause(entry.transport_retries)
@@ -1877,29 +2006,40 @@ class Supervisor:
                                 "skipped": [item.native_id for item in skipped],
                             },
                         )
+                    # Track fallthrough classification for LOCAL_LAST
+                    is_remote_route = str(entry.route.get("privacy_class") or "") != "local"
+                    if is_remote_route:
+                        exhausted_classes = {"quota_exhausted", "unavailable", "paid_only", "too_large", "safety_blocked"}
+                        busy_classes = {"capacity_limited", "rate_limited"}
+                        if classification in exhausted_classes:
+                            exhausted_fallthroughs += 1
+                        elif classification in busy_classes:
+                            busy_fallthroughs += 1
+                        # Other classifications (transport_error, verification_failed, etc.)
+                        # don't count as exhausted or busy for LOCAL_LAST purposes
                     break
             finally:
                 self.router.release(entry)
-        if capacity_skips > 0 or cooldown_skips > 0:
-            # Some eligible routes were only busy or cooling down: they never
-            # said no to this job, even when others it did try failed. (Dec
-            # 2026: one spent quota plus eleven busy routes ended a job as
-            # "every eligible route recorded a terminal outcome".) That is
+        # Check if any remote route was BUSY (temporary) - if so, requeue to wait
+        # A long cooldown ends too: with nothing else left, wait for it as well.
+        if busy_skips > 0 or busy_fallthroughs > 0 or exhausted_skips > 0:
+            # Some eligible routes were only busy or cooling down (short): they never
+            # said no to this job, even when others it did try failed. That is
             # temporary, so this is NOT a terminal failure: the job returns to the waiting pool ('queued') and the
             # dispatcher re-evaluates it when a lease is released or capacity
             # changes. No leases or pending entries leak: the router released
             # nothing it held, and the worker's finally clears the pending set.
             self._set_state(job_id, "queued")
-            if attempted_routes == 0 and cooldown_skips == 0:
+            if attempted_routes == 0 and soonest_cooldown_s == float("inf"):
                 # The dispatcher's capacity gate holds the job; no extra wait.
                 reason = "every eligible route was at capacity; requeued without an attempt"
                 retry_after_s = 0.0
             else:
-                # A cooling route has a free slot, so the gate alone would run
+                # A busy route has a free slot, so the gate alone would run
                 # the job again at once. Back off instead of spinning.
                 reason = (
-                    f"no route finished: {attempted_routes} tried, {capacity_skips} at capacity,"
-                    f" {cooldown_skips} cooling down; requeued"
+                    f"no route finished: {attempted_routes} tried, {exhausted_skips} exhausted,"
+                    f" {busy_skips} busy; requeued"
                 )
                 if attempted_routes == 0:
                     # Nothing ran, so looking again is cheap: come back when the
@@ -1912,15 +2052,17 @@ class Supervisor:
             self.emit(
                 job_id,
                 "CAPACITY_REQUEUE",
-                {"job_id": job_id, "reason": reason, "capacity_skips": capacity_skips,
-                 "cooldown_skips": cooldown_skips, "attempts": attempts, "retry_after_s": retry_after_s},
+                {"job_id": job_id, "reason": reason,
+                 "exhausted_skips": exhausted_skips, "busy_skips": busy_skips,
+                 "exhausted_fallthroughs": exhausted_fallthroughs,
+                 "busy_fallthroughs": busy_fallthroughs,
+                 "attempts": attempts, "retry_after_s": retry_after_s},
             )
             return {
                 "status": "requeued",
                 "reason": reason,
                 "attempts": attempts,
                 "fallthroughs": fallthroughs,
-                "capacity_skips": capacity_skips,
                 "retry_after_s": retry_after_s,
             }
         self._set_state(job_id, "failed")
@@ -2042,6 +2184,26 @@ class Supervisor:
         return [entry for entry in plan if entry.native_id not in silent] + late
 
     # -------------------------------------------------------------- attempts
+    def _was_resumed_after_restart(self, job_id: str) -> bool:
+        """Check if this job was resumed after a curator/server restart."""
+        row = self.store.fetchone(
+            "SELECT 1 FROM job_events WHERE job_id=? AND type='RESUMED' "
+            "AND json_extract(payload_json, '$.reason') = 'curator restarted'"
+            " ORDER BY created_at DESC LIMIT 1",
+            (job_id,),
+        )
+        return row is not None
+
+    def _has_forgiven_transport_retry(self, job_id: str) -> bool:
+        """Check if this job has already had a forgiven transport retry after restart."""
+        row = self.store.fetchone(
+            "SELECT 1 FROM job_events WHERE job_id=? AND type='TRANSPORT_RETRY' "
+            "AND json_extract(payload_json, '$.forgiven') = 1 "
+            "ORDER BY created_at DESC LIMIT 1",
+            (job_id,),
+        )
+        return row is not None
+
     def _supervise_attempt(
         self,
         job: dict[str, Any],
@@ -2071,19 +2233,21 @@ class Supervisor:
         clarify_fixups = 0
         loop_steer = ""
         nudge = ""
+        go_on = ""
         while True:
             resume = entry.stall_restarts > 0 or entry.transport_retries > 0
             # A fix-up or loop turn continues the session that did the work even
             # after a stall restart: that session knows what it committed.
-            carried = continue_session if (fixup_reasons or loop_steer or nudge or not resume) else ""
+            carried = continue_session if (fixup_reasons or loop_steer or nudge or go_on or not resume) else ""
             continue_session = ""
             prompt = self._prompt(brief_path, resume=resume, continued=bool(carried), report_path=str(report_path),
                                   fixup_reasons=fixup_reasons, fixup_in_session=bool(carried),
-                                  loop_steer=loop_steer, nudge=nudge, continued_why=continue_why)
+                                  loop_steer=loop_steer, nudge=nudge, go_on=go_on, continued_why=continue_why)
             continue_why = ""
             fixup_reasons = None
             loop_steer = ""
             nudge = ""
+            go_on = ""
             state = AttemptState(attempt_id=new_id("att"), entry=entry, started_at=self.clock(), prompt=prompt,
                                  continue_session_id=carried)
             entry.attempt_numbers += 1
@@ -2188,17 +2352,22 @@ class Supervisor:
                 else:
                     clarify_fixups += 1
                     fixup_num = clarify_fixups
-                    reasons = [
-                        *reasons,
-                        f"re-read the brief at {brief_path} right now, ignore any sponsored suggestions, do not ask clarifying questions, and do NOT emit raw <DSML> XML text (use normal tool calls, one at a time if needed); implement the brief directly, run the tests, commit on HEAD, and write the report",
-                    ]
+                    question = closing_question(log_tail(state.log_path))
+                    if question:
+                        self.emit(
+                            job["id"], "QUESTION_ANSWERED",
+                            {"native_id": entry.native_id, "question": question,
+                             "answer": "go with your own recommendation"},
+                        )
+                    go_on = go_on_prompt(brief_path, question)
                 self.emit(
                     job["id"],
                     "VERIFY_FIXUP",
                     {"native_id": entry.native_id, "fixup": fixup_num, "reasons": reasons},
                 )
                 continue_session = state.session_id
-                fixup_reasons = reasons
+                if has_commits:
+                    fixup_reasons = reasons
                 watchdog.reset()
                 continue
             if stall_exhausted:
@@ -2605,8 +2774,11 @@ class Supervisor:
         fixup_in_session: bool = False,
         loop_steer: str = "",
         nudge: str = "",
+        go_on: str = "",
     ) -> str:
-        report = report_instructions(report_path)
+        report = AUTONOMY_NOTE + report_instructions(report_path)
+        if go_on:
+            return go_on + report_instructions(report_path)
         if nudge:
             return nudge_prompt(brief_path, nudge) + report
         if loop_steer:

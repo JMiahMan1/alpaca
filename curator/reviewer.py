@@ -23,7 +23,7 @@ from .store import is_route_cooling
 
 #: At most this many AI fixup rounds are queued for one job before escalating
 #: to human review. Keeps the automatic fixup loop bounded.
-MAX_AI_FIXUP_ROUNDS = 4
+MAX_AI_FIXUP_ROUNDS = 6
 
 #: The review brief and diff are truncated to these sizes so one job cannot
 #: starve the context window of the reviewer route.

@@ -31,7 +31,10 @@ CONTINUE_MARK = "<!-- curator:continue -->"
 #: Reasons that a second run cannot change.
 FINAL_REASONS = ("worktree or brief gone",)
 #: Wait before try 1, 2, 3...: a short outage should pass in between.
-RECOVERY_DELAYS_S = (60.0, 600.0, 1800.0)
+#: After those it goes on slowly: other models become free, limits reset.
+RECOVERY_DELAYS_S = (60.0, 600.0, 1800.0, 7200.0)
+#: From this try on the brief asks for a different way, in small pieces.
+RETHINK_AFTER = 3
 REVIEW_RETRY_S = 1800.0
 REVIEW_FIRST_WAIT_S = 600.0
 MAX_REVIEW_RETRIES = 12
@@ -46,7 +49,8 @@ def _env_int(name: str, default: int) -> int:
 
 
 def max_recoveries() -> int:
-    return _env_int("CURATOR_MAX_RECOVERIES", 3)
+    """Tries before a person is asked: about a day, the very last resort."""
+    return _env_int("CURATOR_MAX_RECOVERIES", 12)
 
 
 def window_s() -> float:
@@ -139,6 +143,13 @@ def continue_brief(job: dict[str, Any], reason: str, tries: int) -> str:
     commits = _git(worktree, "log", "--oneline", "-20", f"{base}..HEAD") if base else ""
     changed = _git(worktree, "status", "--short")
     changed = "\n".join(changed.splitlines()[:40])
+    rethink = [
+        "This job has stopped several times, so the way it was tried does not work. Read the commits and the",
+        "reason above, then take a different way: split the open work into pieces of at most 20 minutes and",
+        "do the smallest first. If one point really cannot be done here, note it under remaining_issues with",
+        "the reason and finish all the others.",
+        "",
+    ] if tries >= RETHINK_AFTER else []
     return "\n".join([
         original_brief(Path(str(job["brief_path"])).read_text(encoding="utf-8", errors="replace")),
         "",
@@ -158,6 +169,7 @@ def continue_brief(job: dict[str, Any], reason: str, tries: int) -> str:
         "not. Then take the smallest open point of the brief, finish it, run its tests and commit, before the",
         "next one. Commit at least every 20 minutes. Do not read the same file again and again.",
         "",
+        *rethink,
     ])
 
 

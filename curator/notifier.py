@@ -326,6 +326,16 @@ class Notifier:
                 # No live RPC transport for this PI session: park for later.
                 self.store.mark_reminder_queued(str(row["id"]), now_iso)
                 return "queued"
+            # SessionUnavailableError means the session does not exist on the
+            # server. After 3 delivery attempts, park the reminder permanently
+            # instead of retrying forever. The session will not reappear.
+            from curator.harness import SessionUnavailableError
+            if isinstance(exc, SessionUnavailableError):
+                attempts = int(row.get("attempts") or 0)
+                if attempts >= 3:
+                    self.store.mark_reminder_failed(str(row["id"]), f"session unavailable after 3 attempts: {exc}", None)
+                    log.warning("reminder %s parked permanently: session %s unavailable after 3 attempts", row["id"], exc.session_id)
+                    return "failed"
             raise
         self.store.mark_reminder_delivered(str(row["id"]), now_iso, now_epoch=now_epoch)
         return "delivered"

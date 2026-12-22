@@ -12,6 +12,7 @@ network.
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from pathlib import Path
@@ -478,3 +479,93 @@ def test_active_jobs_reserve_only_preferred_group_so_fallback_capacity_stays_fre
     finally:
         release.set()
         dispatcher.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("remote_state", "local_runs"),
+    [("full", False), ("cooling_1_min", False), ("cooling_6_h", True), ("local_ranked_first", False)],
+)
+def test_a_local_model_runs_only_when_every_remote_route_is_spent(
+    store, tmp_path, monkeypatch, remote_state, local_runs
+):
+    """Busy is not exhausted: a full or shortly cooling remote route is waited for."""
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    worktree = init_worktree(tmp_path / "wt")
+    launched: list[str] = []
+
+    def launcher(*args, **kwargs):
+        launched.append("run")
+        raise RuntimeError("stop here: only the choice of route is under test")
+
+    leases = LeaseManager(store)
+    leases.set_capacity("account:provA", 1)
+    leases.set_capacity("local:single-gpu", 1)
+    remote = route_row(REQ, concurrency_group="account:provA")
+    local = local_route_row(CAPABLE_LOCAL, concurrency_group="local:single-gpu")
+    seed_route(store, remote["id"], native_id=REQ)
+    seed_route(store, local["id"], native_id=CAPABLE_LOCAL)
+    if remote_state in ("full", "local_ranked_first"):
+        assert leases.acquire("account:provA", "other_job") is not None
+    else:
+        wait_s = 60 if remote_state == "cooling_1_min" else 6 * 3600
+        monkeypatch.setattr(
+            "curator.router.PlanEntry.is_cooling",
+            lambda self, now: self.native_id == REQ and not setattr(self, "cooldown_until", now + wait_s),
+        )
+    supervisor = SupervisorFor(store, FakeHarness(worktree=worktree), launcher, clock, leases)
+    brief = tmp_path / "brief.md"
+    brief.write_text("fix the parser\n", encoding="utf-8")
+    job_id = supervisor.create_job(worktree=worktree, brief_path=str(brief), kind="backend_agentic")
+    routes = [local, remote] if remote_state == "local_ranked_first" else [remote, local]
+    with contextlib.suppress(RuntimeError):
+        supervisor.run(job_id, selection_for(routes))
+    started = [e for e in store.events(job_id) if e["type"] == "ATTEMPT_STARTED"]
+    assert bool(launched or started) is local_runs
+    if not local_runs:
+        assert supervisor.job(job_id)["state"] == "queued"
+    assert store.fetchall("SELECT * FROM leases WHERE owner_id=?", (job_id,)) == []
+
+
+def test_a_job_whose_routes_all_cool_down_for_hours_waits_and_does_not_fail(store, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    worktree = init_worktree(tmp_path / "wt")
+    leases = LeaseManager(store)
+    monkeypatch.setattr(
+        "curator.router.PlanEntry.is_cooling",
+        lambda self, now: not setattr(self, "cooldown_until", now + 6 * 3600),
+    )
+    supervisor = SupervisorFor(store, FakeHarness(worktree=worktree), scripted_launcher([]), clock, leases)
+    brief = tmp_path / "brief.md"
+    brief.write_text("fix the parser\n", encoding="utf-8")
+    job_id = supervisor.create_job(worktree=worktree, brief_path=str(brief), kind="backend_agentic")
+    result = supervisor.run(job_id, selection_for([route_row(REQ, concurrency_group="account:provA")]))
+    assert result["status"] == "requeued" and result["retry_after_s"] > 0
+    assert supervisor.job(job_id)["state"] == "queued"
+
+
+def test_a_model_that_never_finishes_anything_gets_no_more_work(store):
+    from curator.policy import HOPELESS_MIN_JOBS
+    from curator.store import utc_now_iso
+
+    good, bad = route_row(REQ), route_row(FALLBACK)
+    tiny = route_row("provC/strong-nemotron-7b")
+    for route in (good, bad, tiny):
+        seed_route(store, route["id"], native_id=route["native_id"])
+    now = utc_now_iso()
+    for index in range(HOPELESS_MIN_JOBS):
+        store.execute("INSERT INTO jobs (id, state, privacy, created_at, updated_at) VALUES (?,'failed','dev',?,?)",
+                      (f"j{index}", now, now))
+        store.execute(
+            "INSERT INTO attempts (id, job_id, route_id, attempt_number, started_at, ended_at, error_class)"
+            " VALUES (?,?,?,1,?,?,'looping')", (f"a{index}", f"j{index}", bad["id"], now, now))
+    routes = [good, bad, tiny]
+
+    def names(kind):
+        found = select(store, Constraints(kind=kind, privacy="dev"), routes, probe_states_for(routes),
+                       bootstrap_scores(store, routes))
+        return [candidate.route["native_id"] for candidate in found.ranked]
+
+    assert names("frontend_ui") == [REQ]
+    assert names("backend_agentic") == [REQ]

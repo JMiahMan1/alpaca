@@ -28,6 +28,7 @@ from .scoring import (
     job_track_record,
     rank_candidates,
     seed_observations,
+    track_key,
 )
 from .store import Store, new_id, utc_now_iso
 
@@ -78,7 +79,7 @@ WEAK_MODEL_FAMILIES = frozenset({
 
 # Kinds that require capable models (not weak/small models).
 CAPABILITY_FLOOR_KINDS = frozenset({
-    "backend_agentic", "reasoning_planning", "long_context", "tests_ci",
+    "backend_agentic", "frontend_ui", "reasoning_planning", "long_context", "tests_ci",
 })
 
 
@@ -169,6 +170,12 @@ def meets_capability_floor(
     if small_fix:
         return True
 
+    # A declared size below the line is weak whatever its family is called: a
+    # 4B member of a strong family is still a 4B model.
+    declared = declared_params_b(str(route.get("native_id") or ""))
+    if declared is not None and declared < WEAK_MAX_PARAMS_B:
+        return False
+
     model_id = str(route.get("model_id") or "")
     score = scores.get(model_id)
 
@@ -213,6 +220,11 @@ PAID_DISPOSITIONS = (
 )
 
 # Paid-approval kinds that bind to a job, route, cost ceiling, and expiry.
+#: A model that worked on this many different jobs in the window and finished
+#: none gets no more substantive work until those tries have aged out.
+HOPELESS_MIN_JOBS = 4
+HOPELESS_WINDOW_DAYS = 7
+
 APPROVAL_KINDS = ("paid_dispatch", "push", "merge", "deploy")
 
 
@@ -697,6 +709,28 @@ def select(
                 ))
             else:
                 floor_eligible.append(route)
+        # Judged by its record too, not only by its name (Dec 2026: one free
+        # model was started on dozens of jobs and never finished a single one).
+        recent = job_track_record(store, now_epoch=now_epoch, window_days=HOPELESS_WINDOW_DAYS)
+
+        def hopeless(route: dict[str, Any]) -> bool:
+            native = str(route.get("native_id") or "")
+            record = recent.get(track_key(native))
+            return (
+                native != requested and record is not None
+                and record.jobs >= HOPELESS_MIN_JOBS and record.finished == 0
+            )
+
+        if any(not hopeless(route) and not is_local_route(route) for route in floor_eligible):
+            for route in [route for route in floor_eligible if hopeless(route)]:
+                floor_eligible.remove(route)
+                excluded.append(Excluded(
+                    str(route.get("id") or ""),
+                    str(route.get("native_id") or ""),
+                    str(route.get("provider_id") or route.get("provider") or ""),
+                    "below_capability_floor",
+                    f"finished none of its jobs in the last {HOPELESS_WINDOW_DAYS} days",
+                ))
         eligible = floor_eligible
 
     # If no eligible routes remain after capability floor, fail early with clear reason.
@@ -738,6 +772,11 @@ def select(
             constraints=constraints,
         )
 
+    # LOCAL_LAST: local GPU models are only used when all remote free routes
+    # are truly exhausted (quota, outage), not just at capacity or cooling down.
+    # Controlled by CURATOR_LOCAL_LAST=1 (default). Quick vision questions are the exception.
+    import os
+    local_last = os.environ.get("CURATOR_LOCAL_LAST", "1").strip().lower() not in {"0", "false", "no"}
     ranked = rank_candidates(
         eligible,
         scores,
@@ -747,6 +786,8 @@ def select(
         probe_latencies=probe_latencies,
         paid_allowed=not constraints.free_only,
         track=job_track_record(store, now_epoch=now_epoch),
+        local_last=local_last,
+        needs_vision=constraints.needs_vision,
     )
     ranked, caveat_notes = demote_caveated_vision(ranked, constraints)
     free_ranked = [candidate for candidate in ranked if candidate.tier == "free"]

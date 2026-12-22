@@ -10,7 +10,13 @@ import pytest
 from curator import self_recovery as sr
 from curator.reviewer import approval_counts, is_strong_reviewer
 from curator.store import Store
-from curator.supervisor import detect_weak_model_artifacts, files_half_copied
+from curator.supervisor import (
+    Supervisor,
+    closing_question,
+    detect_weak_model_artifacts,
+    files_half_copied,
+    go_on_prompt,
+)
 
 NOW = 1_800_000_000.0
 
@@ -68,7 +74,7 @@ def test_it_waits_longer_each_time_and_then_asks(world):
     assert decide(store, row).action == "continue"
     for _ in range(sr.max_recoveries() - 1):
         event("JOB_RECOVERED", NOW - 3000)
-    event("FAILED", NOW - 2500, reason="again")
+    event("FAILED", NOW - 7300, reason="again")
     found = decide(store, row)
     assert (found.action, found.tries) == ("ask", sr.max_recoveries())
 
@@ -162,3 +168,35 @@ def test_a_weak_reviewer_cannot_finish_a_job_while_a_strong_one_exists():
     assert not approval_counts(curator, job, {"native_id": weak})
     assert approval_counts(curator, dict(job, privacy="private"), {"native_id": weak})
     assert approval_counts(curator, dict(job, model=strong), {"native_id": weak})
+
+
+@pytest.mark.parametrize("text", [
+    "Plan is ready.\n\n**What should the feature include?**\n\n- **A** small\n- **B** all\n\nMy recommendation is **B**: it matches.",
+    "I can start now. Shall I go on?",
+    "Please confirm the approach.",
+])
+def test_a_closing_question_is_recognised_and_decided(text):
+    question = closing_question(text)
+    assert question
+    prompt = go_on_prompt("/b.md", question)
+    assert "go with the option you recommend" in prompt and "tool call" in prompt
+
+
+def test_a_plain_finish_is_not_a_question():
+    assert closing_question("All tests pass. Committed abc123 and wrote the report.") == ""
+    assert closing_question("") == ""
+    assert "final answer" not in go_on_prompt("/b.md", "")
+
+
+def test_every_worker_is_told_that_nobody_answers():
+    supervisor = Supervisor.__new__(Supervisor)
+    assert "nobody can answer" in supervisor._prompt("/b.md", resume=False, report_path="/r.json")
+    again = supervisor._prompt("/b.md", resume=False, report_path="/r.json", go_on="DECIDED", fixup_reasons=["x"])
+    assert again.startswith("DECIDED") and "/r.json" in again
+
+
+def test_later_tries_ask_for_another_way(world):
+    _store, job, *_ = world
+    row = dict(job())
+    assert "different way" not in sr.continue_brief(row, "stalled", 0)
+    assert "different way" in sr.continue_brief(row, "stalled", sr.RETHINK_AFTER)
