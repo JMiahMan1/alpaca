@@ -1,0 +1,421 @@
+"""Vision model query tool for running jobs.
+
+``python -m curator look IMAGE [IMAGE2] \"question\"`` prints a plain-text answer
+from the local vision model. Usable from a job's shell inside its worktree.
+
+Images must resolve (after symlinks) inside the job's worktree or the job
+artifact directory. One question at a time across all jobs (file lock with
+wait limit). 90 s total timeout, short max_tokens. Does NOT take the
+local:single-gpu job slot and never loads, swaps or restarts a model. If the
+vision server is not healthy, prints "vision model not available" and exits 3.
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import json
+import logging
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+try:
+    import urllib.error
+    import urllib.request
+except ImportError:
+    urllib = None  # type: ignore[assignment]
+
+log = logging.getLogger("curator.look")
+
+LOOK_LOCK_PATH = Path(".alpaca-router") / ".look.lock"
+LOOK_MAX_WAIT_S = 30.0
+LOOK_TIMEOUT_S = 90.0
+LOOK_HEALTH_TIMEOUT_S = 5.0
+MAX_IMAGE_SIZE = 5 * 1024 * 1024  # 5 MB
+MAX_IMAGE_DIMENSION = 1536  # max width/height in pixels
+DEFAULT_QUESTION = "Describe the screen; list overlapping, cut-off, unreadable or off-screen elements, wrong alignment and very small controls, each with its position."
+COMPARE_QUESTION = "Compare the two images. What visual differences do you see?"
+
+
+def _get_vision_server_url() -> str:
+    """Get the vision server URL from environment (read at call time for testability)."""
+    return os.environ.get("VISION_LLAMA_SERVER_URL", "http://127.0.0.1:8084")
+
+
+class LookError(Exception):
+    """Raised when the look command fails with a specific exit code."""
+
+    def __init__(self, message: str, exit_code: int):
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+class VisionUnavailableError(LookError):
+    """Vision server is not healthy; logged as unavailable, not failed."""
+
+
+
+def _vision_health_check(timeout: float | None = None) -> bool:
+    """Check if the vision llama server is healthy."""
+    if timeout is None:
+        timeout = LOOK_HEALTH_TIMEOUT_S
+    if urllib is None:
+        return False
+    try:
+        req = urllib.request.Request(
+            _get_vision_server_url().rstrip("/") + "/health",
+            headers={"User-Agent": "Alpaca-Curator/0.1"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _encode_image(image_path: Path) -> tuple[str, str]:
+    """Encode an image as base64 and return (base64_string, mime_type)."""
+    suffix = image_path.suffix.lower()
+    if suffix == ".png":
+        mime = "image/png"
+    elif suffix in (".jpg", ".jpeg"):
+        mime = "image/jpeg"
+    elif suffix == ".webp":
+        mime = "image/webp"
+    else:
+        raise LookError(f"Unsupported image format: {suffix}", 2)
+
+    data = image_path.read_bytes()
+    if len(data) > MAX_IMAGE_SIZE:
+        raise LookError(f"Image too large: {len(data)} bytes (max {MAX_IMAGE_SIZE})", 2)
+
+    # Try to scale down if Pillow is available
+    try:
+        import io
+
+        from PIL import Image
+
+        img = Image.open(io.BytesIO(data))
+        if img.width > MAX_IMAGE_DIMENSION or img.height > MAX_IMAGE_DIMENSION:
+            img.thumbnail((MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION))
+            buf = io.BytesIO()
+            img.save(buf, format=img.format or "PNG")
+            data = buf.getvalue()
+    except ImportError:  # Pillow not available, just check size
+        pass
+
+    return base64.b64encode(data).decode("ascii"), mime
+
+
+def _resolve_image_path(path_str: str, worktree: Path, artifact_dir: Path) -> Path:
+    """Resolve an image path, ensuring it's inside worktree or artifact dir."""
+    path = Path(path_str).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+
+    # Resolve symlinks
+    try:
+        path = path.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise LookError(f"Image not found: {path_str}", 2) from exc
+
+    # Check if path is inside worktree or artifact dir
+    try:
+        path.relative_to(worktree.resolve())
+    except ValueError:
+        try:
+            path.relative_to(artifact_dir.resolve())
+        except ValueError as exc:
+            raise LookError(
+                f"Image must be inside the job's worktree ({worktree}) or artifact directory ({artifact_dir})",
+                2,
+            ) from exc
+
+    # Check file extension
+    suffix = path.suffix.lower()
+    if suffix not in (".png", ".jpg", ".jpeg", ".webp"):
+        raise LookError(f"Unsupported image format: {suffix}. Supported: png, jpg, webp", 2)
+
+    return path
+
+
+def _acquire_lock() -> tuple[bool, float]:
+    """Try to acquire the look lock. Returns (acquired, wait_time)."""
+    LOOK_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    start = time.time()
+    while time.time() - start < LOOK_MAX_WAIT_S:
+        try:
+            # Try to create the lock file exclusively
+            fd = os.open(LOOK_LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.write(fd, f"{os.getpid()}\n{time.time()}\n".encode())
+            os.close(fd)
+            return True, time.time() - start
+        except FileExistsError:
+            # Check if the lock is stale (holder process dead)
+            try:
+                content = LOOK_LOCK_PATH.read_text().strip().splitlines()
+                if len(content) >= 2:
+                    pid = int(content[0])
+                    # Check if process exists
+                    try:
+                        os.kill(pid, 0)
+                        # Process exists, wait
+                        pass
+                    except (OSError, ProcessLookupError):
+                        # Process dead, remove stale lock
+                        LOOK_LOCK_PATH.unlink(missing_ok=True)
+                        continue
+            except Exception:
+                # Corrupted lock, remove it
+                LOOK_LOCK_PATH.unlink(missing_ok=True)
+                continue
+            time.sleep(0.5)
+    return False, time.time() - start
+
+
+def _release_lock() -> None:
+    """Release the look lock."""
+    with contextlib.suppress(Exception):
+        LOOK_LOCK_PATH.unlink(missing_ok=True)
+
+
+def _query_vision_model(
+    images: list[tuple[str, str]],
+    question: str,
+    timeout: float | None = None,
+) -> str:
+    """Send images and question to the vision model and return the answer."""
+    if timeout is None:
+        timeout = LOOK_TIMEOUT_S
+    if urllib is None:
+        raise LookError("urllib not available", 3)
+
+    # Build the OpenAI-compatible chat completion request
+    content = [{"type": "text", "text": question}]
+    for b64_data, mime in images:
+        content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64_data}"}})
+
+    payload = {
+        "model": "vision",
+        "messages": [{"role": "user", "content": content}],
+        "max_tokens": 512,
+        "temperature": 0.0,
+        "stream": False,
+    }
+
+    data = json.dumps(payload).encode("utf-8")
+    url = _get_vision_server_url().rstrip("/") + "/v1/chat/completions"
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "Alpaca-Curator/0.1",
+        },
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", "replace")
+            if resp.status != 200:
+                raise LookError(f"Vision server returned {resp.status}: {body[:200]}", 3)
+            result = json.loads(body)
+            choices = result.get("choices", [])
+            if not choices:
+                raise LookError("Vision model returned no choices", 3)
+            message = choices[0].get("message", {})
+            content_text = message.get("content", "")
+            if not content_text:
+                raise LookError("Vision model returned empty content", 3)
+            return content_text.strip()
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace") if exc.fp else ""
+        raise LookError(f"Vision server HTTP error {exc.code}: {body[:200]}", 3) from exc
+    except urllib.error.URLError as exc:
+        raise LookError(f"Vision server connection error: {exc}", 3) from exc
+    except json.JSONDecodeError as exc:
+        raise LookError(f"Vision server returned invalid JSON: {exc}", 3) from exc
+    except Exception as exc:
+        raise LookError(f"Vision query failed: {exc}", 3) from exc
+
+
+def _log_call(status: str, duration: float, image_count: int, worktree: str) -> None:
+    """Log a look call."""
+    log.info(
+        "look call: status=%s duration=%.2fs images=%d worktree=%s",
+        status,
+        duration,
+        image_count,
+        worktree,
+    )
+
+
+def run_look(
+    image_paths: list[str],
+    question: str | None,
+    worktree: str | None = None,
+) -> int:
+    """Main entry point for the look command.
+
+    Args:
+        image_paths: List of 1 or 2 image file paths
+        question: Question to ask (None for default)
+        worktree: Optional explicit worktree path
+
+    Returns:
+        Exit code (0 = success, 2 = usage/path error, 3 = vision unavailable)
+    """
+    if not image_paths:
+        raise LookError("Usage: python -m curator look IMAGE [IMAGE2] \"question\"", 2)
+    if len(image_paths) > 2:
+        raise LookError("At most two images allowed", 2)
+
+    # Determine worktree and artifact directory
+    if worktree:
+        wt = Path(worktree).resolve()
+    else:
+        # Try to find from environment or current directory
+        wt = Path(wt_env).resolve() if (wt_env := os.environ.get("CURATOR_WORKTREE")) else Path.cwd().resolve()
+
+    # Artifact directory for a worktree job is <worktree>/.curator-reports; it
+    # lives inside the worktree, so the worktree check alone is sufficient.
+    artifact_dir = wt / ".curator-reports"
+
+    # Resolve image paths
+    resolved_paths = []
+    for img_path in image_paths:
+        resolved = _resolve_image_path(img_path, wt, artifact_dir)
+        resolved_paths.append(resolved)
+
+    # Encode images
+    images = []
+    for path in resolved_paths:
+        images.append(_encode_image(path))
+
+    # Default question
+    if question is None:
+        question = DEFAULT_QUESTION if len(images) == 1 else COMPARE_QUESTION
+
+    # Acquire lock
+    acquired, wait_time = _acquire_lock()
+    if not acquired:
+        _log_call("busy", wait_time, len(images), str(wt))
+        raise LookError("Another vision query is in progress (lock timeout)", 3)
+
+    start_time = time.time()
+    try:
+        # Health check
+        if not _vision_health_check():
+            _log_call("unavailable", time.time() - start_time, len(images), str(wt))
+            raise VisionUnavailableError("vision model not available", 3)
+
+        # Query vision model
+        answer = _query_vision_model(images, question)
+        duration = time.time() - start_time
+        _log_call("ok", duration, len(images), str(wt))
+        print(answer)
+        return 0
+    except VisionUnavailableError:
+        raise
+    except LookError:
+        duration = time.time() - start_time
+        _log_call("failed", duration, len(images), str(wt))
+        raise
+    except Exception as exc:
+        duration = time.time() - start_time
+        _log_call("failed", duration, len(images), str(wt))
+        raise LookError(f"Unexpected error: {exc}", 3) from exc
+    finally:
+        _release_lock()
+
+
+_UI_WORD_RE = re.compile(r"\b(?:screenshot|layout|ui|frontend)\b")
+
+
+def add_ui_job_instructions(kind: str, brief_text: str | None = None) -> str | None:
+    """Return the two instruction lines to add to UI job briefs, or None if not a UI job.
+
+    Only for UI jobs (kind frontend_ui, or the brief mentions screenshot, layout or UI).
+    """
+    is_ui = kind == "frontend_ui"
+    if not is_ui and brief_text:
+        lowered = brief_text.lower()
+        is_ui = _UI_WORD_RE.search(lowered) is not None
+
+    if not is_ui:
+        return None
+
+    lines = [
+        "",
+        "## Vision helper",
+        'You can ask the local vision model about a screenshot: `python -m curator look IMAGE.png "your question"` (or two images to compare). The answer is a hint to verify with DOM measurements, not proof. A headless Chromium is available through PLAYWRIGHT_BROWSERS_PATH.',
+    ]
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="curator look",
+        description="Ask the local vision model about an image (or compare two).",
+        add_help=False,
+    )
+    parser.add_argument("args", nargs="*", help=argparse.SUPPRESS)
+    parser.add_argument("--worktree", default=None, help="Explicit worktree path")
+    parser.add_argument("--json", action="store_true", help="Output JSON instead of plain text")
+    parser.add_argument("-h", "--help", action="help", help="Show this help message and exit")
+
+    args = parser.parse_args(argv)
+
+    # Parse positional args: IMAGE [IMAGE2] [question]
+    positional = args.args
+    if not positional:
+        parser.error("Usage: python -m curator look IMAGE [IMAGE2] \"question\"")
+    if len(positional) > 3:
+        parser.error("At most two images and one question allowed")
+
+    # Determine images and question
+    # If 1 arg: 1 image, default question
+    # If 2 args: could be 2 images (default compare question) or 1 image + question
+    # If 3 args: 2 images + question
+    # Heuristic: if the last arg looks like a question (contains space or ? or is long), treat it as question
+    images = []
+    question = None
+
+    if len(positional) == 1:
+        images = [positional[0]]
+    elif len(positional) == 2:
+        # Check if second arg exists as a file (image) or is a question
+        second = positional[1]
+        second_path = Path(second)
+        if second_path.exists() and second_path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+            images = [positional[0], positional[1]]
+        else:
+            images = [positional[0]]
+            question = positional[1]
+    else:  # len == 3
+        images = [positional[0], positional[1]]
+        question = positional[2]
+
+    # Validate image count
+    if len(images) > 2:
+        parser.error("At most two images allowed")
+    if not images:
+        parser.error("At least one image required")
+
+    try:
+        return run_look(images, question, args.worktree)
+    except LookError as exc:
+        if not args.json:
+            print(exc, file=sys.stderr)
+        else:
+            print(json.dumps({"error": str(exc), "exit_code": exc.exit_code}), file=sys.stderr)
+        return exc.exit_code
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
