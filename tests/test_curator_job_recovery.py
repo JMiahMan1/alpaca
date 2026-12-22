@@ -96,6 +96,8 @@ def test_daily_cap_is_a_spent_quota_until_its_stated_reset():
 
 def test_cooldown_lengths_follow_the_failure():
     assert cooldown_seconds("caller_error") == 0
+    no_access = "Error: This API key does not have access to model a/b."
+    assert cooldown_seconds("unavailable", no_access) > cooldown_seconds("credit_error") > cooldown_seconds("unavailable")
     assert cooldown_seconds("rate_limited") < cooldown_seconds("quota_exhausted") < cooldown_seconds("credit_error")
     assert cooldown_seconds("quota_exhausted", "retry in 900h", 1000.0) == MAX_COOLDOWN_S
 

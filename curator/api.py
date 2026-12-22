@@ -2744,7 +2744,7 @@ class CuratorAPI:
             )
             return RunOutcome(job_id, "failed", selection, {"reason": "no_eligible_model"}, str(report_path))
         result = supervisor.run(job_id, selection)
-        if str(result.get("status")) == "requeued":
+        if str(result.get("status")) == "requeued" and not result.get("retry_after_s"):
             # Every eligible route was at capacity: the job went back to the
             # waiting pool without an attempt. One fresh recheck of all
             # capable models before leaving it queued; if a route now has
