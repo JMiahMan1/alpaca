@@ -349,7 +349,7 @@ def test_reconcile_pushed_jobs_marks_pushed_job_done(tmp_path, monkeypatch):
     job = result["jobs"][0]
     assert job["job_id"] == job_id
     assert job["commit"] == sha[:9]
-    assert job["remote_ref"] == "origin/main"
+    assert job["base_ref"] == "origin/main"
     assert job["decision"] == "committed_and_pushed"
     row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
     assert row["state"] == "done"
@@ -417,6 +417,7 @@ def test_ai_review_job_approved_marks_done(tmp_path, monkeypatch):
     wt = init_worktree(tmp_path / "wt")
     base = git_head(wt)
     job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=wt)
+    store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
 
     curator = CuratorAPI(store, harness=FakeHarness(worktree=wt))
     # Bypass route selection: inject a reviewer directly.
@@ -448,6 +449,7 @@ def test_ai_review_job_issues_found_noted_and_leaves_awaiting_review(tmp_path, m
     wt = init_worktree(tmp_path / "wt")
     base = git_head(wt)
     job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=wt)
+    store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
 
     import curator.api as api_mod
     monkeypatch.setattr(
@@ -480,6 +482,7 @@ def test_ai_review_job_queues_fixup_up_to_max_rounds_then_escalates(tmp_path, mo
     wt = init_worktree(tmp_path / "wt")
     base = git_head(wt)
     job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=wt)
+    store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
 
     import curator.api as api_mod
     monkeypatch.setattr(
@@ -527,6 +530,7 @@ def test_ai_review_job_queues_fixup_up_to_max_rounds_then_escalates(tmp_path, mo
 def test_ai_review_job_no_reviewer_available(tmp_path):
     store = make_store(tmp_path)
     job_id = add_job(store, state="awaiting_review", base_sha="abc123", worktree="/tmp/wt")
+    store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
     curator = CuratorAPI(store, harness=FakeHarness(worktree="/tmp/wt"))
     result = curator.ai_review_job(job_id)
 
@@ -536,6 +540,7 @@ def test_ai_review_job_no_reviewer_available(tmp_path):
 def test_ai_review_job_no_verified_commit(tmp_path):
     store = make_store(tmp_path)
     job_id = add_job(store, state="awaiting_review", base_sha="", worktree="/tmp/wt")
+    store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
     curator = CuratorAPI(store, harness=FakeHarness(worktree="/tmp/wt"))
     result = curator.ai_review_job(job_id)
     assert result == {"status": "no_verified_commit", "reviewer_model": None}
@@ -573,7 +578,7 @@ def test_reconcile_pushed_jobs_matches_pushed_commit_after_worktree_deleted(tmp_
     entry = result["jobs"][0]
     assert entry["job_id"] == job_id
     assert entry["commit"] == sha[:9]
-    assert entry["remote_ref"] == "origin/main"
+    assert entry["base_ref"] == "origin/main"
     assert entry["decision"] == "committed_and_pushed"
     row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
     assert row["state"] == "done"
@@ -642,8 +647,8 @@ def test_reconcile_pushed_jobs_already_reviewed_accepted(tmp_path, monkeypatch):
     assert [row["decision"] for row in reviews] == ["accepted"]
 
 
-def test_reconcile_pushed_jobs_commit_subject_match_after_squash(tmp_path, monkeypatch):
-    """A squashed/rebased commit is reconciled by exact commit-subject match on origin/*."""
+def test_reconcile_pushed_jobs_patch_match_after_force_push(tmp_path, monkeypatch):
+    """An equivalent patch is reconciled by patch ID match on origin/main after force push."""
     wt = init_worktree(tmp_path / "wt")
     base = git_head(wt)
     origin = _make_bare_origin(tmp_path)
@@ -653,7 +658,7 @@ def test_reconcile_pushed_jobs_commit_subject_match_after_squash(tmp_path, monke
     assert sha != base
     _push_commit(wt, origin)
 
-    # Squash on origin: reset to base, re-commit with the same subject (new SHA).
+    # Force push same content with different author (simulating rebase/squash with same diff).
     sibling = tmp_path / "sibling"
     subprocess.run(["git", "clone", "-q", origin, str(sibling)], check=True)
     subprocess.run(["git", "reset", "-q", "--hard", base], cwd=str(sibling), check=True)
@@ -665,8 +670,8 @@ def test_reconcile_pushed_jobs_commit_subject_match_after_squash(tmp_path, monke
         cwd=str(sibling), check=True
     )
 
-    # Delete the job's worktree so the SHA is only resolvable via COMMIT event.
-    shutil.rmtree(wt)
+    # Job's worktree still exists with original commit.
+    # The exact SHA won't be on origin/main, but the patch ID will match.
 
     store = make_store(tmp_path)
     job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=str(wt))
@@ -679,14 +684,15 @@ def test_reconcile_pushed_jobs_commit_subject_match_after_squash(tmp_path, monke
     entry = result["jobs"][0]
     assert entry["job_id"] == job_id
     assert entry["decision"] == "committed_and_pushed"
-    assert entry["remote_ref"] == "origin/main"
-    assert entry.get("subject_matched") is True
+    assert entry["base_ref"] == "origin/main"
+    assert entry.get("patch_matched") is True
     row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
     assert row["state"] == "done"
     review = store.fetchone("SELECT decision, ci_evidence_json FROM reviews WHERE job_id=?", (job_id,))
     assert review["decision"] == "committed_and_pushed"
     evidence = json.loads(review["ci_evidence_json"] or "{}")
-    assert "Commit subject matched on origin/main" in evidence["note"]
+    assert "Equivalent patch for commit" in evidence["note"]
+    assert "origin/main" in evidence["note"]
 
 
 # ------------------------------------------------------------------ collect_review_context repo-aware fallback
@@ -746,6 +752,7 @@ def test_ai_review_job_falls_back_through_candidates_to_approved(tmp_path, monke
     base = git_head(wt)
 
     job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=wt)
+    store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
 
     import curator.api as api_mod
 
@@ -802,6 +809,7 @@ def test_ai_review_job_reviewer_failed_zero_row_zero_fixup(tmp_path, monkeypatch
     base = git_head(wt)
 
     job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=wt)
+    store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
 
     import curator.api as api_mod
 
@@ -848,6 +856,7 @@ def test_ai_review_job_no_diff_available(tmp_path, monkeypatch):
     job_id = add_job(
         store, state="awaiting_review", base_sha="abc123", worktree="/tmp/nonexistent-wt"
     )
+    store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
 
     import curator.api as api_mod
 
