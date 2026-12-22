@@ -108,52 +108,81 @@ Code review API examples:
 
 ```bash
 # List reviews awaiting human attention
+# Returns: {"reviews": [...], "total": n}
+# waiting = jobs in needs_human or awaiting_review that have commits
 curl -s "http://127.0.0.1:11436/api/reviews?state=waiting&limit=50" \
   -H "Authorization: Bearer $CURATOR_TOKEN"
 
 # Get the diff for a job
-curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/diff" \
+# Query params: base (hex SHA, default=merge base with main), head (hex SHA, default=branch head), context (default=3)
+# Returns: {"job_id","title","brief","base_sha","head_sha","commits":[{"sha","subject","author","at"}],"files":[{"path","old_path","status":"added|modified|deleted|renamed|binary","additions","deletions","generated":bool,"too_large":bool}],"totals":{"files","additions","deletions"},"uncommitted":bool}
+curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/diff?base=&head=&context=3" \
   -H "Authorization: Bearer $CURATOR_TOKEN"
 
 # Get diff for a single file
-curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/diff/file?file_path=src/main.py" \
+# Query params: path (required, must be in diff), base, head, context, from_hunk (for paging)
+# Returns: {"path","old_path","status","hunks":[{"header","old_start","old_lines","new_start","new_lines","lines":[{"type":"context|add|del","old":int|null,"new":int|null,"text"}]}],"too_large":bool,"binary":bool,"next_hunk":int|null}
+curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/diff/file?path=src/main.py&base=&head=&context=3" \
   -H "Authorization: Bearer $CURATOR_TOKEN"
 
-# Expand context lines around a hunk
-curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/diff/lines?file_path=src/main.py&new_start=10&new_end=20&context_lines=5" \
+# Expand context lines around a range
+# Query params: path (required), side=old|new (required), start (line number), end (line number)
+# Returns: {"lines":[{"n","text"}]} - at most 200 lines, changed files only
+curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/diff/lines?path=src/main.py&side=new&start=10&end=20" \
   -H "Authorization: Bearer $CURATOR_TOKEN"
 
 # Get comments for a job
+# Query params: draft (bool), verdict_ref, limit
+# Returns: {"comments":[{"id","path","side":"old|new","line","start_line","body","author","author_kind":"person|ai","severity":"high|medium|low|null","head_sha","outdated":bool,"resolved":bool,"created_at"}]}
 curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/comments?draft=true&limit=200" \
   -H "Authorization: Bearer $CURATOR_TOKEN"
 
-# Post a draft comment
+# Post a draft comment (path empty = general comment, line/start_line optional)
+# Body: {"author_kind":"person|ai","path":"","side":"new","line":10,"start_line":10,"end_line":15,"body":"...","author":"name","severity":"medium","head_sha":"...","suggestion":"..."}
+# Returns: 201 with comment including "draft": true
 curl -s -X POST "http://127.0.0.1:11436/api/jobs/<job_id>/comments" \
   -H "Authorization: Bearer $CURATOR_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"author_kind": "human", "file_path": "src/main.py", "line_start": 10, "line_end": 15, "text": "Consider using a more efficient algorithm here"}'
+  -d '{"author_kind": "person", "path": "src/main.py", "side": "new", "line": 10, "start_line": 10, "end_line": 15, "body": "Consider using a more efficient algorithm here", "author": "reviewer1", "severity": "medium", "head_sha": "abc123..."}'
 
-# Update a draft comment
+# Update a draft comment (or resolved on finalized)
+# Body: {"body"?, "side"?, "line"?, "start_line"?, "end_line"?, "author"?, "severity"?, "resolved"?, "suggestion"?, "draft"?}
 curl -s -X PATCH "http://127.0.0.1:11436/api/comments/<comment_id>" \
   -H "Authorization: Bearer $CURATOR_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"text": "Updated comment text"}'
+  -d '{"body": "Updated comment text"}'
 
 # Delete a draft comment
 curl -s -X DELETE "http://127.0.0.1:11436/api/comments/<comment_id>" \
   -H "Authorization: Bearer $CURATOR_TOKEN"
 
 # Submit a verdict (approve, send_back, disapprove, comment)
+# Body: {"verdict":"approve|send_back|disapprove|comment","body":"...","head_sha":"...","author":"...","idempotency_key":"..."}
+# head_sha must equal current branch head, else 409 {"error":"stale","head_sha":<now>}
+# approve: decision=accepted, state=done
+# send_back: decision=accepted_with_fixes, state=queued (re-queues with fixup brief containing original brief + body + unresolved comments)
+# disapprove: decision=rejected, state=rejected (requires body)
+# comment: publishes drafts, changes no state (no reviews row, no state change)
+# Same idempotency_key returns first answer
 curl -s -X POST "http://127.0.0.1:11436/api/jobs/<job_id>/verdict" \
   -H "Authorization: Bearer $CURATOR_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"verdict": "send_back", "note": "Please fix the error handling", "suggestion": "Add try/except around the API call"}'
+  -d '{"verdict": "send_back", "body": "Please fix the error handling", "head_sha": "abc123...", "author": "reviewer1", "idempotency_key": "verdict-1"}'
 
 # Get file content from the job's branch
-curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/file?file_path=src/main.py&commit=HEAD" \
+# Query params: path (required), ref (commit SHA or HEAD, default=HEAD)
+# Returns: {"path","content","blob_sha","head_sha","eol","final_newline","size"}
+# 1 MB limit (413), UTF-8 only (415), tracked file only
+curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/file?path=src/main.py&ref=HEAD" \
   -H "Authorization: Bearer $CURATOR_TOKEN"
 
-# Commit multiple file edits
+# Commit multiple file edits as one commit
+# Body: {"files":[{"path":"src/main.py","content":"print(\"fixed\")\n"|null,"blob_sha":"...|null","new_path":"?"}],"message":"Fix error handling","head_sha":"...","author":"reviewer1","idempotency_key":"..."}
+# content=null deletes file; blob_sha=null creates new file
+# All files in ONE commit or none
+# 409 stale if head_sha or any blob_sha moved (returns current values)
+# 409 running if job is running; 409 uncommitted if job has uncommitted work in same file
+# Returns: {"head_sha","commit","files_changed":[{"path","action"|"new_path"}],"warnings":[{"path","line","text"}]}
 curl -s -X POST "http://127.0.0.1:11436/api/jobs/<job_id>/edits" \
   -H "Authorization: Bearer $CURATOR_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"edits": [{"file_path": "src/main.py", "content": "print(\"fixed\")\n"}], "commit_message": "Fix error handling"}'
+  -d '{"files": [{"path": "src/main.py", "content": "print(\"fixed\")\n", "blob_sha": "abc123..."}], "message": "Fix error handling", "head_sha": "abc123...", "author": "reviewer1", "idempotency_key": "edit-1"}'
 ```
 
 These modules replace seven hand-written scripts: `oc_free_run.sh`, `queue_run.sh`, `lane.sh`, `provider_status.py`, `stallwatch.sh`, `ocmon.sh`, and `watch_mission.sh`, plus the ad-hoc session cleanup. Section 14 maps each script and each operating lesson to the component that owns it and the test that proves it. The scripts are the acceptance specification, not an implementation shortcut: where they encode a behaviour that cost time or money, the curator must reproduce the fixed behaviour and its regression test.
