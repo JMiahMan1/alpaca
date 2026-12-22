@@ -164,6 +164,17 @@ def _stable_temp_cwd() -> str:
         return _TEMP_CWD
 
 
+def opencode_message_id(message_id: str) -> str:
+    """The delivery id in the form OpenCode accepts: ``msg_`` and word characters.
+
+    Deterministic, so a retry of one occurrence keeps one id and stays idempotent.
+    """
+    raw = str(message_id or "")
+    if re.fullmatch(r"msg_[A-Za-z0-9]+", raw):
+        return raw
+    return "msg_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:26]
+
+
 def resolve_runtime_cwd(preferred: str | None = None) -> str:
     """An existing directory to run a synthetic delivery from, at send time.
 
@@ -509,7 +520,7 @@ class OpenCodeClient:
         if delivery == "follow_up":
             delivery = "queue"
         body = {
-            "id": message_id,
+            "id": opencode_message_id(message_id),
             "text": text,
             "description": description,
             "metadata": metadata or {},

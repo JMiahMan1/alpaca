@@ -432,6 +432,8 @@ class CuratorAPI:
         # (job_id) -> short reason or None. Set by the HTTP service to the
         # live JobDispatcher; without it a worktree/capacity fallback is used.
         self.wait_reason_for: Callable[[str], str | None] | None = None
+        # Set by a server that reviews finished jobs itself.
+        self.server_reviews_jobs = False
         # Optional callback that returns a structured queued reason dict for a
         # queued job, or None when not queued. Set by the HTTP service.
         self.queued_reason_for: Callable[[str], dict[str, Any] | None] | None = None
@@ -2555,6 +2557,7 @@ class CuratorAPI:
 
         # Every candidate failed, timed out, or returned unparseable output:
         # no bogus review row, no bogus fixup, no unhandled traceback.
+        self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": tried})
         return {"status": "reviewer_failed", "reviewer_model": None, "tried": tried}
 
     # ---------------------------------------------------------------- curate
@@ -2741,7 +2744,11 @@ class CuratorAPI:
                 result = supervisor.run(job_id, recheck)
         self._post_run_sweep(job_id)
         status = str(result.get("status"))
-        if status == "awaiting_review" and env_flag("CURATOR_AUTO_AI_REVIEW", default=False):
+        if (
+            status == "awaiting_review"
+            and not self.server_reviews_jobs
+            and env_flag("CURATOR_AUTO_AI_REVIEW", default=False)
+        ):
             # Best-effort background AI review so a finished job does not sit for
             # a human when a high-rated independent reviewer is free. A fixup
             # round re-queues through on_queue_fixup when one is configured;

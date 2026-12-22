@@ -76,6 +76,7 @@ RETRY_IN = re.compile(
     r"retry in ([0-9]+(?:\s*" + _DURATION_UNIT + r")?(?:\s*[0-9]+\s*" + _DURATION_UNIT + r")*)",
     re.IGNORECASE,
 )
+RESETS_AT_UTC_MIDNIGHT = re.compile(r"resets? at (?:UTC midnight|midnight UTC|00:00 UTC)", re.IGNORECASE)
 DURATION_PART = re.compile(r"([0-9]+)\s*(hours?|minutes?|seconds?|h|hr|hrs|m|min|mins|s|sec|secs?)", re.IGNORECASE)
 # Credential-shaped substrings that must never be persisted or displayed.
 SECRET_PATTERNS = (
@@ -133,6 +134,8 @@ def parse_reset(text: str, now_epoch: float | None = None) -> float | None:
     now = now_epoch if now_epoch is not None else time.time()
     match = RETRY_IN.search(text)
     if not match:
+        if RESETS_AT_UTC_MIDNIGHT.search(text):
+            return (int(now) // 86400 + 1) * 86400.0
         return None
     phrase = match.group(1).strip()
     if re.fullmatch(r"\d{12,}", phrase):

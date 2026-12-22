@@ -18,6 +18,7 @@ from typing import Any
 
 from .policy import Constraints, bootstrap_scores, select
 from .probes import RouteProbeState
+from .store import is_route_cooling
 
 #: At most this many AI fixup rounds are queued for one job before escalating
 #: to human review. Keeps the automatic fixup loop bounded.
@@ -29,7 +30,7 @@ BRIEF_MAX_CHARS = 6000
 DIFF_MAX_CHARS = 24000
 
 #: Max independent reviewer candidates tried before giving up.
-MAX_REVIEWER_ATTEMPTS = 3
+MAX_REVIEWER_ATTEMPTS = 5
 #: Default timeout (seconds) for one AI reviewer run.
 DEFAULT_REVIEWER_TIMEOUT_S = 180.0
 
@@ -147,7 +148,7 @@ def rank_reviewer_routes(
             continue
         if not bool(route.get("free")):
             continue
-        if not is_healthy_probe(route):
+        if not is_healthy_probe(route) or is_route_cooling(curator.store, str(route.get("id") or "")):
             continue
         candidates.append(route)
 
@@ -317,6 +318,19 @@ def parse_review_verdict(raw_output: str) -> dict[str, Any]:
     start = text.find("{")
     end = text.rfind("}")
     candidate = text[start : end + 1] if start != -1 and end != -1 and end > start else text
+    # Prose, tool output or code around the verdict can hold braces of its own,
+    # so look for the last complete object that has a verdict.
+    decoder = json.JSONDecoder()
+    position = start
+    while position != -1:
+        try:
+            found, stop = decoder.raw_decode(text, position)
+        except ValueError:
+            position = text.find("{", position + 1)
+            continue
+        if isinstance(found, dict) and "verdict" in found:
+            candidate = text[position:stop]
+        position = text.find("{", stop)
 
     # Strip markdown fences like ```json ... ```.
     cleaned = candidate.strip()

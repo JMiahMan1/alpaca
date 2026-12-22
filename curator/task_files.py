@@ -8,7 +8,9 @@ worked through, without duplicating items across ticks or restarts.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import os
 import re
 import subprocess
 from collections.abc import Callable
@@ -32,8 +34,21 @@ _TITLE_MAX = 120
 ACTIVE_JOB_STATES = frozenset(
     {"requested", "queued", "starting", "running", "paused_checking", "cancelling"}
 )
-COMPLETED_JOB_STATES = frozenset({"done", "awaiting_review", "accepted"})
-FAILED_JOB_STATES = frozenset({"failed", "cancelled"})
+COMPLETED_JOB_STATES = frozenset({"done", "accepted"})
+#: Runs that stopped without finishing; the feeder starts them again.
+RETRY_JOB_STATES = frozenset({"failed", "needs_human", "rejected"})
+#: ``cancelled`` is somebody's decision, so it is never retried on its own.
+FAILED_JOB_STATES = RETRY_JOB_STATES | {"cancelled"}
+ITEM_STATUSES = frozenset({"pending", "dispatched", "in_review", "completed", "failed"})
+DEFAULT_MAX_RETRIES = 2
+
+
+def max_item_retries() -> int:
+    """Automatic retries per item (``CURATOR_TASK_FILE_MAX_RETRIES``)."""
+    try:
+        return max(0, int(os.environ.get("CURATOR_TASK_FILE_MAX_RETRIES", "") or DEFAULT_MAX_RETRIES))
+    except ValueError:
+        return DEFAULT_MAX_RETRIES
 
 
 def _task_key(title: str) -> str:
@@ -270,7 +285,7 @@ def register_task_file(
 
 
 def summarize_task_file(store: Store, tf_row: dict[str, Any]) -> dict[str, Any]:
-    counts = {"pending": 0, "dispatched": 0, "completed": 0, "failed": 0, "total": 0}
+    counts = {"pending": 0, "dispatched": 0, "in_review": 0, "completed": 0, "failed": 0, "total": 0}
     rows = store.fetchall(
         "SELECT status, COUNT(*) AS n FROM task_file_items WHERE task_file_id=? GROUP BY status",
         (tf_row["id"],),
@@ -281,6 +296,99 @@ def summarize_task_file(store: Store, tf_row: dict[str, Any]) -> dict[str, Any]:
         counts[st] = counts.get(st, 0) + n
         counts["total"] += n
     return {**tf_row, "enabled": bool(tf_row["enabled"]), "counts": counts}
+
+
+def _stop_reason(store: Store, job_id: str) -> str:
+    """Why a job last stopped, from its own events."""
+    row = store.fetchone(
+        "SELECT payload_json FROM job_events WHERE job_id=? AND type IN ('FAILED', 'JOB_NEEDS_HUMAN')"
+        " ORDER BY sequence DESC LIMIT 1",
+        (job_id,),
+    )
+    try:
+        return str(json.loads((row or {}).get("payload_json") or "{}").get("reason") or "")[:500]
+    except ValueError:
+        return ""
+
+
+def _sync_item(store: Store, item: dict[str, Any], job_id: str, jstate: str, now: str) -> None:
+    """Make one item's status say what its job's state says.
+
+    Conditional on the status and job it was read with, so a change made in
+    the meantime (an operator's PATCH) is never overwritten.
+    """
+    status = str(item["status"])
+    retries = int(item["retries"] or 0)
+    new_job: str | None = job_id
+    reason = item["last_reason"]
+    auto = 0
+    if jstate in COMPLETED_JOB_STATES:
+        new, auto = "completed", 1
+    elif jstate == "awaiting_review":
+        new = "in_review"
+    elif jstate in ACTIVE_JOB_STATES:
+        new = "dispatched"
+    elif jstate in FAILED_JOB_STATES or not jstate:
+        reason = _stop_reason(store, job_id) or f"job ended {jstate or 'missing'}"
+        if jstate in RETRY_JOB_STATES and retries < max_item_retries():
+            new, retries, new_job = "pending", retries + 1, None
+        else:
+            new = "failed"
+    else:
+        return
+    if not jstate and status == "completed":
+        return  # the job row was pruned after it finished
+    if new == status and auto == int(item["auto_completed"] or 0):
+        return
+    store.execute(
+        "UPDATE task_file_items SET status=?, job_id=?, retries=?, last_reason=?, auto_completed=?, updated_at=?"
+        " WHERE id=? AND status=? AND job_id=?",
+        (new, new_job, retries, reason, auto, now, item["id"], status, job_id),
+    )
+
+
+def _worktree_busy(store: Store, worktree: str) -> bool:
+    marks = ",".join("?" for _ in ACTIVE_JOB_STATES)
+    return store.fetchone(
+        f"SELECT 1 FROM jobs WHERE worktree=? AND state IN ({marks}) LIMIT 1",
+        (worktree, *sorted(ACTIVE_JOB_STATES)),
+    ) is not None
+
+
+def _brief_for(item: dict[str, Any]) -> str:
+    brief = str(item["brief"])
+    if not int(item["retries"] or 0):
+        return brief
+    return (
+        f"{brief}\n"
+        f"This is retry {item['retries']}. The previous run stopped: {item['last_reason'] or 'no reason recorded'}\n"
+        "- Its commits and uncommitted files are still in this worktree. Review them first and build on what is correct.\n"
+        "- Commit working progress early.\n"
+    )
+
+
+def set_task_file_item(
+    store: Store, task_file_id: str, item_id: str, *, status: str | None = None, job_id: str | None = None
+) -> dict[str, Any] | None:
+    """An operator's correction: link an item to a job and/or set its status."""
+    updates, params = ["auto_completed=0", "updated_at=?"], [utc_now_iso()]
+    if status is not None:
+        updates.append("status=?")
+        params.append(status)
+        if status == "pending":
+            updates.append("retries=0")
+    if job_id is not None:
+        updates.append("job_id=?")
+        params.append(job_id)
+    store.execute(
+        f"UPDATE task_file_items SET {', '.join(updates)} WHERE id=? AND task_file_id=?",
+        (*params, item_id, task_file_id),
+    )
+    row = store.fetchone(
+        "SELECT id, title, status, job_id, retries, last_reason FROM task_file_items WHERE id=? AND task_file_id=?",
+        (item_id, task_file_id),
+    )
+    return dict(row) if row is not None else None
 
 
 def tick_task_file(
@@ -332,26 +440,18 @@ def tick_task_file(
         job_id = item["job_id"]
         if retry_failed and st == "failed":
             store.execute(
-                "UPDATE task_file_items SET status='pending', job_id=NULL, updated_at=? WHERE id=?",
+                "UPDATE task_file_items SET status='pending', job_id=NULL, retries=0, updated_at=? WHERE id=?",
                 (now, item["id"]),
             )
             st = "pending"
             job_id = None
-        if st == "dispatched" and job_id:
+        revisit = st in ("dispatched", "in_review") or (st == "completed" and item["auto_completed"])
+        if revisit and job_id:
             jrow = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
             jstate = str(jrow["state"]) if jrow is not None else ""
-            if jstate in COMPLETED_JOB_STATES:
-                store.execute(
-                    "UPDATE task_file_items SET status='completed', updated_at=? WHERE id=?",
-                    (now, item["id"]),
-                )
-            elif jstate in FAILED_JOB_STATES:
-                store.execute(
-                    "UPDATE task_file_items SET status='failed', updated_at=? WHERE id=?",
-                    (now, item["id"]),
-                )
-            elif jstate in ACTIVE_JOB_STATES:
+            if jstate in ACTIVE_JOB_STATES:
                 active_count += 1
+            _sync_item(store, dict(item), str(job_id), jstate, now)
         elif st == "pending" and str(item["task_key"]) not in parsed_keys:
             # Task was checked off or removed from the .md file externally.
             store.execute(
@@ -376,14 +476,18 @@ def tick_task_file(
         slots = max(0, int(tf["max_concurrent"] or 1) - active_count)
         if slots > 0:
             pending_rows = store.fetchall(
-                "SELECT * FROM task_file_items WHERE task_file_id=? AND status='pending' ORDER BY created_at ASC LIMIT ?",
-                (task_file_id, slots),
+                "SELECT * FROM task_file_items WHERE task_file_id=? AND status='pending' ORDER BY created_at ASC",
+                (task_file_id,),
             )
             repo_root = str(tf["repo_root"])
             prefix = tf.get("worktree_prefix") or str(
                 Path(repo_root).parent / f"{Path(repo_root).name}-tf"
             )
             for pitem in pending_rows:
+                if len(dispatched) >= slots:
+                    break
+                if create_worktree and _worktree_busy(store, f"{prefix}-{pitem['task_key'][:8]}"):
+                    continue
                 try:
                     wt_path = (
                         ensure_detached_worktree(repo_root, f"{prefix}-{pitem['task_key'][:8]}")
@@ -392,7 +496,7 @@ def tick_task_file(
                     )
                     payload: dict[str, Any] = {
                         "worktree": wt_path,
-                        "brief": str(pitem["brief"]),
+                        "brief": _brief_for(dict(pitem)),
                         "title": str(pitem["title"]),
                         "kind": str(tf["kind"] or "backend_agentic"),
                         "privacy": str(tf["privacy"] or "dev"),

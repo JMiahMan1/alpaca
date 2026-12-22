@@ -61,7 +61,7 @@ TRANSPORT_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 QUOTA_PATTERNS = re.compile(
-    r"usage limit|insufficient balance|free (?:usage )?limit|quota|exceeded your|daily limit|free-models-per-day|"
+    r"usage limit|insufficient balance|free (?:usage )?limit|quota|exceeded your|daily limit|daily cap|free-models-per-day|"
     r"retry in \d|429|too many requests|rate limit",
     re.IGNORECASE,
 )
@@ -153,7 +153,7 @@ def classify_output(text: str, returncode: int = 0, *, tier: str = "text") -> Pr
     if TOO_LARGE_PATTERNS.search(cleaned):
         return ProbeOutcome("too_large", "request_too_large", error, reset_at)
     if QUOTA_PATTERNS.search(cleaned):
-        state = "quota_exhausted" if re.search(r"quota|usage limit|free (?:usage )?limit|exceeded", cleaned, re.I) else "rate_limited"
+        state = "quota_exhausted" if re.search(r"quota|usage limit|free (?:usage )?limit|exceeded|daily cap", cleaned, re.I) else "rate_limited"
         code = "quota" if state == "quota_exhausted" else "rate_limited"
         return ProbeOutcome(state, code, error, reset_at)
     if CAPACITY_PATTERNS.search(cleaned):

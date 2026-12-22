@@ -548,6 +548,19 @@ def _migration_013(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_014(conn: sqlite3.Connection) -> None:
+    # Task-file items remember how often they were retried and why the last run
+    # stopped. auto_completed marks completions the feeder itself recorded: only
+    # those are revisited, so items an operator integrated by hand stay as set.
+    conn.executescript(
+        """
+        ALTER TABLE task_file_items ADD COLUMN retries INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE task_file_items ADD COLUMN last_reason TEXT;
+        ALTER TABLE task_file_items ADD COLUMN auto_completed INTEGER NOT NULL DEFAULT 0;
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -562,6 +575,7 @@ _MIGRATIONS: Sequence = (
     _migration_011,
     _migration_012,
     _migration_013,
+    _migration_014,
 )
 
 # The harnesses a reminder or subscription may target. Mirrors
@@ -1552,16 +1566,18 @@ def record_route_failure(
     account_id: str | None,
     error_class: str,
     now_epoch: float | None = None,
+    detail: str = "",
 ) -> None:
     """Record a route failure and update cooldown.
 
     Failure classes in curator.router.ROUTE_COOLDOWN_STATES set cooldown_until
-    to now + ROUTE_COOLDOWN_S. Other failure classes (for example caller_error)
+    to now + router.cooldown_seconds (the provider's own reset time when
+    ``detail`` states one). Other failure classes (for example caller_error)
     do not start a cooldown and must not erase an existing one either.
     """
     import time as _time
 
-    from curator.router import ROUTE_COOLDOWN_S, ROUTE_COOLDOWN_STATES
+    from curator.router import ROUTE_COOLDOWN_STATES, cooldown_seconds
 
     now = now_epoch if now_epoch is not None else _time.time()
     now_iso = epoch_to_iso(now)
@@ -1571,7 +1587,7 @@ def record_route_failure(
     if existing:
         failure_count = existing["failure_count"] + 1
         if error_class in ROUTE_COOLDOWN_STATES:
-            cooldown_until = epoch_to_iso(now + ROUTE_COOLDOWN_S)
+            cooldown_until = epoch_to_iso(now + cooldown_seconds(error_class, detail, now))
         else:
             # Non-cooldown failure: keep any existing cooldown untouched.
             cooldown_until = existing["cooldown_until"]
@@ -1586,7 +1602,7 @@ def record_route_failure(
         # Create new record - use passed model_id, provider_id, account_id
         # (routes table has no account_id column; account_id comes from provider_accounts)
         cooldown_until = (
-            epoch_to_iso(now + ROUTE_COOLDOWN_S)
+            epoch_to_iso(now + cooldown_seconds(error_class, detail, now))
             if error_class in ROUTE_COOLDOWN_STATES
             else None
         )

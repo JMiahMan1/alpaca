@@ -48,6 +48,7 @@ from .router import (
     PlanEntry,
     Router,
     TerminalResult,
+    account_scope,
     group_spent_evidence,
     rotate_after_throttle,
 )
@@ -112,6 +113,12 @@ def max_verification_failures() -> int:
     except ValueError:
         return _DEFAULT_MAX_VERIFICATION_FAILURES
     return max(1, value)
+
+
+#: Wait before a job whose routes were tried or cooling runs again, doubled per
+#: requeue. The watchdog still ends a job that requeues without end.
+REQUEUE_BACKOFF_S = 60.0
+REQUEUE_BACKOFF_MAX_S = 900.0
 
 
 def watchdog_config_from_env() -> dict[str, int]:
@@ -1284,7 +1291,16 @@ class Supervisor:
         last_commit_at = iso_to_epoch(commit_row["created_at"]) if commit_row and commit_row.get("created_at") else None
         reference = progress_at or iso_to_epoch(job.get("updated_at")) or iso_to_epoch(job.get("created_at")) or now
         age_s = max(0.0, now - reference)
-        runtime_s = max(0.0, now - (iso_to_epoch(job.get("created_at")) or now))
+        # Runtime of the current run, not time since submission: a job that
+        # queued for an hour was stopped one second after it started (Dec 2026).
+        started_row = self.store.fetchone(
+            "SELECT created_at FROM job_events WHERE job_id=? AND type='JOB_STARTED' ORDER BY sequence DESC LIMIT 1",
+            (job_id,),
+        )
+        started_at = (started_row or {}).get("created_at") or (
+            attempts[0]["started_at"] if attempts else None
+        ) or job.get("created_at")
+        runtime_s = max(0.0, now - (iso_to_epoch(started_at) or now))
 
         if state == "running":
             if age_s >= cfg["no_progress_s"]:
@@ -1587,6 +1603,7 @@ class Supervisor:
         # capacity never got an attempt in. Capacity is temporary, so that job
         # returns to the waiting pool instead of ending in a terminal failure.
         capacity_skips = 0
+        cooldown_skips = 0
         attempted_routes = 0
         # Post-commit verification failures per commit. A model that commits but
         # cannot clear verification must not rotate forever across the fleet.
@@ -1605,6 +1622,7 @@ class Supervisor:
                     {"route_id": entry.route_id, "native_id": entry.native_id,
                      "cooldown_remaining_s": round(entry.cooldown_until - now, 1)},
                 )
+                cooldown_skips += 1
                 continue
             if is_route_cooling(self.store, entry.route_id, now):
                 health = self.store.fetchone(
@@ -1622,12 +1640,13 @@ class Supervisor:
                     {"route_id": entry.route_id, "native_id": entry.native_id,
                      "cooldown_remaining_s": round(cooldown_remaining, 1)},
                 )
+                cooldown_skips += 1
                 continue
             # Check if this entry's route, quota group, or provider is throttled
             entry_quota_group = entry.route.get("quota_group") or entry.concurrency_group
             if (entry.route_id in throttled_groups or
                 entry_quota_group in throttled_groups or
-                entry.provider in throttled_groups):
+                account_scope(entry) in throttled_groups):
                 self.emit(
                     job_id,
                     "THROTTLE_COOLDOWN",
@@ -1724,7 +1743,7 @@ class Supervisor:
                     # (rate/capacity route-level, quota group-level, credit/auth
                     # provider-level) keep sibling routes available: one model
                     # failing never exhausts a whole provider or account.
-                    entry.record_failure(classification, self.clock())
+                    entry.record_failure(classification, self.clock(), outcome.terminal.detail or "")
                     self._persist_route_outcome(
                         job_id, entry, outcome, ok=False, classification=classification
                     )
@@ -1799,12 +1818,17 @@ class Supervisor:
                             throttled_groups.add(quota_group)
                         elif classification in {"credit_error", "auth_error"}:
                             # Account/provider level
-                            throttled_groups.add(entry.provider)
+                            throttled_groups.add(account_scope(entry))
                         else:
                             # Default to concurrency group for backward compatibility
                             throttled_groups.add(entry.concurrency_group)
                         for item in skipped:
                             fallthroughs.append(group_spent_evidence(item, entry, classification))
+                            # The whole account is out, so later jobs must not
+                            # each rediscover it on a sibling model.
+                            self._persist_route_outcome(
+                                job_id, item, outcome, ok=False, classification=classification
+                            )
                         carry_session = str(outcome.terminal.evidence.get("session_id") or "")
                         carry_why = "the previous model was throttled by its provider"
                         self.emit(
@@ -1822,20 +1846,38 @@ class Supervisor:
                     break
             finally:
                 self.router.release(entry)
-        if attempted_routes == 0 and capacity_skips > 0:
-            # Every eligible route was skipped for capacity: the job never got
-            # an attempt in. Capacity is temporary, so this is NOT a terminal
-            # failure: the job returns to the waiting pool ('queued') and the
+        if capacity_skips > 0 or cooldown_skips > 0:
+            # Some eligible routes were only busy or cooling down: they never
+            # said no to this job, even when others it did try failed. (Dec
+            # 2026: one spent quota plus eleven busy routes ended a job as
+            # "every eligible route recorded a terminal outcome".) That is
+            # temporary, so this is NOT a terminal failure: the job returns to the waiting pool ('queued') and the
             # dispatcher re-evaluates it when a lease is released or capacity
             # changes. No leases or pending entries leak: the router released
             # nothing it held, and the worker's finally clears the pending set.
             self._set_state(job_id, "queued")
-            reason = "every eligible route was at capacity; requeued without an attempt"
+            if attempted_routes == 0 and cooldown_skips == 0:
+                # The dispatcher's capacity gate holds the job; no extra wait.
+                reason = "every eligible route was at capacity; requeued without an attempt"
+                retry_after_s = 0.0
+            else:
+                # A cooling route has a free slot, so the gate alone would run
+                # the job again at once. Back off instead of spinning.
+                reason = (
+                    f"no route finished: {attempted_routes} tried, {capacity_skips} at capacity,"
+                    f" {cooldown_skips} cooling down; requeued"
+                )
+                earlier = self.store.fetchone(
+                    "SELECT COUNT(*) AS n FROM job_events WHERE job_id=? AND type='CAPACITY_REQUEUE'", (job_id,)
+                )
+                retry_after_s = min(
+                    REQUEUE_BACKOFF_MAX_S, REQUEUE_BACKOFF_S * 2 ** min(10, int(earlier["n"] if earlier else 0))
+                )
             self.emit(
                 job_id,
                 "CAPACITY_REQUEUE",
                 {"job_id": job_id, "reason": reason, "capacity_skips": capacity_skips,
-                 "attempts": attempts},
+                 "cooldown_skips": cooldown_skips, "attempts": attempts, "retry_after_s": retry_after_s},
             )
             return {
                 "status": "requeued",
@@ -1843,6 +1885,7 @@ class Supervisor:
                 "attempts": attempts,
                 "fallthroughs": fallthroughs,
                 "capacity_skips": capacity_skips,
+                "retry_after_s": retry_after_s,
             }
         self._set_state(job_id, "failed")
         reason = "every eligible route recorded a terminal outcome"
@@ -1897,6 +1940,7 @@ class Supervisor:
                     account_id,
                     classification or outcome.terminal.error_class or "unknown",
                     now,
+                    detail=outcome.terminal.detail or "",
                 )
         except sqlite3.Error as exc:
             self.emit(

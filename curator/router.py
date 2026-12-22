@@ -14,6 +14,7 @@ from enum import Enum
 from typing import Any
 
 from .probes import TERMINAL_FOR_REQUEST
+from .provider_status import parse_reset
 from .scheduler import Lease, LeaseManager
 from .store import utc_now_iso
 
@@ -56,6 +57,43 @@ MAX_ATTEMPTS_PER_JOB = 20
 JOB_TIME_BUDGET_S = 900.0
 # Per-route cooldown seconds after a failure in ROUTE_COOLDOWN_STATES.
 ROUTE_COOLDOWN_S = 120.0
+# A spent quota or an account without credit does not come back in two minutes.
+# Used when the provider names no reset time of its own.
+QUOTA_COOLDOWN_S = 1800.0
+ACCOUNT_COOLDOWN_S = 3600.0
+# Never trust a stated reset further out than this without asking again.
+MAX_COOLDOWN_S = 24 * 3600.0
+
+
+def cooldown_seconds(error_class: str, detail: str = "", now: float | None = None) -> float:
+    """How long a route stays out after ``error_class``, or 0 for no cooldown.
+
+    The provider's own reset time wins ("retry in 2h", "resets at UTC
+    midnight"); otherwise the class decides.
+    """
+    if error_class not in ROUTE_COOLDOWN_STATES:
+        return 0.0
+    if error_class in THROTTLE_SCOPE_STATES and detail:
+        stamp = time.time() if now is None else now
+        reset_at = parse_reset(detail, stamp)
+        if reset_at is not None and reset_at > stamp:
+            return min(MAX_COOLDOWN_S, max(ROUTE_COOLDOWN_S, reset_at - stamp))
+    if error_class == "quota_exhausted":
+        return QUOTA_COOLDOWN_S
+    if error_class in {"credit_error", "auth_error"}:
+        return ACCOUNT_COOLDOWN_S
+    return ROUTE_COOLDOWN_S
+
+
+def account_scope(entry: PlanEntry) -> str:
+    """The account a credit or auth failure applies to.
+
+    ``opencode`` is a harness in front of several accounts, so its provider id
+    is too wide a scope: one empty account would rule out all the others.
+    """
+    if entry.provider == "opencode":
+        return str(entry.route.get("quota_group") or entry.concurrency_group)
+    return entry.provider
 
 
 class Directive(Enum):
@@ -133,12 +171,12 @@ class PlanEntry:
         """Check if this route is in cooldown."""
         return self.cooldown_until > now
 
-    def record_failure(self, error_class: str, now: float) -> None:
+    def record_failure(self, error_class: str, now: float, detail: str = "") -> None:
         """Record a failure and set cooldown."""
         self.failure_count += 1
         self.last_failure_class = error_class
         if error_class in ROUTE_COOLDOWN_STATES:
-            self.cooldown_until = now + ROUTE_COOLDOWN_S
+            self.cooldown_until = now + cooldown_seconds(error_class, detail, now)
 
 
 @dataclass
@@ -191,9 +229,9 @@ def rotate_after_throttle(
         return other, same
     elif error_class in {"credit_error", "auth_error"}:
         # Account/provider scope: all routes from the same provider/account
-        provider = throttled.provider
-        same = [entry for entry in remaining if entry.provider == provider]
-        other = [entry for entry in remaining if entry.provider != provider]
+        scope = account_scope(throttled)
+        same = [entry for entry in remaining if account_scope(entry) == scope]
+        other = [entry for entry in remaining if account_scope(entry) != scope]
         for entry in same:
             entry.status = "skipped_account_wide"
         return other, same

@@ -1218,3 +1218,21 @@ writer check see the same session identity. The supervisor resolves and records 
 session id before/after process exit so PI attempts do not end with
 `session_id = None`, and `verify_no_writer` excludes the current attempt's own
 recorded session ids. OpenCode session behavior is unchanged.
+
+## Job recovery
+
+- **Busy is not failed.** A job ends as `failed` only when every eligible route was tried and failed. If any
+  route was at capacity or cooling down, the job goes back to `queued` (`CAPACITY_REQUEUE`). When routes were
+  tried or cooling it waits first: 60 s, doubled each time, at most 15 minutes.
+- **Cooldowns** last until the reset the provider states ("retry in 2h", "resets at UTC midnight"), at most
+  24 hours. Without one: 30 minutes for a spent quota, 1 hour for missing credit or a refused key, 2 minutes
+  otherwise. They cover every model on that account. `freepi`, `duckai` and `ollama-cloud` are separate
+  accounts even though OpenCode reaches them.
+- **The watchdog's runtime limit** counts from the start of the current run, not from submission.
+- **Task files** retry an item whose job failed or needed a human, up to `CURATOR_TASK_FILE_MAX_RETRIES` times
+  (default 2). The retry keeps the worktree and is told why the last run stopped. After that the item is
+  `failed` with `last_reason`. Cancelled jobs are not retried. An item is `in_review` until its job is `done`.
+- `PATCH /api/task-files/{id}/items/{item_id}` with `status` and/or `job_id` corrects an item after work was
+  integrated by hand. Such an item is not changed again by the feeder.
+- **AI review** runs once per finished job, skips reviewers that are cooling down, and records
+  `AI_REVIEW_EXHAUSTED` when no reviewer gave a usable verdict.

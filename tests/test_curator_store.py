@@ -12,7 +12,7 @@ from curator.store import Store
 
 def test_migrations_apply_in_order_and_record_version(tmp_path):
     store = Store(tmp_path / "curator.db")
-    assert store.schema_version == 13
+    assert store.schema_version == 14
     tables = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='table'")}
     for required in (
         "providers",
@@ -50,7 +50,7 @@ def test_migrations_are_idempotent_on_reopen(tmp_path):
     )
     first.close()
     second = Store(path)
-    assert second.schema_version == 13
+    assert second.schema_version == 14
     # Migration 007: the harness column, defaulted for every pre-existing row.
     assert second.job("job_1")["worktree"] == "/w"
     assert second.job("job_1")["harness"] == "opencode"
@@ -292,8 +292,9 @@ def test_route_health_cooldown_persists_across_store_instances(tmp_path):
     store2 = Store(path)
     assert is_route_cooling(store2, route_id, now_epoch=now + 10)
     assert is_route_cooling(store2, route_id, now_epoch=now + 50)
-    # Cooldown should expire after ROUTE_COOLDOWN_S (120s)
-    assert not is_route_cooling(store2, route_id, now_epoch=now + 200)
+    # A spent quota with no stated reset expires after QUOTA_COOLDOWN_S (30 min)
+    assert is_route_cooling(store2, route_id, now_epoch=now + 200)
+    assert not is_route_cooling(store2, route_id, now_epoch=now + 1900)
     store2.close()
 
 

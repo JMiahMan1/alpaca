@@ -1162,13 +1162,18 @@ def _source_for_adapter(adapter: str) -> str:
     return "online_providers"
 
 
+#: Providers reached through the OpenCode harness that bill their own account.
+#: One of them running out says nothing about the others.
+OPENCODE_SEPARATE_ACCOUNTS = frozenset({"freepi", "duckai", "ollama-cloud"})
+
+
 def quota_group(route: DiscoveredRoute) -> str:
     """Account/quota grouping a route shares with its siblings (section 3.3)."""
     if route.is_local:
         return "local:single-gpu"
     if route.provider == "opencode" and "/" in route.native_id:
         prefix = route.native_id.split("/", 1)[0]
-        if prefix in ("freepi", "duckai"):
+        if prefix in OPENCODE_SEPARATE_ACCOUNTS:
             return f"quota:{prefix}"
     return f"quota:{route.provider}"
 
@@ -1183,7 +1188,7 @@ def concurrency_group(route: DiscoveredRoute) -> str:
         return "account:openrouter-free-daily" if route.free else "account:openrouter-paid"
     if route.provider == "opencode" and "/" in route.native_id:
         prefix = route.native_id.split("/", 1)[0]
-        if prefix in ("freepi", "duckai"):
+        if prefix in OPENCODE_SEPARATE_ACCOUNTS:
             return f"account:{prefix}"
     return f"account:{route.provider}"
 

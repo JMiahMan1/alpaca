@@ -113,7 +113,14 @@ from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_cavea
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route
 from .scheduler import DISPATCH_RESCAN_S, JobDispatcher
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
-from .task_files import register_task_file, summarize_task_file, tick_all_task_files, tick_task_file
+from .task_files import (
+    ITEM_STATUSES,
+    register_task_file,
+    set_task_file_item,
+    summarize_task_file,
+    tick_all_task_files,
+    tick_task_file,
+)
 from .store import (
     MAX_REMINDER_METADATA_BYTES,
     MAX_REMINDER_TEXT_CHARS,
@@ -856,6 +863,9 @@ def create_app(
     auto_ai_review = os.environ.get("CURATOR_AUTO_AI_REVIEW", "").strip().lower() in {"1", "true", "yes"}
     ai_review_lock = threading.Lock()
     ai_review_in_progress: set[str] = set()
+    # This server reviews finished jobs itself, with a fixup queue. The API's own
+    # review thread has none, and both running reviewed every job twice at once.
+    curator.server_reviews_jobs = auto_ai_review
 
     def requeue_submitted(request: RunRequest, job_id: str) -> None:
         """Put a capacity-requeued job back in the dispatcher's waiting pool.
@@ -883,6 +893,7 @@ def create_app(
 
     def run_submitted(request: RunRequest, job_id: str) -> None:
         requeued = False
+        retry_after_s = 0.0
         try:
             # A job cancelled while it waited in the queue must never start:
             # the cancel may have landed between the dispatcher's gate check
@@ -898,6 +909,7 @@ def create_app(
             # attempt and the job is back to 'queued'. Re-enter the waiting
             # pool so a released lease starts it; never leave it stranded.
             requeued = str(getattr(outcome, "status", "") or "") == "requeued"
+            retry_after_s = float((getattr(outcome, "result", None) or {}).get("retry_after_s") or 0.0)
         except Exception as exc:  # a crashed run must still end as failed, never stay queued
             log.exception("curator job %s crashed", job_id)
             # A crash must never flip a job out of 'cancelling': a cancel was
@@ -939,7 +951,16 @@ def create_app(
             # Back in the waiting pool: requeue_submitted re-adds the job to
             # the pending set and the dispatcher queue, where the capacity
             # gates hold it until some eligible group has a free slot.
-            requeue_submitted(request, job_id)
+            if retry_after_s > 0:
+                # Still 'queued' and still pending while it waits: a restart
+                # resumes it and nothing else submits it a second time.
+                with pending_lock:
+                    pending.add(job_id)
+                timer = threading.Timer(retry_after_s, requeue_submitted, args=(request, job_id))
+                timer.daemon = True
+                timer.start()
+            else:
+                requeue_submitted(request, job_id)
 
     def queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int) -> None:
         """Re-queue an AI fixup run on the job's worktree through the priority queue.
@@ -2039,8 +2060,8 @@ def create_app(
         kind = _str_field(body, "kind", default="backend_agentic") or "backend_agentic"
         harness = _str_field(body, "harness", default="opencode") or "opencode"
         model = _str_field(body, "model") or None
-        lane = _int_field(body, "lane", 3, 0, 9) or 3
-        priority = _int_field(body, "priority", 3, 0, 9) or 3
+        lane = _int_field(body, "lane", 3, 0, 9)
+        priority = _int_field(body, "priority", 3, 0, 9)
         max_concurrent = _int_field(body, "max_concurrent", 2, 1, 8) or 2
         enabled = _bool_field(body, "enabled", True)
         worktree_prefix = _str_field(body, "worktree_prefix") or None
@@ -2079,7 +2100,7 @@ def create_app(
         items = [
             dict(r)
             for r in curator.store.fetchall(
-                "SELECT id, task_key, title, status, job_id, worktree, created_at, updated_at FROM task_file_items WHERE task_file_id=? ORDER BY created_at ASC",
+                "SELECT id, task_key, title, status, job_id, worktree, retries, last_reason, created_at, updated_at FROM task_file_items WHERE task_file_id=? ORDER BY created_at ASC",
                 (task_file_id,),
             )
         ]
@@ -2110,6 +2131,22 @@ def create_app(
             curator.store.execute(f"UPDATE task_files SET {",".join(updates)} WHERE id=?", tuple(params))
         fresh = curator.store.fetchone("SELECT * FROM task_files WHERE id=?", (task_file_id,))
         return {"task_file": summarize_task_file(curator.store, dict(fresh))}
+
+    @app.patch("/api/task-files/{task_file_id}/items/{item_id}", dependencies=auth)
+    async def patch_task_file_item_endpoint(task_file_id: str, item_id: str, request: Request) -> dict[str, Any]:
+        body = await optional_json_body(request)
+        status = _str_field(body, "status") or None
+        job_id = _str_field(body, "job_id") or None
+        if status is None and job_id is None:
+            raise HTTPException(status_code=422, detail="give status, job_id, or both")
+        if status is not None and status not in ITEM_STATUSES:
+            raise HTTPException(status_code=422, detail=f"status must be one of: {', '.join(sorted(ITEM_STATUSES))}")
+        if job_id is not None and curator.store.fetchone("SELECT 1 FROM jobs WHERE id=?", (job_id,)) is None:
+            raise HTTPException(status_code=422, detail="no such job")
+        item = set_task_file_item(curator.store, task_file_id, item_id, status=status, job_id=job_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="no such task file item")
+        return {"item": item}
 
     @app.post("/api/task-files/{task_file_id}/tick", dependencies=auth)
     async def tick_task_file_endpoint(task_file_id: str, request: Request) -> dict[str, Any]:
