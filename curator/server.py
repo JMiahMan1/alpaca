@@ -73,6 +73,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, fields
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -115,14 +116,6 @@ from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_cavea
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route
 from .scheduler import DISPATCH_RESCAN_S, JobDispatcher
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
-from .task_files import (
-    ITEM_STATUSES,
-    register_task_file,
-    set_task_file_item,
-    summarize_task_file,
-    tick_all_task_files,
-    tick_task_file,
-)
 from .store import (
     MAX_REMINDER_METADATA_BYTES,
     MAX_REMINDER_TEXT_CHARS,
@@ -137,6 +130,14 @@ from .store import (
     utc_now_iso,
 )
 from .supervisor import TERMINAL_STATES
+from .task_files import (
+    ITEM_STATUSES,
+    register_task_file,
+    set_task_file_item,
+    summarize_task_file,
+    tick_all_task_files,
+    tick_task_file,
+)
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11436
@@ -812,7 +813,8 @@ def create_app(
             ).start()
         # Background availability loop (section 7 of brief): keeps live availability
         # table for EVERY free or free-tier model of EVERY provider.
-        avail_s = int(os.environ.get("CURATOR_AVAILABILITY_S") or 0)
+        # Defaults to 900 seconds (15 minutes) per brief section 7.
+        avail_s = int(os.environ.get("CURATOR_AVAILABILITY_S") or 900)
         if avail_s > 0:
             threading.Thread(
                 target=availability_loop, args=(stop_sweep, avail_s), name="curator-availability", daemon=True
@@ -1321,7 +1323,6 @@ def create_app(
         - Router picks only from this table. Record older than 30 min = unknown and checked before use.
         - When a closed model opens, waiting jobs are started at once.
         """
-        import random
 
         # Initial staggered start: spread first checks over first interval
         if stop.wait(random.uniform(0, min(interval, 60))):
@@ -1385,7 +1386,6 @@ def create_app(
                     paid_only_at = route.get("free_tier_paid_only_at")
                     if route.get("free_tier") and paid_only_at:
                         try:
-                            from datetime import datetime
                             marked = datetime.fromisoformat(str(paid_only_at).replace("Z", "+00:00")).timestamp()
                             if now - marked < 86400:
                                 route_next_check[route_id] = marked + 86400 + random.uniform(0, 60)

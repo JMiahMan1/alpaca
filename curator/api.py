@@ -29,12 +29,12 @@ from .events import event_line
 from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
 from .policy import (
     NOT_A_CHAT_MODEL,
-    is_free_route,
     Constraints,
     FreeExhaustionCertificate,
     Selection,
     active_approvals,
     is_denied,
+    is_free_route,
     select,
 )
 from .pricing import (
@@ -599,7 +599,9 @@ class CuratorAPI:
         text tier proves only that the route answers, the tool-call tier is
         what gates agent jobs. ``both`` runs the text tier and then the
         tool-call tier and reports each, with the tool-call verdict as the
-        top-level state. The result is a redacted route health fragment.
+        top-level state. Direct tiers (``direct_text``, ``direct_tool_call``)
+        hit the provider's OpenAI-compatible endpoint directly. The result is
+        a redacted route health fragment.
         """
         route = self.store.fetchone("SELECT * FROM routes WHERE id=?", (route_id,))
         if route is None:
@@ -617,6 +619,12 @@ class CuratorAPI:
                     # It just answered: an older failure must not keep it out.
                     self.store.execute("UPDATE route_health SET cooldown_until=NULL WHERE route_id=?", (route_id,))
                 return {"route_id": route_id, "tier": tier, "state": outcome.state, "error": outcome.sanitized_error}
+            if tier == "direct_text":
+                outcome = self.probes.probe_direct_text(route)
+                return {"route_id": route_id, "tier": tier, "state": outcome.state, "error": outcome.sanitized_error, "latency_ms": outcome.latency_ms}
+            if tier == "direct_tool_call":
+                outcome = self.probes.probe_direct_tool_call(route)
+                return {"route_id": route_id, "tier": tier, "state": outcome.state, "error": outcome.sanitized_error, "latency_ms": outcome.latency_ms}
             if tier == "both":
                 text = self.probes.probe_text(route)
                 tool = self.probes.probe_tool_call(route)
@@ -937,10 +945,11 @@ class CuratorAPI:
         Includes providers from harness config even if they have no routes yet.
         Returns: {providers: [...], count: N} where each provider has:
         - provider, label
-        - last_direct_check (ISO timestamp)
+        - last_direct_check (Unix timestamp)
         - last_direct_answer (state from direct probe)
-        - next_check_time (ISO timestamp)
-        - direct_probe_status: open_now, closed_until, slow, unknown
+        - next_check_time (Unix timestamp)
+        - closed_until (Unix timestamp, when status is closed_until)
+        - direct_probe_status: open_now, closed_until, slow, unknown, paid_only
         - routes_count, free_routes, free_tier_routes
         """
         from .provider_status import PROVIDER_SPECS
@@ -961,6 +970,7 @@ class CuratorAPI:
             last_check = None
             last_answer = "unknown"
             next_check = None
+            closed_until = None
             status = "unknown"
             slow_count = 0
 
@@ -978,6 +988,14 @@ class CuratorAPI:
                 if dp_reset and (next_check is None or dp_reset < next_check):
                     next_check = dp_reset
 
+                # Track closed_until for throttled states
+                if (
+                    dp_state in {"quota_exhausted", "capacity_limited", "rate_limited"}
+                    and dp_reset
+                    and (closed_until is None or dp_reset < closed_until)
+                ):
+                    closed_until = dp_reset
+
                 # Track slow providers (2+ consecutive failures)
                 if dp_failures >= 2:
                     slow_count += 1
@@ -987,8 +1005,8 @@ class CuratorAPI:
                 status = "slow"
             elif last_answer == "ok":
                 status = "open_now"
-            elif last_answer in {"quota_exhausted", "capacity_limited", "rate_limited"} and next_check:
-                status = f"closed_until_{next_check}"
+            elif last_answer in {"quota_exhausted", "capacity_limited", "rate_limited"} and closed_until:
+                status = "closed_until"
             elif last_answer == "paid_only":
                 status = "paid_only"
             elif last_answer == "probe_failed":
@@ -999,7 +1017,7 @@ class CuratorAPI:
             free_routes = sum(1 for r in routes if is_free_route(r))
             free_tier_routes = sum(1 for r in routes if r.get("free_tier"))
 
-            summary.append({
+            provider_data = {
                 "provider": provider,
                 "label": PROVIDER_LABELS.get(provider, provider),
                 "last_direct_check": last_check,
@@ -1010,7 +1028,11 @@ class CuratorAPI:
                 "free_routes": free_routes,
                 "free_tier_routes": free_tier_routes,
                 "vision_caveat": provider_vision_caveat(provider),
-            })
+            }
+            if closed_until is not None:
+                provider_data["closed_until"] = closed_until
+
+            summary.append(provider_data)
 
         return {"providers": summary, "count": len(summary)}
 
@@ -1554,7 +1576,11 @@ class CuratorAPI:
                 if str(aa.get("job_id") or "") != jid:
                     continue
                 if aa.get("tokens_in") is not None:
-                    tin = int(aa.get("tokens_in") or 0); tout = int(aa.get("tokens_out") or 0); tr = int(aa.get("tokens_reasoning") or 0); tcr = int(aa.get("tokens_cache_read") or 0); tcw = int(aa.get("tokens_cache_write") or 0)
+                    tin = int(aa.get("tokens_in") or 0)
+                    tout = int(aa.get("tokens_out") or 0)
+                    tr = int(aa.get("tokens_reasoning") or 0)
+                    tcr = int(aa.get("tokens_cache_read") or 0)
+                    tcw = int(aa.get("tokens_cache_write") or 0)
                     j_tokens += tin + tout + tr + tcr + tcw
                     rep = pricing.get("representative")
                     if rep:
