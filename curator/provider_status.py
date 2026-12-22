@@ -76,7 +76,7 @@ RETRY_IN = re.compile(
     r"retry in ([0-9]+(?:\s*" + _DURATION_UNIT + r")?(?:\s*[0-9]+\s*" + _DURATION_UNIT + r")*)",
     re.IGNORECASE,
 )
-RESETS_AT_UTC_MIDNIGHT = re.compile(r"resets? at (?:UTC midnight|midnight UTC|00:00 UTC)", re.IGNORECASE)
+RESETS_AT_UTC_MIDNIGHT = re.compile(r"resets? at (?:UTC midnight|midnight UTC|00:00 UTC)|free-models-per-day", re.IGNORECASE)
 DURATION_PART = re.compile(r"([0-9]+)\s*(hours?|minutes?|seconds?|h|hr|hrs|m|min|mins|s|sec|secs?)", re.IGNORECASE)
 # Credential-shaped substrings that must never be persisted or displayed.
 SECRET_PATTERNS = (

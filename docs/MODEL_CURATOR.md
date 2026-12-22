@@ -1241,3 +1241,10 @@ recorded session ids. OpenCode session behavior is unchanged.
   integrated by hand. Such an item is not changed again by the feeder.
 - **AI review** runs once per finished job, skips reviewers that are cooling down, and records
   `AI_REVIEW_EXHAUSTED` when no reviewer gave a usable verdict.
+- **Provider recovery.** A model whose probe failed for a passing reason (quota, capacity, throttle, credit,
+  transport) is excluded from every job, so it is looked at again every 15 minutes, or every 5 while a job is
+  queued, instead of at the 6-hour idle cadence. Each pass probes two models per account: the strongest and the
+  one checked longest ago. When one answers, its blocked siblings are probed at once, old cooldowns are cleared
+  and waiting jobs may use the account immediately. A provider's stated reset is respected; OpenRouter's
+  `free-models-per-day` limit resets at UTC midnight. Probes run on their own thread and never block the API,
+  take a job slot, or use the local GPU.

@@ -31,6 +31,13 @@ TOOL_PROBE_TIMEOUT_S = 240.0
 TEXT_CADENCE_S = 900  # 15 minutes between text probes of an active free route
 IDLE_CADENCE_S = 6 * 3600
 RECHECK_AFTER_RESET_S = 60
+# A model that failed for a passing reason is excluded from every job until a
+# probe says otherwise, so it is looked at again long before IDLE_CADENCE_S.
+RECOVERY_CADENCE_S = 900
+RECOVERY_CADENCE_WAITING_S = 300  # while a job is queued
+RECOVERABLE_STATES = frozenset({
+    "quota_exhausted", "capacity_limited", "rate_limited", "credit_error", "transport_error",
+})
 
 TEXT_PROBE_PROMPT = "Reply with just the word OK."
 TOOL_PROBE_PROMPT = (

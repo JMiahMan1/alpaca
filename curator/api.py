@@ -43,7 +43,13 @@ from .pricing import (
     family_model_key,
     resolve_commercial_rates,
 )
-from .probes import ProbeRunner, RouteProbeState
+from .probes import (
+    RECOVERABLE_STATES,
+    RECOVERY_CADENCE_S,
+    RECOVERY_CADENCE_WAITING_S,
+    ProbeRunner,
+    RouteProbeState,
+)
 from .provider_status import ProviderRegistry, provider_vision_caveat
 from .reviewer import (
     DEFAULT_REVIEWER_TIMEOUT_S,
@@ -76,6 +82,8 @@ PROBE_TIERS = ("text", "tool_call", "both")
 PROBE_SWEEP_MAX = 25
 #: Concurrent probe workers inside one sweep.
 PROBE_SWEEP_WORKERS = 3
+#: Blocked siblings probed at once when an account answers again.
+RECOVERY_SIBLINGS = 6
 
 # Friendly names for the provider summary. A provider without an entry falls
 # back to its registry id, so an unknown provider is still shown, never hidden.
@@ -602,6 +610,9 @@ class CuratorAPI:
                 return {"route_id": route_id, "tier": tier, "state": outcome.state, "error": outcome.sanitized_error}
             if tier == "tool_call":
                 outcome = self.probes.probe_tool_call(route)
+                if outcome.state == "ok":
+                    # It just answered: an older failure must not keep it out.
+                    self.store.execute("UPDATE route_health SET cooldown_until=NULL WHERE route_id=?", (route_id,))
                 return {"route_id": route_id, "tier": tier, "state": outcome.state, "error": outcome.sanitized_error}
             if tier == "both":
                 text = self.probes.probe_text(route)
@@ -694,6 +705,58 @@ class CuratorAPI:
             return {"probed": len(results), "results": results, "skipped": skipped}
         finally:
             self._probe_sweep_lock.release()
+
+    def recover_accounts(self) -> dict[str, Any]:
+        """Look again at models that failed for a passing reason.
+
+        Two per account and pass: the strongest, which jobs want most, and the
+        one checked longest ago, so every model gets its turn (some providers
+        limit each model on its own). When one answers, its account is back and
+        the blocked siblings are probed at once instead of one pass at a time.
+        A model whose provider stated a reset sleeps until then.
+        """
+        from .scoring import strength_rank
+
+        now = self.clock()
+        waiting = self.store.fetchone("SELECT 1 FROM jobs WHERE state='queued' LIMIT 1") is not None
+        cadence = RECOVERY_CADENCE_WAITING_S if waiting else RECOVERY_CADENCE_S
+        accounts: dict[str, list[tuple[float, int, dict[str, Any]]]] = {}
+        for route in self.catalog.routes():
+            native, provider = str(route.get("native_id") or ""), str(route.get("provider_id") or "")
+            if not route.get("free") or not route.get("enabled", 1) or NOT_A_CHAT_MODEL.search(native):
+                continue
+            if str(route.get("privacy_class") or "") == "local" or is_denied(
+                native, provider, "", str(route.get("quota_group") or "")
+            ):
+                continue
+            state = self.probes.state_for(str(route["id"]))
+            if state.tool_state not in RECOVERABLE_STATES or now - (state.tool_at or 0.0) < cadence:
+                continue
+            if (state.tool_reset_at or 0.0) > now:
+                continue
+            accounts.setdefault(str(route.get("quota_group") or provider), []).append(
+                (state.tool_at or 0.0, strength_rank("backend_agentic", route), route)
+            )
+
+        def recover(blocked: list[tuple[float, int, dict[str, Any]]]) -> list[dict[str, Any]]:
+            strongest = min(blocked, key=lambda item: item[1])
+            oldest = min(blocked, key=lambda item: item[0])
+            first = [strongest] if oldest is strongest else [strongest, oldest]
+            results = [self._probe_one(item[2], "tool_call") for item in first]
+            if any(result["state"] == "ok" for result in results):
+                rest = sorted((item for item in blocked if item not in first), key=lambda item: item[1])
+                results += [self._probe_one(item[2], "tool_call") for item in rest[:RECOVERY_SIBLINGS]]
+            return results
+
+        results: list[dict[str, Any]] = []
+        if accounts:
+            with ThreadPoolExecutor(max_workers=PROBE_SWEEP_WORKERS, thread_name_prefix="curator-recover") as pool:
+                for found in pool.map(recover, accounts.values()):
+                    results += found
+        return {
+            "checked": {str(r["native_id"]): r["state"] for r in results},
+            "reopened": [str(r["native_id"]) for r in results if r["state"] == "ok"],
+        }
 
     def _probe_candidates(
         self,

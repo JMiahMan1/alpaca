@@ -76,6 +76,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -697,6 +698,8 @@ def subscription_from_body(body: dict[str, Any]) -> dict[str, Any]:
 # One sweep probes at most this many routes (each is a short tool-call request
 # on a free tier); the rest wait for the next sweep.
 SWEEP_MAX_PROBES = 40
+#: How often blocked accounts are looked at; probes.RECOVERY_CADENCE_* say which are due.
+RECOVERY_POLL_S = 60
 
 
 def reconcile_cancelling_jobs(curator: Any) -> list[str]:
@@ -796,6 +799,10 @@ def create_app(
         if interval > 0:
             threading.Thread(
                 target=sweep_loop, args=(stop_sweep, interval), name="curator-sweep", daemon=True
+            ).start()
+            # Its own thread: a slow provider must not hold up the sweep.
+            threading.Thread(
+                target=recovery_loop, args=(stop_sweep, RECOVERY_POLL_S), name="curator-recovery", daemon=True
             ).start()
         watchdog_s = int(os.environ.get("CURATOR_WATCHDOG_S") or 60)
         if watchdog_s > 0:
@@ -1033,6 +1040,26 @@ def create_app(
 
         threading.Thread(target=_run, name=f"curator-ai-review-{job_id}", daemon=True).start()
 
+    def request_from_row(row: dict[str, Any]) -> RunRequest:
+        """The run a stored job asked for."""
+        return RunRequest(
+            brief_path=row["brief_path"],
+            worktree=row["worktree"],
+            kind=row["kind"],
+            lane=int(row["lane"]),
+            priority=int(row["priority"]),
+            privacy=row["privacy"],
+            requested_by=row["requested_by"],
+            model=row["requested_model"] or None,
+            # The caller's constraints come back with the job: a resumed
+            # run asks for the same thing the interrupted one did.
+            min_context=row["min_context"],
+            needs_vision=bool(row["needs_vision"]),
+            small_fix=bool(row["small_fix"]),
+            owner_scope=row["owner_scope"] or "",
+            harness=str(row["harness"] or "opencode"),
+        )
+
     def resume_interrupted() -> list[str]:
         """Queue again the jobs a restart cut off.
 
@@ -1066,23 +1093,7 @@ def create_app(
                 curator.supervisor.emit(job_id, "FAILED", {"job_id": job_id, "reason": "worktree or brief gone after a restart"})
                 curator.store.execute("UPDATE jobs SET state='failed' WHERE id=?", (job_id,))
                 continue
-            run = RunRequest(
-                brief_path=row["brief_path"],
-                worktree=row["worktree"],
-                kind=row["kind"],
-                lane=int(row["lane"]),
-                priority=int(row["priority"]),
-                privacy=row["privacy"],
-                requested_by=row["requested_by"],
-                model=row["requested_model"] or None,
-                # The caller's constraints come back with the job: a resumed
-                # run asks for the same thing the interrupted one did.
-                min_context=row["min_context"],
-                needs_vision=bool(row["needs_vision"]),
-                small_fix=bool(row["small_fix"]),
-                owner_scope=row["owner_scope"] or "",
-                harness=str(row["harness"] or "opencode"),
-            )
+            run = request_from_row(row)
             # An interrupted job is queued again, never fake-running: it waits
             # for its capacity gates like any fresh submission.
             curator.store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
@@ -1175,7 +1186,7 @@ def create_app(
             if is_denied(native, provider, "", str(route.get("quota_group") or "")):
                 continue
             state = curator.probes.state_for(str(route["id"]))
-            if state.tool_state == "unknown":
+            if state.tool_state == "unknown" and state.tool_at is None:
                 candidates.append((0, route))
             elif curator.probes.due(str(route["id"]), "tool_call", idle=True):
                 candidates.append((1, route))
@@ -1254,6 +1265,27 @@ def create_app(
             if stop.wait(interval):
                 return
 
+    def recover_once() -> dict[str, Any]:
+        """Recheck blocked accounts; let waiting jobs use what came back."""
+        result = curator.recover_accounts()
+        if result["checked"]:
+            log.info("curator recovery: %s", result["checked"])
+        if result["reopened"]:
+            for job_id in jobs_pool.queued_ids():
+                row = curator.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+                if row is not None:
+                    jobs_pool.update_groups(job_id, eligible_groups(curator, request_from_row(row)))
+        return result
+
+    def recovery_loop(stop: threading.Event, interval: int) -> None:
+        while not stop.wait(interval):
+            try:
+                recover_once()
+            except Exception:
+                log.exception("curator recovery failed")
+
+    app.state.recover_once = recover_once
+
     def watchdog_loop(stop: threading.Event, interval: int) -> None:
         # Give jobs a moment to start before the first inspection.
         if stop.wait(min(interval, 30)):
@@ -1303,7 +1335,8 @@ def create_app(
         if not curator.can_probe():
             raise HTTPException(status_code=503, detail="no probe runner or harness configured")
         try:
-            result = curator.probe_route(route_id, tier)
+            # Off the event loop: a probe can take minutes and must not stop the API.
+            result = await run_in_threadpool(curator.probe_route, route_id, tier)
         except LocalProbeBusy as exc:
             # A local single-gpu probe is already running: refuse fast instead of
             # stacking a second 30 GB GGUF swap on llama-server.
@@ -1325,7 +1358,8 @@ def create_app(
         if not curator.can_probe():
             raise HTTPException(status_code=503, detail="no probe runner or harness configured")
         try:
-            return curator.run_probe_sweep(
+            return await run_in_threadpool(
+                curator.run_probe_sweep,
                 limit,
                 free_only=bool(body.get("free_only", True)),
                 unknown_first=bool(body.get("unknown_first", True)),
@@ -1441,7 +1475,7 @@ def create_app(
         lane = body.pop("lane", None)
         if lane is not None and (isinstance(lane, bool) or not isinstance(lane, int) or not 0 <= lane <= 9):
             raise HTTPException(status_code=422, detail="lane must be an integer from 0 to 9")
-        selection = curator.curate(constraints_from(body))
+        selection = await run_in_threadpool(curator.curate, constraints_from(body))
         result = selection.as_dict()
         # Enrich each ranked candidate with the catalog facts the preview shows:
         # context window, vision support, and the provider's vision caveat.
@@ -1663,7 +1697,8 @@ def create_app(
         body = await optional_json_body(request)
         auto_fixup = bool(body.get("auto_fixup", True))
 
-        return curator.ai_review_job(
+        return await run_in_threadpool(
+            curator.ai_review_job,
             job_id,
             auto_fixup=auto_fixup,
             max_fixup_rounds=MAX_AI_FIXUP_ROUNDS,
@@ -1711,7 +1746,7 @@ def create_app(
                     roots.append(candidate)
         from .worktree_cleanup import cleanup_merged_worktrees
 
-        return cleanup_merged_worktrees(curator.store, roots, dry_run=dry_run)
+        return await run_in_threadpool(cleanup_merged_worktrees, curator.store, roots, dry_run=dry_run)
 
     # ------------------------------------------------------- notifications
     # Session reminders and job-event subscriptions (docs/MODEL_CURATOR.md
@@ -2079,7 +2114,7 @@ def create_app(
             max_concurrent=max_concurrent,
             enabled=enabled,
         )
-        tick_res = tick_task_file(curator.store, str(row["id"]), submit_job_payload)
+        tick_res = await run_in_threadpool(tick_task_file, curator.store, str(row["id"]), submit_job_payload)
         updated = curator.store.fetchone("SELECT * FROM task_files WHERE id=?", (row["id"],))
         return {
             "task_file": summarize_task_file(curator.store, dict(updated)) if updated else row,
@@ -2152,7 +2187,9 @@ def create_app(
     async def tick_task_file_endpoint(task_file_id: str, request: Request) -> dict[str, Any]:
         body = await optional_json_body(request)
         retry_failed = _bool_field(body, "retry_failed", False)
-        return tick_task_file(curator.store, task_file_id, submit_job_payload, retry_failed=retry_failed)
+        return await run_in_threadpool(
+            tick_task_file, curator.store, task_file_id, submit_job_payload, retry_failed=retry_failed
+        )
 
     @app.delete("/api/task-files/{task_file_id}", dependencies=auth)
     def delete_task_file_endpoint(task_file_id: str) -> dict[str, Any]:

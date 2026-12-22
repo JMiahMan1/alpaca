@@ -366,6 +366,22 @@ class JobDispatcher:
             self._queued = [e for e in self._queued if e.job_id != job_id]
             return len(self._queued) < before
 
+    def queued_ids(self) -> list[str]:
+        with self._lock:
+            return [entry.job_id for entry in self._queued]
+
+    def update_groups(self, job_id: str, groups: Sequence[str]) -> None:
+        """Replace the groups a waiting job may run on, and check its gates.
+
+        Groups are worked out at submission; a provider that comes back later
+        would otherwise never start a job that was already waiting.
+        """
+        with self._lock:
+            for entry in self._queued:
+                if entry.job_id == job_id and groups:
+                    entry.groups = tuple(dict.fromkeys(str(group) for group in groups if group))
+            self._rescan_locked()
+
     def shutdown(self, wait: bool = False, cancel_futures: bool = True) -> None:
         with self._lock:
             self._closed = True
