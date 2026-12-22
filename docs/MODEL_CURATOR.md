@@ -1232,6 +1232,9 @@ recorded session ids. OpenCode session behavior is unchanged.
 - **Task files** retry an item whose job failed or needed a human, up to `CURATOR_TASK_FILE_MAX_RETRIES` times
   (default 2). The retry keeps the worktree and is told why the last run stopped. After that the item is
   `failed` with `last_reason`. Cancelled jobs are not retried. An item is `in_review` until its job is `done`.
+- **A rejected review** moves the job to `rejected` at the next `reconcile-pushed`, not to `done`. Its task-file
+  item is retried with the review note in the brief. When you send the fix as a job of your own instead, link
+  that job to the item first.
 - `PATCH /api/task-files/{id}/items/{item_id}` with `status` and/or `job_id` corrects an item after work was
   integrated by hand. Such an item is not changed again by the feeder.
 - **AI review** runs once per finished job, skips reviewers that are cooling down, and records

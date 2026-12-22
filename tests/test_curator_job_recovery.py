@@ -244,3 +244,19 @@ def test_an_item_waits_for_a_busy_worktree_and_others_go_ahead(store, tmp_path):
     assert [item["title"] for item in result["dispatched"]] == ["Task number 1 here"]
     subprocess.run(["git", "-C", str(repo), "worktree", "prune"], check=True)
     assert json.dumps(feed.payloads[0]["worktree"]) != json.dumps(busy)
+
+
+def test_rejected_work_is_never_done_and_its_note_reaches_the_retry(store, tmp_path):
+    from curator.api import CuratorAPI
+
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path)))
+    feed = Feed(store, tmp_path)
+    feed.tick()
+    feed.end("awaiting_review")
+    feed.tick()
+    api.record_review("job_1", "rejected", "the value is never used")
+    result = api.reconcile_pushed_jobs(fetch=False, search_roots=[])
+    assert result["jobs"] == [{"job_id": "job_1", "decision": "rejected"}]
+    assert api.job("job_1")["state"] == "rejected"
+    feed.tick()
+    assert len(feed.payloads) == 2 and "the value is never used" in feed.payloads[1]["brief"]

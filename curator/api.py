@@ -1924,10 +1924,11 @@ class CuratorAPI:
         test repos without a reachable remote never fail reconciliation.
 
         Pass one: any job in awaiting_review/needs_human that already carries a
-        final review decision (accepted / accepted_with_fixes / rejected /
+        final review decision (accepted / accepted_with_fixes /
         ai_reviewed_committed / committed_and_pushed) is marked done with
         PUSHED_RECONCILED (decision='already_reviewed') and included in
-        ``reconciled``.
+        ``reconciled``. A job whose last decision is ``rejected`` moves to the
+        ``rejected`` state instead.
 
         Pass two: remaining unreviewed jobs resolve their committed SHA from the
         latest COMMIT event payload or ``git rev-parse HEAD`` and check
@@ -2081,7 +2082,16 @@ class CuratorAPI:
                 "SELECT decision FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1",
                 (job_id,),
             )
-            if existing and str(existing["decision"]) in FINAL_DECISIONS:
+            if existing and str(existing["decision"]) == "rejected":
+                # Out of the backlog, but never 'done': that would count refused
+                # work as finished and tick off its task-file item.
+                self.store.execute(
+                    "UPDATE jobs SET state='rejected', updated_at=? WHERE id=?", (utc_now_iso(), job_id)
+                )
+                self.store.append_event(job_id, "REJECTED_RECONCILED", {"job_id": job_id})
+                reconciled += 1
+                out.append({"job_id": job_id, "decision": "rejected"})
+            elif existing and str(existing["decision"]) in FINAL_DECISIONS:
                 self._set_state_done(job_id)
                 self.store.append_event(
                     job_id,

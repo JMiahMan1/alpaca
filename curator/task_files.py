@@ -301,12 +301,13 @@ def summarize_task_file(store: Store, tf_row: dict[str, Any]) -> dict[str, Any]:
 def _stop_reason(store: Store, job_id: str) -> str:
     """Why a job last stopped, from its own events."""
     row = store.fetchone(
-        "SELECT payload_json FROM job_events WHERE job_id=? AND type IN ('FAILED', 'JOB_NEEDS_HUMAN')"
+        "SELECT payload_json FROM job_events WHERE job_id=? AND type IN ('FAILED', 'JOB_NEEDS_HUMAN', 'REVIEWED')"
         " ORDER BY sequence DESC LIMIT 1",
         (job_id,),
     )
     try:
-        return str(json.loads((row or {}).get("payload_json") or "{}").get("reason") or "")[:500]
+        payload = json.loads((row or {}).get("payload_json") or "{}")
+        return str(payload.get("reason") or payload.get("note") or "")[:1000]
     except ValueError:
         return ""
 
