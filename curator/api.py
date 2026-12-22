@@ -1413,7 +1413,11 @@ class CuratorAPI:
                 if str(aa.get("job_id") or "") != jid:
                     continue
                 if aa.get("tokens_in") is not None:
-                    tin = int(aa.get("tokens_in") or 0); tout = int(aa.get("tokens_out") or 0); tr = int(aa.get("tokens_reasoning") or 0); tcr = int(aa.get("tokens_cache_read") or 0); tcw = int(aa.get("tokens_cache_write") or 0)
+                    tin = int(aa.get("tokens_in") or 0)
+                    tout = int(aa.get("tokens_out") or 0)
+                    tr = int(aa.get("tokens_reasoning") or 0)
+                    tcr = int(aa.get("tokens_cache_read") or 0)
+                    tcw = int(aa.get("tokens_cache_write") or 0)
                     j_tokens += tin + tout + tr + tcr + tcw
                     rep = pricing.get("representative")
                     if rep:
@@ -1738,7 +1742,8 @@ class CuratorAPI:
         try:
             from .harness import canonical
         except Exception:
-            canonical = lambda value: str(value or "")  # type: ignore[assignment]
+            def canonical(value):
+                return str(value or "")  # type: ignore[assignment]
         worktree = str(row.get("worktree") or "")
         wt_key = canonical(worktree) if worktree else ""
         blocking_job_id = None

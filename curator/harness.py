@@ -652,17 +652,7 @@ class OpenCodeClient:
             # Continue an existing session on this model (throttle rotation).
             argv += ["-s", session_id]
         argv.append(prompt)
-        # Environment for job children: disable daemons, set nice level.
-        job_env = os.environ.copy()
-        job_env.update({
-            # Disable Gradle daemon (idle daemon used 4 GB in production)
-            "GRADLE_OPTS": "-Dorg.gradle.daemon=false " + job_env.get("GRADLE_OPTS", ""),
-            # Disable Kotlin daemon
-            "KOTLIN_DAEMON_ENABLED": "false",
-            # Disable other common daemons
-            "NPM_CONFIG_CACHE": "/tmp/.npm-cache",
-            "YARN_ENABLE_PERSISTENT_CACHE": "false",
-        })
+        job_env = _job_env()
         with open(log_path, "ab") if log_path else contextlib.nullcontext(subprocess.DEVNULL) as handle:
             proc = subprocess.Popen(
                 argv,
@@ -673,9 +663,8 @@ class OpenCodeClient:
                 text=True,
                 start_new_session=True,
                 env=job_env,
-                # Run at lower priority than the API server (nice 10)
-                preexec_fn=lambda: os.nice(10),
             )
+            _nice_process(proc)  # below the API server
         return RunHandle(proc, log_path)
 
     def sessions_in_worktree(self, worktree: str, *, cwd: str | None = None) -> list[dict[str, Any]]:

@@ -124,10 +124,7 @@ def _base_repo_for_worktree(worktree: Path) -> Path | None:
     if not raw:
         return None
     common_path = Path(raw)
-    if not common_path.is_absolute():
-        common_path = (worktree / common_path).resolve()
-    else:
-        common_path = common_path.resolve()
+    common_path = (worktree / common_path).resolve() if not common_path.is_absolute() else common_path.resolve()
     # common dir is usually <base>/.git; the base repo is its parent.
     if common_path.name == ".git":
         return common_path.parent
@@ -247,10 +244,7 @@ def _gitdir_points_into(candidate: Path, other_worktree: Path) -> bool:
     if not target:
         return False
     target_path = Path(target)
-    if not target_path.is_absolute():
-        target_path = (other_worktree / target_path).resolve()
-    else:
-        target_path = target_path.resolve()
+    target_path = (other_worktree / target_path).resolve() if not target_path.is_absolute() else target_path.resolve()
     try:
         cand = candidate.resolve()
     except OSError:

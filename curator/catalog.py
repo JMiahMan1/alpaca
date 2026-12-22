@@ -551,7 +551,7 @@ def discover_openrouter_public(
         top_provider = item.get("top_provider") if isinstance(item.get("top_provider"), dict) else {}
         context_tokens = _int_or_none(item.get("context_length") or item.get("context_tokens"))
         output_tokens = _int_or_none(top_provider.get("max_completion_tokens") or item.get("max_output_tokens"))
-        architecture = item.get("architecture") if isinstance(item.get("architecture"), dict) else item.get("architecture")
+        architecture = item.get("architecture")
         supported_parameters = item.get("supported_parameters")
         created = item.get("created")
         card = {

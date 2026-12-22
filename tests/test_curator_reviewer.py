@@ -11,7 +11,6 @@ from pathlib import Path
 from curator.api import CuratorAPI, LocalProbeBusy
 from curator.reviewer import (
     DEFAULT_REVIEWER_TIMEOUT_S,
-    MAX_AI_FIXUP_ROUNDS,
     MAX_REVIEWER_ATTEMPTS,
     build_fixup_brief,
     build_review_prompt,
@@ -867,3 +866,17 @@ def row_state(store, job_id):
     row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
     return row["state"] if row else None
 
+
+
+def test_a_huge_change_still_fits_one_argument_and_hides_no_file():
+    from curator.reviewer import PROMPT_MAX_BYTES, bounded_diff, build_review_prompt
+
+    small = "diff --git a/a.py b/a.py\n+x = 1\n"
+    big = "diff --git a/web/big one.js b/web/big one.js\n" + "+\u00e9\n" * 90_000
+    shown = bounded_diff(small + big, "abc", "def")
+    assert "+x = 1" in shown and len(shown) < 90_000
+    assert "git diff abc def -- 'web/big one.js'" in shown
+    assert bounded_diff(small, "abc", "def") == small
+    prompt = build_review_prompt({"brief": "\u00e9" * 16_000, "diff": "\u00e9" * 80_000, "report": {"x": "y" * 90_000}})
+    assert len(prompt.encode()) < PROMPT_MAX_BYTES + 200 < 131_072
+    assert "CUT HERE" in prompt

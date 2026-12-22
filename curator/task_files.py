@@ -146,7 +146,7 @@ def parse_markdown_tasks(md_text: str, source_label: str = "tasks.md") -> list[d
                         block.append(nxt.strip())
                     idx += 1
                 if mark == " ":
-                    raw_title = item_head.split(" — ", 1)[0].split(": ", 1)[0]
+                    raw_title = item_head.split(" \u2014 ", 1)[0].split(": ", 1)[0]
                     if len(raw_title.strip()) < 10:
                         raw_title = item_head
                     add_task(raw_title, heading, "\n".join(block))

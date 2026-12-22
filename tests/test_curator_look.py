@@ -1,3 +1,4 @@
+# ruff: noqa: SIM117
 """Tests for the curator look command."""
 
 from __future__ import annotations

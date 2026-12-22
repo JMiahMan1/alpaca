@@ -9,10 +9,8 @@ from fastapi.testclient import TestClient
 
 from curator.api import CuratorAPI
 from curator.catalog import (
-    Catalog,
     HttpResponse,
     discover_openrouter_public,
-    route_from_native,
 )
 from curator.pricing import (
     calculate_cost_microusd,
@@ -199,10 +197,10 @@ def test_refresh_catalog_does_not_call_openrouter_public_when_hermetic(store, tm
     monkeypatch.setenv("CURATOR_NO_ONLINE", "1")
     api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path)))
     # engines passed => hermetic/local-only per brief
-    report = api.refresh_catalog(engines=[("main", "http://127.0.0.1:1")])
+    api.refresh_catalog(engines=[("main", "http://127.0.0.1:1")])
     assert called["n"] == 0
     # also when NO_ONLINE is set without engines
-    report2 = api.refresh_catalog()
+    api.refresh_catalog()
     assert called["n"] == 0
 
 

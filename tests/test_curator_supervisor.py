@@ -2091,7 +2091,7 @@ def test_writer_still_active_after_settle_wait_fails(store, worktree, harness, t
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     supervisor = make_supervisor(store, harness, scripted_launcher([]), clock)
-    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    create_job(supervisor, worktree, write_brief(tmp_path))
 
     def fake_interrupt(client, wt, **kwargs):
         return ["ses_leftover"]
