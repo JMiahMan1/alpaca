@@ -275,6 +275,7 @@ async def test_sharedllm_benchmark_leaves_effort_to_the_profile(monkeypatch, tmp
     monkeypatch.setattr(
         shared.context_awareness, "estimate_prompt_tokens", lambda messages, **kwargs: 8
     )
+    monkeypatch.setattr(shared, "_model_temperature", lambda model: 0.7)
 
     bench = shared.SharedLLMModelBenchmark()
     result = await bench.query_model("demo:latest", True, "hello", max_tokens=32)
