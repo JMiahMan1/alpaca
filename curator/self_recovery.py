@@ -114,6 +114,8 @@ def decide(store: Store, job: dict[str, Any], now: float, *, alive: Callable[[di
         return Decision("leave", "a newer job took over this worktree")
     if not Path(worktree).is_dir() or not Path(str(job.get("brief_path") or "")).is_file():
         return Decision("leave", "worktree or brief is gone")
+    if not _git(worktree, "rev-parse", "--git-dir"):
+        return Decision("leave", "the folder is no longer a git worktree")
     row = store.fetchone("SELECT COUNT(*) AS n FROM job_events WHERE job_id=? AND type='JOB_RECOVERED'", (job_id,))
     tries = int(row["n"]) if row else 0
     if tries >= max_recoveries():

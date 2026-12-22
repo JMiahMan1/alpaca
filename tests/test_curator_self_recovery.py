@@ -108,6 +108,14 @@ def test_a_job_whose_folder_is_gone_is_left(world):
     assert decide(store, dict(row, worktree="/nowhere")).action == "leave"
 
 
+def test_a_folder_without_git_is_left(world, tmp_path):
+    store, job, event, *_ = world
+    row = job()
+    event("FAILED", NOW - 3000, reason="crashed")
+    (tmp_path / "plain").mkdir()
+    assert decide(store, dict(row, worktree=str(tmp_path / "plain"))).action == "leave"
+
+
 def test_the_brief_keeps_every_word_and_never_nests(world):
     _store, job, _event, tree, brief = world
     row = dict(job())
