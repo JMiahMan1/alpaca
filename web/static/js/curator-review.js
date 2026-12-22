@@ -54,222 +54,346 @@ function reviewDecisionClass(decision) {
     return 'curator-unknown';
 }
 
-function commentTypeClass(type) {
-    if (type === 'human') return 'curator-comment-human';
-    if (type === 'ai') return 'curator-comment-ai';
-    if (type === 'system') return 'curator-comment-system';
+function commentTypeClass(authorKind) {
+    if (authorKind === 'person') return 'curator-comment-human';
+    if (authorKind === 'ai') return 'curator-comment-ai';
     return 'curator-comment-unknown';
 }
 
-function commentTypeLabel(type) {
-    if (type === 'human') return 'Human';
-    if (type === 'ai') return 'AI finding';
-    if (type === 'system') return 'System';
+function commentTypeLabel(authorKind) {
+    if (authorKind === 'person') return 'Human';
+    if (authorKind === 'ai') return 'AI finding';
     return 'Unknown';
 }
 
-// Parse a unified diff and return an array of file diffs.
-// Each file diff: { oldPath, newPath, hunks: [{ oldStart, oldLines, newStart, newLines, lines: [{ type, oldNum, newNum, content }] }] }
-function parseDiff(diffText) {
-    if (!diffText) return [];
-    const files = [];
-    const lines = diffText.split('\n');
-    let i = 0;
-    while (i < lines.length) {
-        const line = lines[i];
-        if (line.startsWith('diff --git ')) {
-            // The next two lines should be --- a/... and +++ b/...
-            let oldPath = '';
-            let newPath = '';
-            if (i + 1 < lines.length && lines[i + 1].startsWith('--- ')) {
-                const m = lines[i + 1].match(/--- a\/(.*)/);
-                if (m) oldPath = m[1];
-            }
-            if (i + 2 < lines.length && lines[i + 2].startsWith('+++ ')) {
-                const m = lines[i + 2].match(/\+\+\+ b\/(.*)/);
-                if (m) newPath = m[1];
-            }
-            i += 3; // skip diff --git, ---, +++
-            const hunks = [];
-            while (i < lines.length && !lines[i].startsWith('diff --git ')) {
-                const hunkLine = lines[i];
-                if (hunkLine.startsWith('@@')) {
-                    const hunkMatch = hunkLine.match(/@@ -(\d+),?(\d*) \+(\d+),?(\d*) @@/);
-                    if (hunkMatch) {
-                        const oldStart = parseInt(hunkMatch[1], 10);
-                        const oldLines = hunkMatch[2] ? parseInt(hunkMatch[2], 10) : 1;
-                        const newStart = parseInt(hunkMatch[3], 10);
-                        const newLines = hunkMatch[4] ? parseInt(hunkMatch[4], 10) : 1;
-                        const hunkLines = [];
-                        let oldNum = oldStart;
-                        let newNum = newStart;
-                        i++;
-                        while (i < lines.length && !lines[i].startsWith('@@') && !lines[i].startsWith('diff --git ')) {
-                            const contentLine = lines[i];
-                            let type = 'context';
-                            if (contentLine.startsWith('+')) {
-                                type = 'add';
-                                hunkLines.push({ type, oldNum: null, newNum, content: contentLine.slice(1) });
-                                newNum++;
-                            } else if (contentLine.startsWith('-')) {
-                                type = 'remove';
-                                hunkLines.push({ type, oldNum, newNum: null, content: contentLine.slice(1) });
-                                oldNum++;
-                            } else {
-                                hunkLines.push({ type, oldNum, newNum, content: contentLine.slice(1) });
-                                oldNum++;
-                                newNum++;
-                            }
-                            i++;
-                        }
-                        hunks.push({ oldStart, oldLines, newStart, newLines, lines: hunkLines });
-                        continue; // already incremented i
-                    }
-                }
-                i++;
-            }
-            files.push({ oldPath, newPath, hunks });
-        } else {
-            i++;
-        }
-    }
-    return files;
+function severityClass(severity) {
+    if (severity === 'high') return 'curator-severity-high';
+    if (severity === 'medium') return 'curator-severity-medium';
+    if (severity === 'low') return 'curator-severity-low';
+    return '';
 }
 
-// Render a file diff as HTML with line numbers and comment anchors.
-function renderFileDiff(fileDiff, commentsByLine) {
-    const fileName = escapeHtml(fileDiff.newPath || fileDiff.oldPath || 'unknown');
-    let html = `<div class="curator-diff-file" data-file="${escapeHtml(fileDiff.newPath || fileDiff.oldPath)}">
-        <div class="curator-diff-file-header">${fileName}</div>
-        <div class="curator-diff-hunks">`;
-    fileDiff.hunks.forEach((hunk) => {
-        html += `<div class="curator-diff-hunk">`;
-        hunk.lines.forEach((line) => {
-            const lineKey = `${fileDiff.newPath || fileDiff.oldPath}:${line.newNum || line.oldNum}`;
-            const comments = commentsByLine[lineKey] || [];
-            const hasComments = comments.length > 0;
-            const lineClass = line.type === 'add' ? 'curator-diff-add' : (line.type === 'remove' ? 'curator-diff-remove' : '');
-            const oldNum = line.oldNum != null ? `<span class="curator-diff-line-num curator-diff-old-num" data-line="${line.oldNum}">${line.oldNum}</span>` : '<span class="curator-diff-line-num curator-diff-old-num"></span>';
-            const newNum = line.newNum != null ? `<span class="curator-diff-line-num curator-diff-new-num" data-line="${line.newNum}">${line.newNum}</span>` : '<span class="curator-diff-line-num curator-diff-new-num"></span>';
-            const commentIcon = hasComments
-                ? `<button type="button" class="curator-comment-toggle curator-comment-toggle-has" data-line-key="${escapeHtml(lineKey)}" aria-label="${comments.length} comment${comments.length === 1 ? '' : 's'}">💬</button>`
-                : `<button type="button" class="curator-comment-toggle" data-line-key="${escapeHtml(lineKey)}" aria-label="Add comment">💬</button>`;
-            const commentHtml = hasComments
-                ? `<div class="curator-comment-thread d-none" data-line-key="${escapeHtml(lineKey)}">
-                    ${comments.map(c => renderComment(c)).join('')}
-                    <form class="curator-comment-form" data-line-key="${escapeHtml(lineKey)}">
-                        <textarea class="curator-comment-input" placeholder="Add a comment..." maxlength="2000" aria-label="Comment"></textarea>
-                        <div class="curator-comment-form-actions">
-                            <button type="submit" class="btn btn-primary btn-sm">Comment</button>
-                            <button type="button" class="btn btn-secondary btn-sm curator-comment-cancel">Cancel</button>
-                        </div>
-                    </form>
-                  </div>`
-                : `<div class="curator-comment-thread d-none" data-line-key="${escapeHtml(lineKey)}">
-                    <form class="curator-comment-form" data-line-key="${escapeHtml(lineKey)}">
-                        <textarea class="curator-comment-input" placeholder="Add a comment..." maxlength="2000" aria-label="Comment"></textarea>
-                        <div class="curator-comment-form-actions">
-                            <button type="submit" class="btn btn-primary btn-sm">Comment</button>
-                            <button type="button" class="btn btn-secondary btn-sm curator-comment-cancel">Cancel</button>
-                        </div>
-                    </form>
-                  </div>`;
-            html += `<div class="curator-diff-line ${lineClass}" data-line-key="${escapeHtml(lineKey)}">
-                <div class="curator-diff-line-gutter">
-                    ${oldNum}
-                    ${newNum}
-                    ${commentIcon}
-                </div>
-                <div class="curator-diff-line-content"><span class="curator-diff-line-prefix">${line.type === 'add' ? '+' : (line.type === 'remove' ? '-' : ' ')}</span><span class="curator-diff-line-text">${escapeHtml(line.content)}</span></div>
-                ${commentHtml}
-            </div>`;
+function severityLabel(severity) {
+    if (severity === 'high') return 'High';
+    if (severity === 'medium') return 'Medium';
+    if (severity === 'low') return 'Low';
+    return '';
+}
+
+// Parse the structured diff JSON from the API (not unified diff text).
+// Expected structure: { files: [{ path, old_path, status, additions, deletions, generated, too_large, hunks: [{ header, old_start, old_lines, new_start, new_lines, lines: [{ type, old, new, text }] }] }] }
+function parseStructuredDiff(diffData) {
+    if (!diffData || !diffData.files) return [];
+    return diffData.files.map(file => ({
+        path: file.path,
+        oldPath: file.old_path,
+        status: file.status,
+        additions: file.additions,
+        deletions: file.deletions,
+        generated: file.generated,
+        tooLarge: file.too_large,
+        binary: file.binary,
+        hunks: (file.hunks || []).map(hunk => ({
+            header: hunk.header,
+            oldStart: hunk.old_start,
+            oldLines: hunk.old_lines,
+            newStart: hunk.new_start,
+            newLines: hunk.new_lines,
+            lines: (hunk.lines || []).map(line => ({
+                type: line.type, // 'context' | 'add' | 'del'
+                oldNum: line.old,
+                newNum: line.new,
+                content: line.text
+            }))
+        }))
+    }));
+}
+
+// Create DOM element with textContent only (no innerHTML)
+function createElement(tag, className, textContent, attributes) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (textContent !== undefined && textContent !== null) el.textContent = textContent;
+    if (attributes) {
+        Object.entries(attributes).forEach(([key, value]) => {
+            if (key === 'dataset') {
+                Object.entries(value).forEach(([dk, dv]) => el.dataset[dk] = dv);
+            } else {
+                el.setAttribute(key, value);
+            }
         });
-        html += `</div>`;
+    }
+    return el;
+}
+
+function createText(text) {
+    return document.createTextNode(text);
+}
+
+// Render a comment using DOM elements (textContent only)
+function createCommentElement(comment) {
+    const wrapper = createElement('div', `curator-comment ${commentTypeClass(comment.author_kind)}`, null, {
+        dataset: { commentId: comment.id }
     });
-    html += `</div></div>`;
-    return html;
-}
 
-function renderComment(comment) {
-    const typeClass = commentTypeClass(comment.type);
-    const typeLabel = commentTypeLabel(comment.type);
-    const time = relTime(comment.created_at);
-    const author = escapeHtml(comment.author || 'Unknown');
-    const body = escapeHtml(comment.body || '');
-    return `<div class="curator-comment ${typeClass}" data-comment-id="${escapeHtml(comment.id)}">
-        <div class="curator-comment-header">
-            <span class="curator-comment-type">${typeLabel}</span>
-            <span class="curator-comment-author">${author}</span>
-            <span class="curator-comment-time">${time}</span>
-        </div>
-        <div class="curator-comment-body">${body}</div>
-    </div>`;
-}
-
-// Render the Changes tab: diff with inline comments.
-function renderChangesTab(review, commentsByLine) {
-    if (!review || !review.diff) {
-        return `<div class="curator-empty">No diff available for this review.</div>`;
+    const header = createElement('div', 'curator-comment-header');
+    const typeSpan = createElement('span', 'curator-comment-type', commentTypeLabel(comment.author_kind));
+    if (comment.severity) {
+        typeSpan.classList.add(severityClass(comment.severity));
     }
-    const files = parseDiff(review.diff);
-    if (!files.length) {
-        return `<div class="curator-empty">No changes in this review.</div>`;
+    const authorSpan = createElement('span', 'curator-comment-author', comment.author);
+    const timeSpan = createElement('span', 'curator-comment-time', relTime(comment.created_at));
+    header.append(typeSpan, authorSpan, timeSpan);
+
+    const body = createElement('div', 'curator-comment-body', comment.body);
+
+    // Resolve button for AI findings
+    if (comment.author_kind === 'ai' && !comment.resolved) {
+        const resolveBtn = createElement('button', 'btn btn-secondary btn-sm curator-resolve-btn', 'Resolve', {
+            dataset: { commentId: comment.id }
+        });
+        header.appendChild(resolveBtn);
     }
-    return files.map(f => renderFileDiff(f, commentsByLine)).join('');
+
+    // Suggestion display
+    if (comment.suggestion) {
+        const suggestionDiv = createElement('div', 'curator-comment-suggestion');
+        const label = createElement('span', 'curator-muted', 'Suggested change:');
+        const code = createElement('code', null, comment.suggestion);
+        suggestionDiv.append(label, code);
+        wrapper.append(header, body, suggestionDiv);
+    } else {
+        wrapper.append(header, body);
+    }
+
+    return wrapper;
 }
 
-// Render the Commits tab: list of commits with details.
+// Render a file diff using DOM elements
+function createFileDiffElement(file, commentsByLocation, headSha, viewedFiles) {
+    const wrapper = createElement('div', 'curator-diff-file', null, {
+        dataset: { file: file.path }
+    });
+
+    // File header with status and +/- counts
+    const header = createElement('div', 'curator-diff-file-header');
+    const statusBadge = createElement('span', `curator-pill curator-diff-status-${file.status}`, file.status);
+    const pathSpan = createElement('code', null, file.path);
+    const statsSpan = createElement('span', 'curator-muted', `(+${file.additions} -${file.deletions})`);
+    
+    // Viewed tick
+    const viewedKey = `viewed:${headSha}:${file.path}`;
+    const isViewed = viewedFiles.has(viewedKey);
+    const viewBtn = createElement('button', `btn btn-sm curator-view-toggle ${isViewed ? 'viewed' : ''}`, isViewed ? '✓ Viewed' : 'Mark viewed', {
+        dataset: { file: file.path }
+    });
+
+    header.append(statusBadge, pathSpan, statsSpan, viewBtn);
+
+    // Fold generated/large/binary files
+    if (file.binary) {
+        const notice = createElement('div', 'curator-diff-notice curator-muted', 'Binary file - no diff available');
+        wrapper.append(header, notice);
+        return wrapper;
+    }
+    if (file.tooLarge) {
+        const notice = createElement('div', 'curator-diff-notice curator-muted', 'File too large to display fully');
+        wrapper.append(header, notice);
+        // Still show what we have
+    }
+    if (file.generated) {
+        const notice = createElement('div', 'curator-diff-notice curator-muted', 'Generated file');
+        header.appendChild(notice);
+    }
+
+    const hunksContainer = createElement('div', 'curator-diff-hunks');
+    file.hunks.forEach(hunk => {
+        const hunkEl = createElement('div', 'curator-diff-hunk');
+        
+        // Hunk header
+        const hunkHeader = createElement('div', 'curator-diff-hunk-header', hunk.header);
+        hunkEl.appendChild(hunkHeader);
+
+        hunk.lines.forEach(line => {
+            const lineEl = createElement('div', `curator-diff-line ${line.type === 'add' ? 'curator-diff-add' : (line.type === 'del' ? 'curator-diff-del' : '')}`);
+            
+            const gutter = createElement('div', 'curator-diff-line-gutter');
+            
+            const oldNum = line.oldNum != null ? createElement('span', 'curator-diff-line-num curator-diff-old-num', String(line.oldNum), { dataset: { line: String(line.oldNum) } }) : createElement('span', 'curator-diff-line-num curator-diff-old-num');
+            const newNum = line.newNum != null ? createElement('span', 'curator-diff-line-num curator-diff-new-num', String(line.newNum), { dataset: { line: String(line.newNum) } }) : createElement('span', 'curator-diff-line-num curator-diff-new-num');
+            
+            // Comment toggle button
+            const lineKey = `${file.path}:${line.newNum || line.oldNum}`;
+            const comments = commentsByLocation[lineKey] || [];
+            const hasComments = comments.length > 0;
+            const commentBtn = createElement('button', `curator-comment-toggle ${hasComments ? 'curator-comment-toggle-has' : ''}`, '💬', {
+                dataset: { lineKey },
+                attributes: { 'aria-label': `${comments.length} comment${comments.length === 1 ? '' : 's'}` }
+            });
+            commentBtn.style.minWidth = '44px';
+            commentBtn.style.minHeight = '44px';
+
+            gutter.append(oldNum, newNum, commentBtn);
+
+            const content = createElement('div', 'curator-diff-line-content');
+            const prefix = createElement('span', 'curator-diff-line-prefix', line.type === 'add' ? '+' : (line.type === 'del' ? '-' : ' '));
+            const text = createElement('span', 'curator-diff-line-text', line.content);
+            content.append(prefix, text);
+
+            // Comment thread (initially hidden)
+            const thread = createElement('div', 'curator-comment-thread d-none', null, { dataset: { lineKey } });
+            comments.forEach(c => thread.appendChild(createCommentElement(c)));
+            
+            // Comment form
+            const form = createElement('form', 'curator-comment-form', null, { dataset: { lineKey } });
+            const textarea = createElement('textarea', 'curator-comment-input', '', {
+                attributes: { placeholder: 'Add a comment...', maxlength: '2000', 'aria-label': 'Comment', rows: '3' }
+            });
+            textarea.style.minHeight = '80px';
+            const actions = createElement('div', 'curator-comment-form-actions');
+            const submitBtn = createElement('button', 'btn btn-primary btn-sm', 'Comment', { attributes: { type: 'submit' } });
+            const cancelBtn = createElement('button', 'btn btn-secondary btn-sm curator-comment-cancel', 'Cancel', { attributes: { type: 'button' } });
+            actions.append(submitBtn, cancelBtn);
+            form.append(textarea, actions);
+            thread.appendChild(form);
+
+            lineEl.append(gutter, content, thread);
+            hunkEl.appendChild(lineEl);
+        });
+        hunksContainer.appendChild(hunkEl);
+    });
+
+    wrapper.append(header, hunksContainer);
+    return wrapper;
+}
+
+// Render Changes tab using structured diff
+function renderChangesTab(review, comments, headSha, viewedFiles) {
+    const container = createElement('div', 'curator-changes-tab');
+    
+    if (!review || !review.files || !review.files.length) {
+        container.appendChild(createElement('div', 'curator-empty', 'No changes in this review.'));
+        return container;
+    }
+
+    // File list sidebar (searchable)
+    const fileList = createElement('div', 'curator-file-list');
+    const searchInput = createElement('input', 'curator-file-search', '', {
+        attributes: { type: 'search', placeholder: 'Filter files...', 'aria-label': 'Filter files' }
+    });
+    fileList.appendChild(searchInput);
+
+    const fileListUl = createElement('ul', 'curator-file-list-items');
+    review.files.forEach(file => {
+        const li = createElement('li', 'curator-file-list-item', null, { dataset: { file: file.path } });
+        const statusBadge = createElement('span', `curator-pill curator-diff-status-${file.status}`, file.status);
+        const pathSpan = createElement('code', null, file.path);
+        const statsSpan = createElement('span', 'curator-muted', `(+${file.additions} -${file.deletions})`);
+        const viewBtn = createElement('button', `btn btn-sm curator-view-toggle ${viewedFiles.has(`viewed:${headSha}:${file.path}`) ? 'viewed' : ''}`, 'View', { dataset: { file: file.path } });
+        li.append(statusBadge, pathSpan, statsSpan, viewBtn);
+        fileListUl.appendChild(li);
+    });
+    fileList.appendChild(fileListUl);
+
+    // Diff view
+    const diffView = createElement('div', 'curator-diff-view');
+    
+    // Build comments by location
+    const commentsByLocation = {};
+    (comments || []).forEach(c => {
+        if (c.path && c.line) {
+            const key = `${c.path}:${c.line}`;
+            if (!commentsByLocation[key]) commentsByLocation[key] = [];
+            commentsByLocation[key].push(c);
+        }
+    });
+
+    review.files.forEach(file => {
+        diffView.appendChild(createFileDiffElement(file, commentsByLocation, headSha, viewedFiles));
+    });
+
+    container.append(fileList, diffView);
+    return container;
+}
+
+// Render Commits tab
 function renderCommitsTab(review) {
+    const container = createElement('div', 'curator-commits-tab');
+    
     if (!review || !review.commits || !review.commits.length) {
-        return `<div class="curator-empty">No commits in this review.</div>`;
+        container.appendChild(createElement('div', 'curator-empty', 'No commits in this review.'));
+        return container;
     }
-    return `<div class="curator-commits-list">${review.commits.map(commit => `
-        <div class="curator-commit-item">
-            <div class="curator-commit-header">
-                <code class="curator-commit-sha">${escapeHtml(commit.sha.slice(0, 12))}</code>
-                <span class="curator-commit-subject">${escapeHtml(commit.subject || '')}</span>
-            </div>
-            <div class="curator-commit-meta">
-                <span class="curator-commit-author">${escapeHtml(commit.author || '')}</span>
-                <span class="curator-commit-time">${relTime(commit.date)}</span>
-            </div>
-            ${commit.body ? `<div class="curator-commit-body">${escapeHtml(commit.body)}</div>` : ''}
-        </div>
-    `).join('')}</div>`;
+
+    const list = createElement('div', 'curator-commits-list');
+    review.commits.forEach(commit => {
+        const item = createElement('div', 'curator-commit-item');
+        const header = createElement('div', 'curator-commit-header');
+        const sha = createElement('code', 'curator-commit-sha', commit.sha.slice(0, 12));
+        const subject = createElement('span', 'curator-commit-subject', commit.subject || '');
+        header.append(sha, subject);
+
+        const meta = createElement('div', 'curator-commit-meta');
+        const author = createElement('span', 'curator-commit-author', commit.author || '');
+        const time = createElement('span', 'curator-commit-time', relTime(commit.at));
+        meta.append(author, time);
+
+        item.append(header, meta);
+        if (commit.body) {
+            const body = createElement('div', 'curator-commit-body', commit.body);
+            item.appendChild(body);
+        }
+        list.appendChild(item);
+    });
+    container.appendChild(list);
+    return container;
 }
 
-// Render the Conversation tab: all comments across the review.
-function renderConversationTab(review, allComments) {
-    if (!allComments || !allComments.length) {
-        return `<div class="curator-empty">No comments yet.</div>`;
+// Render Conversation tab
+function renderConversationTab(comments) {
+    const container = createElement('div', 'curator-conversation-tab');
+    
+    if (!comments || !comments.length) {
+        container.appendChild(createElement('div', 'curator-empty', 'No comments yet.'));
+        return container;
     }
-    // Group comments by file:line
+
+    // Group by path:line
     const grouped = {};
-    allComments.forEach(comment => {
-        const key = comment.line_key || 'general';
+    comments.forEach(c => {
+        const key = c.path && c.line ? `${c.path}:${c.line}` : 'general';
         if (!grouped[key]) grouped[key] = [];
-        grouped[key].push(comment);
+        grouped[key].push(c);
     });
-    let html = `<div class="curator-conversation-list">`;
-    Object.entries(grouped).forEach(([key, comments]) => {
-        const isGeneral = key === 'general';
-        html += `<div class="curator-conversation-thread">
-            <div class="curator-conversation-thread-header">
-                ${isGeneral ? '<span class="curator-muted">General discussion</span>' : `<code class="curator-conversation-location">${escapeHtml(key)}</code>`}
-            </div>
-            ${comments.map(c => renderComment(c)).join('')}
-        </div>`;
+
+    const list = createElement('div', 'curator-conversation-list');
+    Object.entries(grouped).forEach(([key, threadComments]) => {
+        const thread = createElement('div', 'curator-conversation-thread');
+        const threadHeader = createElement('div', 'curator-conversation-thread-header');
+        if (key === 'general') {
+            threadHeader.appendChild(createElement('span', 'curator-muted', 'General discussion'));
+        } else {
+            threadHeader.appendChild(createElement('code', 'curator-conversation-location', key));
+        }
+        thread.appendChild(threadHeader);
+        threadComments.forEach(c => thread.appendChild(createCommentElement(c)));
+        list.appendChild(thread);
     });
-    html += `</div>`;
-    // Add a general comment form at the bottom
-    html += `<form class="curator-general-comment-form">
-        <div class="curator-detail-label">Add a general comment</div>
-        <textarea class="curator-comment-input" placeholder="Add a general comment..." maxlength="2000" aria-label="General comment"></textarea>
-        <div class="curator-comment-form-actions">
-            <button type="submit" class="btn btn-primary btn-sm">Comment</button>
-        </div>
-    </form>`;
-    return html;
+    container.appendChild(list);
+
+    // General comment form
+    const form = createElement('form', 'curator-general-comment-form');
+    const label = createElement('div', 'curator-detail-label', 'Add a general comment');
+    const textarea = createElement('textarea', 'curator-comment-input', '', {
+        attributes: { placeholder: 'Add a general comment...', maxlength: '2000', 'aria-label': 'General comment', rows: '3' }
+    });
+    const actions = createElement('div', 'curator-comment-form-actions');
+    const submitBtn = createElement('button', 'btn btn-primary btn-sm', 'Comment', { attributes: { type: 'submit' } });
+    actions.appendChild(submitBtn);
+    form.append(label, textarea, actions);
+    container.appendChild(form);
+
+    return container;
 }
 
 // The review page state machine.
@@ -279,6 +403,9 @@ let reviewState = {
     comments: [],
     activeTab: 'changes',
     loading: false,
+    viewedFiles: new Set(),
+    draftComments: new Map(), // lineKey -> { body, path, side, line, start_line }
+    headSha: null,
 };
 
 async function getJson(path, options) {
@@ -302,7 +429,10 @@ async function postJson(path, body) {
     try { data = await res.json(); } catch (_e) { data = {}; }
     if (!res.ok) {
         const msg = data.error || data.detail || `HTTP ${res.status}`;
-        throw new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+        const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+        err.status = res.status;
+        err.data = data;
+        throw err;
     }
     return data;
 }
@@ -317,7 +447,10 @@ async function patchJson(path, body) {
     try { data = await res.json(); } catch (_e) { data = {}; }
     if (!res.ok) {
         const msg = data.error || data.detail || `HTTP ${res.status}`;
-        throw new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+        const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+        err.status = res.status;
+        err.data = data;
+        throw err;
     }
     return data;
 }
@@ -328,7 +461,10 @@ async function deleteJson(path) {
     try { data = await res.json(); } catch (_e) { data = {}; }
     if (!res.ok) {
         const msg = data.error || data.detail || `HTTP ${res.status}`;
-        throw new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+        const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+        err.status = res.status;
+        err.data = data;
+        throw err;
     }
     return data;
 }
@@ -347,57 +483,107 @@ function showLoading(show) {
     reviewState.loading = show;
 }
 
+// Load draft comments from localStorage
+function loadDrafts() {
+    try {
+        const stored = localStorage.getItem(`curator-drafts-${reviewState.jobId}`);
+        if (stored) {
+            const drafts = JSON.parse(stored);
+            reviewState.draftComments = new Map(Object.entries(drafts));
+        }
+    } catch (_e) {
+        reviewState.draftComments = new Map();
+    }
+}
+
+function saveDrafts() {
+    try {
+        const obj = Object.fromEntries(reviewState.draftComments);
+        localStorage.setItem(`curator-drafts-${reviewState.jobId}`, JSON.stringify(obj));
+    } catch (_e) {}
+}
+
+function loadViewedFiles() {
+    try {
+        const stored = localStorage.getItem(`curator-viewed-${reviewState.headSha}`);
+        if (stored) {
+            reviewState.viewedFiles = new Set(JSON.parse(stored));
+        }
+    } catch (_e) {
+        reviewState.viewedFiles = new Set();
+    }
+}
+
+function saveViewedFiles() {
+    if (!reviewState.headSha) return;
+    try {
+        localStorage.setItem(`curator-viewed-${reviewState.headSha}`, JSON.stringify([...reviewState.viewedFiles]));
+    } catch (_e) {}
+}
+
+// Render tabs
 function renderTabs() {
     const tabs = document.getElementById('curator-review-tabs');
     if (!tabs) return;
+    tabs.innerHTML = ''; // Clear first
     const tabItems = [
-        { id: 'changes', label: 'Changes', count: null },
+        { id: 'changes', label: 'Changes', count: reviewState.review?.files?.length || 0 },
         { id: 'commits', label: 'Commits', count: reviewState.review?.commits?.length || 0 },
         { id: 'conversation', label: 'Conversation', count: reviewState.comments?.length || 0 },
     ];
-    tabs.innerHTML = tabItems.map(t => `
-        <button type="button" class="curator-subtab ${t.id === reviewState.activeTab ? 'active' : ''}" data-tab="${t.id}">
-            ${escapeHtml(t.label)}${t.count != null ? ` <span class="curator-subtab-count">${t.count}</span>` : ''}
-        </button>
-    `).join('');
+    tabItems.forEach(t => {
+        const btn = createElement('button', `curator-subtab ${t.id === reviewState.activeTab ? 'active' : ''}`, '', {
+            dataset: { tab: t.id },
+            attributes: { type: 'button' }
+        });
+        const label = createText(t.label);
+        btn.appendChild(label);
+        if (t.count != null) {
+            const count = createElement('span', 'curator-subtab-count', String(t.count));
+            btn.appendChild(count);
+        }
+        tabs.appendChild(btn);
+    });
 }
 
+// Render tab content using DOM
 function renderTabContent() {
     const container = document.getElementById('curator-review-tab-content');
     if (!container) return;
-    // Build comments by line for the diff view
-    const commentsByLine = {};
-    (reviewState.comments || []).forEach(c => {
-        if (c.line_key) {
-            if (!commentsByLine[c.line_key]) commentsByLine[c.line_key] = [];
-            commentsByLine[c.line_key].push(c);
-        }
-    });
-    let html = '';
+    container.innerHTML = '';
+    let content;
     if (reviewState.activeTab === 'changes') {
-        html = renderChangesTab(reviewState.review, commentsByLine);
+        content = renderChangesTab(reviewState.review, reviewState.comments, reviewState.headSha, reviewState.viewedFiles);
     } else if (reviewState.activeTab === 'commits') {
-        html = renderCommitsTab(reviewState.review);
+        content = renderCommitsTab(reviewState.review);
     } else if (reviewState.activeTab === 'conversation') {
-        html = renderConversationTab(reviewState.review, reviewState.comments);
+        content = renderConversationTab(reviewState.comments);
     }
-    container.innerHTML = html;
-    // Attach event listeners for comment toggles
-    attachCommentListeners();
+    if (content) container.appendChild(content);
+    attachListeners();
 }
 
-function attachCommentListeners() {
+// Attach event listeners using delegation
+function attachListeners() {
+    // Tab switching
+    const tabs = document.getElementById('curator-review-tabs');
+    if (tabs) {
+        tabs.onclick = (e) => {
+            const btn = e.target.closest('[data-tab]');
+            if (btn) switchTab(btn.dataset.tab);
+        };
+    }
+
     // Comment toggle buttons
     document.querySelectorAll('.curator-comment-toggle').forEach(btn => {
         btn.onclick = (e) => {
             e.stopPropagation();
             const lineKey = btn.dataset.lineKey;
-            const thread = document.querySelector(`.curator-comment-thread[data-line-key="${escapeHtml(lineKey)}"]`);
-            if (thread) {
-                thread.classList.toggle('d-none');
-            }
+            const thread = document.querySelector(`.curator-comment-thread[data-line-key="${CSS.escape(lineKey)}"]`);
+            if (thread) thread.classList.toggle('d-none');
         };
     });
+
     // Comment forms
     document.querySelectorAll('.curator-comment-form').forEach(form => {
         form.onsubmit = async (e) => {
@@ -406,10 +592,22 @@ function attachCommentListeners() {
             const body = textarea.value.trim();
             if (!body) return;
             const lineKey = form.dataset.lineKey;
+            const [path, lineStr] = lineKey.split(':');
+            const line = parseInt(lineStr, 10);
             setStatus('Posting comment...');
             try {
-                await postJson(`jobs/${encodeURIComponent(reviewState.jobId)}/comments`, { body, line_key: lineKey });
+                await postJson(`jobs/${encodeURIComponent(reviewState.jobId)}/comments`, {
+                    path,
+                    side: 'new',
+                    line,
+                    start_line: line,
+                    body,
+                    head_sha: reviewState.headSha,
+                    // author is injected by relay
+                });
                 textarea.value = '';
+                reviewState.draftComments.delete(lineKey);
+                saveDrafts();
                 await loadReview();
                 setStatus('Comment posted');
             } catch (err) {
@@ -417,6 +615,7 @@ function attachCommentListeners() {
             }
         };
     });
+
     document.querySelectorAll('.curator-comment-cancel').forEach(btn => {
         btn.onclick = (e) => {
             e.preventDefault();
@@ -429,6 +628,7 @@ function attachCommentListeners() {
             }
         };
     });
+
     // General comment form
     const generalForm = document.querySelector('.curator-general-comment-form');
     if (generalForm) {
@@ -439,7 +639,14 @@ function attachCommentListeners() {
             if (!body) return;
             setStatus('Posting comment...');
             try {
-                await postJson(`jobs/${encodeURIComponent(reviewState.jobId)}/comments`, { body, line_key: 'general' });
+                await postJson(`jobs/${encodeURIComponent(reviewState.jobId)}/comments`, {
+                    path: '',
+                    side: '',
+                    line: 0,
+                    start_line: 0,
+                    body,
+                    head_sha: reviewState.headSha,
+                });
                 textarea.value = '';
                 await loadReview();
                 setStatus('Comment posted');
@@ -448,43 +655,215 @@ function attachCommentListeners() {
             }
         };
     }
+
+    // Resolve buttons for AI findings
+    document.querySelectorAll('.curator-resolve-btn').forEach(btn => {
+        btn.onclick = async () => {
+            const commentId = btn.dataset.commentId;
+            setStatus('Resolving...');
+            try {
+                await patchJson(`comments/${encodeURIComponent(commentId)}`, { resolved: true });
+                await loadReview();
+                setStatus('Comment resolved');
+            } catch (err) {
+                setStatus('Failed to resolve: ' + err.message, true);
+            }
+        };
+    });
+
+    // View toggle for files
+    document.querySelectorAll('.curator-view-toggle').forEach(btn => {
+        btn.onclick = () => {
+            const file = btn.dataset.file;
+            const key = `viewed:${reviewState.headSha}:${file}`;
+            if (reviewState.viewedFiles.has(key)) {
+                reviewState.viewedFiles.delete(key);
+                btn.classList.remove('viewed');
+                btn.textContent = 'Mark viewed';
+            } else {
+                reviewState.viewedFiles.add(key);
+                btn.classList.add('viewed');
+                btn.textContent = '✓ Viewed';
+            }
+            saveViewedFiles();
+            // Also update the other toggle (in file list vs diff view)
+            document.querySelectorAll(`.curator-view-toggle[data-file="${CSS.escape(file)}"]`).forEach(b => {
+                b.classList.toggle('viewed', reviewState.viewedFiles.has(key));
+                b.textContent = reviewState.viewedFiles.has(key) ? '✓ Viewed' : (b.classList.contains('curator-file-list-item') ? 'View' : 'Mark viewed');
+            });
+        };
+    });
+
+    // File list item click -> show that file in diff view
+    document.querySelectorAll('.curator-file-list-item').forEach(item => {
+        item.onclick = () => {
+            const file = item.dataset.file;
+            const target = document.querySelector(`.curator-diff-file[data-file="${CSS.escape(file)}"]`);
+            if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        };
+    });
+
+    // File search
+    const searchInput = document.querySelector('.curator-file-search');
+    if (searchInput) {
+        searchInput.oninput = () => {
+            const query = searchInput.value.toLowerCase();
+            document.querySelectorAll('.curator-file-list-item').forEach(item => {
+                const path = item.dataset.file.toLowerCase();
+                item.style.display = path.includes(query) ? '' : 'none';
+            });
+        };
+    }
 }
 
 function renderVerdictBar() {
     const bar = document.getElementById('curator-review-verdict-bar');
     if (!bar) return;
-    const isAwaiting = reviewState.review && reviewState.review.state === 'awaiting_review';
+    bar.innerHTML = '';
+    const actions = createElement('div', 'curator-review-verdict-actions');
+    
+    const isAwaiting = reviewState.review && (reviewState.review.state === 'awaiting_review' || reviewState.review.state === 'needs_human');
     const hasDecision = reviewState.review && reviewState.review.decision && reviewState.review.decision !== 'awaiting_review';
+    
     if (!isAwaiting && !hasDecision) {
-        bar.innerHTML = '';
         return;
     }
-    const buttons = isAwaiting
-        ? `
-            <button type="button" class="btn btn-primary" data-verdict="approve">Approve</button>
-            <button type="button" class="btn btn-secondary" data-verdict="change_myself">Change code myself</button>
-            <button type="button" class="btn btn-secondary" data-verdict="send_back">Send back to AI</button>
-            <button type="button" class="btn btn-danger" data-verdict="disapprove">Disapprove</button>
-        `
-        : `<span class="curator-review-verdict-label">Decision: <span class="curator-pill ${reviewDecisionClass(reviewState.review.decision)}">${escapeHtml(reviewDecisionLabel(reviewState.review.decision))}</span></span>`;
-    bar.innerHTML = `<div class="curator-review-verdict-actions">${buttons}</div>`;
-    // Attach verdict button listeners
-    bar.querySelectorAll('[data-verdict]').forEach(btn => {
-        btn.onclick = async () => {
-            const verdict = btn.dataset.verdict;
-            setStatus(`Submitting ${verdict}...`);
-            showLoading(true);
-            try {
-                await postJson(`jobs/${encodeURIComponent(reviewState.jobId)}/verdict`, { verdict });
-                setStatus('Verdict submitted');
-                await loadReview();
-            } catch (err) {
-                setStatus('Failed to submit verdict: ' + err.message, true);
-            } finally {
-                showLoading(false);
-            }
+
+    if (isAwaiting) {
+        // Approve button
+        const approveBtn = createElement('button', 'btn btn-primary', 'Approve', {
+            dataset: { verdict: 'approve' },
+            attributes: { type: 'button' }
+        });
+        approveBtn.style.minWidth = '140px';
+        approveBtn.style.minHeight = '44px';
+        
+        // Change code myself button
+        const changeBtn = createElement('button', 'btn btn-secondary', 'Change code myself', {
+            dataset: { verdict: 'change_myself' },
+            attributes: { type: 'button' }
+        });
+        changeBtn.style.minWidth = '140px';
+        changeBtn.style.minHeight = '44px';
+        
+        // Send back to AI button
+        const sendBackBtn = createElement('button', 'btn btn-secondary', 'Send back to AI', {
+            dataset: { verdict: 'send_back' },
+            attributes: { type: 'button' }
+        });
+        sendBackBtn.style.minWidth = '140px';
+        sendBackBtn.style.minHeight = '44px';
+        
+        // Disapprove button
+        const disapproveBtn = createElement('button', 'btn btn-danger', 'Disapprove', {
+            dataset: { verdict: 'disapprove' },
+            attributes: { type: 'button' }
+        });
+        disapproveBtn.style.minWidth = '140px';
+        disapproveBtn.style.minHeight = '44px';
+        
+        // Save comments link
+        const saveLink = createElement('a', 'curator-save-comments-link', 'Save comments', {
+            attributes: { href: '#', style: 'margin-left:auto; display:flex; align-items:center; color:#38bdf8;' }
+        });
+
+        actions.append(approveBtn, changeBtn, sendBackBtn, disapproveBtn, saveLink);
+
+        // Attach verdict handlers
+        actions.querySelectorAll('[data-verdict]').forEach(btn => {
+            btn.onclick = async () => {
+                const verdict = btn.dataset.verdict;
+                if (verdict === 'change_myself') {
+                    openEditor();
+                    return;
+                }
+                await submitVerdict(verdict);
+            };
+        });
+
+        // Save comments handler
+        saveLink.onclick = async (e) => {
+            e.preventDefault();
+            await submitVerdict('comment');
         };
-    });
+
+    } else if (hasDecision) {
+        const label = createElement('span', 'curator-review-verdict-label');
+        const decisionText = createText('Decision: ');
+        const pill = createElement('span', `curator-pill ${reviewDecisionClass(reviewState.review.decision)}`, reviewDecisionLabel(reviewState.review.decision));
+        label.append(decisionText, pill);
+        actions.appendChild(label);
+    }
+    bar.appendChild(actions);
+}
+
+async function submitVerdict(verdict) {
+    // Ask for confirmation for approve/disapprove
+    if (verdict === 'approve') {
+        const confirmed = confirm('Approve this change? This does not merge or deploy - it records your approval for the Curator.');
+        if (!confirmed) return;
+    }
+    if (verdict === 'disapprove') {
+        const reason = prompt('Reason for disapproval (required):');
+        if (!reason || !reason.trim()) return;
+        // Include reason in body
+    }
+    
+    // For send_back, require body or comment
+    if (verdict === 'send_back') {
+        const hasComments = reviewState.comments.some(c => !c.resolved);
+        const body = prompt('Fix suggestions (optional):');
+        if (!body && !hasComments) {
+            alert('Send back requires at least one comment or a fix suggestion.');
+            return;
+        }
+    }
+
+    setStatus(`Submitting ${verdict}...`);
+    showLoading(true);
+    try {
+        const idempotencyKey = `${reviewState.jobId}-${verdict}-${Date.now()}`;
+        await postJson(`jobs/${encodeURIComponent(reviewState.jobId)}/verdict`, {
+            verdict,
+            body: verdict === 'disapprove' ? prompt('Reason for disapproval (required):') || '' : '',
+            head_sha: reviewState.headSha,
+            idempotency_key: idempotencyKey,
+        });
+        setStatus('Verdict submitted');
+        // Clear drafts on successful verdict
+        localStorage.removeItem(`curator-drafts-${reviewState.jobId}`);
+        await loadReview();
+    } catch (err) {
+        if (err.status === 409 && err.data && err.data.head_sha) {
+            // Stale - new changes arrived
+            setStatus('New changes arrived. Reloading diff...');
+            reviewState.headSha = err.data.head_sha;
+            // Keep drafts, reload diff
+            await loadReview();
+        } else {
+            setStatus('Failed to submit verdict: ' + err.message, true);
+        }
+    } finally {
+        showLoading(false);
+    }
+}
+
+// Open the file editor for "Change code myself"
+function openEditor() {
+    const editorModal = document.getElementById('curator-editor-modal');
+    if (!editorModal) return;
+    editorModal.classList.remove('d-none');
+    // Load files for editing
+    loadEditorFiles();
+}
+
+function loadEditorFiles() {
+    // This would load the file contents via GET /api/jobs/{id}/file?path=&ref=
+    // For now, show a placeholder
+    const container = document.getElementById('curator-editor-files');
+    if (container) {
+        container.innerHTML = '<div class="curator-muted">File editor coming soon - uses GET /api/jobs/{id}/file and POST /api/jobs/{id}/edits</div>';
+    }
 }
 
 async function loadReview() {
@@ -493,19 +872,37 @@ async function loadReview() {
     setStatus('Loading review...');
     try {
         const [reviewRes, commentsRes] = await Promise.all([
-            getJson(`jobs/${encodeURIComponent(reviewState.jobId)}/review`),
+            getJson(`jobs/${encodeURIComponent(reviewState.jobId)}/diff`),
             getJson(`jobs/${encodeURIComponent(reviewState.jobId)}/comments`),
         ]);
-        reviewState.review = reviewRes.review || reviewRes;
+        reviewState.review = reviewRes;
+        reviewState.headSha = reviewRes.head_sha;
         reviewState.comments = commentsRes.comments || [];
+        loadDrafts();
+        loadViewedFiles();
         renderTabs();
         renderTabContent();
         renderVerdictBar();
+        // Populate header
+        populateHeader(reviewRes);
         setStatus('');
     } catch (err) {
         setStatus('Failed to load review: ' + err.message, true);
     } finally {
         showLoading(false);
+    }
+}
+
+function populateHeader(review) {
+    const meta = document.getElementById('curator-review-job-meta');
+    if (meta) {
+        meta.textContent = `${review.title || ''} • ${review.kind || ''} • ${review.branch || ''} • ${relTime(review.updated_at)}`;
+    }
+    const brief = document.getElementById('curator-review-brief-text');
+    const briefContainer = document.getElementById('curator-review-job-brief');
+    if (brief && review.brief) {
+        brief.textContent = review.brief;
+        briefContainer.classList.remove('d-none');
     }
 }
 
@@ -515,57 +912,35 @@ function switchTab(tabId) {
     renderTabContent();
 }
 
-// Initialize the review page for a given job ID.
-function initReviewPage(jobId) {
-    reviewState.jobId = jobId;
-    reviewState.activeTab = 'changes';
-    reviewState.review = null;
-    reviewState.comments = [];
-    loadReview();
-    // Tab click handlers
-    const tabs = document.getElementById('curator-review-tabs');
-    if (tabs) {
-        tabs.onclick = (e) => {
-            const btn = e.target.closest('[data-tab]');
-            if (btn) switchTab(btn.dataset.tab);
-        };
-    }
-    // Back button
-    const backBtn = document.getElementById('curator-review-back');
-    if (backBtn) {
-        backBtn.onclick = () => {
-            // Navigate back to curator view
-            const curatorTab = document.querySelector('[data-tab="curator"]');
-            if (curatorTab) curatorTab.click();
-        };
-    }
-}
-
 // Build the "Needs your review" list item for the curator header/badge.
-function buildReviewQueueItem(job) {
-    const id = escapeHtml(job.id);
-    const title = escapeHtml((job.title || '').trim() || job.id);
-    const model = escapeHtml(job.model || '');
-    const age = job.updated_at ? relTime(job.updated_at) : '';
-    return `<button type="button" class="curator-review-queue-item" data-review-job="${id}" title="${escapeHtml(model)}">
-        <span class="curator-review-queue-title">${title}</span>
-        <span class="curator-review-queue-meta">${age}</span>
+// Pure function that returns HTML string (no DOM dependency) for testability.
+function buildReviewQueueItem(review) {
+    const id = escapeHtml(review.job_id);
+    const title = escapeHtml((review.title || '').trim() || review.job_id);
+    const why = escapeHtml(review.why || '');
+    const question = escapeHtml(review.question || '');
+    const size = `+${review.additions || 0} -${review.deletions || 0}`;
+    const age = review.updated_at ? relTime(review.updated_at) : '';
+    return `<button type="button" class="curator-review-queue-item" data-review-job="${id}" title="${why}">
+        <div class="curator-review-queue-title">${title}</div>
+        <div class="curator-review-queue-why">${why}</div>
+        <div class="curator-review-queue-question">${question}</div>
+        <div class="curator-review-queue-meta">${size} • ${age}</div>
     </button>`;
 }
 
-function renderReviewQueue(jobs) {
+function renderReviewQueue(reviews) {
     const container = document.getElementById('curator-review-queue');
     if (!container) return;
-    const awaiting = jobs.filter(j => j.state === 'awaiting_review');
-    if (!awaiting.length) {
+    const waiting = reviews.filter(r => r.state === 'waiting');
+    if (!waiting.length) {
         container.innerHTML = '';
         container.classList.add('d-none');
         return;
     }
     container.classList.remove('d-none');
-    container.innerHTML = `<div class="curator-review-queue-header">Needs your review (${awaiting.length})</div>
-        <div class="curator-review-queue-list">${awaiting.map(buildReviewQueueItem).join('')}</div>`;
-    // Attach click handlers
+    container.innerHTML = `<div class="curator-review-queue-header">Needs your review (${waiting.length})</div>
+        <div class="curator-review-queue-list">${waiting.map(buildReviewQueueItem).join('')}</div>`;
     container.querySelectorAll('[data-review-job]').forEach(btn => {
         btn.onclick = () => {
             const jobId = btn.dataset.reviewJob;
@@ -580,6 +955,8 @@ function showReviewPage(jobId) {
     const reviewView = document.getElementById('view-curator-review');
     if (curatorView) curatorView.classList.add('d-none');
     if (reviewView) reviewView.classList.remove('d-none');
+    // Update URL for deep linking
+    history.pushState({ jobId }, '', `/curator/review/${jobId}`);
     initReviewPage(jobId);
 }
 
@@ -589,9 +966,49 @@ function showCuratorView() {
     const reviewView = document.getElementById('view-curator-review');
     if (reviewView) reviewView.classList.add('d-none');
     if (curatorView) curatorView.classList.remove('d-none');
+    history.pushState({}, '', '/curator');
     reviewState.jobId = null;
     reviewState.review = null;
     reviewState.comments = [];
+    reviewState.headSha = null;
+    reviewState.viewedFiles.clear();
+    reviewState.draftComments.clear();
+}
+
+// Handle browser back/forward
+if (typeof window !== 'undefined') {
+    window.addEventListener('popstate', (e) => {
+        if (e.state && e.state.jobId) {
+            showReviewPage(e.state.jobId);
+        } else {
+            showCuratorView();
+        }
+    });
+}
+
+// Initialize the review page for a given job ID.
+function initReviewPage(jobId) {
+    reviewState.jobId = jobId;
+    reviewState.activeTab = 'changes';
+    reviewState.review = null;
+    reviewState.comments = [];
+    reviewState.headSha = null;
+    reviewState.viewedFiles.clear();
+    reviewState.draftComments.clear();
+    loadReview();
+    // Tab click handlers
+    const tabs = document.getElementById('curator-review-tabs');
+    if (tabs) {
+        tabs.onclick = (e) => {
+            const btn = e.target.closest('[data-tab]');
+            if (btn) switchTab(btn.dataset.tab);
+        };
+    }
+    // Back button
+    const backBtn = document.getElementById('curator-review-back');
+    if (backBtn) {
+        backBtn.onclick = showCuratorView;
+    }
 }
 
 // Export pure functions for node tests
@@ -604,12 +1021,9 @@ if (typeof module !== 'undefined' && module.exports) {
         reviewDecisionClass,
         commentTypeClass,
         commentTypeLabel,
-        parseDiff,
-        renderFileDiff,
-        renderComment,
-        renderChangesTab,
-        renderCommitsTab,
-        renderConversationTab,
+        severityClass,
+        severityLabel,
+        parseStructuredDiff,
         buildReviewQueueItem,
     };
 }

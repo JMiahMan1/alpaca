@@ -3986,19 +3986,20 @@ _CURATOR_GET = re.compile(
     r"^(health|routes|route-health|provider-status|track-record|pricing|models/detail|jobs"
     r"|jobs/[A-Za-z0-9_-]+|jobs/[A-Za-z0-9_-]+/events|jobs/[A-Za-z0-9_-]+/status"
     r"|jobs/[A-Za-z0-9_-]+/diff|jobs/[A-Za-z0-9_-]+/diff/file|jobs/[A-Za-z0-9_-]+/diff/lines"
-    r"|jobs/[A-Za-z0-9_-]+/comments|reviews)$"
+    r"|jobs/[A-Za-z0-9_-]+/comments|jobs/[A-Za-z0-9_-]+/file"
+    r"|reviews)$"
 )
 _CURATOR_MODEL_RE = re.compile(r"^[A-Za-z0-9/_.:\-@~+]{1,200}$")
 _CURATOR_POST = re.compile(
     r"^(curate|catalog/refresh|probes/run|worktrees/cleanup|jobs/[A-Za-z0-9_-]+/cancel|jobs/[A-Za-z0-9_-]+/review"
     r"|jobs/[A-Za-z0-9_-]+/ai-review|jobs/reconcile-pushed"
-    r"|jobs/[A-Za-z0-9_-]+/comments|jobs/[A-Za-z0-9_-]+/verdict)$"
+    r"|jobs/[A-Za-z0-9_-]+/comments|jobs/[A-Za-z0-9_-]+/verdict|jobs/[A-Za-z0-9_-]+/edits)$"
 )
 _CURATOR_PATCH = re.compile(
-    r"^jobs/[A-Za-z0-9_-]+/comments/[A-Za-z0-9_-]+$"
+    r"^comments/[A-Za-z0-9_-]+$"
 )
 _CURATOR_DELETE = re.compile(
-    r"^jobs/[A-Za-z0-9_-]+/comments/[A-Za-z0-9_-]+$"
+    r"^comments/[A-Za-z0-9_-]+$"
 )
 #: A single-route probe. The id is one safe path segment (route ids are
 #: ``route_<hex>``), so a dot or a slash can never ride along as a traversal.
@@ -4007,6 +4008,11 @@ _CURATOR_ROUTE_PROBE = re.compile(r"^routes/([A-Za-z0-9_-]{1,128})/probe$")
 #: and ``hide_heartbeats`` must take to be forwarded at all. ``log_lines``
 #: rides to the per-job status endpoint and must be digits only.
 _CURATOR_EVENT_PARAMS = ("after", "limit", "hide_heartbeats", "log_lines")
+#: Query args for the new review endpoints, all strictly validated.
+_CURATOR_REVIEW_GET_PARAMS = {
+    "reviews": ("state", "limit"),
+    "jobs": ("base", "head", "context", "path", "side", "start", "end", "ref", "from_hunk"),
+}
 _CURATOR_BOOL_PARAMS = {"true", "false", "1", "0"}
 
 
@@ -4065,12 +4071,49 @@ def curator_proxy_api(sub: str):
                 model = request.args.get("model", "")
                 if _CURATOR_MODEL_RE.fullmatch(model) and ".." not in model and "//" not in model:
                     params["model"] = model
+            # Forward query args for review endpoints with strict validation.
+            if sub == "reviews" and "state" in request.args:
+                state = request.args.get("state", "")
+                if state in ("waiting",):
+                    params["state"] = state
+            # For jobs/* diff and file endpoints
+            if sub.startswith("jobs/") and ("/diff" in sub or sub.endswith("/file")):
+                allowed = _CURATOR_REVIEW_GET_PARAMS.get("jobs", ())
+                for key in allowed:
+                    if key in request.args:
+                        val = request.args.get(key, "")
+                        if key in ("context", "start", "end", "limit", "from_hunk"):
+                            if val.isdigit():
+                                params[key] = val
+                        elif key == "side":
+                            if val in ("old", "new"):
+                                params[key] = val
+                        elif key == "path":
+                            # Path must be safe: no traversal, no absolute, no ..
+                            if val and not val.startswith("/") and ".." not in val and "//" not in val:
+                                params[key] = val
+                        elif key in ("base", "head", "ref"):
+                            # SHA or ref name: alphanumeric and dash/underscore only
+                            if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", val):
+                                params[key] = val
             resp = httpx.get(target, headers=headers, params=params or None, timeout=timeout)
         elif request.method == "POST":
-            resp = httpx.post(target, headers=headers, json=request.get_json(silent=True) or {}, timeout=timeout)
+            body = request.get_json(silent=True) or {}
+            # Inject author from session (signed-in name) for comments and verdict.
+            # The server decides the author, not the browser.
+            if sub.endswith("/comments") or sub.endswith("/verdict") or sub.endswith("/edits"):
+                # Use session username if available, else API key, else "dashboard"
+                author = session.get("username") or session.get("user") or os.environ.get("ALPACA_API_KEY", "dashboard")
+                body["author"] = author
+            resp = httpx.post(target, headers=headers, json=body, timeout=timeout)
         elif request.method == "PATCH":
-            resp = httpx.patch(target, headers=headers, json=request.get_json(silent=True) or {}, timeout=timeout)
+            body = request.get_json(silent=True) or {}
+            if sub.startswith("comments/"):
+                author = session.get("username") or session.get("user") or os.environ.get("ALPACA_API_KEY", "dashboard")
+                body["author"] = author
+            resp = httpx.patch(target, headers=headers, json=body, timeout=timeout)
         elif request.method == "DELETE":
+            # DELETE doesn't need a body, but we can add author header if needed
             resp = httpx.delete(target, headers=headers, timeout=timeout)
     except httpx.TimeoutException:
         return jsonify({"error": "curator service timed out", "detail": "Timeout"}), 504

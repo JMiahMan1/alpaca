@@ -105,9 +105,8 @@ assert.equal(c.reviewDecisionClass(null), 'curator-unknown');
 def test_comment_type_class():
     run_node(
         """
-assert.equal(c.commentTypeClass('human'), 'curator-comment-human');
+assert.equal(c.commentTypeClass('person'), 'curator-comment-human');
 assert.equal(c.commentTypeClass('ai'), 'curator-comment-ai');
-assert.equal(c.commentTypeClass('system'), 'curator-comment-system');
 assert.equal(c.commentTypeClass('unknown'), 'curator-comment-unknown');
 """
     )
@@ -116,115 +115,88 @@ assert.equal(c.commentTypeClass('unknown'), 'curator-comment-unknown');
 def test_comment_type_label():
     run_node(
         """
-assert.equal(c.commentTypeLabel('human'), 'Human');
+assert.equal(c.commentTypeLabel('person'), 'Human');
 assert.equal(c.commentTypeLabel('ai'), 'AI finding');
-assert.equal(c.commentTypeLabel('system'), 'System');
 assert.equal(c.commentTypeLabel('unknown'), 'Unknown');
 """
     )
 
 
-def test_parse_diff_simple():
+def test_parse_structured_diff():
     run_node(
         """
-const diff = `diff --git a/src/foo.py b/src/foo.py
---- a/src/foo.py
-+++ b/src/foo.py
-@@ -1,3 +1,4 @@
- def hello():
--    print("world")
-+    print("world!")
-+    print("new line")
-     return 0
-`;
-const files = c.parseDiff(diff);
+const diffData = {
+    files: [{
+        path: 'src/foo.py',
+        old_path: 'src/foo.py',
+        status: 'modified',
+        additions: 2,
+        deletions: 1,
+        generated: false,
+        too_large: false,
+        binary: false,
+        hunks: [{
+            header: '@@ -1,3 +1,4 @@',
+            old_start: 1,
+            old_lines: 3,
+            new_start: 1,
+            new_lines: 4,
+            lines: [
+                { type: 'context', old: 1, new: 1, text: 'def hello():' },
+                { type: 'del', old: 2, new: null, text: '    print("world")' },
+                { type: 'add', old: null, new: 2, text: '    print("world!")' },
+                { type: 'add', old: null, new: 3, text: '    print("new line")' },
+                { type: 'context', old: 3, new: 4, text: '    return 0' }
+            ]
+        }]
+    }]
+};
+const files = c.parseStructuredDiff(diffData);
 assert.equal(files.length, 1);
+assert.equal(files[0].path, 'src/foo.py');
 assert.equal(files[0].oldPath, 'src/foo.py');
-assert.equal(files[0].newPath, 'src/foo.py');
+assert.equal(files[0].status, 'modified');
+assert.equal(files[0].additions, 2);
+assert.equal(files[0].deletions, 1);
 assert.equal(files[0].hunks.length, 1);
 const hunk = files[0].hunks[0];
 assert.equal(hunk.oldStart, 1);
 assert.equal(hunk.oldLines, 3);
 assert.equal(hunk.newStart, 1);
 assert.equal(hunk.newLines, 4);
-assert.equal(hunk.lines.length, 6);
+assert.equal(hunk.lines.length, 5);
 assert.equal(hunk.lines[0].type, 'context');
-assert.equal(hunk.lines[1].type, 'remove');
+assert.equal(hunk.lines[1].type, 'del');
 assert.equal(hunk.lines[2].type, 'add');
 assert.equal(hunk.lines[3].type, 'add');
 assert.equal(hunk.lines[4].type, 'context');
-assert.equal(hunk.lines[5].type, 'context');
-assert.equal(hunk.lines[5].content, '');
 """
     )
 
 
-def test_parse_diff_multiple_files():
+def test_parse_structured_diff_multiple_files():
     run_node(
         """
-const diff = `diff --git a/src/a.py b/src/a.py
---- a/src/a.py
-+++ b/src/a.py
-@@ -1 +1 @@
--old
-+new
-diff --git a/src/b.py b/src/b.py
---- a/src/b.py
-+++ b/src/b.py
-@@ -1 +1 @@
--foo
-+bar
-`;
-const files = c.parseDiff(diff);
+const diffData = {
+    files: [
+        { path: 'src/a.py', old_path: 'src/a.py', status: 'modified', additions: 1, deletions: 1, hunks: [{ header: '@@ -1 +1 @@', old_start: 1, old_lines: 1, new_start: 1, new_lines: 1, lines: [{ type: 'del', old: 1, new: null, text: 'old' }, { type: 'add', old: null, new: 1, text: 'new' }] }] },
+        { path: 'src/b.py', old_path: 'src/b.py', status: 'modified', additions: 1, deletions: 1, hunks: [{ header: '@@ -1 +1 @@', old_start: 1, old_lines: 1, new_start: 1, new_lines: 1, lines: [{ type: 'del', old: 1, new: null, text: 'foo' }, { type: 'add', old: null, new: 1, text: 'bar' }] }] }
+    ]
+};
+const files = c.parseStructuredDiff(diffData);
 assert.equal(files.length, 2);
-assert.equal(files[0].oldPath, 'src/a.py');
-assert.equal(files[1].oldPath, 'src/b.py');
+assert.equal(files[0].path, 'src/a.py');
+assert.equal(files[1].path, 'src/b.py');
 """
     )
 
 
-def test_parse_diff_empty():
+def test_parse_structured_diff_empty():
     run_node(
         """
-assert.deepEqual(c.parseDiff(''), []);
-assert.deepEqual(c.parseDiff(null), []);
-"""
-    )
-
-
-def test_render_comment():
-    run_node(
-        """
-const comment = {
-    id: 'c1',
-    type: 'human',
-    author: 'Alice',
-    body: 'This looks good',
-    created_at: new Date(Date.now() - 60000).toISOString(),
-};
-const html = c.renderComment(comment);
-assert.ok(html.includes('curator-comment-human'));
-assert.ok(html.includes('Human'));
-assert.ok(html.includes('Alice'));
-assert.ok(html.includes('m ago'));
-assert.ok(html.includes('This looks good'));
-"""
-    )
-
-
-def test_render_comment_ai():
-    run_node(
-        """
-const comment = {
-    id: 'c2',
-    type: 'ai',
-    author: 'AI Reviewer',
-    body: 'Found a bug',
-    created_at: new Date().toISOString(),
-};
-const html = c.renderComment(comment);
-assert.ok(html.includes('curator-comment-ai'));
-assert.ok(html.includes('AI finding'));
+assert.deepEqual(c.parseStructuredDiff(null), []);
+assert.deepEqual(c.parseStructuredDiff({}), []);
+assert.deepEqual(c.parseStructuredDiff({ files: [] }), []);
 """
     )
 
@@ -232,26 +204,31 @@ assert.ok(html.includes('AI finding'));
 def test_build_review_queue_item():
     run_node(
         """
-const job = {
-    id: 'job_123',
+const review = {
+    job_id: 'job_123',
     title: 'Fix the bug',
-    model: 'openrouter/model',
+    why: 'Tests failing',
+    question: 'Should we merge?',
+    additions: 10,
+    deletions: 5,
     updated_at: new Date(Date.now() - 3600000).toISOString(),
 };
-const html = c.buildReviewQueueItem(job);
+const html = c.buildReviewQueueItem(review);
 assert.ok(html.includes('data-review-job="job_123"'));
 assert.ok(html.includes('Fix the bug'));
+assert.ok(html.includes('Tests failing'));
+assert.ok(html.includes('Should we merge?'));
+assert.ok(html.includes('+10 -5'));
 assert.ok(html.includes('h ago'));
-assert.ok(html.includes('openrouter/model'));
 """
     )
 
 
-def test_build_review_queue_item_no_model():
+def test_build_review_queue_item_minimal():
     run_node(
         """
-const job = { id: 'job_1', title: 'Test' };
-const html = c.buildReviewQueueItem(job);
+const review = { job_id: 'job_1', title: 'Test' };
+const html = c.buildReviewQueueItem(review);
 assert.ok(html.includes('data-review-job="job_1"'));
 assert.ok(html.includes('Test'));
 """
@@ -288,7 +265,7 @@ def test_curator_review_view_has_subtabs():
 
 def test_curator_review_js_renders_subtabs():
     js = CURATOR_REVIEW_JS.read_text()
-    assert 'data-tab="${t.id}"' in js
+    assert 'dataset: { tab:' in js
     # Check the tab items array has the three tabs
     assert "'changes'" in js
     assert "'commits'" in js
@@ -306,10 +283,10 @@ def test_curator_review_view_has_verdict_bar():
 
 def test_curator_review_js_renders_verdict_buttons():
     js = CURATOR_REVIEW_JS.read_text()
-    assert 'data-verdict="approve"' in js
-    assert 'data-verdict="change_myself"' in js
-    assert 'data-verdict="send_back"' in js
-    assert 'data-verdict="disapprove"' in js
+    assert "dataset: { verdict: 'approve' }" in js
+    assert "dataset: { verdict: 'change_myself' }" in js
+    assert "dataset: { verdict: 'send_back' }" in js
+    assert "dataset: { verdict: 'disapprove' }" in js
 
 
 def test_curator_review_view_has_responsive_styles():
@@ -325,7 +302,7 @@ def test_curator_review_view_has_responsive_styles():
 def test_curator_review_js_exports_pure_functions():
     run_node(
         """
-for (const name of ['escapeHtml', 'formatDuration', 'relTime', 'reviewDecisionLabel', 'reviewDecisionClass', 'commentTypeClass', 'commentTypeLabel', 'parseDiff', 'renderFileDiff', 'renderComment', 'renderChangesTab', 'renderCommitsTab', 'renderConversationTab', 'buildReviewQueueItem']) {
+for (const name of ['escapeHtml', 'formatDuration', 'relTime', 'reviewDecisionLabel', 'reviewDecisionClass', 'commentTypeClass', 'commentTypeLabel', 'severityClass', 'severityLabel', 'parseStructuredDiff', 'buildReviewQueueItem']) {
     assert.equal(typeof c[name], 'function', name);
 }
 """
@@ -335,7 +312,7 @@ for (const name of ['escapeHtml', 'formatDuration', 'relTime', 'reviewDecisionLa
 def test_helpers_do_not_leak_onto_global():
     run_node(
         """
-for (const name of ['escapeHtml', 'formatDuration', 'parseDiff', 'buildReviewQueueItem']) {
+for (const name of ['escapeHtml', 'formatDuration', 'parseStructuredDiff', 'buildReviewQueueItem']) {
     assert.equal(typeof globalThis[name], 'undefined', name);
 }
 """
