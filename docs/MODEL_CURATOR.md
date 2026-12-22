@@ -1235,7 +1235,7 @@ exit 3). An error message goes to stderr; the answer goes to stdout.
 Two guards stop the supervisor from burning time on a job that cannot make
 progress.
 
-### 18.1 Verification-failure circuit breaker
+### 19.1 Verification-failure circuit breaker
 
 When an attempt commits work but post-commit verification fails, the supervisor
 already gives the same session a bounded in-session fix-up (existing behavior).
@@ -1251,7 +1251,7 @@ in logs and the event stream, not only the classification.
 This prevents the "committed once, then rotated forever" loop while preserving
 normal successful jobs and the existing in-session verify-fixup path.
 
-### 18.2 Stuck-job watchdog
+### 19.2 Stuck-job watchdog
 
 The server runs a periodic watchdog loop (`CURATOR_WATCHDOG_S`, default 60
 seconds; 0 disables). Each tick inspects running and queued jobs and escalates
@@ -1272,7 +1272,7 @@ just-completed job is never overwritten). A running supervisor observes the
 `needs_human` state and stops the attempt cleanly; if no live worker/lease
 remains, the watchdog closes orphaned attempts and releases leases.
 
-### 18.3 PI session tracking
+### 19.3 PI session tracking
 
 PI session records are normalized with stable id, directory, and updated/created
 timestamps (falling back to file mtime when needed) so session resolution and the
@@ -1281,7 +1281,7 @@ session id before/after process exit so PI attempts do not end with
 `session_id = None`, and `verify_no_writer` excludes the current attempt's own
 recorded session ids. OpenCode session behavior is unchanged.
 
-## Job recovery
+## 20. Job recovery
 
 - **Busy is not failed.** A job ends as `failed` only when every eligible route was tried and failed. If any
   route was at capacity or cooling down, the job goes back to `queued` (`CAPACITY_REQUEUE`). After a run that
