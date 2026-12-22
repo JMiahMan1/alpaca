@@ -561,6 +561,22 @@ def _migration_014(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_015(conn: sqlite3.Connection) -> None:
+    # Add columns to provider_limits for capacity recovery tracking:
+    # - max_capacity: configurable maximum per account (nvidia default 8)
+    # - last_429_at: when the last 429 occurred (to delay recovery after rate limit)
+    # - last_raise_at: when capacity was last raised (to enforce sustained success period)
+    # - consecutive_success: count of consecutive successful acquisitions at full capacity
+    conn.executescript(
+        """
+        ALTER TABLE provider_limits ADD COLUMN max_capacity INTEGER;
+        ALTER TABLE provider_limits ADD COLUMN last_429_at TEXT;
+        ALTER TABLE provider_limits ADD COLUMN last_raise_at TEXT;
+        ALTER TABLE provider_limits ADD COLUMN consecutive_success INTEGER NOT NULL DEFAULT 0;
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -576,6 +592,7 @@ _MIGRATIONS: Sequence = (
     _migration_012,
     _migration_013,
     _migration_014,
+    _migration_015,
 )
 
 # The harnesses a reminder or subscription may target. Mirrors

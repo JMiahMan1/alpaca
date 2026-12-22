@@ -114,14 +114,6 @@ from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_cavea
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route
 from .scheduler import DISPATCH_RESCAN_S, JobDispatcher
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
-from .task_files import (
-    ITEM_STATUSES,
-    register_task_file,
-    set_task_file_item,
-    summarize_task_file,
-    tick_all_task_files,
-    tick_task_file,
-)
 from .store import (
     MAX_REMINDER_METADATA_BYTES,
     MAX_REMINDER_TEXT_CHARS,
@@ -136,6 +128,14 @@ from .store import (
     utc_now_iso,
 )
 from .supervisor import TERMINAL_STATES
+from .task_files import (
+    ITEM_STATUSES,
+    register_task_file,
+    set_task_file_item,
+    summarize_task_file,
+    tick_all_task_files,
+    tick_task_file,
+)
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11436
@@ -883,6 +883,9 @@ def create_app(
         the dispatcher gate keeps it waiting while every eligible group is
         full, and starts it the moment any group has a free slot.
         """
+        # Fetch the job's original created_at so its age survives the requeue.
+        row = curator.store.fetchone("SELECT created_at FROM jobs WHERE id=?", (job_id,))
+        created_at = iso_to_epoch(row["created_at"]) if row and row.get("created_at") else time.time()
         is_local, group = classify_job(curator, request)
         groups = eligible_groups(curator, request)
         with pending_lock:
@@ -896,11 +899,11 @@ def create_app(
             is_local=is_local,
             group=group,
             groups=groups,
+            created_at=created_at,
         )
 
     def run_submitted(request: RunRequest, job_id: str) -> None:
         requeued = False
-        retry_after_s = 0.0
         try:
             # A job cancelled while it waited in the queue must never start:
             # the cancel may have landed between the dispatcher's gate check
@@ -916,7 +919,6 @@ def create_app(
             # attempt and the job is back to 'queued'. Re-enter the waiting
             # pool so a released lease starts it; never leave it stranded.
             requeued = str(getattr(outcome, "status", "") or "") == "requeued"
-            retry_after_s = float((getattr(outcome, "result", None) or {}).get("retry_after_s") or 0.0)
         except Exception as exc:  # a crashed run must still end as failed, never stay queued
             log.exception("curator job %s crashed", job_id)
             # A crash must never flip a job out of 'cancelling': a cancel was
@@ -955,19 +957,12 @@ def create_app(
             with pending_lock:
                 pending.discard(job_id)
         if requeued:
-            # Back in the waiting pool: requeue_submitted re-adds the job to
-            # the pending set and the dispatcher queue, where the capacity
-            # gates hold it until some eligible group has a free slot.
-            if retry_after_s > 0:
-                # Still 'queued' and still pending while it waits: a restart
-                # resumes it and nothing else submits it a second time.
-                with pending_lock:
-                    pending.add(job_id)
-                timer = threading.Timer(retry_after_s, requeue_submitted, args=(request, job_id))
-                timer.daemon = True
-                timer.start()
-            else:
-                requeue_submitted(request, job_id)
+            # Back in the waiting pool: the job stays a candidate for its
+            # groups and starts as soon as one of them releases a slot,
+            # before any job with a worse (lane, priority, age). Its age
+            # (queued_at) is the job's created time, so it survives the
+            # requeue.
+            requeue_submitted(request, job_id)
 
     def queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int) -> None:
         """Re-queue an AI fixup run on the job's worktree through the priority queue.
@@ -1002,6 +997,9 @@ def create_app(
         )
         is_local, group = classify_job(curator, fixup_run)
         groups = eligible_groups(curator, fixup_run)
+        # Use the job's original created_at so its age survives fixup rounds.
+        row = curator.store.fetchone("SELECT created_at FROM jobs WHERE id=?", (job_id,))
+        created_at = iso_to_epoch(row["created_at"]) if row and row.get("created_at") else time.time()
         with pending_lock:
             pending.add(job_id)
         jobs_pool.submit(
@@ -1013,6 +1011,7 @@ def create_app(
             is_local=is_local,
             group=group,
             groups=groups,
+            created_at=created_at,
         )
 
     def trigger_auto_ai_review(job_id: str) -> None:
@@ -1083,7 +1082,7 @@ def create_app(
             )
         rows = curator.store.fetchall(
             "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by, requested_model,"
-            " min_context, needs_vision, small_fix, owner_scope, harness FROM jobs"
+            " min_context, needs_vision, small_fix, owner_scope, harness, created_at FROM jobs"
             " WHERE state IN ('requested', 'queued', 'running') ORDER BY lane, priority, created_at"
         )
         resumed = []
@@ -1099,6 +1098,8 @@ def create_app(
             curator.store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
             is_local, group = classify_job(curator, run)
             groups = eligible_groups(curator, run)
+            # Use the job's original created_at so its age survives the restart.
+            created_at = iso_to_epoch(row["created_at"]) if row.get("created_at") else time.time()
             curator.supervisor.emit(job_id, "RESUMED", {"job_id": job_id, "reason": "curator restarted"})
             with pending_lock:
                 pending.add(job_id)
@@ -1111,6 +1112,7 @@ def create_app(
                 is_local=is_local,
                 group=group,
                 groups=groups,
+                created_at=created_at,
             )
             resumed.append(job_id)
         if resumed:
@@ -1514,6 +1516,8 @@ def create_app(
         curator.store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
         is_local, group = classify_job(curator, run)
         groups = eligible_groups(curator, run)
+        # New job: its created_at is now (the create_job call just happened).
+        created_at = time.time()
         with pending_lock:
             ahead = len(pending)
             pending.add(job_id)
@@ -1526,6 +1530,7 @@ def create_app(
             is_local=is_local,
             group=group,
             groups=groups,
+            created_at=created_at,
         )
         job = curator.job(job_id) or {}
         return {
@@ -2163,7 +2168,7 @@ def create_app(
             updates.append("updated_at=?")
             params.append(utc_now_iso())
             params.append(task_file_id)
-            curator.store.execute(f"UPDATE task_files SET {",".join(updates)} WHERE id=?", tuple(params))
+            curator.store.execute(f"UPDATE task_files SET {','.join(updates)} WHERE id=?", tuple(params))
         fresh = curator.store.fetchone("SELECT * FROM task_files WHERE id=?", (task_file_id,))
         return {"task_file": summarize_task_file(curator.store, dict(fresh))}
 

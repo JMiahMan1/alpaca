@@ -152,6 +152,15 @@ NO_PROGRESS_S = 25 * 60
 #: terminated and the job falls through to a stronger route. Default 10 minutes.
 #: Configurable via CURATOR_NO_PROGRESS_TERMINATE_S.
 NO_PROGRESS_TERMINATE_S = 10 * 60
+#: Job kinds that are exempt from no-progress termination because they write
+#: nothing by nature (research, review, triage, vision).
+NO_PROGRESS_EXEMPT_KINDS = frozenset({"vision_research", "research", "review", "triage", "docs_research"})
+#: First-edit grace period: longer limit before first nudge (default 20 minutes).
+#: Configurable via CURATOR_FIRST_EDIT_GRACE_S.
+FIRST_EDIT_GRACE_S = 20 * 60
+#: Subsequent gap limit between edits/commits (default 10 minutes).
+#: Configurable via CURATOR_SUBSEQUENT_GAP_S.
+SUBSEQUENT_GAP_S = 10 * 60
 #: Upper safety cap on one attempt's wall-clock runtime. A looping attempt
 #: cannot run forever even if it keeps producing log chatter.
 MAX_RUNTIME_S = 30 * 60
@@ -182,8 +191,9 @@ SETTLE_POLLS = 5
 #: Configurable via CURATOR_WRITER_SETTLE_S.
 WRITER_SETTLE_S = 120
 #: Maximum total time to wait for a writer to clear before failing the job.
-#: Default 600 seconds (10 minutes). Configurable via CURATOR_WRITER_MAX_WAIT_S.
-WRITER_MAX_WAIT_S = 600
+#: Default 30 seconds. Configurable via CURATOR_WRITER_MAX_WAIT_S.
+#: Must be short so a cancel is seen within seconds and no provider slot is held.
+WRITER_MAX_WAIT_S = 30
 #: A worker that stopped on a context limit or a failed compaction. Matched
 #: precisely: a log that merely mentions compressing something is healthy.
 CONTEXT_LIMIT_RE = re.compile(
@@ -855,6 +865,10 @@ class SupervisorConfig:
     #: attempt cannot run forever by default even if it keeps writing log
     #: chatter; the attempt is halted and the job rotates to the next route.
     max_runtime_s: int | None = MAX_RUNTIME_S
+    #: First-edit grace period before first nudge (default 20 minutes).
+    first_edit_grace_s: int = FIRST_EDIT_GRACE_S
+    #: Subsequent gap limit between edits/commits (default 10 minutes).
+    subsequent_gap_s: int = SUBSEQUENT_GAP_S
 
 
 def _env_int(name: str, default: int) -> int:
@@ -890,6 +904,8 @@ def supervisor_config_from_env() -> SupervisorConfig:
         writer_settle_s=_env_int("CURATOR_WRITER_SETTLE_S", WRITER_SETTLE_S),
         writer_max_wait_s=_env_int("CURATOR_WRITER_MAX_WAIT_S", WRITER_MAX_WAIT_S),
         max_runtime_s=max_runtime_s_raw if max_runtime_s_raw > 0 else None,
+        first_edit_grace_s=_env_int("CURATOR_FIRST_EDIT_GRACE_S", FIRST_EDIT_GRACE_S),
+        subsequent_gap_s=_env_int("CURATOR_SUBSEQUENT_GAP_S", SUBSEQUENT_GAP_S),
     )
 
 
@@ -1594,15 +1610,15 @@ class Supervisor:
                     "max_wait_s": self.config.writer_max_wait_s,
                 },
             )
-            # Wait for the writer to clear, polling with backoff
+            # Wait for the writer to clear, polling with short intervals so cancel is seen within seconds.
+            # No provider slot is held during this wait (worktree lease acquired after).
             writer_wait_start = self.clock()
             writer_wait_deadline = writer_wait_start + self.config.writer_max_wait_s
-            backoff_s = 2.0
+            poll_interval_s = 2.0  # Check every 2 seconds so cancel is seen quickly
             while self.clock() < writer_wait_deadline:
                 if self._cancel_requested(job_id):
                     raise JobCancelled(job_id)
-                self.sleep(backoff_s)
-                backoff_s = min(backoff_s * 1.5, 30.0)  # Exponential backoff, capped at 30s
+                self.sleep(poll_interval_s)
                 if self._wait_no_writer(worktree, exclude=stopped, settle=False):
                     self.emit(
                         job_id,
@@ -1665,6 +1681,15 @@ class Supervisor:
         # Post-commit verification failures per commit. A model that commits but
         # cannot clear verification must not rotate forever across the fleet.
         verification_failures: dict[str, int] = {}
+
+        # Strong route wait for high-priority jobs (lane 0-1 or priority 1-2).
+        # If the first (strongest) route is at capacity, wait for it instead of
+        # immediately falling back to weaker routes.
+        strong_route_wait_s = self.config.strong_route_wait_s
+        is_high_priority = (job.get("lane", 4) <= 1 or job.get("priority", 3) <= 2)
+        strong_route = remaining[0] if remaining else None
+        strong_route_waited = False
+
         while remaining:
             entry = remaining.pop(0)
             # Persisted and in-memory cooldowns are honored across jobs and
@@ -1720,7 +1745,54 @@ class Supervisor:
                     "ROUTE_SKIPPED_CAPACITY",
                     {"native_id": entry.native_id, "group": entry.concurrency_group},
                 )
-                continue
+                # Strong route wait: for high-priority jobs, if the first (strongest)
+                # route is at capacity, wait for it instead of immediately falling back.
+                if (
+                    is_high_priority
+                    and not strong_route_waited
+                    and strong_route is not None
+                    and entry is strong_route
+                    and strong_route_wait_s > 0
+                ):
+                    self.emit(
+                        job_id,
+                        "STRONG_ROUTE_WAIT",
+                        {"native_id": entry.native_id, "max_wait_s": strong_route_wait_s},
+                    )
+                    wait_start = self.clock()
+                    wait_deadline = wait_start + strong_route_wait_s
+                    poll_interval_s = 2.0
+                    acquired = False
+                    while self.clock() < wait_deadline:
+                        if self._cancel_requested(job_id):
+                            raise JobCancelled(job_id)
+                        self.sleep(poll_interval_s)
+                        # Try to acquire the strong route again
+                        if self.router.acquire(strong_route, self.leases, job_id):
+                            self.emit(
+                                job_id,
+                                "STRONG_ROUTE_ACQUIRED",
+                                {"native_id": strong_route.native_id, "waited_s": round(self.clock() - wait_start, 1)},
+                            )
+                            entry = strong_route
+                            acquired = True
+                            break
+                    if acquired:
+                        strong_route_waited = True
+                        # Fall through to attempt logic below
+                    else:
+                        # Wait expired, fall through to next route
+                        self.emit(
+                            job_id,
+                            "STRONG_ROUTE_WAIT_EXPIRED",
+                            {"native_id": entry.native_id, "waited_s": strong_route_wait_s},
+                        )
+                        strong_route_waited = True
+                        continue
+                else:
+                    # Not a high-priority job waiting for strong route, or already waited:
+                    # continue to next route
+                    continue
             attempted_routes += 1
             try:
                 while True:
@@ -2326,6 +2398,7 @@ class Supervisor:
 
         seen_fingerprints: set[str] = {_fp()}
         last_mtime_seen: float | None = None
+        has_novel_edit = False
         while True:
             handle = state.handle
             if self._cancel_requested(job_id):
@@ -2529,6 +2602,7 @@ class Supervisor:
                     seen_fingerprints.add(fingerprint)
                     last_progress = now
                     last_worktree_edit_at = now
+                    has_novel_edit = True
             if state.log_path:
                 try:
                     log_mtime = Path(state.log_path).stat().st_mtime
@@ -2536,21 +2610,46 @@ class Supervisor:
                     log_mtime = None
                 if log_mtime is not None:
                     last_log_at = log_mtime
+
+            # Check if job kind is exempt from no-progress termination
+            job_kind = job.get("kind", "")
+            is_exempt_kind = job_kind in NO_PROGRESS_EXEMPT_KINDS
+
+            # Determine the applicable no-progress limit:
+            # - First novel edit/commit: use first_edit_grace_s (default 20 min)
+            # - Subsequent gaps after novel edit: use subsequent_gap_s (default 10 min)
+            # - Exempt kinds: no limit (skip no-progress entirely)
+            # Track novel edits separately from any edit (oscillating edits don't count)
+            has_first_novel_edit = last_commit_at is not None or has_novel_edit
+            if is_exempt_kind:
+                no_progress_limit = float("inf")
+            elif has_first_novel_edit:
+                no_progress_limit = self.config.subsequent_gap_s
+            else:
+                no_progress_limit = self.config.first_edit_grace_s
+
             if (
                 state.session_id
-                and now - last_progress >= self.config.no_progress_s
+                and now - last_progress >= no_progress_limit
                 and state.entry.nudges < MAX_NUDGES
                 and not self._busy_with_tool(job_id, state, now)
                 and not (
                     self._streaming(state, now)
-                    and now - last_progress < self.config.no_progress_s + NUDGE_STREAMING_GRACE_S
+                    and now - last_progress < no_progress_limit + NUDGE_STREAMING_GRACE_S
                 )
             ):
                 minutes = int((now - last_progress) // 60)
                 self.emit(
                     job_id,
                     "NO_PROGRESS",
-                    {"native_id": state.entry.native_id, "session_id": state.session_id, "minutes": minutes},
+                    {
+                        "native_id": state.entry.native_id,
+                        "session_id": state.session_id,
+                        "minutes": minutes,
+                        "job_kind": job_kind,
+                        "is_exempt": is_exempt_kind,
+                        "limit_used": "exempt" if is_exempt_kind else ("first_edit_grace" if not has_first_novel_edit else "subsequent_gap"),
+                    },
                 )
                 self._emit_job_watchdog(
                     job_id,
@@ -2566,13 +2665,16 @@ class Supervisor:
                 self.harness.interrupt_session(state.session_id, cwd=worktree)
                 if handle is not None:
                     handle.terminate()
-                state.nudge_note = f"{minutes} minutes without changing a file or making a commit"
+                state.nudge_note = f"{minutes} minutes without changing a file or making a commit (kind={job_kind})"
                 return True, False
+
             # No-progress termination: after no_progress_terminate_s seconds with no
             # file change AND no commit, terminate the attempt and fall through to a
             # stronger route. The work on disk is preserved for the next attempt.
+            # Skip for exempt job kinds.
             if (
-                state.session_id
+                not is_exempt_kind
+                and state.session_id
                 and last_commit_at is not None
                 and last_worktree_edit_at is not None
                 and now - last_commit_at >= self.config.no_progress_terminate_s
@@ -2589,6 +2691,7 @@ class Supervisor:
                         "minutes": minutes,
                         "last_commit_at": epoch_to_iso(last_commit_at),
                         "last_worktree_edit_at": epoch_to_iso(last_worktree_edit_at),
+                        "job_kind": job_kind,
                     },
                 )
                 self._emit_job_watchdog(

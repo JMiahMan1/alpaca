@@ -561,7 +561,9 @@ class Router:
                         if classification in {"rate_limited", "capacity_limited"}:
                             # Route/model level: only this specific route is cooled
                             # No need to add to throttled_groups; cooldown handles it
-                            pass
+                            # Also record the 429 for capacity recovery tracking
+                            if self.leases is not None:
+                                self.leases.record_429(entry.concurrency_group)
                         elif classification == "quota_exhausted":
                             # Quota group level
                             quota_group = entry.route.get("quota_group") or entry.concurrency_group
