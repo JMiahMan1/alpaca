@@ -260,3 +260,18 @@ def test_rejected_work_is_never_done_and_its_note_reaches_the_retry(store, tmp_p
     assert api.job("job_1")["state"] == "rejected"
     feed.tick()
     assert len(feed.payloads) == 2 and "the value is never used" in feed.payloads[1]["brief"]
+
+
+def test_waiting_for_a_free_provider_is_short_and_never_a_loop(store, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    supervisor, job_id, launcher = make_supervisor(store, tmp_path, LeaseManager(store))
+    leases = supervisor.leases
+    leases.set_capacity("account:busy", 1)
+    assert leases.acquire("account:busy", "other_job") is not None
+    cooling = route("m1", "cooling")
+    monkeypatch.setattr("curator.supervisor.is_route_cooling", lambda _s, route_id, *_a: route_id == cooling["id"])
+    for _ in range(12):
+        result = supervisor.run(job_id, selection(cooling, route("m2", "busy")))
+        assert result["status"] == "requeued" and 0 < result["retry_after_s"] <= 120
+    assert not launcher.calls
+    assert supervisor._requeues_after_attempts(job_id) == 0

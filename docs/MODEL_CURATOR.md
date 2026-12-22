@@ -1222,8 +1222,10 @@ recorded session ids. OpenCode session behavior is unchanged.
 ## Job recovery
 
 - **Busy is not failed.** A job ends as `failed` only when every eligible route was tried and failed. If any
-  route was at capacity or cooling down, the job goes back to `queued` (`CAPACITY_REQUEUE`). When routes were
-  tried or cooling it waits first: 60 s, doubled each time, at most 15 minutes.
+  route was at capacity or cooling down, the job goes back to `queued` (`CAPACITY_REQUEUE`). After a run that
+  tried a route it waits 60 s, doubled each time, at most 15 minutes. When nothing could be tried it looks again
+  as soon as the first route is back, at most 2 minutes later, and such waits never count toward the watchdog's
+  requeue limit.
 - **Cooldowns** last until the reset the provider states ("retry in 2h", "resets at UTC midnight"), at most
   24 hours. Without one: 30 minutes for a spent quota, 1 hour for missing credit or a refused key, 2 minutes
   otherwise. They cover every model on that account. `freepi`, `duckai` and `ollama-cloud` are separate

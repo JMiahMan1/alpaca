@@ -119,6 +119,9 @@ def max_verification_failures() -> int:
 #: requeue. The watchdog still ends a job that requeues without end.
 REQUEUE_BACKOFF_S = 60.0
 REQUEUE_BACKOFF_MAX_S = 900.0
+#: Wait when no route could be tried at all.
+REQUEUE_IDLE_MIN_S = 15.0
+REQUEUE_IDLE_MAX_S = 120.0
 
 
 def watchdog_config_from_env() -> dict[str, int]:
@@ -1255,10 +1258,7 @@ class Supervisor:
             "SELECT 1 FROM job_events WHERE job_id=? AND type='ROUTE_FALLTHROUGH'", (job_id,)
         )
         fallthrough_count = len(fallthroughs)
-        requeues = self.store.fetchall(
-            "SELECT 1 FROM job_events WHERE job_id=? AND type='CAPACITY_REQUEUE'", (job_id,)
-        )
-        requeue_count = len(requeues)
+        requeue_count = self._requeues_after_attempts(job_id)
         verification_failures = self.store.fetchall(
             "SELECT payload_json, created_at FROM job_events WHERE job_id=? AND type='VERIFICATION_FAILED' ORDER BY sequence ASC",
             (job_id,),
@@ -1604,6 +1604,7 @@ class Supervisor:
         # returns to the waiting pool instead of ending in a terminal failure.
         capacity_skips = 0
         cooldown_skips = 0
+        soonest_cooldown_s = float("inf")
         attempted_routes = 0
         # Post-commit verification failures per commit. A model that commits but
         # cannot clear verification must not rotate forever across the fleet.
@@ -1623,6 +1624,7 @@ class Supervisor:
                      "cooldown_remaining_s": round(entry.cooldown_until - now, 1)},
                 )
                 cooldown_skips += 1
+                soonest_cooldown_s = min(soonest_cooldown_s, entry.cooldown_until - now)
                 continue
             if is_route_cooling(self.store, entry.route_id, now):
                 health = self.store.fetchone(
@@ -1641,6 +1643,7 @@ class Supervisor:
                      "cooldown_remaining_s": round(cooldown_remaining, 1)},
                 )
                 cooldown_skips += 1
+                soonest_cooldown_s = min(soonest_cooldown_s, cooldown_remaining)
                 continue
             # Check if this entry's route, quota group, or provider is throttled
             entry_quota_group = entry.route.get("quota_group") or entry.concurrency_group
@@ -1867,12 +1870,14 @@ class Supervisor:
                     f"no route finished: {attempted_routes} tried, {capacity_skips} at capacity,"
                     f" {cooldown_skips} cooling down; requeued"
                 )
-                earlier = self.store.fetchone(
-                    "SELECT COUNT(*) AS n FROM job_events WHERE job_id=? AND type='CAPACITY_REQUEUE'", (job_id,)
-                )
-                retry_after_s = min(
-                    REQUEUE_BACKOFF_MAX_S, REQUEUE_BACKOFF_S * 2 ** min(10, int(earlier["n"] if earlier else 0))
-                )
+                if attempted_routes == 0:
+                    # Nothing ran, so looking again is cheap: come back when the
+                    # first route does, and soon enough to catch a freed slot.
+                    retry_after_s = min(REQUEUE_IDLE_MAX_S, max(REQUEUE_IDLE_MIN_S, soonest_cooldown_s))
+                else:
+                    retry_after_s = min(
+                        REQUEUE_BACKOFF_MAX_S, REQUEUE_BACKOFF_S * 2 ** min(10, self._requeues_after_attempts(job_id))
+                    )
             self.emit(
                 job_id,
                 "CAPACITY_REQUEUE",
@@ -1891,6 +1896,15 @@ class Supervisor:
         reason = "every eligible route recorded a terminal outcome"
         self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
         return {"status": "failed", "reason": reason, "attempts": attempts, "fallthroughs": fallthroughs}
+
+    def _requeues_after_attempts(self, job_id: str) -> int:
+        """Requeues of runs that tried a route. Waiting for a slot is not a loop."""
+        row = self.store.fetchone(
+            "SELECT COUNT(*) AS n FROM job_events WHERE job_id=? AND type='CAPACITY_REQUEUE'"
+            " AND COALESCE(json_extract(payload_json, '$.attempts'), 1) > 0",
+            (job_id,),
+        )
+        return int(row["n"]) if row else 0
 
     def _persist_route_outcome(
         self,
