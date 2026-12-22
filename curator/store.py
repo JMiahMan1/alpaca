@@ -561,6 +561,23 @@ def _migration_014(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_015(conn: sqlite3.Connection) -> None:
+    # Free tier accounts and direct probe fields: free_tier flag for routes from
+    # no-billing accounts, max_request_tokens for suitability, and probe tracking
+    # for direct provider checks.
+    conn.executescript(
+        """
+        ALTER TABLE routes ADD COLUMN free_tier INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE routes ADD COLUMN max_request_tokens INTEGER;
+        ALTER TABLE routes ADD COLUMN direct_probe_at TEXT;
+        ALTER TABLE routes ADD COLUMN direct_probe_state TEXT;
+        ALTER TABLE routes ADD COLUMN direct_probe_error TEXT;
+        ALTER TABLE routes ADD COLUMN direct_probe_reset_at TEXT;
+        ALTER TABLE routes ADD COLUMN direct_probe_consecutive_failures INTEGER NOT NULL DEFAULT 0;
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -576,6 +593,7 @@ _MIGRATIONS: Sequence = (
     _migration_012,
     _migration_013,
     _migration_014,
+    _migration_015,
 )
 
 # The harnesses a reminder or subscription may target. Mirrors

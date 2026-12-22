@@ -523,6 +523,8 @@ class CuratorAPI:
                     "native_id": route["native_id"],
                     "provider": route["provider_id"],
                     "free": bool(route["free"]),
+                    "free_tier": bool(route.get("free_tier", 0)),
+                    "max_request_tokens": route.get("max_request_tokens"),
                     "privacy_class": route["privacy_class"],
                     "text_state": state.text_state,
                     "tool_state": state.tool_state,
@@ -626,6 +628,61 @@ class CuratorAPI:
                     "tool_call": {"state": tool.state, "error": tool.sanitized_error},
                 }
         raise ValueError(f"unknown probe tier: {tier}")
+
+    def probe_all_direct(self) -> list[dict[str, Any]]:
+        """Run direct probes for all providers that have configured endpoints.
+
+        Returns one line per model with: provider, model, tier, state, error, latency_ms.
+        """
+        results: list[dict[str, Any]] = []
+        # Group routes by provider
+        by_provider: dict[str, list[dict[str, Any]]] = {}
+        for route in self.catalog.routes():
+            provider = str(route.get("provider_id") or "")
+            if provider and provider != "local_proxy":
+                by_provider.setdefault(provider, []).append(route)
+
+        for provider, routes in by_provider.items():
+            # Check if provider has endpoint configured
+            if self.probes._get_provider_endpoint_and_key(provider) is None:
+                for route in routes:
+                    results.append({
+                        "provider": provider,
+                        "model": route.get("native_id"),
+                        "tier": "direct_text",
+                        "state": "probe_failed",
+                        "error": "provider endpoint not configured",
+                        "latency_ms": 0,
+                    })
+                continue
+
+            # Probe each route with both tiers
+            for route in routes:
+                for tier in ("direct_text", "direct_tool_call"):
+                    try:
+                        if tier == "direct_text":
+                            outcome = self.probes.probe_direct_text(route)
+                        else:
+                            outcome = self.probes.probe_direct_tool_call(route)
+                        results.append({
+                            "provider": provider,
+                            "model": route.get("native_id"),
+                            "tier": tier,
+                            "state": outcome.state,
+                            "error": outcome.sanitized_error,
+                            "latency_ms": outcome.latency_ms,
+                            "reset_at": epoch_to_iso(outcome.reset_at) if outcome.reset_at else None,
+                        })
+                    except Exception as exc:
+                        results.append({
+                            "provider": provider,
+                            "model": route.get("native_id"),
+                            "tier": tier,
+                            "state": "probe_failed",
+                            "error": str(exc)[:200],
+                            "latency_ms": 0,
+                        })
+        return results
 
     def can_probe(self) -> bool:
         """True when at least one probe path exists: an executor, a harness, or the CLI.
@@ -870,6 +927,89 @@ class CuratorAPI:
                     "accounts": self._provider_accounts(provider),
                 }
             )
+        return {"providers": summary, "count": len(summary)}
+
+    def provider_overview(self) -> dict[str, Any]:
+        """Provider overview with direct probe status for ALL configured providers.
+
+        Includes providers from harness config even if they have no routes yet.
+        Returns: {providers: [...], count: N} where each provider has:
+        - provider, label
+        - last_direct_check (ISO timestamp)
+        - last_direct_answer (state from direct probe)
+        - next_check_time (ISO timestamp)
+        - direct_probe_status: open_now, closed_until, slow, unknown
+        - routes_count, free_routes, free_tier_routes
+        """
+        from .provider_status import PROVIDER_SPECS
+
+        # Get all providers from registry (discovered) and from PROVIDER_SPECS (configured)
+        discovered_providers = set()
+        for route in self.catalog.routes():
+            discovered_providers.add(str(route.get("provider_id") or ""))
+
+        # Also include providers from harness config (PROVIDER_SPECS keys)
+        all_providers = set(discovered_providers) | set(PROVIDER_SPECS.keys())
+
+        summary: list[dict[str, Any]] = []
+        for provider in sorted(all_providers):
+            routes = [r for r in self.catalog.routes() if str(r.get("provider_id") or "") == provider]
+
+            # Get direct probe info from routes
+            last_check = None
+            last_answer = "unknown"
+            next_check = None
+            status = "unknown"
+            slow_count = 0
+
+            for route in routes:
+                dp_at = route.get("direct_probe_at")
+                dp_state = route.get("direct_probe_state")
+                dp_reset = route.get("direct_probe_reset_at")
+                dp_failures = route.get("direct_probe_consecutive_failures", 0)
+
+                if dp_at and (last_check is None or dp_at > last_check):
+                    last_check = dp_at
+                    last_answer = dp_state or "unknown"
+
+                # Determine next check time based on state
+                if dp_reset and (next_check is None or dp_reset < next_check):
+                    next_check = dp_reset
+
+                # Track slow providers (2+ consecutive failures)
+                if dp_failures >= 2:
+                    slow_count += 1
+
+            # Determine overall status
+            if slow_count > 0:
+                status = "slow"
+            elif last_answer == "ok":
+                status = "open_now"
+            elif last_answer in {"quota_exhausted", "capacity_limited", "rate_limited"} and next_check:
+                status = f"closed_until_{next_check}"
+            elif last_answer == "paid_only":
+                status = "paid_only"
+            elif last_answer == "probe_failed":
+                status = "unknown"  # probe_failed doesn't demote
+            elif last_answer == "unknown":
+                status = "unknown"
+
+            free_routes = sum(1 for r in routes if r.get("free"))
+            free_tier_routes = sum(1 for r in routes if r.get("free_tier"))
+
+            summary.append({
+                "provider": provider,
+                "label": PROVIDER_LABELS.get(provider, provider),
+                "last_direct_check": last_check,
+                "last_direct_answer": last_answer,
+                "next_check_time": next_check,
+                "direct_probe_status": status,
+                "routes_count": len(routes),
+                "free_routes": free_routes,
+                "free_tier_routes": free_tier_routes,
+                "vision_caveat": provider_vision_caveat(provider),
+            })
+
         return {"providers": summary, "count": len(summary)}
 
     def _provider_accounts(self, provider: str) -> list[dict[str, Any]]:

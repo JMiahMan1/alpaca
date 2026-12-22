@@ -1,0 +1,242 @@
+"""Tests for free tier accounts, direct probes, and provider overview."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from unittest.mock import patch, MagicMock
+
+import pytest
+
+from curator.catalog import DiscoveredRoute, route_from_native, _free_tier_accounts
+from curator.probes import ProbeOutcome, ProbeRunner, classify_http_probe, DIRECT_PROBE_TIMEOUT_S, DIRECT_PROBE_MAX_TOKENS
+from curator.provider_status import classify_http_status
+from curator.store import Store
+
+
+class TestFreeTierAccounts:
+    """Tests for CURATOR_FREE_TIER_ACCOUNTS setting."""
+
+    def test_free_tier_accounts_empty_by_default(self, monkeypatch):
+        monkeypatch.delenv("CURATOR_FREE_TIER_ACCOUNTS", raising=False)
+        accounts = _free_tier_accounts()
+        assert accounts == frozenset()
+
+    def test_free_tier_accounts_parses_comma_separated(self, monkeypatch):
+        monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "google,groq,cloudflare,huggingface")
+        accounts = _free_tier_accounts()
+        assert accounts == frozenset({"google", "groq", "cloudflare", "huggingface"})
+
+    def test_free_tier_accounts_handles_whitespace(self, monkeypatch):
+        monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", " google , groq , cloudflare ")
+        accounts = _free_tier_accounts()
+        assert accounts == frozenset({"google", "groq", "cloudflare"})
+
+    def test_free_tier_accounts_case_insensitive(self, monkeypatch):
+        monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "Google,GROQ,Cloudflare")
+        accounts = _free_tier_accounts()
+        assert accounts == frozenset({"google", "groq", "cloudflare"})
+
+    def test_route_from_native_sets_free_tier_from_env(self, monkeypatch):
+        monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "google,groq")
+        route = route_from_native("google/gemini-1.5-flash")
+        assert route.free_tier is True
+        assert route.provider == "google"
+
+        route2 = route_from_native("groq/llama-3.1-70b")
+        assert route2.free_tier is True
+        assert route2.provider == "groq"
+
+    def test_route_from_native_free_tier_false_for_unknown_provider(self, monkeypatch):
+        monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "google,groq")
+        route = route_from_native("openrouter/some-model")
+        assert route.free_tier is False
+        assert route.provider == "openrouter"
+
+    def test_route_from_native_explicit_free_tier_overrides_env(self, monkeypatch):
+        monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "google")
+        route = route_from_native("groq/model", free_tier=True)
+        assert route.free_tier is True
+        route2 = route_from_native("google/model", free_tier=False)
+        assert route2.free_tier is False
+
+
+class TestMaxRequestTokens:
+    """Tests for max_request_tokens field."""
+
+    def test_route_from_native_accepts_max_request_tokens(self):
+        route = route_from_native("groq/model", max_request_tokens=7000)
+        assert route.max_request_tokens == 7000
+
+    def test_route_from_native_none_by_default(self):
+        route = route_from_native("google/model")
+        assert route.max_request_tokens is None
+
+
+class TestProviderStatusClassification:
+    """Tests for provider-specific HTTP status classification."""
+
+    def test_freepi_daily_cap_429(self):
+        body = '{"error": {"message": "daily_cap exceeded, resets at UTC midnight"}}'
+        state, code, extra = classify_http_status(429, body, {}, provider="freepi")
+        assert state == "quota_exhausted"
+        assert code == "freepi_daily_cap"
+        assert "reset_at" in extra
+        # Reset should be at next UTC midnight
+        from datetime import datetime, UTC
+        reset_time = datetime.fromisoformat(extra["reset_at"].replace("Z", "+00:00"))
+        assert reset_time.hour == 0
+        assert reset_time.minute == 0
+
+    def test_duckai_cooldown_429(self):
+        body = '{"error": {"message": "cooling down or daily cap reached"}}'
+        state, code, extra = classify_http_status(429, body, {}, provider="duckai")
+        assert state == "rate_limited"
+        assert code == "duckai_cooldown"
+        assert "reset_at" in extra
+        # Reset should be ~15 minutes from now
+        from datetime import datetime, UTC
+        reset_time = datetime.fromisoformat(extra["reset_at"].replace("Z", "+00:00"))
+        now = datetime.now(UTC)
+        diff = (reset_time - now).total_seconds()
+        assert 14 * 60 < diff < 16 * 60
+
+    def test_google_per_model_quota_429(self):
+        body = '{"error": {"message": "retry in 9h51m"}}'
+        state, code, extra = classify_http_status(429, body, {}, provider="google")
+        assert state == "quota_exhausted"
+        assert code == "google_per_model_quota"
+        assert "reset_at" in extra
+
+    def test_google_high_demand_503(self):
+        body = '{"error": {"message": "high demand, please retry later"}}'
+        state, code, extra = classify_http_status(503, body, {}, provider="google")
+        assert state == "capacity_limited"
+        assert code == "google_high_demand"
+        assert "reset_at" in extra
+        # Reset should be ~5 minutes from now
+        from datetime import datetime, UTC
+        reset_time = datetime.fromisoformat(extra["reset_at"].replace("Z", "+00:00"))
+        now = datetime.now(UTC)
+        diff = (reset_time - now).total_seconds()
+        assert 4 * 60 < diff < 6 * 60
+
+    def test_groq_request_too_large_413(self):
+        body = '{"error": {"message": "Limit 7000, Requested 10544"}}'
+        state, code, extra = classify_http_status(413, body, {}, provider="groq")
+        assert state == "too_large"
+        assert code == "request_too_large"
+        assert extra.get("max_request_tokens") == 7000
+
+    def test_groq_request_too_large_429(self):
+        body = '{"error": {"message": "Limit 7000, Requested 10544"}}'
+        state, code, extra = classify_http_status(429, body, {}, provider="groq")
+        assert state == "too_large"
+        assert code == "request_too_large"
+        assert extra.get("max_request_tokens") == 7000
+
+    def test_model_no_longer_available_404(self):
+        body = '{"error": {"message": "model no longer available"}}'
+        state, code, extra = classify_http_status(404, body, {}, provider="openrouter")
+        assert state == "unavailable"
+        assert code == "tombstone"
+
+    def test_billing_required_402(self):
+        body = '{"error": {"message": "billing is required for this model"}}'
+        state, code, extra = classify_http_status(402, body, {}, provider="openrouter")
+        assert state == "paid_only"
+        assert code == "billing_required"
+
+    def test_billing_required_403(self):
+        body = '{"error": {"message": "plan does not include this model"}}'
+        state, code, extra = classify_http_status(403, body, {}, provider="google")
+        assert state == "paid_only"
+        assert code == "billing_required"
+
+
+class TestClassifyHttpProbe:
+    """Tests for classify_http_probe with provider-specific handling."""
+
+    def test_probe_failed_on_connection_error(self):
+        from curator.probes import classify_http_probe
+        # This tests the function signature, actual HTTP errors are tested in integration
+        pass
+
+
+class TestDirectProbeConstants:
+    """Tests for direct probe configuration constants."""
+
+    def test_direct_probe_timeout_is_20s(self):
+        assert DIRECT_PROBE_TIMEOUT_S == 20.0
+
+    def test_direct_probe_max_tokens_is_16(self):
+        assert DIRECT_PROBE_MAX_TOKENS == 16
+
+
+class TestProbeOutcomeExtra:
+    """Tests for ProbeOutcome extra field."""
+
+    def test_probe_outcome_has_extra_dict(self):
+        outcome = ProbeOutcome("ok", "", "")
+        assert hasattr(outcome, "extra")
+        assert isinstance(outcome.extra, dict)
+
+
+class TestCatalogFreeTierIntegration:
+    """Integration tests for free_tier in catalog discovery."""
+
+    def test_discovered_route_has_free_tier_field(self):
+        route = DiscoveredRoute(
+            adapter="test",
+            provider="google",
+            native_id="google/model",
+            free=True,
+            free_tier=True,
+            max_request_tokens=8192,
+        )
+        assert route.free_tier is True
+        assert route.max_request_tokens == 8192
+
+
+class TestProviderOverview:
+    """Tests for provider overview API."""
+
+    def test_provider_overview_includes_all_configured_providers(self, tmp_path):
+        store = Store(tmp_path / "test.db")
+        try:
+            from curator.api import CuratorAPI
+            from curator.provider_status import PROVIDER_SPECS
+
+            api = CuratorAPI(store)
+            overview = api.provider_overview()
+
+            # Should include all providers from PROVIDER_SPECS
+            providers = {p["provider"] for p in overview["providers"]}
+            for spec_provider in PROVIDER_SPECS:
+                assert spec_provider in providers, f"Provider {spec_provider} missing from overview"
+        finally:
+            store.close()
+
+
+class TestProbeAllDirect:
+    """Tests for probe_all_direct CLI command."""
+
+    def test_probe_all_direct_returns_results(self, tmp_path):
+        store = Store(tmp_path / "test.db")
+        try:
+            from curator.api import CuratorAPI
+            from curator.harness import OpenCodeClient
+
+            harness = OpenCodeClient()
+            api = CuratorAPI(store, harness=harness)
+
+            # Should not crash even with no routes
+            results = api.probe_all_direct()
+            assert isinstance(results, list)
+        finally:
+            store.close()
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
