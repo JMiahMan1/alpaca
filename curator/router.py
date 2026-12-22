@@ -24,7 +24,7 @@ TRANSPORT_BACKOFF_S = 20.0
 BACKOFF_JITTER_S = 5.0
 
 # Fall through to the next eligible route on these terminal classes.
-FALLTHROUGH_STATES = frozenset(TERMINAL_FOR_REQUEST) | {"transport_error_exhausted", "verification_failed", "unknown"}
+FALLTHROUGH_STATES = frozenset(TERMINAL_FOR_REQUEST) | {"transport_error_exhausted", "verification_failed", "unknown", "no_progress"}
 # Retry the same route on these, before any fallthrough.
 TRANSPORT_STATES = frozenset({"transport_error"})
 # Stop the job for correction instead of churning providers.

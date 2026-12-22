@@ -18,7 +18,7 @@ import re
 import sqlite3
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -148,6 +148,10 @@ def watchdog_config_from_env() -> dict[str, int]:
 #: keeps reading is told to stop exploring and write (Dec 2026: two Wander
 #: jobs spent 40+ minutes re-reading the same files between commits).
 NO_PROGRESS_S = 25 * 60
+#: After this many minutes with no file change and no commit, the attempt is
+#: terminated and the job falls through to a stronger route. Default 10 minutes.
+#: Configurable via CURATOR_NO_PROGRESS_TERMINATE_S.
+NO_PROGRESS_TERMINATE_S = 10 * 60
 #: Upper safety cap on one attempt's wall-clock runtime. A looping attempt
 #: cannot run forever even if it keeps producing log chatter.
 MAX_RUNTIME_S = 30 * 60
@@ -160,6 +164,10 @@ MAX_NUDGES = 2
 NUDGE_STREAMING_GRACE_S = 20 * 60
 #: Output within this many seconds counts as streaming now.
 STREAMING_RECENT_S = 90
+#: For high-priority jobs (lane 0-1 or priority 1-2), wait up to this many
+#: minutes for a strong route before starting on a weaker one. Default 5 minutes.
+#: Configurable via CURATOR_STRONG_ROUTE_WAIT_S.
+STRONG_ROUTE_WAIT_S = 5 * 60
 #: Where in its worktree a worker writes its report: inside the worktree,
 #: because OpenCode asks before writing anywhere else and an unattended
 #: worker cannot answer. Kept out of git (``.git/info/exclude``).
@@ -168,6 +176,14 @@ REPORT_DIR = ".curator-reports"
 #: before the job fails closed. Bounded by poll count, not just the clock: a
 #: frozen test clock must not spin here, and a real hang must not last forever.
 SETTLE_POLLS = 5
+#: After interrupting leftover sessions, wait up to this many seconds for the
+#: worktree to become writer-free before treating it as a temporary condition
+#: and retrying the same route. Default 120 seconds (2 minutes).
+#: Configurable via CURATOR_WRITER_SETTLE_S.
+WRITER_SETTLE_S = 120
+#: Maximum total time to wait for a writer to clear before failing the job.
+#: Default 600 seconds (10 minutes). Configurable via CURATOR_WRITER_MAX_WAIT_S.
+WRITER_MAX_WAIT_S = 600
 #: A worker that stopped on a context limit or a failed compaction. Matched
 #: precisely: a log that merely mentions compressing something is healthy.
 CONTEXT_LIMIT_RE = re.compile(
@@ -827,9 +843,13 @@ class SupervisorConfig:
     heartbeat_s: int = HEARTBEAT_S
     idle_s: int = IDLE_S
     no_progress_s: int = NO_PROGRESS_S
+    no_progress_terminate_s: int = NO_PROGRESS_TERMINATE_S
     max_stall_restarts: int = MAX_STALL_RESTARTS
     lease_ttl_s: int = LEASE_TTL_S
     commit_message: str = "Curator: supervised job progress"
+    strong_route_wait_s: int = STRONG_ROUTE_WAIT_S
+    writer_settle_s: int = WRITER_SETTLE_S
+    writer_max_wait_s: int = WRITER_MAX_WAIT_S
     #: Upper safety cap on one attempt's wall-clock runtime, in seconds.
     #: 0 or negative disables the cap (an explicit opt-out). A looping
     #: attempt cannot run forever by default even if it keeps writing log
@@ -863,8 +883,12 @@ def supervisor_config_from_env() -> SupervisorConfig:
         heartbeat_s=_env_int("CURATOR_HEARTBEAT_S", HEARTBEAT_S),
         idle_s=_env_int("CURATOR_IDLE_S", IDLE_S),
         no_progress_s=_env_int("CURATOR_NO_PROGRESS_S", NO_PROGRESS_S),
+        no_progress_terminate_s=_env_int("CURATOR_NO_PROGRESS_TERMINATE_S", NO_PROGRESS_TERMINATE_S),
         max_stall_restarts=_env_int("CURATOR_MAX_STALL_RESTARTS", MAX_STALL_RESTARTS),
         lease_ttl_s=_env_int("CURATOR_LEASE_TTL_S", LEASE_TTL_S),
+        strong_route_wait_s=_env_int("CURATOR_STRONG_ROUTE_WAIT_S", STRONG_ROUTE_WAIT_S),
+        writer_settle_s=_env_int("CURATOR_WRITER_SETTLE_S", WRITER_SETTLE_S),
+        writer_max_wait_s=_env_int("CURATOR_WRITER_MAX_WAIT_S", WRITER_MAX_WAIT_S),
         max_runtime_s=max_runtime_s_raw if max_runtime_s_raw > 0 else None,
     )
 
@@ -898,6 +922,8 @@ class AttemptState:
     loop_note: str = ""
     #: Set when the watch loop stops the attempt for making no progress.
     nudge_note: str = ""
+    #: Set when the watch loop terminates the attempt for no progress (no file change and no commit).
+    no_progress_terminated: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -1477,8 +1503,10 @@ class Supervisor:
             return True
         if not settle:
             return False
-        for _ in range(SETTLE_AFTER_INTERRUPT_POLLS):
-            self.sleep(SETTLE_AFTER_INTERRUPT_S)
+        # Use the configured writer settle time instead of fixed polls
+        settle_deadline = self.clock() + self.config.writer_settle_s
+        while self.clock() < settle_deadline:
+            self.sleep(self.config.poll_s)
             if verify_no_writer(self.harness, worktree, now=self.clock(), exclude=exclude):
                 return True
         return False
@@ -1554,12 +1582,40 @@ class Supervisor:
         # them made them look recent, which failed every job run again after
         # a restart (its own earlier sessions were still in the worktree).
         # When sessions were interrupted, the server can take a moment to flip
-        # them from busy to interrupted, so wait briefly before failing.
+        # them from busy to interrupted. Treat a remaining writer as temporary:
+        # wait for it to clear, with a short backoff, up to a maximum total wait.
         if not self._wait_no_writer(worktree, exclude=stopped, settle=bool(stopped)):
-            self._set_state(job_id, "failed")
-            reason = "a writer is still active in the worktree"
-            self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
-            return {"status": "failed", "reason": reason}
+            self.emit(
+                job_id,
+                "WRITER_STILL_ACTIVE",
+                {
+                    "worktree": worktree,
+                    "stopped_sessions": list(stopped),
+                    "max_wait_s": self.config.writer_max_wait_s,
+                },
+            )
+            # Wait for the writer to clear, polling with backoff
+            writer_wait_start = self.clock()
+            writer_wait_deadline = writer_wait_start + self.config.writer_max_wait_s
+            backoff_s = 2.0
+            while self.clock() < writer_wait_deadline:
+                if self._cancel_requested(job_id):
+                    raise JobCancelled(job_id)
+                self.sleep(backoff_s)
+                backoff_s = min(backoff_s * 1.5, 30.0)  # Exponential backoff, capped at 30s
+                if self._wait_no_writer(worktree, exclude=stopped, settle=False):
+                    self.emit(
+                        job_id,
+                        "WRITER_CLEARED",
+                        {"worktree": worktree, "waited_s": round(self.clock() - writer_wait_start, 1)},
+                    )
+                    break
+            else:
+                # Max wait exceeded - fail the job
+                self._set_state(job_id, "failed")
+                reason = f"a writer is still active in the worktree after {self.config.writer_max_wait_s}s wait"
+                self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
+                return {"status": "failed", "reason": reason}
 
         # One job per worktree is a hard limit across processes, not just
         # inside the scheduler: a second run beside the first would have two
@@ -2512,6 +2568,48 @@ class Supervisor:
                     handle.terminate()
                 state.nudge_note = f"{minutes} minutes without changing a file or making a commit"
                 return True, False
+            # No-progress termination: after no_progress_terminate_s seconds with no
+            # file change AND no commit, terminate the attempt and fall through to a
+            # stronger route. The work on disk is preserved for the next attempt.
+            if (
+                state.session_id
+                and last_commit_at is not None
+                and last_worktree_edit_at is not None
+                and now - last_commit_at >= self.config.no_progress_terminate_s
+                and now - last_worktree_edit_at >= self.config.no_progress_terminate_s
+                and not self._busy_with_tool(job_id, state, now)
+            ):
+                minutes = int((now - max(last_commit_at, last_worktree_edit_at)) // 60)
+                self.emit(
+                    job_id,
+                    "NO_PROGRESS_TERMINATE",
+                    {
+                        "native_id": state.entry.native_id,
+                        "session_id": state.session_id,
+                        "minutes": minutes,
+                        "last_commit_at": epoch_to_iso(last_commit_at),
+                        "last_worktree_edit_at": epoch_to_iso(last_worktree_edit_at),
+                    },
+                )
+                self._emit_job_watchdog(
+                    job_id,
+                    worktree,
+                    state,
+                    "no_progress_terminate",
+                    last_commit_at=last_commit_at,
+                    last_worktree_edit_at=last_worktree_edit_at,
+                    last_log_at=last_log_at,
+                    last_progress_at=last_progress,
+                    now=now,
+                )
+                self.harness.interrupt_session(state.session_id, cwd=worktree)
+                if handle is not None:
+                    handle.terminate()
+                # Mark as no-progress terminated so _terminal_result can classify it
+                state.no_progress_terminated = True
+                state.nudge_note = ""  # Clear nudge note
+                state.loop_note = ""   # Clear loop note
+                return False, False  # Let the attempt end and be classified as no_progress
             if mtime is not None and (now - mtime) >= self.config.idle_s and not idle_emitted:
                 self.emit(
                     job_id,
@@ -2708,6 +2806,18 @@ class Supervisor:
         and a nonzero exit with success text is classified once from the
         structured result.
         """
+        # Check if this was a no-progress termination
+        if getattr(state, "no_progress_terminated", False):
+            return AttemptOutcome(
+                exit_code=exit_code,
+                terminal=TerminalResult(
+                    ok=False,
+                    error_class="no_progress",
+                    detail="no file change and no commit for the configured timeout",
+                    evidence={"session_id": state.session_id} if state.session_id else {},
+                ),
+                log_tail="",
+            )
         report = WorkerReport.load(report_path)
         if report is None:
             # A worker following an older brief writes to the job's artifact folder.

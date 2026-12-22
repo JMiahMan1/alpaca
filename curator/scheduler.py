@@ -74,9 +74,15 @@ class LeaseManager:
     and the fencing token rejects events from an older attempt.
     """
 
-    def __init__(self, store: Store, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        store: Store,
+        clock: Callable[[], float] = time.time,
+        on_release: Callable[[str], None] | None = None,
+    ) -> None:
         self.store = store
         self.clock = clock
+        self._on_release = on_release
 
     # ------------------------------------------------------------- capacity
     def capacity(self, group: str) -> int:
@@ -210,10 +216,19 @@ class LeaseManager:
         if isinstance(lease, Lease):
             # Fencing: an older attempt whose slot was reclaimed must not
             # delete the new holder's lease.
+            # Extract group from resource_id: "slot:{group}:{slot_num}"
+            # Group may contain colons (e.g., "account:test"), so split and rejoin.
+            group = ""
+            if lease.resource_id.startswith("slot:"):
+                parts = lease.resource_id.split(":")
+                if len(parts) >= 3:
+                    group = ":".join(parts[1:-1])
             self.store.execute(
                 "DELETE FROM leases WHERE resource_id=? AND owner_id=? AND fencing_token=?",
                 (lease.resource_id, lease.owner_id, lease.fencing_token),
             )
+            if group and self._on_release:
+                self._on_release(group)
             return
         if owner_id is None:
             self.store.execute("DELETE FROM leases WHERE resource_id=?", (lease,))
@@ -245,6 +260,8 @@ class QueueEntry:
     # a hard pin. Empty means no group gate: the run's own router decides.
     groups: tuple[str, ...] = ()
     thread: threading.Thread | None = field(default=None, repr=False)
+    # When this entry was queued (monotonic clock), for age-based priority boost.
+    queued_at: float = field(default_factory=time.monotonic)
 
 
 class JobDispatcher:
@@ -273,6 +290,10 @@ class JobDispatcher:
     contention, which is what makes the scan deadlock-free.
     """
 
+    # Age boost: after this many seconds, priority improves by 1 (lower is better).
+    # Default: 300 seconds (5 minutes) per priority level.
+    AGE_BOOST_S = 300.0
+
     def __init__(
         self,
         leases: LeaseManager | None = None,
@@ -293,6 +314,9 @@ class JobDispatcher:
         self._closed = False
         self._rescan_s = max(0.0, float(rescan_s))
         self._rescan_stop = threading.Event()
+        # Wire up lease release callback for immediate wake-up
+        if self._leases is not None:
+            self._leases._on_release = self._on_lease_released
         if self._rescan_s > 0:
             # A queued job waits on capacity that changes outside the
             # dispatcher: another run releases its lease, a recovery raises a
@@ -350,7 +374,7 @@ class JobDispatcher:
             # submit returns, so a second submission for the same worktree or
             # group sees it and cannot slip past the gate.
             self._queued.append(entry)
-            self._queued.sort(key=lambda e: (e.lane, e.priority, e.seq))
+            self._sort_queued_locked()
             self._rescan_locked()
             return entry
 
@@ -380,7 +404,31 @@ class JobDispatcher:
             for entry in self._queued:
                 if entry.job_id == job_id and groups:
                     entry.groups = tuple(dict.fromkeys(str(group) for group in groups if group))
+            self._sort_queued_locked()
             self._rescan_locked()
+
+    def _effective_priority(self, entry: QueueEntry, now: float) -> float:
+        """Compute effective priority with age boost.
+
+        Lower is better. Age boost reduces priority by 1 every AGE_BOOST_S seconds.
+        """
+        age = now - entry.queued_at
+        boost = age / self.AGE_BOOST_S
+        return entry.priority - boost
+
+    def _sort_queued_locked(self) -> None:
+        """Sort queued entries by (lane, effective_priority, queued_at)."""
+        now = time.monotonic()
+        self._queued.sort(key=lambda e: (e.lane, self._effective_priority(e, now), e.queued_at))
+
+    def _on_lease_released(self, group: str) -> None:
+        """Called when a lease is released; triggers immediate rescan for waiting jobs."""
+        # Only rescan if there are jobs waiting for this group
+        with self._lock:
+            for entry in self._queued:
+                if group in entry.groups:
+                    self._rescan_locked()
+                    break
 
     def shutdown(self, wait: bool = False, cancel_futures: bool = True) -> None:
         with self._lock:
