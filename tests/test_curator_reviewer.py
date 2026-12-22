@@ -657,6 +657,8 @@ def test_reconcile_pushed_jobs_commit_subject_match_after_squash(tmp_path, monke
     sibling = tmp_path / "sibling"
     subprocess.run(["git", "clone", "-q", origin, str(sibling)], check=True)
     subprocess.run(["git", "reset", "-q", "--hard", base], cwd=str(sibling), check=True)
+    subprocess.run(["git", "config", "user.name", "Somebody Else"], cwd=str(sibling), check=True)
+    subprocess.run(["git", "config", "user.email", "else@example.invalid"], cwd=str(sibling), check=True)
     commit_file(str(sibling), "feature.txt", "feature\n", subject)
     subprocess.run(
         ["git", "push", "-q", "--force", "origin", "HEAD:refs/heads/main"],

@@ -17,7 +17,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 # pytest and ruff: workers and reviews run the test suites here; a rebuild
 # wiped hand-installed copies (Dec 2026).
-RUN pip install --no-cache-dir fastapi uvicorn httpx pytest ruff
+RUN pip install --no-cache-dir fastapi uvicorn httpx pytest ruff pillow
+# Commits by workers and by the service when a repository sets no identity.
+RUN git config --system user.name Curator && git config --system user.email curator@localhost
 # Node for workers that build and test web code, and for PI (which needs
 # >= 22.19.0). It used to be unpacked by hand into the container home, which
 # a rebuild wipes; bake it in, and keep the old path working for briefs that

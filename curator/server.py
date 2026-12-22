@@ -928,11 +928,6 @@ def create_app(
             # requested there, and the job must finish as cancelled, not
             # failed. Terminal states are excluded for the same reason.
             excluded = sorted(TERMINAL_STATES | {"cancelling"})
-            placeholders = ",".join("?" for _ in excluded)
-            curator.store.execute(
-                f"UPDATE jobs SET state='failed', updated_at=? WHERE id=? AND state NOT IN ({placeholders})",
-                (utc_now_iso(), job_id, *excluded),
-            )
             row = curator.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
             state = str(row["state"]) if row is not None else ""
             if state == "cancelling":
@@ -943,9 +938,16 @@ def create_app(
                     curator.supervisor.reconcile_stale_cancelling(job_id)
                 except Exception:
                     log.exception("reconcile of cancelling job %s failed", job_id)
-            elif state == "failed":
+            elif state and state not in excluded:
+                # The reason first, then the state: whoever sees "failed" must
+                # also find out why.
                 curator.supervisor.emit(
                     job_id, "FAILED", {"job_id": job_id, "reason": "crashed", "error": str(exc)[:300]}
+                )
+                placeholders = ",".join("?" for _ in excluded)
+                curator.store.execute(
+                    f"UPDATE jobs SET state='failed', updated_at=? WHERE id=? AND state NOT IN ({placeholders})",
+                    (utc_now_iso(), job_id, *excluded),
                 )
         finally:
             # Auto AI review of a finished job awaiting review, guarded against

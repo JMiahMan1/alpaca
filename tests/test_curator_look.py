@@ -366,6 +366,7 @@ class TestBrokenImage:
     """Tests for broken/corrupted image handling."""
 
     def test_corrupted_image_exits_2(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        pytest.importorskip("PIL")
         """A corrupted image file should raise LookError with exit code 2."""
         worktree = tmp_path / "wt"
         worktree.mkdir()
@@ -385,6 +386,7 @@ class TestBrokenImage:
         assert "Failed to decode image" in str(exc.value) or "Unsupported image format" in str(exc.value)
 
     def test_truncated_image_exits_2(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        pytest.importorskip("PIL")
         """A truncated image file should raise LookError with exit code 2."""
         worktree = tmp_path / "wt"
         worktree.mkdir()
