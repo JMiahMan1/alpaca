@@ -1514,6 +1514,26 @@ if (typeof document !== 'undefined') {
             </div>`;
         }
 
+        // Render the "Needs your review" queue at the top of the Curator tab
+        function renderReviewQueue(jobs, health) {
+            const awaiting = (jobs || []).filter((job) => job.state === 'awaiting_review');
+            if (!awaiting.length) return '';
+            const items = awaiting.map((job) => {
+                const id = escapeHtml(job.id);
+                const title = escapeHtml((job.title || '').trim() || job.id);
+                const model = escapeHtml(job.model || '');
+                const age = job.updated_at ? relTime(job.updated_at) : '';
+                return `<button type="button" class="curator-review-queue-item" data-review-job="${id}" title="${model}">
+                    <span class="curator-review-queue-title">${title}</span>
+                    <span class="curator-review-queue-meta">${age}</span>
+                </button>`;
+            }).join('');
+            return `<div class="curator-review-queue" id="curator-review-queue">
+                <div class="curator-review-queue-header">Needs your review (${awaiting.length})</div>
+                <div class="curator-review-queue-list">${items}</div>
+            </div>`;
+        }
+
         function renderAll(payload) {
             const jobs = (payload.jobs && payload.jobs.jobs) || [];
             const parts = splitJobs(jobs);
@@ -1525,6 +1545,7 @@ if (typeof document !== 'undefined') {
             const providerStatus = payload.providerStatus || {};
             const trackRecord = payload.trackRecord || {};
             return renderBanner()
+                + renderReviewQueue(jobs, health)
                 + renderKpiBar(jobs, health, costSummary, providerStatus)
                 + renderSubtabs(parts, providerStatus, trackRecord)
                 + renderModelInspector()
@@ -2007,6 +2028,16 @@ if (typeof document !== 'undefined') {
             if (previewRun) {
                 event.preventDefault();
                 doPreview();
+                return;
+            }
+            const reviewQueueItem = target.closest('.curator-review-queue-item');
+            if (reviewQueueItem && reviewQueueItem.dataset.reviewJob) {
+                event.preventDefault();
+                event.stopPropagation();
+                const jobId = reviewQueueItem.dataset.reviewJob;
+                if (window.curatorReview && window.curatorReview.showReviewPage) {
+                    window.curatorReview.showReviewPage(jobId);
+                }
                 return;
             }
             const jobBtn = target.closest('.curator-job');
