@@ -80,7 +80,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import __version__
+from . import __version__, self_recovery
 from .api import (
     HARNESS_NAMES,
     LOG_TAIL_DEFAULT,
@@ -114,14 +114,6 @@ from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_cavea
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route
 from .scheduler import DISPATCH_RESCAN_S, JobDispatcher
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
-from .task_files import (
-    ITEM_STATUSES,
-    register_task_file,
-    set_task_file_item,
-    summarize_task_file,
-    tick_all_task_files,
-    tick_task_file,
-)
 from .store import (
     MAX_REMINDER_METADATA_BYTES,
     MAX_REMINDER_TEXT_CHARS,
@@ -136,6 +128,19 @@ from .store import (
     utc_now_iso,
 )
 from .supervisor import TERMINAL_STATES
+from .task_files import (
+    ITEM_STATUSES,
+    register_task_file,
+    set_task_file_item,
+    summarize_task_file,
+    tick_all_task_files,
+    tick_task_file,
+)
+
+
+def env_disabled(name: str) -> bool:
+    return os.environ.get(name, "1").strip().lower() in {"0", "false", "no", "off"}
+
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11436
@@ -969,7 +974,7 @@ def create_app(
             else:
                 requeue_submitted(request, job_id)
 
-    def queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int) -> None:
+    def queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int, requested_by: str = "") -> None:
         """Re-queue an AI fixup run on the job's worktree through the priority queue.
 
         A fixup re-runs an existing job, so refresh its brief and re-request it
@@ -985,7 +990,7 @@ def create_app(
             lane=int(job.get("lane") or 3),
             priority=int(job.get("priority") or 3),
             privacy=job.get("privacy") or "private",
-            requested_by=f"ai-fixup-round-{fixup_round}",
+            requested_by=requested_by or f"ai-fixup-round-{fixup_round}",
             free_only=True,
             max_cost_microusd=0,
             min_context=job.get("min_context"),
@@ -1297,9 +1302,58 @@ def create_app(
                     log.warning("curator watchdog escalated job: %s", action)
             except Exception:
                 log.exception("curator watchdog failed")
+            try:
+                result = self_recovery_once()
+                if any(result.values()):
+                    log.info("curator self-recovery: %s", result)
+            except Exception:
+                log.exception("curator self-recovery failed")
             if stop.wait(interval):
                 return
 
+    def self_recovery_once() -> dict[str, list[str]]:
+        """Continue stopped jobs, and review finished ones nobody has judged."""
+        done: dict[str, list[str]] = {"continued": [], "asked": [], "reviews": []}
+        if env_disabled("CURATOR_SELF_RECOVERY"):
+            return done
+        now = curator.clock()
+        for job in curator.store.fetchall(
+            "SELECT * FROM jobs WHERE state IN ('needs_human', 'failed') ORDER BY priority, updated_at"
+        ):
+            job_id = str(job["id"])
+            with pending_lock:
+                if job_id in pending:
+                    continue
+            decision = self_recovery.decide(
+                curator.store, job, now, alive=curator.supervisor._cancel_observer_alive
+            )
+            if decision.action == "ask":
+                curator.supervisor.emit(
+                    job_id, "RECOVERY_EXHAUSTED",
+                    {"job_id": job_id, "tries": decision.tries, "reason": decision.reason,
+                     "question": "It stopped again after every automatic try. Change the brief, split it, or drop it?"},
+                    dedupe=f"recovery_exhausted:{job_id}:{decision.tries}",
+                )
+                done["asked"].append(job_id)
+            elif decision.action == "continue":
+                path = job_artifact_dir(job_id).resolve() / f"continue-{decision.tries + 1}.md"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(self_recovery.continue_brief(job, decision.reason, decision.tries), encoding="utf-8")
+                curator.supervisor.emit(
+                    job_id, "JOB_RECOVERED",
+                    {"job_id": job_id, "try": decision.tries + 1, "reason": decision.reason, "was": job["state"]},
+                )
+                queue_fixup(job, str(path), 0, "self-recovery")
+                done["continued"].append(job_id)
+        if auto_ai_review:
+            for job in curator.store.fetchall("SELECT * FROM jobs WHERE state='awaiting_review' ORDER BY updated_at"):
+                if self_recovery.needs_review(curator.store, job, now):
+                    trigger_auto_ai_review(str(job["id"]))
+                    done["reviews"].append(str(job["id"]))
+                    break  # one at a time: a review holds a provider slot
+        return done
+
+    app.state.self_recovery_once = self_recovery_once
     app.state.sweep_once = sweep_once
     app.state.watchdog_tick = lambda: curator.supervisor.watchdog_tick()
 

@@ -53,6 +53,7 @@ from .router import (
     rotate_after_throttle,
 )
 from .scheduler import JobView, LaneScheduler, LeaseManager
+from .self_recovery import restart_sequence
 from .sessions import interrupt_active_in_worktree, list_sessions, verify_no_writer
 from .store import (
     Store,
@@ -748,6 +749,27 @@ def _bracket_balance(lines: list[str]) -> int:
     return balance
 
 
+#: Text for people: a lone bracket there is a typo at most, never broken code.
+PROSE_SUFFIXES = (".md", ".mdx", ".rst", ".txt", ".html", ".csv", ".log")
+
+
+def _odd_fences(text: str | None) -> bool:
+    return sum(1 for line in (text or "").splitlines() if line.lstrip().startswith("```")) % 2 == 1
+
+
+def files_open_fence(files: dict[str, tuple[str | None, str | None]]) -> list[str]:
+    """Markdown files a change left with an unclosed code block.
+
+    Judged on the whole file: a new fence can pair with a line that did not
+    change, which the added lines alone cannot show (Dec 2026: correct docs
+    failed twice and the finished job was parked for a person).
+    """
+    return [
+        path for path, (old, new) in sorted(files.items())
+        if path.lower().endswith((".md", ".mdx")) and _odd_fences(new) and not _odd_fences(old)
+    ]
+
+
 def files_half_copied(files: dict[str, tuple[str | None, str | None]]) -> list[str]:
     """Changed files whose brackets a change left broken, judged per whole file.
 
@@ -759,7 +781,7 @@ def files_half_copied(files: dict[str, tuple[str | None, str | None]]) -> list[s
     """
     broken: list[str] = []
     for path, (old, new) in sorted(files.items()):
-        if new is None:
+        if new is None or path.lower().endswith(PROSE_SUFFIXES):
             continue
         if path.endswith(".py"):
             try:
@@ -794,8 +816,11 @@ def detect_weak_model_artifacts(diff_text: str, report: WorkerReport | None = No
         findings.append("read_tool_line_numbers_copied_into_code")
     if any(CITATION_MARKUP.search(line) for line in (diff_text or "").splitlines()):
         findings.append("tool_citation_markup_left_in_diff")
-    fences = sum(1 for line in added if TRUNCATED_FENCE.match(line))
-    if fences % 2 == 1:
+    if files is not None:
+        open_fence = bool(files_open_fence(files))
+    else:
+        open_fence = sum(1 for line in added if TRUNCATED_FENCE.match(line)) % 2 == 1
+    if open_fence:
         findings.append("half_copied_block_unbalanced_fence")
     # Net of what the diff removes: a rewrite that moves a bracket from one
     # line to another (a call split over lines, a JSX block re-nested) adds
@@ -1248,20 +1273,26 @@ class Supervisor:
         job_id = str(job["id"])
         state = str(job["state"])
         reasons: list[str] = []
+        # A continued or sent-back job starts its counts again: with the old
+        # ones it would be stopped at once for what the last run did.
+        since = restart_sequence(self.store, job_id)
 
         attempts = self.store.fetchall(
             "SELECT id, started_at, ended_at, error_class FROM attempts WHERE job_id=? ORDER BY started_at ASC",
             (job_id,),
         )
-        attempt_count = len(attempts)
+        attempt_count = len(attempts) if not since else len(self.store.fetchall(
+            "SELECT 1 FROM job_events WHERE job_id=? AND type='ATTEMPT_STARTED' AND sequence>?", (job_id, since)
+        ))
         fallthroughs = self.store.fetchall(
-            "SELECT 1 FROM job_events WHERE job_id=? AND type='ROUTE_FALLTHROUGH'", (job_id,)
+            "SELECT 1 FROM job_events WHERE job_id=? AND type='ROUTE_FALLTHROUGH' AND sequence>?", (job_id, since)
         )
         fallthrough_count = len(fallthroughs)
         requeue_count = self._requeues_after_attempts(job_id)
         verification_failures = self.store.fetchall(
-            "SELECT payload_json, created_at FROM job_events WHERE job_id=? AND type='VERIFICATION_FAILED' ORDER BY sequence ASC",
-            (job_id,),
+            "SELECT payload_json, created_at FROM job_events WHERE job_id=? AND type='VERIFICATION_FAILED'"
+            " AND sequence>? ORDER BY sequence ASC",
+            (job_id, since),
         )
         repeated_identical_verification = 0
         last_verification_reason = None
@@ -1901,8 +1932,8 @@ class Supervisor:
         """Requeues of runs that tried a route. Waiting for a slot is not a loop."""
         row = self.store.fetchone(
             "SELECT COUNT(*) AS n FROM job_events WHERE job_id=? AND type='CAPACITY_REQUEUE'"
-            " AND COALESCE(json_extract(payload_json, '$.attempts'), 1) > 0",
-            (job_id,),
+            " AND COALESCE(json_extract(payload_json, '$.attempts'), 1) > 0 AND sequence>?",
+            (job_id, restart_sequence(self.store, job_id)),
         )
         return int(row["n"]) if row else 0
 

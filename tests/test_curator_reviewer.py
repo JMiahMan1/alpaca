@@ -500,7 +500,7 @@ def test_ai_review_job_queues_fixup_up_to_max_rounds_then_escalates(tmp_path, mo
         '{"verdict": "needs_fixes", "summary": "typo", "issues": [{"severity": "high", "file": "a.py", "detail": "fix it"}]}'
     )
     # Round 1: queues fixup.
-    r1 = curator.ai_review_job(job_id, auto_fixup=True, max_fixup_rounds=MAX_AI_FIXUP_ROUNDS,
+    r1 = curator.ai_review_job(job_id, auto_fixup=True, max_fixup_rounds=2,
                                on_queue_fixup=on_queue_fixup)
     assert r1["status"] == "fixup_queued"
     assert r1["round"] == 1
@@ -508,7 +508,7 @@ def test_ai_review_job_queues_fixup_up_to_max_rounds_then_escalates(tmp_path, mo
 
     # Simulate a prior AI_FIXUP_QUEUED event for round 1, then round 2 queues again.
     store.append_event(job_id, "AI_FIXUP_QUEUED", {"reviewer_model": "reviewer-z--q4_k_m", "fixup_round": 1, "issues": []})
-    r2 = curator.ai_review_job(job_id, auto_fixup=True, max_fixup_rounds=MAX_AI_FIXUP_ROUNDS,
+    r2 = curator.ai_review_job(job_id, auto_fixup=True, max_fixup_rounds=2,
                                on_queue_fixup=on_queue_fixup)
     assert r2["status"] == "fixup_queued"
     assert r2["round"] == 2
@@ -516,7 +516,7 @@ def test_ai_review_job_queues_fixup_up_to_max_rounds_then_escalates(tmp_path, mo
 
     # Simulate prior round 2 event: now at MAX, escalates to issues_noted (no third queue).
     store.append_event(job_id, "AI_FIXUP_QUEUED", {"reviewer_model": "reviewer-z--q4_k_m", "fixup_round": 2, "issues": []})
-    r3 = curator.ai_review_job(job_id, auto_fixup=True, max_fixup_rounds=MAX_AI_FIXUP_ROUNDS,
+    r3 = curator.ai_review_job(job_id, auto_fixup=True, max_fixup_rounds=2,
                                on_queue_fixup=on_queue_fixup)
     assert r3["status"] == "issues_noted"
     assert len(queued) == 2  # no third fixup queued

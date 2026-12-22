@@ -55,6 +55,7 @@ from .reviewer import (
     DEFAULT_REVIEWER_TIMEOUT_S,
     MAX_AI_FIXUP_ROUNDS,
     MAX_REVIEWER_ATTEMPTS,
+    approval_counts,
     build_review_prompt,
     collect_review_context,
     parse_review_verdict,
@@ -2412,6 +2413,13 @@ class CuratorAPI:
         """Handle a valid (parseable) reviewer verdict. Returns a result dict, or None to keep trying."""
         reviewer_route_id = str((reviewer_route or {}).get("id") or "")
 
+        if verdict["verdict"] == "approved" and not approval_counts(self, job, reviewer_route or {}):
+            self.store.append_event(
+                job_id, "AI_REVIEW_WEAK",
+                {"reviewer_model": reviewer_model, "summary": verdict.get("summary") or "", "commit_sha": commit_sha},
+            )
+            return None
+
         if verdict["verdict"] == "approved":
             round_number = self._next_review_round(job_id)
             summary = verdict.get("summary") or ""
@@ -2564,6 +2572,7 @@ class CuratorAPI:
         # when others exist; strictly local-only for private jobs.
         ranked = rank_reviewer_routes(self, job, limit=MAX_REVIEWER_ATTEMPTS)
         if not ranked:
+            self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": [], "reason": "no reviewer open"})
             return {"status": "no_reviewer_available", "reviewer_model": None}
         tried: list[dict[str, str]] = []
 

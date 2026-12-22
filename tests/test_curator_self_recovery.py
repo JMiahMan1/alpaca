@@ -1,0 +1,164 @@
+"""Stopped jobs continue by themselves; a person is asked only at the end."""
+
+from __future__ import annotations
+
+import subprocess
+from datetime import UTC, datetime
+
+import pytest
+
+from curator import self_recovery as sr
+from curator.reviewer import approval_counts, is_strong_reviewer
+from curator.store import Store
+from curator.supervisor import detect_weak_model_artifacts, files_half_copied
+
+NOW = 1_800_000_000.0
+
+
+def iso(at: float) -> str:
+    return datetime.fromtimestamp(at, tz=UTC).isoformat()
+
+
+@pytest.fixture()
+def world(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=tree, check=True)
+    brief = tmp_path / "brief.md"
+    brief.write_text("# Build the thing\n\nEvery word matters.\n")
+
+    def job(job_id="job_a", state="needs_human", created=NOW - 9000, updated=NOW - 5000):
+        store.execute(
+            "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, privacy, kind, priority, lane,"
+            " state, brief_path, requested_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (job_id, "local", str(tree), "b", 1, "dev", "backend_agentic", 3, 3, state, str(brief), "t",
+             iso(created), iso(updated)),
+        )
+        return store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+
+    def event(kind, at, job_id="job_a", **payload):
+        store.append_event(job_id, kind, payload)
+        store.execute(
+            "UPDATE job_events SET created_at=? WHERE job_id=? AND sequence="
+            "(SELECT MAX(sequence) FROM job_events WHERE job_id=?)", (iso(at), job_id, job_id))
+
+    return store, job, event, tree, brief
+
+
+def decide(store, job, *, alive=False):
+    return sr.decide(store, job, NOW, alive=lambda _job: alive)
+
+
+def test_a_job_stopped_by_the_watchdog_goes_on(world):
+    store, job, event, *_ = world
+    row = job()
+    event("JOB_NEEDS_HUMAN", NOW - 120, reason="running for 3605s without a commit (limit 3600s)")
+    assert decide(store, row).action == "continue"
+    assert decide(store, row, alive=True).action == "wait"
+
+
+def test_it_waits_longer_each_time_and_then_asks(world):
+    store, job, event, *_ = world
+    row = job()
+    event("JOB_RECOVERED", NOW - 4000)
+    event("FAILED", NOW - 300, reason="every eligible route recorded a terminal outcome")
+    assert decide(store, row).action == "wait"
+    event("FAILED", NOW - 700, reason="every eligible route recorded a terminal outcome")
+    assert decide(store, row).action == "continue"
+    for _ in range(sr.max_recoveries() - 1):
+        event("JOB_RECOVERED", NOW - 3000)
+    event("FAILED", NOW - 2500, reason="again")
+    found = decide(store, row)
+    assert (found.action, found.tries) == ("ask", sr.max_recoveries())
+
+
+def test_what_a_person_decided_or_replaced_is_left_alone(world):
+    store, job, event, *_ = world
+    row = job()
+    event("FAILED", NOW - 3000, reason="crashed")
+    store.execute("INSERT INTO reviews (job_id, round, decision, created_at) VALUES (?,?,?,?)",
+                  ("job_a", 1, "rejected", iso(NOW - 100)))
+    assert decide(store, row).action == "leave"
+    store.execute("DELETE FROM reviews")
+    assert decide(store, row).action == "continue"
+    job("job_b", state="queued", created=NOW - 100)
+    assert decide(store, row).action == "leave"
+
+
+def test_old_history_and_cancelled_jobs_never_restart(world):
+    store, job, event, *_ = world
+    row = job()
+    event("FAILED", NOW - sr.window_s() - 5, reason="crashed")
+    assert decide(store, row).action == "leave"
+    assert decide(store, dict(row, state="cancelled")).action == "leave"
+    assert decide(store, dict(row, state="rejected")).action == "leave"
+
+
+def test_a_job_whose_folder_is_gone_is_left(world):
+    store, job, event, *_ = world
+    row = job()
+    event("FAILED", NOW - 3000, reason="crashed")
+    assert decide(store, dict(row, worktree="/nowhere")).action == "leave"
+
+
+def test_the_brief_keeps_every_word_and_never_nests(world):
+    _store, job, _event, tree, brief = world
+    row = dict(job())
+    (tree / "half.py").write_text("x = 1\n")
+    first = sr.continue_brief(row, "no progress", 0)
+    assert first.startswith("# Build the thing\n\nEvery word matters.")
+    assert "half.py" in first and "no progress" in first
+    brief.write_text(first)
+    second = sr.continue_brief(row, "crashed", 1)
+    assert second.count(sr.CONTINUE_MARK) == 1 and second.count("Every word matters.") == 1
+    assert "no progress" not in second
+
+
+def test_a_finished_job_is_reviewed_until_somebody_judged_it(world):
+    store, job, event, *_ = world
+    row = job(state="awaiting_review")
+    assert not sr.needs_review(store, row, NOW)
+    event("ATTEMPT_STARTED", NOW - 6000)
+    assert sr.needs_review(store, row, NOW)
+    event("AI_REVIEW_EXHAUSTED", NOW - 60)
+    assert not sr.needs_review(store, row, NOW)
+    assert sr.needs_review(store, row, NOW + sr.REVIEW_RETRY_S)
+    event("AI_REVIEW_FINDINGS", NOW - 10)
+    assert not sr.needs_review(store, row, NOW + sr.REVIEW_RETRY_S)
+    event("ATTEMPT_STARTED", NOW - 5)
+    assert sr.needs_review(store, row, NOW)
+
+
+def test_prose_is_not_broken_code():
+    assert files_half_copied({"TRIAGE.md": ("", "1) done :( and [open")}) == []
+    assert files_half_copied({"a.ts": ("", "f(")}) == ["a.ts"]
+
+
+def test_a_fence_is_judged_in_the_whole_file():
+    old = "```bash\nls\n```\n"
+    new = "```http\nGET\n```\n" + old
+    diff = "+```http\n+GET\n+```\n+```bash\n"
+    assert detect_weak_model_artifacts(diff, None, {"d.md": (old, new)}) == []
+    assert detect_weak_model_artifacts(diff, None, {"d.md": (old, new + "```\n")}) == [
+        "half_copied_block_unbalanced_fence"
+    ]
+
+
+class _Catalog:
+    def __init__(self, *names):
+        self.rows = [{"id": n, "native_id": n, "free": True} for n in names]
+
+    def routes(self):
+        return self.rows
+
+
+def test_a_weak_reviewer_cannot_finish_a_job_while_a_strong_one_exists():
+    strong, weak = "p/nemotron-3-ultra-550b", "p/tiny-7b"
+    assert is_strong_reviewer({"native_id": strong}) and not is_strong_reviewer({"native_id": weak})
+    curator = type("C", (), {"catalog": _Catalog(strong, weak)})()
+    job = {"privacy": "dev", "model": "p/other"}
+    assert approval_counts(curator, job, {"native_id": strong})
+    assert not approval_counts(curator, job, {"native_id": weak})
+    assert approval_counts(curator, dict(job, privacy="private"), {"native_id": weak})
+    assert approval_counts(curator, dict(job, model=strong), {"native_id": weak})
