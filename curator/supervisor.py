@@ -1693,6 +1693,16 @@ class Supervisor:
                             "DONE",
                             {"job_id": job_id, "native_id": entry.native_id, "worktree": worktree},
                         )
+                        # Emit REVIEW_WAITING event for human review
+                        self.emit(
+                            job_id,
+                            "REVIEW_WAITING",
+                            {
+                                "job_id": job_id,
+                                "why": "job completed and needs human review",
+                                "question": "review the committed changes and submit a verdict",
+                            },
+                        )
                         # A completed job supersedes any older needs_human jobs
                         # on the same worktree: close them so they do not clutter
                         # the needs-human queue.

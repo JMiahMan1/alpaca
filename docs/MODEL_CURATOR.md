@@ -83,6 +83,17 @@ The curator runs as the `alpaca-curator` compose service (`Dockerfile.curator`, 
 | `GET /api/jobs`, `GET /api/jobs/{id}` | Jobs and one job. |
 | `POST /api/jobs/{id}/review` | Record a review verdict (`decision`, `note`); rounds and the `REVIEWED` event accumulate. |
 | `GET /api/jobs/{id}/events?after=<sequence>&limit=<n>&hide_heartbeats=<bool>` | Persisted job events, including `THROTTLE_ROTATE`. `hide_heartbeats` drops routine heartbeat and healthy stall-check ticks; the reply carries `next_after`, `total_events`, and `omitted_heartbeats`. |
+| `GET /api/reviews?state=waiting&limit=50` | List reviews needing human attention. State can be `waiting` (default) or `all`. |
+| `GET /api/jobs/{id}/diff` | Get diff between base_sha and HEAD with base/head SHAs and file list. |
+| `GET /api/jobs/{id}/diff/file?file_path=<path>` | Get individual file diff with hunks. |
+| `GET /api/jobs/{id}/diff/lines?file_path=<path>&new_start=<n>&new_end=<m>&context_lines=3` | Expand context lines around a hunk range. |
+| `GET /api/jobs/{id}/comments?draft=<bool>&verdict_ref=<id>&limit=200` | Get comments (AI and human) for a job. |
+| `POST /api/jobs/{id}/comments` | Post a comment (draft until verdict). Body: `author_kind`, `file_path`, `line_start`, `line_end`, `text`. |
+| `PATCH /api/comments/{id}` | Update a draft comment. Body: `text`, `line_start`, `line_end`, `draft`. |
+| `DELETE /api/comments/{id}` | Delete a draft comment. |
+| `POST /api/jobs/{id}/verdict` | Submit verdict: `approve`, `send_back`, `disapprove`, `comment`. Body: `verdict`, `note`, `suggestion` (for send_back). |
+| `GET /api/jobs/{id}/file?file_path=<path>&commit=HEAD` | Get file content from the job's branch at a commit. |
+| `POST /api/jobs/{id}/edits` | Commit multiple file edits as one commit. Body: `edits[]` (file_path, content), `commit_message`. |
 
 `POST /api/jobs` is the HTTP form of `python -m curator run`: OpenCode runs the brief with `--auto` in the given worktree, on free models only, and the supervisor rotates to another provider when one throttles, continuing the same session. The body takes `worktree` and exactly one of `brief` (the brief text, saved under `data/curator/briefs/`) or `brief_path` (a file inside the worktree), plus the optional `kind`, `lane`, `priority`, `privacy` (`private` means local models only; `dev` allows free hosted ones), `model`, `min_context`, `needs_vision`, `small_fix`, `owner_scope`, and `requested_by`. `free_only`, `allow_paid`, and `max_cost_microusd` are refused: a paid run stays a deliberate CLI call. A job's worktree must sit under one of the `CURATOR_WORKTREE_ROOTS` directories (`os.pathsep`-separated); with none set the endpoint answers 403. In the container the default root is `/app/data/curator/worktrees` (the host's `data/curator/worktrees`); mount another directory and add it to the variable to run jobs elsewhere. Jobs run in parallel when their capacity gates allow: one job per worktree, local (GPU) jobs one at a time, and online jobs bounded by their provider account's capacity. A submitted job waits in state `queued` (never a fake `running`) until a worker starts it, then flips to `running` atomically; `jobs_ahead` in the reply counts submissions still ahead of it. Cancelling a queued job removes it from the queue so it never starts; a job killed by a restart is resumed as `queued`. `alpaca-web` does not relay job submission, because its LAN clients need no login and a job runs an agent with `--auto`; call the service on the host loopback:
 
@@ -91,6 +102,58 @@ curl -s -X POST http://127.0.0.1:11436/api/jobs \
   -H "Authorization: Bearer $CURATOR_TOKEN" -H 'Content-Type: application/json' \
   -d '{"worktree": "/app/data/curator/worktrees/myrepo", "brief": "Fix the failing tests.", "privacy": "dev"}'
 curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/events?after=0" -H "Authorization: Bearer $CURATOR_TOKEN"
+```
+
+Code review API examples:
+
+```bash
+# List reviews awaiting human attention
+curl -s "http://127.0.0.1:11436/api/reviews?state=waiting&limit=50" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+
+# Get the diff for a job
+curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/diff" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+
+# Get diff for a single file
+curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/diff/file?file_path=src/main.py" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+
+# Expand context lines around a hunk
+curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/diff/lines?file_path=src/main.py&new_start=10&new_end=20&context_lines=5" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+
+# Get comments for a job
+curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/comments?draft=true&limit=200" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+
+# Post a draft comment
+curl -s -X POST "http://127.0.0.1:11436/api/jobs/<job_id>/comments" \
+  -H "Authorization: Bearer $CURATOR_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"author_kind": "human", "file_path": "src/main.py", "line_start": 10, "line_end": 15, "text": "Consider using a more efficient algorithm here"}'
+
+# Update a draft comment
+curl -s -X PATCH "http://127.0.0.1:11436/api/comments/<comment_id>" \
+  -H "Authorization: Bearer $CURATOR_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"text": "Updated comment text"}'
+
+# Delete a draft comment
+curl -s -X DELETE "http://127.0.0.1:11436/api/comments/<comment_id>" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+
+# Submit a verdict (approve, send_back, disapprove, comment)
+curl -s -X POST "http://127.0.0.1:11436/api/jobs/<job_id>/verdict" \
+  -H "Authorization: Bearer $CURATOR_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"verdict": "send_back", "note": "Please fix the error handling", "suggestion": "Add try/except around the API call"}'
+
+# Get file content from the job's branch
+curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/file?file_path=src/main.py&commit=HEAD" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+
+# Commit multiple file edits
+curl -s -X POST "http://127.0.0.1:11436/api/jobs/<job_id>/edits" \
+  -H "Authorization: Bearer $CURATOR_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"edits": [{"file_path": "src/main.py", "content": "print(\"fixed\")\n"}], "commit_message": "Fix error handling"}'
 ```
 
 These modules replace seven hand-written scripts: `oc_free_run.sh`, `queue_run.sh`, `lane.sh`, `provider_status.py`, `stallwatch.sh`, `ocmon.sh`, and `watch_mission.sh`, plus the ad-hoc session cleanup. Section 14 maps each script and each operating lesson to the component that owns it and the test that proves it. The scripts are the acceptance specification, not an implementation shortcut: where they encode a behaviour that cost time or money, the curator must reproduce the fixed behaviour and its regression test.

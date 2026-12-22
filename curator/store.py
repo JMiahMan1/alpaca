@@ -561,6 +561,32 @@ def _migration_014(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_015(conn: sqlite3.Connection) -> None:
+    # Code review comments: human and AI comments on job diffs.
+    # author_kind: 'human' or 'ai'. draft: comments are drafts until a verdict is submitted.
+    # file_path, line_start, line_end: location in the new file (head_sha).
+    # verdict_ref: the verdict this comment was submitted with (NULL for drafts).
+    conn.executescript(
+        """
+        CREATE TABLE review_comments (
+            id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL REFERENCES jobs(id),
+            author_kind TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            line_start INTEGER NOT NULL,
+            line_end INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            draft INTEGER NOT NULL DEFAULT 1,
+            verdict_ref TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX review_comments_job ON review_comments(job_id);
+        CREATE INDEX review_comments_verdict ON review_comments(verdict_ref);
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -576,6 +602,7 @@ _MIGRATIONS: Sequence = (
     _migration_012,
     _migration_013,
     _migration_014,
+    _migration_015,
 )
 
 # The harnesses a reminder or subscription may target. Mirrors
@@ -1519,6 +1546,148 @@ class Store:
                 (cutoff(VERBOSE_EVENT_RETENTION_DAYS), *sorted(VERBOSE_EVENT_TYPES)),
             ).rowcount
         return {"probes": probes, "verbose_events": events, "finished_jobs": len(finished)}
+
+    # ------------------------------------------------------- review comments
+    def create_review_comment(
+        self,
+        *,
+        job_id: str,
+        author_kind: str,
+        file_path: str,
+        line_start: int,
+        line_end: int,
+        text: str,
+        draft: bool = True,
+        verdict_ref: str | None = None,
+        now: str | None = None,
+    ) -> dict[str, Any]:
+        """Insert a review comment (human or AI)."""
+        if author_kind not in ("human", "ai"):
+            raise StoreError("author_kind must be 'human' or 'ai'")
+        if not str(file_path or "").strip():
+            raise StoreError("file_path is required")
+        if not isinstance(line_start, int) or line_start < 1:
+            raise StoreError("line_start must be a positive integer")
+        if not isinstance(line_end, int) or line_end < line_start:
+            raise StoreError("line_end must be >= line_start")
+        if not str(text or "").strip():
+            raise StoreError("text is required")
+        stamp = now or utc_now_iso()
+        comment_id = new_id("rc")
+        self.execute(
+            """INSERT INTO review_comments (id, job_id, author_kind, file_path,
+               line_start, line_end, text, draft, verdict_ref, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                comment_id,
+                job_id,
+                author_kind,
+                file_path,
+                line_start,
+                line_end,
+                text,
+                int(draft),
+                verdict_ref,
+                stamp,
+                stamp,
+            ),
+        )
+        return self.get_review_comment(comment_id)
+
+    def get_review_comment(self, comment_id: str) -> dict[str, Any] | None:
+        return self.fetchone("SELECT * FROM review_comments WHERE id=?", (comment_id,))
+
+    def list_review_comments(
+        self,
+        job_id: str,
+        *,
+        draft: bool | None = None,
+        verdict_ref: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Comments for a job, optionally filtered by draft state or verdict."""
+        sql = "SELECT * FROM review_comments WHERE job_id=?"
+        params: list[Any] = [job_id]
+        if draft is not None:
+            sql += " AND draft=?"
+            params.append(int(draft))
+        if verdict_ref is not None:
+            sql += " AND verdict_ref=?"
+            params.append(verdict_ref)
+        sql += " ORDER BY created_at, rowid LIMIT ?"
+        params.append(int(limit))
+        return self.fetchall(sql, params)
+
+    def update_review_comment(
+        self,
+        comment_id: str,
+        *,
+        text: str | None = None,
+        line_start: int | None = None,
+        line_end: int | None = None,
+        draft: bool | None = None,
+        now: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Update a draft comment. Only draft comments can be updated."""
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM review_comments WHERE id=?", (comment_id,)).fetchone()
+            if row is None:
+                return None
+            if int(row["draft"]) == 0:
+                raise StoreError("only draft comments can be updated")
+            updates: list[str] = []
+            params: list[Any] = []
+            if text is not None:
+                if not str(text or "").strip():
+                    raise StoreError("text cannot be empty")
+                updates.append("text=?")
+                params.append(text)
+            if line_start is not None:
+                if not isinstance(line_start, int) or line_start < 1:
+                    raise StoreError("line_start must be a positive integer")
+                updates.append("line_start=?")
+                params.append(line_start)
+            if line_end is not None:
+                if not isinstance(line_end, int) or line_end < (line_start or row["line_start"]):
+                    raise StoreError("line_end must be >= line_start")
+                updates.append("line_end=?")
+                params.append(line_end)
+            if draft is not None:
+                updates.append("draft=?")
+                params.append(int(draft))
+            if not updates:
+                return dict(row)
+            updates.append("updated_at=?")
+            params.append(now or utc_now_iso())
+            params.append(comment_id)
+            conn.execute(f"UPDATE review_comments SET {', '.join(updates)} WHERE id=?", params)
+        return self.get_review_comment(comment_id)
+
+    def delete_review_comment(self, comment_id: str) -> bool:
+        """Delete a draft comment. Only draft comments can be deleted."""
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM review_comments WHERE id=?", (comment_id,)).fetchone()
+            if row is None:
+                return False
+            if int(row["draft"]) == 0:
+                raise StoreError("only draft comments can be deleted")
+            conn.execute("DELETE FROM review_comments WHERE id=?", (comment_id,))
+        return True
+
+    def finalize_review_comments(
+        self, job_id: str, verdict_ref: str, now: str | None = None
+    ) -> int:
+        """Mark all draft comments for a job as finalized under a verdict.
+
+        Called when a human submits a verdict. The draft flag is cleared and
+        verdict_ref is set. Returns the number of comments finalized.
+        """
+        stamp = now or utc_now_iso()
+        cur = self.execute(
+            "UPDATE review_comments SET draft=0, verdict_ref=?, updated_at=? WHERE job_id=? AND draft=1",
+            (verdict_ref, stamp, job_id),
+        )
+        return cur.rowcount
 
 
 def env_flag(name: str, default: bool = False) -> bool:
