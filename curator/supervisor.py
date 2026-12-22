@@ -38,6 +38,7 @@ from .harness import (
     session_directory,
 )
 from .harness import session_id as raw_session_id
+from .look import add_ui_job_instructions
 from .pricing import calculate_cost_microusd, extract_session_tokens, resolve_commercial_rates
 from .probes import ProbeRunner, classify_output
 from .router import (
@@ -2242,7 +2243,8 @@ class Supervisor:
             continue_session = ""
             prompt = self._prompt(brief_path, resume=resume, continued=bool(carried), report_path=str(report_path),
                                   fixup_reasons=fixup_reasons, fixup_in_session=bool(carried),
-                                  loop_steer=loop_steer, nudge=nudge, go_on=go_on, continued_why=continue_why)
+                                  loop_steer=loop_steer, nudge=nudge, go_on=go_on, continued_why=continue_why,
+                                  job=job)
             continue_why = ""
             fixup_reasons = None
             loop_steer = ""
@@ -2775,18 +2777,30 @@ class Supervisor:
         loop_steer: str = "",
         nudge: str = "",
         go_on: str = "",
+        job: dict[str, Any] | None = None,
     ) -> str:
         report = AUTONOMY_NOTE + report_instructions(report_path)
         if go_on:
             return go_on + report_instructions(report_path)
+
+        # Build vision helper instructions for UI jobs
+        vision_helper = ""
+        if job is not None:
+            kind = str(job.get("kind") or "")
+            brief_text = None
+            if brief_path:
+                with contextlib.suppress(OSError):
+                    brief_text = Path(brief_path).read_text(encoding="utf-8", errors="replace")
+            vision_helper = add_ui_job_instructions(kind, brief_text) or ""
+
         if nudge:
-            return nudge_prompt(brief_path, nudge) + report
+            return nudge_prompt(brief_path, nudge) + report + vision_helper
         if loop_steer:
-            return loop_prompt(brief_path, loop_steer) + report
+            return loop_prompt(brief_path, loop_steer) + report + vision_helper
         if fixup_reasons:
-            return fixup_prompt(brief_path, fixup_reasons, in_session=fixup_in_session) + report
+            return fixup_prompt(brief_path, fixup_reasons, in_session=fixup_in_session) + report + vision_helper
         if not brief_path:
-            return "Read the instructions in the brief and carry them out." + report
+            return "Read the instructions in the brief and carry them out." + report + vision_helper
         instruction = f"Read the instructions in {brief_path} and carry them out."
         if continued:
             return (
@@ -2794,14 +2808,14 @@ class Supervisor:
                 f" {continued_why or 'the previous model was throttled by its provider'}. First run git status and"
                 " git log --oneline -5 in this worktree, keep what is right, do not redo finished steps,"
                 " and commit after each working step."
-            ) + report
+            ) + report + vision_helper
         if resume:
             instruction = (
                 f"{instruction} This is a FRESH session resuming after a stall: first run git status,"
                 " git log --oneline -5 and git diff --stat in this worktree to see what the previous session"
                 " already did, keep what is right, and continue from there. Commit after each working step."
             )
-        return instruction + report
+        return instruction + report + vision_helper
 
     def _resolve_session(self, worktree: str, state: AttemptState | None = None) -> str:
         """This attempt's session: the one it continues, else the newest in the

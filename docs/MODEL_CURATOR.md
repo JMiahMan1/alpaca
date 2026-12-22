@@ -1168,12 +1168,74 @@ bounds.
 
 <!-- CONTINUE -->
 
-## 18. Stuck-job and verification-loop guards
+## 18. Vision helper for UI jobs
+
+### 18.1 Purpose
+
+UI jobs often need to inspect screenshots to diagnose layout issues, overlapping
+elements, cut-off text, and other visual defects. Most free models that run
+Curator jobs cannot see images, so UI jobs work blind. The local vision model
+(`VISION_LLAMA_SERVER_URL`, OpenAI-compatible, already used by
+`curator/catalog.py`) is allowed for QUICK questions like this.
+
+### 18.2 CLI: ``python -m curator look``
+
+```
+python -m curator look IMAGE [IMAGE2] "question"
+```
+
+- Prints a plain-text answer, usable from a job's shell inside its worktree.
+- Default question for one image: *describe the screen; list overlapping,
+  cut-off, unreadable or off-screen elements, wrong alignment and very small
+  controls, each with its position*.
+- Two images: *compare them*.
+- Images: png, jpg, webp; must resolve (after symlinks) inside the job's
+  worktree; the job artifact directory for a worktree job is
+  `<worktree>/.curator-reports`, which lives inside the worktree. Anything
+  outside the worktree is refused. Paths: explicit `--worktree`, else
+  `CURATOR_WORKTREE`, else the current directory.
+- File size limit: 5 MB. Large images are scaled down to max 1536 px on the
+  longer side (requires Pillow; without it the size limit is enforced but no
+  scaling occurs).
+- Never starves other work: one question at a time across all jobs (a file
+  lock with a 30 s wait limit), 90 s total timeout, short `max_tokens` (512).
+  Health check: 5 s. If the lock is busy the command waits, then exits 3
+  with "Another vision query is in progress (lock timeout)".
+- Does NOT take the `local:single-gpu` job slot, and never loads, swaps or
+  restarts a model. If the vision server is not healthy, prints
+  "vision model not available" and exits 3.
+- The image goes only to the local server, never to a remote provider; no
+  image content is logged.
+- Logs one line per call: `ok`, `busy`, `unavailable`, `failed`, with duration.
+
+### 18.3 UI job brief instructions
+
+Where the curator adds its own instructions to a brief, two short lines are
+added, only for UI jobs (kind `frontend_ui`, or the brief mentions a whole
+word `screenshot`, `layout`, `ui` or `frontend`):
+
+1. How to call it:
+   `python -m curator look IMAGE.png "your question"` (or two images to compare).
+2. That its answer is a hint to verify with DOM measurements, not proof.
+   Also notes that a headless Chromium is available through
+   `PLAYWRIGHT_BROWSERS_PATH`.
+
+### 18.4 Logging
+
+Each call logs a structured line:
+```
+look call: status=ok duration=1.23s images=1 worktree=/path/to/worktree
+```
+Status values: `ok` (answer printed), `busy` (lock wait exceeded, exit 3),
+`unavailable` (vision server not healthy, exit 3), `failed` (any other error,
+exit 3). An error message goes to stderr; the answer goes to stdout.
+
+## 19. Stuck-job and verification-loop guards
 
 Two guards stop the supervisor from burning time on a job that cannot make
 progress.
 
-### 18.1 Verification-failure circuit breaker
+### 19.1 Verification-failure circuit breaker
 
 When an attempt commits work but post-commit verification fails, the supervisor
 already gives the same session a bounded in-session fix-up (existing behavior).
@@ -1189,7 +1251,7 @@ in logs and the event stream, not only the classification.
 This prevents the "committed once, then rotated forever" loop while preserving
 normal successful jobs and the existing in-session verify-fixup path.
 
-### 18.2 Stuck-job watchdog
+### 19.2 Stuck-job watchdog
 
 The server runs a periodic watchdog loop (`CURATOR_WATCHDOG_S`, default 60
 seconds; 0 disables). Each tick inspects running and queued jobs and escalates
@@ -1210,7 +1272,7 @@ just-completed job is never overwritten). A running supervisor observes the
 `needs_human` state and stops the attempt cleanly; if no live worker/lease
 remains, the watchdog closes orphaned attempts and releases leases.
 
-### 18.3 PI session tracking
+### 19.3 PI session tracking
 
 PI session records are normalized with stable id, directory, and updated/created
 timestamps (falling back to file mtime when needed) so session resolution and the
@@ -1219,7 +1281,7 @@ session id before/after process exit so PI attempts do not end with
 `session_id = None`, and `verify_no_writer` excludes the current attempt's own
 recorded session ids. OpenCode session behavior is unchanged.
 
-## Job recovery
+## 20. Job recovery
 
 - **Busy is not failed.** A job ends as `failed` only when every eligible route was tried and failed. If any
   route was at capacity or cooling down, the job goes back to `queued` (`CAPACITY_REQUEUE`). After a run that
