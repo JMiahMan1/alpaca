@@ -587,6 +587,71 @@ def _migration_015(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_016(conn: sqlite3.Connection) -> None:
+    # Code review API contract alignment (per fixup-round-1):
+    # - author_kind: 'person' | 'ai' (was 'human' | 'ai')
+    # - side: 'old' | 'new' (which side of the diff the comment applies to)
+    # - line: single line number (new file), start_line/end_line for ranges
+    # - body: comment text (was 'text')
+    # - author: reviewer name/identifier
+    # - severity: 'high' | 'medium' | 'low' | NULL
+    # - head_sha: commit SHA the comment was made on
+    # - outdated: bool, true when a newer commit exists on the branch
+    # - resolved: bool, true when addressed
+    # - suggestion: optional replacement text for the commented lines
+    # - path can be empty for general comments (not file-specific)
+    # - line/start_line can be 0/NULL for general comments
+    conn.executescript(
+        """
+        -- Add new columns to review_comments
+        ALTER TABLE review_comments ADD COLUMN side TEXT DEFAULT 'new';
+        ALTER TABLE review_comments ADD COLUMN line INTEGER;
+        ALTER TABLE review_comments ADD COLUMN body TEXT;
+        ALTER TABLE review_comments ADD COLUMN author TEXT;
+        ALTER TABLE review_comments ADD COLUMN severity TEXT;
+        ALTER TABLE review_comments ADD COLUMN head_sha TEXT;
+        ALTER TABLE review_comments ADD COLUMN outdated INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE review_comments ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE review_comments ADD COLUMN suggestion TEXT;
+
+        -- Migrate existing data: copy text->body, human->person, line_start->line
+        UPDATE review_comments SET body = text WHERE body IS NULL;
+        UPDATE review_comments SET author_kind = 'person' WHERE author_kind = 'human';
+        UPDATE review_comments SET line = line_start WHERE line IS NULL;
+        UPDATE review_comments SET author = 'human' WHERE author IS NULL;
+        UPDATE review_comments SET head_sha = '' WHERE head_sha IS NULL;
+
+        -- Allow empty file_path for general comments
+        -- (SQLite doesn't enforce NOT NULL on existing rows when altered, but new inserts will allow empty)
+
+        CREATE INDEX review_comments_head_sha ON review_comments(head_sha);
+        CREATE INDEX review_comments_outdated ON review_comments(outdated);
+        CREATE INDEX review_comments_resolved ON review_comments(resolved);
+        """
+    )
+
+
+def _migration_017(conn: sqlite3.Connection) -> None:
+    # Add idempotency_key column to reviews table for verdict idempotency
+    conn.executescript(
+        """
+        ALTER TABLE reviews ADD COLUMN idempotency_key TEXT;
+        CREATE INDEX reviews_idempotency ON reviews(job_id, idempotency_key);
+        """
+    )
+
+
+def _migration_018(conn: sqlite3.Connection) -> None:
+    # Add missing start_line and end_line columns to review_comments
+    # (migration 016 added 'line' but not 'start_line'/'end_line')
+    conn.executescript(
+        """
+        ALTER TABLE review_comments ADD COLUMN start_line INTEGER;
+        ALTER TABLE review_comments ADD COLUMN end_line INTEGER;
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -603,6 +668,9 @@ _MIGRATIONS: Sequence = (
     _migration_013,
     _migration_014,
     _migration_015,
+    _migration_016,
+    _migration_017,
+    _migration_018,
 )
 
 # The harnesses a reminder or subscription may target. Mirrors
@@ -1552,44 +1620,80 @@ class Store:
         self,
         *,
         job_id: str,
-        author_kind: str,
-        file_path: str,
-        line_start: int,
-        line_end: int,
-        text: str,
+        author_kind: str,  # 'person' | 'ai'
+        path: str,  # file path, empty for general comments
+        side: str,  # 'old' | 'new'
+        line: int | None,  # single line number (1-based), None/0 for general comments
+        start_line: int | None,  # range start (inclusive)
+        end_line: int | None,  # range end (inclusive)
+        body: str,
+        author: str,
+        severity: str | None = None,  # 'high' | 'medium' | 'low' | None
+        head_sha: str = "",
+        suggestion: str | None = None,
         draft: bool = True,
         verdict_ref: str | None = None,
         now: str | None = None,
     ) -> dict[str, Any]:
         """Insert a review comment (human or AI)."""
-        if author_kind not in ("human", "ai"):
-            raise StoreError("author_kind must be 'human' or 'ai'")
-        if not str(file_path or "").strip():
-            raise StoreError("file_path is required")
-        if not isinstance(line_start, int) or line_start < 1:
-            raise StoreError("line_start must be a positive integer")
-        if not isinstance(line_end, int) or line_end < line_start:
-            raise StoreError("line_end must be >= line_start")
-        if not str(text or "").strip():
-            raise StoreError("text is required")
+        if author_kind not in ("person", "ai"):
+            raise StoreError("author_kind must be 'person' or 'ai'")
+        if side not in ("old", "new"):
+            raise StoreError("side must be 'old' or 'new'")
+        # General comments: path can be empty, line/start_line can be 0/None
+        if path and path.strip():
+            # File-specific comment: need at least line or start_line
+            if line is None and start_line is None:
+                raise StoreError("line or start_line is required for file-specific comments")
+            if line is not None and line < 1:
+                raise StoreError("line must be a positive integer")
+            if start_line is not None and start_line < 1:
+                raise StoreError("start_line must be a positive integer")
+            if end_line is not None and start_line is not None and end_line < start_line:
+                raise StoreError("end_line must be >= start_line")
+        if not str(body or "").strip():
+            raise StoreError("body is required")
+        if not str(author or "").strip():
+            raise StoreError("author is required")
+        if severity is not None and severity not in ("high", "medium", "low"):
+            raise StoreError("severity must be 'high', 'medium', or 'low'")
         stamp = now or utc_now_iso()
         comment_id = new_id("rc")
+        # For general comments, use 0 for line numbers
+        line_val = line or 0
+        start_line_val = start_line or 0
+        end_line_val = end_line or 0
+        # Also set old columns for backward compatibility (they have NOT NULL constraints)
+        line_start_val = start_line_val
+        line_end_val = end_line_val
+        text_val = body
         self.execute(
-            """INSERT INTO review_comments (id, job_id, author_kind, file_path,
-               line_start, line_end, text, draft, verdict_ref, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            """INSERT INTO review_comments (id, job_id, author_kind, file_path, side, line,
+               start_line, end_line, body, author, severity, head_sha, suggestion,
+               draft, verdict_ref, created_at, updated_at,
+               line_start, line_end, text)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 comment_id,
                 job_id,
                 author_kind,
-                file_path,
-                line_start,
-                line_end,
-                text,
+                path,
+                side,
+                line_val,
+                start_line_val,
+                end_line_val,
+                body,
+                author,
+                severity,
+                head_sha,
+                suggestion,
                 int(draft),
                 verdict_ref,
                 stamp,
                 stamp,
+                line_start_val,
+                line_end_val,
+                text_val,
             ),
         )
         return self.get_review_comment(comment_id)
@@ -1622,36 +1726,69 @@ class Store:
         self,
         comment_id: str,
         *,
-        text: str | None = None,
-        line_start: int | None = None,
-        line_end: int | None = None,
+        body: str | None = None,
+        side: str | None = None,
+        line: int | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        author: str | None = None,
+        severity: str | None = None,
+        resolved: bool | None = None,
+        suggestion: str | None = None,
         draft: bool | None = None,
         now: str | None = None,
     ) -> dict[str, Any] | None:
-        """Update a draft comment. Only draft comments can be updated."""
+        """Update a draft comment. Only draft comments can be updated (except resolved)."""
         with self.transaction() as conn:
             row = conn.execute("SELECT * FROM review_comments WHERE id=?", (comment_id,)).fetchone()
             if row is None:
                 return None
-            if int(row["draft"]) == 0:
-                raise StoreError("only draft comments can be updated")
+            if int(row["draft"]) == 0 and resolved is None:
+                # Allow updating 'resolved' on finalized comments
+                raise StoreError("only draft comments can be updated (except 'resolved')")
             updates: list[str] = []
             params: list[Any] = []
-            if text is not None:
-                if not str(text or "").strip():
-                    raise StoreError("text cannot be empty")
-                updates.append("text=?")
-                params.append(text)
-            if line_start is not None:
-                if not isinstance(line_start, int) or line_start < 1:
-                    raise StoreError("line_start must be a positive integer")
-                updates.append("line_start=?")
-                params.append(line_start)
-            if line_end is not None:
-                if not isinstance(line_end, int) or line_end < (line_start or row["line_start"]):
-                    raise StoreError("line_end must be >= line_start")
-                updates.append("line_end=?")
-                params.append(line_end)
+            if body is not None:
+                if not str(body or "").strip():
+                    raise StoreError("body cannot be empty")
+                updates.append("body=?")
+                params.append(body)
+            if side is not None:
+                if side not in ("old", "new"):
+                    raise StoreError("side must be 'old' or 'new'")
+                updates.append("side=?")
+                params.append(side)
+            if line is not None:
+                if line < 0:
+                    raise StoreError("line must be >= 0")
+                updates.append("line=?")
+                params.append(line)
+            if start_line is not None:
+                if start_line < 0:
+                    raise StoreError("start_line must be >= 0")
+                updates.append("start_line=?")
+                params.append(start_line)
+            if end_line is not None:
+                if end_line < (start_line or row["start_line"] or 0):
+                    raise StoreError("end_line must be >= start_line")
+                updates.append("end_line=?")
+                params.append(end_line)
+            if author is not None:
+                if not str(author or "").strip():
+                    raise StoreError("author cannot be empty")
+                updates.append("author=?")
+                params.append(author)
+            if severity is not None:
+                if severity not in ("high", "medium", "low"):
+                    raise StoreError("severity must be 'high', 'medium', or 'low'")
+                updates.append("severity=?")
+                params.append(severity)
+            if resolved is not None:
+                updates.append("resolved=?")
+                params.append(int(resolved))
+            if suggestion is not None:
+                updates.append("suggestion=?")
+                params.append(suggestion)
             if draft is not None:
                 updates.append("draft=?")
                 params.append(int(draft))
@@ -1686,6 +1823,20 @@ class Store:
         cur = self.execute(
             "UPDATE review_comments SET draft=0, verdict_ref=?, updated_at=? WHERE job_id=? AND draft=1",
             (verdict_ref, stamp, job_id),
+        )
+        return cur.rowcount
+
+    def mark_comments_outdated(
+        self, job_id: str, head_sha: str, now: str | None = None
+    ) -> int:
+        """Mark comments as outdated when a new commit is pushed.
+
+        Comments are outdated if their head_sha != the new head_sha.
+        """
+        stamp = now or utc_now_iso()
+        cur = self.execute(
+            "UPDATE review_comments SET outdated=1, updated_at=? WHERE job_id=? AND head_sha != ?",
+            (stamp, job_id, head_sha),
         )
         return cur.rowcount
 

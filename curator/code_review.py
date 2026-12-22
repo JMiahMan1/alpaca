@@ -7,6 +7,7 @@ human code review API.
 
 from __future__ import annotations
 
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,10 +28,11 @@ class Hunk:
 class FileDiff:
     """Diff for a single file."""
     path: str
-    status: str  # added, modified, deleted, renamed
+    status: str  # added, modified, deleted, renamed, binary
     old_path: str | None
     new_path: str | None
     hunks: list[Hunk]
+    binary: bool = False
 
 
 @dataclass(slots=True)
@@ -39,6 +41,15 @@ class DiffResult:
     base_sha: str
     head_sha: str
     files: list[FileDiff]
+
+
+HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def validate_hex_sha(sha: str, name: str = "SHA") -> None:
+    """Validate that a string is a hex SHA-1 (40 chars)."""
+    if not HEX_SHA_RE.match(sha):
+        raise ValueError(f"{name} must be a 40-character hex SHA")
 
 
 def _run_git(cwd: str | Path, *args: str, timeout: float = 30.0) -> str:
@@ -63,23 +74,35 @@ def _run_git(cwd: str | Path, *args: str, timeout: float = 30.0) -> str:
 
 
 def _parse_unified_diff(diff_text: str) -> list[FileDiff]:
-    """Parse unified diff output into FileDiff objects."""
+    """Parse unified diff output into FileDiff objects.
+
+    Handles paths with spaces and unicode correctly by parsing the
+    'diff --git a/... b/...' header with regex instead of split().
+    """
     files: list[FileDiff] = []
     lines = diff_text.splitlines()
     i = 0
     while i < len(lines):
         line = lines[i]
         if line.startswith("diff --git "):
-            # Parse the diff header
-            parts = line.split()
-            if len(parts) >= 4:
-                old_path = parts[2][2:] if parts[2].startswith("a/") else parts[2]
-                new_path = parts[3][2:] if parts[3].startswith("b/") else parts[3]
+            # Parse the diff header with regex to handle spaces in paths
+            # Format: diff --git a/path b/path
+            match = re.match(r'^diff --git a/(.+) b/(.+)$', line)
+            if match:
+                old_path = match.group(1)
+                new_path = match.group(2)
             else:
-                old_path = new_path = ""
+                # Fallback for unusual formats
+                parts = line.split()
+                if len(parts) >= 4:
+                    old_path = parts[2][2:] if parts[2].startswith("a/") else parts[2]
+                    new_path = parts[3][2:] if parts[3].startswith("b/") else parts[3]
+                else:
+                    old_path = new_path = ""
 
             # Check for status lines before the hunk
             status = "modified"
+            binary = False
             i += 1
             while i < len(lines) and not lines[i].startswith("@@"):
                 if lines[i].startswith("new file mode"):
@@ -93,6 +116,9 @@ def _parse_unified_diff(diff_text: str) -> list[FileDiff]:
                     pass
                 elif lines[i].startswith("similarity index"):
                     pass
+                elif lines[i].startswith("Binary files ") and lines[i].endswith(" differ"):
+                    status = "binary"
+                    binary = True
                 i += 1
 
             hunks: list[Hunk] = []
@@ -107,12 +133,17 @@ def _parse_unified_diff(diff_text: str) -> list[FileDiff]:
                 if hunk:
                     hunks.append(hunk)
 
+            # For binary files, there are no hunks
+            if binary:
+                hunks = []
+
             files.append(FileDiff(
                 path=new_path or old_path,
                 status=status,
                 old_path=old_path if status == "renamed" else None,
                 new_path=new_path if status in ("added", "renamed") else None,
                 hunks=hunks,
+                binary=binary,
             ))
         else:
             i += 1
@@ -124,7 +155,6 @@ def _parse_hunk(header: str, lines: list[str]) -> Hunk | None:
 
     Header format: @@ -old_start,old_count +new_start,new_count @@
     """
-    import re
     match = re.match(r"^@@ -(\d+),?(\d*) \+(\d+),?(\d*) @@", header)
     if not match:
         return None
@@ -155,6 +185,9 @@ def get_diff(
     lists. The effective git directory is the worktree when it contains .git,
     otherwise repo_dir.
     """
+    validate_hex_sha(base_sha, "base_sha")
+    validate_hex_sha(head_sha, "head_sha")
+
     git_dir = _git_dir_for(worktree, repo_dir)
     if git_dir is None:
         return DiffResult(base_sha=base_sha, head_sha=head_sha, files=[])
@@ -184,6 +217,9 @@ def get_file_diff(
     timeout: float = 30.0,
 ) -> FileDiff | None:
     """Get the diff for a single file between base_sha and head_sha."""
+    validate_hex_sha(base_sha, "base_sha")
+    validate_hex_sha(head_sha, "head_sha")
+
     git_dir = _git_dir_for(worktree, repo_dir)
     if git_dir is None:
         return None
@@ -220,6 +256,8 @@ def get_file_content(
 
     Returns None if the file doesn't exist at that commit.
     """
+    validate_hex_sha(commit_sha, "commit_sha")
+
     git_dir = _git_dir_for(worktree, repo_dir)
     if git_dir is None:
         return None
@@ -240,43 +278,47 @@ def expand_context_lines(
     base_sha: str,
     head_sha: str,
     file_path: str,
-    new_start: int,
-    new_end: int,
+    side: str,  # "old" | "new"
+    start: int,
+    end: int,
     *,
     context_lines: int = 3,
     repo_dir: str | None = None,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
-    """Expand context around a hunk range in the new file.
+    """Expand context around a line range in the old or new file.
 
-    Returns dict with old/new line ranges and the expanded content lines.
+    Returns dict with lines: [{"n": line_num, "text": line_text}], capped at 200 lines.
     """
-    file_diff = get_file_diff(worktree, base_sha, head_sha, file_path, repo_dir=repo_dir, timeout=timeout)
-    if file_diff is None:
-        return {"old_start": 0, "old_end": 0, "new_start": 0, "new_end": 0, "lines": []}
+    validate_hex_sha(base_sha, "base_sha")
+    validate_hex_sha(head_sha, "head_sha")
+    if side not in ("old", "new"):
+        raise ValueError("side must be 'old' or 'new'")
+    if start < 1 or end < start:
+        raise ValueError("invalid line range")
+    if end - start + 1 > 200:
+        raise ValueError("range exceeds 200 lines")
 
-    # Find the hunk that contains new_start..new_end
-    for hunk in file_diff.hunks:
-        if hunk.new_start <= new_end and hunk.new_start + hunk.new_count - 1 >= new_start:
-            # Found the hunk, expand context around it
-            lines = hunk.lines
-            # Calculate line numbers in the hunk
-            hunk_new_start = hunk.new_start
+    # Get file content at the appropriate commit
+    commit_sha = base_sha if side == "old" else head_sha
+    content = get_file_content(worktree, commit_sha, file_path, repo_dir=repo_dir, timeout=timeout)
+    if content is None:
+        return {"lines": []}
 
-            # Expand context within the hunk
-            start_idx = max(0, new_start - hunk_new_start - context_lines)
-            end_idx = min(len(lines), new_end - hunk_new_start + 1 + context_lines)
+    lines = content.splitlines()
+    # Convert to 0-based indices
+    start_idx = max(0, start - 1)
+    end_idx = min(len(lines), end)
 
-            expanded = lines[start_idx:end_idx]
-            return {
-                "old_start": hunk.old_start + start_idx,
-                "old_end": hunk.old_start + end_idx - 1,
-                "new_start": hunk_new_start + start_idx,
-                "new_end": hunk_new_start + end_idx - 1,
-                "lines": expanded,
-            }
+    # Apply context expansion
+    start_idx = max(0, start_idx - context_lines)
+    end_idx = min(len(lines), end_idx + context_lines)
 
-    return {"old_start": 0, "old_end": 0, "new_start": 0, "new_end": 0, "lines": []}
+    result_lines = []
+    for i in range(start_idx, end_idx):
+        result_lines.append({"n": i + 1, "text": lines[i]})
+
+    return {"lines": result_lines}
 
 
 def _git_dir_for(worktree: str, repo_dir: str | None) -> str | None:
@@ -300,6 +342,9 @@ def list_changed_files(
     timeout: float = 30.0,
 ) -> list[str]:
     """List all file paths changed between base_sha and head_sha."""
+    validate_hex_sha(base_sha, "base_sha")
+    validate_hex_sha(head_sha, "head_sha")
+
     git_dir = _git_dir_for(worktree, repo_dir)
     if git_dir is None:
         return []
@@ -321,4 +366,7 @@ def get_commit_sha(worktree: str, ref: str = "HEAD", *, repo_dir: str | None = N
     if git_dir is None:
         return None
     output = _run_git(git_dir, "rev-parse", ref, timeout=10.0)
-    return output.strip() or None
+    sha = output.strip()
+    if sha and HEX_SHA_RE.match(sha):
+        return sha
+    return None

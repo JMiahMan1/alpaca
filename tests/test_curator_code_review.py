@@ -121,11 +121,11 @@ class TestCodeReviewGitOperations:
     def test_expand_context_lines(self, tmp_path: Path):
         """Test expanding context lines around a hunk."""
         repo = tmp_path / "repo"
-        base_sha = init_git_repo(repo)
+        init_git_repo(repo)
 
         # Create a file with multiple lines
         content = "\n".join([f"line {i}" for i in range(1, 21)]) + "\n"
-        commit_file(str(repo), "long.txt", content, "Add long file")
+        base_sha = commit_file(str(repo), "long.txt", content, "Add long file")
 
         # Modify a few lines in the middle
         new_content = "\n".join(
@@ -134,18 +134,23 @@ class TestCodeReviewGitOperations:
         commit_file(str(repo), "long.txt", new_content, "Modify middle lines")
         new_head = get_commit_sha(str(repo), "HEAD") or ""
 
-        # Get the diff
-        file_diff = get_file_diff(str(repo), base_sha, new_head, "long.txt")
-        assert file_diff is not None
-
-        # Expand context around the modified lines (around new line 10)
+        # Expand context on the new file side around lines 10-11
         result = expand_context_lines(
-            str(repo), base_sha, new_head, "long.txt", 10, 11, context_lines=2
+            str(repo), base_sha, new_head, "long.txt", "new", 10, 11
         )
         assert "lines" in result
         assert len(result["lines"]) > 0
         # Should include context lines
-        assert any("MODIFIED" in line for line in result["lines"])
+        assert any("MODIFIED" in line["text"] for line in result["lines"])
+        
+        # Also test old file side (at base_sha, the file exists with original content)
+        result_old = expand_context_lines(
+            str(repo), base_sha, new_head, "long.txt", "old", 10, 11
+        )
+        assert "lines" in result_old
+        assert len(result_old["lines"]) > 0
+        # Old side should have original content
+        assert any("line 10" in line["text"] and "MODIFIED" not in line["text"] for line in result_old["lines"])
 
     def test_list_changed_files(self, tmp_path: Path):
         """Test listing changed files."""
@@ -195,29 +200,57 @@ class TestReviewComments:
             ("job_1", "/tmp/wt", "awaiting_review", "2024-01-01T00:00:00+00:00", "2024-01-01T00:00:00+00:00"),
         )
 
-        # Create a comment
+        # Create a file-specific comment
         comment = store.create_review_comment(
             job_id="job_1",
-            author_kind="human",
-            file_path="hello.py",
-            line_start=10,
-            line_end=15,
-            text="This needs fixing",
+            author_kind="person",
+            path="hello.py",
+            side="new",
+            line=10,
+            start_line=10,
+            end_line=15,
+            body="This needs fixing",
+            author="reviewer1",
+            severity="medium",
+            head_sha="abc123",
             draft=True,
         )
         assert comment["id"].startswith("rc_")
         assert comment["job_id"] == "job_1"
-        assert comment["author_kind"] == "human"
+        assert comment["author_kind"] == "person"
         assert comment["file_path"] == "hello.py"
-        assert comment["line_start"] == 10
-        assert comment["line_end"] == 15
-        assert comment["text"] == "This needs fixing"
+        assert comment["side"] == "new"
+        assert comment["line"] == 10
+        assert comment["start_line"] == 10
+        assert comment["end_line"] == 15
+        assert comment["body"] == "This needs fixing"
+        assert comment["author"] == "reviewer1"
+        assert comment["severity"] == "medium"
+        assert comment["head_sha"] == "abc123"
         assert comment["draft"] == 1
+
+        # Create a general comment (no path)
+        general_comment = store.create_review_comment(
+            job_id="job_1",
+            author_kind="person",
+            path="",
+            side="new",
+            line=None,
+            start_line=None,
+            end_line=None,
+            body="General feedback",
+            author="reviewer2",
+            head_sha="abc123",
+            draft=True,
+        )
+        assert general_comment["file_path"] == ""
+        assert general_comment["line"] == 0
+        assert general_comment["start_line"] == 0
+        assert general_comment["end_line"] == 0
 
         # List comments
         comments = store.list_review_comments("job_1")
-        assert len(comments) == 1
-        assert comments[0]["id"] == comment["id"]
+        assert len(comments) == 2
 
     def test_update_comment(self, tmp_path: Path):
         """Test updating a draft comment."""
@@ -231,23 +264,27 @@ class TestReviewComments:
 
         comment = store.create_review_comment(
             job_id="job_1",
-            author_kind="human",
-            file_path="hello.py",
-            line_start=10,
-            line_end=15,
-            text="Original text",
+            author_kind="person",
+            path="hello.py",
+            side="new",
+            line=10,
+            start_line=10,
+            end_line=15,
+            body="Original text",
+            author="reviewer1",
             draft=True,
         )
 
         # Update the comment
         updated = store.update_review_comment(
             comment["id"],
-            text="Updated text",
-            line_start=11,
+            body="Updated text",
+            line=11,
         )
-        assert updated["text"] == "Updated text"
-        assert updated["line_start"] == 11
-        assert updated["line_end"] == 15  # Unchanged
+        assert updated["body"] == "Updated text"
+        assert updated["line"] == 11
+        assert updated["start_line"] == 10  # Unchanged
+        assert updated["end_line"] == 15  # Unchanged
 
     def test_delete_comment(self, tmp_path: Path):
         """Test deleting a draft comment."""
@@ -261,11 +298,14 @@ class TestReviewComments:
 
         comment = store.create_review_comment(
             job_id="job_1",
-            author_kind="human",
-            file_path="hello.py",
-            line_start=10,
-            line_end=15,
-            text="To be deleted",
+            author_kind="person",
+            path="hello.py",
+            side="new",
+            line=10,
+            start_line=10,
+            end_line=15,
+            body="To be deleted",
+            author="reviewer1",
             draft=True,
         )
 
@@ -288,9 +328,9 @@ class TestReviewComments:
         )
 
         # Create multiple draft comments
-        store.create_review_comment(job_id="job_1", author_kind="human", file_path="a.py", line_start=1, line_end=1, text="c1", draft=True)
-        store.create_review_comment(job_id="job_1", author_kind="ai", file_path="b.py", line_start=2, line_end=2, text="c2", draft=True)
-        store.create_review_comment(job_id="job_1", author_kind="human", file_path="c.py", line_start=3, line_end=3, text="c3", draft=True)
+        store.create_review_comment(job_id="job_1", author_kind="person", path="a.py", side="new", line=1, start_line=1, end_line=1, body="c1", author="r1", draft=True)
+        store.create_review_comment(job_id="job_1", author_kind="ai", path="b.py", side="new", line=2, start_line=2, end_line=2, body="c2", author="ai", draft=True)
+        store.create_review_comment(job_id="job_1", author_kind="person", path="c.py", side="new", line=3, start_line=3, end_line=3, body="c3", author="r2", draft=True)
 
         # Finalize
         count = store.finalize_review_comments("job_1", "verdict_123")
@@ -307,7 +347,7 @@ class TestReviewComments:
             assert c["verdict_ref"] == "verdict_123"
 
     def test_cannot_update_finalized_comment(self, tmp_path: Path):
-        """Test that finalized comments cannot be updated."""
+        """Test that finalized comments cannot be updated (except resolved)."""
         db_path = tmp_path / "test.db"
         store = Store(db_path)
 
@@ -317,14 +357,18 @@ class TestReviewComments:
         )
 
         comment = store.create_review_comment(
-            job_id="job_1", author_kind="human", file_path="a.py", line_start=1, line_end=1, text="c1", draft=True
+            job_id="job_1", author_kind="person", path="a.py", side="new", line=1, start_line=1, end_line=1, body="c1", author="r1", draft=True
         )
         store.finalize_review_comments("job_1", "verdict_123")
 
-        # Try to update - should fail
+        # Try to update body - should fail
         with pytest.raises(Exception) as exc_info:
-            store.update_review_comment(comment["id"], text="new text")
+            store.update_review_comment(comment["id"], body="new text")
         assert "only draft comments can be updated" in str(exc_info.value).lower()
+
+        # But updating resolved should work
+        updated = store.update_review_comment(comment["id"], resolved=True)
+        assert updated["resolved"] == 1
 
     def test_cannot_delete_finalized_comment(self, tmp_path: Path):
         """Test that finalized comments cannot be deleted."""
@@ -337,7 +381,7 @@ class TestReviewComments:
         )
 
         comment = store.create_review_comment(
-            job_id="job_1", author_kind="human", file_path="a.py", line_start=1, line_end=1, text="c1", draft=True
+            job_id="job_1", author_kind="person", path="a.py", side="new", line=1, start_line=1, end_line=1, body="c1", author="r1", draft=True
         )
         store.finalize_review_comments("job_1", "verdict_123")
 
