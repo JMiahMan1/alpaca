@@ -227,20 +227,36 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
 
 
 def _job_env(env: dict[str, str] | None = None) -> dict[str, str]:
-    """Build environment for job subprocesses: disable daemons, lower priority."""
-    base = os.environ.copy()
-    if env:
-        base.update(env)
-    base.update({
-        # Disable Gradle daemon (idle daemon used 4 GB in production)
-        "GRADLE_OPTS": "-Dorg.gradle.daemon=false " + base.get("GRADLE_OPTS", ""),
-        # Disable Kotlin daemon
-        "KOTLIN_DAEMON_ENABLED": "false",
-        # Disable other common daemons
-        "NPM_CONFIG_CACHE": "/tmp/.npm-cache",
-        "YARN_ENABLE_PERSISTENT_CACHE": "false",
-    })
+    """Build environment for job subprocesses: disable daemons, lower priority.
+
+    If ``env`` is provided, it is used as the base environment (not merged with
+    os.environ). Only the daemon settings are added on top. If ``env`` is None,
+    os.environ is inherited as the base.
+    """
+    if env is not None:
+        base = dict(env)
+    else:
+        base = os.environ.copy()
+    # Disable Gradle daemon (idle daemon used 4 GB in production)
+    # Also disable Kotlin daemon via GRADLE_OPTS since KOTLIN_DAEMON_ENABLED
+    # is not a recognized setting.
+    gradle_opts = base.get("GRADLE_OPTS", "")
+    base["GRADLE_OPTS"] = (
+        "-Dorg.gradle.daemon=false "
+        "-Dkotlin.compiler.execution.strategy=in-process "
+        + gradle_opts
+    ).strip()
     return base
+
+
+def _nice_process(proc: subprocess.Popen[Any]) -> None:
+    """Lower the process priority to nice 10, ignoring errors.
+
+    Replaces the unsafe preexec_fn=os.nice(10) which can deadlock in a
+    threaded server after fork. This is called immediately after Popen.
+    """
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.setpriority(os.PRIO_PGRP, proc.pid, 10)
 
 
 def subprocess_runner(
@@ -275,8 +291,8 @@ def subprocess_runner(
                 text=True,
                 env=job_env,
                 start_new_session=True,
-                preexec_fn=lambda: os.nice(10),
             )
+            _nice_process(proc)
             try:
                 _unused_stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -295,8 +311,8 @@ def subprocess_runner(
         text=True,
         env=job_env,
         start_new_session=True,
-        preexec_fn=lambda: os.nice(10),
     )
+    _nice_process(proc)
     try:
         stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
     except subprocess.TimeoutExpired:
