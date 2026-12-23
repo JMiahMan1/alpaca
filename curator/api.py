@@ -3075,6 +3075,10 @@ class CuratorAPI:
             repo_dir=repo_dir,
         )
         prompt = build_review_prompt({**context, "lessons": lessons})
+        room = int(reviewer_route.get("context_tokens") or 0)
+        if room and str(reviewer_route.get("privacy_class") or "") == "local" and len(prompt) // 3 + 2000 > room:
+            # About 3 characters a token for code, and room for the answer: the proxy would only refuse it.
+            raise RuntimeError(f"the review does not fit into {room} tokens")
         with self._local_probe_guard(reviewer_route):
             result = probe(reviewer_model, prompt, timeout, worktree)
         return getattr(result, "stdout", str(result)) if hasattr(result, "stdout") else str(result)

@@ -1646,6 +1646,21 @@ class Store:
             )
         return self.get_subscription(subscription_id)
 
+    def end_session_subscriptions(self, harness: str, session_id: str) -> int:
+        """Cancel every subscription of a session that no longer exists, and its waiting reminders."""
+        stamp = utc_now_iso()
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE reminders SET status='cancelled', last_error='session is gone', updated_at=?"
+                " WHERE harness=? AND session_id=? AND status IN ('pending', 'queued')",
+                (stamp, harness, session_id),
+            )
+            return conn.execute(
+                "UPDATE job_subscriptions SET status='cancelled', updated_at=?"
+                " WHERE harness=? AND session_id=? AND status<>'cancelled'",
+                (stamp, harness, session_id),
+            ).rowcount
+
     def cancel_subscription(self, subscription_id: str) -> dict[str, Any] | None:
         """Cancel a subscription; idempotent for an already cancelled row."""
         return self.set_subscription_status(subscription_id, "cancelled")
