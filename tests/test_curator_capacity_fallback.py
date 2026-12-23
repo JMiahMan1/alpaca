@@ -633,9 +633,8 @@ def test_429_lowers_capacity_and_delays_recovery(store):
     assert new_cap is None, "Capacity should not raise due to recent 429"
 
     # Clean up 429 record by setting last_429_at to old time
-    import time as time_module
     from curator.scheduler import _iso_from_epoch
-    old_time = _iso_from_epoch(time_module.time() - 7200)  # 2 hours ago
+    old_time = _iso_from_epoch(time.time() - 7200)  # 2 hours ago
     store.execute("UPDATE provider_limits SET last_429_at=? WHERE group_id=?", (old_time, "account:test"))
 
     # Do another turnover at full capacity
@@ -750,15 +749,15 @@ def test_lease_expiry_wakes_queue(store):
 
 def test_writer_wait_does_not_hold_provider_slot_and_sees_cancel(store, tmp_path, monkeypatch):
     """Writer wait must not hold a provider slot and must see cancel within seconds."""
-    from curator.supervisor import Supervisor, SupervisorConfig
     from curator.router import Router
-    from tests.curator_fakes import Clock, FakeHarness, FakeHandle, init_worktree, local_route_row
     from curator.scheduler import LeaseManager
+    from curator.supervisor import Supervisor, SupervisorConfig
+    from tests.curator_fakes import Clock, FakeHandle, FakeHarness, init_worktree, local_route_row
 
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     worktree = init_worktree(tmp_path / "wt")
-    harness = FakeHarness(worktree=worktree)
+    _ = FakeHarness(worktree=worktree)
 
     # Add a stubborn session that won't be interrupted
     class StubbornHarness(FakeHarness):
@@ -789,7 +788,7 @@ def test_writer_wait_does_not_hold_provider_slot_and_sees_cancel(store, tmp_path
 
     brief = tmp_path / "brief.md"
     brief.write_text("fix the parser\n", encoding="utf-8")
-    job_id = supervisor.create_job(worktree=worktree, brief_path=str(brief), kind="backend_agentic")
+    _ = supervisor.create_job(worktree=worktree, brief_path=str(brief), kind="backend_agentic")
 
     # Run should fail because writer doesn't clear within WRITER_MAX_WAIT_S
     # and it should NOT hold a provider slot during this wait
