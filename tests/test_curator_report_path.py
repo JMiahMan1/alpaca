@@ -36,3 +36,19 @@ def test_the_report_folder_is_kept_out_of_git(tmp_path):
     status = subprocess.run(["git", "-C", str(tmp_path), "status", "--porcelain"], capture_output=True, text=True).stdout
     assert status == ""
     assert (tmp_path / ".git/info/exclude").read_text().count(f"/{REPORT_DIR}/") == 1
+
+
+def test_a_report_with_wrong_shapes_never_crashes_the_job(tmp_path):
+    import json
+
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps({
+        "files_changed": 12, "remaining_issues": "one thing left", "checklist": ["done", {"item": 1}],
+        "test_counts": 40, "background_processes": True,
+    }), encoding="utf-8")
+    report = WorkerReport.load(path)
+    assert report is not None
+    assert report.files_changed == [] and report.background_processes == [] and report.test_counts == {}
+    assert report.remaining_issues == ["one thing left"]
+    # Kept as written, so a bare "done" still counts as not proven.
+    assert report.checklist == ["done", {"item": 1}] and report.checklist_accounted() is False

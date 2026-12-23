@@ -714,14 +714,29 @@ class JobDispatcher:
         Work-conserving: a blocked entry stays queued and later entries are
         still evaluated, so one capacity-starved job cannot freeze the rest.
         """
+        # A slot can be freed by another thread in the middle of a pass, after an
+        # older job was told "full" and before a newer one is looked at. The
+        # older job is then asked again first. Bounded: the next rescan follows.
+        for _ in range(5):
+            if not self._rescan_pass_locked():
+                return
+
+    def _rescan_pass_locked(self) -> bool:
+        """One pass over the queue. True when a slot was freed under it."""
         if self._closed:
-            return
+            return False
         # Respect maintenance drain: no new jobs start while draining
         if self._maintenance_drain_active():
-            return
+            return False
         self._sort_queued_locked()
+        full: set[str] = set()  # groups an earlier entry of this pass found full
         for entry in list(self._queued):
-            if self._gates_open_locked(entry):
+            code, _reason, _job, busy_groups = self._blocked_info_locked(entry)
+            full.update(busy_groups)
+            if code == "queued":
+                groups = entry.groups or ((entry.group,) if entry.group else ())
+                if groups and full.issuperset(groups):
+                    return True
                 self._queued.remove(entry)
                 self._active[entry.seq] = entry
                 thread = threading.Thread(
@@ -732,6 +747,7 @@ class JobDispatcher:
                 )
                 entry.thread = thread
                 thread.start()
+        return False
 
     def _maintenance_drain_active(self) -> bool:
         """Check if maintenance drain is active."""
