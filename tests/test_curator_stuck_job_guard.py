@@ -13,10 +13,11 @@ import pytest
 from curator.pi_client import PiClient
 from curator.router import Router
 from curator.sessions import verify_no_writer
-from curator.store import Store
+from curator.store import Store, epoch_to_iso, iso_to_epoch
 from curator.supervisor import (
     Supervisor,
     SupervisorConfig,
+    WorkerReport,
     max_verification_failures,
     watchdog_config_from_env,
 )
@@ -321,3 +322,83 @@ def test_verify_no_writer_excludes_owned_session_with_missing_updated(tmp_path):
     assert rows[0]["location"]["directory"] == str(tmp_path / "wt")
     # updated falls back to file mtime
     assert rows[0]["time"]["updated"] > 0
+
+
+def _running_job(store, supervisor, worktree, tmp_path):
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    store.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+    store.append_event(job_id, "JOB_STARTED", {})
+    old = store.fetchone("SELECT created_at FROM job_events WHERE job_id=? AND type='JOB_STARTED'", (job_id,))
+    return job_id, iso_to_epoch(old["created_at"])
+
+
+@pytest.mark.parametrize(("active_after_s", "stopped"), [(1700, False), (100, True)])
+def test_a_worker_that_is_active_is_not_stopped_for_being_quiet(
+    store, worktree, harness, tmp_path, monkeypatch, active_after_s, stopped
+):
+    """Reading and testing makes no event; only the heartbeat shows it."""
+    monkeypatch.chdir(tmp_path)
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id, start = _running_job(store, supervisor, worktree, tmp_path)
+    store.append_event(job_id, "HEARTBEAT", {"last_activity_at": epoch_to_iso(start + active_after_s)})
+    job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+
+    action = supervisor._watchdog_check_job(job, start + 1950, watchdog_config_from_env())
+
+    assert bool(action) is stopped
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == (
+        "needs_human" if stopped else "running"
+    )
+
+
+def test_a_model_that_rarely_finishes_is_tried_last(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    failed = {"classification": "verification_failed"}
+    for model, ends in ((MODEL_A, "DFFFF"), (MODEL_B, "DDDDDFFF")):
+        for end in ends:
+            if end == "D":
+                store.append_event(job_id, "DONE", {"native_id": model})
+            else:
+                store.append_event(job_id, "ROUTE_FALLTHROUGH", {"native_id": model, **failed})
+    plan = [SimpleNamespace(native_id=MODEL_A), SimpleNamespace(native_id=MODEL_B)]
+
+    assert supervisor._rarely_finishing() == {MODEL_A}  # B finishes most of its jobs
+    assert [e.native_id for e in supervisor._demote_silent_routes(job_id, plan)] == [MODEL_B, MODEL_A]
+    # The model a job asked for by name stays where it is.
+    assert supervisor._demote_silent_routes(job_id, plan, keep=MODEL_A) == plan
+    store.append_event(job_id, "DONE", {"native_id": MODEL_A})
+    assert supervisor._rarely_finishing() == set()
+
+
+@pytest.mark.parametrize(("working", "stopped"), [(MODEL_B, False), (MODEL_A, True)])
+def test_watchdog_judges_a_model_by_its_own_failures(store, worktree, harness, tmp_path, monkeypatch, working, stopped):
+    """Two bad reports of one model stopped the stronger model that had just taken over (Dec 2026)."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CURATOR_MAX_VERIFICATION_FAILURES", "2")
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    store.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+    failure = {"reasons": ["brief checklist items are not all accounted for"], "native_id": MODEL_A}
+    for _ in range(2):
+        store.append_event(job_id, "VERIFICATION_FAILED", failure)
+    store.append_event(job_id, "ATTEMPT_STARTED", {"native_id": working})
+
+    supervisor.watchdog_tick()
+
+    state = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"]
+    assert state == ("needs_human" if stopped else "running")
+
+
+def test_a_refused_report_names_the_points_that_are_still_open():
+    done = {"item": "1. Count the cards", "status": "done"}
+    second = {"item": "2. Show the sizes", "status": "not done"}
+    third = {"item": "3. Write the docs", "status": "pending"}
+    before = WorkerReport(checklist=[done, second, third]).open_items_text()
+    after = WorkerReport(checklist=[done, {**second, "status": "done"}, third]).open_items_text()
+
+    assert "2. Show the sizes" in before and "3. Write the docs" in before and "Count the cards" not in before
+    assert after != before, "finishing a point must not look like the same failure again"
+    assert "no checklist" in WorkerReport(checklist=[]).open_items_text()

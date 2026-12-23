@@ -483,6 +483,8 @@ class QueueEntry:
     # When this entry was queued (wall-clock epoch seconds), for age-based priority boost.
     # Uses the job's created_at so age survives requeues and restarts.
     queued_at: float = 0.0
+    # A job maintenance stopped mid-work goes before anything that was still waiting.
+    resumed: bool = False
 
 
 class JobDispatcher:
@@ -571,6 +573,7 @@ class JobDispatcher:
         group: str = "",
         groups: Sequence[str] = (),
         created_at: float = 0.0,
+        resumed: bool = False,
     ) -> QueueEntry | None:
         """Queue ``fn`` and start it now if its gates pass, else wait in line.
 
@@ -582,6 +585,9 @@ class JobDispatcher:
         seconds). When provided, it is used for age-based priority so that
         a job's age survives requeues and restarts. If not provided, the
         current wall-clock time is used.
+
+        ``resumed`` marks a job maintenance stopped mid-work: it starts before
+        every job that was still waiting, whatever their lane or age.
 
         Returns the entry, or None when the dispatcher is shut down (the job
         stays queued in the database and the next startup resumes it).
@@ -609,6 +615,7 @@ class JobDispatcher:
                 group=str(group or ""),
                 groups=tuple(ordered_groups),
                 queued_at=queued_at,
+                resumed=resumed,
             )
             # Synchronous bookkeeping: the entry counts as active before
             # submit returns, so a second submission for the same worktree or
@@ -633,6 +640,19 @@ class JobDispatcher:
     def queued_ids(self) -> list[str]:
         with self._lock:
             return [entry.job_id for entry in self._queued]
+
+    def tracks(self, job_id: str) -> bool:
+        """True while the dispatcher holds this job, queued or running.
+
+        The watchdog uses this to tell a job that waits on capacity gates
+        (tracked: the rescan starts it when a route frees) from one whose
+        queue entry was lost (nobody will ever start it).
+        """
+        job_id = str(job_id or "")
+        with self._lock:
+            if any(entry.job_id == job_id for entry in self._queued):
+                return True
+            return any(entry.job_id == job_id for entry in self._active.values())
 
     def update_groups(self, job_id: str, groups: Sequence[str]) -> None:
         """Replace the groups a waiting job may run on, and check its gates.
@@ -660,9 +680,10 @@ class JobDispatcher:
         return entry.priority - boost
 
     def _sort_queued_locked(self) -> None:
-        """Sort queued entries by (lane, effective_priority, queued_at)."""
+        """Resumed jobs first, in the order they were created, then by (lane, effective_priority, queued_at)."""
         now = time.time()
-        self._queued.sort(key=lambda e: (e.lane, self._effective_priority(e, now), e.queued_at))
+        self._queued.sort(key=lambda e: (0, 0, 0.0, e.queued_at) if e.resumed
+                          else (1, e.lane, self._effective_priority(e, now), e.queued_at))
 
     def _on_lease_released(self, group: str) -> None:
         """Called when a lease is released; triggers immediate rescan for waiting jobs."""
@@ -673,7 +694,7 @@ class JobDispatcher:
                     self._rescan_locked()
                     break
 
-    def shutdown(self, wait: bool = False, cancel_futures: bool = True) -> None:
+    def shutdown(self, wait: bool = False, cancel_futures: bool = True, timeout: float | None = None) -> None:
         with self._lock:
             self._closed = True
             if cancel_futures:
@@ -684,6 +705,7 @@ class JobDispatcher:
         self._capacity_recovery_stop.set()
         if not wait:
             return
+        deadline = time.time() + timeout if timeout is not None else None
         while True:
             with self._lock:
                 threads = [e.thread for e in self._active.values() if e.thread is not None]
@@ -691,7 +713,12 @@ class JobDispatcher:
                 return
             for thread in threads:
                 # Join outside the lock: a finishing worker needs it to exit.
-                thread.join()
+                join_timeout = None
+                if deadline is not None:
+                    join_timeout = max(0, deadline - time.time())
+                    if join_timeout <= 0:
+                        return
+                thread.join(timeout=join_timeout)
 
     def pending_count(self) -> int:
         with self._lock:
@@ -719,6 +746,9 @@ class JobDispatcher:
         """One pass over the queue. True when a slot was freed under it."""
         if self._closed:
             return False
+        # Respect maintenance drain: no new jobs start while draining
+        if self._maintenance_drain_active():
+            return False
         self._sort_queued_locked()
         full: set[str] = set()  # groups an earlier entry of this pass found full
         for entry in list(self._queued):
@@ -738,6 +768,14 @@ class JobDispatcher:
                 )
                 entry.thread = thread
                 thread.start()
+        return False
+
+    def _maintenance_drain_active(self) -> bool:
+        """Check if maintenance drain is active."""
+        if self._leases is not None and hasattr(self._leases, 'store'):
+            store = self._leases.store
+            if hasattr(store, 'maintenance_get'):
+                return store.maintenance_get("drain_active") == "1"
         return False
 
     def _rescan_loop(self) -> None:

@@ -3985,12 +3985,13 @@ CURATOR_TOKEN = os.environ.get("CURATOR_TOKEN", "").strip()
 #: the web app never becomes an open relay to the curator.
 _CURATOR_GET = re.compile(
     r"^(health|routes|route-health|provider-status|provider-overview|track-record|pricing|models/detail|jobs"
-    r"|jobs/[A-Za-z0-9_-]+|jobs/[A-Za-z0-9_-]+/events|jobs/[A-Za-z0-9_-]+/status|work|work/finished)$"
+    r"|jobs/[A-Za-z0-9_-]+|jobs/[A-Za-z0-9_-]+/events|jobs/[A-Za-z0-9_-]+/status"
+    r"|costs|costs\.csv|lessons|work|work/finished)$"
 )
 _CURATOR_MODEL_RE = re.compile(r"^[A-Za-z0-9/_.:\-@~+]{1,200}$")
 _CURATOR_POST = re.compile(
     r"^(curate|catalog/refresh|probes/run|worktrees/cleanup|jobs/[A-Za-z0-9_-]+/cancel|jobs/[A-Za-z0-9_-]+/review"
-    r"|jobs/[A-Za-z0-9_-]+/ai-review|jobs/reconcile-pushed)$"
+    r"|jobs/[A-Za-z0-9_-]+/ai-review|jobs/reconcile-pushed|lessons|lessons/[A-Za-z0-9_-]+)$"
 )
 #: A single-route probe. The id is one safe path segment (route ids are
 #: ``route_<hex>``), so a dot or a slash can never ride along as a traversal.
@@ -4051,6 +4052,11 @@ def curator_proxy_api(sub: str):
                 model = request.args.get("model", "")
                 if _CURATOR_MODEL_RE.fullmatch(model) and ".." not in model and "//" not in model:
                     params["model"] = model
+            # Forward costs/costs.csv query parameters.
+            if sub in ("costs", "costs.csv"):
+                for key in ("group", "from", "to", "model", "provider", "project"):
+                    if key in request.args:
+                        params[key] = request.args[key]
             resp = httpx.get(target, headers=headers, params=params or None, timeout=timeout)
         else:
             resp = httpx.post(target, headers=headers, json=request.get_json(silent=True) or {}, timeout=timeout)

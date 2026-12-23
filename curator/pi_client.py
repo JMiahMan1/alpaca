@@ -623,6 +623,75 @@ class PiClient:
             messages = messages[-limit:]
         return messages
 
+    def all_messages(self, session_id: str, *, cwd: str) -> list[dict[str, Any]]:
+        """The whole session, oldest first, with the user's turns and compaction summaries."""
+        path = self.find_session_file(session_id)
+        if path is None:
+            return []
+        entries = read_entries(path)
+        results = _collect_tool_results(entries)
+        rows: list[dict[str, Any]] = []
+        for entry in entries:
+            if entry.get("type") == "compaction":
+                rows.append({"role": "compaction", "summary": str(entry.get("summary") or "")})
+            if entry.get("type") != "message":
+                continue
+            message = _message_of(entry)
+            if message.get("role") == "assistant":
+                rows.append({**_assistant_message(entry, message, results), "role": "assistant"})
+            elif message.get("role") == "user":
+                content = message.get("content")
+                text = content if isinstance(content, str) else "".join(
+                    str(block.get("text") or "") for block in _content_blocks(message) if block.get("type") == "text"
+                )
+                rows.append({"role": "user", "parts": [{"type": "text", "text": text}]})
+        return rows
+
+    def session_tokens(self, session_id: str, *, cwd: str) -> int | None:
+        """Tokens in the session's live context: what the newest answer read and wrote.
+
+        None when unknown, which includes the time between a compaction and the
+        first answer after it.
+        """
+        path = self.find_session_file(session_id)
+        for entry in reversed(read_entries(path) if path is not None else []):
+            if entry.get("type") == "compaction":
+                return None
+            message = _message_of(entry) if entry.get("type") == "message" else {}
+            usage = message.get("usage") if message.get("role") == "assistant" else None
+            if isinstance(usage, dict):
+                try:
+                    total = sum(int(usage.get(key) or 0) for key in ("input", "output", "cacheRead", "cacheWrite"))
+                except (TypeError, ValueError):
+                    return None
+                if total:
+                    return total
+        return None
+
+    def compacted_copy(self, session_id: str, model: str, *, cwd: str, timeout: float = 240.0) -> str:
+        """A copy of the session, compacted by ``model``. "" when that did not work.
+
+        The original file is not touched, like :meth:`OpenCodeClient.compacted_copy`.
+        """
+        path = self.find_session_file(session_id)
+        if path is None:
+            return ""
+        copy_id = ""
+        compacted = False
+        rpc = start_pi_rpc_process([*pi_rpc_command(self.binary, model), "--fork", str(path)], cwd=cwd)
+        try:
+            copy_id = str(rpc.get_state(timeout=30.0).get("sessionId") or "")
+            if copy_id and copy_id != session_id:
+                rpc.compact(timeout=timeout)
+                compacted = True
+        except Exception:  # the full session is still there
+            compacted = False
+        finally:
+            rpc.close()
+        if copy_id and copy_id != session_id and not compacted:
+            self.delete_session(copy_id, cwd=cwd)
+        return copy_id if compacted else ""
+
     def running_background_shells(self, session_id: str, *, cwd: str) -> list[dict[str, Any]]:
         """PI runs tools in the foreground of its own process: no background jobs."""
         return []

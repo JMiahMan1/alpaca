@@ -1892,3 +1892,356 @@ def test_a_requeued_job_waits_out_its_retry_time(api, tmp_path, worktree, monkey
     else:
         assert ran_twice.wait(10)
         assert timers == []
+
+
+# --- /api/costs and /api/costs.csv ----------------------------------------------
+
+def _seed_attempts_with_costs(store: Store, job_id: str, route_id: str, base_time: float):
+    """Helper to seed attempts with varying token counts for a session."""
+
+    from curator.store import epoch_to_iso, new_id
+
+    # Attempt 1: initial tokens
+    t1 = base_time
+    store.execute(
+        """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
+           cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (new_id("att"), job_id, route_id, 1, "sess_1", epoch_to_iso(t1),
+         0, 1000, 500, 0, 0, 0)
+    )
+    # Attempt 2: growing tokens (same session)
+    t2 = base_time + 3600
+    store.execute(
+        """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
+           cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (new_id("att"), job_id, route_id, 2, "sess_1", epoch_to_iso(t2),
+         0, 3000, 1500, 0, 0, 0)
+    )
+    # Attempt 3: another session
+    t3 = base_time + 7200
+    store.execute(
+        """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
+           cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (new_id("att"), job_id, route_id, 3, "sess_2", epoch_to_iso(t3),
+         0, 500, 250, 0, 0, 0)
+    )
+
+
+def _seed_priced_route(store: Store, route_id: str, provider_id: str, native_id: str,
+                       price_in: int, price_out: int) -> None:
+    """Seed a route with pricing, including provider and model."""
+    from tests.curator_fakes import seed_route
+    seed_route(store, route_id, provider_id=provider_id, native_id=native_id,
+               free=0, price_in_microusd=price_in, price_out_microusd=price_out,
+               price_cache_read_microusd=5000, price_cache_write_microusd=10000,
+               price_observed_at="2025-01-01T00:00:00+00:00", tombstoned=0,
+               display_name=native_id.split("/")[-1], context_tokens=131072,
+               context_provenance="card", tool_support=1, vision=0, modalities_json='["text"]',
+               card_json="{}", last_seen_at="2025-01-01T00:00:00+00:00", enabled=1)
+
+
+def test_costs_endpoint_overall(client, store, api):
+    """GET /api/costs returns overall totals."""
+    _seed_priced_route(store, "route_priced", "openrouter", "openrouter/qwen3-30b-a3b", 20000, 60000)
+    job_id = "job_costs_1"
+    store.execute(
+        """INSERT INTO jobs (id, worktree, kind, state, created_at, updated_at)
+           VALUES (?,?,?,?,?,?)""",
+        (job_id, "/tmp/wt", "backend_agentic", "done", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
+    )
+    base_time = 1735689600.0  # 2025-01-01
+    _seed_attempts_with_costs(store, job_id, "route_priced", base_time)
+
+    resp = client.get("/api/costs")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "overall" in data
+    assert "rows" in data
+    assert "series" in data
+    assert "coverage" in data
+
+    overall = data["overall"]
+    assert overall["paid_usd"] == 0.0
+    assert overall["would_have_cost_usd"] > 0
+    assert overall["saved_usd"] == overall["would_have_cost_usd"]
+    assert overall["attempts"] == 3
+    assert overall["jobs"] == 1
+
+
+def test_costs_endpoint_group_by_model(client, store, api):
+    """GET /api/costs?group=model returns per-model breakdown."""
+    _seed_priced_route(store, "route_a", "openrouter", "openrouter/model-a", 20000, 60000)
+    _seed_priced_route(store, "route_b", "openrouter", "openrouter/model-b", 30000, 90000)
+    job_id = "job_costs_2"
+    store.execute(
+        """INSERT INTO jobs (id, worktree, kind, state, created_at, updated_at)
+           VALUES (?,?,?,?,?,?)""",
+        (job_id, "/tmp/wt", "backend_agentic", "done", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
+    )
+    base_time = 1735689600.0
+    _seed_attempts_with_costs(store, job_id, "route_a", base_time)
+    from curator.store import epoch_to_iso, new_id
+    store.execute(
+        """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
+           cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (new_id("att"), job_id, "route_b", 4, "sess_3", epoch_to_iso(base_time + 10800),
+         0, 1000, 500, 0, 0, 0)
+    )
+
+    resp = client.get("/api/costs", params={"group": "model"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data["rows"]) == 2
+    assert data["rows"][0]["group"] in ("openrouter/model-a", "openrouter/model-b")
+    assert data["rows"][1]["group"] in ("openrouter/model-a", "openrouter/model-b")
+
+
+def test_costs_endpoint_group_by_day(client, store, api):
+    """GET /api/costs?group=day returns daily breakdown sorted by date."""
+    _seed_priced_route(store, "route_day", "openrouter", "openrouter/model-day", 20000, 60000)
+    job_id = "job_costs_day"
+    store.execute(
+        """INSERT INTO jobs (id, worktree, kind, state, created_at, updated_at)
+           VALUES (?,?,?,?,?,?)""",
+        (job_id, "/tmp/wt", "backend_agentic", "done", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
+    )
+    from curator.store import new_id
+    store.execute(
+        """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
+           cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (new_id("att"), job_id, "route_day", 1, "sess_1", "2025-01-01T10:00:00+00:00",
+         0, 1000, 500, 0, 0, 0)
+    )
+    store.execute(
+        """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
+           cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (new_id("att"), job_id, "route_day", 2, "sess_1", "2025-01-02T10:00:00+00:00",
+         0, 2000, 1000, 0, 0, 0)
+    )
+
+    resp = client.get("/api/costs", params={"group": "day"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data["rows"]) == 2
+    assert data["rows"][0]["group"] == "2025-01-01"
+    assert data["rows"][1]["group"] == "2025-01-02"
+
+
+def test_costs_endpoint_group_by_week(client, store, api):
+    """GET /api/costs?group=week returns weekly breakdown (weeks start Monday)."""
+    _seed_priced_route(store, "route_week", "openrouter", "openrouter/model-week", 20000, 60000)
+    job_id = "job_costs_week"
+    store.execute(
+        """INSERT INTO jobs (id, worktree, kind, state, created_at, updated_at)
+           VALUES (?,?,?,?,?,?)""",
+        (job_id, "/tmp/wt", "backend_agentic", "done", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
+    )
+    from curator.store import new_id
+    store.execute(
+        """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
+           cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (new_id("att"), job_id, "route_week", 1, "sess_1", "2025-01-01T10:00:00+00:00",
+         0, 1000, 500, 0, 0, 0)
+    )
+    store.execute(
+        """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
+           cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (new_id("att"), job_id, "route_week", 2, "sess_1", "2025-01-06T10:00:00+00:00",
+         0, 2000, 1000, 0, 0, 0)
+    )
+
+    resp = client.get("/api/costs", params={"group": "week"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data["rows"]) == 2
+    assert data["rows"][0]["group"] == "2024-12-30"
+    assert data["rows"][1]["group"] == "2025-01-06"
+
+
+def test_costs_endpoint_filters(client, store, api, tmp_path):
+    """GET /api/costs with model, provider, project, from, to filters."""
+    _seed_priced_route(store, "route_f1", "openrouter", "openrouter/model-f1", 20000, 60000)
+    _seed_priced_route(store, "route_f2", "nvidia", "nvidia/model-f2", 20000, 60000)
+    from curator.store import new_id
+    from tests.curator_fakes import init_worktree
+
+    wt1 = init_worktree(tmp_path / "repo1")
+    wt2 = init_worktree(tmp_path / "repo2")
+
+    job1 = "job_f1"
+    store.execute(
+        """INSERT INTO jobs (id, worktree, kind, state, created_at, updated_at)
+           VALUES (?,?,?,?,?,?)""",
+        (job1, wt1, "backend_agentic", "done", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
+    )
+    store.execute(
+        """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
+           cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (new_id("att"), job1, "route_f1", 1, "sess_1", "2025-01-01T10:00:00+00:00",
+         0, 1000, 500, 0, 0, 0)
+    )
+
+    job2 = "job_f2"
+    store.execute(
+        """INSERT INTO jobs (id, worktree, kind, state, created_at, updated_at)
+           VALUES (?,?,?,?,?,?)""",
+        (job2, wt2, "backend_agentic", "done", "2025-01-02T00:00:00+00:00", "2025-01-02T00:00:00+00:00")
+    )
+    store.execute(
+        """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
+           cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (new_id("att"), job2, "route_f2", 1, "sess_2", "2025-01-02T10:00:00+00:00",
+         0, 2000, 1000, 0, 0, 0)
+    )
+
+    resp = client.get("/api/costs", params={"model": "openrouter/model-f1"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["overall"]["attempts"] == 1
+
+    resp = client.get("/api/costs", params={"provider": "nvidia"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["overall"]["attempts"] == 1
+
+    resp = client.get("/api/costs", params={"project": "repo1"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["overall"]["attempts"] == 1
+
+    resp = client.get("/api/costs", params={"from": "2025-01-02", "to": "2025-01-02"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["overall"]["attempts"] == 1
+
+
+def test_costs_endpoint_invalid_group(client, store, api):
+    """GET /api/costs with invalid group returns 422."""
+    resp = client.get("/api/costs", params={"group": "invalid"})
+    assert resp.status_code == 422
+    assert "group must be one of" in resp.json()["detail"]
+
+
+def test_costs_csv_endpoint(client, store, api):
+    """GET /api/costs.csv returns CSV with escaped formula cells."""
+    _seed_priced_route(store, "route_csv", "openrouter", "openrouter/model-csv", 20000, 60000)
+    job_id = "job_csv"
+    store.execute(
+        """INSERT INTO jobs (id, worktree, kind, state, created_at, updated_at)
+           VALUES (?,?,?,?,?,?)""",
+        (job_id, "/tmp/wt", "backend_agentic", "done", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
+    )
+    from curator.store import new_id
+    store.execute(
+        """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
+           cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (new_id("att"), job_id, "route_csv", 1, "sess_1", "2025-01-01T10:00:00+00:00",
+         0, 1000, 500, 0, 0, 0)
+    )
+
+    resp = client.get("/api/costs.csv")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "text/csv; charset=utf-8"
+    assert "attachment; filename=costs.csv" in resp.headers["content-disposition"]
+    content = resp.text
+    assert "overall" in content
+    assert "paid_usd" in content
+    assert "would_have_cost_usd" in content
+
+
+def test_cost_microusd_is_zero_for_free_routes(client, store, api):
+    """cost_microusd should be 0 for free routes (actual spend is $0)."""
+    from curator.store import epoch_to_iso, new_id
+    from tests.curator_fakes import seed_route
+
+    seed_route(store, "route_free", provider_id="openrouter", native_id="openrouter/free-model",
+               free=1, price_in_microusd=None, price_out_microusd=None,
+               context_tokens=131072, enabled=1, tombstoned=0)
+    seed_probe_ok(store, "route_free")
+
+    job_id = "job_cost_microusd"
+    store.execute(
+        """INSERT INTO jobs (id, worktree, kind, state, created_at, updated_at)
+           VALUES (?,?,?,?,?,?)""",
+        (job_id, "/tmp/wt", "backend_agentic", "done", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
+    )
+    base_time = 1735689600.0
+    store.execute(
+        """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
+           cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (new_id("att"), job_id, "route_free", 1, "sess_1", epoch_to_iso(base_time),
+         0, 1000, 500, 0, 0, 0)
+    )
+
+    resp = client.get("/api/costs")
+    assert resp.status_code == 200
+    data = resp.json()
+    # Free routes: actual paid cost should be 0
+    assert data["overall"]["paid_usd"] == 0.0
+    # Would-have cost may be 0/None if no commercial pricing is available for the model
+    # (free routes without observed paid equivalents are "unpriced")
+    # This test documents the current behavior
+    assert data["overall"]["would_have_cost_usd"] >= 0
+
+
+def test_cost_microusd_paid_route_schema_support(client, store, api):
+    """Schema supports recording actual cost_microusd for paid routes."""
+    from curator.store import epoch_to_iso, new_id
+    from tests.curator_fakes import seed_route
+
+    seed_route(store, "route_paid", provider_id="openrouter", native_id="openrouter/paid-model",
+               free=0, price_in_microusd=20000, price_out_microusd=60000,
+               price_cache_read_microusd=5000, price_cache_write_microusd=10000,
+               context_tokens=131072, enabled=1, tombstoned=0)
+    seed_probe_ok(store, "route_paid")
+
+    job_id = "job_paid_cost"
+    store.execute(
+        """INSERT INTO jobs (id, worktree, kind, state, created_at, updated_at)
+           VALUES (?,?,?,?,?,?)""",
+        (job_id, "/tmp/wt", "backend_agentic", "done", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
+    )
+    base_time = 1735689600.0
+    store.execute(
+        """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
+           cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (new_id("att"), job_id, "route_paid", 1, "sess_1", epoch_to_iso(base_time),
+         50, 1000, 500, 0, 0, 0)
+    )
+
+    resp = client.get("/api/costs")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["overall"]["paid_usd"] == 0.00005
+    assert data["overall"]["would_have_cost_usd"] > 0
+    assert data["overall"]["saved_usd"] == data["overall"]["would_have_cost_usd"] - data["overall"]["paid_usd"]
+
+
+def test_the_sweep_shrinks_old_choices_and_health_tells_the_size(api, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    monkeypatch.setattr(api, "refresh_catalog", lambda **kw: RefreshReport(0, 0, 0, 0))
+    api.store.execute(
+        "INSERT INTO selections (id, request_metadata_json, policy_version, scoring_version, ranked_json, excluded_json, created_at)"
+        " VALUES ('old', '{}', 'p', 's', '[{\"route_id\": \"r\", \"native_id\": \"m\"}]', '[]', ?)",
+        (utc_now_iso(),),
+    )
+    app = create_app(api)
+    app.state.sweep_once()
+    row = api.store.fetchone("SELECT ranked_json, shrunk_at FROM selections WHERE id='old'")
+    assert json.loads(row["ranked_json"])["v"] == 2 and row["shrunk_at"]
+    with TestClient(app) as client:
+        assert client.get("/health").json()["database"]["size_bytes"] > 0
+        assert client.get("/api/database").json()["largest_tables"]
