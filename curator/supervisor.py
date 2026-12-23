@@ -1226,6 +1226,9 @@ class Supervisor:
         # does nothing.
         self.router = router or Router(clock=clock, leases=leases, interrupt=self.interrupt_last_session, store=store)
         self.leases = leases
+        # Hook wired by the server: True while the dispatcher still holds a
+        # queued job. The watchdog only kicks jobs nobody holds any more.
+        self.dispatcher_tracks: Callable[[str], bool] | None = None
         self.clock = clock
         self.sleep = sleep
         self.config = config or SupervisorConfig()
@@ -1581,10 +1584,32 @@ class Supervisor:
                     f"repeated identical verification failures ({repeated_identical_verification}, limit {max_verification_failures()})"
                 )
         elif state == "queued":
-            if requeue_count >= cfg["max_requeue_loops"]:
+            # Waiting for a free route is not being stuck, however long it
+            # takes and whether or not an earlier run tried a route. Only a
+            # loop of runs that each tried and gave up is stopped.
+            last_requeue = self.store.fetchone(
+                "SELECT type, payload_json FROM job_events WHERE job_id=?"
+                " AND type IN ('CAPACITY_REQUEUE', 'LOCAL_LAST_REQUEUE') ORDER BY sequence DESC LIMIT 1",
+                (job_id,),
+            )
+            only_waiting = False
+            if last_requeue is not None:
+                try:
+                    payload = json.loads(last_requeue["payload_json"] or "{}")
+                except ValueError:
+                    payload = {}
+                only_waiting = last_requeue["type"] == "LOCAL_LAST_REQUEUE" or int(payload.get("attempts", 1)) == 0
+            if not only_waiting and requeue_count >= cfg["max_requeue_loops"]:
                 reasons.append(f"requeued {requeue_count} times (limit {cfg['max_requeue_loops']})")
-            if age_s >= cfg["stuck_queued_s"] and requeue_count > 0:
-                reasons.append(f"queued without progress for {int(age_s)}s after {requeue_count} requeues (limit {cfg['stuck_queued_s']}s)")
+            if not reasons and self._check_stuck_queued(job_id, now, cfg):
+                # Never a needs_human escalation: the job goes back in front
+                # of the dispatcher instead (the server resubmits this action).
+                return {
+                    "job_id": job_id,
+                    "action": "requeue_kicked",
+                    "state": state,
+                    "reason": "queued, but no longer in the dispatcher's queue",
+                }
 
         if not reasons:
             return None
@@ -2455,6 +2480,51 @@ class Supervisor:
             (job_id, restart_sequence(self.store, job_id)),
         )
         return int(row["n"]) if row else 0
+
+    def _check_stuck_queued(self, job_id: str, now: float, cfg: dict[str, int]) -> bool:
+        """True when a queued job is no longer held by the dispatcher.
+
+        A job the dispatcher holds waits in its queue and starts when a fitting
+        route frees. One it lost, new or after an earlier run, would sit there
+        for ever, so it goes back in front. Never a needs_human escalation.
+        """
+        job = self.store.fetchone(
+            "SELECT created_at, updated_at FROM jobs WHERE id=? AND state='queued'", (job_id,)
+        )
+        if job is None:
+            return False
+        queued_since = iso_to_epoch(job.get("updated_at")) or iso_to_epoch(job.get("created_at"))
+        if not queued_since or now - queued_since < cfg["stuck_queued_s"]:
+            return False
+        # The dispatcher is the source of truth for waiting jobs: when it
+        # tracks the job (the server wires the hook) its gates hold the job
+        # and the rescan starts it when a route frees. Only an explicit
+        # "not tracked" is a kick; no hook or a failing check never kicks on
+        # a guess.
+        tracked = getattr(self, "dispatcher_tracks", None)
+        if tracked is None:
+            return False
+        try:
+            if bool(tracked(job_id)):
+                return False
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "dispatcher tracking check failed for job %s", job_id
+            )
+            return False
+        self.emit(
+            job_id,
+            "JOB_REQUEUE_KICKED",
+            {
+                "job_id": job_id,
+                "reason": "queued, but no longer in the dispatcher's queue",
+                "queued_since": job.get("updated_at") or job.get("created_at"),
+                "stuck_queued_s": cfg["stuck_queued_s"],
+            },
+            # Once per stranding episode.
+            dedupe=f"requeue_kicked:{job_id}:{int(queued_since)}",
+        )
+        return True
 
     def _persist_route_outcome(
         self,

@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from . import self_recovery
 from .catalog import Catalog, RefreshReport
 from .events import event_line
 from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
@@ -2300,6 +2301,9 @@ class CuratorAPI:
             "attempts": job.get("attempts"),
             "commits": job.get("commits"),
             "last_commit": job.get("last_commit"),
+            "recovery_try": job.get("recovery_try", 0),
+            "continues_at": job.get("continues_at"),
+            "asks_person": job.get("asks_person", False),
             "report_exists": exists,
             "report_summary": self._report_summary(data),
             "is_local_model": is_local_model(job.get("model"), job.get("model_provider_id")),
@@ -2626,6 +2630,33 @@ class CuratorAPI:
                     "session_id": session_id,
                 }
             )
+
+        # Recovery view: while automatic tries are left, a stopped job must
+        # not look like it asks a person. The fields come from the same rule
+        # the self-recovery loop decides with, never a second copy.
+        recovered = self.store.fetchall(
+            f"SELECT job_id, COUNT(*) AS n FROM job_events WHERE job_id IN ({marks})"
+            " AND type='JOB_RECOVERED' GROUP BY job_id",
+            job_ids,
+        )
+        try_counts = {str(r["job_id"]): int(r["n"]) for r in recovered}
+        now = self.clock()
+        for row in rows:
+            job_id = str(row["id"])
+            row["recovery_try"] = try_counts.get(job_id, 0)
+            row["continues_at"] = None
+            row["asks_person"] = False
+            if row.get("state") in self_recovery.STOPPED_STATES:
+                status = self_recovery.stop_status(
+                    self.store, row, now, alive=self.supervisor._cancel_observer_alive
+                )
+                row["recovery_try"] = status["recovery_try"]
+                row["continues_at"] = (
+                    datetime.fromtimestamp(status["continues_at"], tz=UTC).isoformat()
+                    if status["continues_at"]
+                    else None
+                )
+                row["asks_person"] = status["asks_person"]
         return rows
 
     def record_review(self, job_id: str, decision: str, note: str) -> dict[str, Any]:
