@@ -1399,21 +1399,36 @@ class Supervisor:
         actions.extend(drain_actions)
         return actions
 
-    def _check_maintenance_drain(self) -> list[dict[str, Any]]:
-        """Handle maintenance drain: stop running jobs gracefully when deadline passes."""
-        from .maintenance import process_drain_deadline
+    def _check_maintenance_drain(self, deadline: float | None = None) -> list[dict[str, Any]]:
+        """Handle maintenance drain: stop running jobs gracefully when deadline passes.
 
-        # Use the shared maintenance module's process_drain_deadline
-        # This handles the full drain deadline lifecycle:
-        # 1. Signal running jobs to cancel
-        # 2. Wait for worker processes to end
-        # 3. Force-stop any remaining jobs with WIP commits
-        # 4. Mark jobs as queued with interrupted mark (not cancelled!)
-        # 5. Clear drain state (SIGTERM is always "resume")
-        result = process_drain_deadline(self.store, self, timeout_s=60)
+        Uses the new Supervisor.stop_for_maintenance for each running job,
+        which marks the attempt, waits for the process group, commits WIP,
+        and sets state to 'queued' with MAINTENANCE_INTERRUPTED.
+        """
+        actions: list[dict[str, Any]] = []
+        now = self.clock()
 
-        # The shared module returns stopped jobs; adapt to supervisor actions
-        actions: list[dict[str, Any]] = result.get("stopped", [])
+        # Get all running jobs that need to be stopped
+        rows = self.store.fetchall(
+            "SELECT id FROM jobs WHERE state IN ('running', 'cancelling', 'paused_checking', 'starting')"
+        )
+
+        for row in rows:
+            job_id = str(row["id"])
+            job = self.job(job_id)
+            if job is None:
+                continue
+
+            # Only stop jobs that are still running at this point
+            if str(job["state"]) not in ("running", "cancelling", "paused_checking", "starting"):
+                continue
+
+            # Use the new stop_for_maintenance method
+            result = self.stop_for_maintenance(job_id, deadline if deadline else now + 60)
+            if result.get("interrupted"):
+                actions.append({"job_id": job_id, "action": "stopped_for_maintenance"})
+
         return actions
 
     def _watchdog_check_job(self, job: dict[str, Any], now: float, cfg: dict[str, int]) -> dict[str, Any] | None:
