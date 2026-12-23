@@ -3008,6 +3008,7 @@ class CuratorAPI:
         commit_sha: str | None = None,
         repo_dir: str | None = None,
         timeout: float = DEFAULT_REVIEWER_TIMEOUT_S,
+        checks: list[dict[str, Any]] | None = None,
     ) -> str:
         """Run the selected reviewer route and return raw text output.
 
@@ -3039,6 +3040,7 @@ class CuratorAPI:
                 report_path,
                 commit_sha=commit_sha,
                 repo_dir=repo_dir,
+                checks=checks,
             )
         )
         with self._local_probe_guard(reviewer_route):
@@ -3348,6 +3350,12 @@ class CuratorAPI:
             self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "no_attempt"})
             return {"status": "skipped_no_attempt", "reviewer_model": None}
 
+        # Parse check results from the job row for the reviewer.
+        check_results_json = job.get("check_results_json")
+        checks: list[dict[str, Any]] = []
+        if check_results_json:
+            checks = json.loads(check_results_json) if isinstance(check_results_json, str) else list(check_results_json)
+
         # Resolve the base SHA. An old job may lack base_sha: allow the review
         # when the worktree has a commit or a COMMIT event, and fall back to
         # "HEAD~1" for the diff when base_sha is empty.
@@ -3437,6 +3445,7 @@ class CuratorAPI:
                 report_path,
                 commit_sha=commit_sha,
                 repo_dir=effective_repo_dir,
+                checks=checks,
             )
             if not ctx["diff"] and not has_worktree_commit:
                 return {"status": "no_diff_available", "reviewer_model": None}
@@ -3455,6 +3464,7 @@ class CuratorAPI:
                         commit_sha=commit_sha,
                         repo_dir=effective_repo_dir,
                         timeout=DEFAULT_REVIEWER_TIMEOUT_S,
+                        checks=checks,
                     )
                 except OSError as exc:
                     # OSError at launch (e.g., errno 7 "Argument list too long") is a Curator

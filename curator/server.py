@@ -2214,7 +2214,11 @@ def create_app(
         used = curator.store.fetchone(
             "SELECT COUNT(DISTINCT session_id) AS n FROM attempts WHERE job_id=?", (job_id,)
         )
-        return {**row, "sessions_used": int(used["n"]) if used else 0}
+        checks = []
+        check_results = row.get("check_results_json")
+        if check_results:
+            checks = json.loads(check_results) if isinstance(check_results, str) else list(check_results)
+        return {**row, "sessions_used": int(used["n"]) if used else 0, "checks": checks}
 
     @app.get("/api/jobs/{job_id}/status", dependencies=auth)
     def job_status(job_id: str, log_lines: int = LOG_TAIL_DEFAULT) -> dict[str, Any]:

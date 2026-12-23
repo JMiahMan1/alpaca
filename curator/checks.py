@@ -482,5 +482,6 @@ def detect_test_failure_in_report(report: Any) -> list[str]:
 
 # Import at module level for type checking
 from typing import TYPE_CHECKING
+
 if TYPE_CHECKING:
-    from curator.supervisor import WorkerReport
+    pass

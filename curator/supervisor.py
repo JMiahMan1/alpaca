@@ -27,6 +27,12 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .checks import (
+    detect_test_failure_in_report,
+    match_checks,
+    read_checks_file,
+    run_checks_concurrently,
+)
 from .harness import (
     CommandResult,
     HarnessClient,
@@ -69,14 +75,6 @@ from .store import (
     record_route_failure,
     record_route_success,
     utc_now_iso,
-)
-from .checks import (
-    CheckResult,
-    ChecksFile,
-    detect_test_failure_in_report,
-    match_checks,
-    read_checks_file,
-    run_checks_concurrently,
 )
 
 log = logging.getLogger(__name__)

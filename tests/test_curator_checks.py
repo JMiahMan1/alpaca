@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import tempfile
 import time
@@ -12,9 +11,8 @@ from pathlib import Path
 import pytest
 
 from curator.checks import (
-    CheckResult,
-    CheckSpec,
     ChecksFile,
+    CheckSpec,
     detect_test_failure_in_report,
     fnmatch_to_regex,
     match_checks,
@@ -23,7 +21,7 @@ from curator.checks import (
     run_checks_concurrently,
 )
 from curator.supervisor import WorkerReport
-from tests.curator_fakes import Clock, FakeHarness, init_worktree, write_worker_report
+from tests.curator_fakes import Clock, FakeHarness, init_worktree
 
 
 def test_fnmatch_to_regex():
@@ -297,9 +295,9 @@ def test_detect_test_failure_in_report_ended_because_not_complete():
 
 
 def test_verify_completion_runs_checks(tmp_path, monkeypatch):
-    from curator.supervisor import Supervisor, SupervisorConfig
     from curator.store import Store
-    from tests.curator_fakes import FakeHarness, local_route_row, scripted_launcher
+    from curator.supervisor import Supervisor, SupervisorConfig
+    from tests.curator_fakes import local_route_row
 
     monkeypatch.chdir(tmp_path)
     worktree = init_worktree(tmp_path / "wt")
@@ -376,9 +374,9 @@ def test_verify_completion_runs_checks(tmp_path, monkeypatch):
 
 
 def test_verify_completion_check_fails_verification(tmp_path, monkeypatch):
-    from curator.supervisor import Supervisor, SupervisorConfig
     from curator.store import Store
-    from tests.curator_fakes import FakeHarness, local_route_row, scripted_launcher
+    from curator.supervisor import Supervisor, SupervisorConfig
+    from tests.curator_fakes import local_route_row
 
     monkeypatch.chdir(tmp_path)
     worktree = init_worktree(tmp_path / "wt")
@@ -457,9 +455,9 @@ def test_verify_completion_check_fails_verification(tmp_path, monkeypatch):
 
 
 def test_verify_completion_check_unavailable(tmp_path, monkeypatch):
-    from curator.supervisor import Supervisor, SupervisorConfig
     from curator.store import Store
-    from tests.curator_fakes import FakeHarness, local_route_row
+    from curator.supervisor import Supervisor, SupervisorConfig
+    from tests.curator_fakes import local_route_row
 
     monkeypatch.chdir(tmp_path)
     worktree = init_worktree(tmp_path / "wt")
@@ -539,9 +537,9 @@ def test_verify_completion_check_unavailable(tmp_path, monkeypatch):
 
 
 def test_check_results_stored_in_job(tmp_path, monkeypatch):
-    from curator.supervisor import Supervisor, SupervisorConfig
     from curator.store import Store
-    from tests.curator_fakes import FakeHarness, local_route_row
+    from curator.supervisor import Supervisor, SupervisorConfig
+    from tests.curator_fakes import local_route_row
 
     monkeypatch.chdir(tmp_path)
     worktree = init_worktree(tmp_path / "wt")
@@ -624,9 +622,8 @@ def test_watchdog_holds_off_while_a_project_check_runs(tmp_path, monkeypatch):
     import threading
     from typing import Any
 
-    from curator.supervisor import Supervisor, SupervisorConfig, WorkerReport
     from curator.store import Store
-    from tests.curator_fakes import FakeHarness
+    from curator.supervisor import Supervisor, SupervisorConfig, WorkerReport
 
     monkeypatch.chdir(tmp_path)
     # Limits far shorter than the check: without the hold-off the watchdog
@@ -732,10 +729,9 @@ def test_watchdog_holds_off_while_a_project_check_runs(tmp_path, monkeypatch):
 
 
 def test_detect_test_failure_in_report_lines_reach_reasons_and_prompt(tmp_path, monkeypatch):
-    from curator.supervisor import Supervisor, SupervisorConfig, WorkerReport
     from curator.reviewer import build_review_prompt, collect_review_context
     from curator.store import Store
-    from tests.curator_fakes import FakeHarness
+    from curator.supervisor import Supervisor, SupervisorConfig, WorkerReport
 
     monkeypatch.chdir(tmp_path)
     worktree = init_worktree(tmp_path / "wt")
@@ -803,8 +799,7 @@ def test_detect_test_failure_in_report_lines_reach_reasons_and_prompt(tmp_path, 
 def test_review_lock_acquire_release():
     from curator.store import Store
     from curator.supervisor import Supervisor, SupervisorConfig
-    from tests.curator_fakes import FakeHarness, Clock, init_worktree
-    import tempfile
+    from tests.curator_fakes import Clock, init_worktree
 
     with tempfile.TemporaryDirectory() as tmpdir:
         store = Store(Path(tmpdir) / "curator.db")
@@ -847,11 +842,11 @@ def test_review_lock_acquire_release():
 
 
 def test_review_lock_expired():
+    import time
+
     from curator.store import Store
     from curator.supervisor import Supervisor, SupervisorConfig
-    from tests.curator_fakes import FakeHarness, Clock, init_worktree
-    import tempfile
-    import time
+    from tests.curator_fakes import Clock, init_worktree
 
     with tempfile.TemporaryDirectory() as tmpdir:
         store = Store(Path(tmpdir) / "curator.db")
