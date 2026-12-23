@@ -3442,10 +3442,12 @@ class Supervisor:
                     source = f"{rep_prov}/{rep_native}"
                 else:
                     source = rep_native or rep_prov or None
+            # cost_microusd: actual cost paid (0 for free routes, computed cost for paid routes)
+            cost_microusd = estimated_cost if representative else 0
             self.store.execute(
                 "UPDATE attempts SET tokens_in=?, tokens_out=?, tokens_reasoning=?, tokens_cache_read=?,"
-                " tokens_cache_write=?, estimated_cost_microusd=?, estimated_cost_source=?, estimated_rate_kind=?"
-                " WHERE id=?",
+                " tokens_cache_write=?, estimated_cost_microusd=?, estimated_cost_source=?, estimated_rate_kind=?,"
+                " cost_microusd=? WHERE id=?",
                 (
                     int(tokens.get("input") or 0),
                     int(tokens.get("output") or 0),
@@ -3455,6 +3457,7 @@ class Supervisor:
                     estimated_cost,
                     source,
                     rate_info.get("rate_kind"),
+                    cost_microusd,
                     state.attempt_id,
                 ),
             )

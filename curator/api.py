@@ -1503,6 +1503,124 @@ class CuratorAPI:
             "coverage": coverage,
         }
 
+    def costs_csv(
+        self,
+        *,
+        group: str | None = None,
+        from_date: str | None = None,
+        to_date: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
+        project: str | None = None,
+    ) -> str:
+        """Export cost data as CSV.
+
+        Same query params as :meth:`costs`.  Text that starts with ``=`` ``+`` ``-`` or
+        ``@`` is escaped by prepending ``'`` so Excel does not interpret it as a formula.
+        """
+        result = self.costs(
+            group=group,
+            from_date=from_date,
+            to_date=to_date,
+            model=model,
+            provider=provider,
+            project=project,
+        )
+        overall = result["overall"]
+        rows = result["rows"]
+        series = result.get("series", [])
+
+        # Helper: escape a value if it starts with =, +, -, or @
+        def escape_csv(v: Any) -> str:
+            s = str(v) if v is not None else ""
+            if s and s[0] in ("=", "+", "-", "@"):
+                return "'" + s
+            return s
+
+        # Build CSV header
+        header = [
+            "group",
+            "paid_usd",
+            "would_have_cost_usd",
+            "saved_usd",
+            "tokens_input",
+            "tokens_output",
+            "tokens_reasoning",
+            "tokens_cache_read",
+            "tokens_cache_write",
+            "tokens_total",
+            "attempts",
+            "jobs",
+        ]
+        # Add per-model columns from series header
+        # series has entries like {"date": "...", "model_name": N, "Other": N}
+        # We need to include model names as columns
+        model_cols: list[str] = []
+        for entry in series:
+            for key in entry:
+                if key not in ("date", "Other"):
+                    if key not in model_cols:
+                        model_cols.append(key)
+        if model_cols:
+            header.extend([f"model_{m}" for m in model_cols])
+
+        lines: list[str] = []
+        lines.append(",".join(escape_csv(h) for h in header))
+
+        # Overall row
+        overall_tokens = overall.get("tokens", {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0})
+        row: list[str] = [
+            escape_csv("overall"),
+            escape_csv(overall.get("paid_usd")),
+            escape_csv(overall.get("would_have_cost_usd")),
+            escape_csv(overall.get("saved_usd")),
+            escape_csv(overall_tokens.get("input", 0)),
+            escape_csv(overall_tokens.get("output", 0)),
+            escape_csv(overall_tokens.get("reasoning", 0)),
+            escape_csv(overall_tokens.get("cache_read", 0)),
+            escape_csv(overall_tokens.get("cache_write", 0)),
+            escape_csv(overall_tokens.get("total", 0)),
+            escape_csv(overall.get("attempts", 0)),
+            escape_csv(overall.get("jobs", 0)),
+        ]
+        # Add model costs from series if available
+        # Find the latest series entry or aggregate all model cols
+        model_totals: dict[str, int] = {}
+        for entry in series:
+            for key, value in entry.items():
+                if key not in ("date", "Other") and isinstance(value, (int, float)):
+                    model_totals[key] = model_totals.get(key, 0) + value
+        for mc in model_cols:
+            row.append(escape_csv(model_totals.get(mc, 0)))
+        lines.append(",".join(row))
+
+        # Rows per group
+        for r in rows:
+            tokens = r.get("tokens", {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0})
+            row: list[str] = [
+                escape_csv(r.get("group")),
+                escape_csv(r.get("paid_usd")),
+                escape_csv(r.get("would_have_cost_usd")),
+                # saved_usd = would_have - paid
+                escape_csv(
+                    (r.get("would_have_cost_usd") or 0) - (r.get("paid_usd") or 0)
+                ),
+                escape_csv(tokens.get("input", 0)),
+                escape_csv(tokens.get("output", 0)),
+                escape_csv(tokens.get("reasoning", 0)),
+                escape_csv(tokens.get("cache_read", 0)),
+                escape_csv(tokens.get("cache_write", 0)),
+                escape_csv(tokens.get("total", 0)),
+                escape_csv(r.get("attempts", 0)),
+                escape_csv(r.get("jobs", 0)),
+            ]
+            # Add model costs
+            for mc in model_cols:
+                row.append(escape_csv(model_totals.get(mc, 0)))
+            lines.append(",".join(row))
+
+        return "\n".join(lines)
+
     def _empty_overall(self) -> dict[str, Any]:
         return {
             "paid_usd": 0.0,

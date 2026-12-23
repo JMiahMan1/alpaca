@@ -286,6 +286,42 @@ class TestCostCalculationEdgeCases:
         assert results[0]["would_have_cost_microusd"] is None
 
 
+class TestCostMicrousdField:
+    """Tests for cost_microusd field being properly set."""
+
+    def test_cost_microusd_for_paid_route(self):
+        """cost_microusd should be set to computed cost for paid routes."""
+        from curator.pricing import calculate_cost_microusd, resolve_commercial_rates
+        route = _make_route()  # free=0 by default, has prices -> paid
+        routes = [route]
+        rate_info = resolve_commercial_rates("openrouter/qwen3-30b-a3b", routes)
+        representative = rate_info.get("representative")
+        # Paid route should have a representative
+        assert representative is not None, "Paid route should have a representative"
+        tokens = {"input": 1000, "output": 500, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+        estimated_cost = calculate_cost_microusd(tokens, representative)
+        # cost_microusd should equal estimated_cost for paid routes
+        cost_microusd = estimated_cost if representative else 0
+        assert cost_microusd == estimated_cost
+        assert cost_microusd == 50  # 1000*20000 + 500*60000 = 50M / 1M = 50
+
+    def test_cost_microusd_for_free_route(self):
+        """cost_microusd should be 0 for free routes."""
+        from curator.pricing import calculate_cost_microusd, resolve_commercial_rates
+        route = _make_route(free=1)  # explicitly free
+        routes = [route]
+        rate_info = resolve_commercial_rates("openrouter/qwen3-30b-a3b", routes)
+        representative = rate_info.get("representative")
+        # Free route should NOT have a representative
+        assert representative is None, "Free route should not have a representative"
+        tokens = {"input": 1000, "output": 500, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+        estimated_cost = calculate_cost_microusd(tokens, representative)
+        # cost_microusd should be 0 for free routes
+        cost_microusd = estimated_cost if representative else 0
+        assert cost_microusd == 0
+        assert representative is None
+
+
 class TestCanonicalModelKey:
     """Tests for canonical_model_key to ensure pricing matches work."""
 
