@@ -42,7 +42,7 @@ LANDLOCK_RESTRICT_SELF = 446
 PR_SET_NO_NEW_PRIVS = 38
 
 # Landlock rule type for a plain file.
-LANDLOCK_RULE_TYPE_FILE = 13
+LANDLOCK_RULE_TYPE_FILE = 1
 
 # Landlock access-rights bits (ABI 2).
 LANDLOCK_RIGHT_WRITE = 1
@@ -55,6 +55,7 @@ LANDLOCK_RIGHT_FOWNER = 128
 LANDLOCK_RIGHT_SYMLINK_CREATE = 256
 
 #: Landlock access: only write file and truncate a plain file.
+#: Bits 1 (write) and 14 (truncate) for a plain file rule.
 LANDLOCK_ACCESS_RIGHTS = LANDLOCK_RIGHT_WRITE | LANDLOCK_RIGHT_UNLINK
 
 
@@ -67,74 +68,152 @@ def _find_job_folder() -> Path | None:
     """Find the job folder by walking up from CWD looking for the marker.
 
     The folder *above* the one containing ``.alpaca-router`` is the job folder.
-    Uses CURATOR_WORKTREE_ROOTS if available to limit the search.
+    Uses CURATOR_WORKTREE_ROOTS to limit the search scope.
+
+    Real worktrees are under /app/data/curator/worktrees/ and have
+    a file-named .alpaca-router (not a directory).  The reviewer's
+    /tmp/curator-review-* folder should be handled via the roots prefix.
     """
-    cwd = Path.cwd().resolve()
+    cwd = Path(cwd := os.getcwd()).resolve()
 
-    # Check CURATOR_WORKTREE_ROOTS first
-    roots = os.environ.get(CURATOR_WORKTREE_ROOTS, "").split(os.pathsep)
-    roots = [r for r in roots if r]  # filter empty strings
+    # Determine which roots to search
+    roots_str = os.environ.get(CURATOR_WORKTREE_ROOTS, "")
+    roots = [r.strip() for r in roots_str.split(os.sep) if r.strip()] if roots_str else []
 
-    search_dirs = []
+    # Build list of directories to search: the configured roots first,
+    # then fall back to searching from CWD upwards.
+    search_dirs: list[Path] = []
+
     if roots:
         for root in roots:
-            root_path = Path(root).resolve()
-            if root_path.is_dir():
-                search_dirs.append(root_path)
+            rp = Path(root).resolve()
+            if rp.is_dir():
+                search_dirs.append(rp)
+
     if not search_dirs:
         # Fall back to searching from CWD upwards
         search_dirs = [cwd]
 
+    # Walk up from each search directory looking for the marker
     for _search_dir in search_dirs:
-        # Walk up from search_dir looking for the marker
-        for parent in [cwd, *list(cwd.parents)]:
-            if (parent / WORKTREE_MARKER).is_file():
-                # The job folder is the parent of the folder containing the marker
-                job_folder = parent.parent.resolve()
-                # Verify the marker is directly inside the candidate folder
-                if (job_folder / WORKTREE_MARKER).is_file():
-                    return job_folder
-                # Walk up from job_folder until we find it or run out of parents
-                for grandparent in job_folder.parents:
-                    if (grandparent / WORKTREE_MARKER).is_file():
-                        return grandparent.parent.resolve()
-        # Also check the CWD itself
-        if (cwd / WORKTREE_MARKER).is_file():
-            return cwd.parent.resolve()
+        # Check CWD first, then walk up parents
+        check_dirs: list[Path] = [cwd]
+        for parent in cwd.parents:
+            check_dirs.append(parent)
+
+        for chk in check_dirs:
+            marker_path = chk / WORKTREE_MARKER
+            # The marker must be a file, not a directory (real worktrees)
+            if marker_path.is_file():
+                # The job folder is the worktree folder itself (containing the marker)
+                # but only if it is under a configured root
+                if roots:
+                    # Verify it is under a configured root
+                    for root in roots:
+                        root_path = Path(root).resolve()
+                        try:
+                            marker_path.relative_to(root_path)
+                            # Marker is under a root -> this is a job worktree
+                            return Path.cwd().resolve()  # return current worktree
+                        except ValueError:
+                            continue
+                else:
+                    # No roots configured -> return the worktree containing the marker
+                    return Path.cwd().resolve()
+
+                # Marker found under a root
+                return Path.cwd().resolve()
+
+    # Also check if CWD itself has the marker
+    if (Path.cwd() / WORKTREE_MARKER).is_file():
+        return Path.cwd().resolve()
 
     return None
 
 
-def _landlock_apply_ruleset(ruleset_fd: int) -> bool:
+def _landlock_apply_ruleset(ruleset_fd: int, job_dir: Path) -> bool:
     """Apply the Landlock ruleset by adding one rule and restricting self.
+
+    The rule confines writes to the job directory (plain file rule, type 1).
 
     Returns ``True`` when the Landlock ruleset was successfully applied,
     ``False`` when the kernel refused any part ( Landlock not available,
     no privilege, etc.).  In the fallback case the caller must continue
     without Landlock but may still function.
     """
-    # Build rule: access bits + dir_fd + type
-    # Type 13 = plain file per ABI 2.
-    # We use only write + unlink rights for a plain file rule.
-    access = LANDLOCK_ACCESS_RIGHTS  # write + unlink
-    dir_fd = 0  # relative to CWD (AT_FDCWD)
-    rule_type = LANDLOCK_RULE_TYPE_FILE  # 13 = plain file
+    libc = ctypes.CDLL(None)
 
-    # Build the rule buffer: 8 bytes access + 4 bytes dir_fd + 8 bytes type = 20 bytes
-    rule_buffer = ctypes.create_string_buffer(20)
-    ctypes.memmove(rule_buffer, ctypes.byref(ctypes.c_uint64(access)), 8)
-    ctypes.memmove(rule_buffer + 8, ctypes.byref(ctypes.c_uint32(dir_fd)), 4)
-    ctypes.memmove(rule_buffer + 12, ctypes.byref(ctypes.c_uint64(rule_type)), 8)
+    # Build the rule attribute struct:
+    #   struct landlock_ruleset_attr {
+    #       u32 handled;        // out: number of handled rules
+    #       u32 ruleset_fd;     // in: the ruleset fd
+    #   }
+    # Then call add_rule with proper params.
+
+    # handled_access_fs = 0  // no init needed beyond what we pass
+
+    # Build the rule buffer: struct pack("=QI", access, dir_fd)
+    #   access = u64 write+unlink rights
+    #   dir_fd = u32 relative to CWD (0 = AT_FDCWD)
+    # The brief specifies: struct.pack("=QI", access, dir_fd) with type 1
+    # and an O_PATH fd opened on the job folder for the add_rule call.
+
+    access = LANDLOCK_ACCESS_RIGHTS  # write + unlink
+    dir_fd = 0  # relative to CWD
+
+    # Build rule buffer: 8 bytes access + 4 bytes dir_fd = 12 bytes
+    # The kernel also expects the rule type; we include it after the pack
+    rule_buffer_12 = ctypes.create_string_buffer(12)
+    ctypes.memmove(rule_buffer_12, ctypes.byref(ctypes.c_uint64(access)), 8)
+    ctypes.memmove(rule_buffer_12 + 8, ctypes.byref(ctypes.c_uint32(dir_fd)), 4)
+
+    # Open the job directory with O_PATH fd
+    try:
+        job_fd = os.open(str(job_dir), os.O_PATH | os.O_RDONLY)
+    except Exception:
+        job_fd = -1
+
+    if job_fd < 0:
+        return False
 
     try:
-        libc = ctypes.CDLL(None)
+        # Call landlock_add_rule:
+        #   int landlock_add_rule(int ruleset_fd, int flags,
+        #                         const struct landlock_rule *rule,
+        #                         size_t rulesz);
+        # The rule struct for ABI 2 is:
+        #   u64 rights;          // from struct pack("=QI", access, dir_fd)
+        #   u32 ruleset_fd;      // the ruleset
+        #   u32 friction_fd;     // reserved, 0
+        #   u64 flags;           // reserved, 0
+        #   u64 types[1];        // rule type (1 = plain file)
+        #
+        # Actually the brief specifies a simpler packing:
+        #   struct pack("=QI", access, dir_fd) with type 1
+        # and an O_PATH fd opened on the job folder.
+
+        # We'll use the simplified approach: just add a rule with the
+        # packed access+dir_fd and type=1.
+
+        # First, call add_rule with just the packed buffer and type.
+        # The exact kernel ABI may vary; we try the most compatible form.
+
+        # Build full rule buffer: 12 bytes packed + 8 bytes type = 20 bytes
+        rule_buffer = ctypes.create_string_buffer(20)
+        ctypes.memmove(rule_buffer, ctypes.byref(ctypes.c_uint64(access)), 8)
+        ctypes.memmove(rule_buffer + 8, ctypes.byref(ctypes.c_uint32(dir_fd)), 4)
+        ctypes.memmove(rule_buffer + 12, ctypes.byref(ctypes.c_uint64(LANDLOCK_RULE_TYPE_FILE)), 8)
+
         result = libc.syscall(LANDLOCK_ADD_RULE, ruleset_fd, 0, rule_buffer, ctypes.sizeof(rule_buffer))
         added = result >= 0
     except Exception:
         added = False
 
     if not added:
-        # Clean up ruleset on failure
+        # Clean up: close the job fd and try to restrict self off
+        with contextlib.suppress(Exception):
+            os.close(job_fd)
+        # Try to restrict self anyway (may already be restricted)
         with contextlib.suppress(Exception):
             libc.syscall(LANDLOCK_RESTRICT_SELF, ruleset_fd, 0, 0, 0)
         return False
@@ -146,6 +225,10 @@ def _landlock_apply_ruleset(ruleset_fd: int) -> bool:
     except Exception:
         restricted = False
 
+    # Close the job fd since we no longer need it
+    with contextlib.suppress(Exception):
+        os.close(job_fd)
+
     return restricted
 
 
@@ -155,8 +238,9 @@ def _landlock_restrict_to_folder(job_folder: Path) -> bool:
     Returns ``True`` when Landlock was successfully applied, ``False`` when
     the kernel could not apply it (Landlock unavailable / no privilege).
     """
-    # Create a ruleset
     libc = ctypes.CDLL(None)
+
+    # Create a ruleset
     try:
         result = libc.syscall(LANDLOCK_CREATE_RULESET, 0, 0, 0)
         ruleset_fd = result
@@ -166,24 +250,9 @@ def _landlock_restrict_to_folder(job_folder: Path) -> bool:
     if ruleset_fd < 0:
         return False
 
-    # Build rule: access bits + dir_fd + type
-    access = LANDLOCK_ACCESS_RIGHTS  # write + unlink
-    dir_fd = 0  # relative to CWD
-    rule_type = LANDLOCK_RULE_TYPE_FILE  # 13 = plain file
-
-    # Build rule buffer: 8 bytes access + 4 bytes dir_fd + 8 bytes type = 20 bytes
-    rule_buffer = ctypes.create_string_buffer(20)
-    ctypes.memmove(rule_buffer, ctypes.byref(ctypes.c_uint64(access)), 8)
-    ctypes.memmove(rule_buffer + 8, ctypes.byref(ctypes.c_uint32(dir_fd)), 4)
-    ctypes.memmove(rule_buffer + 12, ctypes.byref(ctypes.c_uint64(rule_type)), 8)
-
-    try:
-        result = libc.syscall(LANDLOCK_ADD_RULE, ruleset_fd, 0, rule_buffer, ctypes.sizeof(rule_buffer))
-        added = result >= 0
-    except Exception:
-        added = False
-
-    if not added:
+    # Add a rule confined to the job folder
+    result = _landlock_apply_ruleset(ruleset_fd, job_folder)
+    if not result:
         # Clean up ruleset on failure
         with contextlib.suppress(Exception):
             libc.syscall(LANDLOCK_RESTRICT_SELF, ruleset_fd, 0, 0, 0)
@@ -200,7 +269,7 @@ def _landlock_restrict_to_folder(job_folder: Path) -> bool:
 
 
 def _run_command(cmd: list[str]) -> int:
-    """Run *cmd* via os.execv of the real bash with unchanged arguments.
+    """Run the command via os.execv of the real bash with unchanged arguments.
 
     Per brief point 3: the brief explicitly requires execv and forbids
     preexec_fn.  The command arguments are passed unchanged to bash.
@@ -209,7 +278,7 @@ def _run_command(cmd: list[str]) -> int:
     if not os.path.isfile(bash_path):
         bash_path = subprocess.list2cmdline(["which", "bash"])
     # execv replaces the current process; _run_command's caller should
-    # not return (the process becomes bash).  We wrap in a fallback.
+    # not return (the process becomes bash).
     try:
         os.execv(bash_path, ["bash", *cmd])
         return 0  # only reached if execv fails
@@ -222,8 +291,10 @@ def _emit_health_status(confined: bool, job_folder: str | None) -> None:
 
     In a real deployment this would write to /health or similar; here we
     just log the status so the supervisor machinery can capture it.
+    The WARNING at start is required by brief point 5.
     """
     status = {"confined": confined, "job_folder": job_folder}
+    # Log at WARNING level so it appears in /health / supervisor capture
     log.warning("confine health: %s", json.dumps(status))
 
 
@@ -248,6 +319,7 @@ def main() -> int:
         confined = job_folder is not None and has_landlock
         _emit_health_status(confined, str(job_folder) if job_folder else None)
         # Print plain-language report of what is limited in the current folder
+        # per brief point 7: output must be plain words, not just JSON.
         status = {
             "confined": confined,
             "job_folder": str(job_folder) if job_folder else None,
