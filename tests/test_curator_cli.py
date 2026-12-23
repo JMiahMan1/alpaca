@@ -110,6 +110,36 @@ def json_lines(output: str) -> list[dict[str, Any]]:
     return [json.loads(line) for line in output.splitlines() if line.startswith('{"event"')]
 
 
+def test_probe_single_route_accepts_direct_tiers(store, monkeypatch, capsys):
+    """``python -m curator probe --route X --tier direct_text`` runs the direct
+    tier through CuratorAPI.probe_route instead of failing with
+    'unknown probe tier'."""
+    from curator.probes import ProbeOutcome
+
+    route = seed_local_route(store)
+    monkeypatch.setattr(
+        "curator.probes.ProbeRunner.probe_direct_text",
+        lambda self, route_row: ProbeOutcome("ok", "", "", latency_ms=12),
+    )
+    rc = curator_main.main(["probe", "--route", str(route["id"]), "--tier", "direct_text"], store=store)
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    assert rc == 0
+    assert lines[-1]["event"] == "PROBE"
+    assert lines[-1]["tier"] == "direct_text"
+    assert lines[-1]["state"] == "ok"
+    assert lines[-1]["latency_ms"] == 12
+
+    monkeypatch.setattr(
+        "curator.probes.ProbeRunner.probe_direct_tool_call",
+        lambda self, route_row: ProbeOutcome("probe_failed", "no_endpoint", "provider endpoint not configured"),
+    )
+    rc = curator_main.main(["probe", "--route", str(route["id"]), "--tier", "direct_tool_call"], store=store)
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    assert rc == 0
+    assert lines[-1]["tier"] == "direct_tool_call"
+    assert lines[-1]["state"] == "probe_failed"
+
+
 def test_run_supervises_a_brief_to_awaiting_review(tmp_path, store, env, monkeypatch, capsys):
     route = seed_local_route(store)
     patch_cli(monkeypatch, env["worktree"])

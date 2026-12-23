@@ -1,0 +1,66 @@
+"""What a job changed itself, without what it merged in from the main branch.
+
+A job is compared with the commit it started from. When it merges the main
+branch on the way, a plain diff from that commit also holds everybody else's
+work, and the job was blamed for it (Dec 2026: "half_copied_block" for code
+that was already merged). The comparison point here is the start commit plus
+whatever came in from the main branch.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+#: Runs one git command; the output, or None when git failed.
+Git = Callable[..., "str | None"]
+
+
+def upstream_branch(git: Git, head: str) -> str | None:
+    """The remote branch this work goes to: the remote's default, else the nearest."""
+    default = (git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD") or "").strip()
+    if default and git("rev-parse", "--verify", "--quiet", f"{default}^{{commit}}"):
+        return default
+    own = (git("rev-parse", "--abbrev-ref", "HEAD") or "").strip()
+    listed = git("for-each-ref", "--format=%(refname:short)", f"--no-contains={head}", "refs/remotes/origin/") or ""
+    nearest: tuple[int, str] | None = None
+    for branch in listed.split():
+        # Other jobs' branches start from the main branch too and are no target.
+        if branch in ("origin", f"origin/{own}") or branch.startswith("origin/curator/"):
+            continue
+        count = (git("rev-list", "--count", f"{branch}..{head}") or "").strip()
+        if count.isdigit() and (nearest is None or (int(count), branch) < nearest):
+            nearest = (int(count), branch)
+    return nearest[1] if nearest else None
+
+
+def comparison_point(git: Git, base_sha: str, target: str = "HEAD") -> str:
+    """A commit or tree to diff against, so that only the job's own changes show."""
+    head = (git("rev-parse", "--verify", "--quiet", f"{target}^{{commit}}") or "").strip()
+    if not base_sha or not head:
+        return base_sha
+    branch = upstream_branch(git, head)
+    merged = (git("merge-base", branch, head) or "").strip() if branch else ""
+    if not merged or merged == head:
+        return base_sha  # no main branch, or it already holds this work
+    if git("merge-base", "--is-ancestor", merged, base_sha) is not None:
+        return base_sha  # nothing came in since the start
+    if git("merge-base", "--is-ancestor", base_sha, merged) is not None:
+        return merged
+    if git("merge-base", "--is-ancestor", base_sha, head) is None:
+        return merged  # rebased: the start commit is no longer in the history
+    # A continued job: its start commit is on its own branch, so neither side
+    # holds the other. The two together are the point to compare with.
+    tree = (git("merge-tree", "--write-tree", base_sha, merged) or "").split()
+    return tree[0] if tree else merged
+
+
+def own_commits(git: Git, base_sha: str, target: str = "HEAD") -> list[str]:
+    """The job's own commits, newest first: no merges, nothing from the main branch."""
+    head = (git("rev-parse", "--verify", "--quiet", f"{target}^{{commit}}") or "").strip()
+    if not base_sha or not head:
+        return []
+    args = ["rev-list", "--no-merges", head, f"^{base_sha}"]
+    branch = upstream_branch(git, head)
+    if branch and git("merge-base", "--is-ancestor", head, branch) is None:
+        args.append(f"^{branch}")
+    return (git(*args) or "").split()

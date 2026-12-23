@@ -3992,7 +3992,7 @@ CURATOR_TOKEN = os.environ.get("CURATOR_TOKEN", "").strip()
 #: Curator paths the dashboard may call, by method. Anything else is a 404, so
 #: the web app never becomes an open relay to the curator.
 _CURATOR_GET = re.compile(
-    r"^(health|routes|route-health|provider-status|track-record|pricing|models/detail|jobs"
+    r"^(health|routes|route-health|provider-status|provider-overview|track-record|pricing|models/detail|jobs"
     r"|jobs/[A-Za-z0-9_-]+|jobs/[A-Za-z0-9_-]+/events|jobs/[A-Za-z0-9_-]+/status"
     r"|jobs/[A-Za-z0-9_-]+/diff|jobs/[A-Za-z0-9_-]+/diff/file|jobs/[A-Za-z0-9_-]+/diff/lines"
     r"|jobs/[A-Za-z0-9_-]+/comments|jobs/[A-Za-z0-9_-]+/file"
