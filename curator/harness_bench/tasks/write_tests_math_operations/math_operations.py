@@ -12,7 +12,6 @@ def factorial(n: int) -> int:
 
 def gcd(a: int, b: int) -> int:
     """Calculate greatest common divisor."""
-    a, b = abs(a), abs(b)
     while b:
         a, b = b, a % b
     return a  # BUG: doesn't handle negative correctly in all cases

@@ -1,26 +1,18 @@
 """Data processing module with caching and reporting integrated."""
 
-from cache import Cache
-from report import Report
-
-_cache = None
-_report = None
-
 
 def _get_cache():
     """Lazy-initialize the cache."""
-    global _cache
-    if _cache is None:
-        _cache = Cache()
-    return _cache
+    from cache import Cache
+    cache = Cache()
+    return cache
 
 
 def _get_report():
     """Lazy-initialize the report."""
-    global _report
-    if _report is None:
-        _report = Report()
-    return _report
+    from report import Report
+    report = Report()
+    return report
 
 
 def process_data(input_data, operation="sum", use_cache=True, use_report=True):

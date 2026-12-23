@@ -9,10 +9,10 @@
     flex: 1;
     min-height: 100px;
     background-color: #3b82f6;
-    color: white,
+    color: white;
     display: flex;
-    align-items: center,
-    justify-content: center,
+    align-items: center;
+    justify-content: center;
     border-radius: 8px;
     font-size: 18px;
 }

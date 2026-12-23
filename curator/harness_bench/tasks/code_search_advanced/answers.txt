@@ -1,5 +1,0 @@
-src/auth/token.py
-src/auth/token.py
-src/auth/token.py
-src/auth/token.py
-if time.time() > token.expires_at: return False; if required_scope and required_scope not in token.scopes: return False; return True

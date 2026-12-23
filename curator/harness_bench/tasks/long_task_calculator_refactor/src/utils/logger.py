@@ -8,13 +8,7 @@ class Logger:
 
     def log_operation(self, operation, result):
         """Log an operation and its result."""
-        import time
-        entry = {
-            "operation": operation,
-            "result": result,
-            "timestamp": time.time()
-        }
-        self._log.append(entry)
+        self._log.append((operation, result))
 
     def get_log(self):
         """Get a copy of the operation log."""
