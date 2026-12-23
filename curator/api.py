@@ -27,6 +27,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .catalog import Catalog, RefreshReport
+from .compact import recheck_event_payload, selection_event_payload
 from .events import event_line
 from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
 from .policy import (
@@ -3613,16 +3614,15 @@ class CuratorAPI:
         self.supervisor.emit(
             job_id,
             "CAPABLE_MODEL_RECHECK",
-            {
-                "job_id": job_id,
-                "reason": reason,
-                "catalog_refreshed": refreshed,
-                "refresh_throttled": cooldown_left > 0,
-                "capable_routes": [candidate.route.get("native_id") for candidate in selection.ranked],
-                "excluded": [item.as_dict() for item in selection.excluded],
-                "found": bool(selection.ranked),
-                "group_with_capacity": free_group,
-            },
+            recheck_event_payload(
+                job_id,
+                reason,
+                refreshed,
+                cooldown_left > 0,
+                [candidate.as_dict() for candidate in selection.ranked],
+                [item.as_dict() for item in selection.excluded],
+                free_group,
+            ),
         )
         return selection
 
@@ -3681,13 +3681,13 @@ class CuratorAPI:
         supervisor.emit(
             job_id,
             "SELECTION",
-            {
-                "selection_id": selection.selection_id,
-                "ranked": [candidate.route.get("native_id") for candidate in selection.ranked],
-                "excluded": [item.as_dict() for item in selection.excluded],
-                "paid_disposition": selection.paid_disposition,
-                "reasons": selection.reasons,
-            },
+            selection_event_payload(
+                selection.selection_id,
+                [candidate.as_dict() for candidate in selection.ranked],
+                [item.as_dict() for item in selection.excluded],
+                selection.paid_disposition,
+                selection.reasons,
+            ),
         )
         if not selection.ranked:
             # One final fresh recheck of all capable models before declaring
