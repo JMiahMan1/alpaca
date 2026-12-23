@@ -21,7 +21,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any
@@ -295,10 +295,7 @@ def _project_from_worktree(worktree: str) -> str:
                 common_path = Path(common_dir)
                 if not common_path.is_absolute():
                     common_path = (Path(worktree) / common_path).resolve()
-                if common_path.name == ".git":
-                    project = common_path.parent.name
-                else:
-                    project = common_path.name
+                project = common_path.parent.name if common_path.name == ".git" else common_path.name
     except Exception:
         pass
 
