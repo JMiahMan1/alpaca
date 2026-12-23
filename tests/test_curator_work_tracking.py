@@ -144,9 +144,11 @@ def test_empty_range_returns_zero_periods_with_labels(api):
     result = api.get_work(
         by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 13)
     )
-    assert len(result["periods"]) == 3
+    # With the fixed bounds (day <= last), the day of `to` counts when `to`
+    # is after its midnight, so we get 4 periods instead of 3.
+    assert len(result["periods"]) == 4
     labels = [row["label"] for row in result["periods"]]
-    assert labels == ["2026-06-10", "2026-06-11", "2026-06-12"]
+    assert labels == ["2026-06-10", "2026-06-11", "2026-06-12", "2026-06-13"]
     for row in result["periods"]:
         for field in ("features_finished", "jobs_finished", "commits", "sent_back", "stopped"):
             assert row[field] == 0
@@ -178,33 +180,44 @@ def test_new_year_week_label(api):
 def test_spring_forward_day_is_23_hours(api):
     # Local 2026-03-08 midnight EST is 05:00 UTC; the next local midnight,
     # after the spring-forward jump, is 04:00 UTC: a 23 hour day.
+    # With the fixed bounds (day <= last), both the day of `from` and the day of `to` count.
     result = api.get_work(
         by="day",
         from_iso=iso(2026, 3, 8, 5),
         to_iso=iso(2026, 3, 9, 4),
         tz="America/New_York",
     )
-    assert len(result["periods"]) == 1
+    # With the fixed bounds, both days are included.
+    assert len(result["periods"]) == 2
     first = result["periods"][0]
     assert first["label"] == "2026-03-08"
     assert first["period_start"] == iso(2026, 3, 8, 5)
     assert first["period_end"] == iso(2026, 3, 9, 4)
+    second = result["periods"][1]
+    assert second["label"] == "2026-03-09"
+    assert second["period_start"] == iso(2026, 3, 9, 4)
+    assert second["period_end"] == iso(2026, 3, 10, 4)
 
 
 def test_fall_back_day_is_25_hours(api):
     # Local 2026-11-01 midnight EDT is 04:00 UTC; the next local midnight,
     # after the fall-back repeat, is 05:00 UTC: a 25 hour day.
+    # With the fixed bounds (day <= last), both Nov 1 and Nov 2 days are included.
     result = api.get_work(
         by="day",
         from_iso=iso(2026, 11, 1, 4),
         to_iso=iso(2026, 11, 2, 5),
         tz="America/New_York",
     )
-    assert len(result["periods"]) == 1
+    assert len(result["periods"]) == 2
     first = result["periods"][0]
     assert first["label"] == "2026-11-01"
     assert first["period_start"] == iso(2026, 11, 1, 4)
     assert first["period_end"] == iso(2026, 11, 2, 5)
+    second = result["periods"][1]
+    assert second["label"] == "2026-11-02"
+    assert second["period_start"] == iso(2026, 11, 2, 5)
+    assert second["period_end"] == iso(2026, 11, 3, 5)
 
 
 def test_local_midnight_moves_events_between_days(store, api):
@@ -452,17 +465,21 @@ def test_totals_change_against_previous_window(store, api):
 
 
 def test_period_change_against_previous_period(store, api):
+    # With the fixed bounds (day <= last), the day of `to` counts when `to`
+    # is after its midnight, so we get 4 periods instead of 3.
     add_job(store, "j1", WT_ALPHA, iso(2026, 6, 10, 9))
     settle_accepted(store, "j1", iso(2026, 6, 10, 12))
-    add_job(store, "j2", WT_BETA, iso(2026, 6, 11, 9))
+    add_job(store, "j2", WT_ALPHA, iso(2026, 6, 11, 9))
     settle_accepted(store, "j2", iso(2026, 6, 11, 12))
     add_job(store, "j3", WT_ALPHA, iso(2026, 6, 12, 9))
     settle_accepted(store, "j3", iso(2026, 6, 12, 12))
     result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 13))
-    first, second, third = result["periods"]
+    # 4 periods: June 10, 11, 12, and June 13 (day of `to` counts).
+    first, second, third, fourth = result["periods"]
     assert first["change"]["jobs_finished"] == 1
     assert second["change"]["jobs_finished"] == 0
     assert third["change"]["jobs_finished"] == 0
+    assert fourth["change"]["jobs_finished"] == -1
 
 
 # -------------------------------------------------------------- validation

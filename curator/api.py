@@ -3879,7 +3879,7 @@ def _work_period_bounds(
     if by == "day":
         day = from_dt.astimezone(tz_info).date()
         last = to_dt.astimezone(tz_info).date()
-        while day < last:
+        while day <= last:
             start = datetime(day.year, day.month, day.day, tzinfo=tz_info)
             following = day + timedelta(days=1)
             end = datetime(following.year, following.month, following.day, tzinfo=tz_info)
