@@ -406,6 +406,10 @@ let reviewState = {
     viewedFiles: new Set(),
     draftComments: new Map(), // lineKey -> { body, path, side, line, start_line }
     headSha: null,
+    // Editor state
+    editorFiles: [], // [{ path, content, blob_sha, originalContent }]
+    editorCurrentFile: null, // index in editorFiles
+    editorOriginalContent: '', // for diff comparison
 };
 
 async function getJson(path, options) {
@@ -957,16 +961,344 @@ function openEditor() {
     const editorModal = document.getElementById('curator-editor-modal');
     if (!editorModal) return;
     editorModal.classList.remove('d-none');
+    // Initialize editor state
+    reviewState.editorFiles = [];
+    reviewState.editorCurrentFile = null;
+    reviewState.editorOriginalContent = '';
     // Load files for editing
     loadEditorFiles();
+    // Attach editor event listeners (only once)
+    if (!window._curatorEditorListenersAttached) {
+        attachEditorListeners();
+        window._curatorEditorListenersAttached = true;
+    }
 }
 
-function loadEditorFiles() {
-    // This would load the file contents via GET /api/jobs/{id}/file?path=&ref=
-    // For now, show a placeholder
+async function loadEditorFiles() {
     const container = document.getElementById('curator-editor-files');
-    if (container) {
-        container.innerHTML = '<div class="curator-muted">File editor coming soon - uses GET /api/jobs/{id}/file and POST /api/jobs/{id}/edits</div>';
+    if (!container) return;
+    container.innerHTML = '<div class="curator-muted" style="padding:1rem;">Loading files...</div>';
+    
+    if (!reviewState.review || !reviewState.review.files) {
+        container.innerHTML = '<div class="curator-muted" style="padding:1rem;">No files in this review.</div>';
+        return;
+    }
+    
+    try {
+        // Load each file's content
+        const filePromises = reviewState.review.files.map(async (file) => {
+            const params = new URLSearchParams();
+            params.append('path', file.path);
+            if (reviewState.headSha) params.append('ref', reviewState.headSha);
+            const res = await getJson(`jobs/${encodeURIComponent(reviewState.jobId)}/file?${params.toString()}`);
+            return {
+                path: file.path,
+                content: res.content || '',
+                blob_sha: res.blob_sha || '',
+                originalContent: res.content || '',
+            };
+        });
+        
+        reviewState.editorFiles = await Promise.all(filePromises);
+        
+        // Render file list
+        renderEditorFileList();
+        
+        // Select first file by default
+        if (reviewState.editorFiles.length > 0) {
+            selectEditorFile(0);
+        }
+    } catch (err) {
+        container.innerHTML = `<div class="curator-error" style="padding:1rem;">Failed to load files: ${err.message}</div>`;
+    }
+}
+
+function renderEditorFileList() {
+    const container = document.getElementById('curator-editor-files');
+    if (!container) return;
+    container.innerHTML = '';
+    
+    reviewState.editorFiles.forEach((file, index) => {
+        const item = createElement('button', `curator-editor-file-item ${index === reviewState.editorCurrentFile ? 'active' : ''}`, '', {
+            dataset: { index: String(index) },
+            attributes: { type: 'button', style: 'width:100%; text-align:left; padding:0.5rem 0.75rem; border-radius:6px; background:none; border:none; color:#e2e8f0; font-family:ui-monospace,monospace; font-size:0.8rem; cursor:pointer; display:block; box-sizing:border-box;' }
+        });
+        item.style.marginBottom = '0.25rem';
+        const pathSpan = createElement('span', null, file.path);
+        if (index === reviewState.editorCurrentFile) {
+            item.style.background = 'rgba(99,102,241,0.2)';
+            item.style.border = '1px solid rgba(99,102,241,0.3)';
+        }
+        item.onmouseover = () => {
+            if (index !== reviewState.editorCurrentFile) {
+                item.style.background = 'rgba(148,163,184,0.1)';
+            }
+        };
+        item.onmouseout = () => {
+            if (index !== reviewState.editorCurrentFile) {
+                item.style.background = 'none';
+                item.style.border = 'none';
+            }
+        };
+        item.onclick = () => selectEditorFile(index);
+        item.appendChild(pathSpan);
+        container.appendChild(item);
+    });
+}
+
+function selectEditorFile(index) {
+    if (index < 0 || index >= reviewState.editorFiles.length) return;
+    
+    const file = reviewState.editorFiles[index];
+    reviewState.editorCurrentFile = index;
+    reviewState.editorOriginalContent = file.content;
+    
+    // Update file list active state
+    document.querySelectorAll('.curator-editor-file-item').forEach((item, i) => {
+        if (i === index) {
+            item.classList.add('active');
+            item.style.background = 'rgba(99,102,241,0.2)';
+            item.style.border = '1px solid rgba(99,102,241,0.3)';
+        } else {
+            item.classList.remove('active');
+            item.style.background = 'none';
+            item.style.border = 'none';
+        }
+    });
+    
+    // Update current file label
+    const currentFileEl = document.getElementById('curator-editor-current-file');
+    if (currentFileEl) currentFileEl.textContent = file.path;
+    
+    // Update textarea
+    const textarea = document.getElementById('curator-editor-textarea');
+    if (textarea) {
+        textarea.value = file.content;
+        updateLineNumbers();
+    }
+    
+    // Update diff preview
+    updateDiffPreview();
+}
+
+function updateLineNumbers() {
+    const textarea = document.getElementById('curator-editor-textarea');
+    const lineNumbersEl = document.getElementById('curator-editor-line-numbers');
+    if (!textarea || !lineNumbersEl) return;
+    
+    const lines = textarea.value.split('\n');
+    const lineHeight = 1.6; // em
+    const fontSize = 0.8; // rem
+    // Simple approach: just show line numbers
+    lineNumbersEl.innerHTML = lines.map((_, i) => `<div style="height:${lineHeight}em; line-height:${lineHeight}em; padding-right:0.5rem;">${i + 1}</div>`).join('');
+}
+
+function updateDiffPreview() {
+    const diffEl = document.getElementById('curator-editor-diff');
+    const diffContentEl = document.getElementById('curator-editor-diff-content');
+    const showDiffCheckbox = document.getElementById('curator-editor-show-diff');
+    const textarea = document.getElementById('curator-editor-textarea');
+    
+    if (!diffEl || !diffContentEl || !showDiffCheckbox || !textarea) return;
+    
+    if (showDiffCheckbox.checked) {
+        diffEl.classList.remove('d-none');
+        const original = reviewState.editorOriginalContent;
+        const current = textarea.value;
+        const diff = computeDiff(original, current);
+        diffContentEl.innerHTML = diff;
+    } else {
+        diffEl.classList.add('d-none');
+    }
+}
+
+function computeDiff(oldText, newText) {
+    const oldLines = oldText.split('\n');
+    const newLines = newText.split('\n');
+    const maxLines = Math.max(oldLines.length, newLines.length);
+    
+    let html = '';
+    let i = 0, j = 0;
+    
+    while (i < oldLines.length || j < newLines.length) {
+        if (i < oldLines.length && j < newLines.length && oldLines[i] === newLines[j]) {
+            html += `<div style="color:#64748b;">  ${escapeHtml(oldLines[i])}</div>`;
+            i++;
+            j++;
+        } else if (j < newLines.length && (i >= oldLines.length || (i + 1 < oldLines.length && oldLines[i + 1] === newLines[j]))) {
+            // Added line
+            html += `<div style="color:#4ade80; background:rgba(34,197,94,0.1);">+ ${escapeHtml(newLines[j])}</div>`;
+            j++;
+        } else if (i < oldLines.length && (j >= newLines.length || (j + 1 < newLines.length && oldLines[i] === newLines[j + 1]))) {
+            // Removed line
+            html += `<div style="color:#f87171; background:rgba(239,68,68,0.1);">- ${escapeHtml(oldLines[i])}</div>`;
+            i++;
+        } else if (i < oldLines.length && j < newLines.length) {
+            // Modified line (show as remove + add)
+            html += `<div style="color:#f87171; background:rgba(239,68,68,0.1);">- ${escapeHtml(oldLines[i])}</div>`;
+            html += `<div style="color:#4ade80; background:rgba(34,197,94,0.1);">+ ${escapeHtml(newLines[j])}</div>`;
+            i++;
+            j++;
+        } else if (i < oldLines.length) {
+            html += `<div style="color:#f87171; background:rgba(239,68,68,0.1);">- ${escapeHtml(oldLines[i])}</div>`;
+            i++;
+        } else if (j < newLines.length) {
+            html += `<div style="color:#4ade80; background:rgba(34,197,94,0.1);">+ ${escapeHtml(newLines[j])}</div>`;
+            j++;
+        }
+    }
+    
+    return html || '<div class="curator-muted">No changes</div>';
+}
+
+function attachEditorListeners() {
+    const modal = document.getElementById('curator-editor-modal');
+    const textarea = document.getElementById('curator-editor-textarea');
+    const showDiffCheckbox = document.getElementById('curator-editor-show-diff');
+    const saveBtn = document.getElementById('curator-editor-save');
+    const closeBtn = document.getElementById('curator-editor-close');
+    const statusEl = document.getElementById('curator-editor-status');
+    
+    // Close modal
+    const closeModal = () => {
+        modal.classList.add('d-none');
+    };
+    
+    closeBtn.onclick = closeModal;
+    modal.onclick = (e) => {
+        if (e.target === modal) closeModal();
+    };
+    
+    // Escape key to close
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && !modal.classList.contains('d-none')) {
+            closeModal();
+        }
+    });
+    
+    // Tab key support in textarea
+    textarea.addEventListener('keydown', (e) => {
+        if (e.key === 'Tab') {
+            e.preventDefault();
+            const start = textarea.selectionStart;
+            const end = textarea.selectionEnd;
+            const value = textarea.value;
+            textarea.value = value.substring(0, start) + '    ' + value.substring(end);
+            textarea.selectionStart = textarea.selectionEnd = start + 4;
+            updateLineNumbers();
+            updateDiffPreview();
+        }
+    });
+    
+    // Update line numbers and diff on input
+    textarea.addEventListener('input', () => {
+        updateLineNumbers();
+        updateDiffPreview();
+    });
+    
+    // Scroll sync for line numbers
+    textarea.addEventListener('scroll', () => {
+        const lineNumbersEl = document.getElementById('curator-editor-line-numbers');
+        if (lineNumbersEl) {
+            lineNumbersEl.scrollTop = textarea.scrollTop;
+        }
+    });
+    
+    // Show/hide diff
+    showDiffCheckbox.addEventListener('change', updateDiffPreview);
+    
+    // Save button
+    saveBtn.onclick = async () => {
+        await saveEditorFile();
+    };
+}
+
+async function saveEditorFile() {
+    const statusEl = document.getElementById('curator-editor-status');
+    const saveBtn = document.getElementById('curator-editor-save');
+    const textarea = document.getElementById('curator-editor-textarea');
+    
+    if (reviewState.editorCurrentFile === null || reviewState.editorCurrentFile >= reviewState.editorFiles.length) {
+        if (statusEl) statusEl.innerHTML = '<span class="curator-error">No file selected</span>';
+        return;
+    }
+    
+    const file = reviewState.editorFiles[reviewState.editorCurrentFile];
+    const newContent = textarea.value;
+    
+    if (newContent === file.originalContent) {
+        if (statusEl) statusEl.innerHTML = '<span class="curator-muted">No changes to save</span>';
+        return;
+    }
+    
+    saveBtn.disabled = true;
+    saveBtn.textContent = 'Saving...';
+    if (statusEl) statusEl.innerHTML = '<span class="curator-muted">Saving...</span>';
+    
+    try {
+        await postJson(`jobs/${encodeURIComponent(reviewState.jobId)}/edits`, {
+            path: file.path,
+            content: newContent,
+            blob_sha: file.blob_sha,
+            head_sha: reviewState.headSha,
+        });
+        
+        // Update local state
+        file.content = newContent;
+        file.originalContent = newContent;
+        reviewState.editorOriginalContent = newContent;
+        
+        if (statusEl) statusEl.innerHTML = '<span style="color:#4ade80;">Saved successfully</span>';
+        saveBtn.textContent = 'Save Changes';
+        saveBtn.disabled = false;
+        
+        // Close modal after a short delay
+        setTimeout(() => {
+            const modal = document.getElementById('curator-editor-modal');
+            if (modal) modal.classList.add('d-none');
+        }, 1000);
+        
+        // Reload review to reflect changes
+        await loadReview();
+        
+    } catch (err) {
+        if (err.status === 409 && err.data && err.data.blob_sha) {
+            // Conflict - file was changed by someone else
+            if (statusEl) {
+                statusEl.innerHTML = `
+                    <span class="curator-error">File was modified by another process.</span>
+                    <button id="curator-editor-reload" class="btn btn-secondary btn-sm" style="margin-left:0.5rem;">Reload & Keep My Changes</button>
+                `;
+                const reloadBtn = document.getElementById('curator-editor-reload');
+                if (reloadBtn) {
+                    reloadBtn.onclick = async () => {
+                        // Reload the file content but keep our changes in textarea
+                        try {
+                            const params = new URLSearchParams();
+                            params.append('path', file.path);
+                            if (reviewState.headSha) params.append('ref', reviewState.headSha);
+                            const res = await getJson(`jobs/${encodeURIComponent(reviewState.jobId)}/file?${params.toString()}`);
+                            file.content = res.content || '';
+                            file.blob_sha = res.blob_sha || '';
+                            file.originalContent = res.content || '';
+                            reviewState.editorOriginalContent = res.content || '';
+                            
+                            // Keep textarea content (user's changes)
+                            updateLineNumbers();
+                            updateDiffPreview();
+                            
+                            if (statusEl) statusEl.innerHTML = '<span style="color:#4ade80;">Reloaded - your changes preserved</span>';
+                        } catch (e) {
+                            if (statusEl) statusEl.innerHTML = `<span class="curator-error">Failed to reload: ${e.message}</span>`;
+                        }
+                    };
+                }
+            }
+        } else {
+            if (statusEl) statusEl.innerHTML = `<span class="curator-error">Save failed: ${err.message}</span>`;
+        }
+        saveBtn.textContent = 'Save Changes';
+        saveBtn.disabled = false;
     }
 }
 

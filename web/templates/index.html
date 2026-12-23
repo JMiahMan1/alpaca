@@ -1863,6 +1863,42 @@
                      <div class="curator-review-loading d-none" id="curator-review-loading" aria-label="Loading review"></div>
                  </div>
 
+                 <!-- Curator Editor Modal -->
+                 <div id="curator-editor-modal" class="tab-view d-none" style="position:fixed; inset:0; z-index:3000; background:rgba(2,6,23,0.9); display:flex; align-items:center; justify-content:center; padding:1rem; overflow:auto;">
+                     <div style="background:rgba(15,23,42,0.98); border:1px solid rgba(148,163,184,0.2); border-radius:14px; max-width:1100px; width:100%; max-height:95vh; display:flex; flex-direction:column; box-shadow:0 20px 60px rgba(0,0,0,0.5);">
+                         <div class="curator-editor-header" style="display:flex; align-items:center; justify-content:space-between; padding:1rem 1.5rem; border-bottom:1px solid rgba(148,163,184,0.15); flex-shrink:0;">
+                             <h3 style="margin:0; color:#f8fafc; font-size:1.1rem;">Edit Files</h3>
+                             <div style="display:flex; gap:0.5rem;">
+                                 <button id="curator-editor-save" class="btn btn-primary" style="min-height:36px; min-width:100px;">Save Changes</button>
+                                 <button id="curator-editor-close" class="btn btn-secondary" style="min-height:36px; min-width:100px;">Cancel</button>
+                             </div>
+                         </div>
+                         <div class="curator-editor-body" style="flex:1; overflow:auto; display:flex; min-height:0;">
+                             <div class="curator-editor-file-list" style="width:280px; flex-shrink:0; border-right:1px solid rgba(148,163,184,0.1); overflow:auto; background:rgba(2,6,23,0.3);">
+                                 <div style="padding:0.75rem; font-size:0.75rem; color:#94a3b8; font-weight:600; text-transform:uppercase; letter-spacing:0.05em;">Files</div>
+                                 <div id="curator-editor-files" style="padding:0.5rem;"></div>
+                             </div>
+                             <div class="curator-editor-content" style="flex:1; min-width:0; display:flex; flex-direction:column;">
+                                 <div class="curator-editor-toolbar" style="padding:0.5rem 1rem; border-bottom:1px solid rgba(148,163,184,0.1); display:flex; align-items:center; gap:1rem; flex-wrap:wrap; flex-shrink:0;">
+                                     <div id="curator-editor-current-file" style="font-family:ui-monospace,monospace; font-size:0.8rem; color:#cbd5e1;"></div>
+                                     <div style="margin-left:auto; display:flex; gap:0.5rem; font-size:0.75rem; color:#94a3b8;">
+                                         <label style="display:flex; align-items:center; gap:0.25rem;"><input type="checkbox" id="curator-editor-show-diff" checked> Show diff</label>
+                                     </div>
+                                 </div>
+                                 <div class="curator-editor-textarea-wrapper" style="flex:1; min-height:0; position:relative;">
+                                     <div id="curator-editor-line-numbers" style="position:absolute; left:0; top:0; bottom:0; width:60px; background:rgba(2,6,23,0.5); border-right:1px solid rgba(148,163,184,0.1); padding:0.5rem 0; font-family:ui-monospace,monospace; font-size:0.8rem; color:#64748b; text-align:right; overflow:hidden; user-select:none; pointer-events:none;"></div>
+                                     <textarea id="curator-editor-textarea" style="width:100%; height:100%; min-height:400px; background:transparent; border:none; color:#e2e8f0; font-family:ui-monospace,monospace; font-size:0.8rem; line-height:1.6; padding:0.5rem 0.75rem 0.5rem 70px; resize:none; outline:none; box-sizing:border-box;" spellcheck="false" aria-label="File content"></textarea>
+                                 </div>
+                                 <div id="curator-editor-diff" class="d-none" style="flex:1; min-height:0; overflow:auto; padding:1rem; background:rgba(2,6,23,0.3);">
+                                     <div style="font-size:0.75rem; color:#94a3b8; font-weight:600; text-transform:uppercase; letter-spacing:0.05em; margin-bottom:0.5rem;">Diff Preview</div>
+                                     <div id="curator-editor-diff-content" style="font-family:ui-monospace,monospace; font-size:0.78rem; line-height:1.5; white-space:pre-wrap; word-break:break-word;"></div>
+                                 </div>
+                             </div>
+                         </div>
+                         <div id="curator-editor-status" style="padding:0.75rem 1.5rem; border-top:1px solid rgba(148,163,184,0.1); font-size:0.8rem; color:#94a3b8;"></div>
+                     </div>
+                 </div>
+
                  <!-- VIEW 4.5: IMAGE STUDIO (Stable Diffusion) -->
                  <div id="view-image-studio" class="tab-view d-none">
                     <!-- Glassmorphism Top Header & Mode Switcher -->
