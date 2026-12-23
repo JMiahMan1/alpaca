@@ -955,9 +955,8 @@ class ModelRoster:
         best 5 coming back soon with time. Within 6000 chars. Not the whole catalog."""
         lines = []
 
-        # Orchestrator identity
-        orchestrator_route_id = os.environ.get("CURATOR_ORCHESTRATOR_ROUTE", "").strip()
-        if self._orchestrator_card and orchestrator_route_id:
+        # Orchestrator identity - use passed orchestrator_route_id, not env
+        if self._orchestrator_card and self.orchestrator_route_id:
             lines.append(f"ORCHESTRATOR: {self._orchestrator_card.model_id}")
             lines.append(f"  Context: {self._orchestrator_card.context_size} tokens")
             rating_parts = [f"{k}={v.get('score', '?')}" for k, v in self._orchestrator_card.ratings.items()]
@@ -987,19 +986,16 @@ class ModelRoster:
             lines.append(f"{skill.upper()}:")
 
             # Best 5 open now
-            count = 0
             for card in open_now[:5]:
                 rating = card.get_rating(skill) or 0
                 lines.append(f"  {card.model_id} ({card.provider_id}) [{rating:.0f}] OPEN")
-                count += 1
 
-            # Best 5 coming back soon
-            for card in cooling[:5 - count]:
+            # Best 5 coming back soon (independent of open count)
+            for card in cooling[:5]:
                 rating = card.get_rating(skill) or 0
                 lines.append(f"  {card.model_id} ({card.provider_id}) [{rating:.0f}] COOLING until {card.cooling_until}")
-                count += 1
 
-            if count == 0:
+            if not open_now and not cooling:
                 lines.append("  (none)")
 
             lines.append("")
