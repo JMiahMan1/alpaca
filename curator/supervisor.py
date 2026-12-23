@@ -898,6 +898,21 @@ class WorkerReport:
             "ended_because": self.ended_because,
         }
 
+    def open_items_text(self) -> str:
+        """Which items are still open, for the model that goes on with them.
+
+        It also tells progress from standing still: a report with fewer open
+        items than the last one is not the same failure again.
+        """
+        if not self.checklist:
+            return ": the report has no checklist"
+        still_open = [
+            " ".join(str(item.get("item") or "an item without a name").split())[:160]
+            for item in self.checklist
+            if isinstance(item, dict) and str(item.get("status") or "").strip().lower() in _NOT_DONE_STATUSES
+        ]
+        return f"; still open ({len(still_open)}): " + " | ".join(still_open) if still_open else ""
+
     def checklist_accounted(self) -> bool:
         """Every checklist item is accounted for, with per-item evidence.
 
@@ -1528,6 +1543,14 @@ class Supervisor:
             " AND sequence>? ORDER BY sequence ASC",
             (job_id, since),
         )
+        newest_attempt = self.store.fetchone(
+            "SELECT payload_json FROM job_events WHERE job_id=? AND type='ATTEMPT_STARTED' ORDER BY sequence DESC LIMIT 1",
+            (job_id,),
+        )
+        try:
+            working_model = json.loads((newest_attempt or {}).get("payload_json") or "{}").get("native_id")
+        except ValueError:
+            working_model = None
         repeated_identical_verification = 0
         last_verification_reason = None
         for row in verification_failures:
@@ -1535,6 +1558,11 @@ class Supervisor:
                 payload = json.loads(row["payload_json"] or "{}")
             except Exception:
                 payload = {}
+            failed_model = payload.get("native_id")
+            if failed_model and working_model and failed_model != working_model:
+                # Another model has taken over since: it is judged by its own work.
+                repeated_identical_verification, last_verification_reason = 0, None
+                continue
             reason_key = json.dumps(payload.get("reasons") or payload.get("detail") or "", sort_keys=True)
             if reason_key == last_verification_reason:
                 repeated_identical_verification += 1
@@ -3602,7 +3630,7 @@ class Supervisor:
             if not report.test_counts:
                 reasons.append("worker report names no verification counts")
             if not report.checklist_accounted():
-                reasons.append("brief checklist items are not all accounted for")
+                reasons.append("brief checklist items are not all accounted for" + report.open_items_text())
             if report.background_processes:
                 reasons.append(f"background processes still reported: {report.background_processes}")
             if report.ended_because not in ("complete", "checkpoint"):
