@@ -12560,18 +12560,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
 
-            const harnessBadges = [
-                [badgeStatusClaudeHarness, 'claude', 'Claude Code'],
-                [badgeStatusCodexHarness, 'codex', 'Codex'],
-                [badgeStatusDeepseekHarness, 'deepseek', 'DeepSeek'],
-                [badgeStatusPiHarness, 'pi', 'Pi'],
-            ];
-            for (const [badge, providerKey, label] of harnessBadges) {
-                if (!badge) continue;
-                const ready = Boolean(providers[providerKey] && providers[providerKey].configured);
-                badge.className = ready ? 'badge badge-success' : 'badge badge-secondary';
-                badge.textContent = `${label}: ${ready ? 'Ready' : 'Not installed'}`;
-            }
         } catch (err) {
             console.error('Error loading provider credentials:', err);
         }
