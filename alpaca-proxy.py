@@ -9880,7 +9880,56 @@ PROMPT_KEEPER_POLL_S = 5.0
 PROMPT_KEEPER_MAX = 3
 #: Marks the keeper's own replays (not counted as work that needs a re-warm).
 PROMPT_KEEPER_HEADER = "x-alpaca-prompt-keeper"
+#: HTTP status codes that mean the prompt can never succeed - forget immediately.
+PROMPT_KEEPER_UNRECOVERABLE_CODES = {400, 404, 413, 422}
+#: Retry backoff: start at 1 min, double each time, max 30 min.
+PROMPT_KEEPER_RETRY_BASE_S = 60.0
+PROMPT_KEEPER_RETRY_MAX_S = 1800.0
+#: Max consecutive failures before forgetting.
+PROMPT_KEEPER_MAX_FAILURES = 5
 _kept_prompts: "OrderedDict[str, dict]" = OrderedDict()
+
+
+async def _get_loaded_model_ctx(engine: str = ENGINE_MAIN) -> int | None:
+    """The context size the engine reports for the model it has loaded right now.
+
+    Same read as /admin/context: top-level n_ctx, else default_generation_settings.
+    The keeper only asks this for a model the router reports resident, and one GPU
+    holds one model, so the props describe that model. None when unreadable.
+    """
+    if client_httpx is None:
+        return None
+    try:
+        resp = await client_httpx.get(f"{engine_url_for_engine(engine)}/props", timeout=httpx.Timeout(3.0))
+        if resp.status_code != 200:
+            return None
+        props = resp.json() or {}
+    except Exception:
+        return None
+    n_ctx = props.get("n_ctx")
+    if n_ctx is None:
+        n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
+    try:
+        return int(n_ctx) if n_ctx is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+async def _prompt_fits_in_context(entry: dict, engine: str) -> bool:
+    """Whether the entry's prompt could fit the context the model is loaded with now.
+
+    A rough token estimate (chars over 4 plus template overhead per message): when it
+    is too generous the replay is simply refused and the 400 forgets the entry, so the
+    estimate leans to "fits" rather than silently dropping a prompt that would work.
+    Unreadable context means "fits": the replay itself is the check.
+    """
+    current_ctx = await _get_loaded_model_ctx(engine)
+    if current_ctx is None:
+        return True
+    messages = entry["body"].get("messages") or []
+    prompt_chars = sum(len(str(m.get("content") or "")) for m in messages if isinstance(m, dict))
+    estimated_tokens = prompt_chars // 4 + 16 * len(messages)
+    return estimated_tokens < current_ctx
 
 
 def is_prompt_keeper_request(request) -> bool:
@@ -9910,6 +9959,10 @@ def note_long_system_prompt(path: str, body: dict, request) -> None:
     # older prompt undid the voice prompt's warm-up seconds after it was made).
     key = hashlib.sha256(model.encode()).hexdigest()[:16]
     if key in _kept_prompts and _kept_prompts[key]["text_hash"] == hashlib.sha256(text.encode()).hexdigest():
+        # A new real request with this prompt starts fresh: clear any failure backoff
+        # so the keeper tries again on its next quiet pass instead of waiting it out.
+        _kept_prompts[key]["failures"] = 0
+        _kept_prompts[key]["next_retry"] = 0.0
         _kept_prompts.move_to_end(key)
         return
     replay = {k: v for k, v in body.items() if k not in ("messages", "stream")}
@@ -9928,6 +9981,8 @@ def note_long_system_prompt(path: str, body: dict, request) -> None:
         "source": str(getattr(request.state, "request_source", "") or ""),
         "body": replay,
         "stale": True,
+        "failures": 0,
+        "next_retry": 0.0,
     }
     _kept_prompts.move_to_end(key)
     while len(_kept_prompts) > PROMPT_KEEPER_MAX:
@@ -9953,29 +10008,71 @@ async def prompt_keeper_once(now: float | None = None) -> str:
     if not stale:
         return "warm"
     resident = await _router_resident_ids()
+    attempted = False
+    resident_seen = False
+    waiting = False
     for key in stale:
         entry = _kept_prompts[key]
+        # In a backoff window: not this pass, and silent (one log line per change, not per try).
+        if entry.get("next_retry", 0.0) > now:
+            waiting = True
+            continue
         backend = (await resolve_router_model(entry["model"], reload=False))["backend_model"]
         if backend not in resident:
             continue  # never load a model just to warm it; the next request marks it again
+        resident_seen = True
+        engine = engine_for_backend_model(backend)
+        # A prompt that cannot fit the context loaded right now would only be refused again, so
+        # it is not replayed. The entry is kept: if a clean load widens the context (see safe
+        # settings) a later pass warms it. Silent, because skipping is not a change to the entry.
+        if not await _prompt_fits_in_context(entry, engine):
+            continue
         headers = {PROMPT_KEEPER_HEADER: "1"}
         if entry["source"]:
             headers["x-request-source"] = entry["source"]
         started = time.time()
+        attempted = True
         resp = await client_httpx.post(
             f"http://127.0.0.1:11434{entry['path']}", json=entry["body"], headers=headers,
             timeout=httpx.Timeout(180.0),
         )
-        if resp.status_code != 200:
-            logger.warning(f"[prompt-keeper] replay for {entry['model']} answered HTTP {resp.status_code}")
-            return "failed"
-        entry["stale"] = False
-        logger.info(
-            f"[prompt-keeper] kept a {entry['chars']}-character system prompt warm for {entry['model']} "
-            f"({time.time() - started:.1f}s)"
+        if resp.status_code == 200:
+            entry["stale"] = False
+            entry["failures"] = 0
+            entry["next_retry"] = 0.0
+            logger.info(
+                f"[prompt-keeper] kept a {entry['chars']}-character system prompt warm for {entry['model']} "
+                f"({time.time() - started:.1f}s)"
+            )
+            return "warmed"
+        status = resp.status_code
+        if status in PROMPT_KEEPER_UNRECOVERABLE_CODES:
+            # The replay can never succeed for this prompt (for example it does not fit): forget it.
+            logger.warning(
+                f"[prompt-keeper] replay for {entry['model']} answered HTTP {status}; the prompt can never "
+                f"succeed, forgetting entry"
+            )
+            _kept_prompts.pop(key, None)
+            continue
+        # Recoverable failure (503 and friends): back off before the next try, one log line per failure.
+        failures = entry.get("failures", 0) + 1
+        entry["failures"] = failures
+        if failures >= PROMPT_KEEPER_MAX_FAILURES:
+            logger.warning(
+                f"[prompt-keeper] replay for {entry['model']} failed {failures} times in a row "
+                f"(last HTTP {status}); forgetting entry"
+            )
+            _kept_prompts.pop(key, None)
+            continue
+        delay = min(PROMPT_KEEPER_RETRY_BASE_S * (2 ** (failures - 1)), PROMPT_KEEPER_RETRY_MAX_S)
+        entry["next_retry"] = now + delay
+        logger.warning(
+            f"[prompt-keeper] replay for {entry['model']} answered HTTP {status} "
+            f"(failure {failures} of {PROMPT_KEEPER_MAX_FAILURES}); next try in {delay:.0f}s"
         )
-        return "warmed"
-    return "not-loaded"
+    if attempted:
+        return "failed"
+    return "waiting" if (waiting or resident_seen) else "not-loaded"
 
 
 async def prompt_keeper_loop() -> None:
