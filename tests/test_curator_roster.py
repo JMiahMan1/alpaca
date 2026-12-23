@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from curator.reviewer import rank_reviewer_routes
+from curator.reviewer import is_strong_reviewer, rank_reviewer_routes
 from curator.roster import create_roster
 from curator.store import Store, utc_now_iso
 from tests.curator_fakes import FakeHarness, local_route_row, route_row, seed_catalog, seed_probe_ok
@@ -512,7 +512,6 @@ def test_reviewer_choice_table_20_cases(tmp_path):
     Old: is_strong_reviewer (boolean, based on family in STRONG_REVIEW_FAMILIES)
     New: review rating (continuous 0-100, from roster)
     """
-    from curator.reviewer import is_strong_reviewer, STRONG_REVIEW_FAMILIES
     store = Store(tmp_path / "curator.db")
     harness = FakeHarness()
 
@@ -578,12 +577,9 @@ def test_reviewer_choice_table_20_cases(tmp_path):
             reviewer_card = next((c for c in curator.roster.get_all_cards().values() if c.native_id == native), None)
             reviewer_review = reviewer_card.get_rating("review") if reviewer_card else 0
             reviewer_name = reviewer_card.model_id if reviewer_card else "UNKNOWN"
-            reviewer_native = reviewer_card.native_id if reviewer_card else ""
-            reviewer_strong = is_strong_reviewer({"family": reviewer_card.family, "native_id": reviewer_native}) if reviewer_card else False
         else:
             reviewer_review = 0
             reviewer_name = "NONE (wait)"
-            reviewer_strong = False
 
         # Determine old choice: old system picked first strong reviewer not author
         old_reviewer = "NONE (wait)"

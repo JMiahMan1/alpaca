@@ -28,7 +28,6 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import os
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -305,10 +304,10 @@ class ModelRoster:
     def _load_cards(self) -> None:
         """Load model cards from database routes table. One card per route."""
         routes = self.curator.catalog.routes()
-        
+
         # Collect all route_ids for batch queries
         route_ids = [str(route["id"]) for route in routes]
-        
+
         # Batch fetch probe states for all routes - single query
         probe_states: dict[str, dict[str, Any]] = {}
         if route_ids:
@@ -336,7 +335,7 @@ class ModelRoster:
                         "started_at": row["started_at"],
                         "reset_at": row["reset_at"],
                     }
-        
+
         # Batch fetch route_health for all routes - single query
         health_data: dict[str, str | None] = {}
         if route_ids:
