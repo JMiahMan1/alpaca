@@ -4,7 +4,6 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Code Review - Alpaca Curator</title>
-    <link rel="stylesheet" href="/static/css/style.css">
     <link rel="stylesheet" href="/static/css/curator-review.css">
 </head>
 <body>
@@ -29,25 +28,11 @@
                     </a>
                     <h1 class="curator-review-title" id="curator-review-title">Code Review</h1>
                 </div>
-                <div class="curator-review-header-right">
-                    <span class="curator-review-meta" id="curator-review-job-meta"></span>
-                </div>
             </header>
 
-            <!-- Context cards: why, brief, AI summary, change size -->
+            <!-- Question line, with the details behind "More" -->
             <div id="curator-review-context" class="curator-review-context d-none">
                 <!-- Populated by JS -->
-            </div>
-
-            <!-- Brief (collapsible) -->
-            <div id="curator-review-job-brief" class="curator-review-brief d-none">
-                <div class="curator-review-brief-header">
-                    <span class="curator-review-brief-label">Original Brief</span>
-                    <button type="button" class="curator-review-brief-toggle" aria-expanded="true" aria-controls="curator-review-brief-text">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
-                    </button>
-                </div>
-                <div class="curator-review-brief-text" id="curator-review-brief-text"></div>
             </div>
 
             <!-- Main content area: files list + diff -->
@@ -154,7 +139,6 @@
     <!-- Scripts -->
     <script src="/static/js/curator-review-api.js"></script>
     <script src="/static/js/curator-review-diff.js"></script>
-    <script src="/static/js/curator-review-comments.js"></script>
     <script src="/static/js/curator-review-editor.js"></script>
     <script src="/static/js/curator-review-page.js"></script>
 </body>

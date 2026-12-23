@@ -567,17 +567,59 @@ async function saveEditorFile(reviewState) {
             const errorType = err.data.error;
             
             if (errorType === 'stale') {
-                // Another file was changed - reload and retry with new head_sha
+                // The code changed meanwhile. Keep the person's text: refresh
+                // the head sha and this file's blob sha from the server, then
+                // retry the same content once. Only a second conflict opens the
+                // side-by-side resolution.
+                const userContent = textarea.value;
+                const file = reviewState.editorFiles[reviewState.editorCurrentFile];
                 const newHeadSha = err.data.head_sha;
-                if (newHeadSha) {
-                    reviewState.headSha = newHeadSha;
+                if (newHeadSha) reviewState.headSha = newHeadSha;
+                if (statusEl) statusEl.replaceChildren(createElement('span', 'curator-muted',
+                    'The code changed meanwhile. Keeping your text and saving on top of the newest version...'));
+                let freshBlob = null;
+                try {
+                    const params = new URLSearchParams();
+                    params.append('path', file.path);
+                    const res = await window.curatorReviewAPI.getJson(`jobs/${encodeURIComponent(reviewState.jobId)}/file?${params.toString()}`);
+                    freshBlob = res.blob_sha || null;
+                } catch (_e) { /* fall back to the sha we already hold */ }
+                try {
+                    const retry = await window.curatorReviewAPI.postJson(`jobs/${encodeURIComponent(reviewState.jobId)}/edits`, {
+                        files: [{
+                            path: file.path,
+                            content: userContent,
+                            blob_sha: freshBlob || file.blob_sha || null,
+                        }],
+                        message: 'Manual change from code review',
+                        head_sha: reviewState.headSha,
+                        idempotency_key: reviewState.editorIdempotencyKey,
+                    });
+                    if (retry.head_sha) reviewState.headSha = retry.head_sha;
+                    file.content = userContent;
+                    file.originalContent = userContent;
+                    file.blob_sha = freshBlob || file.blob_sha;
+                    file.dirty = false;
+                    if (statusEl) statusEl.replaceChildren(createElement('span', 'curator-ok',
+                        'Saved. Your text is in, on top of the newest changes.'));
+                    saveBtn.textContent = 'Save Changes';
+                    saveBtn.disabled = false;
+                    delete reviewState.editorIdempotencyKey;
+                    await window.curatorReviewPage.loadReview();
+                    return;
+                } catch (retryErr) {
+                    // Still conflicting: show the side-by-side resolution, text intact.
+                    textarea.value = userContent;
+                    if (retryErr.status === 409 && retryErr.data && retryErr.data.blob_sha) {
+                        await handleBlobConflict(retryErr, reviewState, textarea, statusEl, saveBtn);
+                        return;
+                    }
+                    if (statusEl) statusEl.replaceChildren(createElement('span', 'curator-error',
+                        'Still conflicting: ' + (retryErr.data && retryErr.data.detail || retryErr.message) + ' Your text is kept in the editor.'));
+                    saveBtn.textContent = 'Save Changes';
+                    saveBtn.disabled = false;
+                    return;
                 }
-                if (statusEl) statusEl.replaceChildren(createElement('span', 'curator-error', 
-                    'Another file was modified. Reloading with latest changes...'));
-                await window.curatorReviewPage.loadReview();
-                // Reopen editor with new state
-                setTimeout(() => openEditor(reviewState), 500);
-                return;
             } else if (errorType === 'uncommitted') {
                 // Uncommitted changes in working tree
                 const path = err.data.path || 'unknown file';

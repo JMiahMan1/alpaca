@@ -1,511 +1,399 @@
-// Curator Review Diff View module - handles diff rendering and interactions
+// Curator Review diff rendering: file blocks, per-line comment threads,
+// intra-line change highlighting, and folding of unchanged runs.
 (function () {
+    'use strict';
 
-function escapeHtml(value) {
-    return String(value == null ? '' : value)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
+    // A run of unchanged lines longer than this collapses to a "Show 20 more"
+    // expander. The first lines of the run stay visible for orientation.
+    const FOLD_OVER = 24;
+    const FOLD_STEP = 20;
+    const FOLD_KEEP = 4;
 
-function createElement(tag, className, textContent, attributes) {
-    const el = document.createElement(tag);
-    if (className) el.className = className;
-    if (textContent !== undefined && textContent !== null) el.textContent = textContent;
-    if (attributes) {
-        Object.entries(attributes).forEach(([key, value]) => {
-            if (key === 'dataset') {
-                Object.entries(value).forEach(([dk, dv]) => el.dataset[dk] = dv);
+    function escapeHtml(value) {
+        return String(value == null ? '' : value)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function createElement(tag, className, textContent, attributes) {
+        const e = document.createElement(tag);
+        if (className) e.className = className;
+        if (textContent !== undefined && textContent !== null) e.textContent = textContent;
+        if (attributes) {
+            Object.entries(attributes).forEach(([key, value]) => {
+                if (key === 'dataset') {
+                    Object.entries(value).forEach(([dk, dv]) => { e.dataset[dk] = dv; });
+                } else {
+                    e.setAttribute(key, value);
+                }
+            });
+        }
+        return e;
+    }
+
+    function createText(t) { return document.createTextNode(t); }
+
+    function svgIcon(d, size) {
+        const ns = 'http://www.w3.org/2000/svg';
+        const s = document.createElementNS(ns, 'svg');
+        s.setAttribute('viewBox', '0 0 24 24');
+        s.setAttribute('width', size || 14);
+        s.setAttribute('height', size || 14);
+        s.setAttribute('fill', 'none');
+        s.setAttribute('stroke', 'currentColor');
+        s.setAttribute('stroke-width', '2');
+        s.setAttribute('stroke-linecap', 'round');
+        s.setAttribute('stroke-linejoin', 'round');
+        s.setAttribute('aria-hidden', 'true');
+        const p = document.createElementNS(ns, 'path');
+        p.setAttribute('d', d);
+        s.appendChild(p);
+        return s;
+    }
+
+    // Word-level intra-line diff so the changed words read stronger.
+    function computeInlineDiff(oldText, newText) {
+        const oldWords = String(oldText || '').split(/(\s+)/);
+        const newWords = String(newText || '').split(/(\s+)/);
+        const m = oldWords.length, n = newWords.length;
+        if (m * n > 250000) return null; // keep huge lines cheap
+        const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+        for (let i = 1; i <= m; i++) {
+            for (let j = 1; j <= n; j++) {
+                dp[i][j] = oldWords[i - 1] === newWords[j - 1]
+                    ? dp[i - 1][j - 1] + 1
+                    : Math.max(dp[i - 1][j], dp[i][j - 1]);
+            }
+        }
+        const out = [];
+        let i = m, j = n;
+        while (i > 0 || j > 0) {
+            if (i > 0 && j > 0 && oldWords[i - 1] === newWords[j - 1]) {
+                out.unshift({ type: 'context', text: oldWords[i - 1] });
+                i--; j--;
+            } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
+                out.unshift({ type: 'add', text: newWords[j - 1] });
+                j--;
+            } else if (i > 0) {
+                out.unshift({ type: 'del', text: oldWords[i - 1] });
+                i--;
+            }
+        }
+        return out;
+    }
+
+    function renderInlineDiff(parts) {
+        const span = createElement('span');
+        parts.forEach(part => {
+            if (part.type === 'add') span.appendChild(createElement('span', 'curator-inline-add', part.text));
+            else if (part.type === 'del') span.appendChild(createElement('span', 'curator-inline-del', part.text));
+            else span.appendChild(createText(part.text));
+        });
+        return span;
+    }
+
+    function relTime(iso) {
+        const then = new Date(iso).getTime();
+        if (!iso || Number.isNaN(then)) return '';
+        const secs = Math.max(0, Math.round((Date.now() - then) / 1000));
+        if (secs < 60) return `${secs}s ago`;
+        if (secs < 3600) return `${Math.round(secs / 60)}m ago`;
+        if (secs < 86400) return `${Math.round(secs / 3600)}h ago`;
+        return `${Math.round(secs / 86400)}d ago`;
+    }
+
+    function severityLabel(sev) {
+        if (sev === 'high') return 'High';
+        if (sev === 'medium') return 'Medium';
+        if (sev === 'low') return 'Low';
+        return '';
+    }
+
+    // One comment bubble: human notes and AI findings look different.
+    function createCommentElement(comment) {
+        const kind = comment.author_kind === 'ai' ? 'ai' : (comment.author_kind === 'person' ? 'human' : 'system');
+        const wrap = createElement('div', `curator-comment curator-comment-${kind}`, null, {
+            dataset: { commentId: comment.id || '' },
+        });
+        const header = createElement('div', 'curator-comment-header');
+        const type = createElement('span', 'curator-comment-type', kind === 'ai' ? 'AI finding' : (kind === 'human' ? 'You' : 'Note'));
+        if (comment.severity && kind === 'ai') type.textContent += ` - ${severityLabel(comment.severity)}`;
+        header.appendChild(type);
+        if (comment.author) header.appendChild(createElement('span', 'curator-comment-author', comment.author));
+        if (comment.created_at) header.appendChild(createElement('span', 'curator-comment-time', relTime(comment.created_at)));
+        wrap.appendChild(header);
+        wrap.appendChild(createElement('div', 'curator-comment-body', comment.body || ''));
+        if (comment.suggestion) {
+            const sug = createElement('div', 'curator-comment-suggestion');
+            sug.appendChild(createElement('span', 'curator-muted', 'Suggested change:'));
+            sug.appendChild(createElement('code', null, comment.suggestion));
+            wrap.appendChild(sug);
+        }
+        // An AI finding can be resolved once it is dealt with.
+        if (kind === 'ai' && !comment.resolved && comment.id) {
+            const resolve = createElement('button', 'btn btn-secondary btn-sm curator-resolve-btn', 'Resolve', {
+                attributes: { type: 'button' },
+            });
+            resolve.onclick = async () => {
+                resolve.disabled = true;
+                try {
+                    await window.curatorReviewAPI.patchJson(`comments/${encodeURIComponent(comment.id)}`, { resolved: true });
+                    await window.curatorReviewPage.loadReview();
+                } catch (err) {
+                    window.curatorReviewPage.setStatus(`Could not resolve: ${err.message}`, 'error');
+                    resolve.disabled = false;
+                }
+            };
+            header.appendChild(resolve);
+        }
+        return wrap;
+    }
+
+    // The comment thread under one line: existing comments plus the draft box.
+    function buildThread(lineKey, comments, state) {
+        const thread = createElement('div', 'curator-comment-thread');
+        thread.dataset.lineKey = lineKey;
+        // AI findings stand at their line: they start open. Human threads start
+        // closed and open when the line number is tapped.
+        const hasAI = comments.some(c => c.author_kind === 'ai');
+        if (!hasAI) thread.classList.add('d-none');
+        comments.forEach(c => thread.appendChild(createCommentElement(c)));
+
+        const form = createElement('form', 'curator-comment-form');
+        const label = createElement('label', 'curator-comment-form-label', 'Add a comment');
+        const path = lineKey.split(':').slice(0, -1).join(':');
+        const line = parseInt(lineKey.split(':').pop(), 10) || 0;
+        label.setAttribute('for', `comment-${CSS.escape(lineKey)}`);
+        const ta = createElement('textarea', 'curator-comment-input', '', {
+            attributes: { id: `comment-${CSS.escape(lineKey)}`, placeholder: 'What should change here?', maxlength: '2000', rows: '3', 'aria-label': `Comment on ${path} line ${line}` },
+        });
+        const draft = state.drafts.get(lineKey);
+        if (draft && draft.body) ta.value = draft.body;
+        ta.addEventListener('input', () => {
+            const d = state.drafts.get(lineKey) || { path, side: 'new', line, start_line: line };
+            d.body = ta.value;
+            state.drafts.set(lineKey, d);
+            window.curatorReviewPage.saveDrafts();
+        });
+
+        const actions = createElement('div', 'curator-comment-form-actions');
+        const submit = createElement('button', 'btn btn-primary btn-sm', 'Comment', { attributes: { type: 'submit' } });
+        const cancel = createElement('button', 'btn btn-secondary btn-sm', 'Cancel', { attributes: { type: 'button' } });
+        actions.append(cancel, submit);
+        form.append(label, ta, actions);
+
+        cancel.onclick = (e) => {
+            e.preventDefault();
+            ta.value = '';
+            state.drafts.delete(lineKey);
+            window.curatorReviewPage.saveDrafts();
+            thread.classList.add('d-none');
+        };
+        form.onsubmit = async (e) => {
+            e.preventDefault();
+            const body = ta.value.trim();
+            if (!body) return;
+            submit.disabled = true;
+            window.curatorReviewPage.setStatus('Posting your comment...', 'info');
+            try {
+                await window.curatorReviewAPI.postJson(`jobs/${encodeURIComponent(state.jobId)}/comments`, {
+                    path, side: 'new', line, start_line: line, body, head_sha: state.headSha,
+                });
+                state.drafts.delete(lineKey);
+                window.curatorReviewPage.saveDrafts();
+                window.curatorReviewPage.setStatus('Comment posted.', 'success');
+                await window.curatorReviewPage.loadReview();
+            } catch (err) {
+                submit.disabled = false;
+                window.curatorReviewPage.setStatus(`The comment did not post: ${err.message}`, 'error');
+            }
+        };
+        thread.appendChild(form);
+        return thread;
+    }
+
+    // Fold a run of unchanged lines: keep the first few, hide the rest behind
+    // a "Show 20 more" button that reveals FOLD_STEP lines per press.
+    function foldContextRun(run, container) {
+        run.forEach((item, idx) => {
+            if (idx < FOLD_KEEP) {
+                container.appendChild(item.node);
             } else {
-                el.setAttribute(key, value);
+                item.node.classList.add('d-none');
+                item.folded = true;
+                container.appendChild(item.node);
             }
         });
-    }
-    return el;
-}
-
-function createText(text) {
-    return document.createTextNode(text);
-}
-
-// Compute intra-line diff for changed words
-function computeInlineDiff(oldText, newText) {
-    // Simple word-level diff
-    const oldWords = oldText.split(/(\s+)/);
-    const newWords = newText.split(/(\s+)/);
-    
-    const m = oldWords.length;
-    const n = newWords.length;
-    const dp = Array(m + 1).fill(null).map(() => Array(n + 1).fill(0));
-    
-    for (let i = 1; i <= m; i++) {
-        for (let j = 1; j <= n; j++) {
-            if (oldWords[i - 1] === newWords[j - 1]) {
-                dp[i][j] = dp[i - 1][j - 1] + 1;
+        const hidden = run.length - FOLD_KEEP;
+        if (hidden <= 0) return;
+        const btn = createElement('button', 'curator-diff-fold', null, { attributes: { type: 'button' } });
+        btn.appendChild(svgIcon('M6 9l6 6 6-6', 14));
+        const label = createElement('span', null, `Show ${Math.min(FOLD_STEP, hidden)} more unchanged line${Math.min(FOLD_STEP, hidden) === 1 ? '' : 's'}`);
+        btn.appendChild(label);
+        btn.onclick = () => {
+            const stillFolded = run.filter(item => item.folded);
+            stillFolded.slice(0, FOLD_STEP).forEach(item => {
+                item.node.classList.remove('d-none');
+                item.folded = false;
+            });
+            const left = run.filter(item => item.folded).length;
+            if (left > 0) {
+                label.textContent = `Show ${Math.min(FOLD_STEP, left)} more unchanged line${Math.min(FOLD_STEP, left) === 1 ? '' : 's'}`;
             } else {
-                dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
+                btn.remove();
             }
-        }
+        };
+        container.appendChild(btn);
     }
-    
-    const result = [];
-    let i = m, j = n;
-    
-    while (i > 0 || j > 0) {
-        if (i > 0 && j > 0 && oldWords[i - 1] === newWords[j - 1]) {
-            result.unshift({ type: 'context', text: oldWords[i - 1] });
-            i--; j--;
-        } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
-            result.unshift({ type: 'add', text: newWords[j - 1] });
-            j--;
-        } else if (i > 0) {
-            result.unshift({ type: 'del', text: oldWords[i - 1] });
-            i--;
-        }
-    }
-    
-    return result;
-}
 
-function renderInlineDiff(inlineDiff) {
-    const container = createElement('span');
-    inlineDiff.forEach(part => {
-        if (part.type === 'context') {
-            container.appendChild(createText(part.text));
-        } else if (part.type === 'add') {
-            const span = createElement('span', 'curator-inline-add', part.text);
-            container.appendChild(span);
-        } else if (part.type === 'del') {
-            const span = createElement('span', 'curator-inline-del', part.text);
-            container.appendChild(span);
-        }
-    });
-    return container;
-}
+    // One side of a line: its gutter (tap to comment) and its code.
+    function buildSide(file, line, type, commentsByLocation, state, handlers) {
+        const side = createElement('div', `curator-diff-side curator-side-${type}`);
+        const lineKey = `${file.path}:${(line && (line.new || line.old)) || 0}`;
+        const comments = commentsByLocation[lineKey] || [];
 
-// Parse the structured diff JSON from the API
-function parseStructuredDiff(diffData) {
-    if (!diffData || !diffData.files) return [];
-    return diffData.files.map(file => ({
-        path: file.path,
-        oldPath: file.old_path,
-        status: file.status,
-        additions: file.additions,
-        deletions: file.deletions,
-        generated: file.generated,
-        tooLarge: file.too_large,
-        binary: file.binary,
-        hunks: (file.hunks || []).map(hunk => ({
-            header: hunk.header,
-            oldStart: hunk.old_start,
-            oldLines: hunk.old_lines,
-            newStart: hunk.new_start,
-            newLines: hunk.new_lines,
-            lines: (hunk.lines || []).map(line => ({
-                type: line.type, // 'context' | 'add' | 'del'
-                oldNum: line.old,
-                newNum: line.new,
-                content: line.text
-            }))
-        }))
-    }));
-}
-
-// Render a comment using DOM elements
-function createCommentElement(comment) {
-    const wrapper = createElement('div', `curator-comment ${commentTypeClass(comment.author_kind)}`, null, {
-        dataset: { commentId: comment.id }
-    });
-
-    const header = createElement('div', 'curator-comment-header');
-    const typeSpan = createElement('span', 'curator-comment-type', commentTypeLabel(comment.author_kind));
-    if (comment.severity) {
-        typeSpan.classList.add(severityClass(comment.severity));
-    }
-    const authorSpan = createElement('span', 'curator-comment-author', comment.author);
-    const timeSpan = createElement('span', 'curator-comment-time', relTime(comment.created_at));
-    header.append(typeSpan, authorSpan, timeSpan);
-
-    const body = createElement('div', 'curator-comment-body', comment.body);
-
-    // Resolve button for AI findings
-    if (comment.author_kind === 'ai' && !comment.resolved) {
-        const resolveBtn = createElement('button', 'btn btn-secondary btn-sm curator-resolve-btn', 'Resolve', {
-            dataset: { commentId: comment.id }
+        const gutter = createElement('button', 'curator-diff-line-gutter', null, {
+            attributes: {
+                type: 'button',
+                'aria-label': `Comment on ${file.path} line ${(line && (line.new || line.old)) || ''}`,
+                'aria-expanded': String(comments.some(c => c.author_kind === 'ai')),
+            },
         });
-        header.appendChild(resolveBtn);
+        gutter.appendChild(createElement('span', 'curator-diff-line-num', line && line.old != null ? String(line.old) : ''));
+        gutter.appendChild(createElement('span', 'curator-diff-line-num', line && line.new != null ? String(line.new) : ''));
+        const bubble = createElement('span', `curator-comment-toggle ${comments.length ? 'curator-comment-toggle-has' : ''}`);
+        bubble.appendChild(svgIcon('M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z', 13));
+        if (comments.length) bubble.setAttribute('data-count', String(comments.length));
+        gutter.appendChild(bubble);
+        gutter.onclick = () => (handlers.onComment || (() => { }))(lineKey, gutter);
+        side.appendChild(gutter);
+
+        const content = createElement('div', 'curator-diff-line-content');
+        content.appendChild(createElement('span', 'curator-diff-line-prefix', type === 'add' ? '+' : (type === 'del' ? '-' : '')));
+        content.appendChild(createElement('span', 'curator-diff-line-text', line && line.text != null ? String(line.text) : ''));
+        side.appendChild(content);
+        return { side, lineKey, comments };
     }
 
-    // Suggestion display
-    if (comment.suggestion) {
-        const suggestionDiv = createElement('div', 'curator-comment-suggestion');
-        const label = createElement('span', 'curator-muted', 'Suggested change:');
-        const code = createElement('code', null, comment.suggestion);
-        suggestionDiv.append(label, code);
-        wrapper.append(header, body, suggestionDiv);
-    } else {
-        wrapper.append(header, body);
-    }
+    // One file: header with status and counts, then hunks. Removed and added
+    // lines pair into rows so the layout can go side by side as a choice.
+    function createFileDiffElement(file, commentsByLocation, headSha, viewedFiles, state, handlers) {
+        handlers = handlers || {};
+        const wrapper = createElement('div', 'curator-diff-file');
+        wrapper.dataset.file = file.path;
 
-    return wrapper;
-}
+        const header = createElement('div', 'curator-diff-file-header');
+        header.appendChild(createElement('span', `curator-pill curator-diff-status-${file.status}`, file.status));
+        header.appendChild(createElement('code', null, file.path));
+        header.appendChild(createElement('span', 'curator-muted', `+${file.additions || 0} -${file.deletions || 0}`));
 
-function commentTypeClass(authorKind) {
-    if (authorKind === 'person') return 'curator-comment-human';
-    if (authorKind === 'ai') return 'curator-comment-ai';
-    return 'curator-comment-unknown';
-}
+        const viewedKey = `${headSha}:${file.path}`;
+        const isViewed = viewedFiles.has(viewedKey);
+        const viewBtn = createElement('button', `curator-view-toggle btn btn-sm ${isViewed ? 'viewed' : ''}`, isViewed ? 'Viewed' : 'Mark viewed', {
+            dataset: { file: file.path },
+            attributes: { type: 'button', 'aria-pressed': String(isViewed), 'aria-label': `Mark ${file.path} as viewed` },
+        });
+        viewBtn.onclick = () => (handlers.onToggleViewed || (() => { }))(file.path);
+        header.appendChild(viewBtn);
+        wrapper.appendChild(header);
 
-function commentTypeLabel(authorKind) {
-    if (authorKind === 'person') return 'Human';
-    if (authorKind === 'ai') return 'AI finding';
-    return 'Unknown';
-}
+        if (file.binary) {
+            wrapper.appendChild(createElement('div', 'curator-diff-notice', 'This is a binary file, so there is nothing to read here.'));
+            return wrapper;
+        }
+        if (file.too_large) {
+            wrapper.appendChild(createElement('div', 'curator-diff-notice', 'This file is too large to show in full. Open it in the editor to see everything.'));
+        } else if (file.generated) {
+            wrapper.appendChild(createElement('div', 'curator-diff-notice', 'This file was generated, so small differences are normal.'));
+        }
 
-function severityClass(severity) {
-    if (severity === 'high') return 'curator-severity-high';
-    if (severity === 'medium') return 'curator-severity-medium';
-    if (severity === 'low') return 'curator-severity-low';
-    return '';
-}
+        const hunksBox = createElement('div', 'curator-diff-hunks');
+        (file.hunks || []).forEach(hunk => {
+            const hunkEl = createElement('div', 'curator-diff-hunk');
+            if (hunk.header) hunkEl.appendChild(createElement('div', 'curator-diff-hunk-header', hunk.header));
 
-function severityLabel(severity) {
-    if (severity === 'high') return 'High';
-    if (severity === 'medium') return 'Medium';
-    if (severity === 'low') return 'Low';
-    return '';
-}
+            let contextRun = [];
+            const flushRun = () => {
+                if (contextRun.length > FOLD_OVER) {
+                    foldContextRun(contextRun, hunkEl);
+                } else {
+                    contextRun.forEach(item => hunkEl.appendChild(item.node));
+                }
+                contextRun = [];
+            };
 
-function relTime(iso) {
-    const then = new Date(iso).getTime();
-    if (!iso || Number.isNaN(then)) return '';
-    const secs = Math.max(0, Math.round((Date.now() - then) / 1000));
-    if (secs < 60) return `${secs}s ago`;
-    if (secs < 3600) return `${Math.round(secs / 60)}m ago`;
-    if (secs < 86400) return `${Math.round(secs / 3600)}h ago`;
-    return `${Math.round(secs / 86400)}d ago`;
-}
+            const emitPair = (delLine, addLine) => {
+                const row = createElement('div', 'curator-diff-line curator-diff-pair');
+                if (delLine) row.classList.add('has-del');
+                if (addLine) row.classList.add('has-add');
+                const delSide = buildSide(file, delLine, delLine ? 'del' : 'empty', commentsByLocation, state, handlers);
+                const addSide = buildSide(file, addLine, addLine ? 'add' : 'empty', commentsByLocation, state, handlers);
+                // Changed words read stronger inside a matched pair.
+                if (delLine && addLine) {
+                    const parts = computeInlineDiff(delLine.text, addLine.text);
+                    if (parts) {
+                        const setText = (built, wanted) => {
+                            const span = built.side.querySelector('.curator-diff-line-text');
+                            if (span) span.replaceChildren(renderInlineDiff(parts.filter(p => p.type === 'context' || p.type === wanted)));
+                        };
+                        setText(delSide, 'del');
+                        setText(addSide, 'add');
+                    }
+                }
+                row.append(delSide.side, addSide.side);
+                const anyKey = addLine ? addSide.lineKey : delSide.lineKey;
+                const comments = addLine ? addSide.comments : delSide.comments;
+                if (comments.length) {
+                    row.appendChild(buildThread(anyKey, comments, state));
+                }
+                return row;
+            };
 
-// Render a file diff using DOM elements
-function createFileDiffElement(file, commentsByLocation, headSha, viewedFiles, reviewState) {
-    const wrapper = createElement('div', 'curator-diff-file', null, {
-        dataset: { file: file.path }
-    });
-
-    // File header with status and +/- counts
-    const header = createElement('div', 'curator-diff-file-header');
-    const statusBadge = createElement('span', `curator-pill curator-diff-status-${file.status}`, file.status);
-    const pathSpan = createElement('code', null, file.path);
-    const statsSpan = createElement('span', 'curator-muted', `(+${file.additions} -${file.deletions})`);
-    
-    // Viewed tick
-    const viewedKey = `viewed:${headSha}:${file.path}`;
-    const isViewed = viewedFiles.has(viewedKey);
-    const viewBtn = createElement('button', `btn btn-sm curator-view-toggle ${isViewed ? 'viewed' : ''}`, isViewed ? '✓ Viewed' : 'Mark viewed', {
-        dataset: { file: file.path }
-    });
-
-    header.append(statusBadge, pathSpan, statsSpan, viewBtn);
-
-    // Fold generated/large/binary files
-    if (file.binary) {
-        const notice = createElement('div', 'curator-diff-notice curator-muted', 'Binary file - no diff available');
-        wrapper.append(header, notice);
+            const lines = hunk.lines || [];
+            let i = 0;
+            while (i < lines.length) {
+                const line = lines[i];
+                const type = line.type === 'add' ? 'add' : (line.type === 'del' ? 'del' : 'context');
+                if (type === 'del') {
+                    flushRun();
+                    const dels = [];
+                    let j = i;
+                    while (j < lines.length && lines[j].type === 'del') dels.push(lines[j++]);
+                    const adds = [];
+                    while (j < lines.length && lines[j].type === 'add') adds.push(lines[j++]);
+                    const pairs = Math.max(dels.length, adds.length);
+                    for (let k = 0; k < pairs; k++) hunkEl.appendChild(emitPair(dels[k], adds[k]));
+                    i = j;
+                } else if (type === 'add') {
+                    flushRun();
+                    hunkEl.appendChild(emitPair(null, line));
+                    i += 1;
+                } else {
+                    const row = createElement('div', 'curator-diff-line curator-diff-context');
+                    const side = buildSide(file, line, 'context', commentsByLocation, state, handlers);
+                    row.appendChild(side.side);
+                    if (side.comments.length) row.appendChild(buildThread(side.lineKey, side.comments, state));
+                    contextRun.push({ node: row, folded: false });
+                    i += 1;
+                }
+            }
+            flushRun();
+            hunksBox.appendChild(hunkEl);
+        });
+        wrapper.appendChild(hunksBox);
         return wrapper;
     }
-    if (file.tooLarge) {
-        const notice = createElement('div', 'curator-diff-notice curator-muted', 'File too large to display fully');
-        wrapper.append(header, notice);
-    }
-    if (file.generated) {
-        const notice = createElement('div', 'curator-diff-notice curator-muted', 'Generated file');
-        header.appendChild(notice);
-    }
 
-    const hunksContainer = createElement('div', 'curator-diff-hunks');
-    file.hunks.forEach((hunk, hunkIndex) => {
-        const hunkEl = createElement('div', 'curator-diff-hunk');
-        
-        // Hunk header
-        const hunkHeader = createElement('div', 'curator-diff-hunk-header', hunk.header);
-        hunkEl.appendChild(hunkHeader);
-
-        hunk.lines.forEach(line => {
-            const lineEl = createElement('div', `curator-diff-line ${line.type === 'add' ? 'curator-diff-add' : (line.type === 'del' ? 'curator-diff-del' : '')}`);
-            
-            const gutter = createElement('div', 'curator-diff-line-gutter');
-            
-            const oldNum = line.oldNum != null ? createElement('span', 'curator-diff-line-num curator-diff-old-num', String(line.oldNum), { dataset: { line: String(line.oldNum) } }) : createElement('span', 'curator-diff-line-num curator-diff-old-num');
-            const newNum = line.newNum != null ? createElement('span', 'curator-diff-line-num curator-diff-new-num', String(line.newNum), { dataset: { line: String(line.newNum) } }) : createElement('span', 'curator-diff-line-num curator-diff-new-num');
-            
-            // Comment toggle button
-            const lineKey = `${file.path}:${line.newNum || line.oldNum}`;
-            const comments = commentsByLocation[lineKey] || [];
-            const hasComments = comments.length > 0;
-            const commentBtn = createElement('button', `curator-comment-toggle ${hasComments ? 'curator-comment-toggle-has' : ''}`, '💬', {
-                dataset: { lineKey },
-                attributes: { 'aria-label': `${comments.length} comment${comments.length === 1 ? '' : 's'}` }
-            });
-            commentBtn.style.minWidth = '44px';
-            commentBtn.style.minHeight = '44px';
-
-            gutter.append(oldNum, newNum, commentBtn);
-
-            const content = createElement('div', 'curator-diff-line-content');
-            const prefix = createElement('span', 'curator-diff-line-prefix', line.type === 'add' ? '+' : (line.type === 'del' ? '-' : ' '));
-            
-            // For modified lines (add+del pairs), show inline diff
-            // This is a simplified version - in reality we'd need to match add/del pairs
-            const text = createElement('span', 'curator-diff-line-text', line.content);
-            content.append(prefix, text);
-
-            // Comment thread (initially hidden)
-            const thread = createElement('div', 'curator-comment-thread d-none', null, { dataset: { lineKey } });
-            comments.forEach(c => thread.appendChild(createCommentElement(c)));
-            
-            // Comment form
-            const form = createElement('form', 'curator-comment-form', null, { dataset: { lineKey } });
-            const textarea = createElement('textarea', 'curator-comment-input', '', {
-                attributes: { placeholder: 'Add a comment...', maxlength: '2000', 'aria-label': 'Comment', rows: '3' }
-            });
-            textarea.style.minHeight = '80px';
-            
-            // Restore draft if exists
-            const draft = reviewState.draftComments.get(lineKey);
-            if (draft && draft.body) {
-                textarea.value = draft.body;
-            }
-            
-            // Save draft on input
-            textarea.addEventListener('input', () => {
-                const draftData = reviewState.draftComments.get(lineKey) || { path: '', side: 'new', line: 0, start_line: 0 };
-                draftData.body = textarea.value;
-                reviewState.draftComments.set(lineKey, draftData);
-                saveDrafts(reviewState);
-            });
-            
-            const actions = createElement('div', 'curator-comment-form-actions');
-            const submitBtn = createElement('button', 'btn btn-primary btn-sm', 'Comment', { attributes: { type: 'submit' } });
-            const cancelBtn = createElement('button', 'btn btn-secondary btn-sm curator-comment-cancel', 'Cancel', { attributes: { type: 'button' } });
-            actions.append(submitBtn, cancelBtn);
-            form.append(textarea, actions);
-            thread.appendChild(form);
-
-            lineEl.append(gutter, content, thread);
-            hunkEl.appendChild(lineEl);
-        });
-        hunksContainer.appendChild(hunkEl);
-    });
-
-    wrapper.append(header, hunksContainer);
-    return wrapper;
-}
-
-// Render Changes tab using structured diff
-function renderChangesTab(review, comments, headSha, viewedFiles, reviewState) {
-    const container = createElement('div', 'curator-changes-tab');
-    
-    if (!review || !review.files || !review.files.length) {
-        container.appendChild(createElement('div', 'curator-empty', 'No changes in this review.'));
-        return container;
-    }
-
-    // Create the layout: file list on left, diff on right
-    const layout = createElement('div', 'curator-changes-layout');
-    
-    // File list sidebar (searchable)
-    const fileList = createElement('div', 'curator-file-list');
-    const searchInput = createElement('input', 'curator-file-search', '', {
-        attributes: { type: 'search', placeholder: 'Filter files...', 'aria-label': 'Filter files' }
-    });
-    fileList.appendChild(searchInput);
-
-    const fileListUl = createElement('ul', 'curator-file-list-items');
-    review.files.forEach(file => {
-        const li = createElement('li', 'curator-file-list-item', null, { dataset: { file: file.path } });
-        const statusBadge = createElement('span', `curator-pill curator-diff-status-${file.status}`, file.status);
-        const pathSpan = createElement('code', null, file.path);
-        const statsSpan = createElement('span', 'curator-muted', `(+${file.additions} -${file.deletions})`);
-        const viewBtn = createElement('button', `btn btn-sm curator-view-toggle ${viewedFiles.has(`viewed:${headSha}:${file.path}`) ? 'viewed' : ''}`, 'View', { dataset: { file: file.path } });
-        li.append(statusBadge, pathSpan, statsSpan, viewBtn);
-        fileListUl.appendChild(li);
-    });
-    fileList.appendChild(fileListUl);
-
-    // Diff view
-    const diffView = createElement('div', 'curator-diff-view');
-    
-    // Build comments by location
-    const commentsByLocation = {};
-    (comments || []).forEach(c => {
-        if (c.path && c.line) {
-            const key = `${c.path}:${c.line}`;
-            if (!commentsByLocation[key]) commentsByLocation[key] = [];
-            commentsByLocation[key].push(c);
-        }
-    });
-
-    review.files.forEach(file => {
-        diffView.appendChild(createFileDiffElement(file, commentsByLocation, headSha, viewedFiles, reviewState));
-    });
-
-    layout.append(fileList, diffView);
-    container.appendChild(layout);
-    return container;
-}
-
-// Render Commits tab
-function renderCommitsTab(review) {
-    const container = createElement('div', 'curator-commits-tab');
-    
-    if (!review || !review.commits || !review.commits.length) {
-        container.appendChild(createElement('div', 'curator-empty', 'No commits in this review.'));
-        return container;
-    }
-
-    const list = createElement('div', 'curator-commits-list');
-    review.commits.forEach(commit => {
-        const item = createElement('div', 'curator-commit-item');
-        const header = createElement('div', 'curator-commit-header');
-        const sha = createElement('code', 'curator-commit-sha', commit.sha.slice(0, 12));
-        const subject = createElement('span', 'curator-commit-subject', commit.subject || '');
-        header.append(sha, subject);
-
-        const meta = createElement('div', 'curator-commit-meta');
-        const author = createElement('span', 'curator-commit-author', commit.author || '');
-        const time = createElement('span', 'curator-commit-time', relTime(commit.at));
-        meta.append(author, time);
-
-        item.append(header, meta);
-        if (commit.body) {
-            const body = createElement('div', 'curator-commit-body', commit.body);
-            item.appendChild(body);
-        }
-        list.appendChild(item);
-    });
-    container.appendChild(list);
-    return container;
-}
-
-// Render Conversation tab
-function renderConversationTab(comments) {
-    const container = createElement('div', 'curator-conversation-tab');
-    
-    if (!comments || !comments.length) {
-        container.appendChild(createElement('div', 'curator-empty', 'No comments yet.'));
-        return container;
-    }
-
-    // Group by path:line
-    const grouped = {};
-    comments.forEach(c => {
-        const key = c.path && c.line ? `${c.path}:${c.line}` : 'general';
-        if (!grouped[key]) grouped[key] = [];
-        grouped[key].push(c);
-    });
-
-    const list = createElement('div', 'curator-conversation-list');
-    Object.entries(grouped).forEach(([key, threadComments]) => {
-        const thread = createElement('div', 'curator-conversation-thread');
-        const threadHeader = createElement('div', 'curator-conversation-thread-header');
-        if (key === 'general') {
-            threadHeader.appendChild(createElement('span', 'curator-muted', 'General discussion'));
-        } else {
-            threadHeader.appendChild(createElement('code', 'curator-conversation-location', key));
-        }
-        thread.appendChild(threadHeader);
-        threadComments.forEach(c => thread.appendChild(createCommentElement(c)));
-        list.appendChild(thread);
-    });
-    container.appendChild(list);
-
-    // General comment form
-    const form = createElement('form', 'curator-general-comment-form');
-    const label = createElement('div', 'curator-detail-label', 'Add a general comment');
-    const textarea = createElement('textarea', 'curator-comment-input', '', {
-        attributes: { placeholder: 'Add a general comment...', maxlength: '2000', 'aria-label': 'General comment', rows: '3' }
-    });
-    const generalKey = 'general';
-    
-    // Restore draft if exists
-    const generalDraft = reviewState.draftComments.get(generalKey);
-    if (generalDraft && generalDraft.body) {
-        textarea.value = generalDraft.body;
-    }
-    
-    // Save draft on input
-    textarea.addEventListener('input', () => {
-        const draftData = reviewState.draftComments.get(generalKey) || { path: '', side: '', line: 0, start_line: 0 };
-        draftData.body = textarea.value;
-        reviewState.draftComments.set(generalKey, draftData);
-        saveDrafts(reviewState);
-    });
-    
-    const actions = createElement('div', 'curator-comment-form-actions');
-    const submitBtn = createElement('button', 'btn btn-primary btn-sm', 'Comment', { attributes: { type: 'submit' } });
-    actions.appendChild(submitBtn);
-    form.append(label, textarea, actions);
-    container.appendChild(form);
-
-    return container;
-}
-
-// Load draft comments from localStorage
-function loadDrafts(reviewState) {
-    try {
-        const stored = localStorage.getItem(`curator-drafts-${reviewState.jobId}`);
-        if (stored) {
-            const drafts = JSON.parse(stored);
-            reviewState.draftComments = new Map(Object.entries(drafts));
-        }
-    } catch (_e) {
-        reviewState.draftComments = new Map();
-    }
-}
-
-function saveDrafts(reviewState) {
-    try {
-        const obj = Object.fromEntries(reviewState.draftComments);
-        localStorage.setItem(`curator-drafts-${reviewState.jobId}`, JSON.stringify(obj));
-    } catch (_e) {}
-}
-
-function loadViewedFiles(reviewState) {
-    try {
-        const stored = localStorage.getItem(`curator-viewed-${reviewState.headSha}`);
-        if (stored) {
-            reviewState.viewedFiles = new Set(JSON.parse(stored));
-        }
-    } catch (_e) {
-        reviewState.viewedFiles = new Set();
-    }
-}
-
-function saveViewedFiles(reviewState) {
-    if (!reviewState.headSha) return;
-    try {
-        localStorage.setItem(`curator-viewed-${reviewState.headSha}`, JSON.stringify([...reviewState.viewedFiles]));
-    } catch (_e) {}
-}
-
-// Export for global use
-window.curatorReviewDiff = {
-    escapeHtml,
-    createElement,
-    createText,
-    parseStructuredDiff,
-    createCommentElement,
-    renderChangesTab,
-    renderCommitsTab,
-    renderConversationTab,
-    loadDrafts,
-    saveDrafts,
-    loadViewedFiles,
-    saveViewedFiles,
-    computeInlineDiff,
-    renderInlineDiff,
-};
-
+    // Exported: the page module owns layout; this module owns the code view.
+    window.curatorReviewDiff = {
+        escapeHtml,
+        createElement,
+        createText,
+        createCommentElement,
+        createFileDiffElement,
+        computeInlineDiff,
+    };
 })();
