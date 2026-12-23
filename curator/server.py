@@ -2369,6 +2369,19 @@ def create_app(
             if state != "all" and row.get("state") == "awaiting_review" and not head_sha:
                 continue
 
+            # A stopped job is listed only when it truly asks a person: while
+            # automatic tries are left it goes on by itself, so it must not
+            # look like it waits for one. Finishing work without a verdict is
+            # the other thing a person is here for (awaiting_review above).
+            row_state = str(row.get("state") or "")
+            status: dict[str, Any] = {"recovery_try": 0, "continues_at": None, "asks_person": False}
+            if row_state in self_recovery.STOPPED_STATES:
+                status = self_recovery.stop_status(
+                    curator.store, row, curator.clock(), alive=curator.supervisor._cancel_observer_alive
+                )
+                if not status["asks_person"]:
+                    continue
+
             additions = deletions = files_changed = 0
             binary_files = 0
             actual_base = ""
@@ -2429,6 +2442,13 @@ def create_app(
                 "updated_at": row.get("updated_at"),
                 "rounds": int(rounds_row["n"]) if rounds_row else 0,
                 "ai_verdict": verdict_row["decision"] if verdict_row else None,
+                "recovery_try": status["recovery_try"],
+                "continues_at": (
+                    datetime.fromtimestamp(status["continues_at"], tz=datetime.UTC).isoformat()
+                    if status["continues_at"]
+                    else None
+                ),
+                "asks_person": status["asks_person"],
             })
 
         # Apply limit after filtering

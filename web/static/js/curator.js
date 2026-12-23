@@ -87,6 +87,19 @@ function jobStateClass(state) {
     return 'curator-ok';
 }
 
+// A stopped job that will go on by itself says when, and which try it is,
+// so an automatic continue never reads like a request for a person. Shown
+// only while asks_person is false; a job that truly waits for a person
+// never gets this badge.
+function continuesBadge(job) {
+    if (!job || job.asks_person || !job.continues_at) return '';
+    const when = new Date(job.continues_at);
+    if (Number.isNaN(when.getTime())) return '';
+    const time = when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const tryNo = (Number(job.recovery_try) || 0) + 1;
+    return `<span class="curator-pill curator-queued" title="this job goes on by itself">Goes on at ${escapeHtml(time)} (try ${tryNo})</span>`;
+}
+
 // Splits the Now card's jobs into running vs queued so the header count never
 // counts a queued job as running.
 function nowCounts(jobs) {
@@ -500,6 +513,7 @@ function renderNowItem(job, options) {
         `<span class="curator-muted">elapsed <span class="curator-elapsed" data-started-at="${escapeHtml(started)}">${elapsed}</span></span>`,
         `<span class="curator-muted">attempts ${attempts}</span>`,
         commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : '',
+        continuesBadge(job),
         (wait && !queueReason) ? `<span class="curator-pill curator-queued" title="waiting to start">${wait}</span>` : '',
     ].filter(Boolean).join(' ');
     const queuedPopover = (isQueuedState(job.state) && queueReason)
@@ -561,6 +575,7 @@ function renderRecentItem(job) {
         `<span class="curator-muted">${escapeHtml(runTime)}</span>`,
         `<span class="curator-muted">attempts ${attempts}</span>`,
         costPill,
+        continuesBadge(job),
     ].filter(Boolean).join('<span class="curator-dot">·</span>');
     return `<div role="button" tabindex="0" class="curator-job" data-job="${id}" title="${escapeHtml(fullModel)}">
             <div class="curator-job-line1">
@@ -722,6 +737,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {
     isQueuedState,
     jobStateLabel,
     jobStateClass,
+    continuesBadge,
     nowCounts,
     reviewLabel,
     qualityByModel,
