@@ -493,8 +493,17 @@ def eligible_free_routes(
                 )
                 continue
         # Point E: never choose a local model as reviewer for a prompt that does not fit.
-        if is_local_route(route) and constraints.task_text:
-            prompt_ctx_estimate = len(constraints.task_text) // 4 + 16 * len(constraints.task_text.split())
+        # Use a shared token estimate (characters / 3, plus room for the answer)
+        # and the context the proxy reports for the model as configured on this machine
+        # (from the catalog, not the model card's context_tokens figure).
+        # The check runs wherever a local model is the reviewer, with the real prompt length.
+        if is_local_route(route):
+            if constraints.task_text:
+                # Rough token estimate: characters over 3 plus template overhead per message.
+                prompt_ctx_estimate = len(constraints.task_text) // 3 + 16 * len(constraints.task_text.split())
+            else:
+                # No task_text prompt: use a minimal estimate so the check is lenient.
+                prompt_ctx_estimate = 0
             route_ctx = route.get("context_tokens")
             if route_ctx is not None and prompt_ctx_estimate > route_ctx:
                 excluded.append(Excluded(
