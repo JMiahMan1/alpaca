@@ -18,13 +18,13 @@ import subprocess
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .catalog import Catalog, RefreshReport
 from .events import event_line
@@ -301,6 +301,20 @@ def _project_from_worktree(worktree: str) -> str:
 
     _project_cache[worktree] = project
     return project
+
+
+def _project_of_removed_folder(worktree: str, known: Iterable[str]) -> str:
+    """The project of a job whose folder was cleaned up after its work was merged.
+
+    Folders are named after the repository they came from (``<project>-<task>``),
+    so only a project that another folder proves to exist can match. The longest
+    name wins. 'unknown' when none does, or when the folder is still there.
+    """
+    if not worktree or Path(worktree).exists():
+        return "unknown"
+    folder = Path(worktree).name.lower()
+    matches = [name for name in known if name != "unknown" and (folder + "-").startswith(name.lower() + "-")]
+    return max(matches, key=len, default="unknown")
 
 
 def _brief_heading_and_fallback(brief_path: str) -> tuple[str | None, str | None]:
@@ -1526,7 +1540,8 @@ class CuratorAPI:
                 r.native_id,
                 r.provider_id,
                 j.worktree,
-                j.kind
+                j.kind,
+                j.title
             FROM attempts a
             LEFT JOIN routes r ON r.id = a.route_id
             LEFT JOIN jobs j ON j.id = a.job_id
@@ -1546,17 +1561,46 @@ class CuratorAPI:
         pricing_routes = self._route_rows_for_pricing()
         incremental_costs = calculate_incremental_costs(all_attempts, pricing_routes)
 
+        # Every folder's project once, removed folders after the ones still there.
+        projects = {folder: _project_from_worktree(folder) for folder in {a.get("worktree") or "" for a in all_attempts}}
+        known = set(projects.values())
+        for folder, name in projects.items():
+            if name == "unknown":
+                projects[folder] = _project_of_removed_folder(folder, known)
+
         # Build a map from attempt id to incremental cost result
         cost_by_attempt_id = {str(c["attempt_id"]): c for c in incremental_costs}
 
         # Now apply filters to the computed attempts
         svc_tz = _service_tz()
         filtered_attempts = []
+        any_date_attempts = []  # today and this week do not depend on the chosen dates
         for attempt in all_attempts:
             aid = str(attempt["id"])
             cost = cost_by_attempt_id.get(aid)
             if not cost:
                 continue
+
+            # Model filter
+            if model:
+                attempt_model = cost.get("model") or attempt.get("native_id")
+                if attempt_model != model:
+                    continue
+
+            # Provider filter
+            if provider:
+                attempt_provider = cost.get("provider") or attempt.get("provider_id")
+                if attempt_provider != provider:
+                    continue
+
+            # Project filter
+            if project:
+                worktree = attempt.get("worktree") or ""
+                attempt_project = projects[worktree]
+                if attempt_project != project:
+                    continue
+
+            any_date_attempts.append(attempt)
 
             # Date filter (using service timezone)
             if from_date or to_date:
@@ -1574,25 +1618,6 @@ class CuratorAPI:
                     to_dt = _parse_date_in_service_tz(to_date)
                     if attempt_date > to_dt:
                         continue
-
-            # Model filter
-            if model:
-                attempt_model = cost.get("model") or attempt.get("native_id")
-                if attempt_model != model:
-                    continue
-
-            # Provider filter
-            if provider:
-                attempt_provider = cost.get("provider") or attempt.get("provider_id")
-                if attempt_provider != provider:
-                    continue
-
-            # Project filter
-            if project:
-                worktree = attempt.get("worktree") or ""
-                attempt_project = _project_from_worktree(worktree)
-                if attempt_project != project:
-                    continue
 
             filtered_attempts.append(attempt)
 
@@ -1631,7 +1656,7 @@ class CuratorAPI:
                 return cost.get("provider") or attempt.get("provider_id") or "unknown"
             elif group == "project":
                 worktree = attempt.get("worktree") or ""
-                return _project_from_worktree(worktree)
+                return projects[worktree]
             elif group == "job":
                 return attempt.get("job_id") or "unknown"
             elif group == "kind":
@@ -1693,6 +1718,11 @@ class CuratorAPI:
                 "attempts_without_price": agg["attempts_without_price"],
             })
 
+        if group == "job":
+            titles = {str(a["job_id"]): a.get("title") for a in attempts}
+            for row in rows:
+                row["label"] = titles.get(row["group"]) or None
+
         # Sort rows
         if group in ("day", "week", "month"):
             rows.sort(key=lambda r: r["group"])
@@ -1701,7 +1731,7 @@ class CuratorAPI:
 
         # Build series (daily split by top 6 models, dollars per model per day)
         series = []
-        if group in (None, "day", "week", "month"):
+        if attempts:
             # Get daily aggregates per model
             daily_usd: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
 
@@ -1746,7 +1776,9 @@ class CuratorAPI:
         attempts_with_tokens = sum(1 for a in attempts if any(
             a.get(k) is not None for k in ("tokens_in", "tokens_out", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write")
         ))
-        attempts_priced = sum(1 for c in incremental_costs if c.get("would_have_cost_microusd") is not None)
+        attempts_priced = sum(
+            1 for a in attempts if cost_by_attempt_id[str(a["id"])].get("would_have_cost_microusd") is not None
+        )
 
         # Earliest date with tokens
         first_token_date = None
@@ -1777,61 +1809,28 @@ class CuratorAPI:
         for a in aggregates.values():
             overall_jobs.update(a["jobs"])
 
-        # Compute week/today deltas (regardless of group parameter)
+        # Today and this week so far, each against the same span one day or one week
+        # earlier: a morning is compared with yesterday's morning, not all of yesterday.
         now = datetime.now(svc_tz)
-        today_str = now.date().isoformat()
-        yesterday_str = (now - timedelta(days=1)).date().isoformat()
-        this_monday = now - timedelta(days=now.weekday())
-        this_monday_str = this_monday.date().isoformat()
-        last_monday = this_monday - timedelta(days=7)
-        last_monday_str = last_monday.date().isoformat()
-
-        # Aggregate by day from attempts (using service timezone)
-        daily_paid: dict[str, int] = defaultdict(int)
-        daily_would: dict[str, int] = defaultdict(int)
-        for attempt in attempts:
-            aid = str(attempt["id"])
-            cost = cost_by_attempt_id.get(aid)
-            if not cost:
-                continue
-            started = attempt.get("started_at") or ""
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        monday = midnight - timedelta(days=now.weekday())
+        spans = {
+            "today": (midnight, now),
+            "yesterday": (midnight - timedelta(days=1), now - timedelta(days=1)),
+            "week": (monday, now),
+            "last_week": (monday - timedelta(days=7), now - timedelta(days=7)),
+        }
+        paid_in: dict[str, int] = dict.fromkeys(spans, 0)
+        would_in: dict[str, int] = dict.fromkeys(spans, 0)
+        for attempt in any_date_attempts:
             try:
-                dt = datetime.fromisoformat(started.replace("Z", "+00:00")).astimezone(svc_tz)
-            except Exception:
+                dt = datetime.fromisoformat(str(attempt.get("started_at") or "").replace("Z", "+00:00")).astimezone(svc_tz)
+            except ValueError:
                 continue
-            day_key = dt.date().isoformat()
-            daily_paid[day_key] += int(attempt.get("cost_microusd") or 0)
-            if cost.get("would_have_cost_microusd") is not None:
-                daily_would[day_key] += int(cost["would_have_cost_microusd"])
-
-        # Compute the time elapsed since midnight today (in seconds)
-        midnight_today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        elapsed_today_s = (now - midnight_today).total_seconds()
-
-        # This week vs last week: compare same elapsed time since Monday
-        # This week: Monday 00:00 to now
-        # Last week: Monday 00:00 to same elapsed time (Monday + elapsed_today_s)
-        last_week_cutoff = last_monday + timedelta(seconds=elapsed_today_s)
-        last_week_cutoff_str = last_week_cutoff.date().isoformat()
-
-        this_week_paid = sum(v for k, v in daily_paid.items() if k >= this_monday_str)
-        this_week_would = sum(v for k, v in daily_would.items() if k >= this_monday_str)
-        last_week_paid = sum(v for k, v in daily_paid.items() if last_monday_str <= k < last_week_cutoff_str)
-        last_week_would = sum(v for k, v in daily_would.items() if last_monday_str <= k < last_week_cutoff_str)
-
-        # Today vs yesterday: compare same elapsed time since midnight
-        # Today: 00:00 to now
-        # Yesterday: 00:00 to same elapsed time (yesterday + elapsed_today_s)
-        # We need to check if yesterday has data up to the same time of day
-        # Since we only have daily aggregates, we approximate by checking if yesterday
-        # has any data at all. If yesterday has no data, we can't compare.
-        # For a more accurate comparison, we'd need hourly data, but we only have daily.
-        # So we compare full day today (so far) vs full day yesterday, but return None
-        # if yesterday has no recorded tokens.
-        today_paid = daily_paid.get(today_str, 0)
-        today_would = daily_would.get(today_str, 0)
-        yesterday_paid = daily_paid.get(yesterday_str, 0)
-        yesterday_would = daily_would.get(yesterday_str, 0)
+            for span, (start, end) in spans.items():
+                if start <= dt <= end:
+                    paid_in[span] += int(attempt.get("cost_microusd") or 0)
+                    would_in[span] += int(cost_by_attempt_id[str(attempt["id"])].get("would_have_cost_microusd") or 0)
 
         def pct_change(current: int, previous: int) -> float | None:
             # Return None (no percentage) when the earlier period has no recorded tokens
@@ -1847,16 +1846,16 @@ class CuratorAPI:
             "attempts": total_attempts,
             "jobs": len(overall_jobs),
             "week": {
-                "paid_usd": round(this_week_paid / 1_000_000, 6),
-                "would_have_cost_usd": round(this_week_would / 1_000_000, 6),
-                "paid_change_pct": pct_change(this_week_paid, last_week_paid),
-                "would_change_pct": pct_change(this_week_would, last_week_would),
+                "paid_usd": round(paid_in["week"] / 1_000_000, 6),
+                "would_have_cost_usd": round(would_in["week"] / 1_000_000, 6),
+                "paid_change_pct": pct_change(paid_in["week"], paid_in["last_week"]),
+                "would_change_pct": pct_change(would_in["week"], would_in["last_week"]),
             },
             "today": {
-                "paid_usd": round(today_paid / 1_000_000, 6),
-                "would_have_cost_usd": round(today_would / 1_000_000, 6),
-                "paid_change_pct": pct_change(today_paid, yesterday_paid),
-                "would_change_pct": pct_change(today_would, yesterday_would),
+                "paid_usd": round(paid_in["today"] / 1_000_000, 6),
+                "would_have_cost_usd": round(would_in["today"] / 1_000_000, 6),
+                "paid_change_pct": pct_change(paid_in["today"], paid_in["yesterday"]),
+                "would_change_pct": pct_change(would_in["today"], would_in["yesterday"]),
             },
         }
 

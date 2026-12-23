@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Sequence
+from functools import lru_cache
 from typing import Any
 
 # Leading provider/namespace prefixes stripped when normalizing a native model id
@@ -77,6 +78,7 @@ def _strip_one_prefix(value: str, prefixes: tuple[str, ...]) -> str:
     return value
 
 
+@lru_cache(maxsize=16384)
 def canonical_model_key(native_id: str) -> str:
     """Normalize a route's native_id to a comparable canonical model slug.
 
@@ -116,6 +118,7 @@ def canonical_model_key(native_id: str) -> str:
     return value
 
 
+@lru_cache(maxsize=16384)
 def family_model_key(canonical: str) -> str:
     """Strip trailing date/snapshot tags so family variants match.
 

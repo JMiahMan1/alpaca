@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import time
 
-from tests.curator_fakes import FakeHarness, seed_route, seed_probe_ok
 from curator.api import CuratorAPI
 from curator.store import Store
+from tests.curator_fakes import FakeHarness, seed_route
 
 
 def _seed_perf_dataset(store, jobs=489, attempts_per_job=6, canonical_models=10, routes=1200):

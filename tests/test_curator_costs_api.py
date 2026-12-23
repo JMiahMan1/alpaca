@@ -9,13 +9,12 @@ grouping would show up here.
 from __future__ import annotations
 
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
-
-import pytest
 
 from curator.api import CuratorAPI
 from curator.store import Store
-from tests.curator_fakes import FakeHarness, seed_route, seed_probe_ok
+from tests.curator_fakes import FakeHarness, seed_probe_ok, seed_route
 
 
 def _seed_route(store, route_id, provider_id, native_id, price_in=20000, price_out=60000):
@@ -176,3 +175,55 @@ def test_project_filter_and_grouping_from_git_common_dir(tmp_path, monkeypatch):
         project_total += filtered["overall"]["tokens"]["total"]
         assert filtered["overall"]["attempts"] in (0, 1, 2)
     assert project_total == unfiltered["overall"]["tokens"]["total"]
+
+
+def test_a_cleaned_up_folder_keeps_its_project(tmp_path, monkeypatch):
+    """Merged work loses its folder; its cost still belongs to the project."""
+    monkeypatch.setenv("TZ", "UTC")
+    repo = tmp_path / "shared-repo"
+    _init_shared_repo(repo)
+    (tmp_path / "shared-repo-notes").mkdir()
+    store, api = _api(tmp_path)
+    _seed_route(store, "route_a", "openrouter", "openrouter/model-a")
+    folders = {"job1": repo, "job2": tmp_path / "shared-repo-gone", "job3": tmp_path / "other-gone", "job4": tmp_path / "shared-repo-notes"}
+    for n, (job, folder) in enumerate(folders.items()):
+        _seed_job(store, job, str(folder))
+        _seed_attempt(store, f"att{n}", job, "route_a", f"2025-06-0{n + 1}T10:00:00+00:00", f"ses{n}", 1000, 0)
+
+    groups = {r["group"]: r["attempts"] for r in api.costs(group="project")["rows"]}
+
+    assert groups == {"shared-repo": 2, "unknown": 2}  # a folder that is still there is never guessed
+
+
+def test_today_and_this_week_compare_the_same_span_whatever_dates_are_chosen(tmp_path, monkeypatch):
+    monkeypatch.setenv("TZ", "UTC")
+    now = datetime(2025, 6, 4, 10, 0, tzinfo=UTC)  # a Wednesday morning
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr("curator.api.datetime", Clock)
+    store, api = _api(tmp_path)
+    _seed_route(store, "route_a", "openrouter", "openrouter/model-a")
+    _seed_job(store, "job1", str(tmp_path))
+    for n, started in enumerate((
+        "2025-05-27T09:00:00+00:00",  # last week's Tuesday
+        "2025-05-30T09:00:00+00:00",  # last week, but later than Wednesday 10:00
+        "2025-06-03T09:00:00+00:00",  # yesterday morning
+        "2025-06-03T20:00:00+00:00",  # yesterday evening: not yet comparable
+        "2025-06-04T09:00:00+00:00",  # today
+    )):
+        _seed_attempt(store, f"att{n}", "job1", "route_a", started, f"ses{n}", 1000, 0)
+
+    whole = api.costs(group="model")
+    one_day = api.costs(group="model", from_date="2025-05-27", to_date="2025-05-27")
+
+    assert whole["overall"]["today"]["would_change_pct"] == 0.0
+    assert whole["overall"]["week"]["would_change_pct"] == 200.0
+    assert one_day["overall"]["attempts"] == 1
+    assert one_day["overall"]["today"] == whole["overall"]["today"]
+    assert one_day["overall"]["week"] == whole["overall"]["week"]
+    assert [day["date"] for day in one_day["series"]] == ["2025-05-27"]
+    assert one_day["coverage"]["attempts_without_price"] == 0

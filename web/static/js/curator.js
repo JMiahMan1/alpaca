@@ -47,7 +47,8 @@ function formatTokens(count) {
     }
     const m = num / 1000000;
     const label = m >= 100 ? String(Math.round(m)) : m.toFixed(1).replace(/\.0$/, '');
-    return `${label}M`;
+    if (m < 1000) return `${label}M`;
+    return `${(num / 1000000000).toFixed(2)}B`;
 }
 
 function queuedReasonCategory(code) {
@@ -1554,6 +1555,16 @@ if (typeof document !== 'undefined') {
             </div>`;
         }
 
+        /** Redraw the page, keeping the costs panel: it loads its own numbers and may be in use. */
+        function drawAll(root, payload) {
+            const costs = root.querySelector('[data-curator-panel="costs"]');
+            root.innerHTML = renderAll(payload);
+            if (costs && costs.childElementCount) {
+                costs.classList.toggle('d-none', activeSubtab !== 'costs');
+                root.querySelector('[data-curator-panel="costs"]').replaceWith(costs);
+            }
+        }
+
         function renderAll(payload) {
             const jobs = (payload.jobs && payload.jobs.jobs) || [];
             const parts = splitJobs(jobs);
@@ -1639,6 +1650,7 @@ if (typeof document !== 'undefined') {
             modelColors: new Map(),
             sortColumn: null, // 'group'|'would_have_cost_usd'|'paid_usd'|'tokens'|'attempts'|'jobs'|'share'
             sortAsc: true,
+            showAll: false,
         };
         const COSTS_PALETTE = [
             '#0ea5e9', '#22c55e', '#f59e0b', '#ef4444', '#a855f7', '#ec4899',
@@ -1754,6 +1766,7 @@ if (typeof document !== 'undefined') {
                 renderCostsPanel(container, data);
             } catch (err) {
                 container.innerHTML = renderCostsError(err.message);
+                container.querySelector('[data-costs-retry]').addEventListener('click', () => loadCosts(true));
             }
         }
 
@@ -1773,295 +1786,202 @@ if (typeof document !== 'undefined') {
         function renderCostsError(message) {
             return `<div class="curator-card">
                 <div class="curator-card-title">Costs</div>
-                <div class="curator-error">Failed to load costs: ${escapeHtml(message)}</div>
-                <div style="margin-top:0.75rem"><button type="button" class="btn btn-primary" onclick="loadCosts(true)">Retry</button></div>
+                <div class="curator-error">The costs could not be loaded: ${escapeHtml(message)}</div>
+                <div style="margin-top:0.75rem"><button type="button" class="btn btn-primary" data-costs-retry>Try again</button></div>
             </div>`;
+        }
+
+        const COSTS_ROWS_SHOWN = 12;
+        const COSTS_FILTERS = ['model', 'provider', 'project'];
+        const COSTS_TIMES = ['day', 'week', 'month'];
+
+        function costsDate(iso, options) {
+            const day = new Date(`${iso}T12:00:00`);
+            return Number.isNaN(day.getTime()) ? iso : day.toLocaleDateString(undefined, options);
+        }
+
+        /** What a row is called: a main name and a quiet second part. */
+        function costsRowName(row) {
+            const group = String(row.group || '');
+            switch (costsState.breakdown) {
+                case 'day': return [costsDate(group, { weekday: 'short', day: 'numeric', month: 'short' }), ''];
+                case 'week': return [`Week of ${costsDate(group, { day: 'numeric', month: 'short' })}`, ''];
+                case 'month': return [costsDate(`${group}-01`, { month: 'long', year: 'numeric' }), ''];
+                case 'model': {
+                    const parts = group.split('/');
+                    return [parts[parts.length - 1], parts.slice(0, -1).join('/')];
+                }
+                case 'job': return row.label ? [String(row.label), group] : [group, ''];
+                case 'project': return group === 'unknown' ? ['No project found', ''] : [group, ''];
+                default: return [group.replace(/_/g, ' '), ''];
+            }
+        }
+
+        /** The first and last day of a day, week or month row. */
+        function costsRowDates(group) {
+            if (costsState.breakdown === 'day') return [group, group];
+            const [year, month, day] = group.split('-').map(Number);
+            const last = costsState.breakdown === 'week' ? new Date(year, month - 1, day + 6) : new Date(year, month, 0);
+            const pad = (n) => String(n).padStart(2, '0');
+            const first = costsState.breakdown === 'week' ? group : `${group}-01`;
+            return [first, `${last.getFullYear()}-${pad(last.getMonth() + 1)}-${pad(last.getDate())}`];
+        }
+
+        function costsSortValue(row, column) {
+            if (column === 'group') return String(row.group || '');
+            if (column === 'tokens') return Number(row.tokens && row.tokens.total) || 0;
+            return Number(row[column]) || 0;
+        }
+
+        function costsChange(pct, before) {
+            if (pct === null || pct === undefined) return `Nothing recorded ${before}`;
+            if (Number(pct) === 0) return `The same as ${before}`;
+            return `${Math.abs(pct)}% ${pct > 0 ? 'more' : 'less'} than ${before}`;
+        }
+
+        function costsCoverage(coverage) {
+            const parts = [];
+            const count = (n) => Number(n).toLocaleString();
+            if (coverage.recorded_since) parts.push(`Tokens are recorded since ${costsDate(coverage.recorded_since, { day: 'numeric', month: 'long' })}.`);
+            if (coverage.attempts_without_tokens > 0) parts.push(`${count(coverage.attempts_without_tokens)} attempts have no token count.`);
+            if (coverage.attempts_without_price > 0) parts.push(`${count(coverage.attempts_without_price)} attempts have no known price and count as $0.00, so the real saving is higher.`);
+            return parts.length ? `<p class="curator-coverage-notice">${escapeHtml(parts.join(' '))}</p>` : '';
         }
 
         function renderCostsPanel(container, data) {
             const overall = data.overall || {};
-            const rows = data.rows || [];
-            const series = data.series || [];
-            const coverage = data.coverage || {};
-
-            // Build chart
-            renderCostsChart(series);
-
-            // KPI cards
-            const paid = Number(overall.paid_usd) || 0;
             const wouldHave = Number(overall.would_have_cost_usd) || 0;
-            const saved = Number(overall.saved_usd) || 0;
-            const totalTokens = overall.tokens ? Number(overall.tokens.total) || 0 : 0;
-            const attempts = overall.attempts || 0;
-            const jobs = overall.jobs || 0;
+            const today = overall.today || {};
+            const week = overall.week || {};
+            const tokens = Number(overall.tokens && overall.tokens.total) || 0;
 
-            // Period selector
-            const periodOptions = ['today', '7d', '30d', 'all', 'custom']
-                .map((p) => `<button type="button" class="curator-subtab ${costsState.period === p ? 'active' : ''}" data-costs-period="${p}">${formatPeriodLabel(p)}</button>`)
+            const options = (values, active, attr, label) => values
+                .map((v) => `<button type="button" class="curator-subtab ${active === v ? 'active' : ''}" aria-pressed="${active === v}" ${attr}="${v}">${label(v)}</button>`)
                 .join('');
-
-            // Breakdown selector
-            const breakdownOptions = ['day', 'week', 'month', 'model', 'provider', 'project', 'job', 'kind']
-                .map((b) => `<button type="button" class="curator-subtab ${costsState.breakdown === b ? 'active' : ''}" data-costs-breakdown="${b}">${formatBreakdownLabel(b)}</button>`)
-                .join('');
-
-            // Filter chip
-            let filterChip = '';
-            if (costsState.filter) {
-                const label = `${costsState.filter.type}: ${costsState.filter.value}`;
-                filterChip = `<div class="curator-filter-chip" style="display:inline-flex; align-items:center; gap:0.35rem; padding:0.2rem 0.6rem; background:rgba(99,102,241,0.18); border:1px solid rgba(99,102,241,0.35); border-radius:6px; font-size:0.75rem; color:#c7d2fe; margin-bottom:0.5rem;">
-                    <span>Filtered by</span>
-                    <strong>${escapeHtml(label)}</strong>
-                    <button type="button" class="curator-filter-clear" data-costs-clear-filter style="background:none; border:none; color:inherit; cursor:pointer; font-size:1rem; line-height:1; padding:0 0.2rem;">×</button>
+            const kpi = (label, value, sub, cls = '') => `<div class="curator-kpi ${cls}">
+                    <span class="curator-kpi-label">${label}</span>
+                    <span class="curator-kpi-value">${escapeHtml(value)}</span>
+                    <span class="curator-kpi-sub">${escapeHtml(sub)}</span>
                 </div>`;
-            }
 
-            // Coverage notice
-            let coverageNotice = '';
-            if (coverage.recorded_since || coverage.attempts_without_tokens > 0 || coverage.attempts_without_price > 0) {
-                const parts = [];
-                if (coverage.recorded_since) parts.push(`Recorded since ${coverage.recorded_since}.`);
-                if (coverage.attempts_without_tokens > 0) parts.push(`${coverage.attempts_without_tokens} attempt${coverage.attempts_without_tokens === 1 ? '' : 's'} have no tokens.`);
-                if (coverage.attempts_without_price > 0) parts.push(`${coverage.attempts_without_price} attempt${coverage.attempts_without_price === 1 ? '' : 's'} have no price.`);
-                coverageNotice = `<div class="curator-coverage-notice" style="margin-bottom:0.75rem; padding:0.5rem 0.75rem; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.25); border-radius:8px; font-size:0.8rem; color:#fde047;">${escapeHtml(parts.join(' '))}</div>`;
-            }
+            const custom = costsState.period === 'custom' ? `<div class="curator-costs-dates">
+                    <label>From <input type="date" data-costs-from value="${escapeHtml(costsState.fromDate || '')}"></label>
+                    <label>To <input type="date" data-costs-to value="${escapeHtml(costsState.toDate || '')}"></label>
+                </div>` : '';
+            const chip = costsState.filter ? `<div class="curator-filter-chip">
+                    <span>Only ${escapeHtml(costsState.filter.type)} <strong>${escapeHtml(costsState.filter.value)}</strong></span>
+                    <button type="button" data-costs-clear-filter aria-label="Show everything again">✕</button>
+                </div>` : '';
 
-            // Sort rows if sortColumn is set
-            let sortedRows = [...rows];
+            let rows = [...(data.rows || [])];
             if (costsState.sortColumn) {
-                sortedRows.sort((a, b) => {
-                    let valA, valB;
-                    switch (costsState.sortColumn) {
-                        case 'group':
-                            valA = String(a.group || '');
-                            valB = String(b.group || '');
-                            break;
-                        case 'would_have_cost_usd':
-                            valA = Number(a.would_have_cost_usd) || 0;
-                            valB = Number(b.would_have_cost_usd) || 0;
-                            break;
-                        case 'paid_usd':
-                            valA = Number(a.paid_usd) || 0;
-                            valB = Number(b.paid_usd) || 0;
-                            break;
-                        case 'tokens':
-                            valA = a.tokens ? Number(a.tokens.total) || 0 : 0;
-                            valB = b.tokens ? Number(b.tokens.total) || 0 : 0;
-                            break;
-                        case 'attempts':
-                            valA = a.attempts || 0;
-                            valB = b.attempts || 0;
-                            break;
-                        case 'jobs':
-                            valA = a.jobs || 0;
-                            valB = b.jobs || 0;
-                            break;
-                        case 'share':
-                            valA = wouldHave > 0 ? ((Number(a.would_have_cost_usd) || 0) / wouldHave) * 100 : 0;
-                            valB = wouldHave > 0 ? ((Number(b.would_have_cost_usd) || 0) / wouldHave) * 100 : 0;
-                            break;
-                        default:
-                            return 0;
-                    }
-                    if (valA < valB) return costsState.sortAsc ? -1 : 1;
-                    if (valA > valB) return costsState.sortAsc ? 1 : -1;
-                    return 0;
+                const direction = costsState.sortAsc ? 1 : -1;
+                rows.sort((a, b) => {
+                    const x = costsSortValue(a, costsState.sortColumn);
+                    const y = costsSortValue(b, costsState.sortColumn);
+                    return (x < y ? -1 : x > y ? 1 : 0) * direction;
                 });
+            } else if (COSTS_TIMES.includes(costsState.breakdown)) {
+                rows.reverse();  // the newest day first
             }
+            const total = rows.length;
+            const hidden = costsState.showAll ? 0 : Math.max(0, total - COSTS_ROWS_SHOWN);
+            if (hidden) rows = rows.slice(0, COSTS_ROWS_SHOWN);
 
-            // Table rows
-            const tableBody = sortedRows.map((row) => {
-                const group = escapeHtml(String(row.group || ''));
-                const paidUsd = Number(row.paid_usd) || 0;
-                const wouldUsd = Number(row.would_have_cost_usd) || 0;
-                const tokens = row.tokens ? Number(row.tokens.total) || 0 : 0;
-                const attempts = row.attempts || 0;
-                const jobsCount = row.jobs || 0;
-                const share = wouldHave > 0 ? ((wouldUsd / wouldHave) * 100).toFixed(1) : '0';
-                const isClickable = ['model', 'day', 'week', 'month', 'provider', 'project', 'job'].includes(costsState.breakdown);
-                const clickAttr = isClickable ? `data-costs-drill="${escapeHtml(costsState.breakdown)}" data-costs-drill-value="${escapeHtml(group)}"` : '';
-                return `<tr ${clickAttr} style="${isClickable ? 'cursor:pointer;' : ''}">
-                    <td>${group}</td>
-                    <td>${escapeHtml(formatUsd(wouldUsd))}</td>
-                    <td>${escapeHtml(formatUsd(paidUsd))}</td>
-                    <td>${escapeHtml(formatTokens(tokens))}</td>
-                    <td>${jobsCount}</td>
-                    <td><div class="curator-share-bar" style="height:6px; background:rgba(148,163,184,0.15); border-radius:3px; overflow:hidden;">
-                        <div style="width:${share}%; height:100%; background:linear-gradient(90deg, #38bdf8, #0ea5e9);"></div>
-                    </div><span class="curator-muted" style="font-size:0.7rem;">${share}%</span></td>
+            const drills = COSTS_FILTERS.includes(costsState.breakdown) || COSTS_TIMES.includes(costsState.breakdown);
+            const body = rows.map((row) => {
+                const [name, detail] = costsRowName(row);
+                const would = Number(row.would_have_cost_usd) || 0;
+                const share = wouldHave > 0 ? (would / wouldHave) * 100 : 0;
+                const label = `<span class="curator-costs-name">${escapeHtml(name)}</span>${detail ? `<span class="curator-costs-detail">${escapeHtml(detail)}</span>` : ''}`;
+                return `<tr>
+                    <td class="curator-costs-who">${drills
+                        ? `<button type="button" data-costs-drill="${escapeHtml(String(row.group || ''))}">${label}</button>`
+                        : label}</td>
+                    <td class="curator-costs-num curator-costs-main" data-label="Would have cost">${escapeHtml(formatUsd(would))}</td>
+                    <td class="curator-costs-num" data-label="Paid">${escapeHtml(formatUsd(row.paid_usd))}</td>
+                    <td class="curator-costs-num" data-label="Tokens">${escapeHtml(formatTokens(row.tokens && row.tokens.total))}</td>
+                    <td class="curator-costs-num" data-label="Jobs">${Number(row.jobs) || 0}</td>
+                    <td class="curator-costs-share"><span class="curator-share-bar" aria-hidden="true"><span style="width:${share.toFixed(1)}%"></span></span><span>${share > 0 && share < 0.1 ? '&lt;0.1' : share.toFixed(1)}%</span></td>
                 </tr>`;
             }).join('');
-
-            // CSV export button
-            const csvUrl = `/api/curator/costs.csv?${buildCostsQueryParams()}`;
-
-            // Week/Today deltas
-            const week = overall.week || {};
-            const today = overall.today || {};
-            const weekPaid = Number(week.paid_usd) || 0;
-            const weekWould = Number(week.would_have_cost_usd) || 0;
-            const todayPaid = Number(today.paid_usd) || 0;
-            const todayWould = Number(today.would_have_cost_usd) || 0;
-            const weekPaidPct = week.paid_change_pct;
-            const weekWouldPct = week.would_change_pct;
-            const todayPaidPct = today.paid_change_pct;
-            const todayWouldPct = today.would_change_pct;
-
-            function formatPct(pct) {
-                if (pct === null || pct === undefined) return '-';
-                const sign = pct > 0 ? '+' : '';
-                return `${sign}${pct}%`;
-            }
-            function pctClass(pct) {
-                if (pct === null || pct === undefined) return '';
-                return pct > 0 ? 'curator-kpi-up' : (pct < 0 ? 'curator-kpi-down' : '');
-            }
+            const heading = (column, text, cls = '') => {
+                const active = costsState.sortColumn === column;
+                const state = active ? (costsState.sortAsc ? 'ascending' : 'descending') : 'none';
+                return `<th class="${cls}" aria-sort="${state}"><button type="button" data-sort="${column}">${text}${active ? (costsState.sortAsc ? ' ▲' : ' ▼') : ''}</button></th>`;
+            };
 
             container.innerHTML = `
-                <div class="curator-card">
-                    <div class="curator-card-title" style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:0.5rem;">
-                        <span>💰 Costs</span>
-                        <a href="${escapeHtml(csvUrl)}" class="btn btn-secondary btn-sm" download="costs.csv">⬇ CSV</a>
+                <div class="curator-card curator-costs">
+                    <div class="curator-costs-head">
+                        <div class="curator-card-title">Costs</div>
+                        <a href="${escapeHtml(`/api/curator/costs.csv?${buildCostsQueryParams()}`)}" class="btn btn-secondary btn-sm" download="costs.csv">Download CSV</a>
                     </div>
-                    ${coverageNotice}
-                    ${filterChip}
-
-                    <!-- KPI Grid -->
-                    <div class="curator-kpi-grid" style="margin-bottom:1rem;">
-                        <div class="curator-kpi curator-kpi-green">
-                            <span class="curator-kpi-label">Paid (Real $)</span>
-                            <span class="curator-kpi-value">${escapeHtml(formatUsd(paid))}</span>
-                            <span class="curator-kpi-sub">Actual spend</span>
-                        </div>
-                        <div class="curator-kpi">
-                            <span class="curator-kpi-label">Would Have Cost</span>
-                            <span class="curator-kpi-value">${escapeHtml(formatUsd(wouldHave))}</span>
-                            <span class="curator-kpi-sub">At commercial rates</span>
-                        </div>
-                        <div class="curator-kpi curator-kpi-teal">
-                            <span class="curator-kpi-label">Saved</span>
-                            <span class="curator-kpi-value">${escapeHtml(formatUsd(saved))}</span>
-                            <span class="curator-kpi-sub">vs commercial pricing</span>
-                        </div>
-                        <div class="curator-kpi">
-                            <span class="curator-kpi-label">Tokens</span>
-                            <span class="curator-kpi-value">${escapeHtml(formatTokens(totalTokens))}</span>
-                            <span class="curator-kpi-sub">${attempts} attempts · ${jobs} jobs</span>
-                        </div>
-                        <div class="curator-kpi">
-                            <span class="curator-kpi-label">This Week (Paid)</span>
-                            <span class="curator-kpi-value">${escapeHtml(formatUsd(weekPaid))}</span>
-                            <span class="curator-kpi-sub ${pctClass(weekPaidPct)}">${escapeHtml(formatPct(weekPaidPct))} vs last week</span>
-                        </div>
-                        <div class="curator-kpi">
-                            <span class="curator-kpi-label">This Week (Would Have)</span>
-                            <span class="curator-kpi-value">${escapeHtml(formatUsd(weekWould))}</span>
-                            <span class="curator-kpi-sub ${pctClass(weekWouldPct)}">${escapeHtml(formatPct(weekWouldPct))} vs last week</span>
-                        </div>
-                        <div class="curator-kpi">
-                            <span class="curator-kpi-label">Today (Paid)</span>
-                            <span class="curator-kpi-value">${escapeHtml(formatUsd(todayPaid))}</span>
-                            <span class="curator-kpi-sub ${pctClass(todayPaidPct)}">${escapeHtml(formatPct(todayPaidPct))} vs yesterday</span>
-                        </div>
-                        <div class="curator-kpi">
-                            <span class="curator-kpi-label">Today (Would Have)</span>
-                            <span class="curator-kpi-value">${escapeHtml(formatUsd(todayWould))}</span>
-                            <span class="curator-kpi-sub ${pctClass(todayWouldPct)}">${escapeHtml(formatPct(todayWouldPct))} vs yesterday</span>
-                        </div>
+                    <div class="curator-subtabs" role="group" aria-label="Period">${options(['today', '7d', '30d', 'all', 'custom'], costsState.period, 'data-costs-period', formatPeriodLabel)}</div>
+                    ${custom}${chip}
+                    <div class="curator-kpi-grid curator-costs-kpis">
+                        ${kpi('Saved', formatUsd(overall.saved_usd || 0), 'by using free models', 'curator-kpi-teal')}
+                        ${kpi('Would have cost', formatUsd(wouldHave), 'at normal prices')}
+                        ${kpi('Paid', formatUsd(overall.paid_usd || 0), 'real money spent', 'curator-kpi-green')}
+                        ${kpi('Tokens', formatTokens(tokens), `${(overall.attempts || 0).toLocaleString()} attempts, ${(overall.jobs || 0).toLocaleString()} jobs`)}
+                        ${kpi('Saved today', formatUsd((today.would_have_cost_usd || 0) - (today.paid_usd || 0)), costsChange(today.would_change_pct, 'by this time yesterday'))}
+                        ${kpi('Saved this week', formatUsd((week.would_have_cost_usd || 0) - (week.paid_usd || 0)), costsChange(week.would_change_pct, 'by this time last week'))}
                     </div>
-
-                    <!-- Period & Breakdown Selectors -->
-                    <div style="display:flex; flex-wrap:wrap; gap:0.75rem; align-items:center; margin-bottom:1rem;">
-                        <div class="curator-subtabs" role="tablist" aria-label="Period" style="flex:1 1 auto;">${periodOptions}</div>
-                        <div class="curator-subtabs" role="tablist" aria-label="Breakdown" style="flex:1 1 auto;">${breakdownOptions}</div>
+                    <div class="curator-costs-chart">
+                        <div class="curator-card-title">What each day would have cost, by model</div>
+                        ${(data.series || []).length
+                            ? '<div class="curator-costs-canvas"><canvas id="curator-costs-chart" role="img" aria-label="Cost per day, stacked by model. The table below has the same numbers."></canvas></div>'
+                            : '<p class="curator-muted">Nothing was recorded in this period.</p>'}
                     </div>
+                    <div class="curator-subtabs" role="group" aria-label="Break down by">${options(['day', 'week', 'month', 'model', 'provider', 'project', 'job', 'kind'], costsState.breakdown, 'data-costs-breakdown', formatBreakdownLabel)}</div>
+                    ${total ? `<div class="curator-table-wrap"><table class="curator-table">
+                        <thead><tr>${heading('group', formatBreakdownLabel(costsState.breakdown))}${heading('would_have_cost_usd', 'Would have cost', 'curator-costs-num')}${heading('paid_usd', 'Paid', 'curator-costs-num')}${heading('tokens', 'Tokens', 'curator-costs-num')}${heading('jobs', 'Jobs', 'curator-costs-num')}<th>Share</th></tr></thead>
+                        <tbody>${body}</tbody>
+                    </table></div>` : ''}
+                    ${hidden ? `<button type="button" class="btn btn-secondary curator-costs-more" data-costs-more>Show all ${total}</button>` : ''}
+                    ${costsCoverage(data.coverage || {})}
+                </div>`;
 
-                    <!-- Chart -->
-                    <div class="curator-card" style="margin-bottom:1rem;">
-                        <div class="curator-card-title">Estimated Commercial Cost Over Time (Stacked by Model)</div>
-                        <div class="chart-wrapper" style="height:300px; position:relative;">
-                            <canvas id="curator-costs-chart"></canvas>
-                        </div>
-                    </div>
+            renderCostsChart(data.series || []);  // needs the canvas made above
 
-                    <!-- Table -->
-                    <div class="curator-table-wrap">
-                        <table class="curator-table">
-                            <thead>
-                                <tr>
-                                    <th data-sort="group" style="cursor:pointer; user-select:none;">${escapeHtml(formatBreakdownLabel(costsState.breakdown))} ${costsState.sortColumn === 'group' ? (costsState.sortAsc ? '▲' : '▼') : ''}</th>
-                                    <th data-sort="would_have_cost_usd" style="cursor:pointer; user-select:none;">Would Have Cost ${costsState.sortColumn === 'would_have_cost_usd' ? (costsState.sortAsc ? '▲' : '▼') : ''}</th>
-                                    <th data-sort="paid_usd" style="cursor:pointer; user-select:none;">Paid ${costsState.sortColumn === 'paid_usd' ? (costsState.sortAsc ? '▲' : '▼') : ''}</th>
-                                    <th data-sort="tokens" style="cursor:pointer; user-select:none;">Tokens ${costsState.sortColumn === 'tokens' ? (costsState.sortAsc ? '▲' : '▼') : ''}</th>
-                                    <th data-sort="jobs" style="cursor:pointer; user-select:none;">Jobs ${costsState.sortColumn === 'jobs' ? (costsState.sortAsc ? '▲' : '▼') : ''}</th>
-                                    <th data-sort="share" style="cursor:pointer; user-select:none;">Share ${costsState.sortColumn === 'share' ? (costsState.sortAsc ? '▲' : '▼') : ''}</th>
-                                </tr>
-                            </thead>
-                            <tbody>${tableBody}</tbody>
-                        </table>
-                    </div>
-
-                    <!-- Screen reader table (same data) -->
-                    <table class="curator-table d-none" aria-hidden="true" style="position:absolute; left:-9999px;">
-                        <thead><tr><th>${escapeHtml(formatBreakdownLabel(costsState.breakdown))}</th><th>Would Have Cost</th><th>Paid</th><th>Tokens</th><th>Jobs</th><th>Share</th></tr></thead>
-                        <tbody>${tableBody}</tbody>
-                    </table>
-                </div>
-            `;
-
-            // Bind period/breakdown buttons
-            container.querySelectorAll('[data-costs-period]').forEach((btn) => {
-                btn.addEventListener('click', () => {
-                    costsState.period = btn.getAttribute('data-costs-period');
-                    if (costsState.period !== 'custom') {
-                        costsState.fromDate = null;
-                        costsState.toDate = null;
-                    }
-                    updateUrlFromCostsState();
-                    loadCosts(true);
-                });
+            const reload = () => { costsState.showAll = false; updateUrlFromCostsState(); loadCosts(false); };
+            const on = (selector, type, handler) => container.querySelectorAll(selector)
+                .forEach((el) => el.addEventListener(type, () => handler(el)));
+            on('[data-costs-period]', 'click', (el) => {
+                costsState.period = el.getAttribute('data-costs-period');
+                if (costsState.period !== 'custom') {
+                    costsState.fromDate = null;
+                    costsState.toDate = null;
+                }
+                reload();
             });
-            container.querySelectorAll('[data-costs-breakdown]').forEach((btn) => {
-                btn.addEventListener('click', () => {
-                    costsState.breakdown = btn.getAttribute('data-costs-breakdown');
-                    costsState.filter = null; // Clear filter when changing breakdown
-                    updateUrlFromCostsState();
-                    loadCosts(true);
-                });
+            on('[data-costs-from]', 'change', (el) => { costsState.fromDate = el.value || null; reload(); });
+            on('[data-costs-to]', 'change', (el) => { costsState.toDate = el.value || null; reload(); });
+            on('[data-costs-breakdown]', 'click', (el) => {
+                costsState.breakdown = el.getAttribute('data-costs-breakdown');
+                costsState.sortColumn = null;
+                reload();
             });
-            container.querySelectorAll('[data-costs-clear-filter]').forEach((btn) => {
-                btn.addEventListener('click', (e) => {
-                    e.stopPropagation();
-                    costsState.filter = null;
-                    updateUrlFromCostsState();
-                    loadCosts(true);
-                });
+            on('[data-costs-clear-filter]', 'click', () => { costsState.filter = null; reload(); });
+            on('[data-costs-more]', 'click', () => { costsState.showAll = true; renderCostsPanel(container, data); });
+            on('[data-costs-drill]', 'click', (el) => {
+                const value = el.getAttribute('data-costs-drill');
+                if (COSTS_TIMES.includes(costsState.breakdown)) {
+                    [costsState.fromDate, costsState.toDate] = costsRowDates(value);
+                    costsState.period = 'custom';
+                    costsState.breakdown = 'model';
+                } else {
+                    costsState.filter = { type: costsState.breakdown, value };
+                    costsState.breakdown = 'day';
+                }
+                costsState.sortColumn = null;
+                reload();
             });
-            // Bind drill-down rows
-            container.querySelectorAll('[data-costs-drill]').forEach((row) => {
-                row.addEventListener('click', () => {
-                    const type = row.getAttribute('data-costs-drill');
-                    const value = row.getAttribute('data-costs-drill-value');
-                    if (type && value) {
-                        costsState.filter = { type, value };
-                        costsState.breakdown = type === 'day' || type === 'week' || type === 'month' ? 'model' : 'day';
-                        updateUrlFromCostsState();
-                        loadCosts(true);
-                    }
-                });
-            });
-            // Bind sort headers
-            container.querySelectorAll('th[data-sort]').forEach((th) => {
-                th.addEventListener('click', () => {
-                    const column = th.getAttribute('data-sort');
-                    if (costsState.sortColumn === column) {
-                        costsState.sortAsc = !costsState.sortAsc;
-                    } else {
-                        costsState.sortColumn = column;
-                        costsState.sortAsc = true;
-                    }
-                    loadCosts(false); // Don't show loading for sort
-                });
+            on('[data-sort]', 'click', (el) => {
+                const column = el.getAttribute('data-sort');
+                costsState.sortAsc = costsState.sortColumn === column ? !costsState.sortAsc : column === 'group';
+                costsState.sortColumn = column;
+                renderCostsPanel(container, data);
             });
         }
 
@@ -2081,7 +2001,7 @@ if (typeof document !== 'undefined') {
             // Get all model names from series
             const modelNames = new Set();
             series.forEach((day) => {
-                Object.keys(day).forEach((k) => { if (k !== 'date') modelNames.add(k); });
+                Object.keys(day).forEach((k) => { if (k !== 'date' && k !== 'Other') modelNames.add(k); });
             });
             const sortedModels = Array.from(modelNames).sort((a, b) => {
                 const totalA = series.reduce((sum, d) => sum + (d[a] || 0), 0);
@@ -2092,21 +2012,19 @@ if (typeof document !== 'undefined') {
             const topModels = sortedModels.slice(0, 6);
             const otherModels = sortedModels.slice(6);
 
-            const labels = series.map((d) => d.date);
+            const labels = series.map((d) => costsDate(d.date, { day: 'numeric', month: 'short' }));
             const datasets = topModels.map((model, idx) => ({
-                label: model,
+                label: model.split('/').pop(),
                 data: series.map((d) => d[model] || 0),
                 backgroundColor: getModelColor(model),
-                borderColor: getModelColor(model),
-                borderWidth: 1,
+                maxBarThickness: 64,
             }));
-            if (otherModels.length) {
+            if (otherModels.length || series.some((d) => d.Other)) {
                 datasets.push({
                     label: 'Other',
-                    data: series.map((d) => otherModels.reduce((sum, m) => sum + (d[m] || 0), 0)),
+                    data: series.map((d) => otherModels.reduce((sum, m) => sum + (d[m] || 0), d.Other || 0)),
                     backgroundColor: '#64748b',
-                    borderColor: '#64748b',
-                    borderWidth: 1,
+                    maxBarThickness: 64,
                 });
             }
 
@@ -2118,7 +2036,7 @@ if (typeof document !== 'undefined') {
                     maintainAspectRatio: false,
                     interaction: { mode: 'index', intersect: false },
                     plugins: {
-                        legend: { display: true, position: 'bottom', labels: { font: { size: 11 }, usePointStyle: true, padding: 12 } },
+                        legend: { display: true, position: 'bottom', labels: { color: '#cbd5e1', font: { size: 11 }, usePointStyle: true, boxHeight: 7, padding: 12 } },
                         tooltip: {
                             mode: 'index',
                             intersect: false,
@@ -2130,8 +2048,8 @@ if (typeof document !== 'undefined') {
                         },
                     },
                     scales: {
-                        x: { stacked: true, grid: { display: false }, ticks: { color: '#94a3b8', maxRotation: 45, minRotation: 45, font: { size: 10 } } },
-                        y: { stacked: true, beginAtZero: true, grid: { color: 'rgba(148,163,184,0.1)' }, ticks: { color: '#94a3b8', font: { size: 10 }, callback: (val) => formatUsd(val) } },
+                        x: { stacked: true, grid: { display: false }, ticks: { color: '#94a3b8', maxRotation: 0, autoSkip: true, font: { size: 10 } } },
+                        y: { stacked: true, beginAtZero: true, grid: { color: 'rgba(148,163,184,0.1)' }, ticks: { color: '#94a3b8', font: { size: 10 }, callback: (val) => (val >= 10 || val === 0 ? `$${Math.round(val).toLocaleString()}` : formatUsd(val)) } },
                     },
                 },
             });
@@ -2615,7 +2533,7 @@ if (typeof document !== 'undefined') {
                 if (details) routesOpen = details.open;
                 const preview = root.querySelector('details.curator-preview');
                 if (preview) previewOpen = preview.open;
-                root.innerHTML = renderAll(lastPayload);
+                drawAll(root, lastPayload);
                 bindRootEvents();
                 await restoreOpenJobs();
                 renderInspectorBody();
@@ -2625,7 +2543,7 @@ if (typeof document !== 'undefined') {
             } catch (err) {
                 errorMessage = err.message;
                 if (lastPayload) {
-                    root.innerHTML = renderAll(lastPayload);
+                    drawAll(root, lastPayload);
                     bindRootEvents();
                     await restoreOpenJobs();
                     renderInspectorBody();

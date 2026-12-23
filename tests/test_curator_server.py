@@ -1898,8 +1898,8 @@ def test_a_requeued_job_waits_out_its_retry_time(api, tmp_path, worktree, monkey
 
 def _seed_attempts_with_costs(store: Store, job_id: str, route_id: str, base_time: float):
     """Helper to seed attempts with varying token counts for a session."""
-    from curator.store import new_id, epoch_to_iso
-    import time as _time
+
+    from curator.store import epoch_to_iso, new_id
 
     # Attempt 1: initial tokens
     t1 = base_time
@@ -1933,7 +1933,6 @@ def _seed_attempts_with_costs(store: Store, job_id: str, route_id: str, base_tim
 def _seed_priced_route(store: Store, route_id: str, provider_id: str, native_id: str,
                        price_in: int, price_out: int) -> None:
     """Seed a route with pricing, including provider and model."""
-    from curator.store import utc_now_iso
     from tests.curator_fakes import seed_route
     seed_route(store, route_id, provider_id=provider_id, native_id=native_id,
                free=0, price_in_microusd=price_in, price_out_microusd=price_out,
@@ -1984,7 +1983,7 @@ def test_costs_endpoint_group_by_model(client, store, api):
     )
     base_time = 1735689600.0
     _seed_attempts_with_costs(store, job_id, "route_a", base_time)
-    from curator.store import new_id, epoch_to_iso
+    from curator.store import epoch_to_iso, new_id
     store.execute(
         """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
            cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
@@ -2010,7 +2009,7 @@ def test_costs_endpoint_group_by_day(client, store, api):
            VALUES (?,?,?,?,?,?)""",
         (job_id, "/tmp/wt", "backend_agentic", "done", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
     )
-    from curator.store import new_id, epoch_to_iso
+    from curator.store import new_id
     store.execute(
         """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
            cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
@@ -2043,7 +2042,7 @@ def test_costs_endpoint_group_by_week(client, store, api):
            VALUES (?,?,?,?,?,?)""",
         (job_id, "/tmp/wt", "backend_agentic", "done", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
     )
-    from curator.store import new_id, epoch_to_iso
+    from curator.store import new_id
     store.execute(
         """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
            cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
@@ -2071,7 +2070,7 @@ def test_costs_endpoint_filters(client, store, api, tmp_path):
     """GET /api/costs with model, provider, project, from, to filters."""
     _seed_priced_route(store, "route_f1", "openrouter", "openrouter/model-f1", 20000, 60000)
     _seed_priced_route(store, "route_f2", "nvidia", "nvidia/model-f2", 20000, 60000)
-    from curator.store import new_id, epoch_to_iso
+    from curator.store import new_id
     from tests.curator_fakes import init_worktree
 
     wt1 = init_worktree(tmp_path / "repo1")
@@ -2142,7 +2141,7 @@ def test_costs_csv_endpoint(client, store, api):
            VALUES (?,?,?,?,?,?)""",
         (job_id, "/tmp/wt", "backend_agentic", "done", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
     )
-    from curator.store import new_id, epoch_to_iso
+    from curator.store import new_id
     store.execute(
         """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
            cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
@@ -2163,8 +2162,8 @@ def test_costs_csv_endpoint(client, store, api):
 
 def test_cost_microusd_is_zero_for_free_routes(client, store, api):
     """cost_microusd should be 0 for free routes (actual spend is $0)."""
+    from curator.store import epoch_to_iso, new_id
     from tests.curator_fakes import seed_route
-    from curator.store import new_id, epoch_to_iso
 
     seed_route(store, "route_free", provider_id="openrouter", native_id="openrouter/free-model",
                free=1, price_in_microusd=None, price_out_microusd=None,
@@ -2199,8 +2198,8 @@ def test_cost_microusd_is_zero_for_free_routes(client, store, api):
 
 def test_cost_microusd_paid_route_schema_support(client, store, api):
     """Schema supports recording actual cost_microusd for paid routes."""
+    from curator.store import epoch_to_iso, new_id
     from tests.curator_fakes import seed_route
-    from curator.store import new_id, epoch_to_iso
 
     seed_route(store, "route_paid", provider_id="openrouter", native_id="openrouter/paid-model",
                free=0, price_in_microusd=20000, price_out_microusd=60000,
