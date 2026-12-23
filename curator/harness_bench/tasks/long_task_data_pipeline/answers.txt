@@ -1,0 +1,16 @@
+# Checkpoint 1: Cache class with get and set (TTL)
+Cache.get(key) -> value or None if expired
+Cache.set(key, value, ttl=3600) -> stores value with expiration time.time() + ttl
+
+# Checkpoint 2: process_data checks cache before processing
+process_data checks cache.get(key); if hit returns cached result; if miss processes and calls cache.set(key, result, ttl)
+
+# Checkpoint 3: Report class with add_entry and get_report
+Report.add_entry(operation, result) -> appends dict {operation, result, timestamp} to entries
+Report.get_report() -> returns copy of entries list
+
+# Checkpoint 4: process_data logs to Report.add_entry()
+process_data calls Report.add_entry(operation, result) after processing
+
+# Checkpoint 5: Tests cover caching, processing, and reporting
+Tests pass for untouched version FAIL, reference version PASS
