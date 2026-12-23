@@ -2368,6 +2368,30 @@ def log_model_error(
             logger.debug(f"Failed to write model error log: {write_err}")
 
 
+async def log_request_model_error(
+    request: Request,
+    model: str,
+    message: str,
+    http_status: int | None = None,
+    upstream_type: str | None = None,
+    extra: dict | None = None,
+) -> None:
+    """Write a model error record, unless the request is a prompt-keeper request.
+
+    Prompt-keeper replays are not real user failures; they are silently dropped
+    so they never appear in the Requests page count or model_errors.jsonl.
+    """
+    if is_prompt_keeper_request(request):
+        return
+    log_model_error(
+        model=model,
+        message=message,
+        http_status=http_status,
+        upstream_type=upstream_type,
+        extra=extra,
+    )
+
+
 def sanitize_prompt(text: str) -> str:
     if not text:
         return ""
@@ -5150,7 +5174,8 @@ async def openai_chat_completions(request: Request):
                                             extra_fields[field] = err_obj[field]
                             except Exception:
                                 pass
-                            log_model_error(
+                            await log_request_model_error(
+                                request,
                                 model=model_name,
                                 message=err_msg,
                                 http_status=resp.status_code,
@@ -12018,14 +12043,31 @@ async def _ensure_model_impl(
             if not release_incomplete:
                 raise
             # Refused while the swapped-out model still held its memory: not this model's
-            # fault, so no MTP/safe-settings escalation. Wait for the release, retry once; a
-            # second failure (card now free) goes through the normal handling below.
-            release_incomplete = False
+            # fault, so no MTP/safe-settings escalation. Ask the server to unload the still-
+            # resident model, wait again with a limit, and only then restart that engine and load.
             logger.warning(
                 f"Load of {backend_model} failed while {', '.join(swapped_out)} was still releasing GPU "
-                f"memory ({overlap_exc}); not counted against this model. Waiting for the release and retrying once."
+                f"memory ({overlap_exc}); not counted against this model."
             )
-            await _wait_release_for_engine(engine, [*swapped_out, backend_model], vram_before_swap)
+            # Ask the router to unload any model still reported as loaded/loading
+            for other_id in [*swapped_out, backend_model]:
+                other_status = await router_model_state(other_id)
+                if other_status in ("loaded", "loading"):
+                    with suppress(Exception):
+                        await post_router_model_action("unload", other_id)
+            # Wait again with a generous limit for memory to drop
+            release_incomplete = not await _wait_release_for_engine(
+                engine, [*swapped_out, backend_model], vram_before_swap
+            )
+            if release_incomplete:
+                # Still held after the second wait: do NOT escalate to safe settings or
+                # count as a crash of the new model. Just log and proceed with the original
+                # preset, because the OOM was caused by residual memory, not by the model's
+                # intrinsic requirements.
+                logger.warning(
+                    f"GPU memory still held after second release wait for {backend_model}; "
+                    "proceeding with original preset - OOM was due to resident model, not this model."
+                )
             await post_router_model_action("load", load_payload)
     except RouterManagementUnsupported:
         logger.warning("Router load endpoint unavailable; relying on request-time model autoload.")
@@ -13617,7 +13659,8 @@ async def chat(request: Request):
                     error_msg = f"Upstream error {e.response.status_code}: {raw_msg}"
             except Exception:
                 pass
-            log_model_error(
+            await log_request_model_error(
+                request,
                 model=model_name,
                 message=error_msg,
                 http_status=e.response.status_code,
@@ -13628,7 +13671,11 @@ async def chat(request: Request):
             yield json.dumps({"error": error_msg}) + "\n"
         except Exception as e:
             logger.error(f"Stream error: {e}")
-            log_model_error(model=model_name, message=str(e))
+            await log_request_model_error(
+                request,
+                model=model_name,
+                message=str(e),
+            )
             record_active_request_error(request_id, f"Stream failed: {e}")
             yield json.dumps({"error": str(e)}) + "\n"
         finally:
