@@ -299,7 +299,8 @@ class LeaseManager:
                 return True
         return False
 
-    def acquire(self, group: str, owner_id: str, ttl_s: float = LEASE_TTL_S, now_epoch: float | None = None) -> Lease | None:
+    def acquire(self, group: str, owner_id: str, ttl_s: float = LEASE_TTL_S, now_epoch: float | None = None,
+                requester_lane: int | None = None, requester_priority: int | None = None) -> Lease | None:
         """Acquire one slot of a group, or None when the group is at capacity.
 
         The read of the live slots and the write of the new one happen in one
@@ -308,7 +309,8 @@ class LeaseManager:
 
         Additionally, checking and writing waiting notes in the same transaction:
         - A slot is never granted to a new owner when a more urgent waiter (lower
-          lane, or same lane but lower priority) is already waiting for this group.
+          lane, or same lane but lower priority) is already waiting for this group,
+          unless the new requester is strictly more urgent than the existing waiter.
         - A waiting note (lane, priority, waited_at) is persisted per job per group.
         - A slot a job already holds is never taken away, and no attempt is interrupted.
         """
@@ -330,22 +332,34 @@ class LeaseManager:
                                  row["expires_at"], row["heartbeat_at"])
             if len(live) >= limit:
                 # Capacity full: check waiting notes before returning None.
-                # If a more urgent waiter is waiting, this new request must wait.
+                # If a more urgent waiter is waiting, this new request must wait
+                # unless the new requester is strictly more urgent.
                 waiting_rows = conn.execute(
                     "SELECT lane, priority, waited_at FROM waiting_notes WHERE group_id=? AND expired=0",
                     (group,),
                 ).fetchall()
-                if waiting_rows:
+                if waiting_rows and requester_lane is not None:
                     # Determine the most urgent waiting job: lowest lane, then lowest priority.
                     waiting_rows.sort(key=lambda r: (r[0], r[1]))  # lane ASC, priority ASC
                     most_urgent_lane, most_urgent_priority, _ = waiting_rows[0]
-                    # If the requesting owner's effective priority is worse (higher number)
-                    # than the most urgent waiter, deny and return None.
-                    # For simplicity, if any waiter exists with a lower lane number, deny.
-                    # If same lane, check priority.
-                    if True:  # always defer to existing waiter per brief requirement
+                    # Compare requester against the most urgent waiter.
+                    # Requester is more urgent if: lower lane, or same lane and higher priority.
+                    # Requester is less urgent if: higher lane, or same lane and lower priority.
+                    requester_more_urgent = (
+                        (requester_lane < most_urgent_lane) or
+                        (requester_lane == most_urgent_lane and
+                         requester_priority < most_urgent_priority)
+                    )
+                    # If the requester is less urgent than the waiter, refuse the new request.
+                    if not requester_more_urgent:
+                        # If the requester is the note's own job (same owner), promote it instead.
                         return None
-                # No eligible waiter (or all expired); fall through to capacity check below.
+                    # Requester is more urgent than the waiter: clear the waiter's note and grant the slot.
+                    conn.execute(
+                        "UPDATE waiting_notes SET expired=1 WHERE group_id=? AND lane=? AND priority=? AND expired=0",
+                        (group, most_urgent_lane, most_urgent_priority),
+                    )
+                # No eligible waiter (or all expired, or requester_lane not provided); fall through.
             taken = {row["resource_id"] for row in live}
             for slot in range(1, limit + 1):
                 resource_id = f"slot:{group}:{slot}"
@@ -364,10 +378,6 @@ class LeaseManager:
                 if not group.startswith("worktree:"):
                     at_full_capacity = (len(live) + 1) >= limit
                     self.record_success(group, at_full_capacity=at_full_capacity)
-                # If there was a waiting note for this group, mark it expired now that
-                # the slot has been given to the waiting job (or clear it if this is a
-                # new acquisition rather than a waiter promotion). For now, we let the
-                # dispatcher manage waiting-note expiry via its own logic.
                 return Lease(resource_id, owner_id, token, expires_at, heartbeat_at)
         return None
 
