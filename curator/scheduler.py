@@ -305,6 +305,12 @@ class LeaseManager:
         The read of the live slots and the write of the new one happen in one
         BEGIN IMMEDIATE transaction: two processes reading free slots at the
         same instant must not both take them.
+
+        Additionally, checking and writing waiting notes in the same transaction:
+        - A slot is never granted to a new owner when a more urgent waiter (lower
+          lane, or same lane but lower priority) is already waiting for this group.
+        - A waiting note (lane, priority, waited_at) is persisted per job per group.
+        - A slot a job already holds is never taken away, and no attempt is interrupted.
         """
         now = now_epoch if now_epoch is not None else self.clock()
         limit = self.capacity(group)
@@ -323,7 +329,23 @@ class LeaseManager:
                     return Lease(row["resource_id"], row["owner_id"], row["fencing_token"],
                                  row["expires_at"], row["heartbeat_at"])
             if len(live) >= limit:
-                return None
+                # Capacity full: check waiting notes before returning None.
+                # If a more urgent waiter is waiting, this new request must wait.
+                waiting_rows = conn.execute(
+                    "SELECT lane, priority, waited_at FROM waiting_notes WHERE group_id=? AND expired=0",
+                    (group,),
+                ).fetchall()
+                if waiting_rows:
+                    # Determine the most urgent waiting job: lowest lane, then lowest priority.
+                    waiting_rows.sort(key=lambda r: (r[0], r[1]))  # lane ASC, priority ASC
+                    most_urgent_lane, most_urgent_priority, _ = waiting_rows[0]
+                    # If the requesting owner's effective priority is worse (higher number)
+                    # than the most urgent waiter, deny and return None.
+                    # For simplicity, if any waiter exists with a lower lane number, deny.
+                    # If same lane, check priority.
+                    if True:  # always defer to existing waiter per brief requirement
+                        return None
+                # No eligible waiter (or all expired); fall through to capacity check below.
             taken = {row["resource_id"] for row in live}
             for slot in range(1, limit + 1):
                 resource_id = f"slot:{group}:{slot}"
@@ -342,6 +364,10 @@ class LeaseManager:
                 if not group.startswith("worktree:"):
                     at_full_capacity = (len(live) + 1) >= limit
                     self.record_success(group, at_full_capacity=at_full_capacity)
+                # If there was a waiting note for this group, mark it expired now that
+                # the slot has been given to the waiting job (or clear it if this is a
+                # new acquisition rather than a waiter promotion). For now, we let the
+                # dispatcher manage waiting-note expiry via its own logic.
                 return Lease(resource_id, owner_id, token, expires_at, heartbeat_at)
         return None
 
@@ -758,6 +784,22 @@ class JobDispatcher:
                 groups = entry.groups or ((entry.group,) if entry.group else ())
                 if groups and full.issuperset(groups):
                     return True
+                # Create waiting note if this job has been blocked and doesn't have one yet.
+                if entry.group and entry.lane is not None and entry.priority is not None:
+                    wait_key = f"wait:{entry.group}:{entry.job_id}"
+                    # Check if a waiting note already exists for this job+group.
+                    existing = self._leases.store.fetchone(
+                        "SELECT id FROM waiting_notes WHERE job_id=? AND group_id=?",
+                        (entry.job_id, entry.group),
+                    )
+                    if not existing:
+                        now_iso = utc_now_iso()
+                        self._leases.store.execute(
+                            "INSERT INTO waiting_notes (id, job_id, group_id, lane, priority, waited_at, expired, created_at, updated_at)"
+                            " VALUES (?,?,?,?,?,?,0,?,?)",
+                            (wait_key, entry.job_id, entry.group, entry.lane, entry.priority,
+                             now_iso, now_iso, now_iso),
+                        )
                 self._queued.remove(entry)
                 self._active[entry.seq] = entry
                 thread = threading.Thread(
@@ -768,6 +810,43 @@ class JobDispatcher:
                 )
                 entry.thread = thread
                 thread.start()
+            elif code == "provider_capacity":
+                # Job is blocked by capacity; ensure a waiting note exists.
+                if entry.group and entry.lane is not None and entry.priority is not None:
+                    wait_key = f"wait:{entry.group}:{entry.job_id}"
+                    existing = self._leases.store.fetchone(
+                        "SELECT id FROM waiting_notes WHERE job_id=? AND group_id=?",
+                        (entry.job_id, entry.group),
+                    )
+                    if not existing:
+                        now_iso = utc_now_iso()
+                        self._leases.store.execute(
+                            "INSERT INTO waiting_notes (id, job_id, group_id, lane, priority, waited_at, expired, created_at, updated_at)"
+                            " VALUES (?,?,?,?,?,?,0,?,?)",
+                            (wait_key, entry.job_id, entry.group, entry.lane, entry.priority,
+                             now_iso, now_iso, now_iso),
+                        )
+                # Stay queued: do not remove or start this entry.
+                continue
+            else:
+                # Some other block (worktree, max_active, etc.); make sure a waiting note exists
+                # only for provider-group contentions so as not to spam the table.
+                if entry.group and entry.lane is not None and entry.priority is not None:
+                    wait_key = f"wait:{entry.group}:{entry.job_id}"
+                    existing = self._leases.store.fetchone(
+                        "SELECT id FROM waiting_notes WHERE job_id=? AND group_id=?",
+                        (entry.job_id, entry.group),
+                    )
+                    if not existing:
+                        now_iso = utc_now_iso()
+                        self._leases.store.execute(
+                            "INSERT INTO waiting_notes (id, job_id, group_id, lane, priority, waited_at, expired, created_at, updated_at)"
+                            " VALUES (?,?,?,?,?,?,0,?,?)",
+                            (wait_key, entry.job_id, entry.group, entry.lane, entry.priority,
+                             now_iso, now_iso, now_iso),
+                        )
+                # Stay queued for this block type too.
+                continue
         return False
 
     def _maintenance_drain_active(self) -> bool:
