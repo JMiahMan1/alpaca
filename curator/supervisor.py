@@ -792,6 +792,15 @@ class GitRepo:
 
 
 # ------------------------------------------------------------------- report
+def _report_list(value: Any) -> list[Any]:
+    """A list from what a model wrote: a bare text is one entry, a number or flag none."""
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict):
+        return [value]
+    return [value] if isinstance(value, str) and value.strip() else []
+
+
 @dataclass
 class WorkerReport:
     """The structured worker report required for DONE (section 9.3)."""
@@ -820,11 +829,13 @@ class WorkerReport:
             return None
         return cls(
             commit_sha=data.get("commit_sha"),
-            test_counts=dict(data.get("test_counts") or {}),
-            checklist=list(data.get("checklist") or []),
-            background_processes=list(data.get("background_processes") or []),
-            files_changed=list(data.get("files_changed") or []),
-            remaining_issues=list(data.get("remaining_issues") or []),
+            # Models write these by hand: "files_changed": 12 once crashed a job
+            # on every retry. A wrong shape is missing evidence, never a crash.
+            test_counts=dict(counts) if isinstance(counts := data.get("test_counts"), dict) else {},
+            checklist=_report_list(data.get("checklist")),
+            background_processes=[str(item) for item in _report_list(data.get("background_processes"))],
+            files_changed=[str(item) for item in _report_list(data.get("files_changed"))],
+            remaining_issues=[str(item) for item in _report_list(data.get("remaining_issues"))],
             ended_because=str(data.get("ended_because") or "complete").strip().lower(),
             raw=data,
         )
