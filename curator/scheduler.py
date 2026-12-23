@@ -129,7 +129,14 @@ class LeaseManager:
     def raise_capacity(self, group: str, *, evidence_probe_id: str = "") -> int:
         """Recovery is a slow additive increase after sustained success."""
         value = self.capacity(group) + 1
-        self.set_capacity(group, value, evidence_probe_id=evidence_probe_id, recovery_state="raised")
+        now = utc_now_iso()
+        self.store.execute(
+            "INSERT INTO provider_limits (group_id, limit_value, learned_at, evidence_probe_id, recovery_state, last_raise_at)"
+            " VALUES (?,?,?,?,?,?)"
+            " ON CONFLICT(group_id) DO UPDATE SET limit_value=excluded.limit_value, learned_at=excluded.learned_at,"
+            " evidence_probe_id=excluded.evidence_probe_id, recovery_state=excluded.recovery_state, last_raise_at=excluded.last_raise_at",
+            (group, max(1, int(value)), now, evidence_probe_id or None, "raised", now),
+        )
         return value
 
     def max_capacity(self, group: str) -> int:
@@ -170,19 +177,17 @@ class LeaseManager:
         )
         return new_cap
 
-    def record_success(self, group: str) -> None:
-        """Record a successful acquisition at full capacity for recovery tracking.
+    def record_success(self, group: str, *, at_full_capacity: bool = False) -> None:
+        """Record a successful acquisition for recovery tracking.
 
-        Only increments consecutive_success when at full capacity.
+        Increments consecutive_success only when at full capacity (all slots in use).
+        Does NOT update last_raise_at here; that is updated only when capacity is
+        actually raised (in raise_capacity), so the sustained-success check works.
         """
-        now = utc_now_iso()
-        cap = self.capacity(group)
-        max_cap = self.max_capacity(group)
-        if cap >= max_cap:
-            # At full capacity - this counts as a success toward recovery
+        if at_full_capacity:
             self.store.execute(
-                "UPDATE provider_limits SET consecutive_success=consecutive_success+1, last_raise_at=? WHERE group_id=?",
-                (now, group),
+                "UPDATE provider_limits SET consecutive_success=consecutive_success+1 WHERE group_id=?",
+                (group,),
             )
         else:
             # Not at full capacity - reset consecutive success
@@ -333,8 +338,10 @@ class LeaseManager:
                     (resource_id, owner_id, token, expires_at, heartbeat_at),
                 )
                 # Record success for capacity recovery tracking (provider groups only, not worktree)
+                # at_full_capacity is true when this acquisition filled the last free slot
                 if not group.startswith("worktree:"):
-                    self.record_success(group)
+                    at_full_capacity = (len(live) + 1) >= limit
+                    self.record_success(group, at_full_capacity=at_full_capacity)
                 return Lease(resource_id, owner_id, token, expires_at, heartbeat_at)
         return None
 
