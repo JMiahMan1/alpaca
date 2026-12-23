@@ -70,6 +70,7 @@ from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
 from .store import Store, env_flag, epoch_to_iso, iso_to_epoch, utc_now_iso
 from .supervisor import Supervisor, SupervisorConfig, worker_report_path
+from .roster import create_roster, ModelRoster
 
 log = logging.getLogger("curator.api")
 
@@ -482,6 +483,55 @@ class CuratorAPI:
             probe_runner=self.probes,
             harness_for=self.harness_for,
         )
+        # Roster cache: built at first use, kept for 60s, rebuilt in background
+        self._roster: ModelRoster | None = None
+        self._roster_lock = threading.Lock()
+        self._roster_built_at: float = 0.0
+        self._roster_build_failed_logged: bool = False
+
+    def _build_roster(self) -> ModelRoster:
+        """Build a fresh ModelRoster. Called in a worker thread."""
+        orchestrator_route_id = os.environ.get("CURATOR_ORCHESTRATOR_ROUTE")
+        return create_roster(self.store, self, orchestrator_route_id)
+
+    def _rebuild_roster_background(self) -> None:
+        """Rebuild roster in a worker thread so no request waits."""
+        try:
+            new_roster = self._build_roster()
+            with self._roster_lock:
+                self._roster = new_roster
+                self._roster_built_at = self.clock()
+        except Exception:
+            log.exception("Background roster rebuild failed")
+
+    def _get_roster(self) -> ModelRoster | None:
+        """Get roster, building at first use and refreshing after 60s in background."""
+        now = self.clock()
+        with self._roster_lock:
+            # First use: build synchronously
+            if self._roster is None:
+                try:
+                    self._roster = self._build_roster()
+                    self._roster_built_at = now
+                    self._roster_build_failed_logged = False
+                except Exception:
+                    log.exception("Initial roster build failed; reviewer selection will fall back to strong-first order")
+                    self._roster_build_failed_logged = True
+                    return None
+            # Cache expired: trigger background rebuild, return stale roster
+            elif now - self._roster_built_at > 60.0:
+                # Fire-and-forget background rebuild
+                threading.Thread(
+                    target=self._rebuild_roster_background,
+                    name="curator-roster-rebuild",
+                    daemon=True,
+                ).start()
+        return self._roster
+
+    @property
+    def roster(self) -> ModelRoster | None:
+        """Cached model roster (60s TTL, background rebuild)."""
+        return self._get_roster()
 
     def _quiesce_entry(self, entry: Any) -> None:
         """Router quiesce: interrupt the session a same-route retry left behind."""

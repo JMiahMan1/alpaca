@@ -12,6 +12,7 @@ for human inspection.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shlex
 import subprocess
@@ -23,6 +24,8 @@ from .policy import Constraints, bootstrap_scores, select
 from .probes import RouteProbeState
 from .scoring import STRENGTH_ORDER, family_of_route
 from .store import is_route_cooling
+
+log = logging.getLogger("curator.reviewer")
 
 #: At most this many AI fixup rounds are queued for one job before escalating
 #: to human review. Keeps the automatic fixup loop bounded.
@@ -218,20 +221,26 @@ def rank_reviewer_routes(
                 if card.native_id == author_native_id:
                     author_review_rating = max(author_review_rating, card.get_rating("review") or 0.0)
 
-    # Sort by review rating (descending), drop models rated below author
-    def review_rating(route: dict[str, Any]) -> float:
-        if not roster:
+    # Sort by review rating (descending), drop models rated below author.
+    # If roster is unavailable, fall back to old strong-first order (strong reviewers first).
+    if roster:
+        def review_rating(route: dict[str, Any]) -> float:
+            native = _native_id(route)
+            for card in roster.get_all_cards().values():
+                if card.native_id == native:
+                    return card.get_rating("review") or 0.0
             return 0.0
-        native = _native_id(route)
-        for card in roster.get_all_cards().values():
-            if card.native_id == native:
-                return card.get_rating("review") or 0.0
-        return 0.0
 
-    ordered.sort(key=lambda route: review_rating(route), reverse=True)
+        ordered.sort(key=lambda route: review_rating(route), reverse=True)
 
-    # Drop models rated below the author for review (strictly below)
-    ordered = [r for r in ordered if review_rating(r) >= author_review_rating]
+        # Drop models rated below the author for review (strictly below)
+        ordered = [r for r in ordered if review_rating(r) >= author_review_rating]
+    else:
+        # Fallback: old strong-first order. Log once per process.
+        if not getattr(rank_reviewer_routes, "_fallback_logged", False):
+            log.warning("Roster unavailable; reviewer selection falling back to strong-first order")
+            rank_reviewer_routes._fallback_logged = True
+        ordered.sort(key=lambda route: not is_strong_reviewer(route))
 
     # Exclude the author model when other candidates exist.
     # Authors are native_ids from HEARTBEAT/DONE events
