@@ -35,8 +35,12 @@ DIFF_MAX_CHARS = 80000
 
 #: Max independent reviewer candidates tried before giving up.
 MAX_REVIEWER_ATTEMPTS = 5
-#: Default timeout (seconds) for one AI reviewer run.
-DEFAULT_REVIEWER_TIMEOUT_S = 420.0
+#: Default timeout (seconds) for one AI reviewer run. A large change takes a good
+#: model longer than the 7 minutes this used to be: it reads files on its own.
+DEFAULT_REVIEWER_TIMEOUT_S = 900.0
+#: Time for a reviewer to restate its prose review as JSON, and how much it gets.
+RESTATE_TIMEOUT_S = 120.0
+RESTATE_MAX_CHARS = 20_000
 
 #: Probe states that mean a route is not a viable independent reviewer right now.
 _UNHEALTHY_PROBE_STATES = frozenset(
@@ -189,6 +193,14 @@ def rank_reviewer_routes(
             if not is_healthy_probe(route):
                 continue
             candidates.append(route)
+
+    # The household's own models review only when no free online one is open, or
+    # when the job is private (Dec 2026: two failed answers were enough to start
+    # a large local model that kept seven processor cores busy for half an hour).
+    hosted = [r for r in candidates if str(r.get("privacy_class") or "") != "local"]
+    authors_only = all(_native_id(r) in authors for r in hosted)
+    if hosted and not authors_only:
+        candidates = hosted
 
     # Boost verified-ok probe routes ahead of unknown-probe routes, preserving
     # policy ranking within each group.
@@ -438,6 +450,17 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
     return (
         raw[:PROMPT_MAX_BYTES].decode("utf-8", errors="ignore")
         + "\n\nCUT HERE. Read the rest in this folder with git diff before you decide."
+    )
+
+
+def build_restate_prompt(review: str) -> str:
+    """Ask for the JSON form of a review that was written as prose."""
+    return (
+        "Below is a finished code review. Restate it as STRICT JSON only, nothing else. Add no finding and drop none."
+        " If the review reaches no clear decision, use \"unclear\" as the verdict.\n"
+        '{"verdict": "approved" | "needs_fixes" | "rejected" | "unclear", "summary": "<1-2 sentences>",'
+        ' "issues": [{"severity": "high"|"medium"|"low", "file": "<path>", "detail": "<bug and required fix>"}]}\n\n'
+        f"## Review\n{review.strip()[-RESTATE_MAX_CHARS:]}\n"
     )
 
 
