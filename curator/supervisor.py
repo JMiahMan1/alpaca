@@ -1326,6 +1326,7 @@ class Supervisor:
         owner_scope: str = "",
         harness: str = "opencode",
         title: str | None = None,
+        continues_job_id: str | None = None,
     ) -> str:
         """Create a durable job row with its brief hash and supervisor identity.
 
@@ -1333,6 +1334,8 @@ class Supervisor:
         after a restart must ask for the same context, vision, scope, and fix
         size, not fall back to the defaults. The harness is persisted too: a
         resumed run runs on the harness the interrupted one did.
+        ``continues_job_id`` links a follow-up job to the rejected job whose
+        worktree and session it goes on in.
         """
         brief = Path(brief_path)
         brief_sha = hashlib.sha256(brief.read_bytes()).hexdigest() if brief.is_file() else ""
@@ -1342,8 +1345,8 @@ class Supervisor:
             "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
             " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
             " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
-            " owner_scope, harness, title)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " owner_scope, harness, title, continues_job_id)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 job_id,
                 "local",
@@ -1371,6 +1374,7 @@ class Supervisor:
                 owner_scope or None,
                 harness or "opencode",
                 (title or "").strip()[:120] or None,
+                continues_job_id or None,
             ),
         )
         return job_id
