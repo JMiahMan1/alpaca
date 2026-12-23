@@ -597,105 +597,6 @@ def get_merge_base(
     return None
 
 
-def _get_integration_branch(
-    worktree: str,
-    base_sha: str | None,
-    *,
-    repo_dir: str | None = None,
-    timeout: float = 30.0,
-) -> str | None:
-    """Find the integration branch for diff base comparison.
-
-    Rules (in order):
-    1. origin/HEAD if it exists and contains base_sha (or no base_sha given)
-    2. The current branch's upstream if it exists and is not the job's own branch
-    3. Among refs/remotes/origin/* that contain base_sha and do not contain HEAD,
-       the one whose merge-base with HEAD is closest to HEAD
-    4. If base_sha is an ancestor of HEAD and nothing was merged in since, return
-       base_sha as a pseudo-ref (caller must handle this)
-    5. Last fallback: the recorded base_sha (caller must handle this)
-    """
-    git_dir = _git_dir_for(worktree, repo_dir)
-    if git_dir is None:
-        return None
-
-    # Get current branch name and HEAD sha
-    head_sha = _run_git(git_dir, "rev-parse", "--verify", "HEAD", timeout=timeout).strip()
-    if not head_sha or not HEX_SHA_RE.match(head_sha):
-        return None
-
-    current_branch = _run_git(
-        git_dir, "symbolic-ref", "--quiet", "--short", "HEAD", timeout=timeout
-    ).strip()
-
-    def resolve_ref(ref: str) -> str | None:
-        """Resolve a ref to a SHA."""
-        sha = _run_git(git_dir, "rev-parse", "--verify", ref, timeout=timeout).strip()
-        if sha and HEX_SHA_RE.match(sha):
-            return sha
-        return None
-
-    # Rule 1: origin/HEAD
-    origin_head = _run_git(
-        git_dir, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", timeout=timeout
-    ).strip()
-    if origin_head:
-        origin_head_sha = resolve_ref(origin_head)
-        # Check if origin/HEAD contains base_sha (or no base_sha given)
-        if origin_head_sha and (base_sha is None or is_ancestor(worktree, base_sha, origin_head_sha, repo_dir=repo_dir, timeout=timeout)):
-            return origin_head  # Return full ref like "refs/remotes/origin/main"
-
-    # Rule 2: Current branch's upstream
-    if current_branch:
-        upstream = _run_git(
-            git_dir, "rev-parse", "--abbrev-ref", f"{current_branch}@{{upstream}}", timeout=timeout
-        ).strip()
-        if upstream and upstream != current_branch and not upstream.startswith("HEAD") and upstream.startswith("origin/"):
-            # Verify it's a remote branch
-            upstream_sha = resolve_ref(f"refs/remotes/{upstream}")
-            if upstream_sha and (base_sha is None or is_ancestor(worktree, base_sha, upstream_sha, repo_dir=repo_dir, timeout=timeout)):
-                return f"refs/remotes/{upstream}"
-
-    # Rule 3: Find remote branches containing base_sha but not HEAD
-    if base_sha:
-        # Get all remote branches
-        remote_branches = _run_git(
-            git_dir, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/", timeout=timeout
-        ).strip().splitlines()
-        candidates = []
-        for ref in remote_branches:
-            ref = ref.strip()
-            if not ref:
-                continue
-            ref_sha = resolve_ref(ref)
-            if not ref_sha:
-                continue
-            # Skip if this ref contains HEAD (i.e., is ancestor of HEAD or equal)
-            if is_ancestor(worktree, head_sha, ref_sha, repo_dir=repo_dir, timeout=timeout):
-                continue
-            # Check if it contains base_sha
-            if is_ancestor(worktree, base_sha, ref_sha, repo_dir=repo_dir, timeout=timeout):
-                # Find merge-base with HEAD
-                merge_base = get_merge_base(worktree, head_sha, ref_sha, repo_dir=repo_dir, timeout=timeout)
-                if merge_base:
-                    # Distance from merge-base to HEAD (fewer commits = closer)
-                    # We use rev-list count as a proxy
-                    dist_output = _run_git(
-                        git_dir, "rev-list", "--count", f"{merge_base}..{head_sha}", timeout=timeout
-                    ).strip()
-                    try:
-                        dist = int(dist_output)
-                    except ValueError:
-                        dist = 10**9
-                    candidates.append((dist, ref))
-        if candidates:
-            candidates.sort(key=lambda x: x[0])
-            return candidates[0][1]
-
-    # Rule 4 & 5: Caller handles base_sha fallback
-    return None
-
-
 def _git_fn(git_dir: str, timeout: float):
     """Adapt this module's git runner to the callable used by own_changes."""
 
@@ -837,7 +738,7 @@ def get_default_branch(
     """Legacy wrapper for backward compatibility.
 
     Returns the short name of the integration branch (e.g., "main") for display.
-    The actual diff logic should use _get_integration_branch which returns the
+    The actual diff logic should use review_base which returns the
     full remote-tracking ref (refs/remotes/origin/...).
     """
     git_dir = _git_dir_for(worktree, repo_dir)
