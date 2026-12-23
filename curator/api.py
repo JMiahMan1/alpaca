@@ -2000,16 +2000,11 @@ class CuratorAPI:
         ``rejected`` state instead.
 
         Pass two: remaining unreviewed jobs resolve their committed SHA from the
-        latest COMMIT event payload or ``git rev-parse HEAD`` and check
-        ``git branch -r --contains <sha>`` in the job's own worktree first, then
-        each candidate repo dir from ``CURATOR_WORKTREE_ROOTS``. Jobs whose
-        temporary worktrees were cleaned up still reconcile cleanly against the
-        repo copy in ``CURATOR_WORKTREE_ROOTS``.
-
-        When the exact SHA is not found on any origin/* branch, the job's COMMIT
-        event subject (minimum 18 chars, exact stripped match) is checked against
-        ``git log -n 300 --format=%s <origin_ref>`` across candidate repos. An
-        exact commit-subject match reconciles the job as committed_and_pushed.
+        latest COMMIT event payload or ``git rev-parse HEAD`` and check if that
+        commit (or an equivalent patch) is contained in the BASE BRANCHES on the
+        remote (origin/main or origin/microservices). A match on another remote
+        branch, or on the commit subject alone, is not proof. Patch IDs are
+        compared after a fresh fetch to verify the changes are equivalent.
 
         Returns ``{reconciled, checked, jobs}``.
         """
@@ -2077,68 +2072,103 @@ class CuratorAPI:
                         timeout=20,
                     )
 
-        def remote_ref_containing(cwd: str | None, sha: str) -> str | None:
-            """Return the first origin/* tracking branch containing sha, or None."""
-            if cwd is None:
-                return None
+        # Base branches that count as "pushed" for reconciliation.
+        BASE_REFS = ("origin/main", "origin/microservices")
+
+        def _patch_ids(cwd: str, rev_range: str) -> set[str]:
+            """Return the set of patch IDs for commits in rev_range."""
             try:
                 result = subprocess.run(
-                    ["git", "branch", "-r", "--contains", sha],
+                    ["git", "log", "--format=%H", "--reverse", rev_range],
                     cwd=cwd,
                     capture_output=True,
                     text=True,
                     timeout=30,
                 )
                 if result.returncode != 0:
-                    return None
-                refs = [
-                    line.strip().lstrip("* ").strip()
-                    for line in result.stdout.splitlines()
-                    if line.strip()
-                ]
-                origin_refs = [r for r in refs if r.startswith("origin/")]
-                return origin_refs[0] if origin_refs else None
-            except (OSError, subprocess.SubprocessError):
-                return None
-
-        def origin_refs(cwd: str | None) -> list[str]:
-            """List origin/* tracking branches for one repo dir, or []."""
-            if cwd is None:
-                return []
-            try:
-                result = subprocess.run(
-                    ["git", "branch", "-r", "--format=%(refname:short)"],
-                    cwd=cwd,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                if result.returncode != 0:
-                    return []
-                return [line.strip() for line in result.stdout.splitlines() if line.strip().startswith("origin/")]
-            except (OSError, subprocess.SubprocessError):
-                return []
-
-        def subject_match_on_origin(cwd: str | None, subject: str) -> str | None:
-            """Return the first origin/* ref whose last 300 commits contain subject, or None."""
-            if cwd is None or not subject:
-                return None
-            for ref in origin_refs(cwd):
-                try:
-                    result = subprocess.run(
-                        ["git", "log", "-n", "300", "--format=%s", ref],
+                    return set()
+                patch_ids: set[str] = set()
+                for commit_sha in result.stdout.splitlines():
+                    commit_sha = commit_sha.strip()
+                    if not commit_sha:
+                        continue
+                    pid_result = subprocess.run(
+                        ["git", "show", commit_sha, "--pretty=format:", "--patch"],
                         cwd=cwd,
                         capture_output=True,
                         text=True,
                         timeout=30,
                     )
+                    if pid_result.returncode != 0:
+                        continue
+                    patchid_result = subprocess.run(
+                        ["git", "patch-id", "--stable"],
+                        cwd=cwd,
+                        input=pid_result.stdout,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    if patchid_result.returncode == 0 and patchid_result.stdout.strip():
+                        patch_ids.add(patchid_result.stdout.split()[0])
+                return patch_ids
+            except (OSError, subprocess.SubprocessError):
+                return set()
+
+        def _commit_patch_id(cwd: str, sha: str) -> str | None:
+            """Return the patch ID for a single commit."""
+            try:
+                show_result = subprocess.run(
+                    ["git", "show", sha, "--pretty=format:", "--patch"],
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if show_result.returncode != 0:
+                    return None
+                patchid_result = subprocess.run(
+                    ["git", "patch-id", "--stable"],
+                    cwd=cwd,
+                    input=show_result.stdout,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if patchid_result.returncode == 0 and patchid_result.stdout.strip():
+                    return patchid_result.stdout.split()[0]
+                return None
+            except (OSError, subprocess.SubprocessError):
+                return None
+
+        def _base_ref_containing(cwd: str | None, sha: str) -> str | None:
+            """Return the base ref (origin/main or origin/microservices) that contains sha, or None."""
+            if cwd is None:
+                return None
+            for base_ref in BASE_REFS:
+                try:
+                    result = subprocess.run(
+                        ["git", "merge-base", "--is-ancestor", sha, base_ref],
+                        cwd=cwd,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    if result.returncode == 0:
+                        return base_ref
                 except (OSError, subprocess.SubprocessError):
                     continue
-                if result.returncode != 0:
-                    continue
-                if subject in result.stdout.splitlines():
-                    return ref
             return None
+
+        def _equivalent_patch_in_base(cwd: str | None, sha: str, base_ref: str) -> bool:
+            """Check if the commit's patch ID exists in the base ref's history."""
+            if cwd is None:
+                return False
+            commit_pid = _commit_patch_id(cwd, sha)
+            if not commit_pid:
+                return False
+            base_pids = _patch_ids(cwd, f"{base_ref}..HEAD")
+            return commit_pid in base_pids
 
         reconciled = 0
         checked = 0
@@ -2170,7 +2200,7 @@ class CuratorAPI:
                 reconciled += 1
                 out.append({"job_id": job_id, "decision": "already_reviewed"})
 
-        # --- Pass two: remaining unreviewed jobs, SHA then subject matching ---
+        # --- Pass two: remaining unreviewed jobs, SHA/patch matching on base refs ---
         for job in jobs:
             job_id = job["id"]
             # Skip jobs already reconciled in pass one.
@@ -2180,13 +2210,11 @@ class CuratorAPI:
             worktree = job.get("worktree") or ""
             base_sha = job.get("base_sha") or ""
             sha: str | None = None
-            subject: str | None = None
-            # Prefer a persisted COMMIT event payload SHA and subject.
+            # Prefer a persisted COMMIT event payload SHA.
             for event in self.store.events(job_id):
                 if event["type"] == "COMMIT":
                     payload = event.get("payload") or event.get("payload_json") or {}
                     sha = str(payload.get("sha") or "").strip() or None
-                    subject = str(payload.get("subject") or "").strip() or None
                     if sha:
                         break
             if not sha and worktree and Path(worktree).is_dir():
@@ -2206,22 +2234,22 @@ class CuratorAPI:
                     pass
             if not sha:
                 continue
-            # Check the job's own worktree first, then each candidate repo dir
-            # from CURATOR_WORKTREE_ROOTS (so cleaned-up worktrees still
-            # reconcile against the repo copy there).
-            remote_ref: str | None = None
+
+            # Check if the exact SHA is on a base ref (origin/main or origin/microservices)
+            base_ref: str | None = None
             if worktree and Path(worktree).is_dir():
-                remote_ref = remote_ref_containing(worktree, sha)
-            if remote_ref is None:
+                base_ref = _base_ref_containing(worktree, sha)
+            if base_ref is None:
                 for repo in candidate_repos:
                     if worktree and Path(worktree).is_dir() and Path(worktree).resolve() == repo.resolve():
-                        continue  # already checked the job's own worktree
-                    remote_ref = remote_ref_containing(str(repo), sha)
-                    if remote_ref:
+                        continue
+                    base_ref = _base_ref_containing(str(repo), sha)
+                    if base_ref:
                         break
-            if remote_ref:
+
+            if base_ref:
                 reconciled += 1
-                entry: dict[str, Any] = {"job_id": job_id, "commit": sha[:9], "remote_ref": remote_ref}
+                entry: dict[str, Any] = {"job_id": job_id, "commit": sha[:9], "base_ref": base_ref}
                 existing = self.store.fetchone(
                     "SELECT decision, ci_evidence_json FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1",
                     (job_id,),
@@ -2232,12 +2260,12 @@ class CuratorAPI:
                     self.store.append_event(
                         job_id,
                         "PUSHED_RECONCILED",
-                        {"job_id": job_id, "commit": sha, "remote_ref": remote_ref, "decision": "kept_review"},
+                        {"job_id": job_id, "commit": sha, "base_ref": base_ref, "decision": "kept_review"},
                     )
                     entry["decision"] = "kept_review"
                 else:
                     round_number = self._next_review_round(job_id)
-                    note = f"Commit {sha[:9]} already pushed to {remote_ref}"
+                    note = f"Commit {sha[:9]} already pushed to {base_ref}"
                     self.store.execute(
                         "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
                         " VALUES (?, ?, ?, ?, ?)",
@@ -2249,7 +2277,7 @@ class CuratorAPI:
                         {
                             "job_id": job_id,
                             "commit": sha,
-                            "remote_ref": remote_ref,
+                            "base_ref": base_ref,
                             "decision": "committed_and_pushed",
                             "note": note,
                             "round": round_number,
@@ -2259,45 +2287,57 @@ class CuratorAPI:
                     entry["decision"] = "committed_and_pushed"
                 out.append(entry)
                 continue
-            # Exact SHA not found: try commit-subject match on origin/* branches.
-            if subject and len(subject) >= 18:
-                matched_ref: str | None = None
-                if worktree and Path(worktree).is_dir():
-                    matched_ref = subject_match_on_origin(worktree, subject)
-                if matched_ref is None:
-                    for repo in candidate_repos:
-                        if worktree and Path(worktree).is_dir() and Path(worktree).resolve() == repo.resolve():
-                            continue
-                        matched_ref = subject_match_on_origin(str(repo), subject)
-                        if matched_ref:
+
+            # Exact SHA not on base ref: check for equivalent patch on base refs.
+            equivalent_base: str | None = None
+            if worktree and Path(worktree).is_dir():
+                for br in BASE_REFS:
+                    if _equivalent_patch_in_base(worktree, sha, br):
+                        equivalent_base = br
+                        break
+            if equivalent_base is None:
+                for repo in candidate_repos:
+                    if worktree and Path(worktree).is_dir() and Path(worktree).resolve() == repo.resolve():
+                        continue
+                    for br in BASE_REFS:
+                        if _equivalent_patch_in_base(str(repo), sha, br):
+                            equivalent_base = br
                             break
-                if matched_ref:
-                    reconciled += 1
-                    note = f"Commit subject matched on {matched_ref}: {subject[:80]}"
-                    round_number = self._next_review_round(job_id)
-                    self.store.execute(
-                        "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
-                        " VALUES (?, ?, ?, ?, ?)",
-                        (job_id, round_number, "committed_and_pushed", json.dumps({"note": note}), utc_now_iso()),
-                    )
-                    self.store.append_event(
-                        job_id,
-                        "PUSHED_RECONCILED",
-                        {
-                            "job_id": job_id,
-                            "commit": sha,
-                            "remote_ref": matched_ref,
-                            "decision": "committed_and_pushed",
-                            "note": note,
-                            "round": round_number,
-                            "subject_matched": True,
-                        },
-                    )
-                    self._set_state_done(job_id)
-                    out.append(
-                        {"job_id": job_id, "commit": sha[:9], "remote_ref": matched_ref,
-                         "decision": "committed_and_pushed", "subject_matched": True}
-                    )
+                    if equivalent_base:
+                        break
+
+            if equivalent_base:
+                reconciled += 1
+                note = f"Equivalent patch for commit {sha[:9]} found on {equivalent_base}"
+                round_number = self._next_review_round(job_id)
+                self.store.execute(
+                    "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (job_id, round_number, "committed_and_pushed", json.dumps({"note": note}), utc_now_iso()),
+                )
+                self.store.append_event(
+                    job_id,
+                    "PUSHED_RECONCILED",
+                    {
+                        "job_id": job_id,
+                        "commit": sha,
+                        "base_ref": equivalent_base,
+                        "decision": "committed_and_pushed",
+                        "note": note,
+                        "round": round_number,
+                        "patch_matched": True,
+                    },
+                )
+                self._set_state_done(job_id)
+                out.append(
+                    {"job_id": job_id, "commit": sha[:9], "base_ref": equivalent_base,
+                     "decision": "committed_and_pushed", "patch_matched": True}
+                )
+                continue
+
+            # No match on base refs: job stays awaiting_review.
+            # Do NOT fall back to commit-subject matching on arbitrary branches.
+
         return {"reconciled": reconciled, "checked": checked, "jobs": out}
 
     def _next_review_round(self, job_id: str) -> int:
@@ -2390,6 +2430,89 @@ class CuratorAPI:
                 except (OSError, subprocess.SubprocessError):
                     continue
         return None
+
+    def _repo_dir_for_worktree(self, worktree: str) -> str | None:
+        """The base repository (common git dir's parent) owning a worktree."""
+        if not worktree or not Path(worktree).is_dir():
+            return None
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", "--git-common-dir"],
+                cwd=worktree,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if result.returncode != 0:
+                return None
+            common = result.stdout.strip()
+            if not common:
+                return None
+            common_path = Path(common)
+            if not common_path.is_absolute():
+                common_path = Path(worktree) / common_path
+            return str(common_path.parent)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def _create_detached_review_worktree(self, repo_dir: str, commit_sha: str, job_id: str) -> str | None:
+        """Create a temporary detached worktree at commit_sha for read-only review.
+
+        The path is deterministic per job (``curator-review-<job_id>`` under the
+        system temp dir), so a checkout left behind by a crash is removed and
+        replaced on the job's next review. ``git worktree prune`` clears stale
+        metadata first. Returns the worktree path, or None on failure.
+        """
+        import shutil
+        import tempfile
+
+        review_dir = Path(tempfile.gettempdir()) / f"curator-review-{job_id}"
+        # A checkout left by a previous (crashed) run of this job: remove it.
+        with contextlib.suppress(Exception):
+            shutil.rmtree(review_dir, ignore_errors=True)
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                ["git", "worktree", "prune"],
+                cwd=repo_dir,
+                capture_output=True,
+                timeout=30,
+            )
+        try:
+            result = subprocess.run(
+                ["git", "worktree", "add", "--detach", str(review_dir), commit_sha],
+                cwd=repo_dir,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if result.returncode == 0 and review_dir.exists():
+                return str(review_dir)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        with contextlib.suppress(Exception):
+            shutil.rmtree(review_dir, ignore_errors=True)
+        return None
+
+    def _remove_review_worktree(self, review_worktree: str, repo_dir: str | None) -> None:
+        """Remove a temporary review checkout: git metadata first, then files."""
+        import shutil
+
+        with contextlib.suppress(Exception):
+            if repo_dir and Path(repo_dir).is_dir():
+                subprocess.run(
+                    ["git", "worktree", "remove", "--force", review_worktree],
+                    cwd=repo_dir,
+                    capture_output=True,
+                    timeout=30,
+                )
+                subprocess.run(
+                    ["git", "worktree", "prune"],
+                    cwd=repo_dir,
+                    capture_output=True,
+                    timeout=30,
+                )
+        with contextlib.suppress(Exception):
+            shutil.rmtree(review_worktree, ignore_errors=True)
 
     def _emit_ai_review_fallback(self, job_id: str, reviewer_model: str, reason: str, detail: str = "") -> None:
         self.store.append_event(
@@ -2522,14 +2645,50 @@ class CuratorAPI:
         ``reviewer_failed`` with the list of tried candidates. When no diff can
         be resolved, returns ``no_diff_available``.
 
+        The review runs in a temporary detached checkout so it never counts as a
+        writer and cannot change the job's files. When a newer job exists for the
+        worktree, or the job was already reviewed by a person, the review is
+        skipped. Jobs that failed before any attempt are not reviewed.
+
         Returns a status dict: ``approved``/``fixup_queued``/``issues_noted``/
-        ``no_reviewer_available``/``no_diff_available``/``reviewer_failed``.
+        ``no_reviewer_available``/``no_diff_available``/``reviewer_failed``/
+        ``skipped_newer_job``/``skipped_already_reviewed``.
         """
         job = self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
         if job is None:
             raise KeyError(job_id)
 
         worktree = job.get("worktree") or ""
+
+        # Skip if a newer job exists for this worktree.
+        if worktree and self.store.fetchone(
+            "SELECT 1 FROM jobs WHERE worktree=? AND id<>? AND created_at>?",
+            (worktree, job_id, job["created_at"])
+        ):
+            self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "newer_job_exists"})
+            return {"status": "skipped_newer_job", "reviewer_model": None}
+
+        # Skip if already reviewed by a person (REVIEWED event or human review decision).
+        for event in self.store.events(job_id):
+            if event["type"] == "REVIEWED":
+                self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "already_reviewed_by_person"})
+                return {"status": "skipped_already_reviewed", "reviewer_model": None}
+        existing_review = self.store.fetchone(
+            "SELECT decision FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1", (job_id,)
+        )
+        if existing_review and str(existing_review["decision"]) in {"accepted", "accepted_with_fixes", "rejected"}:
+            self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "human_review_decision"})
+            return {"status": "skipped_already_reviewed", "reviewer_model": None}
+
+        # Skip jobs that failed before any attempt (no COMMIT event, no worktree commits).
+        has_any_attempt = False
+        for event in self.store.events(job_id):
+            if event["type"] == "ATTEMPT_STARTED":
+                has_any_attempt = True
+                break
+        if not has_any_attempt:
+            self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "no_attempt"})
+            return {"status": "skipped_no_attempt", "reviewer_model": None}
 
         # Resolve the base SHA. An old job may lack base_sha: allow the review
         # when the worktree has a commit or a COMMIT event, and fall back to
@@ -2580,6 +2739,7 @@ class CuratorAPI:
             self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": [], "reason": "no reviewer open"})
             return {"status": "no_reviewer_available", "reviewer_model": None}
         tried: list[dict[str, str]] = []
+        prompt_too_large = False
 
         # Repo-aware diff context: fall back to a repo copy in
         # CURATOR_WORKTREE_ROOTS containing commit_sha when the worktree is
@@ -2587,65 +2747,126 @@ class CuratorAPI:
         repo_dir: str | None = None
         if not has_worktree_commit and commit_sha and commit_sha != base_sha:
             repo_dir = self._find_repo_dir_containing(commit_sha)
-        ctx = collect_review_context(
-            worktree,
-            base_sha,
-            brief_path,
-            report_path,
-            commit_sha=commit_sha,
-            repo_dir=repo_dir,
-        )
-        if not ctx["diff"] and not has_worktree_commit:
-            return {"status": "no_diff_available", "reviewer_model": None}
+        if repo_dir is None:
+            repo_dir = self._repo_dir_for_worktree(worktree)
 
-        for candidate in ranked:
-            reviewer_model = self._reviewer_route_model(candidate)
-            if not reviewer_model:
-                continue
-            try:
-                raw = self._run_reviewer(
-                    candidate,
-                    worktree,
-                    brief_path,
-                    report_path,
-                    base_sha,
-                    commit_sha=commit_sha,
-                    repo_dir=repo_dir,
-                    timeout=DEFAULT_REVIEWER_TIMEOUT_S,
-                )
-            except (subprocess.TimeoutExpired, LocalProbeBusy, OSError, RuntimeError) as exc:
-                self._emit_ai_review_fallback(
-                    job_id, reviewer_model, type(exc).__name__, str(exc)
-                )
-                tried.append({"model": reviewer_model, "error": type(exc).__name__})
-                continue
-            verdict = parse_review_verdict(raw)
-            if verdict["verdict"] == "unparseable":
-                self._emit_ai_review_fallback(job_id, reviewer_model, "unparseable")
-                tried.append({"model": reviewer_model, "error": "unparseable"})
-                continue
-            # A valid verdict: proceed as before and stop trying candidates.
-            handled = self._handle_reviewer_verdict(
-                job,
-                job_id,
-                reviewer_model,
-                candidate,
-                verdict,
-                commit_sha,
-                auto_fixup,
-                max_fixup_rounds,
-                on_queue_fixup,
-                worktree,
+        # The review NEVER runs inside the job's worktree: it must not count as
+        # a writer and must not be able to change the job's files (Dec 2026: a
+        # review of an older job blocked a newer job for the same worktree with
+        # "a writer is still active"). It runs in a temporary detached checkout
+        # of the job's commit; when that cannot be created, an empty temporary
+        # directory is used (the diff is already in the prompt). The checkout is
+        # removed afterwards, and a leftover from a crash is removed on the next
+        # review of the same job.
+        review_worktree: str | None = None
+        review_source_dir = repo_dir if repo_dir and Path(repo_dir).is_dir() else None
+        if review_source_dir and commit_sha:
+            review_worktree = self._create_detached_review_worktree(
+                review_source_dir, commit_sha, job_id
             )
-            if handled is not None:
-                return handled
-            # Should not happen for a valid verdict, but keep trying defensively.
-            tried.append({"model": reviewer_model, "error": "unhandled_verdict"})
+        effective_worktree = review_worktree or ""
+        effective_repo_dir: str | None = review_source_dir if review_worktree else None
+        try:
+            if not review_worktree:
+                import tempfile
 
-        # Every candidate failed, timed out, or returned unparseable output:
-        # no bogus review row, no bogus fixup, no unhandled traceback.
-        self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": tried})
-        return {"status": "reviewer_failed", "reviewer_model": None, "tried": tried}
+                effective_worktree = tempfile.mkdtemp(prefix="curator-review-nogit-")
+
+            ctx = collect_review_context(
+                effective_worktree,
+                base_sha,
+                brief_path,
+                report_path,
+                commit_sha=commit_sha,
+                repo_dir=effective_repo_dir,
+            )
+            if not ctx["diff"] and not has_worktree_commit:
+                return {"status": "no_diff_available", "reviewer_model": None}
+
+            for candidate in ranked:
+                reviewer_model = self._reviewer_route_model(candidate)
+                if not reviewer_model:
+                    continue
+                try:
+                    raw = self._run_reviewer(
+                        candidate,
+                        effective_worktree,
+                        brief_path,
+                        report_path,
+                        base_sha,
+                        commit_sha=commit_sha,
+                        repo_dir=effective_repo_dir,
+                        timeout=DEFAULT_REVIEWER_TIMEOUT_S,
+                    )
+                except OSError as exc:
+                    # OSError at launch (e.g., errno 7 "Argument list too long") is a Curator
+                    # fault: the prompt is too large for the CLI argument limit. Do not try
+                    # other models with the same input and do not cool their routes.
+                    if getattr(exc, "errno", None) == 7:
+                        self.store.append_event(
+                            job_id,
+                            "AI_REVIEW_PROMPT_TOO_LARGE",
+                            {
+                                "reviewer_model": reviewer_model,
+                                "error": str(exc),
+                            },
+                        )
+                        tried.append({"model": reviewer_model, "error": "OSError_E2BIG"})
+                        # Stop trying candidates: the same too-large prompt will fail for all.
+                        prompt_too_large = True
+                        break
+                    # Other OSErrors: treat as fallback and try next candidate.
+                    self._emit_ai_review_fallback(
+                        job_id, reviewer_model, type(exc).__name__, str(exc)
+                    )
+                    tried.append({"model": reviewer_model, "error": type(exc).__name__})
+                    continue
+                except (subprocess.TimeoutExpired, LocalProbeBusy, RuntimeError) as exc:
+                    self._emit_ai_review_fallback(
+                        job_id, reviewer_model, type(exc).__name__, str(exc)
+                    )
+                    tried.append({"model": reviewer_model, "error": type(exc).__name__})
+                    continue
+                verdict = parse_review_verdict(raw)
+                if verdict["verdict"] == "unparseable":
+                    self._emit_ai_review_fallback(job_id, reviewer_model, "unparseable")
+                    tried.append({"model": reviewer_model, "error": "unparseable"})
+                    continue
+                # A valid verdict: proceed as before and stop trying candidates.
+                handled = self._handle_reviewer_verdict(
+                    job,
+                    job_id,
+                    reviewer_model,
+                    candidate,
+                    verdict,
+                    commit_sha,
+                    auto_fixup,
+                    max_fixup_rounds,
+                    on_queue_fixup,
+                    worktree,
+                )
+                if handled is not None:
+                    return handled
+                # Should not happen for a valid verdict, but keep trying defensively.
+                tried.append({"model": reviewer_model, "error": "unhandled_verdict"})
+
+            # Every candidate failed, timed out, or returned unparseable output:
+            # no bogus review row, no bogus fixup, no unhandled traceback.
+            if prompt_too_large:
+                self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": tried, "reason": "prompt_too_large"})
+                return {"status": "prompt_too_large", "reviewer_model": None, "tried": tried}
+            self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": tried})
+            return {"status": "reviewer_failed", "reviewer_model": None, "tried": tried}
+        finally:
+            # Clean up the temporary review checkout (also removes a leftover
+            # from a crashed run, which the deterministic path replaced).
+            if review_worktree:
+                self._remove_review_worktree(review_worktree, review_source_dir)
+            if not review_worktree and effective_worktree and Path(effective_worktree).is_dir():
+                import shutil
+
+                with contextlib.suppress(Exception):
+                    shutil.rmtree(effective_worktree, ignore_errors=True)
 
     # ---------------------------------------------------------------- curate
     def curate(

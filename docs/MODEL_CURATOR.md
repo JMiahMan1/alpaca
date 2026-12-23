@@ -1302,7 +1302,18 @@ recorded session ids. OpenCode session behavior is unchanged.
 - `PATCH /api/task-files/{id}/items/{item_id}` with `status` and/or `job_id` corrects an item after work was
   integrated by hand. Such an item is not changed again by the feeder.
 - **AI review** runs once per finished job, skips reviewers that are cooling down, and records
-  `AI_REVIEW_EXHAUSTED` when no reviewer gave a usable verdict.
+  `AI_REVIEW_EXHAUSTED` when no reviewer gave a usable verdict. It runs in a temporary detached
+  checkout of the job's commit, never inside the job's own worktree, so a review is not a writer
+  and cannot change the job's files; a new job for the same worktree starts normally while a review
+  is in progress. The review is skipped (with `AI_REVIEW_SKIPPED`) when a newer job took over the
+  worktree, when a person already reviewed the job, or when the job failed before any attempt.
+  An OSError at launch such as `Argument list too long` (a prompt over the CLI's 128 KiB argument
+  limit) is recorded as `AI_REVIEW_PROMPT_TOO_LARGE`: it is a Curator fault, so no other model is
+  tried with the same prompt and no route is cooled for it.
+- **reconcile-pushed** marks an `awaiting_review` job `committed_and_pushed` and `done` only when a
+  fresh `git fetch origin` shows the job's own commit (or a commit with the same stable patch id)
+  contained in `origin/main` or `origin/microservices`. A match on any other remote branch, on a
+  local branch, or on the commit subject alone is not proof: the job stays `awaiting_review`.
 - **Provider recovery.** A model whose probe failed for a passing reason (quota, capacity, throttle, credit,
   transport) is excluded from every job, so it is looked at again every 15 minutes, or every 5 while a job is
   queued, instead of at the 6-hour idle cadence. Each pass probes two models per account: the strongest and the

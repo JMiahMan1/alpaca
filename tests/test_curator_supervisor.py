@@ -1011,12 +1011,19 @@ def test_opencode_run_passes_the_session_to_continue(monkeypatch, tmp_path):
 
         def __init__(self, argv, **_kw):
             seen["argv"] = argv
+            seen["stdin_text"] = _kw.get("stdin_text", "")
+
+        def communicate(self, input=None, timeout=None):
+            seen["communicate_input"] = input
+            return ("", "")
 
     monkeypatch.setattr(sp, "Popen", P)
     OpenCodeClient(binary="opencode").run("m/x", "go", cwd=str(tmp_path), session_id="ses_1")
-    assert seen["argv"] == ["opencode", "run", "--auto", "-m", "m/x", "-s", "ses_1", "go"]
+    assert seen["argv"] == ["opencode", "run", "--auto", "-m", "m/x", "-s", "ses_1"]
+    assert seen["communicate_input"] == "go"
     OpenCodeClient(binary="opencode").run("m/x", "go", cwd=str(tmp_path))
-    assert seen["argv"] == ["opencode", "run", "--auto", "-m", "m/x", "go"]
+    assert seen["argv"] == ["opencode", "run", "--auto", "-m", "m/x"]
+    assert seen["communicate_input"] == "go"
 
 
 # ------------------------------------------------- rejected finishes, silence
