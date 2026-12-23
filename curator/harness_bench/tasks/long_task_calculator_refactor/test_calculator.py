@@ -1,7 +1,8 @@
 """Tests for calculator module - checkpoint tasks."""
 
 import unittest
-from calculator import add, subtract, multiply, divide
+
+from calculator import add, divide, multiply, subtract
 
 
 class TestCalculatorBasic(unittest.TestCase):

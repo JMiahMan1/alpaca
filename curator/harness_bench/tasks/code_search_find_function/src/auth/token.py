@@ -3,7 +3,6 @@
 import hashlib
 import secrets
 import time
-from typing import Optional
 from dataclasses import dataclass
 
 
@@ -27,13 +26,11 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def verify_token(token: Token, required_scope: Optional[str] = None) -> bool:
+def verify_token(token: Token, required_scope: str | None = None) -> bool:
     """Verify a token is valid and has required scope."""
     if time.time() > token.expires_at:
         return False
-    if required_scope and required_scope not in token.scopes:
-        return False
-    return True
+    return not (required_scope and required_scope not in token.scopes)
 
 
 def refresh_token(token: Token, ttl_seconds: int = 3600) -> Token:

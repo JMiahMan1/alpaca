@@ -1,5 +1,6 @@
 import unittest
-from math_utils import sum_array, multiply_array
+
+from math_utils import multiply_array, sum_array
 
 
 class TestMathUtils(unittest.TestCase):

@@ -1,5 +1,6 @@
 import unittest
-from data_processor import process_data, transform_data, filter_data, get_log, clear_log, LogEntry
+
+from data_processor import LogEntry, clear_log, filter_data, get_log, process_data, transform_data
 
 
 class TestDataProcessor(unittest.TestCase):

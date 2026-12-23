@@ -1,5 +1,6 @@
 import unittest
-from math_operations import factorial, gcd, lcm, is_prime, fibonacci
+
+from math_operations import factorial, fibonacci, gcd, is_prime, lcm
 
 
 class TestMathOperations(unittest.TestCase):

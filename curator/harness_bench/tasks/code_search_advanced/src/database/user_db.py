@@ -1,5 +1,6 @@
 """User database module."""
 
+
 from auth.token import Token
 
 
@@ -13,7 +14,7 @@ class UserDatabase:
         """Store a token associated with a user."""
         self._tokens[user_id] = token
 
-    def get_token(self, user_id: str) -> Optional[Token]:
+    def get_token(self, user_id: str) -> Token | None:
         """Retrieve a token for a user."""
         return self._tokens.get(user_id)
 

@@ -1,7 +1,6 @@
 """Tests for data processor with caching and reporting - checkpoint tasks."""
 
 import unittest
-from calculator import add, subtract, multiply, divide
 
 
 class TestDataProcessorCheckpoints(unittest.TestCase):

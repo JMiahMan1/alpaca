@@ -1,5 +1,6 @@
 import unittest
-from calculator import add, subtract, multiply, divide, power, modulo
+
+from calculator import add, divide, modulo, multiply, power, subtract
 
 
 class TestCalculator(unittest.TestCase):

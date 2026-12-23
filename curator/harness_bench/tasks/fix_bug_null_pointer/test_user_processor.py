@@ -1,5 +1,6 @@
 import unittest
-from user_processor import process_users, filter_active_users
+
+from user_processor import filter_active_users, process_users
 
 
 class TestUserProcessor(unittest.TestCase):

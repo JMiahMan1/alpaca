@@ -1,5 +1,6 @@
 import unittest
-from string_utils import reverse_string, count_vowels, is_palindrome, capitalize_words, remove_duplicates
+
+from string_utils import capitalize_words, count_vowels, is_palindrome, remove_duplicates, reverse_string
 
 
 class TestStringUtils(unittest.TestCase):

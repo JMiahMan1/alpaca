@@ -3,7 +3,6 @@
 from cache import Cache
 from report import Report
 
-
 _cache = None
 _report = None
 
