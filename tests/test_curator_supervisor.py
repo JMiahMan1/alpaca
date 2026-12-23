@@ -733,6 +733,8 @@ def test_commit_idle_and_heartbeat_lines_are_projected(store, worktree, harness,
     assert types.index("IDLE15m") < types.index("COMMIT") < types.index("DONE")
     assert types.count("IDLE15m") == 1  # deduplicated for dashboards
     assert types.count("HEARTBEAT") >= 1
+    beat = next(e for e in store.events(job_id) if e["type"] == "HEARTBEAT")
+    assert beat["payload"]["last_activity_at"]  # the watchdog reads it
 
 
 def test_a_failed_job_emits_the_failed_line(store, worktree, harness, tmp_path, monkeypatch):
