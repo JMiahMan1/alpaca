@@ -312,6 +312,69 @@ class TestProbeAllDirect:
             store.close()
 
 
+class TestAvailabilityPassPerAccountScheduling:
+    """availability_pass probes the route checked longest ago per account."""
+
+    def test_three_routes_one_account_three_passes_all_probed(self, tmp_path, monkeypatch):
+        """Three routes in one account, three passes, all three probed in order."""
+        from curator.api import CuratorAPI
+        from curator.catalog import Catalog
+        from curator.probes import ProbeOutcome
+        from curator.server import create_app
+
+        store = Store(tmp_path / "curator.db")
+        try:
+            monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "google")
+            # Add three routes for the same provider/account
+            routes = [
+                route_from_native("google/gemini-1"),
+                route_from_native("google/gemini-2"),
+                route_from_native("google/gemini-3"),
+            ]
+            catalog = Catalog(store)
+            catalog.reconcile(routes)
+            api = CuratorAPI(store)
+            app = create_app(api, brief_dir=tmp_path / "briefs")
+
+            probed_order: list[str] = []
+
+            def fake_direct_text(self_runner, route_row):
+                probed_order.append(str(route_row["native_id"]))
+                return ProbeOutcome("ok", "", "")
+
+            monkeypatch.setattr(type(api.probes), "probe_direct_text", fake_direct_text)
+
+            route_next_check: dict[str, float] = {}
+            # First pass: all three are due (next_check=0), should pick the first one
+            # (they all have next_check=0, so min returns the first in the list)
+            app.state.availability_pass(route_next_check, 0.0, now=1000.0)
+            assert len(probed_order) == 1
+            first = probed_order[0]
+
+            # Second pass: the first route now has next_check in the future,
+            # the other two still have next_check=0. Should pick one of the remaining.
+            probed_order.clear()
+            app.state.availability_pass(route_next_check, 0.0, now=1000.0)
+            assert len(probed_order) == 1
+            second = probed_order[0]
+            assert second != first
+
+            # Third pass: the first two have next_check in the future,
+            # the third still has next_check=0. Should pick the third.
+            probed_order.clear()
+            app.state.availability_pass(route_next_check, 0.0, now=1000.0)
+            assert len(probed_order) == 1
+            third = probed_order[0]
+            assert third != first and third != second
+
+            # All three routes have been probed exactly once
+            probed_set = {first, second, third}
+            expected = {"google/gemini-1", "google/gemini-2", "google/gemini-3"}
+            assert probed_set == expected
+        finally:
+            store.close()
+
+
 class TestAvailabilityLoopWakesWaitingJob:
     """One pass of availability_loop must wake a job waiting for a closed route.
 

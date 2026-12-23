@@ -1351,8 +1351,28 @@ def create_app(
         # Track which quota_groups (accounts) we've checked this cycle
         checked_quota_groups: set[str] = set()
 
+        # Group routes by quota_group and find the one checked longest ago (oldest next_check)
+        routes_by_quota: dict[str, list[dict[str, Any]]] = {}
         for route in free_routes:
-            # Check if it's time to check this route
+            quota_group = route.get("quota_group") or f"quota:{route.get('provider_id') or ''}"
+            routes_by_quota.setdefault(quota_group, []).append(route)
+
+        # For each quota_group, pick the route with the oldest next_check time
+        routes_to_check: list[dict[str, Any]] = []
+        for quota_group, group_routes in routes_by_quota.items():
+            # Filter to only routes that are due (now >= next_check)
+            due_routes = [
+                r for r in group_routes
+                if now >= route_next_check.get(str(r.get("id")), 0)
+            ]
+            if not due_routes:
+                continue
+            # Pick the one checked longest ago (smallest next_check)
+            oldest_route = min(due_routes, key=lambda r: route_next_check.get(str(r.get("id")), 0))
+            routes_to_check.append(oldest_route)
+
+        for route in routes_to_check:
+            # Check if it's time to check this route (redundant but safe)
             route_id = str(route.get("id"))
             next_check = route_next_check.get(route_id, 0)
             if now < next_check:
@@ -1365,7 +1385,7 @@ def create_app(
                 route_next_check[route_id] = now + random.uniform(0, check_cadence)
                 continue
 
-            # One check per quota_group (account) per cycle - pick cheapest route per group
+            # One check per quota_group (account) per cycle
             quota_group = route.get("quota_group") or f"quota:{provider}"
             if quota_group in checked_quota_groups:
                 route_next_check[route_id] = now + check_cadence + random.uniform(0, 30)
