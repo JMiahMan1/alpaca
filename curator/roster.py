@@ -323,7 +323,14 @@ class ModelRoster:
         """Build a ModelCard from a route record (real columns only)."""
         model_id = str(route.get("model_id") or route.get("native_id") or route["id"])
         native_id = str(route.get("native_id") or "")
-        family = str(route.get("family") or self._family_of(native_id))
+        family = str(route.get("family") or "")
+        if not family:
+            # Extract family from native_id by stripping known prefixes
+            family = native_id.split(":")[0] if ":" in native_id else native_id
+            for prefix in ("opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/", "cohere/", "cline-pass/", "cloudflare-workers-ai/", "local/"):
+                family = family.removeprefix(prefix)
+        if not family:
+            family = native_id  # fallback
         card_json = route.get("card_json")
         card_data = {}
         if card_json:

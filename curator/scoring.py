@@ -265,13 +265,6 @@ def is_free_route(route: dict[str, Any]) -> bool:
     return bool(route.get("free")) or bool(route.get("free_tier"))
 
 
-def _family_of(native_id: str) -> str:
-    family = native_id.split(":")[0]
-    for prefix in ("opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/", "cohere/", "cline-pass/", "cloudflare-workers-ai/", "local/"):
-        family = family.removeprefix(prefix)
-    return family
-
-
 def seed_observations(store: Store, family_index: dict[str, str], scoring_version: int = SCORING_VERSION) -> int:
     """Insert the dated provisional priors, once per model mapping."""
     inserted = 0
@@ -468,7 +461,12 @@ def family_of_route(route: dict[str, Any]) -> str:
     family = route.get("family") or ""
     if family:
         return family
-    return _family_of(str(route.get("native_id") or ""))
+    # Extract family from native_id by stripping known prefixes
+    native = str(route.get("native_id") or "")
+    family = native.split(":")[0] if ":" in native else native
+    for prefix in ("opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/", "cohere/", "cline-pass/", "cloudflare-workers-ai/", "local/"):
+        family = family.removeprefix(prefix)
+    return family
 
 
 def strength_rank(kind: str, route: dict[str, Any]) -> int:
@@ -655,7 +653,13 @@ def catalog_family_index(store: Store) -> dict[str, str]:
     """Map route family to model ID, so priors attach to discovered models."""
     index: dict[str, str] = {}
     for row in store.fetchall("SELECT m.id AS model_id, m.family, r.native_id FROM models m LEFT JOIN routes r ON r.model_id=m.id"):
-        family = row.get("family") or _family_of(str(row.get("native_id") or ""))
+        family = row.get("family")
+        if not family:
+            # Extract family from native_id by stripping known prefixes
+            native = str(row.get("native_id") or "")
+            family = native.split(":")[0] if ":" in native else native
+            for prefix in ("opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/", "cohere/", "cline-pass/", "cloudflare-workers-ai/", "local/"):
+                family = family.removeprefix(prefix)
         if family:
             index.setdefault(family, row["model_id"])
     return index
