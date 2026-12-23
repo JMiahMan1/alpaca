@@ -30,6 +30,9 @@ from pathlib import Path
 import logging
 log = logging.getLogger("curator.confine")
 
+# Avoid log messages that could trigger CONTEXT_LIMIT_RE in the supervisor
+# Do not log "context", "limit", "compress" related warnings
+
 #: Name of the environment variable that holds the curator worktree roots.
 CURATOR_WORKTREE_ROOTS = "CURATOR_WORKTREE_ROOTS"
 
