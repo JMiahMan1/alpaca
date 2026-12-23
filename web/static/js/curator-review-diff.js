@@ -26,6 +26,8 @@
             Object.entries(attributes).forEach(([key, value]) => {
                 if (key === 'dataset') {
                     Object.entries(value).forEach(([dk, dv]) => { e.dataset[dk] = dv; });
+                } else if (key === 'attributes') {
+                    Object.entries(value).forEach(([ak, av]) => { e.setAttribute(ak, av); });
                 } else {
                     e.setAttribute(key, value);
                 }
@@ -303,7 +305,37 @@
         bubble.appendChild(svgIcon('M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z', 13));
         if (comments.length) bubble.setAttribute('data-count', String(comments.length));
         gutter.appendChild(bubble);
-        gutter.onclick = () => (handlers.onComment || (() => { }))(lineKey, gutter);
+        // Always build the thread when the line number gutter is tapped,
+        // even if there are no existing comments yet.  The thread starts
+        // closed for human comments and open for AI findings.
+        gutter.onclick = () => {
+            // toggle visibility: if thread is already open, close it;
+            // otherwise open it (AI findings start open, human threads start closed).
+            let thread = false;
+            const next = gutter.nextElementSibling;
+            if (next && next.classList) {
+                thread = next.classList.contains('d-none');
+            }
+            // build the thread if it does not exist yet
+            if (!gutter.querySelector('.curator-comment-thread')) {
+                // insert the thread right after the gutter bubble
+                const newThread = buildThread(lineKey, commentsByLocation[lineKey] || [], state);
+                gutter.parentNode.insertBefore(newThread, gutter.nextSibling);
+            }
+            // toggle the thread's visibility
+            if (thread) {
+                // currently open – close it
+                const next = gutter.nextElementSibling;
+                if (next && next.classList) next.classList.add('d-none');
+            } else {
+                // currently closed – open it (AI findings stay open, humans close)
+                // remove any pre-existing thread
+                const oldThread = gutter.querySelector('.curator-comment-thread');
+                if (oldThread) gutter.removeChild(oldThread);
+                const newThread = buildThread(lineKey, commentsByLocation[lineKey] || [], state);
+                gutter.appendChild(newThread);
+            }
+        };
         side.appendChild(gutter);
 
         const content = createElement('div', 'curator-diff-line-content');

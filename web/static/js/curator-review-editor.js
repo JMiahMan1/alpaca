@@ -137,6 +137,8 @@ function createElement(tag, className, textContent, attributes) {
         Object.entries(attributes).forEach(([key, value]) => {
             if (key === 'dataset') {
                 Object.entries(value).forEach(([dk, dv]) => el.dataset[dk] = dv);
+            } else if (key === 'attributes') {
+                Object.entries(value).forEach(([ak, av]) => { el.setAttribute(ak, av); });
             } else {
                 el.setAttribute(key, value);
             }
