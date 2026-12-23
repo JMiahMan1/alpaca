@@ -638,8 +638,9 @@ class ModelRoster:
     def _compute_ratings(self) -> None:
         """Compute skill ratings with Bayesian shrinkage towards family strength.
 
-        Formula per evidence source: (score * samples + prior * 5) / (samples + 5)
-        All scores on 0-100 scale. Prior comes from family strength order via strength_rank.
+        Formula: (mean * samples + prior * 5) / (samples + 5), where mean is the
+        sample-weighted mean of all evidence and every score is on the 0-100
+        scale. Prior comes from family strength order via strength_rank.
         """
         # Load track record for utility points
         track = job_track_record(self.store)
@@ -692,20 +693,21 @@ class ModelRoster:
                 else:
                     family_prior_score = max(30, 100 - rank * 100 // order_len)
 
-                # Apply shrinkage per evidence source, then average the shrunk scores
+                # Compute sample-weighted mean of all evidence, then apply single shrinkage
                 if evidence:
-                    shrunk_scores = []
+                    total_weighted = 0.0
                     total_samples = 0
                     sources = []
                     for score, samples, src in evidence:
-                        shrunk = (score * samples + family_prior_score * PRIOR_WEIGHT) / (samples + PRIOR_WEIGHT)
-                        shrunk_scores.append(shrunk)
+                        total_weighted += score * samples
                         total_samples += samples
                         sources.append(src)
-                    final_score = sum(shrunk_scores) / len(shrunk_scores)
+                    mean_score = total_weighted / total_samples if total_samples > 0 else family_prior_score
+                    # Single shrinkage: (mean * samples + prior * 5) / (samples + 5)
+                    final_score = (mean_score * total_samples + family_prior_score * PRIOR_WEIGHT) / (total_samples + PRIOR_WEIGHT)
                     evidence_samples = total_samples
                     source = ", ".join(set(sources))
-                    evidence_str = f"Based on {evidence_samples} samples from {source}, pulled toward family '{family}' prior of {family_prior_score:.0f}."
+                    evidence_str = f"Based on {evidence_samples} samples from {source}, mean {mean_score:.0f}, pulled toward family '{family}' prior of {family_prior_score:.0f}."
                 else:
                     final_score = family_prior_score
                     evidence_samples = 0
