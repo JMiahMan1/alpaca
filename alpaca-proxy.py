@@ -11949,14 +11949,33 @@ async def _ensure_model_impl(
             logger.info(f"Model {backend_model} is marked as MTP incompatible. Disabling speculative decoding.")
 
     if may_use_safe_settings and backend_model in SAFE_SETTINGS_MODELS:
-        load_payload["flash_attn"] = False
-        load_payload["n_ctx"] = 8192
-        # One slot: every extra slot is more compute and KV memory, so "safe" means one.
-        load_payload["n_parallel"] = 1
-        logger.info(
-            f"Model {backend_model} is marked for safe settings. Disabling flash attention, capping n_ctx to 8192, "
-            "one slot."
-        )
+        # If this is a normal load (not OOM recovery), restore the model's
+        # original context once and remove it from safe-settings tracking.
+        if not load_payload.get("n_ctx"):
+            # First time hitting safe settings for this model in this session:
+            # cap n_ctx to 8192 and mark for one-time restoration at next clean load.
+            load_payload["flash_attn"] = False
+            load_payload["n_ctx"] = 8192
+            load_payload["n_parallel"] = 1
+            logger.info(
+                f"Model {backend_model} marked for safe settings. "
+                "n_ctx will be restored at next clean load."
+            )
+        else:
+            # Subsequent load after the one-time cap: restore normal context
+            # and remove from safe-settings tracking.
+            SAFE_SETTINGS_MODELS.discard(backend_model)
+            save_safe_settings_models()
+            n_ctx = int(
+                load_payload.get("n_ctx") or _read_ini_model_setting(backend_model, "ctx-size", "32768", engine=engine)
+            )
+            load_payload["flash_attn"] = False
+            load_payload["n_ctx"] = n_ctx
+            load_payload["n_parallel"] = 1
+            logger.info(
+                f"Model {backend_model} restored normal n_ctx={n_ctx} from safe settings "
+                "and removed from tracking."
+            )
 
     # Cap concurrent inference slots to 2 for large models to prevent multiple
     # simultaneous full-context prefills from exhausting host DRAM. Small models
