@@ -873,21 +873,17 @@ class Store:
             version = index
         # Ensure check_results_json column exists on the jobs table
         # (used by supervisor.verify_completion to store per-check results).
-        try:
+        import contextlib
+        import sqlite3 as sq
+        with contextlib.suppress(sq.OperationalError):
             conn.execute(
                 "ALTER TABLE jobs ADD COLUMN check_results_json TEXT"
             )
-        except sqlite3.OperationalError:
-            # Column already exists – ignore.
-            pass
         # Ensure review_locks table exists (used by acquire_review_lock etc.).
-        try:
+        with contextlib.suppress(sq.OperationalError):
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS review_locks (job_id TEXT PRIMARY KEY REFERENCES jobs(id), owner TEXT NOT NULL, acquired_at TEXT NOT NULL, expires_at TEXT NOT NULL)"
             )
-        except sqlite3.OperationalError:
-            # Table already exists – ignore.
-            pass
         return version
 
     @property
