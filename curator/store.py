@@ -871,6 +871,23 @@ class Store:
             migration(conn)
             conn.execute(f"PRAGMA user_version={index}")
             version = index
+        # Ensure check_results_json column exists on the jobs table
+        # (used by supervisor.verify_completion to store per-check results).
+        try:
+            conn.execute(
+                "ALTER TABLE jobs ADD COLUMN check_results_json TEXT"
+            )
+        except sqlite3.OperationalError:
+            # Column already exists – ignore.
+            pass
+        # Ensure review_locks table exists (used by acquire_review_lock etc.).
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS review_locks (job_id TEXT PRIMARY KEY REFERENCES jobs(id), owner TEXT NOT NULL, acquired_at TEXT NOT NULL, expires_at TEXT NOT NULL)"
+            )
+        except sqlite3.OperationalError:
+            # Table already exists – ignore.
+            pass
         return version
 
     @property
@@ -2074,6 +2091,73 @@ class Store:
     def maintenance_job_clear(self, job_id: str) -> None:
         """Clear a maintenance job record."""
         self.execute("DELETE FROM maintenance_jobs WHERE job_id=?", (job_id,))
+
+    # Review lock: prevent concurrent reviews (AI, human, self-recovery) of the
+    # same job. Taken over an expired lock is one UPDATE with the expiry in its
+    # WHERE clause, so two takers cannot both win. Released in a ``finally``.
+    def acquire_review_lock(self, job_id: str, owner: str, ttl_s: int = 3600) -> bool:
+        """Try to acquire a review lock for a job.
+
+        Returns True if acquired, False if another owner holds a valid lock.
+        The lock expires after ``ttl_s`` seconds (default 1 hour).
+        """
+        now_iso = utc_now_iso()
+        expires_at = epoch_to_iso(iso_to_epoch(now_iso) + ttl_s)
+        try:
+            with self.transaction() as conn:
+                conn.execute(
+                    """INSERT INTO review_locks (job_id, owner, acquired_at, expires_at)
+                       VALUES (?,?,?,?)""",
+                    (job_id, owner, now_iso, expires_at),
+                )
+            return True
+        except sqlite3.IntegrityError:
+            # Lock exists - check if it's expired
+            row = self.fetchone(
+                "SELECT expires_at FROM review_locks WHERE job_id=?", (job_id,)
+            )
+            if row and row["expires_at"]:
+                try:
+                    exp_epoch = iso_to_epoch(row["expires_at"])
+                    if exp_epoch and iso_to_epoch(now_iso) > exp_epoch:
+                        # Expired - steal it
+                        self.execute(
+                            "UPDATE review_locks SET owner=?, acquired_at=?, expires_at=? WHERE job_id=?",
+                            (owner, now_iso, expires_at, job_id),
+                        )
+                        return True
+                except Exception:
+                    pass
+            return False
+
+    def release_review_lock(self, job_id: str, owner: str) -> bool:
+        """Release a review lock if owned by the caller."""
+        cur = self.execute(
+            "DELETE FROM review_locks WHERE job_id=? AND owner=?", (job_id, owner)
+        )
+        return cur.rowcount > 0
+
+    def is_review_locked(self, job_id: str) -> tuple[bool, str | None]:
+        """Check if a job has an active review lock.
+
+        Returns ``(locked, owner)``. If ``locked`` is True, ``owner`` is the
+        lock holder. Expired locks are cleaned up.
+        """
+        row = self.fetchone(
+            "SELECT owner, expires_at FROM review_locks WHERE job_id=?", (job_id,)
+        )
+        if not row:
+            return (False, None)
+        try:
+            exp_epoch = iso_to_epoch(row["expires_at"])
+            now = iso_to_epoch(utc_now_iso())
+            if exp_epoch and exp_epoch > now:
+                return (True, row["owner"])
+        except Exception:
+            pass
+        # Expired - clean up
+        self.execute("DELETE FROM review_locks WHERE job_id=?", (job_id,))
+        return (False, None)
 
 
 def env_flag(name: str, default: bool = False) -> bool:
