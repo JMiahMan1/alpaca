@@ -621,8 +621,24 @@ class GitRepo:
         return own_commits(self._git_or_none, base_sha)
 
     def status_porcelain(self) -> list[str]:
-        result = self._git("status", "--porcelain")
-        return [line for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
+        # Use --untracked-files=all so a new folder appearing as a whole
+        # counts as one line ?? folder/: its mtime then changes when files
+        # are added/removed inside it (path.is_file() is false for a folder).
+        result = self._git("status", "--porcelain", "--untracked-files=all", "-z")
+        out: list[str] = []
+        for line in result.stdout.splitlines():
+            # -z separates with NUL; strip the status prefix (2 chars) and
+            # re-join fields that may contain spaces via the NUL delimiter.
+            if not line:
+                continue
+            parts = line.split("\x00", 2)
+            if len(parts) >= 2:
+                code = parts[0]  # first 2 chars: XX for tracked, ?? for untracked
+                path = parts[1]  # rest of the path
+                # Skip entries with unusual quoting; keep only real changes.
+                if code in ("??", " M", "A ", " M", "D ", "RD", "AD", "U "):
+                    out.append(line)
+        return out if result.returncode == 0 else []
 
     def untracked(self) -> list[str]:
         return [line[3:] for line in self.status_porcelain() if line.startswith("??")]
