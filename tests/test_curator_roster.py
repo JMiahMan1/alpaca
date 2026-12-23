@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import time
+from typing import Any
 
 import pytest
 
-from tests.curator_fakes import FakeHarness, Clock, seed_catalog, seed_probe_ok, route_row, local_route_row
-from curator.roster import ModelRoster, create_roster
+from curator.roster import create_roster
 from curator.store import Store, utc_now_iso
+from tests.curator_fakes import FakeHarness, local_route_row, route_row, seed_catalog, seed_probe_ok
 
 
 class FakeCurator:
@@ -559,7 +559,6 @@ def test_tombstoned_model_not_usable(tmp_path):
     harness = FakeHarness()
     routes = make_routes_with_variety()
     # Tombstone flint before creating roster
-    flint_route_id = routes[0]["id"]
     routes[0]["tombstoned"] = 1
     seed_catalog(store, routes)
     curator = FakeCurator(store, harness, routes)

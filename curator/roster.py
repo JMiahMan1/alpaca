@@ -74,7 +74,7 @@ FAMILY_PRIORS: dict[str, dict[str, float]] = {
     "local": {"coding": 65, "review": 60, "planning": 65, "long_context": 60, "vision": 40},
 }
 
-DEFAULT_PRIOR = {"coding": 50, "review": 50, "planning": 50, "long_context": 50, "vision": 30}
+DEFAULT_PRIOR: dict[str, float] = {"coding": 50, "review": 50, "planning": 50, "long_context": 50, "vision": 30}
 
 
 def _family_of(native_id: str) -> str:
@@ -708,12 +708,16 @@ class ModelRoster:
         When none is open, wait (return None), do not accept a weaker one silently.
         """
         author_card = self._cards.get(author_model_id)
-        author_review_rating = author_card.get_rating("review") if author_card else 0
+        author_review_rating = author_card.get_rating("review") if author_card else 0.0
+        if author_review_rating is None:
+            author_review_rating = 0.0
 
         # Get orchestrator review rating too
-        orch_review_rating = 0
+        orch_review_rating = 0.0
         if self._orchestrator_card:
-            orch_review_rating = self._orchestrator_card.get_rating("review") or 0
+            orch_review_rating = self._orchestrator_card.get_rating("review") or 0.0
+            if orch_review_rating is None:
+                orch_review_rating = 0.0
 
         min_review_rating = max(author_review_rating, orch_review_rating)
 
@@ -726,7 +730,9 @@ class ModelRoster:
                 continue
             if card.model_id == author_model_id:
                 continue
-            review_rating = card.get_rating("review") or 0
+            review_rating = card.get_rating("review") or 0.0
+            if review_rating is None:
+                review_rating = 0.0
             if review_rating > min_review_rating:
                 # Prefer different family
                 candidates.append((review_rating, card.family != (author_card.family if author_card else ""), card))
@@ -748,8 +754,12 @@ class ModelRoster:
 
         # Second reviewer: next highest, not author, not first
         author_card = self._cards.get(author_model_id)
-        author_review_rating = author_card.get_rating("review") if author_card else 0
-        orch_review_rating = self._orchestrator_card.get_rating("review") if self._orchestrator_card else 0
+        author_review_rating = author_card.get_rating("review") if author_card else 0.0
+        if author_review_rating is None:
+            author_review_rating = 0.0
+        orch_review_rating = self._orchestrator_card.get_rating("review") if self._orchestrator_card else 0.0
+        if orch_review_rating is None:
+            orch_review_rating = 0.0
         min_review_rating = max(author_review_rating, orch_review_rating)
 
         candidates = []
@@ -758,7 +768,9 @@ class ModelRoster:
                 continue
             if card.model_id == author_model_id or (first and card.model_id == first.model_id):
                 continue
-            review_rating = card.get_rating("review") or 0
+            review_rating = card.get_rating("review") or 0.0
+            if review_rating is None:
+                review_rating = 0.0
             if review_rating > min_review_rating:
                 candidates.append((review_rating, card.family != (author_card.family if author_card else ""), card))
 
