@@ -168,7 +168,8 @@ services:
         reservations:
           devices:
             - driver: cdi
-              device_ids: ["${GPU_SECONDARY:-nvidia.com/gpu=all}"]
+              # Every card fitted: llama.cpp spreads the model over all it can see, by free memory.
+              device_ids: ["${GPU_PRISM:-nvidia.com/gpu=all}"]
               capabilities: [gpu]
 
   llama-server-vision:
