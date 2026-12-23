@@ -877,9 +877,6 @@ code, pre, .curator-diff-line-text, #curator-editor-textarea {
     position: fixed;
     inset: 0;
     z-index: 200;
-    display: flex;
-    align-items: center;
-    justify-content: center;
     border: none;
     padding: 1rem;
     background: transparent;
@@ -888,6 +885,13 @@ code, pre, .curator-diff-line-text, #curator-editor-textarea {
     max-width: none;
     max-height: none;
     overflow: auto;
+}
+
+/* Only while open: a closed dialog must not cover the page. */
+.curator-editor-modal[open] {
+    display: flex;
+    align-items: center;
+    justify-content: center;
 }
 
 .curator-editor-modal::backdrop { background: rgba(2, 6, 23, 0.75); }
