@@ -1,5 +1,5 @@
 {
-  "commit_sha": "371a2f2e62a3e164b0214e22f24a9aef6710da19",
+  "commit_sha": "6661c22942f3656bf035ffaa59205635e9fea956",
   "test_counts": {
     "test_curator_cli": 13,
     "test_curator_scheduler": 11,
