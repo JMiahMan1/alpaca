@@ -3884,21 +3884,45 @@ def create_app(
     def harness_sessions(
         harness: str = Query(...),
         cwd: str | None = Query(default=None),
+        limit: int = Query(default=50),
+        after: str | None = Query(default=None),
     ) -> dict[str, Any]:
         """List sessions for a given harness.
 
         ``harness`` must be one of the registered harness names.
-        ``cwd`` is informational and may be used by the transport to filter.
+        ``cwd`` is filtered to worktrees inside ``CURATOR_WORKTREE_ROOTS``.
+        Results are paged with ``after`` cursor (session id).
+        Session text is redacted for chat safety.
         Returns session summaries and a total count.
         """
+        roots = worktree_roots()
         result = curator.harness_sessions(harness, cwd=cwd)
-        return result
+        sessions = result.get("sessions", [])
+        # Filter to worktree roots
+        filtered: list[dict[str, Any]] = []
+        for s in sessions:
+            sw = s.get("worktree") or s.get("directory") or ""
+            if any(sw == root or root in Path(sw).parents for root in roots):
+                # Redact sensitive text
+                s = {k: (_redact_line(v) if isinstance(v, str) else v) for k, v in s.items()}
+                filtered.append(s)
+        # Simple paging: return all if limit not set, otherwise slice
+        if limit > 0:
+            start = 0
+            if after:
+                start = next((i for i, s in enumerate(filtered) if s.get("id") == after), 0)
+            filtered = filtered[start:start + limit]
+        return {
+            "harness": harness,
+            "sessions": filtered,
+            "count": len(filtered),
+        }
 
     @app.get("/api/harness-sessions/{harness}/{session_id}/messages", dependencies=auth)
     def harness_session_messages(
         harness: str,
         session_id: str,
-        limit: int = 40,
+        limit: int = Query(default=40),
         cwd: str | None = Query(default=None),
     ) -> dict[str, Any]:
         """Read messages from a harness session.
@@ -3908,9 +3932,26 @@ def create_app(
         chat. Unknown records are skipped; big files are read in parts.
 
         The ``cwd`` parameter is informational: the harness client resolves
-        a stable runtime directory at send time.
+        a stable runtime directory at send time. Only sessions whose working
+        directory is inside the configured worktree roots are accessible.
         """
-        return curator.harness_session_messages(harness, session_id, cwd=cwd, limit=limit)
+        roots = worktree_roots()
+        # Check the session exists and is within allowed worktree
+        job = curator.job(session_id)  # type: ignore[attr-defined]
+        if job is None or not _inside(Path(job.get("worktree", "")), [Path(r) for r in roots]):
+            raise HTTPException(status_code=404, detail="session not found or access denied")
+        result = curator.harness_session_messages(harness, session_id, cwd=cwd, limit=limit)
+        # Redact any sensitive text in returned messages
+        messages = result.get("messages", [])
+        redacted = []
+        for m in messages:
+            if isinstance(m, str):
+                redacted.append(_redact_line(m))
+            elif isinstance(m, dict):
+                redacted.append({k: (_redact_line(v) if isinstance(v, str) else v) for k, v in m.items()})
+            else:
+                redacted.append(m)
+        return {"harness": harness, "session_id": session_id, "messages": redacted, "note": result.get("note", "")}
 
     # Fields a chat message may set. ``harness`` disambiguates a session id
     # that matches several harnesses; it is a selector, not a reminder field.
