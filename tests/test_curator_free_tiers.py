@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import json
-import os
-import time
-from unittest.mock import patch, MagicMock
-
 import pytest
 
-from curator.catalog import DiscoveredRoute, route_from_native, _free_tier_accounts
-from curator.probes import ProbeOutcome, ProbeRunner, classify_http_probe, DIRECT_PROBE_TIMEOUT_S, DIRECT_PROBE_MAX_TOKENS
+from curator.catalog import DiscoveredRoute, _free_tier_accounts, route_from_native
+from curator.probes import (
+    DIRECT_PROBE_MAX_TOKENS,
+    DIRECT_PROBE_TIMEOUT_S,
+    ProbeOutcome,
+)
 from curator.provider_status import classify_http_status
 from curator.store import Store
 
@@ -84,7 +83,7 @@ class TestProviderStatusClassification:
         assert code == "freepi_daily_cap"
         assert "reset_at" in extra
         # Reset should be at next UTC midnight
-        from datetime import datetime, UTC
+        from datetime import datetime
         reset_time = datetime.fromisoformat(extra["reset_at"].replace("Z", "+00:00"))
         assert reset_time.hour == 0
         assert reset_time.minute == 0
@@ -96,7 +95,7 @@ class TestProviderStatusClassification:
         assert code == "duckai_cooldown"
         assert "reset_at" in extra
         # Reset should be ~15 minutes from now
-        from datetime import datetime, UTC
+        from datetime import UTC, datetime
         reset_time = datetime.fromisoformat(extra["reset_at"].replace("Z", "+00:00"))
         now = datetime.now(UTC)
         diff = (reset_time - now).total_seconds()
@@ -116,7 +115,7 @@ class TestProviderStatusClassification:
         assert code == "google_high_demand"
         assert "reset_at" in extra
         # Reset should be ~5 minutes from now
-        from datetime import datetime, UTC
+        from datetime import UTC, datetime
         reset_time = datetime.fromisoformat(extra["reset_at"].replace("Z", "+00:00"))
         now = datetime.now(UTC)
         diff = (reset_time - now).total_seconds()
@@ -138,19 +137,19 @@ class TestProviderStatusClassification:
 
     def test_model_no_longer_available_404(self):
         body = '{"error": {"message": "model no longer available"}}'
-        state, code, extra = classify_http_status(404, body, {}, provider="openrouter")
+        state, code, _extra = classify_http_status(404, body, {}, provider="openrouter")
         assert state == "unavailable"
         assert code == "tombstone"
 
     def test_billing_required_402(self):
         body = '{"error": {"message": "billing is required for this model"}}'
-        state, code, extra = classify_http_status(402, body, {}, provider="openrouter")
+        state, code, _extra = classify_http_status(402, body, {}, provider="openrouter")
         assert state == "paid_only"
         assert code == "billing_required"
 
     def test_billing_required_403(self):
         body = '{"error": {"message": "plan does not include this model"}}'
-        state, code, extra = classify_http_status(403, body, {}, provider="google")
+        state, code, _extra = classify_http_status(403, body, {}, provider="google")
         assert state == "paid_only"
         assert code == "billing_required"
 
@@ -159,7 +158,6 @@ class TestClassifyHttpProbe:
     """Tests for classify_http_probe with provider-specific handling."""
 
     def test_probe_failed_on_connection_error(self):
-        from curator.probes import classify_http_probe
         # This tests the function signature, actual HTTP errors are tested in integration
         pass
 
@@ -215,6 +213,37 @@ class TestProviderOverview:
             providers = {p["provider"] for p in overview["providers"]}
             for spec_provider in PROVIDER_SPECS:
                 assert spec_provider in providers, f"Provider {spec_provider} missing from overview"
+        finally:
+            store.close()
+
+    def test_provider_overview_exposes_unix_timestamps_and_exact_status(self, tmp_path):
+        """The Curator page renders `new Date(x * 1000)`: timestamps must be
+        Unix seconds, and the status must be the exact 'closed_until' string,
+        never 'closed_until_<ISO>'."""
+        store = Store(tmp_path / "test.db")
+        try:
+            from curator.api import CuratorAPI
+            from curator.catalog import Catalog
+
+            catalog = Catalog(store)
+            catalog.reconcile([route_from_native("google/gemini-flash-free")])
+            store.execute(
+                "UPDATE routes SET direct_probe_at=?, direct_probe_state=?,"
+                " direct_probe_reset_at=?, direct_probe_consecutive_failures=1"
+                " WHERE native_id=?",
+                ("2026-01-01T00:00:00+00:00", "quota_exhausted", "2026-01-02T00:00:00+00:00", "google/gemini-flash-free"),
+            )
+
+            api = CuratorAPI(store)
+            overview = api.provider_overview()
+            google = next(p for p in overview["providers"] if p["provider"] == "google")
+            assert google["direct_probe_status"] == "closed_until"
+            for field in ("last_direct_check", "next_check_time", "closed_until"):
+                value = google[field]
+                assert isinstance(value, (int, float)), f"{field} must be a Unix timestamp, got {value!r}"
+            assert google["last_direct_check"] == pytest.approx(1767225600.0)
+            assert google["next_check_time"] == pytest.approx(1767312000.0)
+            assert google["closed_until"] == pytest.approx(1767312000.0)
         finally:
             store.close()
 

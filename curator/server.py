@@ -2313,7 +2313,8 @@ def create_app(
             updates.append("updated_at=?")
             params.append(utc_now_iso())
             params.append(task_file_id)
-            curator.store.execute(f"UPDATE task_files SET {",".join(updates)} WHERE id=?", tuple(params))
+            assignments = ",".join(updates)
+            curator.store.execute(f"UPDATE task_files SET {assignments} WHERE id=?", tuple(params))
         fresh = curator.store.fetchone("SELECT * FROM task_files WHERE id=?", (task_file_id,))
         return {"task_file": summarize_task_file(curator.store, dict(fresh))}
 

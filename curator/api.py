@@ -65,7 +65,7 @@ from .reviewer import (
 from .router import Router
 from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
-from .store import Store, env_flag, epoch_to_iso, utc_now_iso
+from .store import Store, env_flag, epoch_to_iso, iso_to_epoch, utc_now_iso
 from .supervisor import Supervisor, SupervisorConfig, worker_report_path
 
 log = logging.getLogger("curator.api")
@@ -966,18 +966,20 @@ class CuratorAPI:
         for provider in sorted(all_providers):
             routes = [r for r in self.catalog.routes() if str(r.get("provider_id") or "") == provider]
 
-            # Get direct probe info from routes
-            last_check = None
+            # Get direct probe info from routes. The persisted columns are UTC
+            # ISO 8601 strings; the overview exposes Unix timestamps because
+            # the Curator page renders them with `new Date(x * 1000)`.
+            last_check: float | None = None
             last_answer = "unknown"
-            next_check = None
-            closed_until = None
+            next_check: float | None = None
+            closed_until: float | None = None
             status = "unknown"
             slow_count = 0
 
             for route in routes:
-                dp_at = route.get("direct_probe_at")
+                dp_at = iso_to_epoch(route.get("direct_probe_at"))
                 dp_state = route.get("direct_probe_state")
-                dp_reset = route.get("direct_probe_reset_at")
+                dp_reset = iso_to_epoch(route.get("direct_probe_reset_at"))
                 dp_failures = route.get("direct_probe_consecutive_failures", 0)
 
                 if dp_at and (last_check is None or dp_at > last_check):
@@ -1905,7 +1907,9 @@ class CuratorAPI:
         try:
             from .harness import canonical
         except Exception:
-            canonical = lambda value: str(value or "")  # type: ignore[assignment]
+
+            def canonical(value: Any) -> str:
+                return str(value or "")  # type: ignore[assignment]
         worktree = str(row.get("worktree") or "")
         wt_key = canonical(worktree) if worktree else ""
         blocking_job_id = None
