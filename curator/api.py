@@ -69,6 +69,7 @@ from .reviewer import (
     collect_review_context,
     parse_review_verdict,
     rank_reviewer_routes,
+    reviewer_timeout,
     write_fixup_brief,
 )
 from .router import Router
@@ -3290,7 +3291,8 @@ class CuratorAPI:
             self.store.append_event(
                 job_id,
                 "AI_REVIEW_APPROVED",
-                {"reviewer_model": reviewer_model, "summary": summary, "commit_sha": commit_sha},
+                {"reviewer_model": reviewer_model, "summary": summary, "commit_sha": commit_sha,
+                 "seconds": verdict.get("seconds")},
             )
             self._set_state_done(job_id)
             return {
@@ -3316,7 +3318,8 @@ class CuratorAPI:
         self.store.append_event(
             job_id,
             "AI_REVIEW_FINDINGS",
-            {"reviewer_model": reviewer_model, "verdict": verdict["verdict"], "summary": summary, "issues": issues},
+            {"reviewer_model": reviewer_model, "verdict": verdict["verdict"], "summary": summary, "issues": issues,
+             "seconds": verdict.get("seconds")},
         )
 
         # Count prior AI fixup rounds for this job.
@@ -3515,6 +3518,7 @@ class CuratorAPI:
                 reviewer_model = self._reviewer_route_model(candidate)
                 if not reviewer_model:
                     continue
+                review_started = time.monotonic()
                 try:
                     raw = self._run_reviewer(
                         candidate,
@@ -3524,7 +3528,7 @@ class CuratorAPI:
                         base_sha,
                         commit_sha=commit_sha,
                         repo_dir=effective_repo_dir,
-                        timeout=DEFAULT_REVIEWER_TIMEOUT_S,
+                        timeout=reviewer_timeout(self.store, reviewer_model),
                         lessons=self.lessons.prompt_for_reviewer(job_id),
                     )
                 except OSError as exc:
@@ -3568,6 +3572,7 @@ class CuratorAPI:
                     tried.append({"model": reviewer_model, "error": "unparseable"})
                     continue
                 self.lessons.record_broken(job_id, verdict.get("lessons_broken"))
+                verdict["seconds"] = round(time.monotonic() - review_started, 1)
                 # A valid verdict: proceed as before and stop trying candidates.
                 handled = self._handle_reviewer_verdict(
                     job,

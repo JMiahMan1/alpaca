@@ -62,7 +62,7 @@ ROUTE_COOLDOWN_S = 120.0
 # Used when the provider names no reset time of its own.
 QUOTA_COOLDOWN_S = 1800.0
 ACCOUNT_COOLDOWN_S = 3600.0
-NO_MODEL_ACCESS = re.compile(r"does not have access to model", re.IGNORECASE)
+NO_MODEL_ACCESS = re.compile(r"does not have access to model|no longer available", re.IGNORECASE)
 NO_MODEL_ACCESS_COOLDOWN_S = 6 * 3600.0
 # Never trust a stated reset further out than this without asking again.
 MAX_COOLDOWN_S = 24 * 3600.0
