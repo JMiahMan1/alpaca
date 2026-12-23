@@ -132,17 +132,7 @@
         return span;
     }
 
-    function relTime(iso) {
-        const then = new Date(iso).getTime();
-        if (!iso || Number.isNaN(then)) return '';
-        const secs = Math.max(0, Math.round((Date.now() - then) / 1000));
-        if (secs < 60) return `${secs}s ago`;
-        if (secs < 3600) return `${Math.round(secs / 60)}m ago`;
-        if (secs < 86400) return `${Math.round(secs / 3600)}h ago`;
-        return `${Math.round(secs / 86400)}d ago`;
-    }
-
-    function severityLabel(sev) {
+    function severityLabel(iso) {(sev) {
         if (sev === 'high') return 'High';
         if (sev === 'medium') return 'Medium';
         if (sev === 'low') return 'Low';
@@ -160,7 +150,18 @@
         if (comment.severity && kind === 'ai') type.textContent += ` - ${severityLabel(comment.severity)}`;
         header.appendChild(type);
         if (comment.author) header.appendChild(createElement('span', 'curator-comment-author', comment.author));
-        if (comment.created_at) header.appendChild(createElement('span', 'curator-comment-time', relTime(comment.created_at)));
+        if (comment.created_at) {
+            const then = new Date(comment.created_at).getTime();
+            const secs = Math.max(0, Math.round((Date.now() - then) / 1000));
+            const timeAgo = secs < 60
+                ? `${secs}s ago`
+                : secs < 3600
+                    ? `${Math.round(secs / 60)}m ago`
+                    : secs < 86400
+                        ? `${Math.round(secs / 3600)}h ago`
+                        : `${Math.round(secs / 86400)}d ago`;
+            header.appendChild(createElement('span', 'curator-comment-time', timeAgo));
+        }
         wrap.appendChild(header);
         wrap.appendChild(createElement('div', 'curator-comment-body', comment.body || ''));
         if (comment.suggestion) {
