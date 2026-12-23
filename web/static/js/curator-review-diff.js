@@ -132,7 +132,7 @@
         return span;
     }
 
-    function severityLabel(iso) {(sev) {
+    function severityLabel(sev) {
         if (sev === 'high') return 'High';
         if (sev === 'medium') return 'Medium';
         if (sev === 'low') return 'Low';
@@ -291,10 +291,10 @@
 
     // One side of a line: its gutter (tap to comment) and its code.
     function buildSide(file, line, type, commentsByLocation, state, handlers) {
-        const side = createElement('div', `curator-diff-side curator-side-${type}`);
-        const side = line.type === 'del' ? 'old' : 'new';
+        const gutterSide = createElement('div', `curator-diff-side curator-side-${type}`);
+        const lineSide = line.type === 'del' ? 'old' : 'new';
         const lineNum = line.type === 'del' ? (line.old || 0) : (line.new || 0);
-        const lineKey = `${file.path}:${side}:${lineNum}`;
+        const lineKey = `${file.path}:${lineSide}:${lineNum}`;
         const comments = commentsByLocation[lineKey] || [];
 
         const gutter = createElement('button', 'curator-diff-line-gutter', null, {
@@ -350,12 +350,17 @@
         return { side, lineKey, comments };
     }
 
+    // Keep track of which files have been loaded from the diff API so we can
+    // lazily build their hunks when the user scrolls near them.
+    const diffFilesByPath = {};
+
     // One file: header with status and counts, then hunks. Removed and added
     // lines pair into rows so the layout can go side by side as a choice.
     function createFileDiffElement(file, commentsByLocation, headSha, viewedFiles, state, handlers) {
         handlers = handlers || {};
         const wrapper = createElement('div', 'curator-diff-file');
         wrapper.dataset.file = file.path;
+        diffFilesByPath[file.path] = file;
 
         const header = createElement('div', 'curator-diff-file-header');
         header.appendChild(createElement('span', `curator-pill curator-diff-status-${file.status}`, file.status));
@@ -378,11 +383,99 @@
         }
         if (file.too_large) {
             wrapper.appendChild(createElement('div', 'curator-diff-notice', 'This file is too large to show in full. Open it in the editor to see everything.'));
-        } else if (file.generated) {
+            return wrapper;
+        }
+        if (file.generated) {
             wrapper.appendChild(createElement('div', 'curator-diff-notice', 'This file was generated, so small differences are normal.'));
         }
 
+        // Render an initial summary for the file; the full hunks will be
+        // loaded lazily when the file element intersects the viewport.
         const hunksBox = createElement('div', 'curator-diff-hunks');
+        wrapper.appendChild(hunksBox);
+
+        // If this file has many changed lines, add a 'Show N lines' collapse
+        // right inside the file element (visible even before IntersectionObserver fires).
+        const totalChanges = (file.additions || 0) + (file.deletions || 0);
+        if (totalChanges > 400) {
+            const collapseBtn = createElement('button', 'curator-diff-collapse btn btn-sm', null, {
+                attributes: { type: 'button', 'aria-label': `Show ${totalChanges - 20} fewer lines` },
+            });
+            collapseBtn.onclick = () => {
+                const visible = wrapper.classList.toggle('curator-diff-collapsed');
+                collapseBtn.textContent = visible
+                    ? `Show ${totalChanges} lines`
+                    : `Show 20 fewer lines`;
+                // Toggle visibility of hunks beyond the first 20.
+                const hunks = hunksBox.querySelectorAll('.curator-diff-hunk');
+                hunks.forEach((h, i) => {
+                    h.classList.toggle('d-none', i >= 20 && visible);
+                });
+            };
+            hunksBox.parentNode.insertBefore(collapseBtn, hunksBox);
+        }
+
+        // Initialize the IntersectionObserver once (it's cheap) and register this file.
+        initDiffObserver();
+        diffObserver.observe(wrapper);
+
+        return wrapper;
+    }
+
+    // Lazy-build file code when it intersects the viewport; keep initial
+    // element count low so the page loads within 1 s even for 138k-line jobs.
+    const lazyLoadOptions = {
+        rootMargin: '200px',            // start loading 200 px before element enters view
+        threshold: 0.1,                 // at least 10% of element must be visible
+    };
+
+    let diffObserver = null;
+    function initDiffObserver() {
+        if (diffObserver) return;
+        diffObserver = new IntersectionObserver((entries) => {
+            entries.forEach(entry => {
+                if (entry.isIntersecting) {
+                    const fileEl = entry.target;
+                    if (fileEl.dataset.loaded !== 'true') {
+                        fileEl.dataset.loaded = 'true';
+                        loadFileHunks(fileEl);
+                    }
+                }
+            });
+        }, lazyLoadOptions);
+    }
+
+    function loadFileHunks(fileEl) {
+        const file = diffFilesByPath.get(fileEl.dataset.file);
+        if (!file) return;
+        // Build and append the hunks; the file already has its data from the diff API.
+        const hunksBox = fileEl.querySelector('.curator-diff-hunks');
+        if (!hunksBox) return;
+        // If the file has too many changed lines, add a 'Show N lines' collapse.
+        const totalChanges = (file.additions || 0) + (file.deletions || 0);
+        if (totalChanges > 400) {
+            const collapseBtn = createElement('button', 'curator-diff-collapse btn btn-sm', null, {
+                attributes: { type: 'button', 'aria-label': `Show ${totalChanges - 20} fewer lines` },
+            });
+            collapseBtn.onclick = () => {
+                const visible = fileEl.classList.toggle('curator-diff-collapsed');
+                collapseBtn.textContent = visible
+                    ? `Show ${totalChanges} lines`
+                    : `Show 20 fewer lines`;
+                // Toggle visibility of hunks beyond the first 20 lines.
+                const hunks = fileEl.querySelectorAll('.curator-diff-hunk');
+                hunks.forEach((h, i) => {
+                    h.classList.toggle('d-none', i >= 20 && visible);
+                });
+            };
+            hunksBox.parentNode.insertBefore(collapseBtn, hunksBox);
+        }
+        // Render all hunks (the API data is already parsed by loadReview).
+        renderHunks(file, hunksBox);
+    }
+
+    function renderHunks(file, container) {
+        const hunksBox = container;
         (file.hunks || []).forEach(hunk => {
             const hunkEl = createElement('div', 'curator-diff-hunk');
             if (hunk.header) hunkEl.appendChild(createElement('div', 'curator-diff-hunk-header', hunk.header));
@@ -403,7 +496,6 @@
                 if (addLine) row.classList.add('has-add');
                 const delSide = buildSide(file, delLine, delLine ? 'del' : 'empty', commentsByLocation, state, handlers);
                 const addSide = buildSide(file, addLine, addLine ? 'add' : 'empty', commentsByLocation, state, handlers);
-                // Changed words read stronger inside a matched pair.
                 if (delLine && addLine) {
                     const parts = computeInlineDiff(delLine.text, addLine.text);
                     if (parts) {
@@ -455,8 +547,6 @@
             flushRun();
             hunksBox.appendChild(hunkEl);
         });
-        wrapper.appendChild(hunksBox);
-        return wrapper;
     }
 
     // Exported: the page module owns layout; this module owns the code view.
