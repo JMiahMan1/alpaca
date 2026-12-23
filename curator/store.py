@@ -750,6 +750,7 @@ _MIGRATIONS: Sequence = (
     _migration_018,
     _migration_019,
     _migration_020,
+    _migration_021,
 )
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API
@@ -871,19 +872,6 @@ class Store:
             migration(conn)
             conn.execute(f"PRAGMA user_version={index}")
             version = index
-        # Ensure check_results_json column exists on the jobs table
-        # (used by supervisor.verify_completion to store per-check results).
-        import contextlib
-        import sqlite3 as sq
-        with contextlib.suppress(sq.OperationalError):
-            conn.execute(
-                "ALTER TABLE jobs ADD COLUMN check_results_json TEXT"
-            )
-        # Ensure review_locks table exists (used by acquire_review_lock etc.).
-        with contextlib.suppress(sq.OperationalError):
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS review_locks (job_id TEXT PRIMARY KEY REFERENCES jobs(id), owner TEXT NOT NULL, acquired_at TEXT NOT NULL, expires_at TEXT NOT NULL)"
-            )
         return version
 
     @property
