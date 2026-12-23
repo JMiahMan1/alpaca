@@ -22,6 +22,7 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any
 
@@ -238,6 +239,15 @@ def _parse_iso(value: str) -> datetime:
     if stamp.tzinfo is None:
         return stamp.replace(tzinfo=UTC)
     return stamp
+
+
+def _service_tz() -> ZoneInfo:
+    """Return the service's configured timezone from TZ env var, defaulting to UTC."""
+    tz_name = os.environ.get("TZ", "UTC").strip() or "UTC"
+    try:
+        return ZoneInfo(tz_name)
+    except Exception:
+        return UTC
 
 
 def _brief_heading_and_fallback(brief_path: str) -> tuple[str | None, str | None]:
@@ -1324,12 +1334,14 @@ class CuratorAPI:
         # Determine grouping key for each attempt
         from datetime import datetime
 
+        svc_tz = _service_tz()
+
         def group_key(attempt: dict[str, Any], cost: dict[str, Any]) -> str:
             started = attempt.get("started_at") or ""
             try:
-                dt = datetime.fromisoformat(started.replace("Z", "+00:00"))
+                dt = datetime.fromisoformat(started.replace("Z", "+00:00")).astimezone(svc_tz)
             except Exception:
-                dt = datetime.now(UTC)
+                dt = datetime.now(svc_tz)
 
             if group == "day":
                 return dt.date().isoformat()
@@ -1421,7 +1433,7 @@ class CuratorAPI:
                     continue
                 started = attempt.get("started_at") or ""
                 try:
-                    dt = datetime.fromisoformat(started.replace("Z", "+00:00"))
+                    dt = datetime.fromisoformat(started.replace("Z", "+00:00")).astimezone(svc_tz)
                 except Exception:
                     continue
                 day_key = dt.date().isoformat()
@@ -1464,7 +1476,7 @@ class CuratorAPI:
             if any(attempt.get(k) is not None for k in ("tokens_in", "tokens_out", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write")):
                 started = attempt.get("started_at") or ""
                 try:
-                    dt = datetime.fromisoformat(started.replace("Z", "+00:00"))
+                    dt = datetime.fromisoformat(started.replace("Z", "+00:00")).astimezone(svc_tz)
                     first_token_date = dt.date().isoformat()
                     break
                 except Exception:
@@ -1487,6 +1499,50 @@ class CuratorAPI:
         for a in aggregates.values():
             overall_jobs.update(a["jobs"])
 
+        # Compute week/today deltas (regardless of group parameter)
+        now = datetime.now(svc_tz)
+        today_str = now.date().isoformat()
+        yesterday_str = (now - timedelta(days=1)).date().isoformat()
+        this_monday = now - timedelta(days=now.weekday())
+        this_monday_str = this_monday.date().isoformat()
+        last_monday = this_monday - timedelta(days=7)
+        last_monday_str = last_monday.date().isoformat()
+
+        # Aggregate by day from attempts (using service timezone)
+        daily_paid: dict[str, int] = defaultdict(int)
+        daily_would: dict[str, int] = defaultdict(int)
+        for attempt in attempts:
+            aid = str(attempt["id"])
+            cost = cost_by_attempt_id.get(aid)
+            if not cost:
+                continue
+            started = attempt.get("started_at") or ""
+            try:
+                dt = datetime.fromisoformat(started.replace("Z", "+00:00")).astimezone(svc_tz)
+            except Exception:
+                continue
+            day_key = dt.date().isoformat()
+            daily_paid[day_key] += int(attempt.get("cost_microusd") or 0)
+            if cost.get("would_have_cost_microusd") is not None:
+                daily_would[day_key] += int(cost["would_have_cost_microusd"])
+
+        # This week vs last week
+        this_week_paid = sum(v for k, v in daily_paid.items() if k >= this_monday_str)
+        this_week_would = sum(v for k, v in daily_would.items() if k >= this_monday_str)
+        last_week_paid = sum(v for k, v in daily_paid.items() if last_monday_str <= k < this_monday_str)
+        last_week_would = sum(v for k, v in daily_would.items() if last_monday_str <= k < this_monday_str)
+
+        # Today vs yesterday
+        today_paid = daily_paid.get(today_str, 0)
+        today_would = daily_would.get(today_str, 0)
+        yesterday_paid = daily_paid.get(yesterday_str, 0)
+        yesterday_would = daily_would.get(yesterday_str, 0)
+
+        def pct_change(current: int, previous: int) -> float | None:
+            if previous == 0:
+                return None if current == 0 else 100.0
+            return round(((current - previous) / previous) * 100, 1)
+
         overall = {
             "paid_usd": round(overall_paid / 1_000_000, 6),
             "would_have_cost_usd": round(overall_would / 1_000_000, 6),
@@ -1494,6 +1550,18 @@ class CuratorAPI:
             "tokens": overall_tokens,
             "attempts": total_attempts,
             "jobs": len(overall_jobs),
+            "week": {
+                "paid_usd": round(this_week_paid / 1_000_000, 6),
+                "would_have_cost_usd": round(this_week_would / 1_000_000, 6),
+                "paid_change_pct": pct_change(this_week_paid, last_week_paid),
+                "would_change_pct": pct_change(this_week_would, last_week_would),
+            },
+            "today": {
+                "paid_usd": round(today_paid / 1_000_000, 6),
+                "would_have_cost_usd": round(today_would / 1_000_000, 6),
+                "paid_change_pct": pct_change(today_paid, yesterday_paid),
+                "would_change_pct": pct_change(today_would, yesterday_would),
+            },
         }
 
         return {

@@ -1597,6 +1597,8 @@ if (typeof document !== 'undefined') {
             toDate: null,
             filter: null, // { type: 'model'|'day'|..., value: '...' }
             modelColors: new Map(),
+            sortColumn: null, // 'group'|'would_have_cost_usd'|'paid_usd'|'tokens'|'attempts'|'jobs'|'share'
+            sortAsc: true,
         };
         const COSTS_PALETTE = [
             '#0ea5e9', '#22c55e', '#f59e0b', '#ef4444', '#a855f7', '#ec4899',
@@ -1651,6 +1653,51 @@ if (typeof document !== 'undefined') {
             }
             return params.toString();
         }
+
+        function costsStateToUrlParams() {
+            const params = new URLSearchParams();
+            if (costsState.period !== '7d') params.set('period', costsState.period);
+            if (costsState.breakdown !== 'day') params.set('breakdown', costsState.breakdown);
+            if (costsState.period === 'custom') {
+                if (costsState.fromDate) params.set('from', costsState.fromDate);
+                if (costsState.toDate) params.set('to', costsState.toDate);
+            }
+            if (costsState.filter) {
+                params.set('filter_type', costsState.filter.type);
+                params.set('filter_value', costsState.filter.value);
+            }
+            return params.toString();
+        }
+
+        function updateUrlFromCostsState() {
+            const params = costsStateToUrlParams();
+            const url = params.toString() ? `#costs?${params}` : '#costs';
+            if (window.location.hash !== url) {
+                history.replaceState(null, '', url);
+            }
+        }
+
+        function parseCostsUrlParams() {
+            const hash = window.location.hash;
+            if (!hash.startsWith('#costs')) return;
+            const queryStart = hash.indexOf('?');
+            if (queryStart === -1) return;
+            const params = new URLSearchParams(hash.slice(queryStart + 1));
+            if (params.has('period')) costsState.period = params.get('period');
+            if (params.has('breakdown')) costsState.breakdown = params.get('breakdown');
+            if (params.has('from')) costsState.fromDate = params.get('from');
+            if (params.has('to')) costsState.toDate = params.get('to');
+            if (params.has('filter_type') && params.has('filter_value')) {
+                costsState.filter = { type: params.get('filter_type'), value: params.get('filter_value') };
+            }
+        }
+
+        window.addEventListener('hashchange', () => {
+            if (window.location.hash.startsWith('#costs')) {
+                parseCostsUrlParams();
+                loadCosts(true);
+            }
+        });
 
         async function loadCosts(showLoading = true) {
             const root = document.getElementById(ROOT_ID);
@@ -1739,8 +1786,51 @@ if (typeof document !== 'undefined') {
                 coverageNotice = `<div class="curator-coverage-notice" style="margin-bottom:0.75rem; padding:0.5rem 0.75rem; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.25); border-radius:8px; font-size:0.8rem; color:#fde047;">${escapeHtml(parts.join(' '))}</div>`;
             }
 
+            // Sort rows if sortColumn is set
+            let sortedRows = [...rows];
+            if (costsState.sortColumn) {
+                sortedRows.sort((a, b) => {
+                    let valA, valB;
+                    switch (costsState.sortColumn) {
+                        case 'group':
+                            valA = String(a.group || '');
+                            valB = String(b.group || '');
+                            break;
+                        case 'would_have_cost_usd':
+                            valA = Number(a.would_have_cost_usd) || 0;
+                            valB = Number(b.would_have_cost_usd) || 0;
+                            break;
+                        case 'paid_usd':
+                            valA = Number(a.paid_usd) || 0;
+                            valB = Number(b.paid_usd) || 0;
+                            break;
+                        case 'tokens':
+                            valA = a.tokens ? Number(a.tokens.total) || 0 : 0;
+                            valB = b.tokens ? Number(b.tokens.total) || 0 : 0;
+                            break;
+                        case 'attempts':
+                            valA = a.attempts || 0;
+                            valB = b.attempts || 0;
+                            break;
+                        case 'jobs':
+                            valA = a.jobs || 0;
+                            valB = b.jobs || 0;
+                            break;
+                        case 'share':
+                            valA = wouldHave > 0 ? ((Number(a.would_have_cost_usd) || 0) / wouldHave) * 100 : 0;
+                            valB = wouldHave > 0 ? ((Number(b.would_have_cost_usd) || 0) / wouldHave) * 100 : 0;
+                            break;
+                        default:
+                            return 0;
+                    }
+                    if (valA < valB) return costsState.sortAsc ? -1 : 1;
+                    if (valA > valB) return costsState.sortAsc ? 1 : -1;
+                    return 0;
+                });
+            }
+
             // Table rows
-            const tableBody = rows.map((row) => {
+            const tableBody = sortedRows.map((row) => {
                 const group = escapeHtml(String(row.group || ''));
                 const paidUsd = Number(row.paid_usd) || 0;
                 const wouldUsd = Number(row.would_have_cost_usd) || 0;
@@ -1764,6 +1854,28 @@ if (typeof document !== 'undefined') {
 
             // CSV export button
             const csvUrl = `/api/curator/costs.csv?${buildCostsQueryParams()}`;
+
+            // Week/Today deltas
+            const week = overall.week || {};
+            const today = overall.today || {};
+            const weekPaid = Number(week.paid_usd) || 0;
+            const weekWould = Number(week.would_have_cost_usd) || 0;
+            const todayPaid = Number(today.paid_usd) || 0;
+            const todayWould = Number(today.would_have_cost_usd) || 0;
+            const weekPaidPct = week.paid_change_pct;
+            const weekWouldPct = week.would_change_pct;
+            const todayPaidPct = today.paid_change_pct;
+            const todayWouldPct = today.would_change_pct;
+
+            function formatPct(pct) {
+                if (pct === null || pct === undefined) return '—';
+                const sign = pct > 0 ? '+' : '';
+                return `${sign}${pct}%`;
+            }
+            function pctClass(pct) {
+                if (pct === null || pct === undefined) return '';
+                return pct > 0 ? 'curator-kpi-up' : (pct < 0 ? 'curator-kpi-down' : '');
+            }
 
             container.innerHTML = `
                 <div class="curator-card">
@@ -1796,6 +1908,26 @@ if (typeof document !== 'undefined') {
                             <span class="curator-kpi-value">${escapeHtml(formatTokens(totalTokens))}</span>
                             <span class="curator-kpi-sub">${attempts} attempts · ${jobs} jobs</span>
                         </div>
+                        <div class="curator-kpi">
+                            <span class="curator-kpi-label">This Week (Paid)</span>
+                            <span class="curator-kpi-value">${escapeHtml(formatUsd(weekPaid))}</span>
+                            <span class="curator-kpi-sub ${pctClass(weekPaidPct)}">${escapeHtml(formatPct(weekPaidPct))} vs last week</span>
+                        </div>
+                        <div class="curator-kpi">
+                            <span class="curator-kpi-label">This Week (Would Have)</span>
+                            <span class="curator-kpi-value">${escapeHtml(formatUsd(weekWould))}</span>
+                            <span class="curator-kpi-sub ${pctClass(weekWouldPct)}">${escapeHtml(formatPct(weekWouldPct))} vs last week</span>
+                        </div>
+                        <div class="curator-kpi">
+                            <span class="curator-kpi-label">Today (Paid)</span>
+                            <span class="curator-kpi-value">${escapeHtml(formatUsd(todayPaid))}</span>
+                            <span class="curator-kpi-sub ${pctClass(todayPaidPct)}">${escapeHtml(formatPct(todayPaidPct))} vs yesterday</span>
+                        </div>
+                        <div class="curator-kpi">
+                            <span class="curator-kpi-label">Today (Would Have)</span>
+                            <span class="curator-kpi-value">${escapeHtml(formatUsd(todayWould))}</span>
+                            <span class="curator-kpi-sub ${pctClass(todayWouldPct)}">${escapeHtml(formatPct(todayWouldPct))} vs yesterday</span>
+                        </div>
                     </div>
 
                     <!-- Period & Breakdown Selectors -->
@@ -1817,12 +1949,12 @@ if (typeof document !== 'undefined') {
                         <table class="curator-table">
                             <thead>
                                 <tr>
-                                    <th>${escapeHtml(formatBreakdownLabel(costsState.breakdown))}</th>
-                                    <th>Would Have Cost</th>
-                                    <th>Paid</th>
-                                    <th>Tokens</th>
-                                    <th>Jobs</th>
-                                    <th>Share</th>
+                                    <th data-sort="group" style="cursor:pointer; user-select:none;">${escapeHtml(formatBreakdownLabel(costsState.breakdown))} ${costsState.sortColumn === 'group' ? (costsState.sortAsc ? '▲' : '▼') : ''}</th>
+                                    <th data-sort="would_have_cost_usd" style="cursor:pointer; user-select:none;">Would Have Cost ${costsState.sortColumn === 'would_have_cost_usd' ? (costsState.sortAsc ? '▲' : '▼') : ''}</th>
+                                    <th data-sort="paid_usd" style="cursor:pointer; user-select:none;">Paid ${costsState.sortColumn === 'paid_usd' ? (costsState.sortAsc ? '▲' : '▼') : ''}</th>
+                                    <th data-sort="tokens" style="cursor:pointer; user-select:none;">Tokens ${costsState.sortColumn === 'tokens' ? (costsState.sortAsc ? '▲' : '▼') : ''}</th>
+                                    <th data-sort="jobs" style="cursor:pointer; user-select:none;">Jobs ${costsState.sortColumn === 'jobs' ? (costsState.sortAsc ? '▲' : '▼') : ''}</th>
+                                    <th data-sort="share" style="cursor:pointer; user-select:none;">Share ${costsState.sortColumn === 'share' ? (costsState.sortAsc ? '▲' : '▼') : ''}</th>
                                 </tr>
                             </thead>
                             <tbody>${tableBody}</tbody>
@@ -1845,6 +1977,7 @@ if (typeof document !== 'undefined') {
                         costsState.fromDate = null;
                         costsState.toDate = null;
                     }
+                    updateUrlFromCostsState();
                     loadCosts(true);
                 });
             });
@@ -1852,6 +1985,7 @@ if (typeof document !== 'undefined') {
                 btn.addEventListener('click', () => {
                     costsState.breakdown = btn.getAttribute('data-costs-breakdown');
                     costsState.filter = null; // Clear filter when changing breakdown
+                    updateUrlFromCostsState();
                     loadCosts(true);
                 });
             });
@@ -1859,6 +1993,7 @@ if (typeof document !== 'undefined') {
                 btn.addEventListener('click', (e) => {
                     e.stopPropagation();
                     costsState.filter = null;
+                    updateUrlFromCostsState();
                     loadCosts(true);
                 });
             });
@@ -1870,8 +2005,22 @@ if (typeof document !== 'undefined') {
                     if (type && value) {
                         costsState.filter = { type, value };
                         costsState.breakdown = type === 'day' || type === 'week' || type === 'month' ? 'model' : 'day';
+                        updateUrlFromCostsState();
                         loadCosts(true);
                     }
+                });
+            });
+            // Bind sort headers
+            container.querySelectorAll('th[data-sort]').forEach((th) => {
+                th.addEventListener('click', () => {
+                    const column = th.getAttribute('data-sort');
+                    if (costsState.sortColumn === column) {
+                        costsState.sortAsc = !costsState.sortAsc;
+                    } else {
+                        costsState.sortColumn = column;
+                        costsState.sortAsc = true;
+                    }
+                    loadCosts(false); // Don't show loading for sort
                 });
             });
         }
@@ -2293,6 +2442,7 @@ if (typeof document !== 'undefined') {
                     root.querySelectorAll('[data-curator-panel]').forEach((p) => p.classList.toggle('d-none', p.getAttribute('data-curator-panel') !== activeSubtab));
                 }
                 if (activeSubtab === 'costs') {
+                    parseCostsUrlParams();
                     loadCosts(true);
                 }
                 return;

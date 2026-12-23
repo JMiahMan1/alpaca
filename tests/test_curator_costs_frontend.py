@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import pytest
 
 # These tests require a running Curator service and Playwright with Chromium
@@ -10,338 +11,297 @@ import pytest
 pytestmark = pytest.mark.live
 
 
-async def test_costs_view_loads(page, base_url, proxy_url):
+sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
+DASHBOARD_URL = os.environ.get("ALPACA_BASE_URL", "http://localhost:5000").rstrip("/")
+
+
+def _navigate_to_costs(page):
+    """Navigate to the Costs view and return the costs panel."""
+    page.goto(f"{DASHBOARD_URL}/")
+    page.wait_for_load_state("networkidle")
+
+    curator_tab = page.locator('[data-tab="curator"]')
+    curator_tab.click()
+    page.wait_for_timeout(500)
+
+    costs_subtab = page.locator('[data-curator-subtab="costs"]')
+    costs_subtab.click()
+    page.wait_for_timeout(1000)
+
+    page.wait_for_selector('.curator-panel[data-curator-panel="costs"]:not(.d-none)')
+    return page.locator('[data-curator-panel="costs"]')
+
+
+def test_costs_view_loads():
     """Test that the Costs view loads and shows overall totals."""
-    # Navigate to Curator tab
-    await page.goto(f"{base_url}/")
-    await page.wait_for_load_state("networkidle")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        try:
+            costs_panel = _navigate_to_costs(page)
 
-    # Click Curator tab
-    curator_tab = page.locator('[data-tab="curator"]')
-    await curator_tab.click()
-    await page.wait_for_timeout(500)
+            # Check for overall cost cards
+            paid_card = costs_panel.locator('.curator-kpi:has-text("Paid")')
+            would_have_card = costs_panel.locator('.curator-kpi:has-text("Would Have Cost")')
+            saved_card = costs_panel.locator('.curator-kpi:has-text("Saved")')
+            tokens_card = costs_panel.locator('.curator-kpi:has-text("Tokens")')
 
-    # Click Costs subtab
-    costs_subtab = page.locator('[data-curator-subtab="costs"]')
-    await costs_subtab.click()
-    await page.wait_for_timeout(1000)
+            assert paid_card.is_visible()
+            assert would_have_card.is_visible()
+            assert saved_card.is_visible()
+            assert tokens_card.is_visible()
 
-    # Check that overall KPIs are visible
-    await page.wait_for_selector('.curator-panel[data-curator-panel="costs"]:not(.d-none)')
-    costs_panel = page.locator('[data-curator-panel="costs"]')
-
-    # Check for overall cost cards
-    paid_card = costs_panel.locator('.curator-kpi:has-text("Paid")')
-    would_have_card = costs_panel.locator('.curator-kpi:has-text("Would Have Cost")')
-    saved_card = costs_panel.locator('.curator-kpi:has-text("Saved")')
-    tokens_card = costs_panel.locator('.curator-kpi:has-text("Tokens")')
-
-    await expect(paid_card).to_be_visible()
-    await expect(would_have_card).to_be_visible()
-    await expect(saved_card).to_be_visible()
-    await expect(tokens_card).to_be_visible()
-
-    # Check that period and breakdown selectors exist
-    await expect(costs_panel.locator('[data-costs-period]')).to_have_count(5)  # today, 7d, 30d, all, custom
-    await expect(costs_panel.locator('[data-costs-breakdown]')).to_have_count(8)  # day, week, month, model, provider, project, job, kind
+            # Check that period and breakdown selectors exist
+            assert costs_panel.locator('[data-costs-period]').count() == 5  # today, 7d, 30d, all, custom
+            assert costs_panel.locator('[data-costs-breakdown]').count() == 8  # day, week, month, model, provider, project, job, kind
+        finally:
+            browser.close()
 
 
-async def test_costs_breakdown_change(page, base_url, proxy_url):
+def test_costs_breakdown_change():
     """Test changing the breakdown selector."""
-    await page.goto(f"{base_url}/")
-    await page.wait_for_load_state("networkidle")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        try:
+            costs_panel = _navigate_to_costs(page)
 
-    curator_tab = page.locator('[data-tab="curator"]')
-    await curator_tab.click()
-    await page.wait_for_timeout(500)
+            # Click Model breakdown
+            model_btn = costs_panel.locator('[data-costs-breakdown="model"]')
+            model_btn.click()
+            page.wait_for_timeout(500)
 
-    costs_subtab = page.locator('[data-curator-subtab="costs"]')
-    await costs_subtab.click()
-    await page.wait_for_timeout(1000)
+            # Check that the table header changed to "Model"
+            table_header = costs_panel.locator('table.curator-table th').first
+            assert table_header.inner_text() == "Model"
 
-    costs_panel = page.locator('[data-curator-panel="costs"]')
+            # Click Provider breakdown
+            provider_btn = costs_panel.locator('[data-costs-breakdown="provider"]')
+            provider_btn.click()
+            page.wait_for_timeout(500)
 
-    # Click Model breakdown
-    model_btn = costs_panel.locator('[data-costs-breakdown="model"]')
-    await model_btn.click()
-    await page.wait_for_timeout(500)
+            assert table_header.inner_text() == "Provider"
 
-    # Check that the table header changed to "Model"
-    table_header = costs_panel.locator('table.curator-table th').first
-    await expect(table_header).to_have_text("Model")
+            # Click Day breakdown
+            day_btn = costs_panel.locator('[data-costs-breakdown="day"]')
+            day_btn.click()
+            page.wait_for_timeout(500)
 
-    # Click Provider breakdown
-    provider_btn = costs_panel.locator('[data-costs-breakdown="provider"]')
-    await provider_btn.click()
-    await page.wait_for_timeout(500)
-
-    await expect(table_header).to_have_text("Provider")
-
-    # Click Day breakdown
-    day_btn = costs_panel.locator('[data-costs-breakdown="day"]')
-    await day_btn.click()
-    await page.wait_for_timeout(500)
-
-    await expect(table_header).to_have_text("Day")
+            assert table_header.inner_text() == "Day"
+        finally:
+            browser.close()
 
 
-async def test_costs_period_change(page, base_url, proxy_url):
+def test_costs_period_change():
     """Test changing the period selector."""
-    await page.goto(f"{base_url}/")
-    await page.wait_for_load_state("networkidle")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        try:
+            costs_panel = _navigate_to_costs(page)
 
-    curator_tab = page.locator('[data-tab="curator"]')
-    await curator_tab.click()
-    await page.wait_for_timeout(500)
+            # Click 30d period
+            period_30d = costs_panel.locator('[data-costs-period="30d"]')
+            period_30d.click()
+            page.wait_for_timeout(500)
 
-    costs_subtab = page.locator('[data-curator-subtab="costs"]')
-    await costs_subtab.click()
-    await page.wait_for_timeout(1000)
+            # Verify active state
+            assert "active" in period_30d.get_attribute("class")
 
-    costs_panel = page.locator('[data-curator-panel="costs"]')
+            # Click All period
+            period_all = costs_panel.locator('[data-costs-period="all"]')
+            period_all.click()
+            page.wait_for_timeout(500)
 
-    # Click 30d period
-    period_30d = costs_panel.locator('[data-costs-period="30d"]')
-    await period_30d.click()
-    await page.wait_for_timeout(500)
-
-    # Verify active state
-    await expect(period_30d).to_have_class('active')
-
-    # Click All period
-    period_all = costs_panel.locator('[data-costs-period="all"]')
-    await period_all.click()
-    await page.wait_for_timeout(500)
-
-    await expect(period_all).to_have_class('active')
+            assert "active" in period_all.get_attribute("class")
+        finally:
+            browser.close()
 
 
-async def test_costs_chart_renders(page, base_url, proxy_url):
+def test_costs_chart_renders():
     """Test that the stacked bar chart renders."""
-    await page.goto(f"{base_url}/")
-    await page.wait_for_load_state("networkidle")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        try:
+            costs_panel = _navigate_to_costs(page)
 
-    curator_tab = page.locator('[data-tab="curator"]')
-    await curator_tab.click()
-    await page.wait_for_timeout(500)
+            # Check that canvas exists and has content
+            canvas = costs_panel.locator('#curator-costs-chart')
+            assert canvas.is_visible()
 
-    costs_subtab = page.locator('[data-curator-subtab="costs"]')
-    await costs_subtab.click()
-    await page.wait_for_timeout(1500)
-
-    costs_panel = page.locator('[data-curator-panel="costs"]')
-
-    # Check that canvas exists and has content
-    canvas = costs_panel.locator('#curator-costs-chart')
-    await expect(canvas).to_be_visible()
-
-    # Chart should have been rendered (canvas has width/height)
-    bounding_box = await canvas.bounding_box()
-    assert bounding_box is not None
-    assert bounding_box["width"] > 0
-    assert bounding_box["height"] > 0
+            # Chart should have been rendered (canvas has width/height)
+            bounding_box = canvas.bounding_box()
+            assert bounding_box is not None
+            assert bounding_box["width"] > 0
+            assert bounding_box["height"] > 0
+        finally:
+            browser.close()
 
 
-async def test_costs_csv_export(page, base_url, proxy_url):
+def test_costs_csv_export():
     """Test that the CSV export link works."""
-    await page.goto(f"{base_url}/")
-    await page.wait_for_load_state("networkidle")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        try:
+            costs_panel = _navigate_to_costs(page)
 
-    curator_tab = page.locator('[data-tab="curator"]')
-    await curator_tab.click()
-    await page.wait_for_timeout(500)
+            # Find CSV export link
+            csv_link = costs_panel.locator('a[download="costs.csv"]')
+            assert csv_link.is_visible()
 
-    costs_subtab = page.locator('[data-curator-subtab="costs"]')
-    await costs_subtab.click()
-    await page.wait_for_timeout(1000)
-
-    costs_panel = page.locator('[data-curator-panel="costs"]')
-
-    # Find CSV export link
-    csv_link = costs_panel.locator('a[download="costs.csv"]')
-    await expect(csv_link).to_be_visible()
-
-    # Check href contains costs.csv
-    href = await csv_link.get_attribute('href')
-    assert 'costs.csv' in href
+            # Check href contains costs.csv
+            href = csv_link.get_attribute('href')
+            assert 'costs.csv' in href
+        finally:
+            browser.close()
 
 
-async def test_costs_drill_down(page, base_url, proxy_url):
+def test_costs_drill_down():
     """Test drilling down from a breakdown row (e.g., clicking a model shows its days)."""
-    await page.goto(f"{base_url}/")
-    await page.wait_for_load_state("networkidle")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        try:
+            costs_panel = _navigate_to_costs(page)
 
-    curator_tab = page.locator('[data-tab="curator"]')
-    await curator_tab.click()
-    await page.wait_for_timeout(500)
+            # Select Model breakdown
+            model_btn = costs_panel.locator('[data-costs-breakdown="model"]')
+            model_btn.click()
+            page.wait_for_timeout(500)
 
-    costs_subtab = page.locator('[data-curator-subtab="costs"]')
-    await costs_subtab.click()
-    await page.wait_for_timeout(1000)
+            # Click on a model row (if any data exists)
+            model_rows = costs_panel.locator('tbody tr[data-costs-drill="model"]')
+            count = model_rows.count()
 
-    costs_panel = page.locator('[data-curator-panel="costs"]')
+            if count > 0:
+                first_row = model_rows.first
+                first_row.click()
+                page.wait_for_timeout(500)
 
-    # Select Model breakdown
-    model_btn = costs_panel.locator('[data-costs-breakdown="model"]')
-    await model_btn.click()
-    await page.wait_for_timeout(500)
+                # Should now show filter chip and changed breakdown
+                filter_chip = costs_panel.locator('.curator-filter-chip')
+                assert filter_chip.is_visible()
 
-    # Click on a model row (if any data exists)
-    model_rows = costs_panel.locator('tbody tr[data-costs-drill="model"]')
-    count = await model_rows.count()
+                # Clear filter
+                clear_btn = costs_panel.locator('[data-costs-clear-filter]')
+                clear_btn.click()
+                page.wait_for_timeout(500)
 
-    if count > 0:
-        first_row = model_rows.first
-        await first_row.click()
-        await page.wait_for_timeout(500)
-
-        # Should now show filter chip and changed breakdown
-        filter_chip = costs_panel.locator('.curator-filter-chip')
-        await expect(filter_chip).to_be_visible()
-
-        # Clear filter
-        clear_btn = costs_panel.locator('[data-costs-clear-filter]')
-        await clear_btn.click()
-        await page.wait_for_timeout(500)
-
-        await expect(filter_chip).not_to_be_visible()
+                assert not filter_chip.is_visible()
+        finally:
+            browser.close()
 
 
-async def test_costs_coverage_notice(page, base_url, proxy_url):
+def test_costs_coverage_notice():
     """Test that coverage notice is shown when data is missing."""
-    await page.goto(f"{base_url}/")
-    await page.wait_for_load_state("networkidle")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        try:
+            costs_panel = _navigate_to_costs(page)
 
-    curator_tab = page.locator('[data-tab="curator"]')
-    await curator_tab.click()
-    await page.wait_for_timeout(500)
-
-    costs_subtab = page.locator('[data-curator-subtab="costs"]')
-    await costs_subtab.click()
-    await page.wait_for_timeout(1000)
-
-    costs_panel = page.locator('[data-curator-panel="costs"]')
-
-    # Coverage notice should be visible if there are attempts without tokens/price
-    coverage_notice = costs_panel.locator('.curator-coverage-notice')
-    # Note: this may or may not be visible depending on data
+            # Coverage notice should be visible if there are attempts without tokens/price
+            coverage_notice = costs_panel.locator('.curator-coverage-notice')
+            # Note: this may or may not be visible depending on data
+        finally:
+            browser.close()
 
 
-async def test_costs_responsive_mobile(page, base_url, proxy_url):
+def test_costs_responsive_mobile():
     """Test Costs view on mobile viewport (390px)."""
-    await page.set_viewport_size({"width": 390, "height": 844})
-    await page.goto(f"{base_url}/")
-    await page.wait_for_load_state("networkidle")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        try:
+            page.set_viewport_size({"width": 390, "height": 844})
+            costs_panel = _navigate_to_costs(page)
 
-    curator_tab = page.locator('[data-tab="curator"]')
-    await curator_tab.click()
-    await page.wait_for_timeout(500)
+            # KPI grid should be 2-column on mobile
+            kpi_grid = costs_panel.locator('.curator-kpi-grid')
+            assert kpi_grid.is_visible()
 
-    costs_subtab = page.locator('[data-curator-subtab="costs"]')
-    await costs_subtab.click()
-    await page.wait_for_timeout(1000)
+            # Check no horizontal overflow
+            body_width = page.evaluate('() => document.body.scrollWidth')
+            viewport_width = page.evaluate('() => window.innerWidth')
+            assert body_width <= viewport_width + 1  # Allow 1px rounding
 
-    costs_panel = page.locator('[data-curator-panel="costs"]')
-
-    # KPI grid should be 2-column on mobile
-    kpi_grid = costs_panel.locator('.curator-kpi-grid')
-    await expect(kpi_grid).to_be_visible()
-
-    # Check no horizontal overflow
-    body_width = await page.evaluate('() => document.body.scrollWidth')
-    viewport_width = await page.evaluate('() => window.innerWidth')
-    assert body_width <= viewport_width + 1  # Allow 1px rounding
-
-    # Table should be card-style on mobile
-    # (thead hidden, rows as cards)
+            # Table should be card-style on mobile (thead hidden, rows as cards)
+        finally:
+            browser.close()
 
 
-async def test_costs_responsive_tablet(page, base_url, proxy_url):
+def test_costs_responsive_tablet():
     """Test Costs view on tablet viewport (820px)."""
-    await page.set_viewport_size({"width": 820, "height": 1180})
-    await page.goto(f"{base_url}/")
-    await page.wait_for_load_state("networkidle")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        try:
+            page.set_viewport_size({"width": 820, "height": 1180})
+            costs_panel = _navigate_to_costs(page)
 
-    curator_tab = page.locator('[data-tab="curator"]')
-    await curator_tab.click()
-    await page.wait_for_timeout(500)
-
-    costs_subtab = page.locator('[data-curator-subtab="costs"]')
-    await costs_subtab.click()
-    await page.wait_for_timeout(1000)
-
-    costs_panel = page.locator('[data-curator-panel="costs"]')
-
-    # Check no horizontal overflow
-    body_width = await page.evaluate('() => document.body.scrollWidth')
-    viewport_width = await page.evaluate('() => window.innerWidth')
-    assert body_width <= viewport_width + 1
+            # Check no horizontal overflow
+            body_width = page.evaluate('() => document.body.scrollWidth')
+            viewport_width = page.evaluate('() => window.innerWidth')
+            assert body_width <= viewport_width + 1
+        finally:
+            browser.close()
 
 
-async def test_costs_responsive_desktop(page, base_url, proxy_url):
+def test_costs_responsive_desktop():
     """Test Costs view on desktop viewport (1440px)."""
-    await page.set_viewport_size({"width": 1440, "height": 900})
-    await page.goto(f"{base_url}/")
-    await page.wait_for_load_state("networkidle")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        try:
+            page.set_viewport_size({"width": 1440, "height": 900})
+            costs_panel = _navigate_to_costs(page)
 
-    curator_tab = page.locator('[data-tab="curator"]')
-    await curator_tab.click()
-    await page.wait_for_timeout(500)
+            # Check no horizontal overflow
+            body_width = page.evaluate('() => document.body.scrollWidth')
+            viewport_width = page.evaluate('() => window.innerWidth')
+            assert body_width <= viewport_width + 1
 
-    costs_subtab = page.locator('[data-curator-subtab="costs"]')
-    await costs_subtab.click()
-    await page.wait_for_timeout(1000)
-
-    costs_panel = page.locator('[data-curator-panel="costs"]')
-
-    # Check no horizontal overflow
-    body_width = await page.evaluate('() => document.body.scrollWidth')
-    viewport_width = await page.evaluate('() => window.innerWidth')
-    assert body_width <= viewport_width + 1
-
-    # KPI grid should show all 4 cards in one row
-    kpi_cards = costs_panel.locator('.curator-kpi-grid .curator-kpi')
-    count = await kpi_cards.count()
-    assert count == 4
+            # KPI grid should show all 4 cards in one row
+            kpi_cards = costs_panel.locator('.curator-kpi-grid .curator-kpi')
+            assert kpi_cards.count() == 4
+        finally:
+            browser.close()
 
 
-async def test_costs_empty_state(page, base_url, proxy_url):
+def test_costs_empty_state():
     """Test Costs view with no data (empty state)."""
     # This would require a fresh database - test documents expected behavior
     pass
 
 
-async def test_costs_error_state(page, base_url, proxy_url):
+def test_costs_error_state():
     """Test Costs view error handling."""
     # This would require mocking a failed API response
     pass
 
 
-async def test_costs_loading_state(page, base_url, proxy_url):
+def test_costs_loading_state():
     """Test Costs view shows loading state."""
-    await page.goto(f"{base_url}/")
-    await page.wait_for_load_state("networkidle")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        try:
+            page.goto(f"{DASHBOARD_URL}/")
+            page.wait_for_load_state("networkidle")
 
-    curator_tab = page.locator('[data-tab="curator"]')
-    await curator_tab.click()
-    await page.wait_for_timeout(500)
+            curator_tab = page.locator('[data-tab="curator"]')
+            curator_tab.click()
+            page.wait_for_timeout(500)
 
-    costs_subtab = page.locator('[data-curator-subtab="costs"]')
-    await costs_subtab.click()
+            costs_subtab = page.locator('[data-curator-subtab="costs"]')
+            costs_subtab.click()
 
-    costs_panel = page.locator('[data-curator-panel="costs"]')
+            costs_panel = page.locator('[data-curator-panel="costs"]')
 
-    # Loading spinner should appear briefly
-    loading_spinner = costs_panel.locator('.animate-spin')
-    # Note: loading is fast, may not be visible in test
-
-
-# Import expect for assertions
-try:
-    from playwright.async_api import expect
-except ImportError:
-    # Playwright not installed, define dummy expect
-    class DummyExpect:
-        def __call__(self, *args, **kwargs):
-            pass
-    expect = DummyExpect()
+            # Loading spinner should appear briefly
+            loading_spinner = costs_panel.locator('.animate-spin')
+            # Note: loading is fast, may not be visible in test
+        finally:
+            browser.close()
