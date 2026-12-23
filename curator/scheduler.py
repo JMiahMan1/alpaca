@@ -673,7 +673,7 @@ class JobDispatcher:
                     self._rescan_locked()
                     break
 
-    def shutdown(self, wait: bool = False, cancel_futures: bool = True, timeout: int | None = None) -> None:
+    def shutdown(self, wait: bool = False, cancel_futures: bool = True, timeout: float | None = None) -> None:
         with self._lock:
             self._closed = True
             if cancel_futures:

@@ -1119,6 +1119,10 @@ class JobCancelled(Exception):
     """A cancel landed: the run stops and the job ends cancelled."""
 
 
+class MaintenanceStop(Exception):
+    """A maintenance drain stopped this attempt: not a cancel, not a failure."""
+
+
 class WriterSurvived(Exception):
     """A writer is still active in the worktree after an interrupt.
 
@@ -1414,41 +1418,6 @@ class Supervisor:
             action = self._watchdog_check_job(job, now, cfg)
             if action:
                 actions.append(action)
-        # Check maintenance drain state
-        drain_actions = self._check_maintenance_drain()
-        actions.extend(drain_actions)
-        return actions
-
-    def _check_maintenance_drain(self, deadline: float | None = None) -> list[dict[str, Any]]:
-        """Handle maintenance drain: stop running jobs gracefully when deadline passes.
-
-        Uses the new Supervisor.stop_for_maintenance for each running job,
-        which marks the attempt, waits for the process group, commits WIP,
-        and sets state to 'queued' with MAINTENANCE_INTERRUPTED.
-        """
-        actions: list[dict[str, Any]] = []
-        now = self.clock()
-
-        # Get all running jobs that need to be stopped
-        rows = self.store.fetchall(
-            "SELECT id FROM jobs WHERE state IN ('running', 'cancelling', 'paused_checking', 'starting')"
-        )
-
-        for row in rows:
-            job_id = str(row["id"])
-            job = self.job(job_id)
-            if job is None:
-                continue
-
-            # Only stop jobs that are still running at this point
-            if str(job["state"]) not in ("running", "cancelling", "paused_checking", "starting"):
-                continue
-
-            # Use the new stop_for_maintenance method
-            result = self.stop_for_maintenance(job_id, deadline if deadline else now + 60)
-            if result.get("interrupted"):
-                actions.append({"job_id": job_id, "action": "stopped_for_maintenance"})
-
         return actions
 
     def _watchdog_check_job(self, job: dict[str, Any], now: float, cfg: dict[str, int]) -> dict[str, Any] | None:
@@ -1603,95 +1572,121 @@ class Supervisor:
         return {"job_id": job_id, "state": state, "action": "needs_human", "reason": reason}
 
     def stop_for_maintenance(self, job_id: str, deadline: float) -> dict[str, Any]:
-        """Stop a running job for maintenance drain.
+        """Stop a running job for a maintenance drain.
 
-        Marks the attempt "stop for maintenance" (its own flag beside the cancel flag),
-        gracefully stops the worker process waiting until the process group is gone,
-        then WIP-commits if the tree is dirty, stores commit and session id, sets state
-        to 'queued' with event MAINTENANCE_INTERRUPTED.
+        a. Mark the running attempt "stop for maintenance" (its own flag beside
+           the cancel flag, checked in the same places).
+        b. End the worker process the way a cancel does and wait until the
+           process group is gone.
+        c. Only then: WIP commit if the tree is dirty, store commit and session
+           id, state 'queued', event MAINTENANCE_INTERRUPTED.
 
-        Never marks the job as 'cancelled', never counts it as a try or failure.
-
-        Returns dict with job_id, state, wip_commit_sha, and whether it was interrupted.
+        Never 'cancelled', never counted as a try or a failure of the model.
         """
-        import time as _time
-
-        from .harness import subprocess_runner
-
         job = self.job(job_id)
         if job is None:
             raise KeyError(job_id)
 
         state = str(job["state"])
-        if state not in ("running", "cancelling", "paused_checking", "starting"):
+        worktree = str(job.get("worktree") or "")
+        branch = str(job.get("branch") or "")
+        now_iso = utc_now_iso()
+
+        # Already stopped / not running: ensure it is queued and marked.
+        if state not in ("running", "cancelling", "paused_checking", "starting", "stopping_maintenance"):
+            # If it's already queued but was maintenance-interrupted before,
+            # leave it alone.
             return {"job_id": job_id, "state": state, "wip_commit_sha": None, "interrupted": False}
 
-        # Phase 1: Mark the job as stopping for maintenance (new state flag)
-        # We set state to 'stopping_maintenance' - a new intermediate state
-        self._set_state(job_id, "stopping_maintenance")
-        self.emit(
-            job_id,
-            "MAINTENANCE_INTERRUPTED",
-            {"job_id": job_id, "reason": "maintenance drain"},
-            dedupe=f"maintenance_interrupted:{job_id}"
+        # (a) Mark the running attempt with its own maintenance flag.
+        attempt = self.store.fetchone(
+            "SELECT id, process_group, session_id FROM attempts WHERE job_id=? AND ended_at IS NULL ORDER BY attempt_number DESC LIMIT 1",
+            (job_id,),
         )
+        session_id = str(attempt["session_id"]) if attempt and attempt.get("session_id") else None
+        pgid = str(attempt["process_group"]) if attempt and attempt.get("process_group") else None
+        if attempt:
+            self.store.execute("UPDATE attempts SET maintenance_stop=1 WHERE id=?", (attempt["id"],))
 
-        # Phase 2: Wait for the worker process group to terminate
-        # The attempt loop will see the state change and stop its tools.
-        # We wait for the process group to be gone, polling with a short interval.
-        now = _time.time()
-        deadline_wait = now + min(max(deadline - now, 0), 60) if deadline > now else 0
-
-        waited = 0
-        while _time.time() < deadline_wait + 1:
-            # Check if process group is still alive
-            attempt = self.store.fetchone(
+        # (b) End the worker process the way a cancel does (signal process group)
+        # and wait until the process group is gone.
+        if pgid and process_group_alive(pgid):
+            self._terminate_process_group(pgid)
+        deadline_wait = max(0.0, float(deadline))
+        while True:
+            if not pgid or not process_group_alive(pgid):
+                break
+            if self.clock() >= deadline_wait:
+                break
+            self.sleep(0.2)
+            # Re-read pgid in case attempt row changed.
+            attempt2 = self.store.fetchone(
                 "SELECT process_group FROM attempts WHERE job_id=? AND ended_at IS NULL ORDER BY attempt_number DESC LIMIT 1",
                 (job_id,),
             )
-            pgid = str(attempt["process_group"]) if attempt and attempt.get("process_group") else None
-            if not pgid or not process_group_alive(pgid):
-                break
-            _time.sleep(1)
-            waited += 1
+            pgid2 = str(attempt2["process_group"]) if attempt2 and attempt2.get("process_group") else pgid
+            if pgid2 != pgid:
+                pgid = pgid2
+                if pgid and process_group_alive(pgid):
+                    self._terminate_process_group(pgid)
 
-        # Phase 3: Try to commit WIP if the worktree is dirty
+        # (c) Only then: WIP commit if dirty, store commit/session, queue, event.
         wip_commit_sha = None
-        worktree = str(job.get("worktree") or "")
-
         if worktree and Path(worktree).is_dir():
             try:
-                git = GitRepo(worktree, self._git_runner or subprocess_runner)
-                # Check if there are uncommitted changes
-                result = git.status_porcelain()
-                if result:
-                    # Commit WIP with a clear marker
+                git = self.git(worktree)
+                if git.status_porcelain():
                     wip_commit_sha = git.commit(
-                        "WIP: maintenance interrupt (stop_for_maintenance)",
-                        "Curator <curator@localhost>"
+                        "WIP: maintenance interrupt",
+                        "Curator <curator@localhost>",
                     )
             except Exception:
-                pass  # WIP commit failure is not fatal
+                wip_commit_sha = None
 
-        # Phase 4: Set job state to 'queued' with MAINTENANCE_INTERRUPTED mark
-        # This is NOT 'cancelled' - the job can resume after drain ends
+        # Store commit and session id (maintenance record is the durable marker).
+        self.store.maintenance_job_add(
+            job_id=job_id,
+            worktree=worktree,
+            branch=branch,
+            state_at_drain=state,
+            wip_commit_sha=wip_commit_sha,
+            session_id=session_id,
+            now=now_iso,
+        )
+
+        # Close the attempt row without counting as failure: leave result as
+        # maintenance_stop (not an error/try failure) and end it.
+        self.store.execute(
+            "UPDATE attempts SET ended_at=?, exit_code=-1, error_class='maintenance_stop', result_class='maintenance_stop'"
+            " WHERE job_id=? AND ended_at IS NULL",
+            (now_iso, job_id),
+        )
+
+        # State queued (never cancelled) + mark event.
         self._set_state(job_id, "queued")
-
-        # Store the WIP commit sha and session id in maintenance_jobs record
-        # The maintenance module tracks these separately
         self.emit(
             job_id,
-            "MAINTENANCE_COMMIT",
-            {"job_id": job_id, "commit_sha": wip_commit_sha, "worktree": worktree},
-            dedupe=f"maintenance_commit:{job_id}"
+            "MAINTENANCE_INTERRUPTED",
+            {
+                "job_id": job_id,
+                "reason": "maintenance drain",
+                "wip_commit_sha": wip_commit_sha,
+                "session_id": session_id,
+            },
+            dedupe=f"maintenance_interrupted:{job_id}:{wip_commit_sha or ''}:{session_id or ''}",
         )
+
+        # Release leases so gates do not hold stale ownership.
+        if self.leases is not None:
+            with contextlib.suppress(Exception):
+                self.store.execute("DELETE FROM leases WHERE owner_id=?", (job_id,))
 
         return {
             "job_id": job_id,
             "state": "queued",
             "wip_commit_sha": wip_commit_sha,
+            "session_id": session_id,
             "interrupted": True,
-            "waited_seconds": waited,
         }
 
     def _cancel_observer_alive(self, job: dict[str, Any]) -> bool:
@@ -1770,6 +1765,30 @@ class Supervisor:
         row = self.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
         return bool(row) and row["state"] in ("cancelling", "cancelled", "needs_human")
 
+    def _maintenance_stop_requested(self, job_id: str) -> bool:
+        row = self.store.fetchone(
+            "SELECT 1 FROM attempts WHERE job_id=? AND ended_at IS NULL AND maintenance_stop=1 LIMIT 1",
+            (job_id,),
+        )
+        return bool(row)
+
+    def _terminate_process_group(self, pgid_text: str | None) -> None:
+        """Send SIGTERM to a process group, same as a cancel stop."""
+        if not pgid_text:
+            return
+        try:
+            pgid = int(pgid_text)
+        except (TypeError, ValueError):
+            return
+        if pgid <= 0:
+            return
+        try:
+            os.killpg(pgid, 15)
+        except ProcessLookupError:
+            return
+        except Exception:
+            return
+
     def _wait_no_writer(self, worktree: str, *, exclude: Iterable[str] = (), settle: bool = False) -> bool:
         """Confirm no other writer is active.
 
@@ -1806,6 +1825,12 @@ class Supervisor:
                 self._set_state(job_id, "cancelled")
                 self.emit(job_id, "CANCELLED", {"job_id": job_id, "was": "running"})
             return {"status": "cancelled"}
+        except MaintenanceStop:
+            # Drain stop is not a failure or cancel. stop_for_maintenance owns
+            # the final state/commit/event; keep whatever it set (queued).
+            row = self.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+            state = str(row["state"]) if row else "queued"
+            return {"status": state, "maintenance_stop": True}
         except WriterSurvived:
             self._set_state(job_id, "failed")
             reason = "a writer is still active in the worktree after an interrupt"
@@ -2751,6 +2776,15 @@ class Supervisor:
         has_novel_edit = False
         while True:
             handle = state.handle
+            if self._maintenance_stop_requested(job_id):
+                if state.session_id:
+                    with contextlib.suppress(Exception):
+                        self.harness.interrupt_session(state.session_id, cwd=worktree)
+                if handle is not None:
+                    handle.terminate()
+                # Do not mark cancelled and do not count as failure/try outcome.
+                self._close_attempt(job, state, -1, "maintenance_stop")
+                raise MaintenanceStop(job_id)
             if self._cancel_requested(job_id):
                 if state.session_id:
                     self.harness.interrupt_session(state.session_id, cwd=worktree)

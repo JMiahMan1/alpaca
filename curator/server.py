@@ -111,7 +111,7 @@ from .chat import (
     resolve_chat_target,
     sanitize_messages,
 )
-from .harness import OpenCodeClient, subprocess_runner
+from .harness import OpenCodeClient
 from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
@@ -454,6 +454,10 @@ def harness_job_runner(curator: CuratorAPI, request: RunRequest, job_id: str) ->
     beside each other, so each job installs its own launcher on the
     supervisor instead of replacing a shared one mid-run.
     """
+    worker_cmd = os.environ.get("CURATOR_WORKER_COMMAND", "").strip()
+    if worker_cmd:
+        return _fake_worker_runner(curator, request, job_id, worker_cmd)
+
     log_dir = str(job_artifact_dir(job_id) / "attempts")
     harness = curator.harness_for(request.harness)
     if harness is None:
@@ -464,6 +468,67 @@ def harness_job_runner(curator: CuratorAPI, request: RunRequest, job_id: str) ->
         return curator.run_job(request, job_id=job_id)
     finally:
         curator.supervisor.clear_job_launcher(job_id)
+
+
+def _fake_worker_runner(curator: CuratorAPI, request: RunRequest, job_id: str, worker_cmd: str) -> dict[str, Any]:
+    """Minimal fake worker for maintenance drain tests.
+
+    Runs CURATOR_WORKER_COMMAND in the worktree as its own process group and
+    records an attempt row so stop_for_maintenance can find and stop it.
+    """
+    import shlex
+    import subprocess
+
+    from .store import epoch_to_iso, new_id, utc_now_iso
+
+    job = curator.job(job_id) or {}
+    worktree = str(job.get("worktree") or request.worktree)
+    log_dir = job_artifact_dir(job_id) / "attempts"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "fake-worker.log"
+    attempt_id = new_id("attempt")
+    started = time.time()
+    curator.store.execute("UPDATE jobs SET state='running', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
+    with open(log_path, "ab") as log_fh:
+        proc = subprocess.Popen(
+            shlex.split(worker_cmd),
+            cwd=worktree,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env={**os.environ, "CURATOR_JOB_ID": job_id, "CURATOR_ATTEMPT_ID": attempt_id},
+        )
+        pgid = proc.pid
+        with suppress(Exception):
+            pgid = os.getpgid(proc.pid)
+        curator.store.execute(
+            "INSERT INTO attempts (id, job_id, selection_id, route_id, account_id, org, attempt_number,"
+            " transport_retry, stall_restart, session_id, process_group, fencing_token, started_at, ended_at,"
+            " exit_code, error_class, result_class, cost_microusd)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                attempt_id, job_id, None, "fake", None, None, 1, 0, 0, f"fake-{job_id}", str(pgid), None,
+                epoch_to_iso(started), None, None, None, "running", 0,
+            ),
+        )
+        rc = proc.wait()
+    # If maintenance stop already finalized the job, don't overwrite it.
+    row = curator.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    state = str(row["state"]) if row else ""
+    if state in ("queued",) and curator.store.fetchone(
+        "SELECT 1 FROM job_events WHERE job_id=? AND type='MAINTENANCE_INTERRUPTED' LIMIT 1", (job_id,)
+    ):
+        return {"status": "queued", "maintenance_stop": True}
+    # Normal fake completion: mark done.
+    curator.store.execute(
+        "UPDATE attempts SET ended_at=?, exit_code=?, result_class=? WHERE id=? AND ended_at IS NULL",
+        (utc_now_iso(), rc, "ok" if rc == 0 else "error", attempt_id),
+    )
+    if rc == 0:
+        curator.store.execute("UPDATE jobs SET state='done', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
+        return {"status": "done"}
+    curator.store.execute("UPDATE jobs SET state='failed', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
+    return {"status": "failed", "exit_code": rc}
 
 
 def classify_job(curator: CuratorAPI, request: RunRequest) -> tuple[bool, str]:
@@ -928,87 +993,26 @@ def startup_recovery(store: Store | None = None) -> dict[str, Any]:
 
 
 def maintenance_startup(store: Store | None = None) -> dict[str, Any]:
-    """Handle maintenance drain state on startup.
+    """Apply drain after_restart policy on startup.
 
-    If a drain was active when the service stopped, complete it:
-    - Force-stop any still-running jobs with WIP commits
-    - Clear the drain state so new jobs can start (respecting after_restart setting)
+    "stay" stays until a person cancels it. "resume" ends with the restart.
+    No worker processes survive a restart, so there is nothing to stop here.
     """
-    from . import utc_now_iso
-    from .store import Store
-
     if store is None:
         store = Store()
-
-    drain_active = store.maintenance_get("drain_active")
-    if drain_active != "1":
+    drain_active = store.maintenance_get("drain_active") == "1"
+    if not drain_active:
         return {"was_draining": False}
-
-    deadline_str = store.maintenance_get("drain_deadline")
-    deadline_epoch = iso_to_epoch(deadline_str) if deadline_str else 0
-    now = time.time()
-
-    # Check after_restart setting
     after_restart = store.maintenance_get("drain_after_restart") or "resume"
-
-    # If deadline hasn't passed and after_restart is "stay", keep draining
-    if deadline_epoch and now < deadline_epoch and after_restart == "stay":
-        return {"was_draining": True, "deadline": deadline_str, "message": "Drain still in progress from previous run", "after_restart": "stay"}
-
-    # Deadline passed or after_restart is "resume": force-stop remaining jobs
-    stopped = []
-    for row in store.maintenance_job_list():
-        job_id = row["job_id"]
-        worktree = row["worktree"]
-        branch = row["branch"]
-        job = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
-        current_state = str(job["state"]) if job else "unknown"
-        # Include stopping_maintenance state jobs
-        if current_state in ("running", "cancelling", "paused_checking", "starting", "stopping_maintenance"):
-            # Try to commit WIP
-            wip_sha = None
-            if worktree and Path(worktree).is_dir():
-                try:
-                    result = subprocess_runner(["git", "status", "--porcelain"], cwd=worktree, timeout=30)
-                    if result.returncode == 0 and result.stdout.strip():
-                        from .supervisor import GitRepo
-                        wip_sha = GitRepo(worktree, subprocess_runner).commit(
-                            "WIP: maintenance drain checkpoint (startup recovery)",
-                            "Curator <curator@localhost>"
-                        )
-                except Exception:
-                    pass
-            # Update maintenance job record
-            store.maintenance_job_add(
-                job_id=job_id,
-                worktree=worktree,
-                branch=branch,
-                state_at_drain=current_state,
-                wip_commit_sha=wip_sha,
-                session_id=row["session_id"],
-            )
-            # Mark job as queued with interrupted mark (not cancelled!)
-            store.execute(
-                "UPDATE jobs SET state='queued', updated_at=? WHERE id=? AND state IN ('running','cancelling','paused_checking','starting','stopping_maintenance')",
-                (utc_now_iso(), job_id)
-            )
-            # Add a mark that this was interrupted by maintenance
-            store.append_event(
-                job_id, "MAINTENANCE_INTERRUPTED",
-                {"job_id": job_id, "reason": "maintenance drain", "wip_commit_sha": wip_sha},
-                dedupe_key=f"maintenance_interrupted:{job_id}"
-            )
-            stopped.append({"job_id": job_id, "wip_commit_sha": wip_sha})
-
-    # Clear drain state only if after_restart is "resume" (SIGTERM is always "resume")
     if after_restart == "resume":
         store.maintenance_clear("drain_active")
         store.maintenance_clear("drain_deadline")
         store.maintenance_clear("drain_reason")
         store.maintenance_clear("drain_started_at")
         store.maintenance_clear("drain_after_restart")
-
-    return {"was_draining": True, "stopped": stopped, "message": "Completed drain from previous run", "after_restart": after_restart}
+        return {"was_draining": True, "after_restart": "resume", "drain_cleared": True}
+    # stay: keep drain active until a person cancels it.
+    return {"was_draining": True, "after_restart": "stay", "drain_cleared": False}
 
 
 def create_app(
@@ -1068,6 +1072,11 @@ def create_app(
             threading.Thread(
                 target=watchdog_loop, args=(stop_sweep, watchdog_s), name="curator-watchdog", daemon=True
             ).start()
+        # Maintenance drain loop: its own thread (not the watchdog). At the
+        # deadline it stops each running job through stop_for_maintenance.
+        threading.Thread(
+            target=maintenance_loop, args=(stop_sweep, 1.0), name="curator-maintenance", daemon=True
+        ).start()
         # Background availability loop (section 7 of brief): keeps live availability
         # table for EVERY free or free-tier model of EVERY provider.
         # Off unless set: its checks are not yet limited by an account's daily
@@ -1091,14 +1100,45 @@ def create_app(
         try:
             yield
         finally:
-            # Shutdown: run maintenance drain with bounded timeout using shared module
-            from .maintenance import process_drain_deadline
-            drain_timeout = int(os.environ.get("CURATOR_DRAIN_TIMEOUT_S", "10"))
+            # Shutdown: stop every running job for maintenance, in parallel,
+            # with a total time limit. Plain SIGTERM must save work too.
+            drain_timeout = float(os.environ.get("CURATOR_DRAIN_TIMEOUT_S", "10") or 10)
+            deadline = time.time() + max(1.0, drain_timeout)
+            running = [
+                str(row["id"])
+                for row in curator.store.fetchall(
+                    "SELECT id FROM jobs WHERE state IN ('running','cancelling','paused_checking','starting','stopping_maintenance')"
+                    " ORDER BY created_at ASC"
+                )
+            ]
+            if running:
+                threads: list[threading.Thread] = []
+                for job_id in running:
+                    t = threading.Thread(
+                        target=curator.supervisor.stop_for_maintenance,
+                        args=(job_id, deadline),
+                        name=f"drain-stop-{job_id}",
+                        daemon=True,
+                    )
+                    t.start()
+                    threads.append(t)
+                for t in threads:
+                    remaining = max(0.0, deadline - time.time())
+                    t.join(timeout=remaining)
 
-            # Use process_drain_deadline which handles: signal cancel, wait for workers, WIP commits, mark queued, clear drain
-            process_drain_deadline(curator.store, curator.supervisor, timeout_s=drain_timeout)
+            # "resume" ends with the restart; "stay" stays until a person cancels it.
+            drain_active = curator.store.maintenance_get("drain_active") == "1"
+            after_restart = curator.store.maintenance_get("drain_after_restart") or "resume"
+            if drain_active and after_restart == "resume":
+                curator.store.maintenance_clear("drain_active")
+                curator.store.maintenance_clear("drain_deadline")
+                curator.store.maintenance_clear("drain_reason")
+                curator.store.maintenance_clear("drain_started_at")
+                curator.store.maintenance_clear("drain_after_restart")
 
             stop_sweep.set()
+            rest = max(0.0, deadline - time.time())
+            jobs_pool.shutdown(wait=True, timeout=rest)
             if notifier is not None:
                 notifier.stop()
             close = getattr(curator.harness, "close", None)
@@ -1350,21 +1390,11 @@ def create_app(
     def resume_interrupted() -> list[str]:
         """Queue again the jobs a restart cut off.
 
-        Jobs run in this process only, so after a restart no job is running:
-        a job still marked requested, queued, or running was interrupted and
-        would stay that way forever, and its route leases would block the next
-        job until they expired. The leases are dropped and each job goes back
-        to state 'queued' (never a fake 'running') and runs again, oldest
-        first, in its worktree as the interrupted run left it.
-
         Jobs marked MAINTENANCE_INTERRUPTED (from a maintenance drain) are
-        resumed first, in their original order, with their WIP commits preserved.
-        After all maintenance-interrupted jobs are handled, their mark is cleared.
+        started first, in their old order, in the stored session. Then the
+        other interrupted jobs. Afterward their maintenance mark is cleared.
         """
         curator.store.execute("DELETE FROM leases")
-        # A cancel that a restart cut off: its process died with the restart.
-        # Record the same terminal evidence the reconcile path does, so the
-        # events and attempt rows do not stay open either.
         cut_off = [str(row["id"]) for row in curator.store.fetchall("SELECT id FROM jobs WHERE state='cancelling'")]
         curator.store.execute("UPDATE jobs SET state='cancelled' WHERE state='cancelling'")
         for job_id in cut_off:
@@ -1372,34 +1402,39 @@ def create_app(
             curator.supervisor.emit(
                 job_id, "CANCELLED", {"job_id": job_id, "was": "cancelling", "reason": "the server restarted"}
             )
-        # First, handle maintenance-interrupted jobs (from a drain before restart)
-        # These are jobs marked with MAINTENANCE_INTERRUPTED event that have WIP commits.
-        # They resume first, in their original order.
-        maintenance_interrupted = curator.store.fetchall(
-            "SELECT job_id FROM job_events WHERE type='MAINTENANCE_INTERRUPTED'"
-        )
-        maintenance_job_ids = {row["job_id"] for row in maintenance_interrupted}
 
-        # Resume maintenance-interrupted jobs first
-        for row in maintenance_interrupted:
-            job_id = row["job_id"]
-            job = curator.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
-            if not job:
-                continue
-            if not Path(job["worktree"]).is_dir() or not Path(job["brief_path"]).is_file():
+        # Maintenance-interrupted jobs first, in their original order.
+        maint_rows = curator.store.fetchall(
+            "SELECT mj.job_id, mj.wip_commit_sha, mj.session_id, j.created_at, j.worktree, j.brief_path"
+            " FROM maintenance_jobs mj JOIN jobs j ON j.id=mj.job_id ORDER BY j.created_at ASC"
+        )
+        # Fall back to events when maintenance_jobs rows are missing.
+        if not maint_rows:
+            maint_rows = curator.store.fetchall(
+                "SELECT e.job_id, NULL as wip_commit_sha, NULL as session_id, j.created_at, j.worktree, j.brief_path"
+                " FROM job_events e JOIN jobs j ON j.id=e.job_id"
+                " WHERE e.type='MAINTENANCE_INTERRUPTED'"
+                " GROUP BY e.job_id ORDER BY MIN(e.sequence) ASC"
+            )
+        maintenance_job_ids = {str(r["job_id"]) for r in maint_rows}
+
+        def _enqueue(row: dict[str, Any], *, reason: str, wip_commit_sha: str | None = None, session_id: str | None = None) -> str | None:
+            job_id = str(row["id"])
+            if not Path(str(row["worktree"] or "")).is_dir() or not Path(str(row["brief_path"] or "")).is_file():
                 curator.supervisor.emit(job_id, "FAILED", {"job_id": job_id, "reason": "worktree or brief gone after a restart"})
                 curator.store.execute("UPDATE jobs SET state='failed' WHERE id=?", (job_id,))
-                continue
-
-            run = request_from_row(job)
-            # An interrupted job is queued again, never fake-running: it waits
-            # for its capacity gates like any fresh submission.
+                return None
+            run = request_from_row(row)
             curator.store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
             is_local, group = classify_job(curator, run)
             groups = eligible_groups(curator, run)
-            # Use the job's original created_at so its age survives the restart.
-            created_at = iso_to_epoch(job["created_at"]) if job.get("created_at") else time.time()
-            curator.supervisor.emit(job_id, "RESUMED", {"job_id": job_id, "reason": "maintenance drain interrupted", "wip_commit_sha": row.get("wip_commit_sha")})
+            created_at = iso_to_epoch(row.get("created_at")) if row.get("created_at") else time.time()
+            payload: dict[str, Any] = {"job_id": job_id, "reason": reason}
+            if wip_commit_sha:
+                payload["wip_commit_sha"] = wip_commit_sha
+            if session_id:
+                payload["session_id"] = session_id
+            curator.supervisor.emit(job_id, "RESUMED", payload)
             with pending_lock:
                 pending.add(job_id)
             jobs_pool.submit(
@@ -1413,58 +1448,47 @@ def create_app(
                 groups=groups,
                 created_at=created_at,
             )
+            return job_id
 
-        # Now handle regular jobs that were interrupted (requested, queued, running)
+        resumed: list[str] = []
+        # First: maintenance-interrupted jobs in old order.
+        for m in maint_rows:
+            job_id = str(m["job_id"])
+            job = curator.store.fetchone(
+                "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by, requested_model,"
+                " min_context, needs_vision, small_fix, owner_scope, harness, created_at FROM jobs WHERE id=?",
+                (job_id,),
+            )
+            if not job:
+                continue
+            enq = _enqueue(job, reason="maintenance drain interrupted", wip_commit_sha=m.get("wip_commit_sha"), session_id=m.get("session_id"))
+            if enq:
+                resumed.append(enq)
+
+        # Then other interrupted jobs.
         rows = curator.store.fetchall(
             "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by, requested_model,"
             " min_context, needs_vision, small_fix, owner_scope, harness, created_at FROM jobs"
             " WHERE state IN ('requested', 'queued', 'running') ORDER BY lane, priority, created_at"
         )
-        resumed = []
         for row in rows:
-            job_id = row["id"]
-            # Skip if this was already handled as maintenance-interrupted
+            job_id = str(row["id"])
             if job_id in maintenance_job_ids:
                 continue
-            if not Path(row["worktree"]).is_dir() or not Path(row["brief_path"]).is_file():
-                curator.supervisor.emit(job_id, "FAILED", {"job_id": job_id, "reason": "worktree or brief gone after a restart"})
-                curator.store.execute("UPDATE jobs SET state='failed' WHERE id=?", (job_id,))
-                continue
-            run = request_from_row(row)
-            # An interrupted job is queued again, never fake-running: it waits
-            # for its capacity gates like any fresh submission.
-            curator.store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
-            is_local, group = classify_job(curator, run)
-            groups = eligible_groups(curator, run)
-            # Use the job's original created_at so its age survives the restart.
-            created_at = iso_to_epoch(row["created_at"]) if row.get("created_at") else time.time()
-            curator.supervisor.emit(job_id, "RESUMED", {"job_id": job_id, "reason": "curator restarted"})
-            with pending_lock:
-                pending.add(job_id)
-            jobs_pool.submit(
-                lambda _run=run, _job_id=job_id: run_submitted(_run, _job_id),
-                lane=run.lane,
-                priority=run.priority,
-                job_id=job_id,
-                worktree=run.worktree,
-                is_local=is_local,
-                group=group,
-                groups=groups,
-                created_at=created_at,
-            )
-            resumed.append(job_id)
+            enq = _enqueue(row, reason="curator restarted")
+            if enq:
+                resumed.append(enq)
 
-        # Clear the maintenance marks after all interrupted jobs have been handled
-        curator.store.maintenance_clear("drain_active")
-        curator.store.maintenance_clear("drain_deadline")
-        curator.store.maintenance_clear("drain_reason")
-        curator.store.maintenance_clear("drain_started_at")
-        curator.store.maintenance_clear("drain_after_restart")
+        # Clear the maintenance mark after interrupted jobs were handled.
+        # (drain state itself is controlled by after_restart in maintenance_startup.)
+        curator.store.execute("DELETE FROM maintenance_jobs")
+        curator.store.execute(
+            "DELETE FROM job_events WHERE type='MAINTENANCE_INTERRUPTED'"
+        )
 
-        if resumed or maintenance_interrupted:
+        if resumed or maintenance_job_ids:
             log.info("resumed %d interrupted curator jobs (maintenance: %d, regular: %d)",
-                     len(resumed) + len(maintenance_interrupted),
-                     len(maintenance_interrupted), len(resumed))
+                     len(resumed), len([j for j in resumed if j in maintenance_job_ids]), len([j for j in resumed if j not in maintenance_job_ids]))
         return resumed
 
     app.state.resume_interrupted = resume_interrupted
@@ -1669,22 +1693,43 @@ def create_app(
         if stop.wait(min(interval, 30)):
             return
         while True:
-            # Skip watchdog during maintenance drain (except _check_maintenance_drain which handles drain)
-            if not is_drain_active():
-                try:
-                    actions = curator.supervisor.watchdog_tick()
-                    for action in actions:
-                        log.warning("curator watchdog escalated job: %s", action)
-                except Exception:
-                    log.exception("curator watchdog failed")
-                try:
-                    result = self_recovery_once()
-                    if any(result.values()):
-                        log.info("curator self-recovery: %s", result)
-                except Exception:
-                    log.exception("curator self-recovery failed")
+            try:
+                actions = curator.supervisor.watchdog_tick()
+                for action in actions:
+                    log.warning("curator watchdog escalated job: %s", action)
+            except Exception:
+                log.exception("curator watchdog failed")
+            try:
+                result = self_recovery_once()
+                if any(result.values()):
+                    log.info("curator self-recovery: %s", result)
+            except Exception:
+                log.exception("curator self-recovery failed")
             if stop.wait(interval):
                 return
+
+    def maintenance_loop(stop: threading.Event, interval: float = 1.0) -> None:
+        """Own thread: at drain deadline stop each running job for maintenance."""
+        while not stop.wait(interval):
+            try:
+                if curator.store.maintenance_get("drain_active") != "1":
+                    continue
+                deadline_str = curator.store.maintenance_get("drain_deadline")
+                deadline = iso_to_epoch(deadline_str) if deadline_str else None
+                if deadline is None or time.time() < deadline:
+                    continue
+                rows = curator.store.fetchall(
+                    "SELECT id FROM jobs WHERE state IN ('running','cancelling','paused_checking','starting','stopping_maintenance')"
+                    " ORDER BY created_at ASC"
+                )
+                for row in rows:
+                    job_id = str(row["id"])
+                    try:
+                        curator.supervisor.stop_for_maintenance(job_id, deadline)
+                    except Exception:
+                        log.exception("maintenance drain stop failed for job %s", job_id)
+            except Exception:
+                log.exception("maintenance loop failed")
 
     def self_recovery_once() -> dict[str, list[str]]:
         """Continue stopped jobs, and review finished ones nobody has judged."""
@@ -2411,7 +2456,11 @@ def create_app(
         """Get current maintenance state with live running jobs and recovery status."""
         from .maintenance import drain_status
         curator = app.state.curator
-        return drain_status(curator.store, curator.supervisor)
+        status = drain_status(curator.store, curator.supervisor)
+        # Running reviews live from the server's in-memory set.
+        status["running_reviews"] = [{"job_id": jid} for jid in sorted(ai_review_in_progress)]
+        status["safe_to_shutdown"] = bool(status.get("active")) and not status.get("running_jobs") and not status.get("running_reviews")
+        return status
 
     @app.post("/api/maintenance/cancel", dependencies=auth)
     def maintenance_cancel() -> dict[str, Any]:

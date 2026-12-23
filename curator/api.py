@@ -364,13 +364,17 @@ def default_probe_executor(harness: HarnessClient) -> Callable[[str, str, float,
     return harness_executor(harness, os.getcwd())
 
 
-def job_artifact_dir(job_id: str, root: str = "data/curator/jobs", *, create: bool = True) -> Path:
+def job_artifact_dir(job_id: str, root: str | None = None, *, create: bool = True) -> Path:
     """Brief-adjacent artifact directory: the worker report lives here.
 
     ``create=False`` resolves the path without touching the filesystem, for
     read-only callers (the monitoring overview) that must not create
-    directories as a side effect of a query.
+    directories as a side effect of a query. When ``root`` is not given the
+    ``CURATOR_JOBS_DIR`` environment variable selects the artifact root, so
+    test runs can keep artifacts out of the repository tree.
     """
+    if root is None:
+        root = os.environ.get("CURATOR_JOBS_DIR", "").strip() or "data/curator/jobs"
     path = Path(root) / job_id
     if create:
         path.mkdir(parents=True, exist_ok=True)
@@ -390,6 +394,7 @@ def make_harness_launcher(
         state.log_path = log_path
         Path(log_dir).mkdir(parents=True, exist_ok=True)
         carried = str(getattr(state, "continue_session_id", "") or "")
+
         # A throttled route's session continues on this model, so the work
         # already done in it is kept; otherwise a new session starts.
         handle = harness.run(entry.native_id, prompt, cwd=worktree, log_path=log_path, session_id=carried or None)

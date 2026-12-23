@@ -563,7 +563,8 @@ services:
     container_name: alpaca-curator
     restart: always
     init: true
-    # Clean stop: SIGTERM triggers maintenance drain with 30s deadline.
+    # Clean stop: SIGTERM stops every running job for maintenance, in
+    # parallel, bounded by CURATOR_DRAIN_TIMEOUT_S (default 10s).
     # stop_grace_period must be long enough for the drain to complete.
     stop_grace_period: 45s
     # Each job runs OpenCode here plus the worker's own checks (type checks,

@@ -667,6 +667,17 @@ def _migration_018(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_019(conn: sqlite3.Connection) -> None:
+    # Own flag on the running attempt for a maintenance drain stop. Checked in
+    # the same places as the cancel flag so the attempt loop ends the worker
+    # cleanly without counting the stop as a try or a failure.
+    conn.executescript(
+        """
+        ALTER TABLE attempts ADD COLUMN maintenance_stop INTEGER NOT NULL DEFAULT 0;
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -686,6 +697,7 @@ _MIGRATIONS: Sequence = (
     _migration_016,
     _migration_017,
     _migration_018,
+    _migration_019,
 )
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API
