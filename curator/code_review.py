@@ -597,103 +597,136 @@ def get_merge_base(
     return None
 
 
-def _get_integration_branch(
+def _git_fn(git_dir: str, timeout: float):
+    """Adapt this module's git runner to the callable used by own_changes."""
+
+    def git(*args: str) -> str | None:
+        out = _run_git(git_dir, *args, timeout=timeout)
+        value = out.strip()
+        return value if value else None
+
+    return git
+
+
+def _upstream_ref(
+    git_dir: str,
+    head_sha: str,
+    *,
+    timeout: float = 30.0,
+) -> str | None:
+    """The remote-tracking branch this work is meant for, or None.
+
+    Reuses the upstream resolution used elsewhere in curator so branch names and
+    repository layout are not duplicated here.
+    """
+    from .own_changes import upstream_branch
+
+    return upstream_branch(_git_fn(git_dir, timeout), head_sha)
+
+
+#: Cache of resolved bases, keyed by (head sha, upstream sha) as the brief asks.
+_BASE_CACHE: dict[tuple[str, str], tuple[str | None, str]] = {}
+
+
+def review_base(
     worktree: str,
-    base_sha: str | None,
+    head_sha: str,
+    job_base_sha: str | None,
     *,
     repo_dir: str | None = None,
     timeout: float = 30.0,
-) -> str | None:
-    """Find the integration branch for diff base comparison.
+) -> tuple[str | None, str]:
+    """The commit to compare a job's head with, and how it was found.
 
-    Rules (in order):
-    1. origin/HEAD if it exists and contains base_sha (or no base_sha given)
-    2. The current branch's upstream if it exists and is not the job's own branch
-    3. Among refs/remotes/origin/* that contain base_sha and do not contain HEAD,
-       the one whose merge-base with HEAD is closest to HEAD
-    4. If base_sha is an ancestor of HEAD and nothing was merged in since, return
-       base_sha as a pseudo-ref (caller must handle this)
-    5. Last fallback: the recorded base_sha (caller must handle this)
+    Returns ``(base, base_kind)`` where ``base_kind`` is ``"upstream"`` when the
+    merge-base with the upstream branch was used, else ``"job_start"`` for the
+    commit the job started from.
     """
+    validate_hex_sha(head_sha, "head_sha")
     git_dir = _git_dir_for(worktree, repo_dir)
     if git_dir is None:
-        return None
+        return (job_base_sha, "job_start")
 
-    # Get current branch name and HEAD sha
-    head_sha = _run_git(git_dir, "rev-parse", "--verify", "HEAD", timeout=timeout).strip()
-    if not head_sha or not HEX_SHA_RE.match(head_sha):
-        return None
-
-    current_branch = _run_git(
-        git_dir, "symbolic-ref", "--quiet", "--short", "HEAD", timeout=timeout
-    ).strip()
-
-    def resolve_ref(ref: str) -> str | None:
-        """Resolve a ref to a SHA."""
-        sha = _run_git(git_dir, "rev-parse", "--verify", ref, timeout=timeout).strip()
-        if sha and HEX_SHA_RE.match(sha):
-            return sha
-        return None
-
-    # Rule 1: origin/HEAD
-    origin_head = _run_git(
-        git_dir, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", timeout=timeout
-    ).strip()
-    if origin_head:
-        origin_head_sha = resolve_ref(origin_head)
-        # Check if origin/HEAD contains base_sha (or no base_sha given)
-        if origin_head_sha and (base_sha is None or is_ancestor(worktree, base_sha, origin_head_sha, repo_dir=repo_dir, timeout=timeout)):
-            return origin_head  # Return full ref like "refs/remotes/origin/main"
-
-    # Rule 2: Current branch's upstream
-    if current_branch:
-        upstream = _run_git(
-            git_dir, "rev-parse", "--abbrev-ref", f"{current_branch}@{{upstream}}", timeout=timeout
+    upstream = _upstream_ref(git_dir, head_sha, timeout=timeout)
+    upstream_sha = ""
+    if upstream:
+        upstream_sha = _run_git(
+            git_dir, "rev-parse", "--verify", "--quiet", f"{upstream}^{{commit}}", timeout=timeout
         ).strip()
-        if upstream and upstream != current_branch and not upstream.startswith("HEAD") and upstream.startswith("origin/"):
-            # Verify it's a remote branch
-            upstream_sha = resolve_ref(f"refs/remotes/{upstream}")
-            if upstream_sha and (base_sha is None or is_ancestor(worktree, base_sha, upstream_sha, repo_dir=repo_dir, timeout=timeout)):
-                return f"refs/remotes/{upstream}"
+        if not HEX_SHA_RE.match(upstream_sha):
+            upstream_sha = ""
 
-    # Rule 3: Find remote branches containing base_sha but not HEAD
-    if base_sha:
-        # Get all remote branches
-        remote_branches = _run_git(
-            git_dir, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/", timeout=timeout
-        ).strip().splitlines()
-        candidates = []
-        for ref in remote_branches:
-            ref = ref.strip()
-            if not ref:
-                continue
-            ref_sha = resolve_ref(ref)
-            if not ref_sha:
-                continue
-            # Skip if this ref contains HEAD (i.e., is ancestor of HEAD or equal)
-            if is_ancestor(worktree, head_sha, ref_sha, repo_dir=repo_dir, timeout=timeout):
-                continue
-            # Check if it contains base_sha
-            if is_ancestor(worktree, base_sha, ref_sha, repo_dir=repo_dir, timeout=timeout):
-                # Find merge-base with HEAD
-                merge_base = get_merge_base(worktree, head_sha, ref_sha, repo_dir=repo_dir, timeout=timeout)
-                if merge_base:
-                    # Distance from merge-base to HEAD (fewer commits = closer)
-                    # We use rev-list count as a proxy
-                    dist_output = _run_git(
-                        git_dir, "rev-list", "--count", f"{merge_base}..{head_sha}", timeout=timeout
-                    ).strip()
-                    try:
-                        dist = int(dist_output)
-                    except ValueError:
-                        dist = 10**9
-                    candidates.append((dist, ref))
-        if candidates:
-            candidates.sort(key=lambda x: x[0])
-            return candidates[0][1]
+    key = (head_sha, upstream_sha)
+    cached = _BASE_CACHE.get(key)
+    if cached is not None and (
+        cached[1] == "upstream" or (not upstream_sha and cached[0] == job_base_sha)
+    ):
+        # The cached upstream result is independent of job_base_sha. A cached
+        # job_start fallback is only safe when no upstream was found.
+        return cached
 
-    # Rule 4 & 5: Caller handles base_sha fallback
-    return None
+    if upstream_sha:
+        merged = get_merge_base(
+            worktree, head_sha, upstream_sha, repo_dir=repo_dir, timeout=timeout
+        )
+        if merged:
+            result: tuple[str | None, str] = (merged, "upstream")
+            _BASE_CACHE[key] = result
+            return result
+
+    result = (job_base_sha, "job_start")
+    if not upstream_sha:
+        _BASE_CACHE[key] = result
+    return result
+
+
+_COUNTS_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def diff_counts(
+    worktree: str,
+    base_sha: str,
+    head_sha: str,
+    *,
+    repo_dir: str | None = None,
+    timeout: float = 30.0,
+) -> dict[str, int]:
+    """Count changed files/additions/deletions for a resolved diff range.
+
+    Cached by (base_sha, head_sha) so list and diff agree and stay fast.
+    """
+    validate_hex_sha(base_sha, "base_sha")
+    validate_hex_sha(head_sha, "head_sha")
+    key = (base_sha, head_sha)
+    cached = _COUNTS_CACHE.get(key)
+    if cached is not None:
+        return dict(cached)
+    diff = get_diff(worktree, base_sha, head_sha, repo_dir=repo_dir, timeout=timeout)
+    additions = deletions = binary_files = 0
+    for file_diff in diff.files:
+        if file_diff.binary or file_diff.status == "binary":
+            binary_files += 1
+            continue
+        for hunk in file_diff.hunks:
+            for line in hunk.lines:
+                if line.startswith("+"):
+                    additions += 1
+                elif line.startswith("-"):
+                    deletions += 1
+    result = {
+        "files_changed": len(diff.files),
+        "additions": additions,
+        "deletions": deletions,
+        "binary_files": binary_files,
+    }
+    _COUNTS_CACHE[key] = dict(result)
+    return result
+
+
+def clear_base_cache() -> None:
+    """Forget resolved bases (used by tests and when a branch moves)."""
+    _BASE_CACHE.clear()
+    _COUNTS_CACHE.clear()
 
 
 def get_default_branch(
@@ -705,7 +738,7 @@ def get_default_branch(
     """Legacy wrapper for backward compatibility.
 
     Returns the short name of the integration branch (e.g., "main") for display.
-    The actual diff logic should use _get_integration_branch which returns the
+    The actual diff logic should use review_base which returns the
     full remote-tracking ref (refs/remotes/origin/...).
     """
     git_dir = _git_dir_for(worktree, repo_dir)
