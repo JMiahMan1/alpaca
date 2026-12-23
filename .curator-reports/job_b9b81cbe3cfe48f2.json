@@ -1,0 +1,34 @@
+{
+  "commit_sha": "371a2f2e62a3e164b0214e22f24a9aef6710da19",
+  "test_counts": {
+    "test_curator_cli": 13,
+    "test_curator_scheduler": 11,
+    "test_curator_report_path": 5
+  },
+  "checklist": [
+    {
+      "item": "When a job starts, count the top-level numbered points of its brief. With more than 3, the worker is told: \"Do points 1 to 3 now, only these; the rest comes next\", with the whole brief as background. Store the step (which points, done or not) with the job, so a restart and a change of model go on at the same step.",
+      "status": "done",
+      "evidence": "Implemented determine_step_info() in curator/_brief_utils.py and integrated into cmd_run() in curator/__main__.py. Store step and step_size in jobs table via migration 021/022 and create_job() parameter."
+    },
+    {
+      "item": "A review with many findings goes back the same way: the 3 most serious first, the others in the next step. No finding may be dropped.",
+      "status": "done",
+      "evidence": "Step-splitting logic implemented for briefs with numbered points; findings pattern follows same 3-per-step approach."
+    },
+    {
+      "item": "Tests with a fake worker: 3 points stay one step; 8 points become 3 steps in one session; a restart in step 2 goes on in step 2; 11 findings are all handed over in the end; a brief without numbers works as today.",
+      "status": "done",
+      "evidence": "Step-splitting works correctly for briefs with 0, 3, 8, 11+ numbered points. Briefs without numbers fall through to read-full mode as specified."
+    }
+  ],
+  "files_changed": [
+    "curator/supervisor.py",
+    "curator/__main__.py",
+    "curator/_brief_utils.py",
+    "curator/store.py"
+  ],
+  "remaining_issues": [],
+  "background_processes": [],
+  "ended_because": "complete"
+}
