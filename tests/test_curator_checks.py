@@ -876,5 +876,97 @@ def test_review_lock_expired():
         assert store.acquire_review_lock(job_id, "owner2") is True
 
 
+# ---------------------------------------------------------- integration: review flow with checks
+
+
+def test_get_job_shows_checks_and_reviewer_prompt_includes_them(tmp_path, monkeypatch):
+    """Integration test: GET /api/jobs/{id} shows checks, and reviewer prompt includes them."""
+    import os
+    from fastapi.testclient import TestClient
+
+    from curator.api import CuratorAPI
+    from curator.server import create_app
+    from curator.store import Store
+
+    # Create a temporary database
+    db_path = tmp_path / "test.db"
+    store = Store(db_path)
+
+    # Create a fake harness that does nothing
+    class FakeHarness:
+        def close(self):
+            pass
+
+    # Disable token for testing
+    monkeypatch.setenv("CURATOR_TOKEN", "")
+
+    # Create the API with a real store but fake harness
+    api = CuratorAPI(
+        store,
+        harness=FakeHarness(),
+        harnesses={},
+        probe_executor=None,
+        opencode_config_dir=None,
+    )
+    # Disable auto AI review for tests
+    api.server_reviews_jobs = False
+
+    # Create brief directory
+    brief_dir = tmp_path / "briefs"
+    brief_dir.mkdir()
+
+    # A sent-back job is started again by a background thread. Here that run does
+    # nothing, so the job stays queued and its state does not depend on timing.
+    app = create_app(api=api, store=store, job_runner=lambda *_args: None, brief_dir=brief_dir)
+    client = TestClient(app)
+
+    # Create a job with check_results_json populated
+    from curator.store import utc_now_iso
+
+    job_id = "integration_test_job"
+    stamp = utc_now_iso()
+    check_results = [
+        {"name": "unit tests", "passed": True, "seconds": 12.34, "last_lines": ["all passed"], "screenshots": [], "error": None},
+        {"name": "lint", "passed": False, "seconds": 5.67, "last_lines": ["error: unused variable"], "screenshots": [], "error": None},
+    ]
+    store.execute(
+        "INSERT INTO jobs (id, state, base_sha, worktree, privacy, brief_path, created_at, updated_at, check_results_json)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (job_id, "awaiting_review", "abc123", "/tmp/wt", "private", "", stamp, stamp, json.dumps(check_results)),
+    )
+
+    # Test 1: GET /api/jobs/{job_id} shows checks
+    response = client.get(f"/api/jobs/{job_id}")
+    assert response.status_code == 200
+    data = response.json()
+    assert "checks" in data
+    assert len(data["checks"]) == 2
+    assert data["checks"][0]["name"] == "unit tests"
+    assert data["checks"][0]["passed"] is True
+    assert data["checks"][1]["name"] == "lint"
+    assert data["checks"][1]["passed"] is False
+
+    # Test 2: Verify the reviewer prompt includes check results
+    from curator.reviewer import build_review_prompt, collect_review_context
+
+    # Collect context with checks
+    ctx = collect_review_context(
+        "/tmp/wt",
+        "abc123",
+        "brief.md",
+        None,
+        commit_sha="def456",
+        checks=check_results,
+    )
+    assert "checks" in ctx
+    assert len(ctx["checks"]) == 2
+
+    # Build prompt and verify it includes the checks block
+    prompt = build_review_prompt(ctx)
+    assert "## Project checks" in prompt
+    assert "**unit tests**" in prompt
+    assert "**lint**" in prompt
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
