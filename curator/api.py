@@ -251,6 +251,14 @@ def _service_tz() -> ZoneInfo:
         return UTC
 
 
+def _parse_date_in_service_tz(date_str: str) -> date:
+    """Parse a YYYY-MM-DD date string as a date in the service timezone."""
+    svc_tz = _service_tz()
+    # Parse as midnight in service timezone
+    dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=svc_tz)
+    return dt.date()
+
+
 def _brief_heading_and_fallback(brief_path: str) -> tuple[str | None, str | None]:
     """Return (heading_title, fallback_title) from a brief file.
 
@@ -1446,35 +1454,10 @@ class CuratorAPI:
         if group not in valid_groups:
             raise ValueError(f"group must be one of: {', '.join(sorted(g for g in valid_groups if g))}")
 
-        # Build WHERE clause for filters
-        where_parts = []
-        params: list[Any] = []
-
-        if from_date:
-            where_parts.append("date(a.started_at) >= ?")
-            params.append(from_date)
-        if to_date:
-            where_parts.append("date(a.started_at) <= ?")
-            params.append(to_date)
-
-        # Join routes for model/provider/project filters
-        if model or provider or project:
-            where_parts.append("EXISTS (SELECT 1 FROM routes r WHERE r.id = a.route_id" + (
-                " AND r.native_id = ?" if model else "") + (
-                " AND r.provider_id = ?" if provider else "") + ")")
-            if model:
-                params.append(model)
-            if provider:
-                params.append(provider)
-            # project filter requires joining jobs table for worktree
-            if project:
-                where_parts.append("EXISTS (SELECT 1 FROM jobs j WHERE j.id = a.job_id AND j.worktree LIKE ?)")
-                params.append(f"%/{project}")
-
-        where_sql = " WHERE " + " AND ".join(where_parts) if where_parts else ""
-
-        # Get all attempts with route and job info needed for grouping
-        base_sql = f"""
+        # Fetch all attempts with route and job info needed for grouping and filtering.
+        # We fetch ALL attempts (no filters in SQL) so that incremental token/cost
+        # computation is done over complete sessions. Filters are applied afterwards.
+        base_sql = """
             SELECT
                 a.id,
                 a.job_id,
@@ -1495,10 +1478,74 @@ class CuratorAPI:
             FROM attempts a
             LEFT JOIN routes r ON r.id = a.route_id
             LEFT JOIN jobs j ON j.id = a.job_id
-            {where_sql}
             ORDER BY a.started_at
         """
-        attempts = self.store.fetchall(base_sql, params)
+        all_attempts = self.store.fetchall(base_sql)
+
+        if not all_attempts:
+            return {
+                "overall": self._empty_overall(),
+                "rows": [],
+                "series": [],
+                "coverage": self._empty_coverage(),
+            }
+
+        # Calculate incremental costs for ALL attempts (complete sessions)
+        pricing_routes = self._route_rows_for_pricing()
+        incremental_costs = calculate_incremental_costs(all_attempts, pricing_routes)
+
+        # Build a map from attempt id to incremental cost result
+        cost_by_attempt_id = {str(c["attempt_id"]): c for c in incremental_costs}
+
+        # Now apply filters to the computed attempts
+        svc_tz = _service_tz()
+        filtered_attempts = []
+        for attempt in all_attempts:
+            aid = str(attempt["id"])
+            cost = cost_by_attempt_id.get(aid)
+            if not cost:
+                continue
+
+            # Date filter (using service timezone)
+            if from_date or to_date:
+                started = attempt.get("started_at") or ""
+                try:
+                    dt = datetime.fromisoformat(started.replace("Z", "+00:00")).astimezone(svc_tz)
+                    attempt_date = dt.date()
+                except Exception:
+                    continue
+                if from_date:
+                    from_dt = _parse_date_in_service_tz(from_date)
+                    if attempt_date < from_dt:
+                        continue
+                if to_date:
+                    to_dt = _parse_date_in_service_tz(to_date)
+                    if attempt_date > to_dt:
+                        continue
+
+            # Model filter
+            if model:
+                attempt_model = cost.get("model") or attempt.get("native_id")
+                if attempt_model != model:
+                    continue
+
+            # Provider filter
+            if provider:
+                attempt_provider = cost.get("provider") or attempt.get("provider_id")
+                if attempt_provider != provider:
+                    continue
+
+            # Project filter
+            if project:
+                worktree = attempt.get("worktree") or ""
+                parts = [p for p in worktree.split("/") if p]
+                attempt_project = parts[-1] if parts else "unknown"
+                if attempt_project != project:
+                    continue
+
+            filtered_attempts.append(attempt)
+
+        attempts = filtered_attempts
 
         if not attempts:
             return {
@@ -1508,15 +1555,7 @@ class CuratorAPI:
                 "coverage": self._empty_coverage(),
             }
 
-        # Calculate incremental costs for all attempts
-        pricing_routes = self._route_rows_for_pricing()
-        incremental_costs = calculate_incremental_costs(attempts, pricing_routes)
-
-        # Build a map from attempt id to incremental cost result
-        cost_by_attempt_id = {str(c["attempt_id"]): c for c in incremental_costs}
-
         # Determine grouping key for each attempt
-        from datetime import datetime
 
         svc_tz = _service_tz()
 
@@ -1570,7 +1609,7 @@ class CuratorAPI:
             key = group_key(attempt, cost)
 
             agg = aggregates[key]
-            agg["paid_microusd"] += int(attempt.get("cost_microusd") or 0)
+            agg["paid_microusd"] += cost.get("actual_cost_microusd") or 0
             if cost.get("would_have_cost_microusd") is not None:
                 agg["would_have_cost_microusd"] += int(cost["would_have_cost_microusd"])
             tokens = cost.get("tokens")
