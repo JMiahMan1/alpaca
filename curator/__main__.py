@@ -106,6 +106,15 @@ def build_parser() -> argparse.ArgumentParser:
     sweep = sub.add_parser("sweep", help="session cleanup sweep")
     sweep.add_argument("--dry-run", action="store_true")
 
+    maintenance = sub.add_parser("maintenance", help="maintenance mode: drain, status, cancel")
+    maintenance_sub = maintenance.add_subparsers(dest="maintenance_command", required=True)
+    maintenance_drain = maintenance_sub.add_parser("drain", help="enter maintenance drain mode")
+    maintenance_drain.add_argument("--minutes", type=int, default=10, help="minutes to wait for running jobs (1-1440)")
+    maintenance_drain.add_argument("--reason", default="maintenance drain", help="reason for drain")
+    maintenance_drain.add_argument("--after-restart", choices=["resume", "stay"], default="resume", help="behavior after restart: resume (clear drain) or stay (keep draining)")
+    maintenance_sub.add_parser("status", help="show maintenance status")
+    maintenance_sub.add_parser("cancel", help="cancel maintenance drain mode")
+
     serve = sub.add_parser("serve", help="run the curator HTTP service (default 127.0.0.1:11436)")
     serve.add_argument("--host", default=None, help="bind address (default $CURATOR_HOST or 127.0.0.1)")
     serve.add_argument("--port", type=int, default=None, help="port (default $CURATOR_PORT or 11436)")
@@ -401,6 +410,32 @@ def cmd_sweep(args: argparse.Namespace, store: Store) -> int:
     return 0
 
 
+def cmd_maintenance(args: argparse.Namespace, store: Store) -> int:
+    from .maintenance import cancel_drain, drain_status, start_drain
+
+    if args.maintenance_command == "drain":
+        result = start_drain(
+            store,
+            minutes=max(1, min(1440, args.minutes)),
+            reason=args.reason,
+            after_restart=args.after_restart,
+        )
+        _print_json(result)
+        return 0
+
+    if args.maintenance_command == "status":
+        result = drain_status(store)
+        _print_json(result)
+        return 0
+
+    if args.maintenance_command == "cancel":
+        result = cancel_drain(store)
+        _print_json(result)
+        return 0
+
+    return 1
+
+
 def cmd_serve(args: argparse.Namespace, store: Store) -> int:
     from .server import serve
 
@@ -481,6 +516,7 @@ COMMANDS = {
     "jobs": cmd_jobs,
     "events": cmd_events,
     "sweep": cmd_sweep,
+    "maintenance": cmd_maintenance,
     "serve": cmd_serve,
     "reminders": cmd_reminders,
     "look": cmd_look,

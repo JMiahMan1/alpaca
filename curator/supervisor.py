@@ -15,8 +15,10 @@ import json
 import logging
 import os
 import re
+import signal
 import sqlite3
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -1122,6 +1124,10 @@ class JobCancelled(Exception):
     """A cancel landed: the run stops and the job ends cancelled."""
 
 
+class MaintenanceStop(Exception):
+    """A maintenance drain stopped this attempt: not a cancel, not a failure."""
+
+
 class WriterSurvived(Exception):
     """A writer is still active in the worktree after an interrupt.
 
@@ -1167,6 +1173,8 @@ class Supervisor:
         # the worktree lease each run holds (watch-loop heartbeat) and the
         # per-run launcher each queued job installs before it starts.
         self._worktree_leases: dict[str, Any] = {}
+        #: Jobs a maintenance drain is stopping: every loop of the job looks here.
+        self.maintenance_stopping: set[str] = set()
         self._job_launchers: dict[str, Launcher] = {}
         # A default router shares these leases and the quiesce callback, or a
         # lease acquired through the supervisor is never released and quiesce
@@ -1587,6 +1595,113 @@ class Supervisor:
 
         return {"job_id": job_id, "state": state, "action": "needs_human", "reason": reason}
 
+    def stop_for_maintenance(self, job_id: str, deadline: float) -> dict[str, Any]:
+        """Stop a running job for a maintenance drain.
+
+        a. Mark the job "stop for maintenance" (its own mark beside the cancel,
+           checked in the same places).
+        b. End the worker process the way a cancel does and wait until the
+           process group is gone.
+        c. Only then: WIP commit if the tree is dirty, store commit and session
+           id, state 'queued', event MAINTENANCE_INTERRUPTED.
+
+        Never 'cancelled', never counted as a try or a failure of the model.
+        """
+        job = self.job(job_id)
+        if job is None:
+            raise KeyError(job_id)
+
+        state = str(job["state"])
+        worktree = str(job.get("worktree") or "")
+        branch = str(job.get("branch") or "")
+        now_iso = utc_now_iso()
+
+        # Already stopped / not running: ensure it is queued and marked.
+        if state not in ("running", "cancelling", "paused_checking", "starting", "stopping_maintenance"):
+            # If it's already queued but was maintenance-interrupted before,
+            # leave it alone.
+            return {"job_id": job_id, "state": state, "wip_commit_sha": None, "interrupted": False}
+
+        # (a) Mark the running attempt with its own maintenance flag.
+        attempt = self.store.fetchone(
+            "SELECT id, process_group, session_id FROM attempts WHERE job_id=? AND ended_at IS NULL ORDER BY attempt_number DESC LIMIT 1",
+            (job_id,),
+        )
+        session_id = str(attempt["session_id"]) if attempt and attempt.get("session_id") else None
+        pgid = str(attempt["process_group"]) if attempt and attempt.get("process_group") else None
+        self.maintenance_stopping.add(job_id)
+
+        # (b) End the worker and its session, and wait until it is really gone.
+        # Saving while it still writes would save half a file.
+        interrupter = threading.Thread(target=self._interrupt_quietly, args=(session_id, worktree), daemon=True)
+        interrupter.start()
+        self._signal_process_group(pgid, signal.SIGTERM)
+        while pgid and process_group_alive(pgid) and self.clock() < deadline - 2.0:
+            self.sleep(0.2)
+        if pgid and process_group_alive(pgid):
+            self._signal_process_group(pgid, signal.SIGKILL)
+            self.sleep(0.5)
+        interrupter.join(timeout=max(0.0, deadline - 1.0 - self.clock()))
+
+        # (c) Only then: WIP commit if dirty, store commit/session, queue, event.
+        wip_commit_sha = None
+        if worktree and Path(worktree).is_dir():
+            try:
+                git = self.git(worktree)
+                if git.status_porcelain():
+                    wip_commit_sha = git.commit(
+                        "WIP: maintenance interrupt",
+                        "Curator <curator@localhost>",
+                    )
+            except Exception:
+                wip_commit_sha = None
+
+        # Store commit and session id (maintenance record is the durable marker).
+        self.store.maintenance_job_add(
+            job_id=job_id,
+            worktree=worktree,
+            branch=branch,
+            state_at_drain=state,
+            wip_commit_sha=wip_commit_sha,
+            session_id=session_id,
+            now=now_iso,
+        )
+
+        # Close the attempt row without counting as failure: leave result as
+        # maintenance_stop (not an error/try failure) and end it.
+        self.store.execute(
+            "UPDATE attempts SET ended_at=?, exit_code=-1, error_class='maintenance_stop', result_class='maintenance_stop'"
+            " WHERE job_id=? AND ended_at IS NULL",
+            (now_iso, job_id),
+        )
+
+        # State queued (never cancelled) + mark event.
+        self._set_state(job_id, "queued")
+        self.emit(
+            job_id,
+            "MAINTENANCE_INTERRUPTED",
+            {
+                "job_id": job_id,
+                "reason": "maintenance drain",
+                "wip_commit_sha": wip_commit_sha,
+                "session_id": session_id,
+            },
+            dedupe=f"maintenance_interrupted:{job_id}:{wip_commit_sha or ''}:{session_id or ''}",
+        )
+
+        # Release leases so gates do not hold stale ownership.
+        if self.leases is not None:
+            with contextlib.suppress(Exception):
+                self.store.execute("DELETE FROM leases WHERE owner_id=?", (job_id,))
+
+        return {
+            "job_id": job_id,
+            "state": "queued",
+            "wip_commit_sha": wip_commit_sha,
+            "session_id": session_id,
+            "interrupted": True,
+        }
+
     def _cancel_observer_alive(self, job: dict[str, Any]) -> bool:
         """True when something could still see the cancel and act on it.
 
@@ -1663,6 +1778,25 @@ class Supervisor:
         row = self.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
         return bool(row) and row["state"] in ("cancelling", "cancelled", "needs_human")
 
+    def _raise_if_stopped(self, job_id: str) -> None:
+        """End this run when a drain or a cancel asked for it."""
+        if job_id in self.maintenance_stopping:
+            raise MaintenanceStop(job_id)
+        if self._cancel_requested(job_id):
+            raise JobCancelled(job_id)
+
+    def _interrupt_quietly(self, session_id: str | None, worktree: str) -> None:
+        if session_id:
+            with contextlib.suppress(Exception):
+                self.harness.interrupt_session(session_id, cwd=worktree)
+
+    @staticmethod
+    def _signal_process_group(pgid_text: str | None, signum: int) -> None:
+        with contextlib.suppress(TypeError, ValueError, OSError):
+            pgid = int(pgid_text or 0)
+            if pgid > 0:
+                os.killpg(pgid, signum)
+
     def _wait_no_writer(self, worktree: str, *, exclude: Iterable[str] = (), settle: bool = False) -> bool:
         """Confirm no other writer is active.
 
@@ -1685,6 +1819,7 @@ class Supervisor:
 
     def run(self, job_id: str, selection: Any) -> dict[str, Any]:
         """Supervise the job to a terminal state, projecting events as it goes."""
+        self.maintenance_stopping.discard(job_id)
         try:
             return self._run(job_id, selection)
         except JobCancelled:
@@ -1699,6 +1834,12 @@ class Supervisor:
                 self._set_state(job_id, "cancelled")
                 self.emit(job_id, "CANCELLED", {"job_id": job_id, "was": "running"})
             return {"status": "cancelled"}
+        except MaintenanceStop:
+            # Drain stop is not a failure or cancel. stop_for_maintenance owns
+            # the final state/commit/event; keep whatever it set (queued).
+            row = self.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+            state = str(row["state"]) if row else "queued"
+            return {"status": state, "maintenance_stop": True}
         except WriterSurvived:
             self._set_state(job_id, "failed")
             reason = "a writer is still active in the worktree after an interrupt"
@@ -1728,8 +1869,7 @@ class Supervisor:
             "UPDATE jobs SET state='running', updated_at=? WHERE id=? AND state NOT IN ('cancelled', 'cancelling')",
             (utc_now_iso(), job_id),
         )
-        if self._cancel_requested(job_id):
-            raise JobCancelled(job_id)
+        self._raise_if_stopped(job_id)
         self.emit(job_id, "JOB_STARTED", {"worktree": worktree, "base_sha": base_sha, "kind": job.get("kind")})
 
         # A restart cut this job off mid-attempt: continue its newest session,
@@ -1772,8 +1912,7 @@ class Supervisor:
             writer_wait_deadline = writer_wait_start + self.config.writer_max_wait_s
             poll_interval_s = 2.0  # Check every 2 seconds so cancel is seen quickly
             while self.clock() < writer_wait_deadline:
-                if self._cancel_requested(job_id):
-                    raise JobCancelled(job_id)
+                self._raise_if_stopped(job_id)
                 self.sleep(poll_interval_s)
                 if self._wait_no_writer(worktree, exclude=stopped, settle=False):
                     self.emit(
@@ -1935,8 +2074,7 @@ class Supervisor:
                     poll_interval_s = 2.0
                     acquired = False
                     while self.clock() < wait_deadline:
-                        if self._cancel_requested(job_id):
-                            raise JobCancelled(job_id)
+                        self._raise_if_stopped(job_id)
                         self.sleep(poll_interval_s)
                         # Try to acquire the strong route again
                         if self.router.acquire(strong_route, self.leases, job_id):
@@ -1988,8 +2126,7 @@ class Supervisor:
             attempted_routes += 1
             try:
                 while True:
-                    if self._cancel_requested(job_id):
-                        raise JobCancelled(job_id)
+                    self._raise_if_stopped(job_id)
                     attempts_before = entry.attempt_numbers
                     outcome = self._supervise_attempt(
                         job, entry, continue_session=carry_session, fixup_reasons=carry_fixup,
@@ -2674,6 +2811,15 @@ class Supervisor:
         has_novel_edit = False
         while True:
             handle = state.handle
+            if job_id in self.maintenance_stopping:
+                if state.session_id:
+                    with contextlib.suppress(Exception):
+                        self.harness.interrupt_session(state.session_id, cwd=worktree)
+                if handle is not None:
+                    handle.terminate()
+                # Do not mark cancelled and do not count as failure/try outcome.
+                self._close_attempt(job, state, -1, "maintenance_stop")
+                raise MaintenanceStop(job_id)
             if self._cancel_requested(job_id):
                 if state.session_id:
                     self.harness.interrupt_session(state.session_id, cwd=worktree)

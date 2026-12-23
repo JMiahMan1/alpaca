@@ -1446,3 +1446,29 @@ recorded session ids. OpenCode session behavior is unchanged.
   and waiting jobs may use the account immediately. A provider's stated reset is respected; OpenRouter's
   `free-models-per-day` limit resets at UTC midnight. Probes run on their own thread and never block the API,
   take a job slot, or use the local GPU.
+
+## 21. Maintenance: stop cleanly, go on afterwards
+
+Use this before you turn the machine off or update Curator.
+
+- `POST /api/maintenance/drain` (or `python -m curator maintenance drain`) with
+  `minutes` (1 to 1440, default 10), `reason` and `after_restart`. From that
+  moment no new job, AI review or probe starts. New submissions are accepted and
+  wait. Running jobs may finish until the time is up; then each one is stopped,
+  its work is saved in a commit on its branch, and it goes back to the queue.
+- `GET /api/maintenance` (or `maintenance status`) says how far it is.
+- `POST /api/maintenance/cancel` (or `maintenance cancel`) ends it. Jobs it had
+  already stopped are queued again.
+- `after_restart: resume` clears maintenance at the next start. `stay` keeps it
+  on through restarts until somebody cancels it.
+
+A plain stop of the service does the same in short: every running job is stopped,
+its work is committed, and it goes on at the next start.
+`CURATOR_DRAIN_TIMEOUT_S` (default 30) limits how long that may take, and must stay
+below the container's `stop_grace_period`.
+
+At a start, jobs that maintenance stopped go first, in the order they were
+created, before every job that was still waiting. After a power cut or a kill,
+interrupted jobs are queued again too. A job that finished before it could be
+stopped stays finished, and one job that cannot be read is marked failed without
+keeping the service from starting.

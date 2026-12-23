@@ -642,6 +642,28 @@ def _migration_017(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_018(conn: sqlite3.Connection) -> None:
+    # Maintenance mode: whether a drain is on, and the jobs it stopped.
+    conn.executescript(
+        """
+        CREATE TABLE maintenance_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE maintenance_jobs (
+            job_id TEXT PRIMARY KEY,
+            worktree TEXT NOT NULL,
+            branch TEXT NOT NULL,
+            wip_commit_sha TEXT,
+            session_id TEXT,
+            state_at_drain TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -660,6 +682,7 @@ _MIGRATIONS: Sequence = (
     _migration_015,
     _migration_016,
     _migration_017,
+    _migration_018,
 )
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API
@@ -1871,6 +1894,56 @@ class Store:
             " AND response_json IS NULL",
             (scope, job_id, idempotency_key),
         )
+
+    # ----------------------------------------------------------- maintenance
+    def maintenance_get(self, key: str) -> str | None:
+        """Get a maintenance state value by key."""
+        row = self.fetchone("SELECT value FROM maintenance_state WHERE key=?", (key,))
+        return str(row["value"]) if row else None
+
+    def maintenance_set(self, key: str, value: str, now: str | None = None) -> None:
+        """Set a maintenance state value."""
+        stamp = now or utc_now_iso()
+        self.execute(
+            "INSERT INTO maintenance_state (key, value, updated_at) VALUES (?,?,?)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            (key, value, stamp),
+        )
+
+    def maintenance_clear(self, key: str) -> None:
+        """Clear a maintenance state value."""
+        self.execute("DELETE FROM maintenance_state WHERE key=?", (key,))
+
+    def maintenance_job_add(
+        self,
+        job_id: str,
+        worktree: str,
+        branch: str,
+        state_at_drain: str,
+        wip_commit_sha: str | None = None,
+        session_id: str | None = None,
+        now: str | None = None,
+    ) -> None:
+        """Record a job that was interrupted during drain."""
+        stamp = now or utc_now_iso()
+        self.execute(
+            "INSERT INTO maintenance_jobs (job_id, worktree, branch, wip_commit_sha, session_id, state_at_drain, created_at)"
+            " VALUES (?,?,?,?,?,?,?)"
+            " ON CONFLICT(job_id) DO UPDATE SET"
+            " worktree=excluded.worktree, branch=excluded.branch,"
+            " wip_commit_sha=excluded.wip_commit_sha, session_id=excluded.session_id,"
+            " state_at_drain=excluded.state_at_drain",
+            (job_id, worktree, branch, wip_commit_sha, session_id, state_at_drain, stamp),
+        )
+
+    def maintenance_job_get(self, job_id: str) -> dict[str, Any] | None:
+        """Get a maintenance job record."""
+        row = self.fetchone("SELECT * FROM maintenance_jobs WHERE job_id=?", (job_id,))
+        return dict(row) if row else None
+
+    def maintenance_job_clear(self, job_id: str) -> None:
+        """Clear a maintenance job record."""
+        self.execute("DELETE FROM maintenance_jobs WHERE job_id=?", (job_id,))
 
 
 def env_flag(name: str, default: bool = False) -> bool:
