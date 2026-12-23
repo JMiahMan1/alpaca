@@ -3499,6 +3499,7 @@ class CuratorAPI:
             settles = sorted(
                 (settles_by_job[jid][-1][0], settles_by_job[jid][-1][1], jid)
                 for jid in job_ids
+                if jid in settles_by_job
             )
             last_epoch, last_decision, _last_job_id = settles[-1]
             finished_at = datetime.fromtimestamp(last_epoch, UTC)
