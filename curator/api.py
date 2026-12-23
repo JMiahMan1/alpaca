@@ -259,6 +259,59 @@ def _parse_date_in_service_tz(date_str: str) -> date:
     return dt.date()
 
 
+# Cache for worktree -> project name resolution
+_project_cache: dict[str, str] = {}
+
+
+def _project_from_worktree(worktree: str) -> str:
+    """Get the repository/project name from a worktree path.
+
+    Uses git's common directory to find the shared repository root.
+    Falls back to the last path component if git is not available
+    (matching the previous heuristic for backward compatibility).
+    Returns 'unknown' if the project cannot be determined.
+    """
+    if not worktree:
+        return "unknown"
+
+    # Check cache first
+    if worktree in _project_cache:
+        return _project_cache[worktree]
+
+    project = "unknown"
+    try:
+        # Try to get the git common directory (shared by all worktrees of a repo)
+        result = subprocess.run(
+            ["git", "-C", worktree, "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            common_dir = result.stdout.strip()
+            if common_dir:
+                # The common dir is typically <repo_root>/.git
+                # Get the repo name from the parent of .git
+                common_path = Path(common_dir)
+                if common_path.name == ".git":
+                    project = common_path.parent.name
+                else:
+                    project = common_path.name
+    except Exception:
+        pass
+
+    # Fallback: use last path component (previous heuristic for backward compat)
+    if project == "unknown":
+        try:
+            parts = [p for p in worktree.split("/") if p]
+            project = parts[-1] if parts else "unknown"
+        except Exception:
+            pass
+
+    _project_cache[worktree] = project
+    return project
+
+
 def _brief_heading_and_fallback(brief_path: str) -> tuple[str | None, str | None]:
     """Return (heading_title, fallback_title) from a brief file.
 
@@ -1538,8 +1591,7 @@ class CuratorAPI:
             # Project filter
             if project:
                 worktree = attempt.get("worktree") or ""
-                parts = [p for p in worktree.split("/") if p]
-                attempt_project = parts[-1] if parts else "unknown"
+                attempt_project = _project_from_worktree(worktree)
                 if attempt_project != project:
                     continue
 
@@ -1580,9 +1632,7 @@ class CuratorAPI:
                 return cost.get("provider") or attempt.get("provider_id") or "unknown"
             elif group == "project":
                 worktree = attempt.get("worktree") or ""
-                # Extract repo name from worktree path
-                parts = [p for p in worktree.split("/") if p]
-                return parts[-1] if parts else "unknown"
+                return _project_from_worktree(worktree)
             elif group == "job":
                 return attempt.get("job_id") or "unknown"
             elif group == "kind":
