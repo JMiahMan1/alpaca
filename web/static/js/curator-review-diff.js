@@ -200,9 +200,11 @@
         comments.forEach(c => thread.appendChild(createCommentElement(c)));
 
         const form = createElement('form', 'curator-comment-form');
-        const label = createElement('label', 'curator-comment-form-label', 'Add a comment');
-        const path = lineKey.split(':').slice(0, -1).join(':');
-        const line = parseInt(lineKey.split(':').pop(), 10) || 0;
+        const parts = lineKey.split(':');
+        // 3-part key: path, side, lineNumber
+        const path = parts.slice(0, -2).join(':');
+        const side = parts[parts.length - 2];
+        const line = parseInt(parts[parts.length - 1], 10) || 0;
         label.setAttribute('for', `comment-${CSS.escape(lineKey)}`);
         const ta = createElement('textarea', 'curator-comment-input', '', {
             attributes: { id: `comment-${CSS.escape(lineKey)}`, placeholder: 'What should change here?', maxlength: '2000', rows: '3', 'aria-label': `Comment on ${path} line ${line}` },
@@ -289,7 +291,9 @@
     // One side of a line: its gutter (tap to comment) and its code.
     function buildSide(file, line, type, commentsByLocation, state, handlers) {
         const side = createElement('div', `curator-diff-side curator-side-${type}`);
-        const lineKey = `${file.path}:${(line && (line.new || line.old)) || 0}`;
+        const side = line.type === 'del' ? 'old' : 'new';
+        const lineNum = line.type === 'del' ? (line.old || 0) : (line.new || 0);
+        const lineKey = `${file.path}:${side}:${lineNum}`;
         const comments = commentsByLocation[lineKey] || [];
 
         const gutter = createElement('button', 'curator-diff-line-gutter', null, {

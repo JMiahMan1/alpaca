@@ -336,7 +336,7 @@
         const byLocation = {};
         state.comments.forEach(c => {
             if (c.path && c.line) {
-                const key = `${c.path}:${c.line}`;
+                const key = `${c.path}:${c.side}:${c.line}`;
                 (byLocation[key] = byLocation[key] || []).push(c);
             }
         });
