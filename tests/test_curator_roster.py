@@ -165,8 +165,8 @@ def test_ratings_with_family_prior(tmp_path):
 
     coding_rating = flint_card.get_rating("coding")
     assert coding_rating is not None
-    # Flint family prior is 80, should be near that with no measurements
-    assert coding_rating > 70
+    # Family priors are clamped to 30-70 range
+    assert 30 <= coding_rating <= 70
 
     # Check rating detail has source and evidence
     detail = flint_card.get_rating_detail("coding")

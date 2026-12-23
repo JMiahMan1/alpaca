@@ -235,6 +235,35 @@ def rank_reviewer_routes(
 
         # Drop models rated below the author for review (strictly below)
         ordered = [r for r in ordered if review_rating(r) >= author_review_rating]
+
+        # Exploration: 1 in 10 reviews goes to most promising unproven free model (small changes only)
+        is_small_fix = bool(job.get("small_fix"))
+        if is_small_fix and roster:
+            # Find unproven free models (no review rating or 0 samples)
+            unproven = []
+            for route in ordered:
+                native = _native_id(route)
+                if not bool(route.get("free")):
+                    continue
+                # Check if model has review history
+                has_review_history = False
+                for card in roster.get_all_cards().values():
+                    if card.native_id == native:
+                        review_detail = card.get_rating_detail("review")
+                        if review_detail and review_detail.get("samples", 0) > 0:
+                            has_review_history = True
+                        break
+                if not has_review_history:
+                    unproven.append(route)
+            if unproven:
+                # Pick the most promising (highest family prior / strength rank)
+                import random
+                if random.random() < 0.1:  # 1 in 10
+                    # Move the top unproven to front
+                    top_unproven = unproven[0]
+                    if top_unproven in ordered:
+                        ordered.remove(top_unproven)
+                        ordered.insert(0, top_unproven)
     else:
         # Fallback: old strong-first order. Log once per process.
         if not getattr(rank_reviewer_routes, "_fallback_logged", False):

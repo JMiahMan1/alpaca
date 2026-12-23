@@ -71,6 +71,13 @@ DEFAULT_PRIOR: dict[str, float] = {"coding": 50, "review": 50, "planning": 50, "
 # Prior weight for Bayesian shrinkage (equivalent to 5 samples)
 PRIOR_WEIGHT = 5
 
+# Family prior bounds (0-100 scale)
+FAMILY_PRIOR_MIN = 30
+FAMILY_PRIOR_MAX = 70
+
+# Exploration: fraction of reviews that go to most promising unproven free model
+EXPLORATION_FRACTION = 0.1  # 1 in 10
+
 # Error classes that reflect the model's own work (not provider issues)
 MODEL_ERROR_CLASSES = frozenset({
     "ok",
@@ -112,6 +119,26 @@ REVIEW_ACCEPTED_DECISIONS = frozenset({
     "committed_and_pushed",
     "accepted_with_fixes",  # person accepted with fixes - counts as approval
 })
+
+
+def wilson_lower_bound(successes: int, trials: int, confidence: float = 0.95) -> float:
+    """Lower bound of Wilson score interval for a binomial proportion.
+
+    Returns value in 0-100 scale. For 0 trials, returns 0 (no evidence).
+    """
+    if trials <= 0:
+        return 0.0
+    # z-score for 95% confidence
+    z = 1.96
+    phat = successes / trials
+    denominator = 1 + z * z / trials
+    centre = phat + z * z / (2 * trials)
+    adjustment = z * math.sqrt(phat * (1 - phat) / trials + z * z / (4 * trials * trials))
+    lower = (centre - adjustment) / denominator
+    return max(0.0, min(100.0, lower * 100))
+
+
+import math
 
 
 @dataclass
@@ -739,7 +766,9 @@ class ModelRoster:
                 if rank >= len(order):
                     family_prior_score = DEFAULT_PRIOR.get(skill, 50)
                 else:
-                    family_prior_score = max(30, 100 - rank * 100 // order_len)
+                    family_prior_score = 100 - rank * 100 // order_len
+                # Clamp family prior between 30 and 70
+                family_prior_score = max(FAMILY_PRIOR_MIN, min(FAMILY_PRIOR_MAX, family_prior_score))
 
                 # Compute sample-weighted mean of all evidence, then apply single shrinkage
                 if evidence:
@@ -804,7 +833,9 @@ class ModelRoster:
         if rank >= len(order):
             family_prior_score = DEFAULT_PRIOR.get("review", 50)
         else:
-            family_prior_score = max(30, 100 - rank * 100 // order_len)
+            family_prior_score = 100 - rank * 100 // order_len
+        # Clamp family prior between 30 and 70
+        family_prior_score = max(FAMILY_PRIOR_MIN, min(FAMILY_PRIOR_MAX, family_prior_score))
 
         if not review_rows:
             # No review data - use family prior and note it
@@ -843,17 +874,16 @@ class ModelRoster:
         if total_reviews == 0:
             return
 
-        # Score: proportion that held up, scaled to 0-100
-        # With shrinkage toward family prior
-        held_up_rate = held_up / total_reviews if total_reviews > 0 else 0.5
-        evidence_score = held_up_rate * 100
+        # Score: Wilson lower bound of held_up proportion, scaled to 0-100
+        # This gives a margin that shrinks with more samples
+        evidence_score = wilson_lower_bound(held_up, total_reviews)
         evidence_samples = total_reviews
 
         shrunk_score = (evidence_score * evidence_samples + family_prior_score * PRIOR_WEIGHT) / (evidence_samples + PRIOR_WEIGHT)
 
         confidence = min(1.0, evidence_samples / (evidence_samples + PRIOR_WEIGHT))
         source = "review_history"
-        evidence = f"Based on {total_reviews} reviews: {held_up} held up, {overturned} overturned. Pulled toward family prior {family_prior_score:.0f}."
+        evidence = f"Based on {total_reviews} reviews: {held_up} held up, {overturned} overturned. Wilson lower bound {evidence_score:.0f}, pulled toward family prior {family_prior_score:.0f}."
 
         card.ratings["review"] = {
             "score": round(shrunk_score, 1),
