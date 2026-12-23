@@ -1402,11 +1402,17 @@ def create_app(
                 except ValueError:
                     pass
 
-            # Run direct probe (record_direct updates route state)
+            # Run probe: direct if endpoint configured, else harness probe
             try:
                 route_row = curator.store.fetchone("SELECT * FROM routes WHERE id=?", (route_id,))
                 if route_row:
-                    outcome = curator.probes.probe_direct_text(route_row)
+                    provider = str(route_row.get("provider_id") or "")
+                    has_endpoint = curator.probes._get_provider_endpoint_and_key(provider) is not None
+                    if has_endpoint:
+                        outcome = curator.probes.probe_direct_text(route_row)
+                    else:
+                        # No endpoint configured (e.g., freepi, duckai) - use harness probe
+                        outcome = curator.probes.probe_text(route_row)
                     state = outcome.state
 
                     # If closed model just opened, wake up waiting jobs that may use this route

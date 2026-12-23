@@ -501,9 +501,14 @@ class ProbeRunner:
             ),
         )
         # Also update route_health with direct probe fields
+        # probe_failed does NOT increment consecutive_failures (it's our local failure, not provider state)
+        is_probe_failed = outcome.state == "probe_failed"
         self.store.execute(
             "UPDATE routes SET direct_probe_at=?, direct_probe_state=?, direct_probe_error=?,"
-            " direct_probe_reset_at=?, direct_probe_consecutive_failures=CASE WHEN ?='ok' THEN 0 ELSE direct_probe_consecutive_failures+1 END"
+            " direct_probe_reset_at=?, direct_probe_consecutive_failures=CASE "
+            "WHEN ?='ok' THEN 0 "
+            "WHEN ? THEN direct_probe_consecutive_failures "
+            "ELSE direct_probe_consecutive_failures+1 END"
             " WHERE id=?",
             (
                 epoch_to_iso(self.clock()),
@@ -511,6 +516,7 @@ class ProbeRunner:
                 outcome.sanitized_error[:400] if outcome.sanitized_error else None,
                 epoch_to_iso(outcome.reset_at) if outcome.reset_at else None,
                 outcome.state,
+                is_probe_failed,
                 route_id,
             ),
         )
@@ -575,11 +581,20 @@ class ProbeRunner:
 
     # ------------------------------------------------------------- state
     def state_for(self, route_id: str) -> RouteProbeState:
+        """Latest probe state per tier, ignoring 'probe_failed' rows.
+
+        'probe_failed' means a local failure (our timeout, connection reset,
+        no probe slot) - it does NOT demote a working model. Only real provider
+        responses (ok, quota_exhausted, etc.) affect the route's state.
+        """
         state = RouteProbeState(route_id=route_id)
         for row in self.store.fetchall(
             "SELECT tier, state, started_at, reset_at FROM probes WHERE route_id=? ORDER BY started_at DESC",
             (route_id,),
         ):
+            # Ignore probe_failed rows - they are local failures, not provider state
+            if row["state"] == "probe_failed":
+                continue
             when = _iso_epoch(row["started_at"])
             reset = _iso_epoch(row["reset_at"])
             if row["tier"] == "text" and state.text_at is None:

@@ -181,6 +181,176 @@ class TestProbeOutcomeExtra:
         assert isinstance(outcome.extra, dict)
 
 
+class TestStateForIgnoresProbeFailed:
+    """state_for must ignore probe_failed rows."""
+
+    def test_state_for_ignores_probe_failed(self, tmp_path):
+        from curator.api import CuratorAPI
+        from curator.probes import ProbeOutcome
+        from curator.catalog import Catalog
+
+        store = Store(tmp_path / "test.db")
+        try:
+            catalog = Catalog(store)
+            catalog.reconcile([route_from_native("google/gemini-free")])
+            route = store.fetchone("SELECT id FROM routes WHERE native_id=?", ("google/gemini-free",))
+            api = CuratorAPI(store)
+
+            # Record a successful probe
+            api.probes.record_direct(
+                route["id"], "text",
+                ProbeOutcome("ok", "", ""),
+                request_class="direct_text"
+            )
+            # Record a probe_failed (local failure)
+            api.probes.record_direct(
+                route["id"], "text",
+                ProbeOutcome("probe_failed", "timeout", "connection timeout"),
+                request_class="direct_text"
+            )
+
+            # state_for should return "ok" (ignoring probe_failed)
+            state = api.probes.state_for(route["id"])
+            assert state.text_state == "ok", f"Expected 'ok', got {state.text_state}"
+        finally:
+            store.close()
+
+    def test_consecutive_failures_not_incremented_for_probe_failed(self, tmp_path):
+        from curator.api import CuratorAPI
+        from curator.probes import ProbeOutcome
+        from curator.catalog import Catalog
+
+        store = Store(tmp_path / "test.db")
+        try:
+            catalog = Catalog(store)
+            catalog.reconcile([route_from_native("google/gemini-free")])
+            route = store.fetchone("SELECT id FROM routes WHERE native_id=?", ("google/gemini-free",))
+            api = CuratorAPI(store)
+
+            # Record a probe_failed - should NOT increment consecutive_failures
+            api.probes.record_direct(
+                route["id"], "text",
+                ProbeOutcome("probe_failed", "timeout", "connection timeout"),
+                request_class="direct_text"
+            )
+            row = store.fetchone("SELECT direct_probe_consecutive_failures FROM routes WHERE id=?", (route["id"],))
+            assert row["direct_probe_consecutive_failures"] == 0
+
+            # Record another probe_failed - still 0
+            api.probes.record_direct(
+                route["id"], "text",
+                ProbeOutcome("probe_failed", "timeout", "connection timeout"),
+                request_class="direct_text"
+            )
+            row = store.fetchone("SELECT direct_probe_consecutive_failures FROM routes WHERE id=?", (route["id"],))
+            assert row["direct_probe_consecutive_failures"] == 0
+
+            # Record a real failure (quota_exhausted) - should increment
+            api.probes.record_direct(
+                route["id"], "text",
+                ProbeOutcome("quota_exhausted", "quota", "quota exceeded"),
+                request_class="direct_text"
+            )
+            row = store.fetchone("SELECT direct_probe_consecutive_failures FROM routes WHERE id=?", (route["id"],))
+            assert row["direct_probe_consecutive_failures"] == 1
+
+            # Record ok - should reset to 0
+            api.probes.record_direct(
+                route["id"], "text",
+                ProbeOutcome("ok", "", ""),
+                request_class="direct_text"
+            )
+            row = store.fetchone("SELECT direct_probe_consecutive_failures FROM routes WHERE id=?", (route["id"],))
+            assert row["direct_probe_consecutive_failures"] == 0
+        finally:
+            store.close()
+
+
+class TestAvailabilityPassUsesHarnessProbeWhenNoEndpoint:
+    """When no endpoint configured, availability_pass uses harness probe."""
+
+    def test_uses_harness_probe_for_freepi(self, tmp_path, monkeypatch):
+        from curator.api import CuratorAPI
+        from curator.catalog import Catalog
+        from curator.probes import ProbeOutcome
+        from curator.server import create_app
+
+        store = Store(tmp_path / "test.db")
+        try:
+            monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "freepi")
+            catalog = Catalog(store)
+            catalog.reconcile([route_from_native("freepi/some-model")])
+            route = store.fetchone("SELECT id FROM routes WHERE native_id=?", ("freepi/some-model",))
+            api = CuratorAPI(store)
+            app = create_app(api, brief_dir=tmp_path / "briefs")
+
+            direct_called = []
+            harness_called = []
+
+            def fake_direct_text(self_runner, route_row):
+                direct_called.append(str(route_row["native_id"]))
+                return ProbeOutcome("ok", "", "")
+
+            def fake_probe_text(self_runner, route_row):
+                harness_called.append(str(route_row["native_id"]))
+                return ProbeOutcome("ok", "", "")
+
+            # NO endpoint configured for freepi (don't mock _get_provider_endpoint_and_key)
+            monkeypatch.setattr(type(api.probes), "probe_direct_text", fake_direct_text)
+            monkeypatch.setattr(type(api.probes), "probe_text", fake_probe_text)
+
+            route_next_check: dict[str, float] = {}
+            app.state.availability_pass(route_next_check, 0.0, now=1000.0)
+
+            # Should use harness probe, not direct probe
+            assert len(direct_called) == 0
+            assert len(harness_called) == 1
+            assert harness_called[0] == "freepi/some-model"
+        finally:
+            store.close()
+
+    def test_uses_direct_probe_when_endpoint_configured(self, tmp_path, monkeypatch):
+        from curator.api import CuratorAPI
+        from curator.catalog import Catalog
+        from curator.probes import ProbeOutcome
+        from curator.server import create_app
+
+        store = Store(tmp_path / "test.db")
+        try:
+            monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "google")
+            catalog = Catalog(store)
+            catalog.reconcile([route_from_native("google/gemini-free")])
+            route = store.fetchone("SELECT id FROM routes WHERE native_id=?", ("google/gemini-free",))
+            api = CuratorAPI(store)
+            app = create_app(api, brief_dir=tmp_path / "briefs")
+
+            direct_called = []
+            harness_called = []
+
+            def fake_direct_text(self_runner, route_row):
+                direct_called.append(str(route_row["native_id"]))
+                return ProbeOutcome("ok", "", "")
+
+            def fake_probe_text(self_runner, route_row):
+                harness_called.append(str(route_row["native_id"]))
+                return ProbeOutcome("ok", "", "")
+
+            # Mock endpoint as configured
+            monkeypatch.setattr(api.probes, "_get_provider_endpoint_and_key", lambda provider: ("http://test", "key"))
+            monkeypatch.setattr(type(api.probes), "probe_direct_text", fake_direct_text)
+            monkeypatch.setattr(type(api.probes), "probe_text", fake_probe_text)
+
+            route_next_check: dict[str, float] = {}
+            app.state.availability_pass(route_next_check, 0.0, now=1000.0)
+
+            # Should use direct probe
+            assert len(direct_called) == 1
+            assert len(harness_called) == 0
+            assert direct_called[0] == "google/gemini-free"
+        finally:
+            store.close()
+
+
 class TestCatalogFreeTierIntegration:
     """Integration tests for free_tier in catalog discovery."""
 
@@ -342,7 +512,14 @@ class TestAvailabilityPassPerAccountScheduling:
                 probed_order.append(str(route_row["native_id"]))
                 return ProbeOutcome("ok", "", "")
 
+            def fake_probe_text(self_runner, route_row):
+                probed_order.append(str(route_row["native_id"]))
+                return ProbeOutcome("ok", "", "")
+
+            # Mock endpoint check to return configured (so direct probe is used)
+            monkeypatch.setattr(api.probes, "_get_provider_endpoint_and_key", lambda provider: ("http://test", "key"))
             monkeypatch.setattr(type(api.probes), "probe_direct_text", fake_direct_text)
+            monkeypatch.setattr(type(api.probes), "probe_text", fake_probe_text)
 
             route_next_check: dict[str, float] = {}
             # First pass: all three are due (next_check=0), should pick the first one
@@ -396,7 +573,14 @@ class TestAvailabilityPassPerAccountScheduling:
                 probed.append(str(route_row["native_id"]))
                 return ProbeOutcome("ok", "", "")
 
+            def fake_probe_text(self_runner, route_row):
+                probed.append(str(route_row["native_id"]))
+                return ProbeOutcome("ok", "", "")
+
+            # Mock endpoint check to return configured (so direct probe is used)
+            monkeypatch.setattr(api.probes, "_get_provider_endpoint_and_key", lambda provider: ("http://test", "key"))
             monkeypatch.setattr(type(api.probes), "probe_direct_text", fake_direct_text)
+            monkeypatch.setattr(type(api.probes), "probe_text", fake_probe_text)
 
             route_next_check: dict[str, float] = {}
             route_id = store.fetchone("SELECT id FROM routes WHERE native_id=?", ("google/gemini-flash-free",))["id"]
@@ -473,6 +657,13 @@ class TestAvailabilityLoopWakesWaitingJob:
                 # the update_groups call; actual start requires free capacity.
                 return outcome
 
+            def fake_probe_text(self_runner, route_row):
+                probed.append(str(route_row["native_id"]))
+                return ProbeOutcome("ok", "", "")
+
+            # Mock endpoint check to return configured (so direct probe is used)
+            monkeypatch.setattr(api.probes, "_get_provider_endpoint_and_key", lambda provider: ("http://test", "key"))
+
             # Track update_groups calls
             original_update_groups = pool.update_groups
             def tracking_update_groups(job_id, groups):
@@ -481,6 +672,7 @@ class TestAvailabilityLoopWakesWaitingJob:
             monkeypatch.setattr(pool, "update_groups", tracking_update_groups)
 
             monkeypatch.setattr(type(api.probes), "probe_direct_text", fake_direct_text)
+            monkeypatch.setattr(type(api.probes), "probe_text", fake_probe_text)
 
             leases.set_capacity("account:google", 1)
             # Another job holds the one account slot, so the waiting job cannot start.
@@ -554,12 +746,20 @@ class TestAvailabilityLoopWakesWaitingJob:
                     )
                 return outcome
 
+            def fake_probe_text(self_runner, route_row):
+                probed.append(str(route_row["native_id"]))
+                return ProbeOutcome("ok", "", "")
+
+            # Mock endpoint check to return configured (so direct probe is used)
+            monkeypatch.setattr(api.probes, "_get_provider_endpoint_and_key", lambda provider: ("http://test", "key"))
+
             original_update_groups = pool.update_groups
             def tracking_update_groups(job_id, groups):
                 update_groups_called.append(job_id)
                 return original_update_groups(job_id, groups)
             monkeypatch.setattr(pool, "update_groups", tracking_update_groups)
             monkeypatch.setattr(type(api.probes), "probe_direct_text", fake_direct_text)
+            monkeypatch.setattr(type(api.probes), "probe_text", fake_probe_text)
 
             leases.set_capacity("account:google", 1)
             assert leases.acquire("account:google", "holder-job") is not None
