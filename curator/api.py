@@ -269,8 +269,6 @@ def _project_from_worktree(worktree: str) -> str:
     """Get the repository/project name from a worktree path.
 
     Uses git's common directory to find the shared repository root.
-    Falls back to the last path component if git is not available
-    (matching the previous heuristic for backward compatibility).
     Returns 'unknown' if the project cannot be determined.
     """
     if not worktree:
@@ -301,14 +299,6 @@ def _project_from_worktree(worktree: str) -> str:
                     project = common_path.name
     except Exception:
         pass
-
-    # Fallback: use last path component (previous heuristic for backward compat)
-    if project == "unknown":
-        try:
-            parts = [p for p in worktree.split("/") if p]
-            project = parts[-1] if parts else "unknown"
-        except Exception:
-            pass
 
     _project_cache[worktree] = project
     return project
