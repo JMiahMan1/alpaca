@@ -4740,7 +4740,7 @@ assert new["answers"]["p1"] == "Dog!"''',
                 validation_results: dict[str, Any] = {}
 
                 if res["success"]:
-                    response_text = self.strip_thinking(res["response"] or "").strip()
+                    response_text = self.strip_thinking(str(res["response"] or "")).strip()
 
                     if task_type == "intent":
                         expected = task.get("expected", "")
