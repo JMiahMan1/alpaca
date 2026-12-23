@@ -374,6 +374,52 @@ class TestAvailabilityPassPerAccountScheduling:
         finally:
             store.close()
 
+    def test_availability_pass_respects_due_times_with_fake_clock(self, tmp_path, monkeypatch):
+        """availability_pass only probes routes whose next_check <= now (fake clock test)."""
+        from curator.api import CuratorAPI
+        from curator.catalog import Catalog
+        from curator.probes import ProbeOutcome
+        from curator.server import create_app
+
+        store = Store(tmp_path / "curator.db")
+        try:
+            monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "google")
+            routes = [route_from_native("google/gemini-flash-free")]
+            catalog = Catalog(store)
+            catalog.reconcile(routes)
+            api = CuratorAPI(store)
+            app = create_app(api, brief_dir=tmp_path / "briefs")
+
+            probed: list[str] = []
+
+            def fake_direct_text(self_runner, route_row):
+                probed.append(str(route_row["native_id"]))
+                return ProbeOutcome("ok", "", "")
+
+            monkeypatch.setattr(type(api.probes), "probe_direct_text", fake_direct_text)
+
+            route_next_check: dict[str, float] = {}
+            route_id = store.fetchone("SELECT id FROM routes WHERE native_id=?", ("google/gemini-flash-free",))["id"]
+
+            # At now=1000, route is due (next_check=0) -> should probe
+            app.state.availability_pass(route_next_check, 0.0, now=1000.0)
+            assert len(probed) == 1
+            assert probed[0] == "google/gemini-flash-free"
+
+            # No waiting jobs -> check_cadence = 15 min = 900s
+            # next_check is now + 900 + jitter (0-30) -> at least 1900
+            # At now=1100, route has next_check in future -> should NOT probe
+            probed.clear()
+            app.state.availability_pass(route_next_check, 0.0, now=1100.0)
+            assert len(probed) == 0
+
+            # At now=2000 (past next_check) -> should probe again
+            probed.clear()
+            app.state.availability_pass(route_next_check, 0.0, now=2000.0)
+            assert len(probed) == 1
+        finally:
+            store.close()
+
 
 class TestAvailabilityLoopWakesWaitingJob:
     """One pass of availability_loop must wake a job waiting for a closed route.

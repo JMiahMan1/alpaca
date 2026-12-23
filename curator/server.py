@@ -1453,17 +1453,23 @@ def create_app(
         - Two slow or missing answers in a row = "slow", ranked below models that answer, not removed
         - Router picks only from this table. Record older than 30 min = unknown and checked before use.
         - When a closed model opens, waiting jobs are started at once.
+
+        The loop wakes every 60 seconds (or the configured interval if smaller) and lets
+        the per-route due times in route_next_check decide which routes to probe. This
+        ensures the 5-minute cadence while jobs wait is respected regardless of the
+        configured CURATOR_AVAILABILITY_S.
         """
 
-        # Initial staggered start: spread first checks over first interval
-        if stop.wait(random.uniform(0, min(interval, 60))):
+        # Initial staggered start: spread first checks over first 60 seconds
+        wake_interval = min(interval, 60)
+        if stop.wait(random.uniform(0, wake_interval)):
             return
 
         # Track per-route next check times
         route_next_check: dict[str, float] = {}
         last_catalog_refresh = 0.0
 
-        while not stop.wait(interval):
+        while not stop.wait(wake_interval):
             try:
                 last_catalog_refresh = availability_pass(route_next_check, last_catalog_refresh)
             except Exception:
