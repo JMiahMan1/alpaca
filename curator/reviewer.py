@@ -103,17 +103,33 @@ def _filter_independent_candidates(
     return candidates
 
 
+def _dedupe_by_native_id(routes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """De-duplicate routes by native_id, preserving order."""
+    seen: set[str] = set()
+    deduped: list[dict[str, Any]] = []
+    for route in routes:
+        native = _native_id(route)
+        if native and native not in seen:
+            seen.add(native)
+            deduped.append(route)
+    return deduped
+
+
 def _build_native_rating_lookup(roster: Any) -> dict[str, float]:
-    """Build a native_id -> review_rating lookup dict for efficient access."""
+    """Build a route_id -> review_rating lookup dict for efficient access.
+
+    Keyed by route_id (unique per route) rather than native_id, so that the
+    same model name from different providers each gets its own entry.
+    """
     lookup: dict[str, float] = {}
     if roster is None:
         return lookup
     for card in roster.get_all_cards().values():
-        native = card.native_id
-        if native:
+        rid = card.route_id
+        if rid:
             rating = card.get_rating("review")
             if rating is not None:
-                lookup[native] = rating
+                lookup[rid] = rating
     return lookup
 
 
@@ -127,9 +143,9 @@ def _get_review_rating(lookup: dict[str, float], native_id: str,
     known-bad models.
     """
     rating = lookup.get(native_id)
-    if rating is not None and rating != 0.0:
+    if rating is not None:
         return rating
-    # Unknown or 0.0: try family prior from roster
+    # Unknown: try family prior from roster
     if roster is not None:
         for card in roster.get_all_cards().values():
             if card.native_id == native_id:
@@ -307,12 +323,12 @@ def rank_reviewer_routes(
     # If roster is unavailable, fall back to old strong-first order (strong reviewers first).
     if roster:
         def review_rating(route: dict[str, Any]) -> float:
-            native = _native_id(route)
-            rating = native_rating_lookup.get(native)
-            if rating is None or rating == 0.0:
+            rid = str(route.get("id") or "")
+            rating = native_rating_lookup.get(rid)
+            if rating is None:
                 # Unknown rating: use family prior (Point 3)
                 for card in roster.get_all_cards().values():
-                    if card.native_id == native:
+                    if card.route_id == rid:
                         review_detail = card.get_rating_detail("review")
                         if review_detail and "family_prior" in review_detail:
                             return review_detail["family_prior"]
@@ -392,21 +408,13 @@ def rank_reviewer_routes(
 
     if wait_seconds < 30 * 60:
         # Still within 30 min waiting window, return empty to wait
-        # De-duplicate by native_id while preserving order.
-        seen: set[str] = set()
-        deduped: list[dict[str, Any]] = []
-        for route in result:
-            native = _native_id(route)
-            if native and native not in seen:
-                seen.add(native)
-                deduped.append(route)
+        result = _dedupe_by_native_id(result)
         if limit is not None:
             try:
                 bounded = max(1, int(limit))
             except (TypeError, ValueError):
                 bounded = MAX_REVIEWER_ATTEMPTS
-            deduped = deduped[:bounded]
-        return deduped
+        return result[:bounded]
     else:
         # 30 minutes elapsed - take the best independent model
         # Use the same filtering logic as the normal path (Point 2)
@@ -437,31 +445,18 @@ def rank_reviewer_routes(
                 pass
 
             # De-duplicate by native_id while preserving order.
-            seen: set[str] = set()
-            deduped: list[dict[str, Any]] = []
-            for route in independent_candidates:
-                native = _native_id(route)
-                if native and native not in seen:
-                    seen.add(native)
-                    deduped.append(route)
+            independent_candidates = _dedupe_by_native_id(independent_candidates)
+            deduped = independent_candidates
         else:
             # No independent candidates available either
-            # De-duplicate by native_id while preserving order.
-            seen: set[str] = set()
-            deduped: list[dict[str, Any]] = []
-            for route in result:
-                native = _native_id(route)
-                if native and native not in seen:
-                    seen.add(native)
-                    deduped.append(route)
+            deduped = _dedupe_by_native_id(result)
 
         if limit is not None:
             try:
                 bounded = max(1, int(limit))
             except (TypeError, ValueError):
                 bounded = MAX_REVIEWER_ATTEMPTS
-            deduped = deduped[:bounded]
-        return deduped
+        return deduped[:bounded]
 
 
 #: Families whose approval may finish a job. A weaker model may still report
