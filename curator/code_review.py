@@ -696,6 +696,138 @@ def _get_integration_branch(
     return None
 
 
+def _git_fn(git_dir: str, timeout: float):
+    """Adapt this module's git runner to the callable used by own_changes."""
+
+    def git(*args: str) -> str | None:
+        out = _run_git(git_dir, *args, timeout=timeout)
+        value = out.strip()
+        return value if value else None
+
+    return git
+
+
+def _upstream_ref(
+    git_dir: str,
+    head_sha: str,
+    *,
+    timeout: float = 30.0,
+) -> str | None:
+    """The remote-tracking branch this work is meant for, or None.
+
+    Reuses the upstream resolution used elsewhere in curator so branch names and
+    repository layout are not duplicated here.
+    """
+    from .own_changes import upstream_branch
+
+    return upstream_branch(_git_fn(git_dir, timeout), head_sha)
+
+
+#: Cache of resolved bases, keyed by (head sha, upstream sha) as the brief asks.
+_BASE_CACHE: dict[tuple[str, str], tuple[str | None, str]] = {}
+
+
+def review_base(
+    worktree: str,
+    head_sha: str,
+    job_base_sha: str | None,
+    *,
+    repo_dir: str | None = None,
+    timeout: float = 30.0,
+) -> tuple[str | None, str]:
+    """The commit to compare a job's head with, and how it was found.
+
+    Returns ``(base, base_kind)`` where ``base_kind`` is ``"upstream"`` when the
+    merge-base with the upstream branch was used, else ``"job_start"`` for the
+    commit the job started from.
+    """
+    validate_hex_sha(head_sha, "head_sha")
+    git_dir = _git_dir_for(worktree, repo_dir)
+    if git_dir is None:
+        return (job_base_sha, "job_start")
+
+    upstream = _upstream_ref(git_dir, head_sha, timeout=timeout)
+    upstream_sha = ""
+    if upstream:
+        upstream_sha = _run_git(
+            git_dir, "rev-parse", "--verify", "--quiet", f"{upstream}^{{commit}}", timeout=timeout
+        ).strip()
+        if not HEX_SHA_RE.match(upstream_sha):
+            upstream_sha = ""
+
+    key = (head_sha, upstream_sha)
+    cached = _BASE_CACHE.get(key)
+    if cached is not None and (
+        cached[1] == "upstream" or (not upstream_sha and cached[0] == job_base_sha)
+    ):
+        # The cached upstream result is independent of job_base_sha. A cached
+        # job_start fallback is only safe when no upstream was found.
+        return cached
+
+    if upstream_sha:
+        merged = get_merge_base(
+            worktree, head_sha, upstream_sha, repo_dir=repo_dir, timeout=timeout
+        )
+        if merged:
+            result: tuple[str | None, str] = (merged, "upstream")
+            _BASE_CACHE[key] = result
+            return result
+
+    result = (job_base_sha, "job_start")
+    if not upstream_sha:
+        _BASE_CACHE[key] = result
+    return result
+
+
+_COUNTS_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def diff_counts(
+    worktree: str,
+    base_sha: str,
+    head_sha: str,
+    *,
+    repo_dir: str | None = None,
+    timeout: float = 30.0,
+) -> dict[str, int]:
+    """Count changed files/additions/deletions for a resolved diff range.
+
+    Cached by (base_sha, head_sha) so list and diff agree and stay fast.
+    """
+    validate_hex_sha(base_sha, "base_sha")
+    validate_hex_sha(head_sha, "head_sha")
+    key = (base_sha, head_sha)
+    cached = _COUNTS_CACHE.get(key)
+    if cached is not None:
+        return dict(cached)
+    diff = get_diff(worktree, base_sha, head_sha, repo_dir=repo_dir, timeout=timeout)
+    additions = deletions = binary_files = 0
+    for file_diff in diff.files:
+        if file_diff.binary or file_diff.status == "binary":
+            binary_files += 1
+            continue
+        for hunk in file_diff.hunks:
+            for line in hunk.lines:
+                if line.startswith("+"):
+                    additions += 1
+                elif line.startswith("-"):
+                    deletions += 1
+    result = {
+        "files_changed": len(diff.files),
+        "additions": additions,
+        "deletions": deletions,
+        "binary_files": binary_files,
+    }
+    _COUNTS_CACHE[key] = dict(result)
+    return result
+
+
+def clear_base_cache() -> None:
+    """Forget resolved bases (used by tests and when a branch moves)."""
+    _BASE_CACHE.clear()
+    _COUNTS_CACHE.clear()
+
+
 def get_default_branch(
     worktree: str,
     *,
