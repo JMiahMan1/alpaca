@@ -1146,3 +1146,12 @@ def test_a_persons_verdict_beats_an_ai_review_that_is_still_running(tmp_path):
     # Sent back and worked on again: open for the next review.
     store.append_event(job_id, "ATTEMPT_STARTED", {"native_id": "lab/m"})
     assert api.person_decided(job_id) is False
+
+
+def test_an_accepted_job_is_done_at_once_so_nothing_starts_it_again(tmp_path):
+    store = make_store(tmp_path)
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path / "wt")))
+    job_id = add_job(store, privacy="dev", worktree=str(tmp_path / "wt"))
+    store.execute("UPDATE jobs SET state='needs_human' WHERE id=?", (job_id,))
+    api.record_review(job_id, "accepted_with_fixes", "merged")
+    assert api.job(job_id)["state"] == "done"

@@ -2159,13 +2159,14 @@ class CuratorAPI:
         self.store.append_event(
             job_id, "REVIEWED", {"decision": decision, "note": note, "round": round_number}
         )
-        if decision == "rejected":
-            # Settled now, not at the next reconcile: until then an AI review
-            # that was still running could queue the refused work again.
+        settled = {"rejected": "rejected", "accepted": "done", "accepted_with_fixes": "done"}.get(decision)
+        if settled:
+            # Settled now, not at the next reconcile: until then an AI review or
+            # the self-recovery could start the decided work again.
             self.store.execute(
-                "UPDATE jobs SET state='rejected', updated_at=?"
+                "UPDATE jobs SET state=?, updated_at=?"
                 " WHERE id=? AND state IN ('awaiting_review', 'needs_human', 'failed')",
-                (utc_now_iso(), job_id),
+                (settled, utc_now_iso(), job_id),
             )
         return {"job_id": job_id, "round": round_number, "decision": decision}
 
