@@ -29,8 +29,8 @@ from zoneinfo import ZoneInfo
 from .catalog import Catalog, RefreshReport
 from .events import event_line
 from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
-from .harnesses import HARNESS_NAMES, HARNESS_REGISTRY, subscription_harness_allowed
-from .history_reader import list_harness_sessions
+from .harnesses import HARNESS_NAMES, HARNESS_REGISTRY, subscription_harness_allowed  # noqa: F401 (HARNESS_NAMES re-exported for server.py)
+from .history_reader import list_harness_sessions, read_harness_messages
 from .policy import (
     NOT_A_CHAT_MODEL,
     Constraints,
@@ -3830,26 +3830,16 @@ class CuratorAPI:
         is honoured: paid harnesses only appear if named in
         CURATOR_SUBSCRIPTION_HARNESSES.
         """
-        from .harnesses import HARNESS_REGISTRY, subscription_harness_allowed
         result: dict[str, Any] = {}
         for name, info in HARNESS_REGISTRY.items():
+            entry = info.as_dict()
+            # Report truthful install/sign-in data; mark subscription harnesses
+            # as not allowed unless named in CURATOR_SUBSCRIPTION_HARNESSES.
             if not subscription_harness_allowed(name) and info.pricing != "free":
-                # Paid harness not allowed; still include as "not_verified"
-                result[name] = {
-                    "display_name": info.display_name,
-                    "installed": False,
-                    "version": "not_verified",
-                    "signed_in": "unknown",
-                    "can_run_job": False,
-                    "can_continue_session": False,
-                    "can_compact": False,
-                    "can_read_history": False,
-                    "can_take_message_while_running": False,
-                    "can_choose_model": False,
-                    "pricing": info.pricing,
-                }
-                continue
-            result[name] = info.as_dict()
+                entry["allowed"] = False
+            else:
+                entry["allowed"] = True
+            result[name] = entry
         return result
 
     def harness_sessions(self, harness: str, cwd: str | None = None) -> dict[str, Any]:
@@ -3886,7 +3876,6 @@ class CuratorAPI:
         ``session_notes.message_text`` already understands, sanitised for
         chat. Unknown records are skipped; big files are read in parts.
         """
-        from .harnesses import HARNESS_REGISTRY
         registry = HARNESS_REGISTRY.get(harness)
         if registry is None:
             raise ValueError(f"unknown harness: {harness!r}")
@@ -3900,12 +3889,12 @@ class CuratorAPI:
         if target_session is None:
             return {"harness": harness, "session_id": session_id, "messages": [], "note": "session not found"}
 
-        # Read messages - use the transport's recent_messages or fall back to file
-        # For now, return empty; the harness-specific implementations in
-        # history_reader provide the full reading logic.
+        messages = read_harness_messages(harness, session_id, cwd=cwd)
+        # Apply limit: return the newest messages
+        if limit and len(messages) > limit:
+            messages = messages[-limit:]
         return {
             "harness": harness,
             "session_id": session_id,
-            "messages": [],
-            "note": "message reading not yet implemented for this harness",
+            "messages": messages,
         }
