@@ -621,7 +621,7 @@ def test_check_results_stored_in_job(tmp_path, monkeypatch):
 
 
 def test_review_lock_acquire_release():
-    from curator.store import Store, acquire_review_lock, release_review_lock, is_review_locked
+    from curator.store import Store
     from curator.supervisor import Supervisor, SupervisorConfig
     from tests.curator_fakes import FakeHarness, Clock, init_worktree
     import tempfile
@@ -642,32 +642,32 @@ def test_review_lock_acquire_release():
         )
 
         # Acquire lock
-        assert acquire_review_lock(store, job_id, "owner1") is True
-        locked, owner = is_review_locked(store, job_id)
+        assert store.acquire_review_lock(job_id, "owner1") is True
+        locked, owner = store.is_review_locked(job_id)
         assert locked is True
         assert owner == "owner1"
 
         # Second acquire should fail
-        assert acquire_review_lock(store, job_id, "owner2") is False
-        locked, owner = is_review_locked(store, job_id)
+        assert store.acquire_review_lock(job_id, "owner2") is False
+        locked, owner = store.is_review_locked(job_id)
         assert locked is True
         assert owner == "owner1"
 
         # Release by owner1
-        assert release_review_lock(store, job_id, "owner1") is True
-        locked, owner = is_review_locked(store, job_id)
+        assert store.release_review_lock(job_id, "owner1") is True
+        locked, owner = store.is_review_locked(job_id)
         assert locked is False
         assert owner is None
 
         # Now owner2 can acquire
-        assert acquire_review_lock(store, job_id, "owner2") is True
-        locked, owner = is_review_locked(store, job_id)
+        assert store.acquire_review_lock(job_id, "owner2") is True
+        locked, owner = store.is_review_locked(job_id)
         assert locked is True
         assert owner == "owner2"
 
 
 def test_review_lock_expired():
-    from curator.store import Store, acquire_review_lock, release_review_lock, is_review_locked
+    from curator.store import Store
     from curator.supervisor import Supervisor, SupervisorConfig
     from tests.curator_fakes import FakeHarness, Clock, init_worktree
     import tempfile
@@ -689,16 +689,16 @@ def test_review_lock_expired():
         )
 
         # Acquire lock with short TTL
-        assert acquire_review_lock(store, job_id, "owner1", ttl_s=1) is True
+        assert store.acquire_review_lock(job_id, "owner1", ttl_s=1) is True
         time.sleep(1.1)  # Wait for expiry
 
         # Lock should be expired
-        locked, owner = is_review_locked(store, job_id)
+        locked, owner = store.is_review_locked(job_id)
         assert locked is False
         assert owner is None
 
         # New owner can acquire
-        assert acquire_review_lock(store, job_id, "owner2") is True
+        assert store.acquire_review_lock(job_id, "owner2") is True
 
 
 if __name__ == "__main__":
