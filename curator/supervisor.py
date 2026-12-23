@@ -1458,19 +1458,28 @@ class Supervisor:
                 repeated_identical_verification = 1
                 last_verification_reason = reason_key
 
-        # Last meaningful progress: commit, or any non-noise state transition.
-        progress_row = self.store.fetchone(
-            "SELECT created_at FROM job_events WHERE job_id=? AND type NOT IN ('HEARTBEAT','STALL_CHECK','WATCH_NOTE')"
-            " ORDER BY sequence DESC LIMIT 1",
+        # Last real progress: session activity (last message/tool call) or
+        # worktree file change. The supervise loop updates the session's
+        # last_progress_at whenever the stall watchdog sees live activity,
+        # or when a commit or novel edit is detected. Heartbeats and stall
+        # checks are explicitly ignored - progress is either session activity
+        # or a changed file.
+        session_row = self.store.fetchone(
+            "SELECT last_progress_at FROM sessions WHERE attempt_id IN"
+            " (SELECT id FROM attempts WHERE job_id=? ORDER BY started_at DESC LIMIT 1)"
+            " ORDER BY last_progress_at DESC LIMIT 1",
             (job_id,),
         )
-        progress_at = iso_to_epoch(progress_row["created_at"]) if progress_row and progress_row.get("created_at") else None
+        session_progress_at = iso_to_epoch(session_row["last_progress_at"]) if session_row and session_row.get("last_progress_at") else None
         commit_row = self.store.fetchone(
             "SELECT created_at FROM job_events WHERE job_id=? AND type='COMMIT' ORDER BY sequence DESC LIMIT 1",
             (job_id,),
         )
         last_commit_at = iso_to_epoch(commit_row["created_at"]) if commit_row and commit_row.get("created_at") else None
-        reference = progress_at or iso_to_epoch(job.get("updated_at")) or iso_to_epoch(job.get("created_at")) or now
+        # Progress is the latest of session activity or a commit. If neither
+        # exists yet, fall back to the job's start time (a fresh run gets the
+        # full window before it must show progress).
+        reference = session_progress_at or last_commit_at or iso_to_epoch(job.get("created_at")) or now
         age_s = max(0.0, now - reference)
         # Runtime of the current run, not time since submission: a job that
         # queued for an hour was stopped one second after it started (Dec 2026).
@@ -2799,7 +2808,13 @@ class Supervisor:
             if state.session_id:
                 decision = watchdog.evaluate(state.session_id, worktree)
                 if decision is WatchDecision.PROGRESS:
-                    pass
+                    # Real session activity (new message content or live event
+                    # stream output): update the session's progress time so the
+                    # periodic watchdog can see it without reading the event stream.
+                    self.store.execute(
+                        "UPDATE sessions SET last_progress_at=? WHERE id=?",
+                        (utc_now_iso(), f"sess_{state.session_id}"),
+                    )
                 elif decision is WatchDecision.EXEMPT_TOOL:
                     self._note_once(
                         job_id,
@@ -2914,6 +2929,11 @@ class Supervisor:
                 last_progress = now
                 last_commit_at = now
                 seen_fingerprints.add(_fp())
+                if state.session_id:
+                    self.store.execute(
+                        "UPDATE sessions SET last_progress_at=? WHERE id=?",
+                        (utc_now_iso(), f"sess_{state.session_id}"),
+                    )
             mtime = self.git(worktree).newest_change_mtime(exclude=_excludes())
             if mtime is not None and mtime != last_mtime_seen:
                 last_mtime_seen = mtime
@@ -2923,6 +2943,11 @@ class Supervisor:
                     last_progress = now
                     last_worktree_edit_at = now
                     has_novel_edit = True
+                    if state.session_id:
+                        self.store.execute(
+                            "UPDATE sessions SET last_progress_at=? WHERE id=?",
+                            (utc_now_iso(), f"sess_{state.session_id}"),
+                        )
             if state.log_path:
                 try:
                     log_mtime = Path(state.log_path).stat().st_mtime
