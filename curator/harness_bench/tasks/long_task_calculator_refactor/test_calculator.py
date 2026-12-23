@@ -1,8 +1,8 @@
 """Tests for calculator module - checkpoint tasks."""
 
-import unittest
-import sys
 import os
+import sys
+import unittest
 
 # Add the src/main directory to path so we can import from the task's own modules
 src_main_path = os.path.join(os.path.dirname(__file__), 'src', 'main')
