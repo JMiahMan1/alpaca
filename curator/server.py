@@ -2013,49 +2013,45 @@ def create_app(
                 "SELECT * FROM jobs WHERE state IN ('needs_human', 'awaiting_review') ORDER BY updated_at DESC"
             )
 
+        total = len(rows)
+        # For state='all', only compute diffs for the first 'clamped' rows
+        # to avoid running git diff for hundreds of jobs.
+        rows_to_process = rows[:clamped] if state == "all" else rows
+
         reviews: list[dict[str, Any]] = []
-        for row in rows:
+        for row in rows_to_process:
             job_id = row["id"]
             head_sha, repo_dir = _job_head(row)
-            base_sha = row.get("base_sha") or ""
-            if state != "all" and row.get("state") == "awaiting_review":
-                if not head_sha:
-                    continue
-                has_commits = False
-                if base_sha and cr.HEX_SHA_RE.match(str(base_sha)):
-                    cwd = _git_cwd(row.get("worktree") or "", repo_dir)
+            if not head_sha:
+                # No commits yet
+                additions = deletions = files_changed = 0
+                actual_base = ""
+            else:
+                # Use _resolve_diff_range to get the correct base (handles rebased branches)
+                try:
+                    worktree, repo_dir, actual_base, actual_head, _branch_head = _resolve_diff_range(row, None, None)
+                    # Use git diff --numstat for fast counts
+                    cwd = _git_cwd(worktree, repo_dir)
                     if cwd:
                         rc, out, _err = cr.run_git_status(
-                            cwd, "rev-list", "--count", f"{base_sha}..{head_sha}"
+                            cwd, "diff", "--numstat", f"{actual_base}..{actual_head}"
                         )
                         if rc == 0:
-                            try:
-                                has_commits = int(out.strip() or "0") > 0
-                            except ValueError:
-                                has_commits = False
-                if not has_commits:
-                    continue
-
-            additions = deletions = files_changed = 0
-            if head_sha and base_sha and cr.HEX_SHA_RE.match(str(base_sha)):
-                try:
-                    diff_result = cr.get_diff(
-                        row.get("worktree") or "",
-                        str(base_sha),
-                        head_sha,
-                        repo_dir=repo_dir,
-                        context_lines=0,
-                    )
-                    for f in diff_result.files:
-                        files_changed += 1
-                        for h in f.hunks:
-                            for line in h.lines:
-                                if line.startswith("+"):
-                                    additions += 1
-                                elif line.startswith("-"):
-                                    deletions += 1
-                except Exception:
-                    pass
+                            for line in out.splitlines():
+                                parts = line.split("\t")
+                                if len(parts) >= 3:
+                                    add_str, del_str, _path = parts[0], parts[1], parts[2]
+                                    if add_str != "-" and del_str != "-":
+                                        try:
+                                            additions += int(add_str)
+                                            deletions += int(del_str)
+                                            files_changed += 1
+                                        except ValueError:
+                                            pass
+                except HTTPException:
+                    # If we can't resolve the diff range, fall back to zero counts
+                    additions = deletions = files_changed = 0
+                    actual_base = ""
 
             rounds_row = curator.store.fetchone(
                 "SELECT COUNT(*) AS n FROM reviews WHERE job_id=?", (job_id,)
@@ -2085,13 +2081,13 @@ def create_app(
                 "additions": additions,
                 "deletions": deletions,
                 "head_sha": head_sha or "",
+                "base_sha": actual_base or "",
                 "updated_at": row.get("updated_at"),
                 "rounds": int(rounds_row["n"]) if rounds_row else 0,
                 "ai_verdict": verdict_row["decision"] if verdict_row else None,
             })
 
-        total = len(reviews)
-        return {"reviews": reviews[:clamped], "total": total}
+        return {"reviews": reviews, "total": total}
 
     @app.get("/api/jobs/{job_id}/diff", dependencies=auth)
     def job_diff(
@@ -2390,15 +2386,22 @@ def create_app(
         head_sha = body.head_sha
         if path:
             _validate_relative_path(path)
-            worktree = job.get("worktree") or ""
-            branch_head, repo_dir = _job_head(job)
-            base_sha = job.get("base_sha") or ""
-            if base_sha and branch_head:
-                changed = cr.list_changed_files(worktree, str(base_sha), branch_head, repo_dir=repo_dir)
+            # Use _resolve_diff_range to get the correct base (handles rebased branches)
+            try:
+                worktree, repo_dir, actual_base, actual_head, _branch_head = _resolve_diff_range(job, None, None)
+                changed = cr.list_changed_files(worktree, actual_base, actual_head, repo_dir=repo_dir)
                 if path not in changed:
                     raise HTTPException(status_code=404, detail="path not found in diff")
+            except HTTPException:
+                # If we can't resolve the diff range, fall back to branch head
+                worktree = job.get("worktree") or ""
+                branch_head, repo_dir = _job_head(job)
+                if branch_head:
+                    changed = cr.list_changed_files(worktree, job.get("base_sha") or "", branch_head, repo_dir=repo_dir)
+                    if path not in changed:
+                        raise HTTPException(status_code=404, detail="path not found in diff")
             if not head_sha:
-                head_sha = branch_head or ""
+                head_sha = actual_head if 'actual_head' in locals() else (branch_head or "")
         elif not head_sha:
             head_sha, _repo_dir = _job_head(job)
             head_sha = head_sha or ""
@@ -2610,13 +2613,18 @@ def create_app(
                 if not int(c.get("resolved") or 0)
             ]
             original_brief = _job_brief(job)
-            base_sha = str(job.get("base_sha") or "")
+            # Use _resolve_diff_range to get the correct base (handles rebased branches)
+            try:
+                _worktree, _repo_dir, base_sha, actual_head, _branch_head = _resolve_diff_range(job, None, None)
+            except HTTPException:
+                base_sha = str(job.get("base_sha") or "")
+                actual_head = current_head
             issues: list[dict[str, Any]] = []
             for c in unresolved:
                 file_path = c.get("file_path") or ""
                 line_no = int(c.get("line") or c.get("start_line") or 0)
                 code_line = _comment_code_line(
-                    worktree, repo_dir, base_sha, current_head, c
+                    worktree, repo_dir, base_sha, actual_head, c
                 )
                 detail_parts = []
                 if line_no:
@@ -2657,7 +2665,7 @@ def create_app(
                 for c in unresolved:
                     file_path = c.get("file_path") or "(general)"
                     line_no = int(c.get("line") or c.get("start_line") or 0)
-                    code_line = _comment_code_line(worktree, repo_dir, base_sha, current_head, c)
+                    code_line = _comment_code_line(worktree, repo_dir, base_sha, actual_head, c)
                     supplemental.append(
                         f"- {file_path}:{line_no} ({c.get('severity') or 'medium'}) {c.get('body') or ''}"
                     )
@@ -2673,7 +2681,7 @@ def create_app(
                 "SELECT COALESCE(MAX(round), 0) AS top_round FROM reviews WHERE job_id=?", (job_id,)
             )
             fixup_round = int(round_row["top_round"]) + 1 if round_row else 1
-            review = curator.record_review(job_id, "accepted_with_fixes", body.body)
+            review = curator.record_review(job_id, "sent_back", body.body)
             queue_fixup(job, str(brief_path), fixup_round)
             new_state = "queued"
 
@@ -2792,14 +2800,30 @@ def create_app(
                     "line": exc.lineno or 1,
                     "text": f"JSON syntax error: {exc.msg}",
                 })
+        seen_conflict_start = False
         for idx, line in enumerate(content.splitlines(), start=1):
-            if line.startswith("<<<<<<<") or line.startswith("=======") or line.startswith(">>>>>>>"):
+            if line.startswith("<<<<<<<"):
+                seen_conflict_start = True
                 warnings.append({
                     "path": path,
                     "line": idx,
                     "text": f"Conflict marker: {line[:120]}",
                 })
-                break
+            elif line.startswith("======="):
+                if seen_conflict_start:
+                    warnings.append({
+                        "path": path,
+                        "line": idx,
+                        "text": f"Conflict marker: {line[:120]}",
+                    })
+            elif line.startswith(">>>>>>>"):
+                if seen_conflict_start:
+                    warnings.append({
+                        "path": path,
+                        "line": idx,
+                        "text": f"Conflict marker: {line[:120]}",
+                    })
+                seen_conflict_start = False
         return warnings
 
     def _git_path_status(worktree: str, path: str) -> str:
