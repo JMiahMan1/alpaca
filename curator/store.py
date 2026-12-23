@@ -1896,6 +1896,20 @@ class Store:
         )
 
     # ----------------------------------------------------------- maintenance
+    def sessions_in_use(self) -> set[str]:
+        """Sessions a job can still go on in.
+
+        Every session of an open job, and the newest one of each worktree: a
+        follow-up job in that worktree goes on where the last one stopped.
+        """
+        rows = self.fetchall(
+            "SELECT a.session_id FROM attempts a JOIN jobs j ON j.id=a.job_id"
+            " WHERE a.session_id IS NOT NULL AND (j.state NOT IN ('done', 'cancelled', 'rejected')"
+            " OR a.started_at=(SELECT MAX(a2.started_at) FROM attempts a2 JOIN jobs j2 ON j2.id=a2.job_id"
+            " WHERE j2.worktree=j.worktree AND a2.session_id IS NOT NULL))"
+        )
+        return {str(row["session_id"]) for row in rows if row["session_id"]}
+
     def maintenance_get(self, key: str) -> str | None:
         """Get a maintenance state value by key."""
         row = self.fetchone("SELECT value FROM maintenance_state WHERE key=?", (key,))

@@ -402,7 +402,9 @@ def cmd_sweep(args: argparse.Namespace, store: Store) -> int:
     if not harnesses and api.harness is not None:
         harnesses = {"opencode": api.harness}
     for name in sorted(harnesses):
-        result = cleanup_sweep(harnesses[name], job_dirs=job_dirs, dry_run=args.dry_run)
+        result = cleanup_sweep(
+            harnesses[name], job_dirs=job_dirs, dry_run=args.dry_run, keep=store.sessions_in_use()
+        )
         # A standalone sweep has no job to attach to: it lands in sweep_log,
         # not in a job's event list.
         record_sweep(store, result, dry_run=args.dry_run)

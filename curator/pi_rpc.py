@@ -392,6 +392,9 @@ class PiRpcSession:
     def set_model(self, provider: str, model_id: str, *, timeout: float = 30.0) -> dict[str, Any]:
         return self.send_command({"type": "set_model", "provider": provider, "modelId": model_id}, timeout=timeout)
 
+    def compact(self, *, timeout: float = 240.0) -> dict[str, Any]:
+        return self.send_command({"type": "compact"}, timeout=timeout)
+
     def set_thinking_level(self, level: str, *, timeout: float = 15.0) -> dict[str, Any]:
         return self.send_command({"type": "set_thinking_level", "level": level}, timeout=timeout)
 

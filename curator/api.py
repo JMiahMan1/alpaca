@@ -3274,7 +3274,9 @@ class CuratorAPI:
         if harness is None:
             return
         try:
-            result = cleanup_sweep(harness, job_dirs=[job["worktree"]], now=self.clock())
+            result = cleanup_sweep(
+                harness, job_dirs=[job["worktree"]], now=self.clock(), keep=self.store.sessions_in_use()
+            )
             record_sweep(self.store, result, job_id=job_id)
         except Exception:
             # Housekeeping must never cost a job event.

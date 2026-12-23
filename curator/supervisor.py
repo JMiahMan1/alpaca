@@ -58,6 +58,7 @@ from .router import (
 )
 from .scheduler import JobView, LaneScheduler, LeaseManager
 from .self_recovery import restart_sequence
+from .session_notes import NOTES_DIR, notes_reminder, write_session_notes
 from .sessions import interrupt_active_in_worktree, list_sessions, verify_no_writer
 from .store import (
     Store,
@@ -69,6 +70,30 @@ from .store import (
     record_route_success,
     utc_now_iso,
 )
+
+log = logging.getLogger(__name__)
+
+# One session per job. What the next model is told about why it takes over.
+CARRY_WHY = {
+    "paid_only": "the previous model is no longer free",
+    "quota_exhausted": "the previous model used up its free quota",
+    "capacity_limited": "the previous model was throttled by its provider",
+    "rate_limited": "the previous model was throttled by its provider",
+    "credit_error": "the previous model's account refused it",
+    "auth_error": "the previous model's account refused it",
+    "unavailable": "the previous model is not available",
+    "too_large": "the session was too long for the previous model",
+    "safety_blocked": "the previous model's provider refused to answer",
+    "looping": "the previous model kept repeating the same step",
+    "stalled_exhausted": "the previous model stopped answering",
+    "verification_failed": "the previous model could not finish it",
+}
+#: Room a model needs beside the session to work on: its answer and new tool output.
+SESSION_ROOM_TOKENS = 30_000
+BROKEN_SESSION_TRIES = 3
+BROKEN_SESSION_S = 90.0
+COMPACT_TRIES = 2
+NOTES_MAX_SESSIONS = 12
 
 # Watchdog defaults from the reference runner: five minutes quiet is a check,
 # a running shell tool is exempt up to 45 minutes.
@@ -511,6 +536,8 @@ class StallWatchdog:
         #: model that never answers is not stuck on a step: restarting it
         #: only waits out the stall window again.
         self.saw_output = False
+        #: The last message a continued session already had: not this model's.
+        self.baseline = ""
 
     def reset(self) -> None:
         self.last_fingerprint = ""
@@ -539,7 +566,7 @@ class StallWatchdog:
         now = self.clock()
         message = self.read_message(session_id, cwd)
         fingerprint = message_fingerprint(message)
-        if message_parts(message):
+        if message_parts(message) and fingerprint != self.baseline:
             self.saw_output = True
         if fingerprint and fingerprint != self.last_fingerprint:
             self.last_fingerprint = fingerprint
@@ -1157,7 +1184,9 @@ class Supervisor:
         harness_for: Callable[[str], HarnessClient | None] | None = None,
     ) -> None:
         self.store = store
-        self.harness = harness
+        #: The client of the job this thread runs; other threads use the default one.
+        self._job_client = threading.local()
+        self._default_harness = harness
         self.harness_for = harness_for
         self.launcher = launcher
         # Per job: sessions its pre-flight interrupted. They belong to earlier
@@ -1169,6 +1198,8 @@ class Supervisor:
         # quiesce on a same-route retry: an interrupted session must not keep
         # writing while the retry starts beside it.
         self._last_session: dict[str, tuple[str, str]] = {}
+        #: Each running job's ranked routes: a larger one can compact a session.
+        self._plans: dict[str, list[PlanEntry]] = {}
         # Per-job state, because parallel online jobs share one supervisor:
         # the worktree lease each run holds (watch-loop heartbeat) and the
         # per-run launcher each queued job installs before it starts.
@@ -1189,6 +1220,19 @@ class Supervisor:
         self.probe_runner = probe_runner
         self._git_factory = git_factory
         self.lines: list[str] = []
+
+    @property
+    def harness(self) -> HarnessClient:
+        """The harness of the job running in this thread.
+
+        A PI worker watched through the OpenCode client has no session anybody
+        can find: it could not be judged, stopped or continued.
+        """
+        return getattr(self._job_client, "client", None) or self._default_harness
+
+    @harness.setter
+    def harness(self, client: HarnessClient) -> None:
+        self._default_harness = client
 
     def interrupt_last_session(self, entry: PlanEntry) -> None:
         """Interrupt the session a retrying route left behind (router quiesce)."""
@@ -1214,6 +1258,7 @@ class Supervisor:
 
     def clear_job_launcher(self, job_id: str) -> None:
         self._job_launchers.pop(str(job_id), None)
+        self._plans.pop(str(job_id), None)
 
     # ------------------------------------------------------------------ git
     def git(self, worktree: str) -> GitRepo:
@@ -1252,7 +1297,7 @@ class Supervisor:
         if event_type == "STALLED":
             return f"STALLED {session} on {model} after {payload.get('quiet_s', 0):.0f}s, interrupting"
         if event_type == "RESTARTED":
-            return f"RESTARTED {model} fresh ({payload.get('restart', 0)}/{self.config.max_stall_restarts})"
+            return f"RESTARTED {model} in its session ({payload.get('restart', 0)}/{self.config.max_stall_restarts})"
         if event_type == "DONE":
             return f"DONE {payload.get('job_id', '')} on {model}"
         if event_type == "FAILED":
@@ -1820,6 +1865,9 @@ class Supervisor:
     def run(self, job_id: str, selection: Any) -> dict[str, Any]:
         """Supervise the job to a terminal state, projecting events as it goes."""
         self.maintenance_stopping.discard(job_id)
+        row = self.store.fetchone("SELECT harness FROM jobs WHERE id=?", (job_id,))
+        name = str(row["harness"] or "opencode") if row else "opencode"
+        self._job_client.client = self.harness_for(name) if self.harness_for else None
         try:
             return self._run(job_id, selection)
         except JobCancelled:
@@ -1845,6 +1893,8 @@ class Supervisor:
             reason = "a writer is still active in the worktree after an interrupt"
             self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
             return {"status": "failed", "reason": reason}
+        finally:
+            self._job_client.client = None
 
     def _run(self, job_id: str, selection: Any) -> dict[str, Any]:
         job = self.job(job_id)
@@ -1877,7 +1927,7 @@ class Supervisor:
         # re-read the whole codebase first (Dec 2026: 25 minutes, twice).
         # Looked up before the pre-flight below interrupts it.
         carry_session = self._resumable_session(job)
-        carry_why = "the curator restarted" if carry_session else ""
+        carry_why = "the job was waiting, or the curator restarted" if carry_session else ""
 
         # Ownership pre-flight: interrupt every active session in this worktree.
         stopped = interrupt_active_in_worktree(
@@ -1966,6 +2016,8 @@ class Supervisor:
         # account group and defers the throttled group behind a cooldown.
         throttled_groups: set[str] = set()
         carry_fixup: list[str] | None = None
+        remaining = self._fitting_first(job, remaining, keep=requested)
+        self._plans[job_id] = [*remaining]
         # Capacity/exhaustion tracking for LOCAL_LAST:
         # - EXHAUSTED: quota_exhausted, unavailable, paid_only, too_large, safety_blocked, cooldown > threshold
         # - BUSY: capacity_limited, rate_limited, cooldown <= threshold
@@ -2178,6 +2230,7 @@ class Supervisor:
                              "error_class": outcome.terminal.error_class,
                              "forgiven": forgive},
                         )
+                        carry_why = "the connection to the model broke"
                         self.router.quiesce(entry)
                         self.router.pause(entry.transport_retries)
                         continue
@@ -2228,6 +2281,10 @@ class Supervisor:
                             "reasons": reasons,
                         },
                     )
+                    # The next model goes on in the same session: it holds
+                    # everything read, planned and tried so far.
+                    carry_why = CARRY_WHY.get(classification, f"the previous model stopped ({classification})")
+                    remaining = self._fitting_first(job, remaining, keep=requested)
                     if classification == "verification_failed" and self.git(worktree).commits_since(job["base_sha"]):
                         # The next route starts from the committed work and
                         # the reasons, not from the top of the brief.
@@ -2300,7 +2357,6 @@ class Supervisor:
                                 job_id, item, outcome, ok=False, classification=classification
                             )
                         carry_session = str(outcome.terminal.evidence.get("session_id") or "")
-                        carry_why = "the previous model was throttled by its provider"
                         self.emit(
                             job_id,
                             "THROTTLE_ROTATE",
@@ -2549,11 +2605,11 @@ class Supervisor:
         fixup_reasons: list[str] | None = None,
         continue_why: str = "",
     ) -> AttemptOutcome:
-        """Launch one attempt and watch it: stalls restart the same model fresh.
+        """Launch one attempt and watch it: a stall restarts the same model.
 
-        ``continue_session`` is the session a throttled route left behind: the
-        first launch continues it on this route's model, so the work done so
-        far is kept. A stall restart after that is fresh, as always.
+        One session per job: every launch continues the job's newest session,
+        whichever model wrote it and whatever ended it. ``_session_for`` names
+        the few cases in which a new one is allowed.
         """
         brief_path = job.get("brief_path") or ""
         report_path = worker_report_path(job)
@@ -2572,14 +2628,24 @@ class Supervisor:
         go_on = ""
         while True:
             resume = entry.stall_restarts > 0 or entry.transport_retries > 0
-            # A fix-up or loop turn continues the session that did the work even
-            # after a stall restart: that session knows what it committed.
-            carried = continue_session if (fixup_reasons or loop_steer or nudge or go_on or not resume) else ""
+            earlier = self.store.fetchone("SELECT COUNT(*) AS n FROM attempts WHERE job_id=?", (job["id"],))
+            had_attempts = bool(earlier and earlier["n"])
+            carried, new_because = self._session_for(job, entry, continue_session)
             continue_session = ""
-            prompt = self._prompt(brief_path, resume=resume, continued=bool(carried), report_path=str(report_path),
+            notes = self._write_notes(job, carried)
+            watchdog.baseline = message_fingerprint(watchdog.read_message(carried, job["worktree"])) if carried else ""
+            prompt = self._prompt(brief_path, resume=resume or had_attempts, continued=bool(carried), report_path=str(report_path),
                                   fixup_reasons=fixup_reasons, fixup_in_session=bool(carried),
                                   loop_steer=loop_steer, nudge=nudge, go_on=go_on, continued_why=continue_why,
-                                  job=job)
+                                  follow_up=bool(carried) and not had_attempts, job=job)
+            if notes:
+                prompt += notes_reminder(notes)
+            if carried:
+                self.emit(job["id"], "SESSION_CARRIED",
+                          {"session_id": carried, "native_id": entry.native_id, "why": continue_why})
+            elif had_attempts or notes:
+                self.emit(job["id"], "SESSION_NEW",
+                          {"native_id": entry.native_id, "reason": new_because, "notes": str(notes or "")})
             continue_why = ""
             fixup_reasons = None
             loop_steer = ""
@@ -2665,6 +2731,8 @@ class Supervisor:
                     ),
                 )
             if restart:
+                continue_session = state.session_id
+                continue_why = "nothing happened for several minutes, so the supervisor restarted you"
                 watchdog.reset()
                 continue
             reasons = list(outcome.terminal.evidence.get("reasons") or [])
@@ -3197,6 +3265,7 @@ class Supervisor:
         loop_steer: str = "",
         nudge: str = "",
         go_on: str = "",
+        follow_up: bool = False,
         job: dict[str, Any] | None = None,
     ) -> str:
         report = AUTONOMY_NOTE + report_instructions(report_path)
@@ -3222,16 +3291,22 @@ class Supervisor:
         if not brief_path:
             return "Read the instructions in the brief and carry them out." + report + vision_helper
         instruction = f"Read the instructions in {brief_path} and carry them out."
+        if follow_up:
+            return (
+                f"This is the next job in the worktree you already worked in. {instruction} You know this code from"
+                " earlier in this session: use that, but the new instructions come first. Run git status and"
+                " git log --oneline -5 before you start, and commit after each working step."
+            ) + report + vision_helper
         if continued:
             return (
                 f"Continue carrying out the instructions in {brief_path} from where this session stopped:"
-                f" {continued_why or 'the previous model was throttled by its provider'}. First run git status and"
+                f" {continued_why or 'the work was interrupted'}. First run git status and"
                 " git log --oneline -5 in this worktree, keep what is right, do not redo finished steps,"
                 " and commit after each working step."
             ) + report + vision_helper
         if resume:
             instruction = (
-                f"{instruction} This is a FRESH session resuming after a stall: first run git status,"
+                f"{instruction} Another session already worked on this and could not go on: first run git status,"
                 " git log --oneline -5 and git diff --stat in this worktree to see what the previous session"
                 " already did, keep what is right, and continue from there. Commit after each working step."
             )
@@ -3577,12 +3652,141 @@ class Supervisor:
                 ),
             )
 
+    def _session_for(self, job: dict[str, Any], entry: PlanEntry, wanted: str) -> tuple[str, str]:
+        """The session this launch continues, or "" and the reason for a new one."""
+        session = wanted or self._resumable_session(job)
+        if not session:
+            return "", "there is no earlier session that can still be opened"
+        tries = self.store.fetchall(
+            "SELECT route_id, error_class, started_at, ended_at FROM attempts"
+            " WHERE session_id=? AND ended_at IS NOT NULL ORDER BY started_at DESC LIMIT 12",
+            (session,),
+        )
+        if len({row["route_id"] for row in tries if row["error_class"] == "safety_blocked"}) > 1:
+            return "", "two providers refused the content of the session"
+        # A session no model can read (a broken tool call in its history) fails
+        # every one of them at once. Three different ones in a row is proof.
+        newest = tries[:BROKEN_SESSION_TRIES]
+        if (
+            len({row["route_id"] for row in newest}) == BROKEN_SESSION_TRIES
+            and all(row["error_class"] in {"unknown", "transport_error"} for row in newest)
+            and all(iso_to_epoch(row["ended_at"]) - iso_to_epoch(row["started_at"]) < BROKEN_SESSION_S for row in newest)
+        ):
+            return "", f"{BROKEN_SESSION_TRIES} models in a row could not work in the session"
+        size = self._session_size(job, session)
+        said_too_large = bool(tries) and tries[0]["error_class"] == "too_large"
+        if not said_too_large and self._holds(entry, size):
+            return session, ""
+        return self._smaller_copy(job, entry, session, size)
+
+    def _session_size(self, job: dict[str, Any], session: str) -> int | None:
+        reader = getattr(self.harness, "session_tokens", None)
+        return reader(session, cwd=job["worktree"]) if reader and session else None
+
+    @staticmethod
+    def _holds(entry: PlanEntry, size: int | None) -> bool:
+        """Whether the model can work on in a session of ``size`` tokens. Unknown counts as yes."""
+        limit = int(entry.route.get("context_tokens") or 0)
+        return not size or not limit or size + min(SESSION_ROOM_TOKENS, limit // 4) <= limit
+
+    def _fitting_first(self, job: dict[str, Any], plan: list[PlanEntry], keep: str | None = None) -> list[PlanEntry]:
+        """Models that hold the whole session before those that need it made smaller.
+
+        The session itself has no limit: a small model waits its turn instead
+        of shrinking it. The model the job names and the local ones keep their place.
+        """
+        size = self._session_size(job, self._resumable_session(job))
+        if not size:
+            return plan
+        movable = [
+            index for index, entry in enumerate(plan)
+            if entry.native_id != keep and str(entry.route.get("privacy_class") or "") != "local"
+        ]
+        ordered = sorted((plan[index] for index in movable), key=lambda entry: not self._holds(entry, size))
+        result = [*plan]
+        for index, entry in zip(movable, ordered, strict=True):
+            result[index] = entry
+        return result
+
+    def _smaller_copy(
+        self, job: dict[str, Any], entry: PlanEntry, session: str, size: int | None
+    ) -> tuple[str, str]:
+        """A compacted copy for a model with a small limit; the full session stays as it is."""
+        compact = getattr(self.harness, "compacted_copy", None)
+        if compact is None:
+            return session, ""  # this harness makes room by itself
+        now = self.clock()
+        able = [
+            other for other in self._plans.get(str(job["id"]), [])
+            if self._holds(other, size) and not other.is_cooling(now) and other.route_id != entry.route_id
+            and str(other.route.get("privacy_class") or "") != "local"
+        ]
+        if self._holds(entry, size):
+            able.append(entry)
+        for helper in able[:COMPACT_TRIES]:
+            try:
+                copy = compact(session, helper.native_id, cwd=job["worktree"])
+            except Exception as exc:  # the full session is still there
+                log.warning("compacting a copy of session %s failed: %s", session, exc)
+                continue
+            if copy:
+                self.emit(job["id"], "SESSION_COMPACTED",
+                          {"session_id": copy, "full_session_id": session, "tokens_before": size,
+                           "by": helper.native_id, "native_id": entry.native_id})
+                return copy, ""
+        return "", "the session is larger than this model's limit and no model could compact a copy"
+
+    def _write_notes(self, job: dict[str, Any], carried: str) -> Path | None:
+        """The earlier sessions of this worktree as files, without the one being continued."""
+        rows = self.store.fetchall(
+            "SELECT a.session_id, MIN(a.started_at) AS started_at, MAX(COALESCE(a.ended_at, a.started_at)) AS ended_at,"
+            " MAX(a.rowid) AS newest, j.id AS job_id, j.title, COALESCE(j.harness, 'opencode') AS harness FROM attempts a JOIN jobs j ON j.id=a.job_id"
+            " WHERE j.worktree=? AND a.session_id IS NOT NULL AND a.session_id<>?"
+            " GROUP BY a.session_id ORDER BY MAX(a.started_at) DESC LIMIT ?",
+            (job["worktree"], carried, NOTES_MAX_SESSIONS),
+        )
+        sessions = []
+        for row in rows:
+            last = self.store.fetchone(
+                "SELECT a.error_class, r.native_id FROM attempts a LEFT JOIN routes r ON r.id=a.route_id WHERE a.rowid=?",
+                (row["newest"],),
+            ) or {}
+            session = str(row["session_id"])
+            # A session of the other harness is only readable through that one.
+            client = (self.harness_for(row["harness"]) if self.harness_for else None) or self.harness
+            reader = getattr(client, "all_messages", None)
+            if reader is None:
+                continue
+            sessions.append({
+                "id": session, "model": last.get("native_id"), "started_at": row["started_at"],
+                "ended": last.get("error_class"), "ended_epoch": iso_to_epoch(row["ended_at"]),
+                "job": row["title"] or row["job_id"],
+                "messages": lambda session=session, reader=reader: reader(session, cwd=job["worktree"]),
+            })
+        try:
+            return write_session_notes(
+                Path(job["worktree"]) / REPORT_DIR / NOTES_DIR, sessions,
+                self.git(job["worktree"]).log_oneline(20) if sessions else [],
+            )
+        except Exception as exc:  # notes help a job, they must never cost it
+            log.warning("could not write the earlier sessions of job %s: %s", job["id"], exc)
+            return None
+
     def _resumable_session(self, job: dict[str, Any]) -> str:
-        """The newest session this job's attempts used, if it is still in the worktree."""
+        """The newest session of this job that is still in the worktree.
+
+        A job that has none yet goes on in the session of the job before it in
+        the same worktree: a sent-back or follow-up job knows the code already.
+        """
         row = self.store.fetchone(
             "SELECT session_id FROM attempts WHERE job_id=? AND session_id IS NOT NULL"
             " ORDER BY started_at DESC LIMIT 1",
             (job["id"],),
+        ) or self.store.fetchone(
+            "SELECT a.session_id FROM attempts a JOIN jobs j ON j.id=a.job_id"
+            " WHERE j.worktree=? AND j.id<>? AND COALESCE(j.harness, 'opencode')=? AND a.session_id IS NOT NULL"
+            " ORDER BY a.started_at DESC LIMIT 1",
+            (job["worktree"], job["id"], str(job.get("harness") or "opencode")),
         )
         session = str(row["session_id"]) if row and row["session_id"] else ""
         if not session:

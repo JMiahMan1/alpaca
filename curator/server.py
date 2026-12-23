@@ -2209,7 +2209,10 @@ def create_app(
                 row = curator.job(job_id) or row
         except Exception:
             log.exception("reconcile of cancelling job %s failed", job_id)
-        return row
+        used = curator.store.fetchone(
+            "SELECT COUNT(DISTINCT session_id) AS n FROM attempts WHERE job_id=?", (job_id,)
+        )
+        return {**row, "sessions_used": int(used["n"]) if used else 0}
 
     @app.get("/api/jobs/{job_id}/status", dependencies=auth)
     def job_status(job_id: str, log_lines: int = LOG_TAIL_DEFAULT) -> dict[str, Any]:
