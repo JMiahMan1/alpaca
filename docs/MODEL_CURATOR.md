@@ -1390,6 +1390,9 @@ jobs that show:
 - capacity requeue loops (`CURATOR_JOB_MAX_REQUEUE_LOOPS`, default 10) or a queued
   job stuck after requeues for `CURATOR_JOB_STUCK_QUEUED_S` seconds (default 1800)
 
+Separately, one attempt stops after 30 minutes (`CURATOR_MAX_RUNTIME_S`). While it still changes files or
+commits, it gets up to three times that.
+
 On escalation the watchdog emits a durable `JOB_WATCHDOG` warning event with the
 reason(s) and counters, then marks the job `needs_human` with a `JOB_NEEDS_HUMAN`
 event (only when the job is still in the observed running/queued state, so a

@@ -217,9 +217,14 @@ FIRST_EDIT_GRACE_S = 20 * 60
 #: Subsequent gap limit between edits/commits (default 10 minutes).
 #: Configurable via CURATOR_SUBSEQUENT_GAP_S.
 SUBSEQUENT_GAP_S = 10 * 60
-#: Upper safety cap on one attempt's wall-clock runtime. A looping attempt
-#: cannot run forever even if it keeps producing log chatter.
+#: Safety cap on one attempt's wall-clock runtime. A looping attempt cannot run
+#: forever even if it keeps producing log chatter. An attempt that changed a
+#: file or committed within the last ``RUNTIME_PROGRESS_S`` goes on past it, up
+#: to ``RUNTIME_HARD_FACTOR`` times the cap: on 2026-12-23 115 of 123 capped
+#: attempts were still at work, and each handed its job to another model.
 MAX_RUNTIME_S = 30 * 60
+RUNTIME_PROGRESS_S = 10 * 60
+RUNTIME_HARD_FACTOR = 3
 #: How many such nudges one route gets; after that it is left to work.
 MAX_NUDGES = 2
 #: A model still streaming (a long planning step, stored empty until it ends)
@@ -656,6 +661,17 @@ class GitRepo:
         result = self._git("status", "--porcelain")
         return [line for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
 
+    def _status_each_file(self) -> list[str]:
+        """Like ``status_porcelain``, naming every file inside a new folder.
+
+        Plain ``git status`` shows a wholly new folder as one line, so edits to
+        the files in it were invisible and the worker was told it did nothing.
+        """
+        result = self._git("-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all")
+        if result.returncode != 0:
+            return []
+        return [line[:3] + line[3:].strip().strip('"') for line in result.stdout.splitlines() if line.strip()]
+
     def untracked(self) -> list[str]:
         return [line[3:] for line in self.status_porcelain() if line.startswith("??")]
 
@@ -663,7 +679,7 @@ class GitRepo:
         """Newest modification time of tracked and untracked non-ignored files."""
         excluded = exclude or set()
         latest: float | None = None
-        for line in self.status_porcelain():
+        for line in self._status_each_file():
             path = line[3:].strip()
             if path in excluded:
                 continue
@@ -692,10 +708,8 @@ class GitRepo:
         digest.update(head.encode("utf-8", errors="replace"))
         digest.update(b"\0")
 
-        status = self._git("status", "--porcelain")
-        status_text = status.stdout if status.returncode == 0 else ""
         status_lines: list[str] = []
-        for line in status_text.splitlines():
+        for line in self._status_each_file():
             rel = line[3:].strip() if len(line) >= 4 else line.strip()
             if rel in excluded:
                 continue
@@ -2921,8 +2935,11 @@ class Supervisor:
                         )
                 return False, False
             now = self.clock()
-            if self.config.max_runtime_s is not None and now - started >= self.config.max_runtime_s:
-                # Upper safety cap: an infinite loop cannot run forever even if it
+            cap = self.config.max_runtime_s
+            # ``last_progress`` moves only with a commit or a net-new edit, never with log chatter.
+            still_working = last_progress > started and now - last_progress < RUNTIME_PROGRESS_S
+            if cap is not None and now - started >= (cap * RUNTIME_HARD_FACTOR if still_working else cap):
+                # Safety cap: an infinite loop cannot run forever even if it
                 # keeps writing log chatter. Halt the attempt and rotate routes.
                 self._emit_job_watchdog(
                     job_id,
