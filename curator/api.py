@@ -3043,6 +3043,7 @@ class CuratorAPI:
         repo_dir: str | None = None,
         timeout: float = DEFAULT_REVIEWER_TIMEOUT_S,
         lessons: str = "",
+        checks: list[dict[str, Any]] | None = None,
     ) -> str:
         """Run the selected reviewer route and return raw text output.
 
@@ -3053,7 +3054,9 @@ class CuratorAPI:
         AI review on a local model can never collide with another local probe
         or run. ``commit_sha``/``repo_dir`` are passed through to
         :func:`collect_review_context` so the repo-aware diff resolution works
-        even when the job's worktree was removed.
+        even when the job's worktree was removed. ``checks`` are project-defined
+        check results passed to :func:`collect_review_context` so the reviewer
+        sees them in the prompt.
         """
         reviewer_model = self._reviewer_route_model(reviewer_route)
         executor = self.review_executor
@@ -3073,6 +3076,7 @@ class CuratorAPI:
             report_path,
             commit_sha=commit_sha,
             repo_dir=repo_dir,
+            checks=checks,
         )
         prompt = build_review_prompt({**context, "lessons": lessons})
         room = int(reviewer_route.get("context_tokens") or 0)
@@ -3511,6 +3515,17 @@ class CuratorAPI:
             if not ctx["diff"] and not has_worktree_commit:
                 return {"status": "no_diff_available", "reviewer_model": None}
 
+            # Parse project-defined check results from the job row (if present).
+            checks: list[dict[str, Any]] = []
+            checks_json = job.get("check_results_json")
+            if checks_json and isinstance(checks_json, str):
+                try:
+                    parsed = json.loads(checks_json)
+                    if isinstance(parsed, list):
+                        checks = parsed
+                except (json.JSONDecodeError, ValueError):
+                    pass
+
             for candidate in ranked:
                 reviewer_model = self._reviewer_route_model(candidate)
                 if not reviewer_model:
@@ -3526,6 +3541,7 @@ class CuratorAPI:
                         repo_dir=effective_repo_dir,
                         timeout=DEFAULT_REVIEWER_TIMEOUT_S,
                         lessons=self.lessons.prompt_for_reviewer(job_id),
+                        checks=checks,
                     )
                 except OSError as exc:
                     # OSError at launch (e.g., errno 7 "Argument list too long") is a Curator
