@@ -248,6 +248,51 @@ class TestProviderOverview:
             store.close()
 
 
+class TestProviderOverviewShapeThePageReads:
+    """The Curator page reads these exact keys: assert the page contract.
+
+    `web/static/js/curator.js` renderProviderOverview() reads
+    `direct_probe_status` (compared with the literal 'closed_until'),
+    `next_check_time`, `last_direct_check` and `closed_until` as Unix
+    seconds. A status of 'closed_until_<ISO>' would fall through to the
+    unknown pill and a string timestamp would render Invalid Date.
+    """
+
+    def _overview_for(self, tmp_path, native_id, state, reset_at):
+        store = Store(tmp_path / "test.db")
+        try:
+            from curator.api import CuratorAPI
+            from curator.catalog import Catalog
+
+            catalog = Catalog(store)
+            catalog.reconcile([route_from_native(native_id)])
+            store.execute(
+                "UPDATE routes SET direct_probe_at=?, direct_probe_state=?,"
+                " direct_probe_reset_at=? WHERE native_id=?",
+                ("2026-01-01T00:00:00+00:00", state, reset_at, native_id),
+            )
+            api = CuratorAPI(store)
+            return next(p for p in api.provider_overview()["providers"] if p["provider"] == "google")
+        finally:
+            store.close()
+
+    def test_closed_route_status_is_the_exact_token_and_keeps_next_check(self, tmp_path):
+        google = self._overview_for(
+            tmp_path, "google/gemini-flash-free", "quota_exhausted", "2026-01-02T00:00:00+00:00"
+        )
+        assert google["direct_probe_status"] == "closed_until"
+        assert isinstance(google["closed_until"], (int, float))
+        assert google["closed_until"] == pytest.approx(1767312000.0)
+        # next_check_time stays, and carries the same reset instant.
+        assert google["next_check_time"] == pytest.approx(google["closed_until"])
+
+    def test_open_route_has_no_closed_until_field(self, tmp_path):
+        google = self._overview_for(tmp_path, "google/gemini-flash-free", "ok", None)
+        assert google["direct_probe_status"] == "open_now"
+        assert "closed_until" not in google
+        assert google["next_check_time"] is None
+
+
 class TestProbeAllDirect:
     """Tests for probe_all_direct CLI command."""
 
@@ -263,6 +308,89 @@ class TestProbeAllDirect:
             # Should not crash even with no routes
             results = api.probe_all_direct()
             assert isinstance(results, list)
+        finally:
+            store.close()
+
+
+class TestAvailabilityLoopWakesWaitingJob:
+    """One pass of availability_loop must wake a job waiting for a closed route.
+
+    ``availability_pass`` is the body of the ``curator-availability`` daemon
+    thread. It calls the real helpers (``jobs_pool.update_groups``,
+    ``eligible_groups``, ``request_from_row``), and this test proves the call
+    chain works: a queued job whose only requested group is full is re-eligible
+    (and starts) once the direct probe says the route answers again.
+    """
+
+    def test_one_pass_wakes_the_waiting_job(self, tmp_path, monkeypatch):
+        import threading
+
+        from curator.api import CuratorAPI
+        from curator.catalog import Catalog
+        from curator.probes import ProbeOutcome
+        from curator.server import create_app
+
+        store = Store(tmp_path / "curator.db")
+        try:
+            monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "google")
+            catalog = Catalog(store)
+            catalog.reconcile([route_from_native("google/gemini-flash-free")])
+            route = store.fetchone(
+                "SELECT id, native_id FROM routes WHERE native_id=?",
+                ("google/gemini-flash-free",),
+            )
+            assert route is not None
+            api = CuratorAPI(store)
+            app = create_app(api, brief_dir=tmp_path / "briefs")
+            # The pass and the test share the app's own dispatcher and leases.
+            pool = app.state.jobs_pool
+            leases = api.leases
+            probed: list[str] = []
+
+            def fake_direct_text(self_runner, route_row):
+                """Answer like the real probe: record the tier states, then free the slot."""
+                probed.append(str(route_row["native_id"]))
+                outcome = ProbeOutcome("ok", "", "")
+                for tier in ("text", "tool_call"):
+                    self_runner.record_direct(
+                        str(route_row["id"]), tier, outcome, request_class="one_line_text"
+                    )
+                # The provider that answered also has room for the waiting job.
+                for lease_row in leases.live_leases("account:google"):
+                    leases.release(str(lease_row["resource_id"]))
+                return outcome
+
+            monkeypatch.setattr(type(api.probes), "probe_direct_text", fake_direct_text)
+
+            leases.set_capacity("account:google", 1)
+            # Another job holds the one account slot, so the waiting job cannot start.
+            assert leases.acquire("account:google", "holder-job") is not None
+
+            store.execute(
+                "INSERT INTO jobs (id, created_at, updated_at, requested_by, worktree, brief_path, kind, lane,"
+                " priority, privacy, state, requested_model) VALUES ('job-waiting', 'x', 'x', 't',"
+                " '', 'brief.md', 'backend_agentic', 3, 3, 'dev', 'queued', ?)",
+                ("google/gemini-flash-free",),
+            )
+            woke = threading.Event()
+            entry = pool.submit(
+                woke.set,
+                job_id="job-waiting",
+                group="account:google",
+                groups=["account:google"],
+            )
+            assert entry is not None
+            assert pool.pending_count() == 1
+            assert not woke.is_set()
+
+            # Provider comes back: one pass of the availability loop probes it and
+            # re-gates the waiting job through the helpers the loop really calls.
+            app.state.availability_pass({}, 0.0, now=10_000.0)
+
+            assert probed == ["google/gemini-flash-free"]
+            assert pool.pending_count() == 0
+            assert woke.wait(5), "availability pass did not wake the waiting job"
+            pool.shutdown(wait=True)
         finally:
             store.close()
 
