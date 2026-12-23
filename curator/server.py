@@ -72,7 +72,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Any, Literal
@@ -976,33 +976,6 @@ def create_app(
         resume_interrupted()
         stop_sweep = threading.Event()
 
-        # SIGTERM handler for clean stop: trigger drain with short timeout
-        def _sigterm_handler(signum, frame):
-            log.info("SIGTERM received, initiating clean stop")
-            # Trigger maintenance drain with short deadline (fits in container stop_grace_period)
-            curator.store.maintenance_set("drain_active", "1", utc_now_iso())
-            deadline_iso = epoch_to_iso(time.time() + 30)  # 30 seconds
-            curator.store.maintenance_set("drain_deadline", deadline_iso, utc_now_iso())
-            curator.store.maintenance_set("drain_reason", "SIGTERM clean stop", utc_now_iso())
-            curator.store.maintenance_set("drain_started_at", utc_now_iso(), utc_now_iso())
-            # Signal all running jobs to stop
-            for job in curator.store.fetchall(
-                "SELECT id FROM jobs WHERE state IN ('running', 'cancelling', 'paused_checking', 'starting')"
-            ):
-                job_id = str(job["id"])
-                curator.supervisor.emit(
-                    job_id, "MAINTENANCE_DRAIN",
-                    {"job_id": job_id, "deadline": deadline_iso, "reason": "SIGTERM clean stop"},
-                    dedupe=f"maintenance_drain:{job_id}"
-                )
-            stop_sweep.set()
-
-        try:
-            old_sigterm = signal.signal(signal.SIGTERM, _sigterm_handler)
-        except (ValueError, OSError):
-            # Not in main thread (e.g., tests): skip signal handler
-            old_sigterm = None
-
         interval = int(os.environ.get("CURATOR_SWEEP_S") or 0)
         if interval > 0:
             threading.Thread(
@@ -1031,17 +1004,87 @@ def create_app(
         try:
             yield
         finally:
+            # Shutdown: run maintenance drain with bounded timeout, then stop workers
+            drain_timeout = int(os.environ.get("CURATOR_DRAIN_TIMEOUT_S", "10"))
+            start_drain_time = time.time()
+
+            # 1. Start maintenance drain if not already active
+            drain_active = curator.store.maintenance_get("drain_active")
+            if drain_active != "1":
+                deadline_iso = epoch_to_iso(time.time() + drain_timeout)
+                curator.store.maintenance_set("drain_active", "1", utc_now_iso())
+                curator.store.maintenance_set("drain_deadline", deadline_iso, utc_now_iso())
+                curator.store.maintenance_set("drain_reason", "SIGTERM clean stop", utc_now_iso())
+                curator.store.maintenance_set("drain_started_at", utc_now_iso(), utc_now_iso())
+                curator.store.maintenance_set("drain_after_restart", "resume", utc_now_iso())
+                # Signal running jobs to stop
+                for job in curator.store.fetchall(
+                    "SELECT id FROM jobs WHERE state IN ('running', 'cancelling', 'paused_checking', 'starting')"
+                ):
+                    job_id = str(job["id"])
+                    curator.supervisor.emit(
+                        job_id, "MAINTENANCE_DRAIN",
+                        {"job_id": job_id, "deadline": deadline_iso, "reason": "SIGTERM clean stop"},
+                        dedupe=f"maintenance_drain:{job_id}"
+                    )
+
+            # 2. Wait for workers to stop, up to the remaining drain timeout
+            elapsed = time.time() - start_drain_time
+            remaining = max(1, drain_timeout - int(elapsed))
+            jobs_pool.shutdown(wait=True, cancel_futures=False, timeout=remaining)
+
+            # 3. Force-stop any remaining jobs with WIP commits
+            for row in curator.store.maintenance_job_list():
+                job_id = row["job_id"]
+                worktree = row["worktree"]
+                branch = row["branch"]
+                job = curator.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+                current_state = str(job["state"]) if job else "unknown"
+                if current_state in ("running", "cancelling", "paused_checking", "starting"):
+                    wip_sha = None
+                    if worktree and Path(worktree).is_dir():
+                        try:
+                            from .harness import subprocess_runner
+                            result = subprocess_runner(["git", "status", "--porcelain"], cwd=worktree, timeout=30)
+                            if result.returncode == 0 and result.stdout.strip():
+                                git = curator.supervisor.GitRepo(worktree, subprocess_runner)
+                                wip_sha = git.commit(
+                                    "WIP: maintenance drain checkpoint (SIGTERM shutdown)",
+                                    "Curator <curator@localhost>"
+                                )
+                        except Exception:
+                            pass
+                    curator.store.maintenance_job_add(
+                        job_id=job_id,
+                        worktree=worktree,
+                        branch=branch,
+                        state_at_drain=current_state,
+                        wip_commit_sha=wip_sha,
+                        session_id=row["session_id"],
+                    )
+                    # Mark job as queued with interrupted mark (not cancelled!)
+                    curator.store.execute(
+                        "UPDATE jobs SET state='queued', updated_at=? WHERE id=? AND state IN ('running','cancelling','paused_checking','starting')",
+                        (utc_now_iso(), job_id)
+                    )
+                    curator.store.append_event(
+                        job_id, "MAINTENANCE_INTERRUPTED",
+                        {"job_id": job_id, "reason": "SIGTERM clean stop", "wip_commit_sha": wip_sha},
+                        dedupe_key=f"maintenance_interrupted:{job_id}"
+                    )
+
+            # Clear drain state (SIGTERM is always "resume")
+            curator.store.maintenance_clear("drain_active")
+            curator.store.maintenance_clear("drain_deadline")
+            curator.store.maintenance_clear("drain_reason")
+            curator.store.maintenance_clear("drain_started_at")
+            curator.store.maintenance_clear("drain_after_restart")
+
             stop_sweep.set()
-            if old_sigterm is not None:
-                with suppress(ValueError, OSError):
-                    signal.signal(signal.SIGTERM, old_sigterm)
             if notifier is not None:
                 notifier.stop()
-            jobs_pool.shutdown(wait=True, cancel_futures=False)
             close = getattr(curator.harness, "close", None)
             if callable(close):
-                # The event-stream subprocess and its pipe belong to the service's
-                # lifetime, not past it.
                 close()
 
     app = FastAPI(title="Alpaca curator", version=__version__, lifespan=lifespan)
@@ -2627,14 +2670,7 @@ def _log_memory_and_exit(signum: int | None = None, frame: Any | None = None) ->
 
 def serve(host: str | None = None, port: int | None = None, store: Store | None = None) -> None:
     """Run the service with uvicorn (single process: SQLite is the state)."""
-    import contextlib
-
     import uvicorn
-
-    # Log memory usage on shutdown signals
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGQUIT):
-        with contextlib.suppress(ValueError, OSError):
-            signal.signal(sig, _log_memory_and_exit)
 
     app = create_app(store=store)
     uvicorn.run(
@@ -2643,5 +2679,5 @@ def serve(host: str | None = None, port: int | None = None, store: Store | None 
         port=int(port or os.environ.get("CURATOR_PORT", DEFAULT_PORT)),
         log_level="info",
     )
-    # Normal exit
-    _log_memory_and_exit()
+    # Normal exit - uvicorn handles SIGTERM gracefully, lifespan shutdown runs
+    _log_memory_and_exit(signum=signal.SIGTERM)

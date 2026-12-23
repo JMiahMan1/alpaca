@@ -673,7 +673,7 @@ class JobDispatcher:
                     self._rescan_locked()
                     break
 
-    def shutdown(self, wait: bool = False, cancel_futures: bool = True) -> None:
+    def shutdown(self, wait: bool = False, cancel_futures: bool = True, timeout: int | None = None) -> None:
         with self._lock:
             self._closed = True
             if cancel_futures:
@@ -684,6 +684,7 @@ class JobDispatcher:
         self._capacity_recovery_stop.set()
         if not wait:
             return
+        deadline = time.time() + timeout if timeout is not None else None
         while True:
             with self._lock:
                 threads = [e.thread for e in self._active.values() if e.thread is not None]
@@ -691,7 +692,12 @@ class JobDispatcher:
                 return
             for thread in threads:
                 # Join outside the lock: a finishing worker needs it to exit.
-                thread.join()
+                join_timeout = None
+                if deadline is not None:
+                    join_timeout = max(0, deadline - time.time())
+                    if join_timeout <= 0:
+                        return
+                thread.join(timeout=join_timeout)
 
     def pending_count(self) -> int:
         with self._lock:
