@@ -902,12 +902,16 @@ class CuratorAPI:
         Jobs that already carry a final review decision (accepted /
         accepted_with_fixes / rejected / ai_reviewed_committed /
         committed_and_pushed) are not awaiting review anymore and are excluded.
+        Only the newest review (highest round) counts: a job that was once
+        accepted or ai_reviewed_committed and then sent_back appears in the
+        backlog again.
         """
         row = self.store.fetchone(
             "SELECT COUNT(*) AS n, MIN(j.updated_at) AS oldest FROM jobs j"
             " WHERE j.state='awaiting_review'"
             " AND NOT EXISTS ("
             "   SELECT 1 FROM reviews r WHERE r.job_id=j.id"
+            "   AND r.round = (SELECT MAX(round) FROM reviews WHERE job_id=j.id)"
             "   AND r.decision IN ('accepted','accepted_with_fixes','rejected',"
             "     'ai_reviewed_committed','committed_and_pushed'))"
         )
