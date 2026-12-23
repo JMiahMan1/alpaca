@@ -3986,7 +3986,8 @@ CURATOR_TOKEN = os.environ.get("CURATOR_TOKEN", "").strip()
 _CURATOR_GET = re.compile(
     r"^(health|routes|route-health|provider-status|provider-overview|track-record|pricing|models/detail|jobs"
     r"|jobs/[A-Za-z0-9_-]+|jobs/[A-Za-z0-9_-]+/events|jobs/[A-Za-z0-9_-]+/status"
-    r"|costs|costs\.csv)$"
+    r"|costs|costs\.csv"
+    r"|harnesses|harness-sessions|harness-sessions/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+/messages)$"
 )
 _CURATOR_MODEL_RE = re.compile(r"^[A-Za-z0-9/_.:\-@~+]{1,200}$")
 _CURATOR_POST = re.compile(
@@ -4057,6 +4058,16 @@ def curator_proxy_api(sub: str):
                 for key in ("group", "from", "to", "model", "provider", "project"):
                     if key in request.args:
                         params[key] = request.args[key]
+            # Forward the harness selector and working-directory filter for the
+            # harness session reads. ``harness`` must be a known name and ``cwd``
+            # a plain path (no traversal); the curator service re-validates both.
+            if sub.startswith("harness-sessions") or sub == "harnesses":
+                harness = request.args.get("harness", "")
+                if harness and re.fullmatch(r"[a-z_]{1,64}", harness):
+                    params["harness"] = harness
+                cwd = request.args.get("cwd", "")
+                if cwd and ".." not in cwd and "\x00" not in cwd:
+                    params["cwd"] = cwd
             resp = httpx.get(target, headers=headers, params=params or None, timeout=timeout)
         else:
             resp = httpx.post(target, headers=headers, json=request.get_json(silent=True) or {}, timeout=timeout)

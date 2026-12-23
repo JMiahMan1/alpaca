@@ -12349,77 +12349,57 @@ document.addEventListener('DOMContentLoaded', () => {
     // Agent harness badges: fetch from API and render
     const harnessBadgesContainer = document.getElementById('harness-badges');
 
+    // Friendly labels keyed by harness id. The registry's display_name is the
+    // primary source; this map is the fallback so a harness the registry does
+    // not report yet still gets a readable name instead of a raw id.
+    const HARNESS_LABELS = {
+        opencode: 'OpenCode',
+        pi: 'Pi',
+        claude_code: 'Claude Code',
+        codex: 'Codex',
+        cline: 'Cline',
+        antigravity: 'Antigravity',
+    };
+
     async function renderHarnessBadges() {
+        harnessBadgesContainer.innerHTML = '';
+        let registry = {};
         try {
-            const res = await fetch('/api/harnesses');
-            if (!res.ok) throw new Error('Failed to fetch harnesses');
-            const data = await res.json();
-            const harnesses = Object.entries(data || {});
-
-            // Define all harness names and their badge labels
-            const harnessMap = {
-                opencode: { label: 'OpenCode', key: 'opencode' },
-                pi: { label: 'Pi', key: 'pi' },
-                claude_code: { label: 'Claude Code', key: 'claude_code' },
-                codex: { label: 'Codex', key: 'codex' },
-                cline: { label: 'Cline', key: 'cline' },
-                antigravity: { label: 'Antigravity', key: 'antigravity' },
-            };
-
-            // Clear existing badges
-            harnessBadgesContainer.innerHTML = '';
-
-            for (const [name, info] of harnesses) {
-                const harness = harnessMap[name];
-                if (!harness) continue;
-
-                const installed = info.installed !== false;
-                const signedIn = info.signed_in;
-                const version = info.version || 'unknown';
-                const pricing = info.pricing || 'free';
-
-                const badgeClass = installed ? 'badge badge-success' : 'badge badge-secondary';
-                const badgeText = installed
-                    ? `${harness.label}: v${version}${signedIn !== 'unknown' ? ' • signed in' : ''}${pricing !== 'free' ? ` • ${pricing}` : ''}`
-                    : `${harness.label}: Not installed`;
-
-                const badge = document.createElement('span');
-                badge.className = badgeClass;
-                badge.style.fontSize = '0.68rem';
-                badge.textContent = badgeText;
-                harnessBadgesContainer.appendChild(badge);
-            }
-
-            // Add missing harnesses as not installed
-            for (const [name, harness] of Object.entries(harnessMap)) {
-                const already = document.querySelector(`span[badge-text*="${harness.label}"]`);
-                if (!already) {
-                    const badge = document.createElement('span');
-                    badge.className = 'badge badge-secondary';
-                    badge.style.fontSize = '0.68rem';
-                    badge.textContent = `${harness.label}: Not installed`;
-                    harnessBadgesContainer.appendChild(badge);
-                }
-            }
+            // The dashboard relays Curator reads through /api/curator/<sub>.
+            const res = await fetch('/api/curator/harnesses');
+            if (res.ok) registry = await res.json();
         } catch (err) {
-            console.error('Failed to render harness badges:', err);
-            // Fallback: show all harnesses as not installed
-            const harnessMap = {
-                opencode: { label: 'OpenCode' },
-                pi: { label: 'Pi' },
-                claude_code: { label: 'Claude Code' },
-                codex: { label: 'Codex' },
-                cline: { label: 'Cline' },
-                antigravity: { label: 'Antigravity' },
-            };
-            harnessBadgesContainer.innerHTML = '';
-            for (const [, harness] of Object.entries(harnessMap)) {
-                const badge = document.createElement('span');
-                badge.className = 'badge badge-secondary';
-                badge.style.fontSize = '0.68rem';
-                badge.textContent = `${harness.label}: Not installed`;
-                harnessBadgesContainer.appendChild(badge);
+            console.error('Failed to fetch the harness registry:', err);
+        }
+        const rendered = new Set();
+        for (const [name, info] of Object.entries(registry || {})) {
+            const label = (info && info.display_name) || HARNESS_LABELS[name] || name;
+            const installed = Boolean(info && info.installed);
+            const signedIn = info && info.signed_in;
+            const version = (info && info.version) || 'unknown';
+            const pricing = (info && info.pricing) || 'free';
+            const badge = document.createElement('span');
+            badge.className = installed ? 'badge badge-success' : 'badge badge-secondary';
+            badge.style.fontSize = '0.68rem';
+            if (!installed) {
+                badge.textContent = `${label}: not installed`;
+            } else {
+                let text = `${label}: v${version}`;
+                if (signedIn === 'yes') text += ' - signed in';
+                if (pricing && pricing !== 'free') text += ` - ${pricing}`;
+                badge.textContent = text;
             }
+            harnessBadgesContainer.appendChild(badge);
+            rendered.add(name);
+        }
+        // Any harness the registry did not report still gets a quiet badge.
+        for (const [name, label] of Object.entries(HARNESS_LABELS)) {
+            if (rendered.has(name)) continue;
+            const badge = document.createElement('span');
+            badge.className = 'badge badge-secondary';
+            badge.style.fontSize = '0.68rem';
+            badge.textContent = `${label}: not installed`;
+            harnessBadgesContainer.appendChild(badge);
         }
     }
 
