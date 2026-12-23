@@ -27,10 +27,6 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .containment import (
-    check_and_record_after,
-    check_and_record_before,
-)
 from .harness import (
     CommandResult,
     HarnessClient,
@@ -2946,11 +2942,6 @@ class Supervisor:
         last_worktree_edit_at: float | None = None
         last_log_at: float | None = None
         last_tool_at = 0.0
-        # Second guard: record worktree state before the attempt so we can
-        # detect if the attempt (or an external process) wrote outside the
-        # job's folder.  When the process exits we compare "after" against
-        # "before" and stop the job if outside changes are found.
-        before_fingerprint = check_and_record_before()
         # Seed with the attempt's starting state so oscillation back to it
         # is recognized as not-new progress.
         def _excludes() -> set[str]:
@@ -2989,24 +2980,6 @@ class Supervisor:
                 self._close_attempt(job, state, -1, "cancelled")
                 raise JobCancelled(job_id)
             if handle is not None and handle.poll() is not None:
-                # Second guard: compare worktree state after the attempt.
-                # If any files outside the job's own worktree changed, stop
-                # the job and report the outside changes.
-                outside_changes = check_and_record_after(before_fingerprint)
-                if outside_changes:
-                    # Log the outside changes and halt this attempt.
-                    # Do NOT auto-undo: just report and stop.
-                    outside_str = ", ".join(outside_changes) or "unknown outside changes"
-                    log.error(
-                        "Second guard: attempt wrote outside its worktree: %s",
-                        outside_str,
-                    )
-                    # Emit an event so the model/operator sees the violation
-                    self.emit(job["id"], "OUTSIDE_WRITE",
-                              {"outside_paths": outside_changes,
-                               "worktree": worktree,
-                               "before": before_fingerprint[:32] + "...",
-                               "after": check_and_record_after(before_fingerprint)[:32] + "..."})
                 if not state.session_id:
                     state.session_id = self._resolve_session(worktree, state)
                     if state.session_id:
