@@ -605,7 +605,7 @@ services:
       # tolerated – the container starts and the harness code handles the
       # absence gracefully.
       # PI sessions
-      - ${PI_SESSIONS_DIR:-/home/jeremiah/.pi}:/home/alpaca/.pi:ro
+      - /home/jeremiah/.pi:/home/alpaca/.pi:rw
       # Claude Code projects
       - ${CLAUDE_CODE_PROJECTS_DIR:-/home/jeremiah/.claude}:/home/alpaca/.claude:ro
       # Codex sessions
