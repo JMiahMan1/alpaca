@@ -220,6 +220,55 @@ def test_fall_back_day_is_25_hours(api):
     assert second["period_end"] == iso(2026, 11, 3, 5)
 
 
+def test_fall_back_hours_step_in_utc(api):
+    # Over the fall-back the same wall clock hour appears twice. Stepping in
+    # UTC gives every absolute hour exactly once; the repeated local hour is
+    # told apart by its zone abbreviation.
+    result = api.get_work(
+        by="hour",
+        from_iso=iso(2026, 11, 1, 4),
+        to_iso=iso(2026, 11, 1, 8),
+        tz="America/New_York",
+    )
+    labels = [row["label"] for row in result["periods"]]
+    assert labels == [
+        "2026-11-01 00:00",
+        "2026-11-01 01:00 EDT",
+        "2026-11-01 01:00 EST",
+        "2026-11-01 02:00",
+    ]
+    # The windows are contiguous and every start is distinct.
+    starts = [row["period_start"] for row in result["periods"]]
+    ends = [row["period_end"] for row in result["periods"]]
+    assert len(set(starts)) == len(starts)
+    for i in range(len(result["periods"]) - 1):
+        assert ends[i] == starts[i + 1]
+
+
+def test_spring_forward_hours_step_in_utc(api):
+    # Over the spring-forward the local 02:00 hour does not exist; stepping in
+    # UTC skips nothing and invents nothing, so the label jumps 01:00 to 03:00.
+    result = api.get_work(
+        by="hour",
+        from_iso=iso(2026, 3, 8, 4),
+        to_iso=iso(2026, 3, 8, 9),
+        tz="America/New_York",
+    )
+    labels = [row["label"] for row in result["periods"]]
+    assert labels == [
+        "2026-03-07 23:00",
+        "2026-03-08 00:00",
+        "2026-03-08 01:00",
+        "2026-03-08 03:00",
+        "2026-03-08 04:00",
+    ]
+    starts = [row["period_start"] for row in result["periods"]]
+    ends = [row["period_end"] for row in result["periods"]]
+    assert len(set(starts)) == len(starts)
+    for i in range(len(result["periods"]) - 1):
+        assert ends[i] == starts[i + 1]
+
+
 def test_local_midnight_moves_events_between_days(store, api):
     # 01:00 UTC on June 11 is 21:00 on June 10 in New York: the day row for
     # June 10 must carry it, not a June 11 row.

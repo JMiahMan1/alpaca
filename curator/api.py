@@ -4327,19 +4327,21 @@ class CuratorAPI:
                 seconds = int(overlap)
                 rows[index]["model_work_seconds"] += seconds
                 model_seconds[index][model] = model_seconds[index].get(model, 0) + seconds
+        hour_labels = _work_hour_labels(bounds, tz_info) if by == "hour" else None
         for index, row in enumerate(rows):
             top = sorted(model_seconds[index].items(), key=lambda kv: (-kv[1], kv[0]))[:3]
             row["top_models"] = [{"model": m, "seconds": s} for m, s in top if s > 0]
             start, end = bounds[index]
             row["period_start"] = start.astimezone(UTC).isoformat(timespec="microseconds")
             row["period_end"] = end.astimezone(UTC).isoformat(timespec="microseconds")
-            local = start.astimezone(tz_info)
             if by == "hour":
-                row["label"] = local.strftime("%Y-%m-%d %H:%M")
-            elif by == "day":
-                row["label"] = local.strftime("%Y-%m-%d")
+                row["label"] = hour_labels[index]
             else:
-                row["label"] = "week of " + local.strftime("%Y-%m-%d")
+                local = start.astimezone(tz_info)
+                if by == "day":
+                    row["label"] = local.strftime("%Y-%m-%d")
+                else:
+                    row["label"] = "week of " + local.strftime("%Y-%m-%d")
         return rows
 
 
@@ -4421,14 +4423,20 @@ def _work_period_bounds(
     """Every period window touching [from_dt, to_dt], in the person's zone.
 
     Days run local midnight to local midnight, so a clock-change day is 23 or
-    25 hours and stays right; weeks start on Monday. Hours step in local wall
-    clock time, so a short day may have fewer or more hours depending on the
-    clock change; a repeated local hour (fall-back) is possible and must be
-    handled by the caller; weeks start on Monday.
+    25 hours and stays right; weeks start on Monday. Hours step in UTC, which
+    is absolute time: every hour of the range appears exactly once, over a
+    clock change no hour is skipped or doubled, and a repeated local hour
+    (fall-back) simply appears as two consecutive windows whose labels the
+    caller tells apart. Weeks start on Monday.
     """
     out: list[tuple[datetime, datetime]] = []
     if by == "hour":
-        current = from_dt.astimezone(tz_info).replace(minute=0, second=0, microsecond=0)
+        # Floor to the local hour, then step in UTC. Adding an hour to a
+        # local time is wall clock arithmetic and would skip or invent an
+        # hour around a clock change; UTC has no clock changes.
+        current = (
+            from_dt.astimezone(tz_info).replace(minute=0, second=0, microsecond=0).astimezone(UTC)
+        )
         while current < to_dt:
             out.append((current, current + timedelta(hours=1)))
             current = current + timedelta(hours=1)
@@ -4466,3 +4474,25 @@ def _previous_work_period_bound(
     else:
         day = start.astimezone(tz_info).date() - timedelta(days=7)
     return (datetime(day.year, day.month, day.day, tzinfo=tz_info), start)
+
+
+def _work_hour_labels(bounds: list[tuple[datetime, datetime]], tz_info: ZoneInfo) -> list[str]:
+    """One label per hour window; a repeated local hour gets its zone suffix.
+
+    Hours step in UTC, so over a fall-back the same wall clock hour appears
+    twice. Each of those rows carries its zone abbreviation (or offset, where
+    the zone has none) so the two are never mistaken for a duplicated row.
+    """
+    base = [start.astimezone(tz_info).strftime("%Y-%m-%d %H:%M") for start, _ in bounds]
+    counts: dict[str, int] = {}
+    for label in base:
+        counts[label] = counts.get(label, 0) + 1
+    labels: list[str] = []
+    for index, (start, _) in enumerate(bounds):
+        if counts[base[index]] == 1:
+            labels.append(base[index])
+            continue
+        local = start.astimezone(tz_info)
+        zone = local.strftime("%Z") or local.strftime("%z")
+        labels.append(f"{base[index]} {zone}" if zone else base[index])
+    return labels
