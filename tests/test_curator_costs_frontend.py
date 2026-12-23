@@ -44,7 +44,7 @@ def costs(browser, request):
 
 def _press(page, selector: str) -> None:
     page.locator(f"{PANEL} {selector}").first.evaluate("button => button.click()")
-    page.wait_for_timeout(900)
+    page.locator(f'{PANEL}:not([aria-busy="true"])').wait_for(timeout=20_000)
 
 
 def test_the_numbers_the_chart_and_the_choices_are_there_and_fit(costs):
@@ -89,3 +89,19 @@ def test_a_long_list_is_short_until_asked(costs):
         assert costs.locator(f"{PANEL} tbody tr").count() == 12
         _press(costs, "[data-costs-more]")
         assert costs.locator(f"{PANEL} tbody tr").count() > 12
+
+
+def test_a_saved_link_opens_the_same_view(browser):
+    page = browser.new_page()
+    page.goto(f"{DASHBOARD_URL}/#costs?period=all&breakdown=model", wait_until="domcontentloaded")
+    page.locator(f"{PANEL} .curator-costs-kpis").wait_for(timeout=30_000)
+    assert page.locator('[data-costs-period="all"]').get_attribute("aria-pressed") == "true"
+    assert page.locator('[data-costs-breakdown="model"]').get_attribute("aria-pressed") == "true"
+
+    page.locator(f'{PANEL}:not([aria-busy="true"])').wait_for(timeout=20_000)
+    page.evaluate("location.hash = '#costs?period=30d&breakdown=kind'")
+    page.locator('[data-costs-breakdown="kind"][aria-pressed="true"]').wait_for(timeout=15_000)
+
+    page.locator('[data-curator-subtab="jobs"]').click()
+    assert page.evaluate("location.hash") == "#curator"
+    page.close()

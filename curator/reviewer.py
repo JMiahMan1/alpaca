@@ -443,6 +443,8 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
         f"{checks_block}"
         f"## Worker report\n{json.dumps(ctx.get('report', {}), sort_keys=True)}\n"
     )
+    # Before the brief: a long diff cuts the end of the prompt off.
+    prompt = prompt.replace("\n\n## Brief ", f"{ctx.get('lessons', '')}\n\n## Brief ", 1)
     raw = prompt.encode("utf-8")
     if len(raw) <= PROMPT_MAX_BYTES:
         return prompt
@@ -497,6 +499,7 @@ def parse_review_verdict(raw_output: str) -> dict[str, Any]:
     verdict = "unparseable"
     summary = ""
     issues: list[dict[str, Any]] = []
+    broken: Any = []
     try:
         data = json.loads(cleaned)
         if isinstance(data, dict):
@@ -504,6 +507,7 @@ def parse_review_verdict(raw_output: str) -> dict[str, Any]:
             if verdict not in {"approved", "needs_fixes", "rejected"}:
                 verdict = "unparseable"
             summary = str(data.get("summary") or "")
+            broken = data.get("lessons_broken")
             raw_issues = data.get("issues") or []
             if isinstance(raw_issues, list):
                 for item in raw_issues:
@@ -526,6 +530,7 @@ def parse_review_verdict(raw_output: str) -> dict[str, Any]:
         "verdict": verdict,
         "summary": summary,
         "issues": issues,
+        "lessons_broken": broken if isinstance(broken, list) else [],
     }
 
 

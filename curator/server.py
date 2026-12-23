@@ -77,7 +77,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, fields
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -120,6 +120,7 @@ from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_cavea
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route, write_fixup_brief
 from .scheduler import DISPATCH_RESCAN_S, JobDispatcher
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
+from .shrink import shrink_pass
 from .store import (
     MAX_REMINDER_METADATA_BYTES,
     MAX_REMINDER_TEXT_CHARS,
@@ -235,6 +236,13 @@ JobRunner = Callable[[CuratorAPI, RunRequest, str], Any]
 class ReviewRequest(BaseModel):
     decision: Literal["accepted", "accepted_with_fixes", "rejected"]
     note: str = Field(default="", max_length=500)
+
+
+class LessonRequest(BaseModel):
+    problem: str | None = Field(default=None, max_length=300)
+    advice: str | None = Field(default=None, max_length=300)
+    project: str | None = Field(default=None, max_length=60)
+    state: str | None = Field(default=None, max_length=20)
 
 
 class AIReviewRequest(BaseModel):
@@ -1085,6 +1093,10 @@ def create_app(
     # started; the API reads it through this hook when enriching job rows.
     curator.wait_reason_for = jobs_pool.wait_reason
     curator.queued_reason_for = jobs_pool.queued_reason
+    # The watchdog kicks only jobs the dispatcher does not hold any more:
+    # a tracked job waits on its gates and the rescan starts it when a route
+    # frees, an untracked one would sit queued forever.
+    curator.supervisor.dispatcher_tracks = jobs_pool.tracks
     pending: set[str] = set()
     pending_lock = threading.Lock()
     # Auto AI review of finished/pushed jobs (CURATOR_AUTO_AI_REVIEW).
@@ -1396,6 +1408,48 @@ def create_app(
 
     app.state.resume_interrupted = resume_interrupted
 
+    def resubmit_queued(job_id: str) -> bool:
+        """Put a queued job the dispatcher lost back in front of it.
+
+        The watchdog kicks a job that sat queued past the stuck window with
+        no dispatch attempt: its queue entry is gone, so nothing would ever
+        start it. Rebuild the request from the stored row (the same read the
+        restart resume uses) and submit it again; the capacity gates hold it
+        while every fitting route is full and the rescan starts it the moment
+        one frees. False when the job is no longer queued or already pending.
+        """
+        row = curator.store.fetchone(
+            "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by, requested_model,"
+            " min_context, needs_vision, small_fix, owner_scope, harness, created_at FROM jobs"
+            " WHERE id=? AND state='queued'",
+            (job_id,),
+        )
+        if row is None:
+            return False
+        with pending_lock:
+            if job_id in pending:
+                return False
+        run = request_from_row(row)
+        is_local, group = classify_job(curator, run)
+        groups = eligible_groups(curator, run)
+        created_at = iso_to_epoch(row["created_at"]) if row.get("created_at") else time.time()
+        with pending_lock:
+            pending.add(job_id)
+        jobs_pool.submit(
+            lambda _run=run, _job_id=job_id: run_submitted(_run, _job_id),
+            lane=run.lane,
+            priority=run.priority,
+            job_id=job_id,
+            worktree=run.worktree,
+            is_local=is_local,
+            group=group,
+            groups=groups,
+            created_at=created_at,
+        )
+        return True
+
+    app.state.resubmit_queued = resubmit_queued
+
     def _pick_committed_and_pushed_job() -> str | None:
         """Pick at most one done job whose latest review is committed_and_pushed
         and which has not yet been AI reviewed after the latest sent_back.
@@ -1541,6 +1595,23 @@ def create_app(
         except Exception:
             log.exception("curator sweep worktree cleanup failed")
 
+        # 4) Old choices into the small shape, at most a minute per sweep.
+        try:
+            shrunk = shrink_pass(curator.store, stop=is_drain_active)
+            if shrunk["selections_rewritten"] or shrunk["events_rewritten"] or shrunk["reclaimed"]:
+                log.info("curator sweep shrank the database: %s", shrunk)
+        except Exception:
+            log.exception("curator sweep shrink pass failed")
+
+        # 5) Lessons from the reviews that came in since the last sweep.
+        if not is_drain_active():
+            try:
+                learned = curator.learn_from_reviews()
+                if any(step["reviews"] for step in learned["learned"]) or learned["rewritten"]:
+                    log.info("curator sweep learned from reviews: %s", learned)
+            except Exception:
+                log.exception("curator sweep learning failed")
+
         return {"routes": report.routes, "probed": probed, "waiting": max(0, len(candidates) - max_probes)}
 
     def is_drain_active() -> bool:
@@ -1599,6 +1670,13 @@ def create_app(
             try:
                 actions = curator.supervisor.watchdog_tick()
                 for action in actions:
+                    if action.get("action") == "requeue_kicked":
+                        # Not an escalation: the job goes back in front of the
+                        # dispatcher and stays queued.
+                        kicked = str(action.get("job_id") or "")
+                        if kicked and resubmit_queued(kicked):
+                            log.warning("curator watchdog re-queued a stranded job: %s", kicked)
+                        continue
                     log.warning("curator watchdog escalated job: %s", action)
             except Exception:
                 log.exception("curator watchdog failed")
@@ -1876,7 +1954,35 @@ def create_app(
         return {"status": "ok", "service": "alpaca-curator", "version": __version__,
                 "auth": bool(_token()), "db": str(curator.store.path),
                 "awaiting_review_count": backlog["awaiting_review_count"],
-                "oldest_unreviewed_age_s": backlog["oldest_unreviewed_age_s"]}
+                "oldest_unreviewed_age_s": backlog["oldest_unreviewed_age_s"],
+                "database": curator.store.database_size()}
+
+    @app.get("/api/database", dependencies=auth)
+    def database() -> dict[str, Any]:
+        """The database's size and largest tables; reads every page, so not part of /health."""
+        return curator.store.database_stats()
+
+    @app.get("/api/lessons", dependencies=auth)
+    def lessons() -> dict[str, Any]:
+        """What was learned from reviews, with how often it was shown and came back."""
+        return {"lessons": curator.lessons.overview()}
+
+    @app.post("/api/lessons", dependencies=auth, status_code=201)
+    def add_lesson(body: LessonRequest) -> dict[str, Any]:
+        try:
+            return curator.lessons.add(body.problem or "", body.advice or "", project=body.project or "",
+                                       state=body.state or "active")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/lessons/{lesson_id}", dependencies=auth)
+    def change_lesson(lesson_id: str, body: LessonRequest) -> dict[str, Any]:
+        try:
+            return curator.lessons.change(lesson_id, **body.model_dump())
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="no such lesson") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/routes", dependencies=auth)
     def routes() -> dict[str, Any]:
@@ -2603,6 +2709,19 @@ def create_app(
             if state != "all" and row.get("state") == "awaiting_review" and not head_sha:
                 continue
 
+            # A stopped job is listed only when it truly asks a person: while
+            # automatic tries are left it goes on by itself, so it must not
+            # look like it waits for one. Finishing work without a verdict is
+            # the other thing a person is here for (awaiting_review above).
+            row_state = str(row.get("state") or "")
+            status: dict[str, Any] = {"recovery_try": 0, "continues_at": None, "asks_person": False}
+            if row_state in self_recovery.STOPPED_STATES:
+                status = self_recovery.stop_status(
+                    curator.store, row, curator.clock(), alive=curator.supervisor._cancel_observer_alive
+                )
+                if not status["asks_person"]:
+                    continue
+
             additions = deletions = files_changed = 0
             binary_files = 0
             actual_base = ""
@@ -2663,6 +2782,13 @@ def create_app(
                 "updated_at": row.get("updated_at"),
                 "rounds": int(rounds_row["n"]) if rounds_row else 0,
                 "ai_verdict": verdict_row["decision"] if verdict_row else None,
+                "recovery_try": status["recovery_try"],
+                "continues_at": (
+                    datetime.fromtimestamp(status["continues_at"], tz=UTC).isoformat()
+                    if status["continues_at"]
+                    else None
+                ),
+                "asks_person": status["asks_person"],
             })
 
         # Apply limit after filtering

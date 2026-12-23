@@ -103,7 +103,7 @@ def test_migration_chain_upgrades_a_database_at_version_8(tmp_path):
     conn.close()
     store = Store(path)
     # Opening the database runs every later migration.
-    assert store.schema_version == 19
+    assert store.schema_version == 20
     tables = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"reminders", "job_subscriptions", "subscription_event_receipts"} <= tables
     indexes = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='index'")}
@@ -111,9 +111,9 @@ def test_migration_chain_upgrades_a_database_at_version_8(tmp_path):
     store.close()
 
 
-def test_migrations_tuple_registers_019_last():
-    assert len(store_mod._MIGRATIONS) == 19
-    assert store_mod._MIGRATIONS[-1] is store_mod._migration_019
+def test_migrations_tuple_registers_020_last():
+    assert len(store_mod._MIGRATIONS) == 20
+    assert store_mod._MIGRATIONS[-1] is store_mod._migration_020
     # Migration 009 is preserved untouched; 010+ are appended after it.
     assert store_mod._MIGRATIONS[8] is store_mod._migration_009
     # The first eight are untouched by phase two.
@@ -717,6 +717,11 @@ def test_reminder_parked_after_three_failures_to_dead_session(store):
     row, _ = store.create_reminder(
         harness="opencode", session_id="dead_session", text="t", due_at=NOW, cwd="/w"
     )
+    later, _ = store.create_reminder(
+        harness="opencode", session_id="dead_session", text="later", due_at="2099-01-01T00:00:00+00:00", cwd="/w"
+    )
+    dead = store.create_subscription(harness="opencode", session_id="dead_session")
+    other = store.create_subscription(harness="opencode", session_id="living_session")
 
     # First attempt: fails, requeued with backoff
     counts1 = notifier.process_reminders_once(NOW_EPOCH)
@@ -742,6 +747,10 @@ def test_reminder_parked_after_three_failures_to_dead_session(store):
     assert stored3["attempts"] == 3
     assert "session unavailable after 3 attempts" in stored3["last_error"]
     assert stored3["next_attempt_at"] is None  # no more retries
+    # Its subscriptions end with it, so no new reminders are written for nobody.
+    assert store.get_subscription(dead["id"])["status"] == "cancelled"
+    assert store.get_subscription(other["id"])["status"] == "active"
+    assert store.get_reminder(later["id"])["status"] == "cancelled"
 
     # Fourth tick: should not attempt delivery again (already parked)
     counts4 = notifier.process_reminders_once(next_attempt2 + 60)
@@ -1182,7 +1191,7 @@ def test_migration_010_upgrades_a_database_at_version_9(tmp_path):
     conn.commit()
     conn.close()
     store = Store(path)
-    assert store.schema_version == 19
+    assert store.schema_version == 20
     tables = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='table'")}
     assert "subscription_event_receipts" in tables
     cols = {row["name"] for row in store.fetchall("PRAGMA table_info(subscription_event_receipts)")}

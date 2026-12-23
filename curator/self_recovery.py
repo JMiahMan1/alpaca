@@ -116,14 +116,64 @@ def decide(store: Store, job: dict[str, Any], now: float, *, alive: Callable[[di
         return Decision("leave", "worktree or brief is gone")
     if not _git(worktree, "rev-parse", "--git-dir"):
         return Decision("leave", "the folder is no longer a git worktree")
-    row = store.fetchone("SELECT COUNT(*) AS n FROM job_events WHERE job_id=? AND type='JOB_RECOVERED'", (job_id,))
-    tries = int(row["n"]) if row else 0
+    tries = recovery_try(store, job_id)
     if tries >= max_recoveries():
         return Decision("ask", stop["reason"], tries)
-    delay = RECOVERY_DELAYS_S[min(tries, len(RECOVERY_DELAYS_S) - 1)]
-    if now - stop["at"] < delay or alive(job):
+    if now - stop["at"] < next_delay(tries) or alive(job):
         return Decision("wait", stop["reason"], tries)
     return Decision("continue", stop["reason"], tries)
+
+
+def recovery_try(store: Store, job_id: str) -> int:
+    """Automatic tries this job already used (JOB_RECOVERED events)."""
+    row = store.fetchone("SELECT COUNT(*) AS n FROM job_events WHERE job_id=? AND type='JOB_RECOVERED'", (job_id,))
+    return int(row["n"]) if row else 0
+
+
+def next_delay(tries: int) -> float:
+    """Wait before the next automatic try; the only copy of that rule."""
+    return RECOVERY_DELAYS_S[min(max(0, tries), len(RECOVERY_DELAYS_S) - 1)]
+
+
+#: Leave reasons that mean a person must decide; no automatic try will come.
+PERSON_NEEDED_REASONS = (
+    *FINAL_REASONS,
+    "stopped too long ago",
+    "worktree or brief is gone",
+    "no longer a git worktree",
+)
+
+
+def stop_status(
+    store: Store, job: dict[str, Any], now: float, *, alive: Callable[[dict[str, Any]], bool]
+) -> dict[str, Any]:
+    """How one stopped job presents itself: the next try, and whether a person is asked.
+
+    This is the read side of :func:`decide` and shares every rule with it:
+    the try count comes from :func:`recovery_try`, the next try time from
+    :func:`next_delay`, and a person is asked exactly when decide would ask
+    (the tries are exhausted) or when a leave reason means no automatic try
+    can ever come. ``continues_at`` is a wall-clock epoch or None.
+    """
+    job_id = str(job["id"])
+    tries = recovery_try(store, job_id)
+    if str(job.get("state")) not in STOPPED_STATES:
+        return {"recovery_try": tries, "continues_at": None, "asks_person": False}
+    exhausted = store.fetchone(
+        "SELECT 1 FROM job_events WHERE job_id=? AND type='RECOVERY_EXHAUSTED' LIMIT 1", (job_id,)
+    )
+    decision = decide(store, job, now, alive=alive)
+    if decision.action in ("wait", "continue"):
+        stop = _last_stop(store, job_id)
+        continues_at = (stop["at"] + next_delay(tries)) if stop else None
+        return {"recovery_try": tries, "continues_at": continues_at, "asks_person": False}
+    if decision.action == "ask":
+        return {"recovery_try": tries, "continues_at": None, "asks_person": True}
+    # Leave: a person is asked only when the reason says no automatic try
+    # can ever come (final reason, outside the window) or a question is
+    # already on record.
+    asks = bool(exhausted) or any(text in decision.reason for text in PERSON_NEEDED_REASONS)
+    return {"recovery_try": tries, "continues_at": None, "asks_person": asks}
 
 
 def original_brief(text: str) -> str:

@@ -26,9 +26,12 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from . import self_recovery
 from .catalog import Catalog, RefreshReport
+from .compact import recheck_event_payload, selection_event_payload
 from .events import event_line
 from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
+from .lessons import LessonBook
 from .policy import (
     NOT_A_CHAT_MODEL,
     Constraints,
@@ -563,6 +566,7 @@ class CuratorAPI:
             probe_runner=self.probes,
             harness_for=self.harness_for,
         )
+        self.lessons = LessonBook(self.store, redact=_redact_line)
 
     def _quiesce_entry(self, entry: Any) -> None:
         """Router quiesce: interrupt the session a same-route retry left behind."""
@@ -2300,6 +2304,9 @@ class CuratorAPI:
             "attempts": job.get("attempts"),
             "commits": job.get("commits"),
             "last_commit": job.get("last_commit"),
+            "recovery_try": job.get("recovery_try", 0),
+            "continues_at": job.get("continues_at"),
+            "asks_person": job.get("asks_person", False),
             "report_exists": exists,
             "report_summary": self._report_summary(data),
             "is_local_model": is_local_model(job.get("model"), job.get("model_provider_id")),
@@ -2626,6 +2633,33 @@ class CuratorAPI:
                     "session_id": session_id,
                 }
             )
+
+        # Recovery view: while automatic tries are left, a stopped job must
+        # not look like it asks a person. The fields come from the same rule
+        # the self-recovery loop decides with, never a second copy.
+        recovered = self.store.fetchall(
+            f"SELECT job_id, COUNT(*) AS n FROM job_events WHERE job_id IN ({marks})"
+            " AND type='JOB_RECOVERED' GROUP BY job_id",
+            job_ids,
+        )
+        try_counts = {str(r["job_id"]): int(r["n"]) for r in recovered}
+        now = self.clock()
+        for row in rows:
+            job_id = str(row["id"])
+            row["recovery_try"] = try_counts.get(job_id, 0)
+            row["continues_at"] = None
+            row["asks_person"] = False
+            if row.get("state") in self_recovery.STOPPED_STATES:
+                status = self_recovery.stop_status(
+                    self.store, row, now, alive=self.supervisor._cancel_observer_alive
+                )
+                row["recovery_try"] = status["recovery_try"]
+                row["continues_at"] = (
+                    datetime.fromtimestamp(status["continues_at"], tz=UTC).isoformat()
+                    if status["continues_at"]
+                    else None
+                )
+                row["asks_person"] = status["asks_person"]
         return rows
 
     def record_review(self, job_id: str, decision: str, note: str) -> dict[str, Any]:
@@ -3008,7 +3042,7 @@ class CuratorAPI:
         commit_sha: str | None = None,
         repo_dir: str | None = None,
         timeout: float = DEFAULT_REVIEWER_TIMEOUT_S,
-        checks: list[dict[str, Any]] | None = None,
+        lessons: str = "",
     ) -> str:
         """Run the selected reviewer route and return raw text output.
 
@@ -3032,17 +3066,19 @@ class CuratorAPI:
         from .probes import harness_executor
 
         probe = harness_executor(self.harness, worktree)
-        prompt = build_review_prompt(
-            collect_review_context(
-                worktree,
-                base_sha,
-                brief_path,
-                report_path,
-                commit_sha=commit_sha,
-                repo_dir=repo_dir,
-                checks=checks,
-            )
+        context = collect_review_context(
+            worktree,
+            base_sha,
+            brief_path,
+            report_path,
+            commit_sha=commit_sha,
+            repo_dir=repo_dir,
         )
+        prompt = build_review_prompt({**context, "lessons": lessons})
+        room = int(reviewer_route.get("context_tokens") or 0)
+        if room and str(reviewer_route.get("privacy_class") or "") == "local" and len(prompt) // 3 + 2000 > room:
+            # About 3 characters a token for code, and room for the answer: the proxy would only refuse it.
+            raise RuntimeError(f"the review does not fit into {room} tokens")
         with self._local_probe_guard(reviewer_route):
             result = probe(reviewer_model, prompt, timeout, worktree)
         return getattr(result, "stdout", str(result)) if hasattr(result, "stdout") else str(result)
@@ -3061,6 +3097,38 @@ class CuratorAPI:
         except (OSError, subprocess.TimeoutExpired, LocalProbeBusy, RuntimeError):
             return parse_review_verdict("")
         return parse_review_verdict(str(getattr(result, "stdout", result)))
+
+    def learn_from_reviews(self, questions: int = 2) -> dict[str, Any]:
+        """Let a free online model turn the next reviews into lessons; never a local model."""
+        import tempfile
+
+        from .probes import harness_executor
+
+        def ask(prompt: str) -> str | None:
+            routes = rank_reviewer_routes(self, {"id": "", "privacy": "dev", "kind": "reasoning_planning"}, limit=5)
+            online = [route for route in routes if str(route.get("privacy_class") or "") != "local"]
+            for route in online[:2]:
+                with tempfile.TemporaryDirectory(prefix="curator-lessons-") as folder:
+                    try:
+                        result = harness_executor(self.harness, folder)(
+                            self._reviewer_route_model(route), prompt, RESTATE_TIMEOUT_S, folder
+                        )
+                    except (OSError, subprocess.TimeoutExpired, RuntimeError) as exc:
+                        log.info("lessons: %s did not answer: %s", route.get("native_id"), type(exc).__name__)
+                        continue
+                answer = str(getattr(result, "stdout", result) or "")
+                if answer.strip():
+                    return answer
+            return None
+
+        report: dict[str, Any] = {"retired": self.lessons.retire_old(), "learned": []}
+        for _ in range(questions):
+            step = self.lessons.learn(ask)
+            report["learned"].append(step)
+            if not step["reviews"]:
+                break
+        report["rewritten"] = self.lessons.rewrite_one(ask)
+        return report
 
     def _find_repo_dir_containing(self, commit_sha: str) -> str | None:
         """Resolve a repo dir from CURATOR_WORKTREE_ROOTS that contains commit_sha."""
@@ -3350,12 +3418,6 @@ class CuratorAPI:
             self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "no_attempt"})
             return {"status": "skipped_no_attempt", "reviewer_model": None}
 
-        # Parse check results from the job row for the reviewer.
-        check_results_json = job.get("check_results_json")
-        checks: list[dict[str, Any]] = []
-        if check_results_json:
-            checks = json.loads(check_results_json) if isinstance(check_results_json, str) else list(check_results_json)
-
         # Resolve the base SHA. An old job may lack base_sha: allow the review
         # when the worktree has a commit or a COMMIT event, and fall back to
         # "HEAD~1" for the diff when base_sha is empty.
@@ -3445,7 +3507,6 @@ class CuratorAPI:
                 report_path,
                 commit_sha=commit_sha,
                 repo_dir=effective_repo_dir,
-                checks=checks,
             )
             if not ctx["diff"] and not has_worktree_commit:
                 return {"status": "no_diff_available", "reviewer_model": None}
@@ -3464,7 +3525,7 @@ class CuratorAPI:
                         commit_sha=commit_sha,
                         repo_dir=effective_repo_dir,
                         timeout=DEFAULT_REVIEWER_TIMEOUT_S,
-                        checks=checks,
+                        lessons=self.lessons.prompt_for_reviewer(job_id),
                     )
                 except OSError as exc:
                     # OSError at launch (e.g., errno 7 "Argument list too long") is a Curator
@@ -3506,6 +3567,7 @@ class CuratorAPI:
                     )
                     tried.append({"model": reviewer_model, "error": "unparseable"})
                     continue
+                self.lessons.record_broken(job_id, verdict.get("lessons_broken"))
                 # A valid verdict: proceed as before and stop trying candidates.
                 handled = self._handle_reviewer_verdict(
                     job,
@@ -3623,16 +3685,15 @@ class CuratorAPI:
         self.supervisor.emit(
             job_id,
             "CAPABLE_MODEL_RECHECK",
-            {
-                "job_id": job_id,
-                "reason": reason,
-                "catalog_refreshed": refreshed,
-                "refresh_throttled": cooldown_left > 0,
-                "capable_routes": [candidate.route.get("native_id") for candidate in selection.ranked],
-                "excluded": [item.as_dict() for item in selection.excluded],
-                "found": bool(selection.ranked),
-                "group_with_capacity": free_group,
-            },
+            recheck_event_payload(
+                job_id,
+                reason,
+                refreshed,
+                cooldown_left > 0,
+                [candidate.as_dict() for candidate in selection.ranked],
+                [item.as_dict() for item in selection.excluded],
+                free_group,
+            ),
         )
         return selection
 
@@ -3691,13 +3752,13 @@ class CuratorAPI:
         supervisor.emit(
             job_id,
             "SELECTION",
-            {
-                "selection_id": selection.selection_id,
-                "ranked": [candidate.route.get("native_id") for candidate in selection.ranked],
-                "excluded": [item.as_dict() for item in selection.excluded],
-                "paid_disposition": selection.paid_disposition,
-                "reasons": selection.reasons,
-            },
+            selection_event_payload(
+                selection.selection_id,
+                [candidate.as_dict() for candidate in selection.ranked],
+                [item.as_dict() for item in selection.excluded],
+                selection.paid_disposition,
+                selection.reasons,
+            ),
         )
         if not selection.ranked:
             # One final fresh recheck of all capable models before declaring

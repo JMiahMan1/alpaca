@@ -282,12 +282,18 @@ document.addEventListener('DOMContentLoaded', () => {
         return display.substring(0, head) + '…' + display.substring(display.length - tail);
     }
 
+    /** The tab an address opens: "#costs?period=all" is a saved view inside the Curator tab. */
+    function tabOfHash() {
+        const name = window.location.hash.substring(1).split('?')[0];
+        return name === 'costs' ? 'curator' : name;
+    }
+
     // Tab Navigation Logic
     function switchTab(tabName) {
         activeTab = tabName;
         
         // Update URL hash without causing page reload
-        if (window.location.hash !== `#${tabName}`) {
+        if (tabOfHash() !== tabName) {
             history.replaceState(null, null, `#${tabName}`);
         }
         
@@ -12007,7 +12013,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }, 3000);
 
     // Initial tab routing based on URL hash
-    const initialHash = window.location.hash.substring(1);
+    const initialHash = tabOfHash();
     const validTabs = Array.from(document.querySelectorAll('.main-tabs .nav-tab')).map(b => b.dataset.tab);
     if (window.alpacaNav && typeof window.alpacaNav.initialTab === 'function') {
         switchTab(window.alpacaNav.initialTab(initialHash, validTabs, window.alpacaNav.store));
@@ -13463,7 +13469,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Listen for hashchange event to handle back/forward navigation
     window.addEventListener('hashchange', () => {
-        const hash = window.location.hash.substring(1);
+        const hash = tabOfHash();
         if (validTabs.includes(hash)) {
             switchTab(hash);
         }
