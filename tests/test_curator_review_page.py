@@ -317,3 +317,27 @@ for (const name of ['escapeHtml', 'formatDuration', 'parseStructuredDiff', 'buil
 }
 """
     )
+
+
+def test_create_review_queue_item_element():
+    run_node(
+        """
+const review = {
+    job_id: 'job_123',
+    title: 'Fix the bug',
+    why: 'Tests failing',
+    question: 'Should we merge?',
+    additions: 10,
+    deletions: 5,
+    updated_at: new Date(Date.now() - 3600000).toISOString(),
+};
+// This tests the DOM-based function would work (structure only)
+// The actual function requires document, so we test the HTML string version
+const html = c.buildReviewQueueItem(review);
+assert.ok(html.includes('data-review-job="job_123"'));
+assert.ok(html.includes('Fix the bug'));
+assert.ok(html.includes('Tests failing'));
+assert.ok(html.includes('Should we merge?'));
+assert.ok(html.includes('+10 -5'));
+"""
+    )

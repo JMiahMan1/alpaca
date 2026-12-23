@@ -1538,6 +1538,7 @@ if (typeof module !== 'undefined' && module.exports) {
         severityLabel,
         parseStructuredDiff,
         buildReviewQueueItem,
+        showVerdictPanel,
     };
 }
 
