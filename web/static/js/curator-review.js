@@ -1854,6 +1854,12 @@ function populateHeader(review) {
     if (brief && review.brief) {
         brief.textContent = review.brief;
         briefContainer.classList.remove('d-none');
+    } else {
+        // Show placeholder when no brief available
+        if (brief) {
+            brief.textContent = 'No brief available - add a brief via the curator API';
+            briefContainer.classList.remove('d-none');
+        }
     }
 }
 
