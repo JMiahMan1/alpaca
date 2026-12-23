@@ -898,6 +898,21 @@ class WorkerReport:
             "ended_because": self.ended_because,
         }
 
+    def open_items_text(self) -> str:
+        """Which items are still open, for the model that goes on with them.
+
+        It also tells progress from standing still: a report with fewer open
+        items than the last one is not the same failure again.
+        """
+        if not self.checklist:
+            return ": the report has no checklist"
+        still_open = [
+            " ".join(str(item.get("item") or "an item without a name").split())[:160]
+            for item in self.checklist
+            if isinstance(item, dict) and str(item.get("status") or "").strip().lower() in _NOT_DONE_STATUSES
+        ]
+        return f"; still open ({len(still_open)}): " + " | ".join(still_open) if still_open else ""
+
     def checklist_accounted(self) -> bool:
         """Every checklist item is accounted for, with per-item evidence.
 
@@ -3615,7 +3630,7 @@ class Supervisor:
             if not report.test_counts:
                 reasons.append("worker report names no verification counts")
             if not report.checklist_accounted():
-                reasons.append("brief checklist items are not all accounted for")
+                reasons.append("brief checklist items are not all accounted for" + report.open_items_text())
             if report.background_processes:
                 reasons.append(f"background processes still reported: {report.background_processes}")
             if report.ended_because not in ("complete", "checkpoint"):

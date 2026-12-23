@@ -17,6 +17,7 @@ from curator.store import Store, epoch_to_iso, iso_to_epoch
 from curator.supervisor import (
     Supervisor,
     SupervisorConfig,
+    WorkerReport,
     max_verification_failures,
     watchdog_config_from_env,
 )
@@ -389,3 +390,15 @@ def test_watchdog_judges_a_model_by_its_own_failures(store, worktree, harness, t
 
     state = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"]
     assert state == ("needs_human" if stopped else "running")
+
+
+def test_a_refused_report_names_the_points_that_are_still_open():
+    done = {"item": "1. Count the cards", "status": "done"}
+    second = {"item": "2. Show the sizes", "status": "not done"}
+    third = {"item": "3. Write the docs", "status": "pending"}
+    before = WorkerReport(checklist=[done, second, third]).open_items_text()
+    after = WorkerReport(checklist=[done, {**second, "status": "done"}, third]).open_items_text()
+
+    assert "2. Show the sizes" in before and "3. Write the docs" in before and "Count the cards" not in before
+    assert after != before, "finishing a point must not look like the same failure again"
+    assert "no checklist" in WorkerReport(checklist=[]).open_items_text()
