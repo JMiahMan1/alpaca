@@ -569,6 +569,97 @@ class TestProviderOverviewShapeThePageReads:
         assert google["next_check_time"] is None
 
 
+class TestProviderOverviewStatusLogic:
+    """provider_overview status: open_now if any route ok, else closed_until, else slow."""
+
+    def test_open_now_when_any_route_ok(self, tmp_path):
+        """If any route for the provider answered ok, status is open_now."""
+        from curator.api import CuratorAPI
+        from curator.catalog import Catalog
+
+        store = Store(tmp_path / "test.db")
+        try:
+            catalog = Catalog(store)
+            catalog.reconcile([
+                route_from_native("google/gemini-1"),
+                route_from_native("google/gemini-2"),
+            ])
+            # Route 1: ok
+            store.execute(
+                "UPDATE routes SET direct_probe_state='ok', direct_probe_at='2026-01-01T00:00:00+00:00' WHERE native_id=?",
+                ("google/gemini-1",),
+            )
+            # Route 2: slow (2+ failures)
+            store.execute(
+                "UPDATE routes SET direct_probe_state='quota_exhausted', direct_probe_at='2026-01-01T00:00:00+00:00', direct_probe_consecutive_failures=2 WHERE native_id=?",
+                ("google/gemini-2",),
+            )
+
+            api = CuratorAPI(store)
+            google = next(p for p in api.provider_overview()["providers"] if p["provider"] == "google")
+            assert google["direct_probe_status"] == "open_now"
+        finally:
+            store.close()
+
+    def test_closed_until_when_no_ok_but_throttled(self, tmp_path):
+        """If no route ok but at least one throttled with reset, status is closed_until."""
+        from curator.api import CuratorAPI
+        from curator.catalog import Catalog
+
+        store = Store(tmp_path / "test.db")
+        try:
+            catalog = Catalog(store)
+            catalog.reconcile([
+                route_from_native("google/gemini-1"),
+                route_from_native("google/gemini-2"),
+            ])
+            # Route 1: quota_exhausted with reset
+            store.execute(
+                "UPDATE routes SET direct_probe_state='quota_exhausted', direct_probe_at='2026-01-01T00:00:00+00:00', direct_probe_reset_at='2026-01-02T00:00:00+00:00' WHERE native_id=?",
+                ("google/gemini-1",),
+            )
+            # Route 2: rate_limited with reset
+            store.execute(
+                "UPDATE routes SET direct_probe_state='rate_limited', direct_probe_at='2026-01-01T00:00:00+00:00', direct_probe_reset_at='2026-01-02T00:00:00+00:00' WHERE native_id=?",
+                ("google/gemini-2",),
+            )
+
+            api = CuratorAPI(store)
+            google = next(p for p in api.provider_overview()["providers"] if p["provider"] == "google")
+            assert google["direct_probe_status"] == "closed_until"
+        finally:
+            store.close()
+
+    def test_slow_when_no_ok_no_throttled_but_slow_route(self, tmp_path):
+        """If no route ok, no throttled, but a route with 2+ failures, status is slow."""
+        from curator.api import CuratorAPI
+        from curator.catalog import Catalog
+
+        store = Store(tmp_path / "test.db")
+        try:
+            catalog = Catalog(store)
+            catalog.reconcile([
+                route_from_native("google/gemini-1"),
+                route_from_native("google/gemini-2"),
+            ])
+            # Route 1: transport_error (1 failure)
+            store.execute(
+                "UPDATE routes SET direct_probe_state='transport_error', direct_probe_at='2026-01-01T00:00:00+00:00', direct_probe_consecutive_failures=1 WHERE native_id=?",
+                ("google/gemini-1",),
+            )
+            # Route 2: quota_exhausted with 2 failures (slow)
+            store.execute(
+                "UPDATE routes SET direct_probe_state='quota_exhausted', direct_probe_at='2026-01-01T00:00:00+00:00', direct_probe_consecutive_failures=2 WHERE native_id=?",
+                ("google/gemini-2",),
+            )
+
+            api = CuratorAPI(store)
+            google = next(p for p in api.provider_overview()["providers"] if p["provider"] == "google")
+            assert google["direct_probe_status"] == "slow"
+        finally:
+            store.close()
+
+
 class TestProbeAllDirect:
     """Tests for probe_all_direct CLI command."""
 

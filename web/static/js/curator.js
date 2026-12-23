@@ -2090,7 +2090,7 @@ if (typeof document !== 'undefined') {
                     getJson('provider-overview').catch(() => ({ providers: [] })),
                 ]);
                 errorMessage = '';
-                lastPayload = { health, routes, jobs, trackRecord, providerStatus, pricingSummary };
+                lastPayload = { health, routes, jobs, trackRecord, providerStatus, pricingSummary, providerOverview };
                 const details = root.querySelector('details.curator-details:not(.curator-preview)');
                 if (details) routesOpen = details.open;
                 const preview = root.querySelector('details.curator-preview');

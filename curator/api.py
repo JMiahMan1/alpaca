@@ -1002,18 +1002,32 @@ class CuratorAPI:
                 if dp_failures >= 2:
                     slow_count += 1
 
-            # Determine overall status
-            if slow_count > 0:
-                status = "slow"
-            elif last_answer == "ok":
+            # Determine overall status per brief:
+            # open_now if ANY route answered ok, else closed_until, else slow
+            any_ok = any(
+                (route.get("direct_probe_state") or "") == "ok"
+                for route in routes
+            )
+            any_closed_until = any(
+                (route.get("direct_probe_state") or "") in {"quota_exhausted", "capacity_limited", "rate_limited"}
+                and route.get("direct_probe_reset_at")
+                for route in routes
+            )
+            any_slow = slow_count > 0
+
+            if any_ok:
                 status = "open_now"
-            elif last_answer in {"quota_exhausted", "capacity_limited", "rate_limited"} and closed_until:
+            elif any_closed_until:
                 status = "closed_until"
+            elif any_slow:
+                status = "slow"
             elif last_answer == "paid_only":
                 status = "paid_only"
             elif last_answer == "probe_failed":
                 status = "unknown"  # probe_failed doesn't demote
             elif last_answer == "unknown":
+                status = "unknown"
+            else:
                 status = "unknown"
 
             free_routes = sum(1 for r in routes if is_free_route(r))
