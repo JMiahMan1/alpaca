@@ -117,13 +117,27 @@ def _build_native_rating_lookup(roster: Any) -> dict[str, float]:
     return lookup
 
 
-def _get_review_rating(lookup: dict[str, float], native_id: str) -> float:
+def _get_review_rating(lookup: dict[str, float], native_id: str,
+                       roster: Any | None = None) -> float:
     """Get review rating for a native_id, falling back to family prior if unknown.
 
-    If the model has no review rating (not in lookup), return 0.0.
-    The caller should handle the family prior fallback.
+    If the model has no review rating in the lookup, return the family prior from
+    the roster card (if available), otherwise return 0.0.  The family prior is
+    preferred over 0.0 so that unknown models are not automatically ranked below
+    known-bad models.
     """
-    return lookup.get(native_id, 0.0)
+    rating = lookup.get(native_id)
+    if rating is not None and rating != 0.0:
+        return rating
+    # Unknown or 0.0: try family prior from roster
+    if roster is not None:
+        for card in roster.get_all_cards().values():
+            if card.native_id == native_id:
+                review_detail = card.get_rating_detail("review")
+                if review_detail and "family_prior" in review_detail:
+                    return review_detail["family_prior"]
+                break
+    return 0.0
 
 
 def _author_model(curator: Any, job: dict[str, Any]) -> str:
