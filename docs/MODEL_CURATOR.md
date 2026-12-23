@@ -1404,8 +1404,17 @@ jobs that show:
 - excessive attempts (`CURATOR_JOB_MAX_ATTEMPTS_TOTAL`, default 30)
 - excessive route fallthroughs (`CURATOR_JOB_MAX_FALLTHROUGHS`, default 20)
 - repeated identical verification failures (uses `CURATOR_MAX_VERIFICATION_FAILURES`)
-- capacity requeue loops (`CURATOR_JOB_MAX_REQUEUE_LOOPS`, default 10) or a queued
-  job stuck after requeues for `CURATOR_JOB_STUCK_QUEUED_S` seconds (default 1800)
+- capacity requeue loops (`CURATOR_JOB_MAX_REQUEUE_LOOPS`, default 10), counting only runs that tried a model
+
+A queued job is never stopped for waiting, however long no free model has room. If the dispatcher no longer
+holds a queued job after `CURATOR_JOB_STUCK_QUEUED_S` seconds (default 1800), the job is put back in front of
+it (`JOB_REQUEUE_KICKED`).
+
+A stopped job shows `continues_at` and `recovery_try` while it goes on by itself. `asks_person` is true only when no
+automatic try is left or possible; only then is it listed in `/api/reviews` and sent as a notification.
+
+Separately, one attempt stops after 30 minutes (`CURATOR_MAX_RUNTIME_S`). While it still changes files or
+commits, it gets up to three times that.
 
 On escalation the watchdog emits a durable `JOB_WATCHDOG` warning event with the
 reason(s) and counters, then marks the job `needs_human` with a `JOB_NEEDS_HUMAN`

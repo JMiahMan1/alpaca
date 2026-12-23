@@ -217,9 +217,14 @@ FIRST_EDIT_GRACE_S = 20 * 60
 #: Subsequent gap limit between edits/commits (default 10 minutes).
 #: Configurable via CURATOR_SUBSEQUENT_GAP_S.
 SUBSEQUENT_GAP_S = 10 * 60
-#: Upper safety cap on one attempt's wall-clock runtime. A looping attempt
-#: cannot run forever even if it keeps producing log chatter.
+#: Safety cap on one attempt's wall-clock runtime. A looping attempt cannot run
+#: forever even if it keeps producing log chatter. An attempt that changed a
+#: file or committed within the last ``RUNTIME_PROGRESS_S`` goes on past it, up
+#: to ``RUNTIME_HARD_FACTOR`` times the cap: on 2026-12-23 115 of 123 capped
+#: attempts were still at work, and each handed its job to another model.
 MAX_RUNTIME_S = 30 * 60
+RUNTIME_PROGRESS_S = 10 * 60
+RUNTIME_HARD_FACTOR = 3
 #: How many such nudges one route gets; after that it is left to work.
 MAX_NUDGES = 2
 #: A model still streaming (a long planning step, stored empty until it ends)
@@ -656,6 +661,17 @@ class GitRepo:
         result = self._git("status", "--porcelain")
         return [line for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
 
+    def _status_each_file(self) -> list[str]:
+        """Like ``status_porcelain``, naming every file inside a new folder.
+
+        Plain ``git status`` shows a wholly new folder as one line, so edits to
+        the files in it were invisible and the worker was told it did nothing.
+        """
+        result = self._git("-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all")
+        if result.returncode != 0:
+            return []
+        return [line[:3] + line[3:].strip().strip('"') for line in result.stdout.splitlines() if line.strip()]
+
     def untracked(self) -> list[str]:
         return [line[3:] for line in self.status_porcelain() if line.startswith("??")]
 
@@ -663,7 +679,7 @@ class GitRepo:
         """Newest modification time of tracked and untracked non-ignored files."""
         excluded = exclude or set()
         latest: float | None = None
-        for line in self.status_porcelain():
+        for line in self._status_each_file():
             path = line[3:].strip()
             if path in excluded:
                 continue
@@ -692,10 +708,8 @@ class GitRepo:
         digest.update(head.encode("utf-8", errors="replace"))
         digest.update(b"\0")
 
-        status = self._git("status", "--porcelain")
-        status_text = status.stdout if status.returncode == 0 else ""
         status_lines: list[str] = []
-        for line in status_text.splitlines():
+        for line in self._status_each_file():
             rel = line[3:].strip() if len(line) >= 4 else line.strip()
             if rel in excluded:
                 continue
@@ -1212,6 +1226,9 @@ class Supervisor:
         # does nothing.
         self.router = router or Router(clock=clock, leases=leases, interrupt=self.interrupt_last_session, store=store)
         self.leases = leases
+        # Hook wired by the server: True while the dispatcher still holds a
+        # queued job. The watchdog only kicks jobs nobody holds any more.
+        self.dispatcher_tracks: Callable[[str], bool] | None = None
         self.clock = clock
         self.sleep = sleep
         self.config = config or SupervisorConfig()
@@ -1567,10 +1584,32 @@ class Supervisor:
                     f"repeated identical verification failures ({repeated_identical_verification}, limit {max_verification_failures()})"
                 )
         elif state == "queued":
-            if requeue_count >= cfg["max_requeue_loops"]:
+            # Waiting for a free route is not being stuck, however long it
+            # takes and whether or not an earlier run tried a route. Only a
+            # loop of runs that each tried and gave up is stopped.
+            last_requeue = self.store.fetchone(
+                "SELECT type, payload_json FROM job_events WHERE job_id=?"
+                " AND type IN ('CAPACITY_REQUEUE', 'LOCAL_LAST_REQUEUE') ORDER BY sequence DESC LIMIT 1",
+                (job_id,),
+            )
+            only_waiting = False
+            if last_requeue is not None:
+                try:
+                    payload = json.loads(last_requeue["payload_json"] or "{}")
+                except ValueError:
+                    payload = {}
+                only_waiting = last_requeue["type"] == "LOCAL_LAST_REQUEUE" or int(payload.get("attempts", 1)) == 0
+            if not only_waiting and requeue_count >= cfg["max_requeue_loops"]:
                 reasons.append(f"requeued {requeue_count} times (limit {cfg['max_requeue_loops']})")
-            if age_s >= cfg["stuck_queued_s"] and requeue_count > 0:
-                reasons.append(f"queued without progress for {int(age_s)}s after {requeue_count} requeues (limit {cfg['stuck_queued_s']}s)")
+            if not reasons and self._check_stuck_queued(job_id, now, cfg):
+                # Never a needs_human escalation: the job goes back in front
+                # of the dispatcher instead (the server resubmits this action).
+                return {
+                    "job_id": job_id,
+                    "action": "requeue_kicked",
+                    "state": state,
+                    "reason": "queued, but no longer in the dispatcher's queue",
+                }
 
         if not reasons:
             return None
@@ -2442,6 +2481,51 @@ class Supervisor:
         )
         return int(row["n"]) if row else 0
 
+    def _check_stuck_queued(self, job_id: str, now: float, cfg: dict[str, int]) -> bool:
+        """True when a queued job is no longer held by the dispatcher.
+
+        A job the dispatcher holds waits in its queue and starts when a fitting
+        route frees. One it lost, new or after an earlier run, would sit there
+        for ever, so it goes back in front. Never a needs_human escalation.
+        """
+        job = self.store.fetchone(
+            "SELECT created_at, updated_at FROM jobs WHERE id=? AND state='queued'", (job_id,)
+        )
+        if job is None:
+            return False
+        queued_since = iso_to_epoch(job.get("updated_at")) or iso_to_epoch(job.get("created_at"))
+        if not queued_since or now - queued_since < cfg["stuck_queued_s"]:
+            return False
+        # The dispatcher is the source of truth for waiting jobs: when it
+        # tracks the job (the server wires the hook) its gates hold the job
+        # and the rescan starts it when a route frees. Only an explicit
+        # "not tracked" is a kick; no hook or a failing check never kicks on
+        # a guess.
+        tracked = getattr(self, "dispatcher_tracks", None)
+        if tracked is None:
+            return False
+        try:
+            if bool(tracked(job_id)):
+                return False
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "dispatcher tracking check failed for job %s", job_id
+            )
+            return False
+        self.emit(
+            job_id,
+            "JOB_REQUEUE_KICKED",
+            {
+                "job_id": job_id,
+                "reason": "queued, but no longer in the dispatcher's queue",
+                "queued_since": job.get("updated_at") or job.get("created_at"),
+                "stuck_queued_s": cfg["stuck_queued_s"],
+            },
+            # Once per stranding episode.
+            dedupe=f"requeue_kicked:{job_id}:{int(queued_since)}",
+        )
+        return True
+
     def _persist_route_outcome(
         self,
         job_id: str,
@@ -2921,8 +3005,11 @@ class Supervisor:
                         )
                 return False, False
             now = self.clock()
-            if self.config.max_runtime_s is not None and now - started >= self.config.max_runtime_s:
-                # Upper safety cap: an infinite loop cannot run forever even if it
+            cap = self.config.max_runtime_s
+            # ``last_progress`` moves only with a commit or a net-new edit, never with log chatter.
+            still_working = last_progress > started and now - last_progress < RUNTIME_PROGRESS_S
+            if cap is not None and now - started >= (cap * RUNTIME_HARD_FACTOR if still_working else cap):
+                # Safety cap: an infinite loop cannot run forever even if it
                 # keeps writing log chatter. Halt the attempt and rotate routes.
                 self._emit_job_watchdog(
                     job_id,

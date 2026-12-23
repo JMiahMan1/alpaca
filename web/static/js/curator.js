@@ -88,6 +88,19 @@ function jobStateClass(state) {
     return 'curator-ok';
 }
 
+// A stopped job that will go on by itself says when, and which try it is,
+// so an automatic continue never reads like a request for a person. Shown
+// only while asks_person is false; a job that truly waits for a person
+// never gets this badge.
+function continuesBadge(job) {
+    if (!job || job.asks_person || !job.continues_at) return '';
+    const when = new Date(job.continues_at);
+    if (Number.isNaN(when.getTime())) return '';
+    const time = when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const tryNo = (Number(job.recovery_try) || 0) + 1;
+    return `<span class="curator-pill curator-queued" title="this job goes on by itself">Goes on at ${escapeHtml(time)} (try ${tryNo})</span>`;
+}
+
 // Splits the Now card's jobs into running vs queued so the header count never
 // counts a queued job as running.
 function nowCounts(jobs) {
@@ -501,6 +514,7 @@ function renderNowItem(job, options) {
         `<span class="curator-muted">elapsed <span class="curator-elapsed" data-started-at="${escapeHtml(started)}">${elapsed}</span></span>`,
         `<span class="curator-muted">attempts ${attempts}</span>`,
         commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : '',
+        continuesBadge(job),
         (wait && !queueReason) ? `<span class="curator-pill curator-queued" title="waiting to start">${wait}</span>` : '',
     ].filter(Boolean).join(' ');
     const queuedPopover = (isQueuedState(job.state) && queueReason)
@@ -562,6 +576,7 @@ function renderRecentItem(job) {
         `<span class="curator-muted">${escapeHtml(runTime)}</span>`,
         `<span class="curator-muted">attempts ${attempts}</span>`,
         costPill,
+        continuesBadge(job),
     ].filter(Boolean).join('<span class="curator-dot">·</span>');
     return `<div role="button" tabindex="0" class="curator-job" data-job="${id}" title="${escapeHtml(fullModel)}">
             <div class="curator-job-line1">
@@ -723,6 +738,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {
     isQueuedState,
     jobStateLabel,
     jobStateClass,
+    continuesBadge,
     nowCounts,
     reviewLabel,
     qualityByModel,
@@ -1562,7 +1578,17 @@ if (typeof document !== 'undefined') {
             if (costs && costs.childElementCount) {
                 costs.classList.toggle('d-none', activeSubtab !== 'costs');
                 root.querySelector('[data-curator-panel="costs"]').replaceWith(costs);
+            } else if (activeSubtab === 'costs') {
+                loadCosts(true);
             }
+        }
+
+        function showSubtab(id) {
+            activeSubtab = id;
+            const root = document.getElementById(ROOT_ID);
+            if (!root) return;
+            root.querySelectorAll('[data-curator-subtab]').forEach((b) => b.classList.toggle('active', b.getAttribute('data-curator-subtab') === id));
+            root.querySelectorAll('[data-curator-panel]').forEach((p) => p.classList.toggle('d-none', p.getAttribute('data-curator-panel') !== id));
         }
 
         function renderAll(payload) {
@@ -1735,21 +1761,24 @@ if (typeof document !== 'undefined') {
             const queryStart = hash.indexOf('?');
             if (queryStart === -1) return;
             const params = new URLSearchParams(hash.slice(queryStart + 1));
-            if (params.has('period')) costsState.period = params.get('period');
-            if (params.has('breakdown')) costsState.breakdown = params.get('breakdown');
-            if (params.has('from')) costsState.fromDate = params.get('from');
-            if (params.has('to')) costsState.toDate = params.get('to');
-            if (params.has('filter_type') && params.has('filter_value')) {
-                costsState.filter = { type: params.get('filter_type'), value: params.get('filter_value') };
-            }
+            costsState.period = params.get('period') || '7d';
+            costsState.breakdown = params.get('breakdown') || 'day';
+            costsState.fromDate = params.get('from') || costsState.fromDate;
+            costsState.toDate = params.get('to') || costsState.toDate;
+            costsState.filter = params.has('filter_type') && params.has('filter_value')
+                ? { type: params.get('filter_type'), value: params.get('filter_value') }
+                : null;
         }
 
         window.addEventListener('hashchange', () => {
             if (window.location.hash.startsWith('#costs')) {
                 parseCostsUrlParams();
+                showSubtab('costs');
                 loadCosts(true);
             }
         });
+
+        let costsRequest = 0;
 
         async function loadCosts(showLoading = true) {
             const root = document.getElementById(ROOT_ID);
@@ -1759,15 +1788,21 @@ if (typeof document !== 'undefined') {
             if (showLoading) {
                 container.innerHTML = renderCostsLoading();
             }
+            const request = ++costsRequest;
+            container.setAttribute('aria-busy', 'true');
 
             try {
                 const query = buildCostsQueryParams();
                 const data = await getJson(`costs?${query}`);
+                // A slower answer to an earlier choice must not replace the newest one.
+                if (request !== costsRequest) return;
                 renderCostsPanel(container, data);
             } catch (err) {
+                if (request !== costsRequest) return;
                 container.innerHTML = renderCostsError(err.message);
                 container.querySelector('[data-costs-retry]').addEventListener('click', () => loadCosts(true));
             }
+            container.removeAttribute('aria-busy');
         }
 
         function renderCostsLoading() {
@@ -2393,15 +2428,12 @@ if (typeof document !== 'undefined') {
             const subtabBtn = target.closest('[data-curator-subtab]');
             if (subtabBtn) {
                 event.preventDefault();
-                activeSubtab = subtabBtn.getAttribute('data-curator-subtab') || 'jobs';
-                const root = document.getElementById(ROOT_ID);
-                if (root) {
-                    root.querySelectorAll('[data-curator-subtab]').forEach((b) => b.classList.toggle('active', b.getAttribute('data-curator-subtab') === activeSubtab));
-                    root.querySelectorAll('[data-curator-panel]').forEach((p) => p.classList.toggle('d-none', p.getAttribute('data-curator-panel') !== activeSubtab));
-                }
+                showSubtab(subtabBtn.getAttribute('data-curator-subtab') || 'jobs');
                 if (activeSubtab === 'costs') {
-                    parseCostsUrlParams();
+                    updateUrlFromCostsState();
                     loadCosts(true);
+                } else if (window.location.hash.startsWith('#costs')) {
+                    history.replaceState(null, '', '#curator');
                 }
                 return;
             }
@@ -2597,6 +2629,10 @@ if (typeof document !== 'undefined') {
         document.addEventListener('tabChanged', (event) => {
             activeTab = event.detail || '';
             if (activeTab === 'curator') {
+                if (window.location.hash.startsWith('#costs')) {
+                    parseCostsUrlParams();
+                    showSubtab('costs');
+                }
                 load(true);
                 schedulePoll();
             } else {

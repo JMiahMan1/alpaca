@@ -1636,6 +1636,8 @@
                          #view-curator .curator-costs-head .curator-card-title, #view-curator .curator-costs-chart .curator-card-title { margin:0; border:none; padding:0; }
                          #view-curator .curator-costs .curator-subtabs { margin-bottom:0.9rem; }
                          #view-curator .curator-costs-kpis { grid-template-columns:repeat(3, minmax(0, 1fr)); }
+                         #view-curator [data-curator-panel="costs"] { transition:opacity .15s ease .15s; }
+                         #view-curator [data-curator-panel="costs"][aria-busy="true"] { opacity:.55; cursor:progress; }
                          #view-curator .curator-costs-kpis .curator-kpi-sub { white-space:normal; }
                          #view-curator .curator-costs-dates { display:flex; flex-wrap:wrap; gap:0.75rem; margin-bottom:0.9rem; }
                          #view-curator .curator-costs-dates label { display:flex; align-items:center; gap:0.5rem; color:#94a3b8; font-size:0.82rem; }
@@ -3941,7 +3943,7 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
     {% if whats_new_enabled %}
     <script src="{{ url_for('static', filename='js/whats_new.js') }}"></script>
     {% endif %}
-    <script src="{{ url_for('static', filename='js/curator.js', v='20261221e') }}"></script>
+    <script src="{{ url_for('static', filename='js/curator.js', v='20261223c') }}"></script>
     <script>
     // Responsive layout controller:
     // - Mobile & tablet (<=1024px): off-canvas slide-over controls drawer with quick shortcuts, backdrop, scroll lock & auto-close
