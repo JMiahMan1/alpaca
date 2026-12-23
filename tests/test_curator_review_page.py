@@ -201,9 +201,16 @@ assert.deepEqual(c.parseStructuredDiff({ files: [] }), []);
     )
 
 
-def test_build_review_queue_item():
+def test_create_review_queue_item_element():
+    """Test the DOM-based createReviewQueueItemElement function using JSDOM."""
     run_node(
         """
+const { JSDOM } = require('jsdom');
+const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>');
+global.document = dom.window.document;
+global.Node = dom.window.Node;
+global.Element = dom.window.Element;
+
 const review = {
     job_id: 'job_123',
     title: 'Fix the bug',
@@ -213,24 +220,36 @@ const review = {
     deletions: 5,
     updated_at: new Date(Date.now() - 3600000).toISOString(),
 };
-const html = c.buildReviewQueueItem(review);
-assert.ok(html.includes('data-review-job="job_123"'));
-assert.ok(html.includes('Fix the bug'));
-assert.ok(html.includes('Tests failing'));
-assert.ok(html.includes('Should we merge?'));
-assert.ok(html.includes('+10 -5'));
-assert.ok(html.includes('h ago'));
+const el = c.createReviewQueueItemElement(review);
+assert.ok(el instanceof Element);
+assert.equal(el.dataset.reviewJob, 'job_123');
+assert.ok(el.textContent.includes('Fix the bug'));
+assert.ok(el.textContent.includes('Tests failing'));
+assert.ok(el.textContent.includes('Should we merge?'));
+assert.ok(el.textContent.includes('+10 -5'));
+assert.ok(el.querySelector('.curator-review-queue-title'));
+assert.ok(el.querySelector('.curator-review-queue-why'));
+assert.ok(el.querySelector('.curator-review-queue-question'));
+assert.ok(el.querySelector('.curator-review-queue-meta'));
 """
     )
 
 
-def test_build_review_queue_item_minimal():
+def test_create_review_queue_item_element_minimal():
+    """Test the DOM-based function with minimal review data."""
     run_node(
         """
+const { JSDOM } = require('jsdom');
+const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>');
+global.document = dom.window.document;
+global.Node = dom.window.Node;
+global.Element = dom.window.Element;
+
 const review = { job_id: 'job_1', title: 'Test' };
-const html = c.buildReviewQueueItem(review);
-assert.ok(html.includes('data-review-job="job_1"'));
-assert.ok(html.includes('Test'));
+const el = c.createReviewQueueItemElement(review);
+assert.ok(el instanceof Element);
+assert.equal(el.dataset.reviewJob, 'job_1');
+assert.ok(el.textContent.includes('Test'));
 """
     )
 
@@ -302,9 +321,10 @@ def test_curator_review_view_has_responsive_styles():
 def test_curator_review_js_exports_pure_functions():
     run_node(
         """
-for (const name of ['escapeHtml', 'formatDuration', 'relTime', 'reviewDecisionLabel', 'reviewDecisionClass', 'commentTypeClass', 'commentTypeLabel', 'severityClass', 'severityLabel', 'parseStructuredDiff', 'buildReviewQueueItem']) {
+for (const name of ['escapeHtml', 'formatDuration', 'relTime', 'reviewDecisionLabel', 'reviewDecisionClass', 'commentTypeClass', 'commentTypeLabel', 'severityClass', 'severityLabel', 'parseStructuredDiff', 'createReviewQueueItemElement', 'showVerdictPanel', 'computeDiff', 'renderDiff']) {
     assert.equal(typeof c[name], 'function', name);
 }
+assert.equal(typeof c.COMPUTE_DIFF_MAX_LINES, 'number');
 """
     )
 
@@ -312,32 +332,10 @@ for (const name of ['escapeHtml', 'formatDuration', 'relTime', 'reviewDecisionLa
 def test_helpers_do_not_leak_onto_global():
     run_node(
         """
-for (const name of ['escapeHtml', 'formatDuration', 'parseStructuredDiff', 'buildReviewQueueItem']) {
+for (const name of ['escapeHtml', 'formatDuration', 'parseStructuredDiff', 'createReviewQueueItemElement']) {
     assert.equal(typeof globalThis[name], 'undefined', name);
 }
 """
     )
 
 
-def test_create_review_queue_item_element():
-    run_node(
-        """
-const review = {
-    job_id: 'job_123',
-    title: 'Fix the bug',
-    why: 'Tests failing',
-    question: 'Should we merge?',
-    additions: 10,
-    deletions: 5,
-    updated_at: new Date(Date.now() - 3600000).toISOString(),
-};
-// This tests the DOM-based function would work (structure only)
-// The actual function requires document, so we test the HTML string version
-const html = c.buildReviewQueueItem(review);
-assert.ok(html.includes('data-review-job="job_123"'));
-assert.ok(html.includes('Fix the bug'));
-assert.ok(html.includes('Tests failing'));
-assert.ok(html.includes('Should we merge?'));
-assert.ok(html.includes('+10 -5'));
-"""
-    )
