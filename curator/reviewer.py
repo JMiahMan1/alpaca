@@ -278,23 +278,104 @@ def rank_reviewer_routes(
     if others:
         result.extend(others)
     # If no others, return empty (wait) - do not accept weaker reviewer
+    # Point 8: After 30 minutes without a better model, take the best independent model
+    # and note it in the job event, so the wait is not infinite.
+    if "reviewer_wait_started" not in job:
+        job["reviewer_wait_started"] = job.get("started_at")
 
-    # De-duplicate by native_id while preserving order.
-    seen: set[str] = set()
-    deduped: list[dict[str, Any]] = []
-    for route in result:
-        native = _native_id(route)
-        if native and native not in seen:
-            seen.add(native)
-            deduped.append(route)
-
-    if limit is not None:
+    wait_seconds = 0
+    if job.get("reviewer_wait_started"):
         try:
-            bounded = max(1, int(limit))
-        except (TypeError, ValueError):
-            bounded = MAX_REVIEWER_ATTEMPTS
-        deduped = deduped[:bounded]
-    return deduped
+            from datetime import datetime as dt
+            started = dt.fromisoformat(str(job["reviewer_wait_started"]).replace("Z", "+00:00"))
+            now = dt.fromisoformat(str(job.get("started_at") or "now").replace("Z", "+00:00"))
+            wait_seconds = max(0, (now - started).total_seconds())
+        except Exception:
+            wait_seconds = 0
+
+    if wait_seconds < 30 * 60:
+        # Still within 30 min waiting window, return empty to wait
+        # De-duplicate by native_id while preserving order.
+        seen: set[str] = set()
+        deduped: list[dict[str, Any]] = []
+        for route in result:
+            native = _native_id(route)
+            if native and native not in seen:
+                seen.add(native)
+                deduped.append(route)
+        if limit is not None:
+            try:
+                bounded = max(1, int(limit))
+            except (TypeError, ValueError):
+                bounded = MAX_REVIEWER_ATTEMPTS
+            deduped = deduped[:bounded]
+        return deduped
+    else:
+        # 30 minutes elapsed - take the best independent model
+        # Find best free, non-author model from all routes
+        independent_candidates = []
+        for route in routes:
+            native = _native_id(route)
+            if not native:
+                continue
+            if native in authors:
+                continue
+            if not bool(route.get("free")):
+                continue
+            if not is_healthy_probe(route):
+                continue
+            independent_candidates.append(route)
+
+        if independent_candidates:
+            # Sort by family prior / strength rank (free models with higher rating first)
+            def route_rating(r):
+                native = _native_id(r)
+                if not native:
+                    return 0.0
+                # Check roster rating if available
+                roster = getattr(curator, "roster", None)
+                if roster:
+                    for card in roster.get_all_cards().values():
+                        if card.native_id == native:
+                            return card.get_rating("review") or 0.0
+                return 0.0
+
+            independent_candidates.sort(key=lambda r: route_rating(r), reverse=True)
+            chosen = independent_candidates[0]
+            # Note the event that we took the best independent model after 30 min wait
+            try:
+                job["reviewer_model_selected"] = chosen.get("native_id", "unknown")
+                job["reviewer_selected_after_wait"] = True
+                job["reviewer_wait_minutes"] = int(wait_seconds / 60)
+            except Exception:
+                pass
+
+            # De-duplicate by native_id while preserving order.
+            seen: set[str] = set()
+            deduped: list[dict[str, Any]] = []
+            for route in independent_candidates:
+                native = _native_id(route)
+                if native and native not in seen:
+                    seen.add(native)
+                    deduped.append(route)
+        else:
+            # No independent candidates available either
+            # De-duplicate by native_id while preserving order.
+            seen: set[str] = set()
+            deduped: list[dict[str, Any]] = []
+            for route in result:
+                native = _native_id(route)
+                if native and native not in seen:
+                    seen.add(native)
+                    deduped.append(route)
+
+        if limit is not None:
+            try:
+                bounded = max(1, int(limit))
+            except (TypeError, ValueError):
+                bounded = MAX_REVIEWER_ATTEMPTS
+            deduped = deduped[:bounded]
+        return deduped
 
 
 #: Families whose approval may finish a job. A weaker model may still report

@@ -28,6 +28,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -64,6 +65,7 @@ KIND_TO_SKILL = {
     "long_context": "long_context",
     "vision_research": "vision",
     "writing": "coding",
+    "ui": "ui",
 }
 
 # Default prior when no family strength is known (0-100 scale)
@@ -139,9 +141,6 @@ def wilson_lower_bound(successes: int, trials: int, confidence: float = 0.95) ->
     return max(0.0, min(100.0, lower * 100))
 
 
-import math
-
-
 @dataclass
 class ModelCard:
     """Complete model card with measured and claimed data from real DB columns."""
@@ -160,6 +159,8 @@ class ModelCard:
     tool_support: bool = False
     vision: bool = False
     free: bool = True
+    stealth: bool = False
+    stealth_evidence: str = ""
     price_in_microusd: int | None = None
     price_out_microusd: int | None = None
     price_observed_at: str | None = None
@@ -231,6 +232,8 @@ class ModelCard:
             "last_updated": self.last_updated,
             "calibration_score": self.calibration_score,
             "calibration_date": self.calibration_date,
+            "stealth": self.stealth,
+            "stealth_evidence": self.stealth_evidence,
         }
         if include_measured:
             d["measured"] = self.measured
@@ -411,6 +414,37 @@ class ModelRoster:
         if card_json:
             with contextlib.suppress(json.JSONDecodeError):
                 card_data = json.loads(card_json)
+
+        # Detect stealth model: free route whose description says stealth/cloaked/code name,
+        # or whose name matches no known model family. Evidence text stored for API correction.
+        route_native_id = str(route.get("native_id") or "")
+        route_description = str(route.get("description") or "").lower()
+        is_stealth = False
+        stealth_evidence = ""
+        stealth_keywords = ["stealth", "cloaked", "code name", "pre-release", "anonymous", "not_a_chat_model"]
+        for kw in stealth_keywords:
+            if kw in route_description:
+                is_stealth = True
+                stealth_evidence = f"description contains '{kw}'"
+                break
+        # Also check if free model name matches no known family
+        if not is_stealth and route.get("free"):
+            # If native_id has a known provider prefix but no family, could be stealth
+            known_prefixes = ["opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/", "cohere/", "cline-pass/", "cloudflare-workers-ai/"]
+            has_known_prefix = any(route_native_id.startswith(p) for p in known_prefixes)
+            if has_known_prefix:
+                # Check if family was successfully extracted
+                family = str(route.get("family") or "")
+                if not family or family == native_id:
+                    is_stealth = True
+                    stealth_evidence = "free model with no family extraction; possible code name"
+        # Also check catalog-provided stealth flag
+        if str(route.get("stealth") or "").lower() == "true":
+            is_stealth = True
+            stealth_evidence = route.get("stealth_evidence", "catalog marked stealth") or "catalog marked stealth"
+
+        card.stealth = is_stealth
+        card.stealth_evidence = stealth_evidence
 
         # Use pre-fetched probe state (batched query)
         probe_state = None
@@ -625,25 +659,60 @@ class ModelRoster:
                 except Exception:
                     pass
 
-            # Reviews - verdict belongs to the model that did the work
-            job_id = str(row["job_id"])
-            if job_id in review_by_job:
-                card = self._cards.get(route_id)
-                if card:
-                    work_native_ids = job_work_models.get(job_id, [card.native_id])
-                    for rev in review_by_job[job_id]:
-                        # The review verdict applies to the model that did the work
-                        # (the worker model, not the reviewer model)
-                        for worker_native_id in work_native_ids:
-                            if worker_native_id == card.native_id:
-                                decision = str(rev.get("decision") or "")
-                                if decision in REVIEW_SENT_BACK_DECISIONS:
-                                    stat["review_sent_back"] += 1
-                                elif decision in REVIEW_ACCEPTED_DECISIONS:
-                                    stat["review_accepted"] += 1
-                                if rev.get("round", 0) > 1:
-                                    stat["rework_rounds"] += rev.get("round", 1) - 1
+        # Reviews - verdict belongs to the model that did the work, once per review
+        # attributed to the model that wrote the last commits before that review
+        reviewed_jobs: set[str] = set()
+        for job_id, reviews in review_by_job.items():
+            if job_id in reviewed_jobs:
+                continue
+            reviewed_jobs.add(job_id)
+
+            # Get attempts for this job, ordered by ended_at (most recent first)
+            job_attempts = [r for r in rows if str(r["job_id"]) == job_id]
+            job_attempts.sort(key=lambda r: str(r.get("ended_at") or ""), reverse=True)
+
+            # Get work models for this job from HEARTBEAT/DONE events
+            job_work_native_ids = job_work_models.get(job_id, [])
+
+            # For each review, find the model that wrote the last commits before that review
+            for rev in reviews:
+                decision = str(rev.get("decision") or "")
+                review_created_at = rev.get("created_at")
+
+                # Find the model that wrote the last commits before this review
+                # by looking at the most recent attempt that ended before the review
+                attributed_model_native_id = None
+                for attempt in job_attempts:
+                    attempt_ended_at = attempt.get("ended_at")
+                    if attempt_ended_at and review_created_at:
+                        try:
+                            from datetime import datetime as dt
+                            ended = dt.fromisoformat(str(attempt_ended_at).replace("Z", "+00:00"))
+                            created = dt.fromisoformat(str(review_created_at).replace("Z", "+00:00"))
+                            if ended < created:
+                                attributed_model_native_id = str(attempt.get("native_id") or "")
                                 break
+                        except Exception:
+                            if not attributed_model_native_id:
+                                attributed_model_native_id = str(attempt.get("native_id") or "")
+                                break
+
+                # Attribute the verdict to the model that wrote the last commits
+                # Find the card for each route that worked on this job
+                for route_id, card in self._cards.items():
+                    if attributed_model_native_id and card.native_id == attributed_model_native_id:
+                        stat = stats[route_id]["review"] if "review" in stats[route_id] else stats[route_id].setdefault("review", {
+                            "attempts": 0, "finished": 0, "failed": 0, "stalled": 0,
+                            "provider_failure": 0, "review_sent_back": 0, "review_accepted": 0,
+                            "rework_rounds": 0, "total_time_s": 0.0, "samples": 0,
+                        })
+                        if decision in REVIEW_SENT_BACK_DECISIONS:
+                            stat["review_sent_back"] += 1
+                        elif decision in REVIEW_ACCEPTED_DECISIONS:
+                            stat["review_accepted"] += 1
+                        if rev.get("round", 0) > 1:
+                            stat["rework_rounds"] += rev.get("round", 1) - 1
+                        break  # only count each review once
 
         # Write measured data to cards
         for route_id, kinds in stats.items():
@@ -896,13 +965,62 @@ class ModelRoster:
     def _build_orchestrator_card(self) -> None:
         """Build the orchestrator's self-knowledge card.
 
-        Uses CURATOR_ORCHESTRATOR_ROUTE if set. If not set, orchestrator is "not set".
-        Does not fall back to the first local model.
+        Uses CURATOR_ORCHESTRATOR_ROUTE if set. If not set, falls back to finding
+        the route Curator really uses as local orchestrator/reviewer. says "none" only
+        when there is truly no route.
         """
         # Use orchestrator_route_id passed in (from CURATOR_ORCHESTRATOR_ROUTE)
-        if not self.orchestrator_route_id:
-            self._orchestrator_card = OrchestratorCard(model_id="not set")
+        if self.orchestrator_route_id:
+            # Find the orchestrator's card
+            orch_card = None
+            for card in self._cards.values():
+                if card.route_id == self.orchestrator_route_id:
+                    orch_card = card
+                    break
+
+            if not orch_card:
+                self._orchestrator_card = OrchestratorCard(model_id="not set")
+                return
+
+            # Get available models summary
+            available = self.get_available_models_summary()
+
+            self._orchestrator_card = OrchestratorCard(
+                model_id=orch_card.model_id,
+                route_id=orch_card.route_id,
+                context_size=orch_card.context_tokens or 8192,
+                ratings=orch_card.ratings,
+                available_models=available,
+            )
             return
+
+        # Fallback: find the best route Curator really uses as local orchestrator/reviewer
+        # Look for the first available, enabled model with a rating
+        best_route_id = None
+        best_rating = -1.0
+        for card in self._cards.values():
+            if card.is_usable():
+                rating = card.get_rating("review") or 0.0
+                if rating > best_rating:
+                    best_rating = rating
+                    best_route_id = card.route_id
+
+        if best_route_id:
+            orch_card = self._cards.get(best_route_id)
+            if orch_card:
+                # Get available models summary for the fallback case
+                available = self.get_available_models_summary()
+                self._orchestrator_card = OrchestratorCard(
+                    model_id=orch_card.model_id,
+                    route_id=orch_card.route_id,
+                    context_size=orch_card.context_tokens or 8192,
+                    ratings=orch_card.ratings,
+                    available_models=available,
+                )
+                return
+
+        # Truly none available
+        self._orchestrator_card = OrchestratorCard(model_id="none")
 
         # Find the orchestrator's card
         orch_card = None
@@ -977,6 +1095,30 @@ class ModelRoster:
 
 
 
+    def _model_reason(self, card: ModelCard) -> str:
+        """Generate a short reason for a model, e.g. review stats."""
+        # Try to get review held_up count from measured data or ratings
+        review_detail = card.get_rating_detail("review")
+        if review_detail and "held_up" in review_detail:
+            held = review_detail["held_up"]
+            total = review_detail.get("total", held + 1)
+            if total > 0 and held < total:
+                return f"{held} of {total} reviews held up"
+        # Fall back to rating info
+        rating = card.get_rating("review")
+        if rating and rating > 0:
+            return f"rating {rating:.0f}"
+        return ""
+
+    def _model_summary_line(self, card: ModelCard) -> str:
+        """Generate a summary line for a model: readable name, route, free/paid, rating."""
+        # Use native_id as readable name (e.g. "qwen3.6-35b-a3b:q4_k_m")
+        readable = card.native_id or card.model_id or "unknown"
+        free_mark = " free" if card.free else " paid"
+        rating = card.get_rating("review") or 0
+        stealth_mark = " stealth" if card.stealth else ""
+        return f"{readable} ({card.route_id}){free_mark}{stealth_mark} [{rating:.0f}]"
+
     def to_text_form(self, max_chars: int = 6000) -> str:
         """Generate a short text form for orchestrator: who am I, best 5 open per skill,
         best 5 coming back soon with time. Within 6000 chars. Not the whole catalog."""
@@ -1014,13 +1156,20 @@ class ModelRoster:
 
             # Best 5 open now
             for card in open_now[:5]:
-                rating = card.get_rating(skill) or 0
-                lines.append(f"  {card.model_id} ({card.provider_id}) [{rating:.0f}] OPEN")
+                line = self._model_summary_line(card)
+                # Add reason if available
+                reason = self._model_reason(card)
+                if reason:
+                    line += f" ({reason})"
+                lines.append(f"  {line}")
 
             # Best 5 coming back soon (independent of open count)
             for card in cooling[:5]:
-                rating = card.get_rating(skill) or 0
-                lines.append(f"  {card.model_id} ({card.provider_id}) [{rating:.0f}] COOLING until {card.cooling_until}")
+                line = self._model_summary_line(card)
+                reason = self._model_reason(card)
+                if reason:
+                    line += f" ({reason})"
+                lines.append(f"  {line}")
 
             if not open_now and not cooling:
                 lines.append("  (none)")
