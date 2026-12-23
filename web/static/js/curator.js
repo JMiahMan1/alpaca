@@ -47,7 +47,8 @@ function formatTokens(count) {
     }
     const m = num / 1000000;
     const label = m >= 100 ? String(Math.round(m)) : m.toFixed(1).replace(/\.0$/, '');
-    return `${label}M`;
+    if (m < 1000) return `${label}M`;
+    return `${(num / 1000000000).toFixed(2)}B`;
 }
 
 function queuedReasonCategory(code) {
@@ -1540,16 +1541,28 @@ if (typeof document !== 'undefined') {
             </div>`;
         }
 
-        function renderSubtabs(parts, providerStatus, trackRecord) {
+        function renderSubtabs(parts, providerStatus, trackRecord, costsData) {
             const jobsCount = (parts.now || []).length + (parts.recent || []).length;
             const modelsCount = ((trackRecord && trackRecord.models) || []).length;
             const provCount = ((providerStatus && providerStatus.providers) || []).length;
+            const costsCount = (costsData && costsData.overall && costsData.overall.attempts) ? costsData.overall.attempts : 0;
             const tabBtn = (id, label, count) => `<button type="button" class="curator-subtab ${activeSubtab === id ? 'active' : ''}" data-curator-subtab="${id}">${label} <span class="curator-subtab-count">${count}</span></button>`;
             return `<div class="curator-subtabs" role="tablist" aria-label="Curator sections">
                 ${tabBtn('jobs', 'Jobs', jobsCount)}
                 ${tabBtn('models', 'Models & Pricing', modelsCount)}
                 ${tabBtn('providers', 'Providers & Routing', provCount)}
+                ${tabBtn('costs', 'Costs', costsCount)}
             </div>`;
+        }
+
+        /** Redraw the page, keeping the costs panel: it loads its own numbers and may be in use. */
+        function drawAll(root, payload) {
+            const costs = root.querySelector('[data-curator-panel="costs"]');
+            root.innerHTML = renderAll(payload);
+            if (costs && costs.childElementCount) {
+                costs.classList.toggle('d-none', activeSubtab !== 'costs');
+                root.querySelector('[data-curator-panel="costs"]').replaceWith(costs);
+            }
         }
 
         function renderAll(payload) {
@@ -1562,10 +1575,11 @@ if (typeof document !== 'undefined') {
             const health = payload.health || {};
             const providerStatus = payload.providerStatus || {};
             const trackRecord = payload.trackRecord || {};
+            const costsData = payload.costs || null;
             const providerOverview = payload.providerOverview || {};
             return renderBanner()
                 + renderKpiBar(jobs, health, costSummary, providerStatus)
-                + renderSubtabs(parts, providerStatus, trackRecord)
+                + renderSubtabs(parts, providerStatus, trackRecord, costsData)
                 + renderModelInspector()
                 + `<div class="curator-panel ${activeSubtab === 'jobs' ? '' : 'd-none'}" data-curator-panel="jobs">
                     ${renderNow(parts.now, health, costSummary)}
@@ -1579,7 +1593,8 @@ if (typeof document !== 'undefined') {
                     ${renderProviderOverview(providerOverview)}
                     ${renderPreview()}
                     ${renderRoutes(health, routes, pricingSummary)}
-                </div>`;
+                </div>
+                <div class="curator-panel ${activeSubtab === 'costs' ? '' : 'd-none'}" data-curator-panel="costs"></div>`;
         }
 
         function renderRoutes(health, rows, pricingSummary) {
@@ -1622,6 +1637,422 @@ if (typeof document !== 'undefined') {
                     <div class="curator-card curator-card-inner"><div class="curator-card-title">Routes (${sorted.length})</div>${table}</div>
                 </div>
             </details>`;
+        }
+
+        // ==================== COSTS VIEW ====================
+        let costsChart = null;
+        let costsState = {
+            period: '7d', // 'today', '7d', '30d', 'all', 'custom'
+            breakdown: 'day', // 'day', 'week', 'month', 'model', 'provider', 'project', 'job', 'kind'
+            fromDate: null,
+            toDate: null,
+            filter: null, // { type: 'model'|'day'|..., value: '...' }
+            modelColors: new Map(),
+            sortColumn: null, // 'group'|'would_have_cost_usd'|'paid_usd'|'tokens'|'attempts'|'jobs'|'share'
+            sortAsc: true,
+            showAll: false,
+        };
+        const COSTS_PALETTE = [
+            '#0ea5e9', '#22c55e', '#f59e0b', '#ef4444', '#a855f7', '#ec4899',
+            '#14b8a6', '#f97316', '#84cc16', '#6366f1', '#eab308', '#06b6d4',
+        ];
+
+        function getModelColor(modelName) {
+            if (!costsState.modelColors.has(modelName)) {
+                const idx = costsState.modelColors.size % COSTS_PALETTE.length;
+                costsState.modelColors.set(modelName, COSTS_PALETTE[idx]);
+            }
+            return costsState.modelColors.get(modelName);
+        }
+
+        function formatPeriodLabel(period) {
+            const labels = { today: 'Today', '7d': '7 days', '30d': '30 days', all: 'All time', custom: 'Custom' };
+            return labels[period] || period;
+        }
+
+        function formatBreakdownLabel(breakdown) {
+            const labels = { day: 'Day', week: 'Week', month: 'Month', model: 'Model', provider: 'Provider', project: 'Project', job: 'Job', kind: 'Kind' };
+            return labels[breakdown] || breakdown;
+        }
+
+        function buildCostsQueryParams() {
+            const params = new URLSearchParams();
+            if (costsState.breakdown) params.set('group', costsState.breakdown);
+            if (costsState.period === 'custom') {
+                if (costsState.fromDate) params.set('from', costsState.fromDate);
+                if (costsState.toDate) params.set('to', costsState.toDate);
+            } else if (costsState.period === 'today') {
+                const today = new Date().toISOString().split('T')[0];
+                params.set('from', today);
+                params.set('to', today);
+            } else if (costsState.period === '7d') {
+                const from = new Date();
+                from.setDate(from.getDate() - 6);
+                params.set('from', from.toISOString().split('T')[0]);
+                params.set('to', new Date().toISOString().split('T')[0]);
+            } else if (costsState.period === '30d') {
+                const from = new Date();
+                from.setDate(from.getDate() - 29);
+                params.set('from', from.toISOString().split('T')[0]);
+                params.set('to', new Date().toISOString().split('T')[0]);
+            }
+            // 'all' sends no date filters
+            if (costsState.filter) {
+                if (costsState.filter.type === 'model') params.set('model', costsState.filter.value);
+                else if (costsState.filter.type === 'provider') params.set('provider', costsState.filter.value);
+                else if (costsState.filter.type === 'project') params.set('project', costsState.filter.value);
+                // Could add day/week/job/kind filters as needed
+            }
+            return params.toString();
+        }
+
+        function costsStateToUrlParams() {
+            const params = new URLSearchParams();
+            if (costsState.period !== '7d') params.set('period', costsState.period);
+            if (costsState.breakdown !== 'day') params.set('breakdown', costsState.breakdown);
+            if (costsState.period === 'custom') {
+                if (costsState.fromDate) params.set('from', costsState.fromDate);
+                if (costsState.toDate) params.set('to', costsState.toDate);
+            }
+            if (costsState.filter) {
+                params.set('filter_type', costsState.filter.type);
+                params.set('filter_value', costsState.filter.value);
+            }
+            return params.toString();
+        }
+
+        function updateUrlFromCostsState() {
+            const params = costsStateToUrlParams();
+            const url = params.toString() ? `#costs?${params}` : '#costs';
+            if (window.location.hash !== url) {
+                history.replaceState(null, '', url);
+            }
+        }
+
+        function parseCostsUrlParams() {
+            const hash = window.location.hash;
+            if (!hash.startsWith('#costs')) return;
+            const queryStart = hash.indexOf('?');
+            if (queryStart === -1) return;
+            const params = new URLSearchParams(hash.slice(queryStart + 1));
+            if (params.has('period')) costsState.period = params.get('period');
+            if (params.has('breakdown')) costsState.breakdown = params.get('breakdown');
+            if (params.has('from')) costsState.fromDate = params.get('from');
+            if (params.has('to')) costsState.toDate = params.get('to');
+            if (params.has('filter_type') && params.has('filter_value')) {
+                costsState.filter = { type: params.get('filter_type'), value: params.get('filter_value') };
+            }
+        }
+
+        window.addEventListener('hashchange', () => {
+            if (window.location.hash.startsWith('#costs')) {
+                parseCostsUrlParams();
+                loadCosts(true);
+            }
+        });
+
+        async function loadCosts(showLoading = true) {
+            const root = document.getElementById(ROOT_ID);
+            const container = root ? root.querySelector('[data-curator-panel="costs"]') : null;
+            if (!container) return;
+
+            if (showLoading) {
+                container.innerHTML = renderCostsLoading();
+            }
+
+            try {
+                const query = buildCostsQueryParams();
+                const data = await getJson(`costs?${query}`);
+                renderCostsPanel(container, data);
+            } catch (err) {
+                container.innerHTML = renderCostsError(err.message);
+                container.querySelector('[data-costs-retry]').addEventListener('click', () => loadCosts(true));
+            }
+        }
+
+        function renderCostsLoading() {
+            return `<div class="curator-card">
+                <div class="curator-card-title">Costs</div>
+                <div style="display:flex; align-items:center; justify-content:center; min-height:120px; color:#64748b;">
+                    <svg class="animate-spin -ml-1 mr-3 h-8 w-8 text-sky-400" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                    </svg>
+                    <span>Loading cost data...</span>
+                </div>
+            </div>`;
+        }
+
+        function renderCostsError(message) {
+            return `<div class="curator-card">
+                <div class="curator-card-title">Costs</div>
+                <div class="curator-error">The costs could not be loaded: ${escapeHtml(message)}</div>
+                <div style="margin-top:0.75rem"><button type="button" class="btn btn-primary" data-costs-retry>Try again</button></div>
+            </div>`;
+        }
+
+        const COSTS_ROWS_SHOWN = 12;
+        const COSTS_FILTERS = ['model', 'provider', 'project'];
+        const COSTS_TIMES = ['day', 'week', 'month'];
+
+        function costsDate(iso, options) {
+            const day = new Date(`${iso}T12:00:00`);
+            return Number.isNaN(day.getTime()) ? iso : day.toLocaleDateString(undefined, options);
+        }
+
+        /** What a row is called: a main name and a quiet second part. */
+        function costsRowName(row) {
+            const group = String(row.group || '');
+            switch (costsState.breakdown) {
+                case 'day': return [costsDate(group, { weekday: 'short', day: 'numeric', month: 'short' }), ''];
+                case 'week': return [`Week of ${costsDate(group, { day: 'numeric', month: 'short' })}`, ''];
+                case 'month': return [costsDate(`${group}-01`, { month: 'long', year: 'numeric' }), ''];
+                case 'model': {
+                    const parts = group.split('/');
+                    return [parts[parts.length - 1], parts.slice(0, -1).join('/')];
+                }
+                case 'job': return row.label ? [String(row.label), group] : [group, ''];
+                case 'project': return group === 'unknown' ? ['No project found', ''] : [group, ''];
+                default: return [group.replace(/_/g, ' '), ''];
+            }
+        }
+
+        /** The first and last day of a day, week or month row. */
+        function costsRowDates(group) {
+            if (costsState.breakdown === 'day') return [group, group];
+            const [year, month, day] = group.split('-').map(Number);
+            const last = costsState.breakdown === 'week' ? new Date(year, month - 1, day + 6) : new Date(year, month, 0);
+            const pad = (n) => String(n).padStart(2, '0');
+            const first = costsState.breakdown === 'week' ? group : `${group}-01`;
+            return [first, `${last.getFullYear()}-${pad(last.getMonth() + 1)}-${pad(last.getDate())}`];
+        }
+
+        function costsSortValue(row, column) {
+            if (column === 'group') return String(row.group || '');
+            if (column === 'tokens') return Number(row.tokens && row.tokens.total) || 0;
+            return Number(row[column]) || 0;
+        }
+
+        function costsChange(pct, before) {
+            if (pct === null || pct === undefined) return `Nothing recorded ${before}`;
+            if (Number(pct) === 0) return `The same as ${before}`;
+            return `${Math.abs(pct)}% ${pct > 0 ? 'more' : 'less'} than ${before}`;
+        }
+
+        function costsCoverage(coverage) {
+            const parts = [];
+            const count = (n) => Number(n).toLocaleString();
+            if (coverage.recorded_since) parts.push(`Tokens are recorded since ${costsDate(coverage.recorded_since, { day: 'numeric', month: 'long' })}.`);
+            if (coverage.attempts_without_tokens > 0) parts.push(`${count(coverage.attempts_without_tokens)} attempts have no token count.`);
+            if (coverage.attempts_without_price > 0) parts.push(`${count(coverage.attempts_without_price)} attempts have no known price and count as $0.00, so the real saving is higher.`);
+            return parts.length ? `<p class="curator-coverage-notice">${escapeHtml(parts.join(' '))}</p>` : '';
+        }
+
+        function renderCostsPanel(container, data) {
+            const overall = data.overall || {};
+            const wouldHave = Number(overall.would_have_cost_usd) || 0;
+            const today = overall.today || {};
+            const week = overall.week || {};
+            const tokens = Number(overall.tokens && overall.tokens.total) || 0;
+
+            const options = (values, active, attr, label) => values
+                .map((v) => `<button type="button" class="curator-subtab ${active === v ? 'active' : ''}" aria-pressed="${active === v}" ${attr}="${v}">${label(v)}</button>`)
+                .join('');
+            const kpi = (label, value, sub, cls = '') => `<div class="curator-kpi ${cls}">
+                    <span class="curator-kpi-label">${label}</span>
+                    <span class="curator-kpi-value">${escapeHtml(value)}</span>
+                    <span class="curator-kpi-sub">${escapeHtml(sub)}</span>
+                </div>`;
+
+            const custom = costsState.period === 'custom' ? `<div class="curator-costs-dates">
+                    <label>From <input type="date" data-costs-from value="${escapeHtml(costsState.fromDate || '')}"></label>
+                    <label>To <input type="date" data-costs-to value="${escapeHtml(costsState.toDate || '')}"></label>
+                </div>` : '';
+            const chip = costsState.filter ? `<div class="curator-filter-chip">
+                    <span>Only ${escapeHtml(costsState.filter.type)} <strong>${escapeHtml(costsState.filter.value)}</strong></span>
+                    <button type="button" data-costs-clear-filter aria-label="Show everything again">✕</button>
+                </div>` : '';
+
+            let rows = [...(data.rows || [])];
+            if (costsState.sortColumn) {
+                const direction = costsState.sortAsc ? 1 : -1;
+                rows.sort((a, b) => {
+                    const x = costsSortValue(a, costsState.sortColumn);
+                    const y = costsSortValue(b, costsState.sortColumn);
+                    return (x < y ? -1 : x > y ? 1 : 0) * direction;
+                });
+            } else if (COSTS_TIMES.includes(costsState.breakdown)) {
+                rows.reverse();  // the newest day first
+            }
+            const total = rows.length;
+            const hidden = costsState.showAll ? 0 : Math.max(0, total - COSTS_ROWS_SHOWN);
+            if (hidden) rows = rows.slice(0, COSTS_ROWS_SHOWN);
+
+            const drills = COSTS_FILTERS.includes(costsState.breakdown) || COSTS_TIMES.includes(costsState.breakdown);
+            const body = rows.map((row) => {
+                const [name, detail] = costsRowName(row);
+                const would = Number(row.would_have_cost_usd) || 0;
+                const share = wouldHave > 0 ? (would / wouldHave) * 100 : 0;
+                const label = `<span class="curator-costs-name">${escapeHtml(name)}</span>${detail ? `<span class="curator-costs-detail">${escapeHtml(detail)}</span>` : ''}`;
+                return `<tr>
+                    <td class="curator-costs-who">${drills
+                        ? `<button type="button" data-costs-drill="${escapeHtml(String(row.group || ''))}">${label}</button>`
+                        : label}</td>
+                    <td class="curator-costs-num curator-costs-main" data-label="Would have cost">${escapeHtml(formatUsd(would))}</td>
+                    <td class="curator-costs-num" data-label="Paid">${escapeHtml(formatUsd(row.paid_usd))}</td>
+                    <td class="curator-costs-num" data-label="Tokens">${escapeHtml(formatTokens(row.tokens && row.tokens.total))}</td>
+                    <td class="curator-costs-num" data-label="Jobs">${Number(row.jobs) || 0}</td>
+                    <td class="curator-costs-share"><span class="curator-share-bar" aria-hidden="true"><span style="width:${share.toFixed(1)}%"></span></span><span>${share > 0 && share < 0.1 ? '&lt;0.1' : share.toFixed(1)}%</span></td>
+                </tr>`;
+            }).join('');
+            const heading = (column, text, cls = '') => {
+                const active = costsState.sortColumn === column;
+                const state = active ? (costsState.sortAsc ? 'ascending' : 'descending') : 'none';
+                return `<th class="${cls}" aria-sort="${state}"><button type="button" data-sort="${column}">${text}${active ? (costsState.sortAsc ? ' ▲' : ' ▼') : ''}</button></th>`;
+            };
+
+            container.innerHTML = `
+                <div class="curator-card curator-costs">
+                    <div class="curator-costs-head">
+                        <div class="curator-card-title">Costs</div>
+                        <a href="${escapeHtml(`/api/curator/costs.csv?${buildCostsQueryParams()}`)}" class="btn btn-secondary btn-sm" download="costs.csv">Download CSV</a>
+                    </div>
+                    <div class="curator-subtabs" role="group" aria-label="Period">${options(['today', '7d', '30d', 'all', 'custom'], costsState.period, 'data-costs-period', formatPeriodLabel)}</div>
+                    ${custom}${chip}
+                    <div class="curator-kpi-grid curator-costs-kpis">
+                        ${kpi('Saved', formatUsd(overall.saved_usd || 0), 'by using free models', 'curator-kpi-teal')}
+                        ${kpi('Would have cost', formatUsd(wouldHave), 'at normal prices')}
+                        ${kpi('Paid', formatUsd(overall.paid_usd || 0), 'real money spent', 'curator-kpi-green')}
+                        ${kpi('Tokens', formatTokens(tokens), `${(overall.attempts || 0).toLocaleString()} attempts, ${(overall.jobs || 0).toLocaleString()} jobs`)}
+                        ${kpi('Saved today', formatUsd((today.would_have_cost_usd || 0) - (today.paid_usd || 0)), costsChange(today.would_change_pct, 'by this time yesterday'))}
+                        ${kpi('Saved this week', formatUsd((week.would_have_cost_usd || 0) - (week.paid_usd || 0)), costsChange(week.would_change_pct, 'by this time last week'))}
+                    </div>
+                    <div class="curator-costs-chart">
+                        <div class="curator-card-title">What each day would have cost, by model</div>
+                        ${(data.series || []).length
+                            ? '<div class="curator-costs-canvas"><canvas id="curator-costs-chart" role="img" aria-label="Cost per day, stacked by model. The table below has the same numbers."></canvas></div>'
+                            : '<p class="curator-muted">Nothing was recorded in this period.</p>'}
+                    </div>
+                    <div class="curator-subtabs" role="group" aria-label="Break down by">${options(['day', 'week', 'month', 'model', 'provider', 'project', 'job', 'kind'], costsState.breakdown, 'data-costs-breakdown', formatBreakdownLabel)}</div>
+                    ${total ? `<div class="curator-table-wrap"><table class="curator-table">
+                        <thead><tr>${heading('group', formatBreakdownLabel(costsState.breakdown))}${heading('would_have_cost_usd', 'Would have cost', 'curator-costs-num')}${heading('paid_usd', 'Paid', 'curator-costs-num')}${heading('tokens', 'Tokens', 'curator-costs-num')}${heading('jobs', 'Jobs', 'curator-costs-num')}<th>Share</th></tr></thead>
+                        <tbody>${body}</tbody>
+                    </table></div>` : ''}
+                    ${hidden ? `<button type="button" class="btn btn-secondary curator-costs-more" data-costs-more>Show all ${total}</button>` : ''}
+                    ${costsCoverage(data.coverage || {})}
+                </div>`;
+
+            renderCostsChart(data.series || []);  // needs the canvas made above
+
+            const reload = () => { costsState.showAll = false; updateUrlFromCostsState(); loadCosts(false); };
+            const on = (selector, type, handler) => container.querySelectorAll(selector)
+                .forEach((el) => el.addEventListener(type, () => handler(el)));
+            on('[data-costs-period]', 'click', (el) => {
+                costsState.period = el.getAttribute('data-costs-period');
+                if (costsState.period !== 'custom') {
+                    costsState.fromDate = null;
+                    costsState.toDate = null;
+                }
+                reload();
+            });
+            on('[data-costs-from]', 'change', (el) => { costsState.fromDate = el.value || null; reload(); });
+            on('[data-costs-to]', 'change', (el) => { costsState.toDate = el.value || null; reload(); });
+            on('[data-costs-breakdown]', 'click', (el) => {
+                costsState.breakdown = el.getAttribute('data-costs-breakdown');
+                costsState.sortColumn = null;
+                reload();
+            });
+            on('[data-costs-clear-filter]', 'click', () => { costsState.filter = null; reload(); });
+            on('[data-costs-more]', 'click', () => { costsState.showAll = true; renderCostsPanel(container, data); });
+            on('[data-costs-drill]', 'click', (el) => {
+                const value = el.getAttribute('data-costs-drill');
+                if (COSTS_TIMES.includes(costsState.breakdown)) {
+                    [costsState.fromDate, costsState.toDate] = costsRowDates(value);
+                    costsState.period = 'custom';
+                    costsState.breakdown = 'model';
+                } else {
+                    costsState.filter = { type: costsState.breakdown, value };
+                    costsState.breakdown = 'day';
+                }
+                costsState.sortColumn = null;
+                reload();
+            });
+            on('[data-sort]', 'click', (el) => {
+                const column = el.getAttribute('data-sort');
+                costsState.sortAsc = costsState.sortColumn === column ? !costsState.sortAsc : column === 'group';
+                costsState.sortColumn = column;
+                renderCostsPanel(container, data);
+            });
+        }
+
+        function renderCostsChart(series) {
+            const ctx = document.getElementById('curator-costs-chart');
+            if (!ctx) return;
+            if (costsChart) {
+                costsChart.destroy();
+                costsChart = null;
+            }
+
+            if (!series.length) {
+                ctx.getContext('2d').clearRect(0, 0, ctx.width, ctx.height);
+                return;
+            }
+
+            // Get all model names from series
+            const modelNames = new Set();
+            series.forEach((day) => {
+                Object.keys(day).forEach((k) => { if (k !== 'date' && k !== 'Other') modelNames.add(k); });
+            });
+            const sortedModels = Array.from(modelNames).sort((a, b) => {
+                const totalA = series.reduce((sum, d) => sum + (d[a] || 0), 0);
+                const totalB = series.reduce((sum, d) => sum + (d[b] || 0), 0);
+                return totalB - totalA;
+            });
+            // Top 6 + Other
+            const topModels = sortedModels.slice(0, 6);
+            const otherModels = sortedModels.slice(6);
+
+            const labels = series.map((d) => costsDate(d.date, { day: 'numeric', month: 'short' }));
+            const datasets = topModels.map((model, idx) => ({
+                label: model.split('/').pop(),
+                data: series.map((d) => d[model] || 0),
+                backgroundColor: getModelColor(model),
+                maxBarThickness: 64,
+            }));
+            if (otherModels.length || series.some((d) => d.Other)) {
+                datasets.push({
+                    label: 'Other',
+                    data: series.map((d) => otherModels.reduce((sum, m) => sum + (d[m] || 0), d.Other || 0)),
+                    backgroundColor: '#64748b',
+                    maxBarThickness: 64,
+                });
+            }
+
+            costsChart = new Chart(ctx, {
+                type: 'bar',
+                data: { labels, datasets },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    interaction: { mode: 'index', intersect: false },
+                    plugins: {
+                        legend: { display: true, position: 'bottom', labels: { color: '#cbd5e1', font: { size: 11 }, usePointStyle: true, boxHeight: 7, padding: 12 } },
+                        tooltip: {
+                            mode: 'index',
+                            intersect: false,
+                            callbacks: {
+                                label: (ctx) => `${ctx.dataset.label}: ${formatUsd(ctx.parsed.y)}`,
+                                labelTextColor: () => '#f8fafc',
+                                footerTextColor: () => '#94a3b8',
+                            },
+                        },
+                    },
+                    scales: {
+                        x: { stacked: true, grid: { display: false }, ticks: { color: '#94a3b8', maxRotation: 0, autoSkip: true, font: { size: 10 } } },
+                        y: { stacked: true, beginAtZero: true, grid: { color: 'rgba(148,163,184,0.1)' }, ticks: { color: '#94a3b8', font: { size: 10 }, callback: (val) => (val >= 10 || val === 0 ? `$${Math.round(val).toLocaleString()}` : formatUsd(val)) } },
+                    },
+                },
+            });
         }
 
         function updateElapsed() {
@@ -1968,6 +2399,10 @@ if (typeof document !== 'undefined') {
                     root.querySelectorAll('[data-curator-subtab]').forEach((b) => b.classList.toggle('active', b.getAttribute('data-curator-subtab') === activeSubtab));
                     root.querySelectorAll('[data-curator-panel]').forEach((p) => p.classList.toggle('d-none', p.getAttribute('data-curator-panel') !== activeSubtab));
                 }
+                if (activeSubtab === 'costs') {
+                    parseCostsUrlParams();
+                    loadCosts(true);
+                }
                 return;
             }
             const inspectorClose = target.closest('#curator-inspector-close');
@@ -2082,22 +2517,23 @@ if (typeof document !== 'undefined') {
             loading = true;
             if (manual) setStatus('Loading...');
             try {
-                const [health, routes, jobs, trackRecord, providerStatus, pricingSummary, providerOverview] = await Promise.all([
+                const [health, routes, jobs, trackRecord, providerStatus, pricingSummary, costs, providerOverview] = await Promise.all([
                     getJson('health'),
                     getJson('route-health'),
                     getJson('jobs?limit=60'),
                     getJson('track-record'),
                     getJson('provider-status').catch(() => ({ count: 0, providers: [] })),
                     getJson('pricing').catch(() => ({ count: 0, models: [] })),
+                    getJson('costs').catch(() => ({ overall: { paid_usd: 0, would_have_cost_usd: 0, saved_usd: 0, tokens: { total: 0 }, attempts: 0, jobs: 0 }, rows: [], series: [], coverage: {} })),
                     getJson('provider-overview').catch(() => ({ providers: [] })),
                 ]);
                 errorMessage = '';
-                lastPayload = { health, routes, jobs, trackRecord, providerStatus, pricingSummary, providerOverview };
+                lastPayload = { health, routes, jobs, trackRecord, providerStatus, pricingSummary, costs, providerOverview };
                 const details = root.querySelector('details.curator-details:not(.curator-preview)');
                 if (details) routesOpen = details.open;
                 const preview = root.querySelector('details.curator-preview');
                 if (preview) previewOpen = preview.open;
-                root.innerHTML = renderAll(lastPayload);
+                drawAll(root, lastPayload);
                 bindRootEvents();
                 await restoreOpenJobs();
                 renderInspectorBody();
@@ -2105,11 +2541,9 @@ if (typeof document !== 'undefined') {
                 setStatus(`Updated ${new Date().toLocaleTimeString()}`);
                 ensureTick();
             } catch (err) {
-                // Never wipe an open panel on a transient error: keep the last
-                // rendered view and show a non-destructive banner instead.
                 errorMessage = err.message;
                 if (lastPayload) {
-                    root.innerHTML = renderAll(lastPayload);
+                    drawAll(root, lastPayload);
                     bindRootEvents();
                     await restoreOpenJobs();
                     renderInspectorBody();

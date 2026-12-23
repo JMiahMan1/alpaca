@@ -3835,13 +3835,31 @@ class Supervisor:
             tokens = extract_session_tokens(detail)
             if not tokens:
                 return
-            # Resolve commercial rate from current catalog routes.
+            # Get the actual route that was used for this attempt.
+            actual_route = state.entry.route
+            # Determine if the actual route is a paid route (not free, not free_tier, not local, has prices).
+            is_free = bool(actual_route.get("free"))
+            is_free_tier = bool(actual_route.get("free_tier"))
+            is_local = str(actual_route.get("privacy_class") or "") == "local"
+            price_in = actual_route.get("price_in_microusd")
+            price_out = actual_route.get("price_out_microusd")
+            price_cache_read = actual_route.get("price_cache_read_microusd")
+            price_cache_write = actual_route.get("price_cache_write_microusd")
+            is_paid_route = (
+                not is_free
+                and not is_free_tier
+                and not is_local
+                and (
+                    (isinstance(price_in, int) and not isinstance(price_in, bool) and price_in > 0)
+                    or (isinstance(price_out, int) and not isinstance(price_out, bool) and price_out > 0)
+                )
+            )
+            # Resolve commercial rate from current catalog routes for estimated_cost (would-have-cost).
             routes = self.store.fetchall(
                 "SELECT id, provider_id, native_id, free, price_in_microusd, price_out_microusd,"
                 " price_cache_read_microusd, price_cache_write_microusd, price_observed_at, tombstoned"
                 " FROM routes"
             )
-            # normalize route dicts for resolver (it expects provider_id/native_id/free/price_* and id/route_id)
             rate_info = resolve_commercial_rates(state.entry.native_id, routes)
             representative = rate_info.get("representative")
             estimated_cost = calculate_cost_microusd(tokens, representative)
@@ -3855,10 +3873,21 @@ class Supervisor:
                     source = f"{rep_prov}/{rep_native}"
                 else:
                     source = rep_native or rep_prov or None
+            # cost_microusd: actual cost paid (0 for free/free_tier/local routes, computed from actual route prices for paid routes)
+            if is_paid_route:
+                actual_rate = {
+                    "price_in_microusd": price_in,
+                    "price_out_microusd": price_out,
+                    "price_cache_read_microusd": price_cache_read,
+                    "price_cache_write_microusd": price_cache_write,
+                }
+                cost_microusd = calculate_cost_microusd(tokens, actual_rate) or 0
+            else:
+                cost_microusd = 0
             self.store.execute(
                 "UPDATE attempts SET tokens_in=?, tokens_out=?, tokens_reasoning=?, tokens_cache_read=?,"
-                " tokens_cache_write=?, estimated_cost_microusd=?, estimated_cost_source=?, estimated_rate_kind=?"
-                " WHERE id=?",
+                " tokens_cache_write=?, estimated_cost_microusd=?, estimated_cost_source=?, estimated_rate_kind=?,"
+                " cost_microusd=? WHERE id=?",
                 (
                     int(tokens.get("input") or 0),
                     int(tokens.get("output") or 0),
@@ -3868,6 +3897,7 @@ class Supervisor:
                     estimated_cost,
                     source,
                     rate_info.get("rate_kind"),
+                    cost_microusd,
                     state.attempt_id,
                 ),
             )
