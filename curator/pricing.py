@@ -7,7 +7,6 @@ $0.15/1M = 150_000). This module has no I/O and no store dependency.
 
 from __future__ import annotations
 
-import json
 import math
 import re
 from collections.abc import Sequence
@@ -140,7 +139,7 @@ def _to_int_or_none(value: Any) -> int | None:
         return None
     if not math.isfinite(number):
         return None
-    return int(round(number))
+    return round(number)
 
 
 def parse_opencode_cost_microusd(cost: Any) -> dict[str, int | None]:
@@ -182,7 +181,7 @@ def parse_opencode_cost_microusd(cost: Any) -> dict[str, int | None]:
         # integer value given directly (already USD/1M number?) - treat as float path
         if n < 0:
             return None
-        return int(round(float(val) * 1_000_000))
+        return round(float(val) * 1_000_000)
 
     out["input"] = _usd_per_1m_to_microusd(row.get("input"))
     out["output"] = _usd_per_1m_to_microusd(row.get("output"))
@@ -342,15 +341,15 @@ def resolve_commercial_rates(native_id: str, routes: Sequence[dict[str, Any]]) -
             lo = paid_rates[mid - 1]
             hi = paid_rates[mid]
             median_rate = {
-                "price_in_microusd": int(round(((lo.get("price_in_microusd") or 0) + (hi.get("price_in_microusd") or 0)) / 2)),
-                "price_out_microusd": int(round(((lo.get("price_out_microusd") or 0) + (hi.get("price_out_microusd") or 0)) / 2)),
+                "price_in_microusd": round(((lo.get("price_in_microusd") or 0) + (hi.get("price_in_microusd") or 0)) / 2),
+                "price_out_microusd": round(((lo.get("price_out_microusd") or 0) + (hi.get("price_out_microusd") or 0)) / 2),
                 "price_cache_read_microusd": (
-                    int(round(((lo.get("price_cache_read_microusd") or 0) + (hi.get("price_cache_read_microusd") or 0)) / 2))
+                    round(((lo.get("price_cache_read_microusd") or 0) + (hi.get("price_cache_read_microusd") or 0)) / 2)
                     if (lo.get("price_cache_read_microusd") is not None or hi.get("price_cache_read_microusd") is not None)
                     else None
                 ),
                 "price_cache_write_microusd": (
-                    int(round(((lo.get("price_cache_write_microusd") or 0) + (hi.get("price_cache_write_microusd") or 0)) / 2))
+                    round(((lo.get("price_cache_write_microusd") or 0) + (hi.get("price_cache_write_microusd") or 0)) / 2)
                     if (lo.get("price_cache_write_microusd") is not None or hi.get("price_cache_write_microusd") is not None)
                     else None
                 ),

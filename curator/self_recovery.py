@@ -1,0 +1,204 @@
+"""Continue stopped jobs without a person.
+
+A job used to park in ``needs_human`` for reasons no person can add anything
+to: an hour without a commit, a stalled model, the same failed check twice.
+This module decides, from the stored events alone, whether such a job goes on
+by itself. It keeps the worktree as it is, writes a brief that holds the
+original brief plus what went wrong, and hands the job back to the queue. Only
+after ``CURATOR_MAX_RECOVERIES`` tries does the job wait for a person, with one
+plain question.
+
+Everything is read from the database, so a restart never loses count.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .store import Store, iso_to_epoch
+
+#: Events after which the watchdog's counters start again.
+RESTART_EVENTS = ("JOB_RECOVERED", "AI_FIXUP_QUEUED")
+STOPPED_STATES = ("needs_human", "failed")
+#: Marks where the original brief ends, so briefs never nest.
+CONTINUE_MARK = "<!-- curator:continue -->"
+#: Reasons that a second run cannot change.
+FINAL_REASONS = ("worktree or brief gone",)
+#: Wait before try 1, 2, 3...: a short outage should pass in between.
+#: After those it goes on slowly: other models become free, limits reset.
+RECOVERY_DELAYS_S = (60.0, 600.0, 1800.0, 7200.0)
+#: From this try on the brief asks for a different way, in small pieces.
+RETHINK_AFTER = 3
+REVIEW_RETRY_S = 1800.0
+REVIEW_FIRST_WAIT_S = 600.0
+MAX_REVIEW_RETRIES = 12
+_VERDICT_EVENTS = ("AI_REVIEW_APPROVED", "AI_REVIEW_FINDINGS", "REVIEWED")
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(0, int(os.environ.get(name, "").strip() or default))
+    except ValueError:
+        return default
+
+
+def max_recoveries() -> int:
+    """Tries before a person is asked: about a day, the very last resort."""
+    return _env_int("CURATOR_MAX_RECOVERIES", 12)
+
+
+def window_s() -> float:
+    """Only jobs that stopped this recently: old history is never restarted."""
+    return _env_int("CURATOR_RECOVERY_WINDOW_H", 48) * 3600.0
+
+
+def restart_sequence(store: Store, job_id: str) -> int:
+    """Sequence of the last event that gave the job a fresh start, or 0."""
+    marks = ",".join("?" for _ in RESTART_EVENTS)
+    row = store.fetchone(
+        f"SELECT COALESCE(MAX(sequence), 0) AS s FROM job_events WHERE job_id=? AND type IN ({marks})",
+        (job_id, *RESTART_EVENTS),
+    )
+    return int(row["s"]) if row else 0
+
+
+@dataclass
+class Decision:
+    action: str  # "continue" | "ask" | "wait" | "leave"
+    reason: str
+    tries: int = 0
+
+
+def _last_stop(store: Store, job_id: str) -> dict[str, Any] | None:
+    row = store.fetchone(
+        "SELECT type, payload_json, created_at FROM job_events WHERE job_id=?"
+        " AND type IN ('JOB_NEEDS_HUMAN', 'FAILED') ORDER BY sequence DESC LIMIT 1",
+        (job_id,),
+    )
+    if row is None:
+        return None
+    try:
+        payload = json.loads(row["payload_json"] or "{}")
+    except ValueError:
+        payload = {}
+    return {"reason": str(payload.get("reason") or "stopped"), "at": iso_to_epoch(row["created_at"]) or 0.0}
+
+
+def decide(store: Store, job: dict[str, Any], now: float, *, alive: Callable[[dict[str, Any]], bool]) -> Decision:
+    """What to do with one stopped job. Reads only."""
+    job_id = str(job["id"])
+    if str(job["state"]) not in STOPPED_STATES:
+        return Decision("leave", "not stopped")
+    stop = _last_stop(store, job_id)
+    if stop is None:
+        return Decision("leave", "no stop on record")
+    if now - stop["at"] > window_s():
+        return Decision("leave", "stopped too long ago")
+    if any(text in stop["reason"] for text in FINAL_REASONS):
+        return Decision("leave", stop["reason"])
+    review = store.fetchone(
+        "SELECT decision, created_at FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1", (job_id,)
+    )
+    if review and (iso_to_epoch(review["created_at"]) or 0.0) >= stop["at"]:
+        return Decision("leave", "reviewed after it stopped")
+    worktree = str(job.get("worktree") or "")
+    if store.fetchone(
+        "SELECT 1 FROM jobs WHERE worktree=? AND id<>? AND created_at>?", (worktree, job_id, job["created_at"])
+    ):
+        return Decision("leave", "a newer job took over this worktree")
+    if not Path(worktree).is_dir() or not Path(str(job.get("brief_path") or "")).is_file():
+        return Decision("leave", "worktree or brief is gone")
+    if not _git(worktree, "rev-parse", "--git-dir"):
+        return Decision("leave", "the folder is no longer a git worktree")
+    row = store.fetchone("SELECT COUNT(*) AS n FROM job_events WHERE job_id=? AND type='JOB_RECOVERED'", (job_id,))
+    tries = int(row["n"]) if row else 0
+    if tries >= max_recoveries():
+        return Decision("ask", stop["reason"], tries)
+    delay = RECOVERY_DELAYS_S[min(tries, len(RECOVERY_DELAYS_S) - 1)]
+    if now - stop["at"] < delay or alive(job):
+        return Decision("wait", stop["reason"], tries)
+    return Decision("continue", stop["reason"], tries)
+
+
+def original_brief(text: str) -> str:
+    return text.split(CONTINUE_MARK, 1)[0].rstrip()
+
+
+def _git(worktree: str, *args: str) -> str:
+    try:
+        result = subprocess.run(["git", *args], cwd=worktree, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def continue_brief(job: dict[str, Any], reason: str, tries: int) -> str:
+    """The original brief in full, then where the job stands and what to change."""
+    worktree = str(job["worktree"])
+    base = str(job.get("base_sha") or "")
+    commits = _git(worktree, "log", "--oneline", "-20", f"{base}..HEAD") if base else ""
+    changed = _git(worktree, "status", "--short")
+    changed = "\n".join(changed.splitlines()[:40])
+    rethink = [
+        "This job has stopped several times, so the way it was tried does not work. Read the commits and the",
+        "reason above, then take a different way: split the open work into pieces of at most 20 minutes and",
+        "do the smallest first. If one point really cannot be done here, note it under remaining_issues with",
+        "the reason and finish all the others.",
+        "",
+    ] if tries >= RETHINK_AFTER else []
+    return "\n".join([
+        original_brief(Path(str(job["brief_path"])).read_text(encoding="utf-8", errors="replace")),
+        "",
+        CONTINUE_MARK,
+        "",
+        f"## Continue this job (try {tries + 2})",
+        "",
+        f"The last run stopped: {reason}",
+        "",
+        "Commits so far:",
+        commits or "none",
+        "",
+        "Changed but not committed (your earlier work, still in the folder):",
+        changed or "nothing",
+        "",
+        "Go on from here, do not start over. First commit the uncommitted work that is right and undo what is",
+        "not. Then take the smallest open point of the brief, finish it, run its tests and commit, before the",
+        "next one. Commit at least every 20 minutes. Do not read the same file again and again.",
+        "",
+        *rethink,
+    ])
+
+
+def needs_review(store: Store, job: dict[str, Any], now: float) -> bool:
+    """A finished job whose latest work has no verdict, and whose next try is due."""
+    job_id = str(job["id"])
+    if now - (iso_to_epoch(job.get("updated_at")) or now) > window_s():
+        return False
+
+    def last(types: tuple[str, ...]) -> dict[str, Any]:
+        marks = ",".join("?" for _ in types)
+        return store.fetchone(
+            f"SELECT COALESCE(MAX(sequence), 0) AS s, MAX(created_at) AS at, COUNT(*) AS n FROM job_events"
+            f" WHERE job_id=? AND type IN ({marks})",
+            (job_id, *types),
+        ) or {"s": 0, "at": None, "n": 0}
+
+    work = last(("ATTEMPT_STARTED",))
+    if int(work["s"]) == 0 or int(last(_VERDICT_EVENTS)["s"]) > int(work["s"]):
+        return False
+    tried = store.fetchone(
+        "SELECT COUNT(*) AS n, MAX(created_at) AS at FROM job_events WHERE job_id=? AND type='AI_REVIEW_EXHAUSTED'"
+        " AND sequence>?",
+        (job_id, int(work["s"])),
+    ) or {"n": 0, "at": None}
+    if int(tried["n"]) >= MAX_REVIEW_RETRIES:
+        return False
+    if tried["at"]:
+        return now - (iso_to_epoch(tried["at"]) or now) >= REVIEW_RETRY_S
+    return now - (iso_to_epoch(job.get("updated_at")) or now) >= REVIEW_FIRST_WAIT_S

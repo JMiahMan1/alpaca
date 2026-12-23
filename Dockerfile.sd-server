@@ -23,15 +23,19 @@ RUN mkdir -p /etc/apt/keyrings && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-# Clone the repository
+# Clone the repository, pinned to one commit so a rebuild cannot change the version
+ARG SD_CPP_COMMIT=6dcb5bbd4278aa8f6d851f7515e87555f8e757b7
 WORKDIR /sd.cpp
-RUN git clone --recursive https://github.com/leejet/stable-diffusion.cpp.git .
+RUN git clone https://github.com/leejet/stable-diffusion.cpp.git . && git checkout "$SD_CPP_COMMIT" && git submodule update --init --recursive
+
+# 60 = Tesla P100, 89 = RTX 40xx: the image must run on every card fitted
+ARG SD_CUDA_ARCHS="60;89"
 
 # Configure and compile with CUDA enabled
 RUN cmake . -B ./build \
     -DSD_CUDA=ON \
     -DGGML_CUDA=ON \
-    -DCMAKE_CUDA_ARCHITECTURES=89 \
+    -DCMAKE_CUDA_ARCHITECTURES="${SD_CUDA_ARCHS}" \
     -DSD_BUILD_SHARED_LIBS=ON \
     -DGGML_NATIVE=OFF \
     -DSD_BUILD_SHARED_GGML_LIB=ON \

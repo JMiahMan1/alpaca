@@ -653,8 +653,8 @@ def test_compose_adds_mode_switchable_vision_without_touching_other_services():
     reservations = vision.get("deploy", {}).get("resources", {}).get("reservations") or {}
     devices = reservations.get("devices") or []
     assert any(
-        device.get("driver") == "nvidia"
-        and str(device.get("count")) == "all"
+        device.get("driver") == "cdi"
+        and device.get("device_ids") == ["${GPU_SECONDARY:-nvidia.com/gpu=all}"]
         and "gpu" in (device.get("capabilities") or [])
         for device in devices
     )

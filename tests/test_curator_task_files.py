@@ -15,7 +15,7 @@ def test_parse_markdown_tasks_checkboxes_and_sections():
 - [ ] Should be ignored because section is Shipped
 
 ### Active Checklist
-- [ ] Add dark-mode toggle — implement toggle in settings
+- [ ] Add dark-mode toggle \u2014 implement toggle in settings
   and persist preference.
 - [x] Already finished item
 - [ ] Fix timer resize bug

@@ -136,6 +136,12 @@ def build_parser() -> argparse.ArgumentParser:
     subs_list = reminders_sub.add_parser("subscriptions", help="list job-event subscriptions")
     subs_list.add_argument("--status", default=None)
     subs_list.add_argument("--session-id", default=None)
+
+    look = sub.add_parser("look", help="ask the local vision model about an image (or compare two)")
+    look.add_argument("images", nargs="+", help="image file(s) (png, jpg, webp)")
+    look.add_argument("question", nargs="?", default=None, help="question to ask (default: describe screen)")
+    look.add_argument("--worktree", default=None, help="explicit worktree path")
+
     return parser
 
 
@@ -443,6 +449,21 @@ def cmd_reminders(args: argparse.Namespace, store: Store) -> int:
     return 0
 
 
+def cmd_look(args: argparse.Namespace, store: Store) -> int:
+    from .look import main as look_main
+
+    # Convert namespace to argv for the look module's main
+    argv = []
+    if args.json:
+        argv.append("--json")
+    if args.worktree:
+        argv.extend(["--worktree", args.worktree])
+    argv.extend(args.images)
+    if args.question is not None:
+        argv.append(args.question)
+    return look_main(argv)
+
+
 COMMANDS = {
     "run": cmd_run,
     "watch": cmd_watch,
@@ -454,6 +475,7 @@ COMMANDS = {
     "sweep": cmd_sweep,
     "serve": cmd_serve,
     "reminders": cmd_reminders,
+    "look": cmd_look,
 }
 
 

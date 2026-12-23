@@ -672,7 +672,7 @@ def test_run_job_persists_route_health_and_cooled_route_skipped_after_restart(tm
 
 
 # ------------------------------------------------------------ integration test for job_d08 failure chain
-def test_job_d08_failure_chain_integration(store):
+def test_job_d08_failure_chain_integration(store, monkeypatch):
     """Integration test reproducing the job_d08 failure chain end to end:
 
     1. Requested capable model fails with rate_limited
@@ -723,7 +723,9 @@ def test_job_d08_failure_chain_integration(store):
     states = probe_states_for(routes)
     scores = bootstrap_scores(store, routes)
 
-    # Request the strong model explicitly
+    # Request the strong model explicitly. Disable LOCAL_LAST for this test
+    # to verify the base policy ranking without the local-last reordering.
+    monkeypatch.setenv("CURATOR_LOCAL_LAST", "0")
     selection = select(
         store, Constraints(kind="backend_agentic", privacy="dev", requested_native_id="nvidia/z-ai/glm-5.3-flash"),
         routes, states, scores, purpose="agent_job", free_routes_for_certificate=[r for r in routes if r["free"]],

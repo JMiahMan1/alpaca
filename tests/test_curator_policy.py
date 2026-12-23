@@ -768,8 +768,8 @@ def test_capability_floor_applies_to_all_capability_kinds(tmp_path):
     store.close()
 
 
-def test_capability_floor_not_applied_to_frontend_ui_or_writing(tmp_path):
-    """Capability floor does NOT apply to frontend_ui or writing kinds."""
+def test_capability_floor_covers_screens_but_not_writing(tmp_path):
+    """Screens are real code too: tiny models were picked for them and never finished one."""
     store = Store(tmp_path / "curator.db")
     strong = route_row("opencode/deepseek-v4.1-flash-free", family="deepseek-v4.1-flash")
     weak = route_row("opencode/qwen3.5-9b-free", family="qwen3.5-9b")
@@ -784,8 +784,7 @@ def test_capability_floor_not_applied_to_frontend_ui_or_writing(tmp_path):
             purpose="agent_job", free_routes_for_certificate=routes,
         )
         ranked_native = [c.route["native_id"] for c in selection.ranked]
-        # Both should be allowed for frontend_ui and writing
-        assert "opencode/qwen3.5-9b-free" in ranked_native, f"kind={kind}"
+        assert ("opencode/qwen3.5-9b-free" in ranked_native) is (kind == "writing"), f"kind={kind}"
         assert "opencode/deepseek-v4.1-flash-free" in ranked_native, f"kind={kind}"
     store.close()
 

@@ -90,7 +90,7 @@ services:
         reservations:
           devices:
             - driver: cdi
-              device_ids: ["nvidia.com/gpu=all"]
+              device_ids: ["${GPU_PRIMARY:-nvidia.com/gpu=all}"]
               capabilities: [gpu]
 
   llama-server-prism:
@@ -168,7 +168,8 @@ services:
         reservations:
           devices:
             - driver: cdi
-              device_ids: ["nvidia.com/gpu=all"]
+              # Every card fitted: llama.cpp spreads the model over all it can see, by free memory.
+              device_ids: ["${GPU_PRISM:-nvidia.com/gpu=all}"]
               capabilities: [gpu]
 
   llama-server-vision:
@@ -254,7 +255,7 @@ services:
         reservations:
           devices:
             - driver: cdi
-              device_ids: ["nvidia.com/gpu=all"]
+              device_ids: ["${GPU_SECONDARY:-nvidia.com/gpu=all}"]
               capabilities: [gpu]
 
   alpaca-proxy:
@@ -561,6 +562,7 @@ services:
       dockerfile: Dockerfile.curator
     container_name: alpaca-curator
     restart: always
+    init: true
     # Each job runs OpenCode here plus the worker's own checks (type checks,
     # unit tests, a headless browser). At 512m the kernel killed OpenCode 46
     # times in one evening (2026-12-11) and every attempt failed at once with
@@ -700,7 +702,7 @@ services:
         reservations:
           devices:
             - driver: cdi
-              device_ids: ["nvidia.com/gpu=all"]
+              device_ids: ["${GPU_SECONDARY:-nvidia.com/gpu=all}"]
               capabilities: [gpu]
 
   alpaca-tls:
@@ -768,7 +770,7 @@ services:
         reservations:
           devices:
             - driver: cdi
-              device_ids: ["nvidia.com/gpu=all"]
+              device_ids: ["${GPU_SECONDARY:-nvidia.com/gpu=all}"]
               capabilities: [gpu]
 
   whisper:

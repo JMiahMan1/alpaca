@@ -530,6 +530,8 @@ def rank_candidates(
     scoring_version: int = SCORING_VERSION,
     proven: frozenset[str] | set[str] = frozenset(),
     track: dict[str, TrackRecord] | None = None,
+    local_last: bool = True,
+    needs_vision: bool = False,
 ) -> list[Candidate]:
     """Rank routes for a kind. Free routes always rank above paid routes.
 
@@ -539,6 +541,12 @@ def rank_candidates(
 
     Ties prefer the lower expected latency, then the newest snapshot at the same
     price, then the stable route ID.
+
+    When ``local_last`` is True (default, controlled by CURATOR_LOCAL_LAST=1),
+    local GPU routes are ranked after all remote free routes, so they are only
+    tried when every remote free route is truly exhausted (quota, outage).
+    Quick vision questions (``needs_vision=True``) are the exception: local
+    vision routes rank normally.
     """
     latencies = probe_latencies or {}
     track = track or {}
@@ -588,9 +596,33 @@ def rank_candidates(
             )
         )
         proven_of[id(candidates[-1])] = is_proven
+    # Determine local-last ordering: local routes go after remote free routes
+    # unless local_last is False or (needs_vision and route has vision).
+    def _local_sort_key(candidate: Candidate) -> int:
+        """Return sort key for local-last ordering within free tier.
+
+        Returns:
+            0 for remote free routes (or local vision exception)
+            1 for local free routes (when local_last=True)
+            2 for paid routes (handled by tier sort above)
+        """
+        if candidate.tier != "free":
+            return 2
+        route = candidate.route
+        is_local = str(route.get("privacy_class") or "") == "local"
+        if not local_last:
+            return 0  # No local-last reordering
+        if not is_local:
+            return 0  # Remote free routes first
+        # Local free route: check vision exception
+        if needs_vision and route.get("vision"):
+            return 0  # Local vision exception ranks normally
+        return 1  # Local non-vision routes last
+
     candidates.sort(
         key=lambda candidate: (
             0 if candidate.tier == "free" else 1,
+            _local_sort_key(candidate),
             0 if proven_of[id(candidate)] else 1,
             -candidate.utility,
             candidate.expected_latency_s,

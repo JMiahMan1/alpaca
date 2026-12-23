@@ -5,34 +5,37 @@ high-rated healthy route than the worker (an independent second opinion), reads
 the brief plus the committed diff, asks for a strict JSON verdict, and - when
 issues are found and auto-fixup is enabled - writes a crisp fixup brief and
 queues a fixup run back onto the priority queue. Up to ``MAX_AI_FIXUP_ROUNDS``
-(2) fixup rounds are attempted before the job is left in ``awaiting_review``
+fixup rounds are attempted before the job is left in ``awaiting_review``
 for human inspection.
 """
 
 from __future__ import annotations
 
 import json
+import re
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
 
 from .policy import Constraints, bootstrap_scores, select
 from .probes import RouteProbeState
+from .scoring import STRENGTH_ORDER, family_of_route
 from .store import is_route_cooling
 
 #: At most this many AI fixup rounds are queued for one job before escalating
 #: to human review. Keeps the automatic fixup loop bounded.
-MAX_AI_FIXUP_ROUNDS = 2
+MAX_AI_FIXUP_ROUNDS = 6
 
 #: The review brief and diff are truncated to these sizes so one job cannot
 #: starve the context window of the reviewer route.
-BRIEF_MAX_CHARS = 6000
-DIFF_MAX_CHARS = 24000
+BRIEF_MAX_CHARS = 16000
+DIFF_MAX_CHARS = 80000
 
 #: Max independent reviewer candidates tried before giving up.
 MAX_REVIEWER_ATTEMPTS = 5
 #: Default timeout (seconds) for one AI reviewer run.
-DEFAULT_REVIEWER_TIMEOUT_S = 180.0
+DEFAULT_REVIEWER_TIMEOUT_S = 420.0
 
 #: Probe states that mean a route is not a viable independent reviewer right now.
 _UNHEALTHY_PROBE_STATES = frozenset(
@@ -170,6 +173,7 @@ def rank_reviewer_routes(
     verified = [r for r in candidates if is_verified_ok(r)]
     unknown = [r for r in candidates if not is_verified_ok(r)]
     ordered = verified + unknown
+    ordered.sort(key=lambda route: not is_strong_reviewer(route))
 
     # Exclude the author model when other candidates exist.
     result: list[dict[str, Any]] = []
@@ -196,6 +200,35 @@ def rank_reviewer_routes(
             bounded = MAX_REVIEWER_ATTEMPTS
         deduped = deduped[:bounded]
     return deduped
+
+
+#: Families whose approval may finish a job. A weaker model may still report
+#: faults, but its "looks fine" decides nothing (Dec 2026: a very small model
+#: approved work that was missing the screen it was asked for).
+STRONG_REVIEW_FAMILIES = tuple(dict.fromkeys(
+    (*STRENGTH_ORDER["reasoning_planning"], *STRENGTH_ORDER["backend_agentic"][:4])
+))
+
+
+def is_strong_reviewer(route: dict[str, Any]) -> bool:
+    name = f"{family_of_route(route)} {_native_id(route)}".lower()
+    return any(family in name for family in STRONG_REVIEW_FAMILIES)
+
+
+def approval_counts(curator: Any, job: dict[str, Any], route: dict[str, Any]) -> bool:
+    """Whether this reviewer's approval may finish the job.
+
+    A strong reviewer always counts. A weaker one counts only when waiting is
+    pointless: a private job (local models only), or a catalog without a strong
+    free model other than the author.
+    """
+    if is_strong_reviewer(route) or str(job.get("privacy") or "private") == "private":
+        return True
+    author = _author_model(curator, job)
+    return not any(
+        bool(other.get("free")) and is_strong_reviewer(other) and _native_id(other) != author
+        for other in curator.catalog.routes()
+    )
 
 
 def select_reviewer_route(curator: Any, job: dict[str, Any]) -> dict[str, Any] | None:
@@ -236,6 +269,44 @@ def _run_git(cwd: str | None, *args: str, timeout: float = 60.0) -> str:
     return ""
 
 
+#: Hard limit for one prompt: it travels as one command argument, and Linux
+#: refuses arguments of 128 KiB and more (Dec 2026: every larger job failed all
+#: its reviews with a bare OSError, so none could be approved).
+PROMPT_MAX_BYTES = 120_000
+
+
+def bounded_diff(diff: str, base: str, target: str, limit: int = DIFF_MAX_CHARS) -> str:
+    """The diff within ``limit``, small files first, and how to read what is left out.
+
+    Cutting at a fixed place would hide whole files without a word. The reviewer
+    runs in the job's folder, so it gets the command for each file left out.
+    """
+    if len(diff) <= limit:
+        return diff
+    parts = [part for part in re.split(r"(?m)^(?=diff --git )", diff) if part.strip()]
+    kept: set[int] = set()
+    used = 0
+    for index in sorted(range(len(parts)), key=lambda i: len(parts[i])):
+        if used + len(parts[index]) > limit:
+            break
+        kept.add(index)
+        used += len(parts[index])
+    left_out = []
+    for index, part in enumerate(parts):
+        if index not in kept:
+            head = part.splitlines()[0]
+            name = head.rsplit(" b/", 1)[-1].strip('"')
+            left_out.append(f"git diff {base} {target} -- {shlex.quote(name)}   # {part.count(chr(10))} lines")
+    listed = left_out[:60]
+    if len(left_out) > len(listed):
+        listed.append(f"... and {len(left_out) - len(listed)} more: git diff --stat {base} {target}")
+    return (
+        "".join(parts[index] for index in sorted(kept))
+        + "\n\nNOT SHOWN ABOVE because of their size. Read each with its command before you decide; never approve"
+        " what you did not read. Only read: change no file.\n" + "\n".join(listed)
+    )
+
+
 def collect_review_context(
     worktree: str,
     base_sha: str,
@@ -271,7 +342,7 @@ def collect_review_context(
     # Never send an empty diff with '..HEAD' to the LLM: fall back to the
     # committed patch when base_sha is empty or the diff came back empty.
     if (not base_sha or not diff) and commit_sha and git_dir is not None:
-        diff = _run_git(git_dir, "show", "--patch", "--no-color", commit_sha)[:DIFF_MAX_CHARS]
+        diff = _run_git(git_dir, "show", "--patch", "--no-color", commit_sha)
         log = _run_git(git_dir, "log", "-1", "--oneline", commit_sha)
 
     report: dict[str, Any] = {}
@@ -283,7 +354,7 @@ def collect_review_context(
 
     return {
         "brief": brief,
-        "diff": diff,
+        "diff": bounded_diff(diff, base_sha or f"{target}~1", target),
         "log": log,
         "report": report,
         "base_sha": base_sha,
@@ -293,7 +364,7 @@ def collect_review_context(
 
 def build_review_prompt(ctx: dict[str, Any]) -> str:
     """Ask the reviewer for strict JSON only: verdict, summary, issues."""
-    return (
+    prompt = (
         "You are an independent reviewer. Review the committed diff against the brief below.\n"
         "Reply with STRICT JSON only and nothing else:\n"
         "{\n"
@@ -302,9 +373,16 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
         "  \"issues\": [{\"severity\": \"high\"|\"medium\"|\"low\", \"file\": \"<path>\", \"detail\": \"<exact bug and required fix>\"}]\n"
         "}\n\n"
         f"## Brief (truncated to {BRIEF_MAX_CHARS} chars)\n{ctx.get('brief', '')}\n\n"
-        f"## Git diff {ctx.get('base_sha', '')}..{ctx.get('commit_sha', 'HEAD')} (truncated to {DIFF_MAX_CHARS} chars)\n{ctx.get('diff', '')}\n\n"
+        f"## Git diff {ctx.get('base_sha', '')}..{ctx.get('commit_sha', 'HEAD')}\n{ctx.get('diff', '')}\n\n"
         f"## Git log\n{ctx.get('log', '')}\n\n"
         f"## Worker report\n{json.dumps(ctx.get('report', {}), sort_keys=True)}\n"
+    )
+    raw = prompt.encode("utf-8")
+    if len(raw) <= PROMPT_MAX_BYTES:
+        return prompt
+    return (
+        raw[:PROMPT_MAX_BYTES].decode("utf-8", errors="ignore")
+        + "\n\nCUT HERE. Read the rest in this folder with git diff before you decide."
     )
 
 
