@@ -1,5 +1,5 @@
 {
-  "commit_sha": "7a0d386cc55c6ae731a237bea2c2fa0e603b0527",
+  "commit_sha": "fbd470c9554cf476c15b218ef568278087bd5f3f",
   "test_counts": {
     "pytest tests/test_curator_cli.py tests/test_curator_scheduler.py tests/test_curator_report_path.py": 29,
     "pytest tests/test_curator_reviewer.py": 44,
