@@ -531,11 +531,11 @@ class CuratorAPI:
                         pass  # caller gets stale roster without waiting
                     else:
                         self._roster_rebuild_running = True
-                threading.Thread(
-                    target=self._rebuild_roster_background,
-                    name="curator-roster-rebuild",
-                    daemon=True,
-                ).start()
+                        threading.Thread(
+                            target=self._rebuild_roster_background,
+                            name="curator-roster-rebuild",
+                            daemon=True,
+                        ).start()
         return self._roster
 
     @property
