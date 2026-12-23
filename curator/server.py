@@ -236,6 +236,15 @@ class AIReviewRequest(BaseModel):
     auto_fixup: bool = True
 
 
+# ---------------------------------------------------------- maintenance
+# Maintenance mode: drain, status, cancel. State lives in the database so
+# a restart does not lose it. The auth rules match the other write endpoints.
+
+class MaintenanceDrainRequest(BaseModel):
+    minutes: int = Field(ge=1, le=1440, default=10)
+    reason: str = Field(default="maintenance drain", max_length=200)
+
+
 def worktree_roots() -> list[Path]:
     """Directories a submitted job may work in (CURATOR_WORKTREE_ROOTS)."""
     raw = os.environ.get("CURATOR_WORKTREE_ROOTS", "")
@@ -2016,14 +2025,6 @@ def create_app(
         from .worktree_cleanup import cleanup_merged_worktrees
 
         return await run_in_threadpool(cleanup_merged_worktrees, curator.store, roots, dry_run=dry_run)
-
-    # ---------------------------------------------------------- maintenance
-    # Maintenance mode: drain, status, cancel. State lives in the database so
-    # a restart does not lose it. The auth rules match the other write endpoints.
-
-    class MaintenanceDrainRequest(BaseModel):
-        minutes: int = Field(ge=1, le=1440, default=10)
-        reason: str = Field(default="maintenance drain", max_length=200)
 
     @app.post("/api/maintenance/drain", dependencies=auth)
     async def maintenance_drain(request: Request, body: MaintenanceDrainRequest) -> dict[str, Any]:
