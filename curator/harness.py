@@ -498,6 +498,11 @@ class EventActivity:
             self._stop.wait(5)  # the stream ended: do not spin while the server restarts
 
 
+#: OpenCode now and then answers a session list with nothing at all.
+SESSION_LIST_TRIES = 3
+SESSION_LIST_WAIT_S = 1.0
+
+
 class OpenCodeClient:
     """OpenCode CLI transport, as used by the reference runner."""
 
@@ -586,10 +591,17 @@ class OpenCodeClient:
         )
 
     def list_sessions(self, *, cwd: str) -> list[dict[str, Any]]:
-        data = self.api_get("/api/session", cwd=cwd)
-        if isinstance(data, dict):
-            data = data.get("data") or []
-        return [row for row in data if isinstance(row, dict)]
+        """Every session. An answer without a list is asked again, then an error:
+        it must never read as "nobody is working here"."""
+        for attempt in range(SESSION_LIST_TRIES):
+            if attempt:
+                time.sleep(SESSION_LIST_WAIT_S)
+            data = self.api_get("/api/session", cwd=cwd)
+            if isinstance(data, dict):
+                data = data.get("data")
+            if isinstance(data, list):
+                return [row for row in data if isinstance(row, dict)]
+        raise RuntimeError(f"OpenCode gave no session list in {SESSION_LIST_TRIES} tries")
 
     def session_detail(self, session_id: str, *, cwd: str) -> dict[str, Any] | None:
         data = self.api_get(f"/api/session/{session_id}", cwd=cwd)

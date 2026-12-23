@@ -168,14 +168,15 @@ def classify_output(text: str, returncode: int = 0, *, tier: str = "text") -> Pr
         state = "quota_exhausted" if monthly else "rate_limited"
         code = "quota" if state == "quota_exhausted" else "rate_limited"
         return ProbeOutcome(state, code, error, reset_at)
+    # Before the paid check: Groq's size message ends with an offer to upgrade.
+    if TOO_LARGE_PATTERNS.search(cleaned):
+        return ProbeOutcome("too_large", "request_too_large", error, reset_at)
     if PAID_PATTERNS.search(cleaned):
         return ProbeOutcome("paid_only", "paid_only", error, reset_at)
     if CREDIT_PATTERNS.search(cleaned):
         return ProbeOutcome("credit_error", "credit_error", error, reset_at)
     if AUTH_PATTERNS.search(cleaned):
         return ProbeOutcome("auth_error", "auth_error", error, reset_at)
-    if TOO_LARGE_PATTERNS.search(cleaned):
-        return ProbeOutcome("too_large", "request_too_large", error, reset_at)
     if QUOTA_PATTERNS.search(cleaned):
         state = "quota_exhausted" if re.search(r"quota|usage limit|free (?:usage )?limit|exceeded|daily cap", cleaned, re.I) else "rate_limited"
         code = "quota" if state == "quota_exhausted" else "rate_limited"

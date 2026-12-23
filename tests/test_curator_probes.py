@@ -350,3 +350,14 @@ def test_probe_errors_are_redacted_of_credentials():
     outcome = classify_output("failed with api_key=supersecretvalue123", 1)
     assert "supersecretvalue123" not in outcome.sanitized_error
     assert "[redacted]" in outcome.sanitized_error
+
+
+def test_a_size_limit_that_offers_an_upgrade_is_not_paid_only():
+    from curator.probes import classify_output
+
+    text = (
+        "Error: Request too large for model `openai/gpt-oss-120b` on tokens per minute (TPM): Limit 8000, "
+        "Requested 10096, please reduce your message size and try again. Need more tokens? Upgrade to Dev Tier "
+        "today at https://console.groq.com/settings/billing"
+    )
+    assert classify_output(text, 1, tier="tool_call").state == "too_large"
