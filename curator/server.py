@@ -238,6 +238,13 @@ class ReviewRequest(BaseModel):
     note: str = Field(default="", max_length=500)
 
 
+class LessonRequest(BaseModel):
+    problem: str | None = Field(default=None, max_length=300)
+    advice: str | None = Field(default=None, max_length=300)
+    project: str | None = Field(default=None, max_length=60)
+    state: str | None = Field(default=None, max_length=20)
+
+
 class AIReviewRequest(BaseModel):
     auto_fixup: bool = True
 
@@ -1596,6 +1603,15 @@ def create_app(
         except Exception:
             log.exception("curator sweep shrink pass failed")
 
+        # 5) Lessons from the reviews that came in since the last sweep.
+        if not is_drain_active():
+            try:
+                learned = curator.learn_from_reviews()
+                if any(step["reviews"] for step in learned["learned"]) or learned["rewritten"]:
+                    log.info("curator sweep learned from reviews: %s", learned)
+            except Exception:
+                log.exception("curator sweep learning failed")
+
         return {"routes": report.routes, "probed": probed, "waiting": max(0, len(candidates) - max_probes)}
 
     def is_drain_active() -> bool:
@@ -1945,6 +1961,28 @@ def create_app(
     def database() -> dict[str, Any]:
         """The database's size and largest tables; reads every page, so not part of /health."""
         return curator.store.database_stats()
+
+    @app.get("/api/lessons", dependencies=auth)
+    def lessons() -> dict[str, Any]:
+        """What was learned from reviews, with how often it was shown and came back."""
+        return {"lessons": curator.lessons.overview()}
+
+    @app.post("/api/lessons", dependencies=auth, status_code=201)
+    def add_lesson(body: LessonRequest) -> dict[str, Any]:
+        try:
+            return curator.lessons.add(body.problem or "", body.advice or "", project=body.project or "",
+                                       state=body.state or "active")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/lessons/{lesson_id}", dependencies=auth)
+    def change_lesson(lesson_id: str, body: LessonRequest) -> dict[str, Any]:
+        try:
+            return curator.lessons.change(lesson_id, **body.model_dump())
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="no such lesson") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/routes", dependencies=auth)
     def routes() -> dict[str, Any]:

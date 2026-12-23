@@ -8,6 +8,7 @@
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f172a'/%3E%3Ctext x='16' y='23' font-size='20' font-weight='bold' text-anchor='middle' fill='%2338bdf8' font-family='system-ui,sans-serif'%3EA%3C/text%3E%3C/svg%3E">
     <!-- Stylesheet -->
     <link rel="stylesheet" href="/static/css/style.css">
+    <link rel="stylesheet" href="/static/css/curator-lessons.css">
     <!-- Chart.js CDN -->
     <!-- Vendored, not a CDN. This was the last line before </head> and therefore
          render-blocking: the browser refused to paint until jsdelivr answered, which
@@ -3943,6 +3944,7 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
     {% if whats_new_enabled %}
     <script src="{{ url_for('static', filename='js/whats_new.js') }}"></script>
     {% endif %}
+    <script src="{{ url_for('static', filename='js/curator-lessons.js', v='20261223c') }}"></script>
     <script src="{{ url_for('static', filename='js/curator.js', v='20261223c') }}"></script>
     <script>
     // Responsive layout controller:

@@ -31,6 +31,7 @@ from .catalog import Catalog, RefreshReport
 from .compact import recheck_event_payload, selection_event_payload
 from .events import event_line
 from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
+from .lessons import LessonBook
 from .policy import (
     NOT_A_CHAT_MODEL,
     Constraints,
@@ -565,6 +566,7 @@ class CuratorAPI:
             probe_runner=self.probes,
             harness_for=self.harness_for,
         )
+        self.lessons = LessonBook(self.store, redact=_redact_line)
 
     def _quiesce_entry(self, entry: Any) -> None:
         """Router quiesce: interrupt the session a same-route retry left behind."""
@@ -3040,6 +3042,7 @@ class CuratorAPI:
         commit_sha: str | None = None,
         repo_dir: str | None = None,
         timeout: float = DEFAULT_REVIEWER_TIMEOUT_S,
+        lessons: str = "",
     ) -> str:
         """Run the selected reviewer route and return raw text output.
 
@@ -3063,16 +3066,15 @@ class CuratorAPI:
         from .probes import harness_executor
 
         probe = harness_executor(self.harness, worktree)
-        prompt = build_review_prompt(
-            collect_review_context(
-                worktree,
-                base_sha,
-                brief_path,
-                report_path,
-                commit_sha=commit_sha,
-                repo_dir=repo_dir,
-            )
+        context = collect_review_context(
+            worktree,
+            base_sha,
+            brief_path,
+            report_path,
+            commit_sha=commit_sha,
+            repo_dir=repo_dir,
         )
+        prompt = build_review_prompt({**context, "lessons": lessons})
         with self._local_probe_guard(reviewer_route):
             result = probe(reviewer_model, prompt, timeout, worktree)
         return getattr(result, "stdout", str(result)) if hasattr(result, "stdout") else str(result)
@@ -3091,6 +3093,38 @@ class CuratorAPI:
         except (OSError, subprocess.TimeoutExpired, LocalProbeBusy, RuntimeError):
             return parse_review_verdict("")
         return parse_review_verdict(str(getattr(result, "stdout", result)))
+
+    def learn_from_reviews(self, questions: int = 2) -> dict[str, Any]:
+        """Let a free online model turn the next reviews into lessons; never a local model."""
+        import tempfile
+
+        from .probes import harness_executor
+
+        def ask(prompt: str) -> str | None:
+            routes = rank_reviewer_routes(self, {"id": "", "privacy": "dev", "kind": "reasoning_planning"}, limit=5)
+            online = [route for route in routes if str(route.get("privacy_class") or "") != "local"]
+            for route in online[:2]:
+                with tempfile.TemporaryDirectory(prefix="curator-lessons-") as folder:
+                    try:
+                        result = harness_executor(self.harness, folder)(
+                            self._reviewer_route_model(route), prompt, RESTATE_TIMEOUT_S, folder
+                        )
+                    except (OSError, subprocess.TimeoutExpired, RuntimeError) as exc:
+                        log.info("lessons: %s did not answer: %s", route.get("native_id"), type(exc).__name__)
+                        continue
+                answer = str(getattr(result, "stdout", result) or "")
+                if answer.strip():
+                    return answer
+            return None
+
+        report: dict[str, Any] = {"retired": self.lessons.retire_old(), "learned": []}
+        for _ in range(questions):
+            step = self.lessons.learn(ask)
+            report["learned"].append(step)
+            if not step["reviews"]:
+                break
+        report["rewritten"] = self.lessons.rewrite_one(ask)
+        return report
 
     def _find_repo_dir_containing(self, commit_sha: str) -> str | None:
         """Resolve a repo dir from CURATOR_WORKTREE_ROOTS that contains commit_sha."""
@@ -3487,6 +3521,7 @@ class CuratorAPI:
                         commit_sha=commit_sha,
                         repo_dir=effective_repo_dir,
                         timeout=DEFAULT_REVIEWER_TIMEOUT_S,
+                        lessons=self.lessons.prompt_for_reviewer(job_id),
                     )
                 except OSError as exc:
                     # OSError at launch (e.g., errno 7 "Argument list too long") is a Curator
@@ -3528,6 +3563,7 @@ class CuratorAPI:
                     )
                     tried.append({"model": reviewer_model, "error": "unparseable"})
                     continue
+                self.lessons.record_broken(job_id, verdict.get("lessons_broken"))
                 # A valid verdict: proceed as before and stop trying candidates.
                 handled = self._handle_reviewer_verdict(
                     job,

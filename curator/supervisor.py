@@ -40,6 +40,7 @@ from .harness import (
     session_directory,
 )
 from .harness import session_id as raw_session_id
+from .lessons import job_lessons
 from .look import add_ui_job_instructions
 from .own_changes import comparison_point, own_commits
 from .pricing import calculate_cost_microusd, extract_session_tokens, resolve_commercial_rates
@@ -2724,6 +2725,9 @@ class Supervisor:
                                   follow_up=bool(carried) and not had_attempts, job=job)
             if notes:
                 prompt += notes_reminder(notes)
+            if not carried:
+                # A session that goes on has read them already.
+                prompt += job_lessons(self.store, job, brief_path)
             if carried:
                 self.emit(job["id"], "SESSION_CARRIED",
                           {"session_id": carried, "native_id": entry.native_id, "why": continue_why})

@@ -264,7 +264,21 @@ def reclaim_space(store: Store, *, min_reclaim_bytes: int = VACUUM_MIN_RECLAIM_B
     if freelist * page_size < min_reclaim_bytes:
         return None
     before = store.path.stat().st_size if store.path.exists() else 0
+    # Subscriptions remember the number of the last event they told. SQLite may renumber rows
+    # here (their order stays), so find each one's place again by counting.
+    places = {
+        row["id"]: store.fetchone(
+            "SELECT COUNT(*) AS n FROM job_events WHERE rowid <= ?", (row["last_event_rowid"],)
+        )["n"]
+        for row in store.fetchall("SELECT id, last_event_rowid FROM job_subscriptions WHERE last_event_rowid > 0")
+    }
     store.execute("VACUUM")
+    for subscription_id, place in places.items():
+        store.execute(
+            "UPDATE job_subscriptions SET last_event_rowid=COALESCE("
+            "(SELECT rowid FROM job_events ORDER BY rowid LIMIT 1 OFFSET ?), 0) WHERE id=?",
+            (max(0, place - 1), subscription_id),
+        )
     after = store.path.stat().st_size if store.path.exists() else 0
     return {"before_bytes": before, "after_bytes": after, "reclaimed_bytes": before - after}
 
