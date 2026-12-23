@@ -90,8 +90,8 @@ const jobs = [
   {model: 'opencode/iceman-free'},
 ];
 const q = c.qualityByModel(jobs);
-assert.deepEqual(q['glm-5.3-flash'], {accepted: 1, with_fixes: 1, rejected: 1, unreviewed: 1});
-assert.deepEqual(q['iceman'], {accepted: 1, with_fixes: 0, rejected: 0, unreviewed: 1});
+assert.deepEqual(q['glm-5.3-flash'], {accepted: 1, with_fixes: 1, rejected: 1, sent_back: 0, unreviewed: 1});
+assert.deepEqual(q['iceman'], {accepted: 1, with_fixes: 0, rejected: 0, sent_back: 0, unreviewed: 1});
 """
     )
 

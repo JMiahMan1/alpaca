@@ -34,6 +34,7 @@ from .policy import (
     Selection,
     active_approvals,
     is_denied,
+    is_free_route,
     select,
 )
 from .pricing import (
@@ -65,7 +66,7 @@ from .reviewer import (
 from .router import Router
 from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
-from .store import Store, env_flag, epoch_to_iso, utc_now_iso
+from .store import Store, env_flag, epoch_to_iso, iso_to_epoch, utc_now_iso
 from .supervisor import Supervisor, SupervisorConfig, worker_report_path
 
 log = logging.getLogger("curator.api")
@@ -524,6 +525,8 @@ class CuratorAPI:
                     "native_id": route["native_id"],
                     "provider": route["provider_id"],
                     "free": bool(route["free"]),
+                    "free_tier": bool(route.get("free_tier", 0)),
+                    "max_request_tokens": route.get("max_request_tokens"),
                     "privacy_class": route["privacy_class"],
                     "text_state": state.text_state,
                     "tool_state": state.tool_state,
@@ -597,7 +600,9 @@ class CuratorAPI:
         text tier proves only that the route answers, the tool-call tier is
         what gates agent jobs. ``both`` runs the text tier and then the
         tool-call tier and reports each, with the tool-call verdict as the
-        top-level state. The result is a redacted route health fragment.
+        top-level state. Direct tiers (``direct_text``, ``direct_tool_call``)
+        hit the provider's OpenAI-compatible endpoint directly. The result is
+        a redacted route health fragment.
         """
         route = self.store.fetchone("SELECT * FROM routes WHERE id=?", (route_id,))
         if route is None:
@@ -615,6 +620,12 @@ class CuratorAPI:
                     # It just answered: an older failure must not keep it out.
                     self.store.execute("UPDATE route_health SET cooldown_until=NULL WHERE route_id=?", (route_id,))
                 return {"route_id": route_id, "tier": tier, "state": outcome.state, "error": outcome.sanitized_error}
+            if tier == "direct_text":
+                outcome = self.probes.probe_direct_text(route)
+                return {"route_id": route_id, "tier": tier, "state": outcome.state, "error": outcome.sanitized_error, "latency_ms": outcome.latency_ms}
+            if tier == "direct_tool_call":
+                outcome = self.probes.probe_direct_tool_call(route)
+                return {"route_id": route_id, "tier": tier, "state": outcome.state, "error": outcome.sanitized_error, "latency_ms": outcome.latency_ms}
             if tier == "both":
                 text = self.probes.probe_text(route)
                 tool = self.probes.probe_tool_call(route)
@@ -627,6 +638,61 @@ class CuratorAPI:
                     "tool_call": {"state": tool.state, "error": tool.sanitized_error},
                 }
         raise ValueError(f"unknown probe tier: {tier}")
+
+    def probe_all_direct(self) -> list[dict[str, Any]]:
+        """Run direct probes for all providers that have configured endpoints.
+
+        Returns one line per model with: provider, model, tier, state, error, latency_ms.
+        """
+        results: list[dict[str, Any]] = []
+        # Group routes by provider
+        by_provider: dict[str, list[dict[str, Any]]] = {}
+        for route in self.catalog.routes():
+            provider = str(route.get("provider_id") or "")
+            if provider and provider != "local_proxy":
+                by_provider.setdefault(provider, []).append(route)
+
+        for provider, routes in by_provider.items():
+            # Check if provider has endpoint configured
+            if self.probes._get_provider_endpoint_and_key(provider) is None:
+                for route in routes:
+                    results.append({
+                        "provider": provider,
+                        "model": route.get("native_id"),
+                        "tier": "direct_text",
+                        "state": "probe_failed",
+                        "error": "provider endpoint not configured",
+                        "latency_ms": 0,
+                    })
+                continue
+
+            # Probe each route with both tiers
+            for route in routes:
+                for tier in ("direct_text", "direct_tool_call"):
+                    try:
+                        if tier == "direct_text":
+                            outcome = self.probes.probe_direct_text(route)
+                        else:
+                            outcome = self.probes.probe_direct_tool_call(route)
+                        results.append({
+                            "provider": provider,
+                            "model": route.get("native_id"),
+                            "tier": tier,
+                            "state": outcome.state,
+                            "error": outcome.sanitized_error,
+                            "latency_ms": outcome.latency_ms,
+                            "reset_at": epoch_to_iso(outcome.reset_at) if outcome.reset_at else None,
+                        })
+                    except Exception as exc:
+                        results.append({
+                            "provider": provider,
+                            "model": route.get("native_id"),
+                            "tier": tier,
+                            "state": "probe_failed",
+                            "error": str(exc)[:200],
+                            "latency_ms": 0,
+                        })
+        return results
 
     def can_probe(self) -> bool:
         """True when at least one probe path exists: an executor, a harness, or the CLI.
@@ -724,7 +790,7 @@ class CuratorAPI:
         accounts: dict[str, list[tuple[float, int, dict[str, Any]]]] = {}
         for route in self.catalog.routes():
             native, provider = str(route.get("native_id") or ""), str(route.get("provider_id") or "")
-            if not route.get("free") or not route.get("enabled", 1) or NOT_A_CHAT_MODEL.search(native):
+            if not is_free_route(route) or not route.get("enabled", 1) or NOT_A_CHAT_MODEL.search(native):
                 continue
             if str(route.get("privacy_class") or "") == "local" or is_denied(
                 native, provider, "", str(route.get("quota_group") or "")
@@ -780,7 +846,7 @@ class CuratorAPI:
         for route in self.catalog.routes():
             native = str(route.get("native_id") or "")
             provider = str(route.get("provider_id") or "")
-            if free_only and not route.get("free"):
+            if free_only and not is_free_route(route):
                 continue
             if not include_local and (
                 str(route.get("privacy_class") or "") == "local"
@@ -813,6 +879,7 @@ class CuratorAPI:
         result["native_id"] = route.get("native_id")
         result["provider"] = route.get("provider_id")
         result["free"] = bool(route.get("free"))
+        result["free_tier"] = bool(route.get("free_tier"))
         return result
 
     # ------------------------------------------------------- provider health
@@ -862,8 +929,8 @@ class CuratorAPI:
                     "provider": provider,
                     "label": PROVIDER_LABELS.get(provider, provider),
                     "total_routes": len(routes),
-                    "free_routes": sum(1 for route in routes if route.get("free")),
-                    "paid_routes": sum(1 for route in routes if not route.get("free")),
+                    "free_routes": sum(1 for route in routes if is_free_route(route)),
+                    "paid_routes": sum(1 for route in routes if not is_free_route(route)),
                     "states": states,
                     "earliest_reset_at": epoch_to_iso(min(resets)) if resets else None,
                     "status": status,
@@ -871,6 +938,119 @@ class CuratorAPI:
                     "accounts": self._provider_accounts(provider),
                 }
             )
+        return {"providers": summary, "count": len(summary)}
+
+    def provider_overview(self) -> dict[str, Any]:
+        """Provider overview with direct probe status for ALL configured providers.
+
+        Includes providers from harness config even if they have no routes yet.
+        Returns: {providers: [...], count: N} where each provider has:
+        - provider, label
+        - last_direct_check (Unix timestamp)
+        - last_direct_answer (state from direct probe)
+        - next_check_time (Unix timestamp)
+        - closed_until (Unix timestamp, when status is closed_until)
+        - direct_probe_status: open_now, closed_until, slow, unknown, paid_only
+        - routes_count, free_routes, free_tier_routes
+        """
+        from .provider_status import PROVIDER_SPECS
+
+        # Get all providers from registry (discovered) and from PROVIDER_SPECS (configured)
+        discovered_providers = set()
+        for route in self.catalog.routes():
+            discovered_providers.add(str(route.get("provider_id") or ""))
+
+        # Also include providers from harness config (PROVIDER_SPECS keys)
+        all_providers = set(discovered_providers) | set(PROVIDER_SPECS.keys())
+
+        summary: list[dict[str, Any]] = []
+        for provider in sorted(all_providers):
+            routes = [r for r in self.catalog.routes() if str(r.get("provider_id") or "") == provider]
+
+            # Get direct probe info from routes. The persisted columns are UTC
+            # ISO 8601 strings; the overview exposes Unix timestamps because
+            # the Curator page renders them with `new Date(x * 1000)`.
+            last_check: float | None = None
+            last_answer = "unknown"
+            next_check: float | None = None
+            closed_until: float | None = None
+            status = "unknown"
+            slow_count = 0
+
+            for route in routes:
+                dp_at = iso_to_epoch(route.get("direct_probe_at"))
+                dp_state = route.get("direct_probe_state")
+                dp_reset = iso_to_epoch(route.get("direct_probe_reset_at"))
+                dp_failures = route.get("direct_probe_consecutive_failures", 0)
+
+                if dp_at and (last_check is None or dp_at > last_check):
+                    last_check = dp_at
+                    last_answer = dp_state or "unknown"
+
+                # Determine next check time based on state
+                if dp_reset and (next_check is None or dp_reset < next_check):
+                    next_check = dp_reset
+
+                # Track closed_until for throttled states
+                if (
+                    dp_state in {"quota_exhausted", "capacity_limited", "rate_limited"}
+                    and dp_reset
+                    and (closed_until is None or dp_reset < closed_until)
+                ):
+                    closed_until = dp_reset
+
+                # Track slow providers (2+ consecutive failures)
+                if dp_failures >= 2:
+                    slow_count += 1
+
+            # Determine overall status per brief:
+            # open_now if ANY route answered ok, else closed_until, else slow
+            any_ok = any(
+                (route.get("direct_probe_state") or "") == "ok"
+                for route in routes
+            )
+            any_closed_until = any(
+                (route.get("direct_probe_state") or "") in {"quota_exhausted", "capacity_limited", "rate_limited"}
+                and route.get("direct_probe_reset_at")
+                for route in routes
+            )
+            any_slow = slow_count > 0
+
+            if any_ok:
+                status = "open_now"
+            elif any_closed_until:
+                status = "closed_until"
+            elif any_slow:
+                status = "slow"
+            elif last_answer == "paid_only":
+                status = "paid_only"
+            elif last_answer == "probe_failed":
+                status = "unknown"  # probe_failed doesn't demote
+            elif last_answer == "unknown":
+                status = "unknown"
+            else:
+                status = "unknown"
+
+            free_routes = sum(1 for r in routes if is_free_route(r))
+            free_tier_routes = sum(1 for r in routes if r.get("free_tier"))
+
+            provider_data = {
+                "provider": provider,
+                "label": PROVIDER_LABELS.get(provider, provider),
+                "last_direct_check": last_check,
+                "last_direct_answer": last_answer,
+                "next_check_time": next_check,
+                "direct_probe_status": status,
+                "routes_count": len(routes),
+                "free_routes": free_routes,
+                "free_tier_routes": free_tier_routes,
+                "vision_caveat": provider_vision_caveat(provider),
+            }
+            if closed_until is not None:
+                provider_data["closed_until"] = closed_until
+
+            summary.append(provider_data)
+
         return {"providers": summary, "count": len(summary)}
 
     def _provider_accounts(self, provider: str) -> list[dict[str, Any]]:
@@ -902,12 +1082,16 @@ class CuratorAPI:
         Jobs that already carry a final review decision (accepted /
         accepted_with_fixes / rejected / ai_reviewed_committed /
         committed_and_pushed) are not awaiting review anymore and are excluded.
+        Only the newest review (highest round) counts: a job that was once
+        accepted or ai_reviewed_committed and then sent_back appears in the
+        backlog again.
         """
         row = self.store.fetchone(
             "SELECT COUNT(*) AS n, MIN(j.updated_at) AS oldest FROM jobs j"
             " WHERE j.state='awaiting_review'"
             " AND NOT EXISTS ("
             "   SELECT 1 FROM reviews r WHERE r.job_id=j.id"
+            "   AND r.round = (SELECT MAX(round) FROM reviews WHERE job_id=j.id)"
             "   AND r.decision IN ('accepted','accepted_with_fixes','rejected',"
             "     'ai_reviewed_committed','committed_and_pushed'))"
         )
@@ -1742,7 +1926,8 @@ class CuratorAPI:
         try:
             from .harness import canonical
         except Exception:
-            def canonical(value):
+
+            def canonical(value: Any) -> str:
                 return str(value or "")  # type: ignore[assignment]
         worktree = str(row.get("worktree") or "")
         wt_key = canonical(worktree) if worktree else ""
@@ -1974,7 +2159,28 @@ class CuratorAPI:
         self.store.append_event(
             job_id, "REVIEWED", {"decision": decision, "note": note, "round": round_number}
         )
+        if decision == "rejected":
+            # Settled now, not at the next reconcile: until then an AI review
+            # that was still running could queue the refused work again.
+            self.store.execute(
+                "UPDATE jobs SET state='rejected', updated_at=?"
+                " WHERE id=? AND state IN ('awaiting_review', 'needs_human', 'failed')",
+                (utc_now_iso(), job_id),
+            )
         return {"job_id": job_id, "round": round_number, "decision": decision}
+
+    def person_decided(self, job_id: str) -> bool:
+        """Whether a person's verdict is newer than the job's last attempt.
+
+        A job that was sent back and ran again is open for an AI review.
+        """
+        row = self.store.fetchone(
+            "SELECT COALESCE(MAX(CASE WHEN type='REVIEWED' THEN sequence END), 0) AS person,"
+            " COALESCE(MAX(CASE WHEN type='ATTEMPT_STARTED' THEN sequence END), 0) AS attempt"
+            " FROM job_events WHERE job_id=? AND type IN ('REVIEWED', 'ATTEMPT_STARTED')",
+            (job_id,),
+        )
+        return bool(row and int(row["person"]) > int(row["attempt"]))
 
     # ---------------------------------------------------------- pushed jobs
 
@@ -2488,6 +2694,11 @@ class CuratorAPI:
         """Handle a valid (parseable) reviewer verdict. Returns a result dict, or None to keep trying."""
         reviewer_route_id = str((reviewer_route or {}).get("id") or "")
 
+        if self.person_decided(job_id):
+            # Somebody decided while this review was running: that stands.
+            self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "already_reviewed_by_person"})
+            return {"status": "skipped_already_reviewed", "reviewer_model": None}
+
         if verdict["verdict"] == "approved" and not approval_counts(self, job, reviewer_route or {}):
             self.store.append_event(
                 job_id, "AI_REVIEW_WEAK",
@@ -2616,10 +2827,9 @@ class CuratorAPI:
             return {"status": "skipped_newer_job", "reviewer_model": None}
 
         # Skip if already reviewed by a person (REVIEWED event or human review decision).
-        for event in self.store.events(job_id):
-            if event["type"] == "REVIEWED":
-                self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "already_reviewed_by_person"})
-                return {"status": "skipped_already_reviewed", "reviewer_model": None}
+        if self.person_decided(job_id):
+            self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "already_reviewed_by_person"})
+            return {"status": "skipped_already_reviewed", "reviewer_model": None}
         existing_review = self.store.fetchone(
             "SELECT decision FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1", (job_id,)
         )
@@ -2834,7 +3044,7 @@ class CuratorAPI:
         states = probe_states if probe_states is not None else self._probe_states(rows)
         if scores is None:
             scores = bootstrap_scores(self.store, rows)
-        free_rows = [row for row in rows if row.get("free")]
+        free_rows = [row for row in rows if is_free_route(row)]
         return select(
             self.store,
             constraints,
@@ -2880,7 +3090,7 @@ class CuratorAPI:
         from .policy import bootstrap_scores
 
         scores = bootstrap_scores(self.store, routes)
-        free_rows = [row for row in routes if row.get("free")]
+        free_rows = [row for row in routes if is_free_route(row)]
         selection = select(
             self.store,
             constraints,
@@ -2949,7 +3159,7 @@ class CuratorAPI:
         from .policy import bootstrap_scores
 
         scores = bootstrap_scores(self.store, routes)
-        free_rows = [row for row in routes if row.get("free")]
+        free_rows = [row for row in routes if is_free_route(row)]
         selection = select(
             self.store,
             constraints,

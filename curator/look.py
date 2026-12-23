@@ -267,6 +267,27 @@ def _log_call(status: str, duration: float, image_count: int, worktree: str) -> 
     )
 
 
+#: What a screen must look like before its job is done. Measured layout tests
+#: passed on a dialog that the page's own cards were covering (Dec 2026), so the
+#: worker has to look at the pictures as well.
+DESIGN_BAR = """
+## Design bar: finished, polished, a pleasure to use
+A screen that works but looks unfinished is not done. Before you report:
+- Take screenshots at phone (390 px), tablet (820 px) and desktop (1440 px) of every screen, dialog and
+  state you touched, open each picture and fix what looks wrong. Name the files in your report.
+- One clear focus per screen. The main action stands out; the rest is quieter. No title said twice.
+- Use the project's own components, colours, spacing steps, corner sizes and icons. Read a finished screen
+  of the same app first and match it. No new visual style, no emoji as icons.
+- Text lines up, spacing is even, nothing is cut off, overlaps, shines through or jumps when it loads.
+- Dialogs and sheets lie above everything, are opaque enough to read, and scroll inside themselves.
+- A choice looks like a choice: a visible edge, and clear selected, hover, focus, pressed and disabled looks.
+- Loading, empty, error and saved states are designed, in plain words that say what to do next.
+- Touch targets of 44 px, text contrast of 4.5:1, full keyboard use with a visible focus, a name for every
+  control, and no motion for people who asked for less.
+- Show people names and words they know, never ids, code words or raw errors.
+"""
+
+
 # Regex for UI job detection: only frontend_ui kind, "screenshot", "layout", and *.tsx mentions
 _UI_WORD_RE = re.compile(r"\b(?:screenshot|layout|\.tsx)\b", re.IGNORECASE)
 
@@ -277,7 +298,7 @@ def look_command() -> str:
 
 
 def add_ui_job_instructions(kind: str, brief_text: str | None = None) -> str | None:
-    """Return the two instruction lines to add to UI job briefs, or None if not a UI job.
+    """Return the vision helper and design bar to add to UI job briefs, or None if not a UI job.
 
     Only for UI jobs (kind frontend_ui, or the brief mentions screenshot, layout or *.tsx).
     """
@@ -293,6 +314,7 @@ def add_ui_job_instructions(kind: str, brief_text: str | None = None) -> str | N
         "",
         "## Vision helper",
         f'You can ask the local vision model about a screenshot: `{look_command()} IMAGE.png "your question"` (or two images to compare). The answer is a hint to verify with DOM measurements, not proof. A headless Chromium is available through PLAYWRIGHT_BROWSERS_PATH.',
+        DESIGN_BAR,
     ]
     return "\n".join(lines)
 

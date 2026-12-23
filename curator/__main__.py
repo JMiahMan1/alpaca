@@ -93,9 +93,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("health", help="print sanitized route health")
 
-    probe = sub.add_parser("probe", help="run one synthetic probe")
-    probe.add_argument("--route", required=True, help="route ID")
-    probe.add_argument("--tier", default="text", choices=["text", "tool_call"])
+    probe = sub.add_parser("probe", help="run one synthetic probe or direct probe all providers")
+    probe.add_argument("--route", help="route ID (required unless --all)")
+    probe.add_argument("--tier", default="text", choices=["text", "tool_call", "direct_text", "direct_tool_call"])
+    probe.add_argument("--all", action="store_true", help="run direct probes for all configured providers")
 
     sub.add_parser("jobs", help="list jobs")
 
@@ -359,6 +360,13 @@ def cmd_health(args: argparse.Namespace, store: Store) -> int:
 
 def cmd_probe(args: argparse.Namespace, store: Store) -> int:
     api = build_api(args, store=store)
+    if args.all:
+        results = api.probe_all_direct()
+        for result in results:
+            _print_json({"event": "PROBE_ALL", **result})
+        return 0
+    if not args.route:
+        raise SystemExit("--route is required unless --all is used")
     _print_json({"event": "PROBE", **api.probe_route(args.route, args.tier)})
     return 0
 

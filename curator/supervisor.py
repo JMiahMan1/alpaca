@@ -39,6 +39,7 @@ from .harness import (
 )
 from .harness import session_id as raw_session_id
 from .look import add_ui_job_instructions
+from .own_changes import comparison_point, own_commits
 from .pricing import calculate_cost_microusd, extract_session_tokens, resolve_commercial_rates
 from .probes import ProbeRunner, classify_output
 from .router import (
@@ -606,13 +607,18 @@ class GitRepo:
         result = self._git("log", "--oneline", f"-{count}")
         return [line for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
 
+    def _git_or_none(self, *args: str) -> str | None:
+        result = self._git(*args)
+        return result.stdout if result.returncode == 0 else None
+
+    def _compare_with(self, base_sha: str | None) -> str | None:
+        """Where the job's own changes start (see ``own_changes``)."""
+        return comparison_point(self._git_or_none, base_sha) if base_sha else base_sha
+
     def commits_since(self, base_sha: str | None) -> list[str]:
         if not base_sha:
             return []
-        result = self._git("rev-list", f"{base_sha}..HEAD")
-        if result.returncode != 0:
-            return []
-        return [line for line in result.stdout.splitlines() if line.strip()]
+        return own_commits(self._git_or_none, base_sha)
 
     def status_porcelain(self) -> list[str]:
         result = self._git("status", "--porcelain")
@@ -720,6 +726,7 @@ class GitRepo:
         ``None`` for a side that does not exist (an added or deleted file).
         Files over 1 MB or not UTF-8 are left out: they are not hand-written code.
         """
+        base_sha = self._compare_with(base_sha)
         if not base_sha:
             return {}
         result = self._git("diff", "--name-only", base_sha)
@@ -742,6 +749,7 @@ class GitRepo:
         return texts
 
     def changed_paths(self, base_sha: str | None) -> list[str]:
+        base_sha = self._compare_with(base_sha)
         args = ["diff", "--name-only", "--diff-filter=ACMRTU", base_sha] if base_sha else [
             "diff", "--name-only", "--diff-filter=ACMRTU", "HEAD"
         ]
@@ -755,6 +763,7 @@ class GitRepo:
         return sorted(set(paths))
 
     def diff_text(self, base_sha: str | None = None) -> str:
+        base_sha = self._compare_with(base_sha)
         args = ["diff", base_sha] if base_sha else ["diff", "HEAD"]
         result = self._git(*args)
         if result.returncode != 0 and not result.stdout:

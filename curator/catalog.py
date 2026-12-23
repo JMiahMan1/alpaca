@@ -61,6 +61,19 @@ LOCAL_PRIVACY_CLASS = "local"
 USER_AGENT = "Alpaca-Curator/0.1"
 
 
+def _free_tier_accounts() -> frozenset[str]:
+    """Account labels from CURATOR_FREE_TIER_ACCOUNTS that are eligible as free tier.
+
+    Comma-separated list of account labels (e.g. "google,groq,cloudflare,huggingface").
+    Read at call time so environment changes take effect on next discovery.
+    """
+    return frozenset(
+        name.strip().lower()
+        for name in os.environ.get("CURATOR_FREE_TIER_ACCOUNTS", "").split(",")
+        if name.strip()
+    )
+
+
 @dataclass(frozen=True)
 class DiscoveredRoute:
     """One way to reach one model, exactly as its provider names it."""
@@ -87,6 +100,8 @@ class DiscoveredRoute:
     privacy_class: str = "hosted"
     engine: str = ""
     card_json: str | None = None
+    free_tier: bool = False
+    max_request_tokens: int | None = None
 
     @property
     def is_local(self) -> bool:
@@ -164,6 +179,8 @@ def route_from_native(
     family: str = "",
     snapshot: str = "",
     card_json: str | None = None,
+    free_tier: bool | None = None,
+    max_request_tokens: int | None = None,
 ) -> DiscoveredRoute:
     """Build a route from a bare native ID, inferring adapter and provider."""
     adapter, provider, bare = parse_native_id(native_id)
@@ -174,6 +191,9 @@ def route_from_native(
         # A VL/vision-looking native ID is the only signal a prefix gives us.
         lowered = native_id.lower()
         vision = "vision" in lowered or "vl" in lowered
+    # Determine free_tier from provider if not explicitly set
+    if free_tier is None:
+        free_tier = provider.lower() in _free_tier_accounts()
     return DiscoveredRoute(
         adapter=adapter,
         provider=provider,
@@ -194,6 +214,8 @@ def route_from_native(
         vision=vision,
         privacy_class="hosted",
         card_json=card_json,
+        free_tier=free_tier or False,
+        max_request_tokens=max_request_tokens,
     )
 
 
@@ -346,6 +368,9 @@ def _route_from_opencode_entry(
     }
     card_json = json.dumps(card, sort_keys=True)
 
+    # max_request_tokens from OpenCode limit.output or limit.max_output
+    max_req_tokens = _int_or_none(limit.get("max_request_tokens") or entry.get("max_request_tokens"))
+
     route = route_from_native(
         native_id,
         context_tokens=context,
@@ -361,6 +386,7 @@ def _route_from_opencode_entry(
         price_observed_at=price_observed_at,
         family=str(entry.get("family") or ""),
         card_json=card_json,
+        max_request_tokens=max_req_tokens,
     )
     if route.free and _reports_a_price(cost):
         route = replace(route, free=False)
@@ -652,6 +678,7 @@ def discover_online_providers(
         if query and query.lower() not in native_id.lower():
             continue
         context = _int_or_none(item.get("context_length"))
+        max_req_tokens = _int_or_none(item.get("max_request_tokens"))
         routes.append(
             route_from_native(
                 native_id,
@@ -660,6 +687,7 @@ def discover_online_providers(
                 vision="vision" in native_id.lower() or bool(item.get("supports_vision")),
                 tool_support=bool(item.get("supports_tools", True)),
                 display_name=str(item.get("description") or native_id),
+                max_request_tokens=max_req_tokens,
             )
         )
     report.count = len(routes)
@@ -897,6 +925,11 @@ class Catalog:
         if incoming_has_price or incoming.free != existing.free:
             # Prefer incoming's free determination when it carries fresh info.
             free = incoming.free
+        # free_tier: recompute from current CURATOR_FREE_TIER_ACCOUNTS, not merged.
+        # If the provider is no longer in the free tier accounts list, free_tier becomes False.
+        free_tier = incoming.provider.lower() in _free_tier_accounts()
+        # max_request_tokens: prefer non-None value
+        max_request_tokens = pick(existing.max_request_tokens, incoming.max_request_tokens)
         return replace(
             existing,
             display_name=pick_text(existing.display_name, incoming.display_name),
@@ -915,6 +948,8 @@ class Catalog:
             modalities=existing.modalities if len(existing.modalities) > len(incoming.modalities) else incoming.modalities,
             card_json=card_json,
             free=free,
+            free_tier=free_tier,
+            max_request_tokens=max_request_tokens,
         )
 
     def reconcile(
@@ -958,8 +993,8 @@ class Catalog:
                         " price_in_microusd, price_out_microusd, price_cache_read_microusd, price_cache_write_microusd,"
                         " price_observed_at, quota_group, concurrency_group,"
                         " privacy_class, context_tokens, context_provenance, tool_support, vision, modalities_json,"
-                        " card_json, enabled, tombstoned, first_seen_at, last_seen_at)"
-                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,?,?)",
+                        " card_json, free_tier, max_request_tokens, enabled, tombstoned, first_seen_at, last_seen_at)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,?,?)",
                         (
                             route.route_id,
                             provider_id,
@@ -982,6 +1017,8 @@ class Catalog:
                             int(route.vision) if route.vision is not None else 0,
                             json.dumps(list(route.modalities)),
                             route.card_json,
+                            int(route.free_tier),
+                            route.max_request_tokens,
                             stamp,
                             stamp,
                         ),
@@ -1007,7 +1044,7 @@ class Catalog:
                         " privacy_class=?, context_tokens=COALESCE(?, context_tokens),"
                         " context_provenance=CASE WHEN ? = 'unknown' THEN context_provenance ELSE ? END,"
                         " tool_support=?, vision=COALESCE(?, vision), modalities_json=COALESCE(?, modalities_json),"
-                        " card_json=COALESCE(?, card_json),"
+                        " card_json=COALESCE(?, card_json), free_tier=?, max_request_tokens=?,"
                         " tombstoned=0, last_seen_at=? WHERE id=?",
                         (
                             model_id,
@@ -1029,6 +1066,8 @@ class Catalog:
                             int(route.vision) if route.vision is not None else None,
                             json.dumps(list(route.modalities)),
                             route.card_json,
+                            int(route.free_tier),
+                            route.max_request_tokens,
                             stamp,
                             existing["id"],
                         ),
