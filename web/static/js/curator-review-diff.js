@@ -36,6 +36,41 @@
 
     function createText(t) { return document.createTextNode(t); }
 
+    // The /api/jobs/{id}/diff endpoint returns raw string lines ("+foo", "-bar",
+    // " context"). The /diff/file endpoint returns structured objects. This parser
+    // converts raw strings to the structured format the renderer expects.
+    function parseRawHunks(hunks) {
+        return (hunks || []).map(hunk => {
+            // Parse the hunk header to get starting line numbers: @@ -old_start,old_count +new_start,new_count @@
+            const headerMatch = (hunk.header || '').match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+            let oldLine = headerMatch ? parseInt(headerMatch[1], 10) : 1;
+            let newLine = headerMatch ? parseInt(headerMatch[2], 10) : 1;
+
+            const lines = (hunk.lines || [])
+                .filter(raw => !raw.startsWith('\\')) // skip "no newline at end of file"
+                .map(raw => {
+                    if (raw.startsWith('+')) {
+                        return { type: 'add', old: null, new: newLine++, text: raw.slice(1) };
+                    } else if (raw.startsWith('-')) {
+                        return { type: 'del', old: oldLine++, new: null, text: raw.slice(1) };
+                    } else {
+                        // context line (starts with space or is empty)
+                        const text = raw.startsWith(' ') ? raw.slice(1) : raw;
+                        return { type: 'context', old: oldLine++, new: newLine++, text };
+                    }
+                });
+
+            return {
+                header: hunk.header,
+                old_start: hunk.old_start,
+                old_count: hunk.old_count,
+                new_start: hunk.new_start,
+                new_count: hunk.new_count,
+                lines,
+            };
+        });
+    }
+
     function svgIcon(d, size) {
         const ns = 'http://www.w3.org/2000/svg';
         const s = document.createElementNS(ns, 'svg');
@@ -395,5 +430,6 @@
         createCommentElement,
         createFileDiffElement,
         computeInlineDiff,
+        parseRawHunks,
     };
 })();

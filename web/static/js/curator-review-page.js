@@ -136,6 +136,13 @@
                 api.getJson(`jobs/${encodeURIComponent(state.jobId)}/diff`),
                 api.getJson(`jobs/${encodeURIComponent(state.jobId)}/comments`),
             ]);
+            // The /diff endpoint returns raw string lines ("+foo", "-bar"); parse
+            // them into the structured format the renderer expects.
+            if (diff.files) {
+                diff.files.forEach(file => {
+                    if (file.hunks) file.hunks = D.parseRawHunks(file.hunks);
+                });
+            }
             state.review = diff;
             state.headSha = diff.head_sha || null;
             state.comments = comments.comments || [];
