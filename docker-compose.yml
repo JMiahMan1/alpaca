@@ -574,8 +574,10 @@ services:
     # disable container swap, so a runaway job is OOM-killed inside the cgroup
     # rather than driving the host into swap. Recreate the container to apply
     # (docker compose up -d alpaca-curator) and verify with docker inspect.
-    mem_limit: 16g
-    memswap_limit: 16g
+    # 24g since 2026-12-23: fifteen jobs at once reached the 16g limit 437,000
+    # times in a day.
+    mem_limit: 24g
+    memswap_limit: 24g
     ports:
       - "${CURATOR_BIND_HOST:-127.0.0.1}:11436:11436"
     volumes:
@@ -605,6 +607,9 @@ services:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
       CURATOR_HOST: 0.0.0.0
       CURATOR_PORT: "11436"
+      # Each test run starts one worker per core by default. With fifteen jobs
+      # that was a load of 116 on 16 cores, and browser tests timed out.
+      VITEST_MAX_WORKERS: "${CURATOR_TEST_WORKERS:-3}"
       CURATOR_TOKEN: "${CURATOR_TOKEN:-}"
       # Where POST /api/jobs may run an agent: the host's data/curator/worktrees
       # by default. Mount more directories and list them here to widen it.
