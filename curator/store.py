@@ -577,6 +577,53 @@ def _migration_015(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_016(conn: sqlite3.Connection) -> None:
+    # Code review API: create review_comments in final shape, api_idempotency table,
+    # and reviews.idempotency_key for verdict idempotency.
+    conn.executescript(
+        """
+        CREATE TABLE review_comments (
+            id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            author_kind TEXT NOT NULL DEFAULT 'person',
+            file_path TEXT NOT NULL DEFAULT '',
+            side TEXT NOT NULL DEFAULT 'new',
+            line INTEGER NOT NULL DEFAULT 0,
+            start_line INTEGER NOT NULL DEFAULT 0,
+            end_line INTEGER NOT NULL DEFAULT 0,
+            body TEXT NOT NULL DEFAULT '',
+            author TEXT NOT NULL DEFAULT '',
+            severity TEXT,
+            head_sha TEXT NOT NULL DEFAULT '',
+            outdated INTEGER NOT NULL DEFAULT 0,
+            resolved INTEGER NOT NULL DEFAULT 0,
+            suggestion TEXT,
+            draft INTEGER NOT NULL DEFAULT 1,
+            verdict_ref TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX review_comments_job ON review_comments(job_id);
+        CREATE INDEX review_comments_verdict ON review_comments(verdict_ref);
+        CREATE INDEX review_comments_head_sha ON review_comments(head_sha);
+        CREATE INDEX review_comments_outdated ON review_comments(outdated);
+        CREATE INDEX review_comments_resolved ON review_comments(resolved);
+
+        ALTER TABLE reviews ADD COLUMN idempotency_key TEXT;
+        CREATE INDEX reviews_idempotency ON reviews(job_id, idempotency_key);
+
+        CREATE TABLE api_idempotency (
+            scope TEXT NOT NULL,
+            job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            idempotency_key TEXT NOT NULL,
+            response_json TEXT,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (scope, job_id, idempotency_key)
+        );
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -593,8 +640,8 @@ _MIGRATIONS: Sequence = (
     _migration_013,
     _migration_014,
     _migration_015,
+    _migration_016,
 )
-
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API
 # layer, which imports this module.
@@ -1515,6 +1562,8 @@ class Store:
                 # Reviews and approvals reference the job too: foreign keys are
                 # on, so they go before the parent or every sweep fails.
                 conn.execute("DELETE FROM job_events WHERE job_id=?", (job_id,))
+                conn.execute("DELETE FROM review_comments WHERE job_id=?", (job_id,))
+                conn.execute("DELETE FROM api_idempotency WHERE job_id=?", (job_id,))
                 conn.execute("DELETE FROM reviews WHERE job_id=?", (job_id,))
                 conn.execute("DELETE FROM approvals WHERE job_id=?", (job_id,))
                 conn.execute(
@@ -1536,6 +1585,273 @@ class Store:
                 (cutoff(VERBOSE_EVENT_RETENTION_DAYS), *sorted(VERBOSE_EVENT_TYPES)),
             ).rowcount
         return {"probes": probes, "verbose_events": events, "finished_jobs": len(finished)}
+
+    # ------------------------------------------------------- review comments
+    def create_review_comment(
+        self,
+        *,
+        job_id: str,
+        author_kind: str,  # 'person' | 'ai'
+        path: str,  # file path, empty for general comments
+        side: str,  # 'old' | 'new'
+        line: int | None,  # single line number (1-based), None/0 for general comments
+        start_line: int | None,  # range start (inclusive)
+        end_line: int | None,  # range end (inclusive)
+        body: str,
+        author: str,
+        severity: str | None = None,  # 'high' | 'medium' | 'low' | None
+        head_sha: str = "",
+        suggestion: str | None = None,
+        draft: bool = True,
+        verdict_ref: str | None = None,
+        now: str | None = None,
+    ) -> dict[str, Any]:
+        """Insert a review comment (human or AI)."""
+        if author_kind not in ("person", "ai"):
+            raise StoreError("author_kind must be 'person' or 'ai'")
+        if side not in ("old", "new"):
+            raise StoreError("side must be 'old' or 'new'")
+        # General comments: path can be empty, line/start_line can be 0/None
+        if path and path.strip():
+            # File-specific comment: need at least line or start_line
+            if line is None and start_line is None:
+                raise StoreError("line or start_line is required for file-specific comments")
+            if line is not None and line < 1:
+                raise StoreError("line must be a positive integer")
+            if start_line is not None and start_line < 1:
+                raise StoreError("start_line must be a positive integer")
+            if end_line is not None and start_line is not None and end_line < start_line:
+                raise StoreError("end_line must be >= start_line")
+        if not str(body or "").strip():
+            raise StoreError("body is required")
+        if not str(author or "").strip():
+            raise StoreError("author is required")
+        if severity is not None and severity not in ("high", "medium", "low"):
+            raise StoreError("severity must be 'high', 'medium', or 'low'")
+        stamp = now or utc_now_iso()
+        comment_id = new_id("rc")
+        line_val = line or 0
+        start_line_val = start_line or 0
+        end_line_val = end_line or 0
+        self.execute(
+            """INSERT INTO review_comments (id, job_id, author_kind, file_path, side, line,
+               start_line, end_line, body, author, severity, head_sha, suggestion,
+               draft, verdict_ref, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                comment_id,
+                job_id,
+                author_kind,
+                path,
+                side,
+                line_val,
+                start_line_val,
+                end_line_val,
+                body,
+                author,
+                severity,
+                head_sha,
+                suggestion,
+                int(draft),
+                verdict_ref,
+                stamp,
+                stamp,
+            ),
+        )
+        return self.get_review_comment(comment_id)
+
+    def get_review_comment(self, comment_id: str) -> dict[str, Any] | None:
+        return self.fetchone("SELECT * FROM review_comments WHERE id=?", (comment_id,))
+
+    def list_review_comments(
+        self,
+        job_id: str,
+        *,
+        draft: bool | None = None,
+        verdict_ref: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Comments for a job, optionally filtered by draft state or verdict."""
+        sql = "SELECT * FROM review_comments WHERE job_id=?"
+        params: list[Any] = [job_id]
+        if draft is not None:
+            sql += " AND draft=?"
+            params.append(int(draft))
+        if verdict_ref is not None:
+            sql += " AND verdict_ref=?"
+            params.append(verdict_ref)
+        sql += " ORDER BY created_at, rowid LIMIT ?"
+        params.append(int(limit))
+        return self.fetchall(sql, params)
+
+    def update_review_comment(
+        self,
+        comment_id: str,
+        *,
+        body: str | None = None,
+        side: str | None = None,
+        line: int | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        author: str | None = None,
+        severity: str | None = None,
+        resolved: bool | None = None,
+        suggestion: str | None = None,
+        draft: bool | None = None,
+        now: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Update a draft comment. Only draft comments can be updated (except resolved)."""
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM review_comments WHERE id=?", (comment_id,)).fetchone()
+            if row is None:
+                return None
+            if int(row["draft"]) == 0 and any(
+                value is not None
+                for value in (
+                    body, side, line, start_line, end_line, author,
+                    severity, suggestion, draft,
+                )
+            ):
+                # Only 'resolved' may change on a finalized comment.
+                raise StoreError("only draft comments can be updated (except 'resolved')")
+            updates: list[str] = []
+            params: list[Any] = []
+            if body is not None:
+                if not str(body or "").strip():
+                    raise StoreError("body cannot be empty")
+                updates.append("body=?")
+                params.append(body)
+            if side is not None:
+                if side not in ("old", "new"):
+                    raise StoreError("side must be 'old' or 'new'")
+                updates.append("side=?")
+                params.append(side)
+            if line is not None:
+                if line < 0:
+                    raise StoreError("line must be >= 0")
+                updates.append("line=?")
+                params.append(line)
+            if start_line is not None:
+                if start_line < 0:
+                    raise StoreError("start_line must be >= 0")
+                updates.append("start_line=?")
+                params.append(start_line)
+            if end_line is not None:
+                if end_line < (start_line or row["start_line"] or 0):
+                    raise StoreError("end_line must be >= start_line")
+                updates.append("end_line=?")
+                params.append(end_line)
+            if author is not None:
+                if not str(author or "").strip():
+                    raise StoreError("author cannot be empty")
+                updates.append("author=?")
+                params.append(author)
+            if severity is not None:
+                if severity not in ("high", "medium", "low"):
+                    raise StoreError("severity must be 'high', 'medium', or 'low'")
+                updates.append("severity=?")
+                params.append(severity)
+            if resolved is not None:
+                updates.append("resolved=?")
+                params.append(int(resolved))
+            if suggestion is not None:
+                updates.append("suggestion=?")
+                params.append(suggestion)
+            if draft is not None:
+                updates.append("draft=?")
+                params.append(int(draft))
+            if not updates:
+                return dict(row)
+            updates.append("updated_at=?")
+            params.append(now or utc_now_iso())
+            params.append(comment_id)
+            conn.execute(f"UPDATE review_comments SET {', '.join(updates)} WHERE id=?", params)
+        return self.get_review_comment(comment_id)
+
+    def delete_review_comment(self, comment_id: str) -> bool:
+        """Delete a draft comment. Only draft comments can be deleted."""
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM review_comments WHERE id=?", (comment_id,)).fetchone()
+            if row is None:
+                return False
+            if int(row["draft"]) == 0:
+                raise StoreError("only draft comments can be deleted")
+            conn.execute("DELETE FROM review_comments WHERE id=?", (comment_id,))
+        return True
+
+    def finalize_review_comments(
+        self, job_id: str, verdict_ref: str, now: str | None = None
+    ) -> int:
+        """Mark all draft comments for a job as finalized under a verdict.
+
+        Called when a human submits a verdict. The draft flag is cleared and
+        verdict_ref is set. Returns the number of comments finalized.
+        """
+        stamp = now or utc_now_iso()
+        cur = self.execute(
+            "UPDATE review_comments SET draft=0, verdict_ref=?, updated_at=? WHERE job_id=? AND draft=1",
+            (verdict_ref, stamp, job_id),
+        )
+        return cur.rowcount
+
+    def mark_comments_outdated(
+        self, job_id: str, head_sha: str, now: str | None = None
+    ) -> int:
+        """Mark comments as outdated when a new commit is pushed.
+
+        Comments are outdated if their head_sha != the new head_sha.
+        """
+        stamp = now or utc_now_iso()
+        cur = self.execute(
+            "UPDATE review_comments SET outdated=1, updated_at=? WHERE job_id=? AND head_sha != ?",
+            (stamp, job_id, head_sha),
+        )
+        return cur.rowcount
+
+    # ---------------------------------------------------------- idempotency
+    def get_idempotency_response(
+        self, scope: str, job_id: str, idempotency_key: str
+    ) -> dict[str, Any] | None:
+        """Return a stored response payload, or None if not present/complete."""
+        row = self.fetchone(
+            "SELECT response_json FROM api_idempotency WHERE scope=? AND job_id=? AND idempotency_key=?",
+            (scope, job_id, idempotency_key),
+        )
+        if row is None or not row.get("response_json"):
+            return None
+        try:
+            return json.loads(row["response_json"])
+        except (TypeError, ValueError):
+            return None
+
+    def claim_idempotency(self, scope: str, job_id: str, idempotency_key: str) -> bool:
+        """Atomically claim a key. False when another request already owns it."""
+        try:
+            self.execute(
+                "INSERT INTO api_idempotency (scope, job_id, idempotency_key, response_json, created_at)"
+                " VALUES (?,?,?,NULL,?)",
+                (scope, job_id, idempotency_key, utc_now_iso()),
+            )
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+    def store_idempotency_response(
+        self, scope: str, job_id: str, idempotency_key: str, response: dict[str, Any]
+    ) -> None:
+        """Persist the response body and status for an already claimed key."""
+        self.execute(
+            "UPDATE api_idempotency SET response_json=? WHERE scope=? AND job_id=? AND idempotency_key=?",
+            (json.dumps(response, sort_keys=True), scope, job_id, idempotency_key),
+        )
+
+    def release_idempotency(self, scope: str, job_id: str, idempotency_key: str) -> None:
+        """Release an unfinished claim after a failed request."""
+        self.execute(
+            "DELETE FROM api_idempotency WHERE scope=? AND job_id=? AND idempotency_key=?"
+            " AND response_json IS NULL",
+            (scope, job_id, idempotency_key),
+        )
 
 
 def env_flag(name: str, default: bool = False) -> bool:

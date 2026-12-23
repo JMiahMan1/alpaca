@@ -107,6 +107,7 @@ function reviewLabel(review) {
     if (decision === 'ai_reviewed_committed') return 'AI reviewed & committed';
     if (decision === 'committed_and_pushed') return 'Committed & pushed';
     if (decision === 'ai_issues_found') return 'AI found issues';
+    if (decision === 'sent_back') return 'Sent back';
     return 'Not reviewed';
 }
 
@@ -114,11 +115,12 @@ function qualityByModel(jobs) {
     const out = {};
     (jobs || []).forEach((job) => {
         const key = shortModel(job && job.model);
-        if (!out[key]) out[key] = { accepted: 0, with_fixes: 0, rejected: 0, unreviewed: 0 };
+        if (!out[key]) out[key] = { accepted: 0, with_fixes: 0, rejected: 0, sent_back: 0, unreviewed: 0 };
         const decision = job && job.review && job.review.decision;
         if (decision === 'accepted') out[key].accepted += 1;
         else if (decision === 'accepted_with_fixes') out[key].with_fixes += 1;
         else if (decision === 'rejected') out[key].rejected += 1;
+        else if (decision === 'sent_back') out[key].sent_back += 1;
         else out[key].unreviewed += 1;
     });
     return out;
