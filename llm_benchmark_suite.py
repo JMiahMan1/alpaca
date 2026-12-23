@@ -324,7 +324,7 @@ def _model_sampling_options(model: str) -> dict:
     options: dict[str, Any] = {}
     for ini_key, (param, typ) in _SAMPLING_KEYMAP.items():
         raw = profile.get(ini_key)
-        if raw in (None, ""):
+        if raw is None or raw == "":
             continue
         try:
             options[param] = typ(float(raw))
@@ -3654,7 +3654,7 @@ class LLMModelBenchmark:
         },
         {
             "label": "Code is complete, not truncated",
-            "check": ["...", "..."],
+            "check": ["...", "…"],
             "match": "absent_trailing",
             "points": 4,
         },
@@ -3699,7 +3699,7 @@ class LLMModelBenchmark:
         if response.count("```") % 2:
             return True
         tail = re.sub(r"(?m)^[ \t]*```[ \t]*$", "", response).rstrip()
-        return tail.endswith(("...", "..."))
+        return tail.endswith(("...", "…"))
 
     @staticmethod
     def _has_entry_point(response: str, checks: list[str]) -> bool:

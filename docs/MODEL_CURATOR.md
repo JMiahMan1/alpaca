@@ -819,15 +819,19 @@ This section is the completeness check for the design. Every lesson from the ope
 | Stalls | Diagnose before killing; measure content growth because `time.updated` does not move during reasoning. | `supervisor.py` | Progress fingerprint, newest-message read, evidence log. | 25,000 character reasoning over six minutes is not killed. |
 | Stalls | Check at five minutes; a shell tool is exempt up to 45 minutes; a subagent is not exempt. | `supervisor.py`, `scheduler.py` | Watchdog rules and tool classification. | Normal, pending compress, long reasoning, long shell, stalled subagent. |
 | Stalls | Restart the same model in a fresh session that resumes from Git state; allow two restarts. | `supervisor.py` | Restart policy and resume brief. | Fake harness stalls once then completes on the same model. |
+| Stalls | After no-progress timeout (default 10 min, configurable), terminate attempt and fall through to next route; work on disk preserved. | `supervisor.py` | No-progress termination with `NO_PROGRESS_TERMINATE` event. | Configurable via `CURATOR_NO_PROGRESS_TERMINATE_S`. |
 | Stalls | Silent models are stuck generating, often on a forced context-compression summary; keep jobs small and commit each step; size or disable DCP per model. | `composer.py`, `supervisor.py` | Brief sizing, checkpoints, per-model context configuration. | Pending `compress` fixture; configuration test. |
 | Stalls | The supervisor-level watch covers every job, not only one runner. | `scheduler.py`, `supervisor.py` | Global watch loop. | Multi-job clock test. |
 | Stalls | Log every automatic action with what was seen. | `supervisor.py` | `job_events` action payload. | Schema test asserts required evidence fields. |
+| Stalls | Writer still active after interrupt treated as temporary: wait with exponential backoff (max 10 min, configurable) before failing. | `supervisor.py` | `WRITER_STILL_ACTIVE` / `WRITER_CLEARED` events. | Configurable via `CURATOR_WRITER_SETTLE_S` and `CURATOR_WRITER_MAX_WAIT_S`. |
 | Capacity | About four strong free slots; 9 concurrent jobs drained every tier and pushed big work onto weak models. | `scheduler.py` | Lanes, caps, and focus mode. | Simulation of 9 jobs against 4 slots. |
 | Capacity | Use a few priority lanes, one job at a time per lane. | `scheduler.py` | Lane state and lane order. | Lane test with two queued jobs. |
 | Capacity | Never wait on one model's limit; start on the first candidate that answers now; recheck the list every three minutes. | `scheduler.py`, `router.py` | Strength-ordered candidate pick and recheck timer. | Fake providers where the top candidate is limited and the next answers. |
+| Capacity | When a slot frees, the waiting job with the best (lane, priority, age) gets it immediately via lease-release callback; age slowly raises effective priority to prevent starvation. | `scheduler.py` | Lease release triggers immediate rescan; age boost in dispatcher. | Configurable via `CURATOR_DISPATCH_RESCAN_S`; age boost 5 min/level. |
 | Capacity | Focus the strongest models on the most important jobs when capacity is short. | `scheduler.py` | Focus mode ranks and pauses lower lanes. | Priority takeover and safe pause test. |
 | Capacity | Lane gating matches exact job identity; a pattern also matched a round-2 job and blocked a lane. | `scheduler.py` | Immutable job ID, worktree, and branch generation. | A round-2 job does not block the lane waiting for round 1. |
 | Capacity | Paid is never automatic in a queue. | `policy.py`, `scheduler.py` | No scheduler path to paid dispatch. | Queue waits instead of escalating. |
+| Capacity | High-priority jobs (lane 0-1 or priority 1-2) prefer waiting up to M minutes (default 5, configurable) for a strong route over starting on a weak one. | `supervisor.py` | Strong route wait gate in dispatcher/supervisor. | Configurable via `CURATOR_STRONG_ROUTE_WAIT_S`. |
 | Capacity | Weak models only for small, well-specified edits. | `policy.py`, `scoring.py` | `small_fix` gate and kind utility. | Large refactor is not routed to a weak route. |
 | Capacity | Model cascades are the biggest time sink; pick one strong model per job. | `scheduler.py`, `composer.py` | Family order and bounded cascade. | Fallthrough count is bounded and logged. |
 | Capacity | Fewer, larger jobs per area beat many small concurrent jobs; workers run targeted tests and commit each working step while the full suites run once at review. | `composer.py` | Phase sizing rule, brief test commands, checkpoint commits, and lane occupancy. | Brief validation rejects a fragmented phase; the review gate runs suites once. |
@@ -1260,12 +1264,74 @@ bounds.
 
 <!-- CONTINUE -->
 
-## 18. Stuck-job and verification-loop guards
+## 18. Vision helper for UI jobs
+
+### 18.1 Purpose
+
+UI jobs often need to inspect screenshots to diagnose layout issues, overlapping
+elements, cut-off text, and other visual defects. Most free models that run
+Curator jobs cannot see images, so UI jobs work blind. The local vision model
+(`VISION_LLAMA_SERVER_URL`, OpenAI-compatible, already used by
+`curator/catalog.py`) is allowed for QUICK questions like this.
+
+### 18.2 CLI: ``python -m curator look``
+
+```
+python -m curator look IMAGE [IMAGE2] "question"
+```
+
+- Prints a plain-text answer, usable from a job's shell inside its worktree.
+- Default question for one image: *describe the screen; list overlapping,
+  cut-off, unreadable or off-screen elements, wrong alignment and very small
+  controls, each with its position*.
+- Two images: *compare them*.
+- Images: png, jpg, webp; must resolve (after symlinks) inside the job's
+  worktree; the job artifact directory for a worktree job is
+  `<worktree>/.curator-reports`, which lives inside the worktree. Anything
+  outside the worktree is refused. Paths: explicit `--worktree`, else
+  `CURATOR_WORKTREE`, else the current directory.
+- File size limit: 5 MB. Large images are scaled down to max 1536 px on the
+  longer side (requires Pillow; without it the size limit is enforced but no
+  scaling occurs).
+- Never starves other work: one question at a time across all jobs (a file
+  lock with a 30 s wait limit), 90 s total timeout, short `max_tokens` (512).
+  Health check: 5 s. If the lock is busy the command waits, then exits 3
+  with "Another vision query is in progress (lock timeout)".
+- Does NOT take the `local:single-gpu` job slot, and never loads, swaps or
+  restarts a model. If the vision server is not healthy, prints
+  "vision model not available" and exits 3.
+- The image goes only to the local server, never to a remote provider; no
+  image content is logged.
+- Logs one line per call: `ok`, `busy`, `unavailable`, `failed`, with duration.
+
+### 18.3 UI job brief instructions
+
+Where the curator adds its own instructions to a brief, two short lines are
+added, only for UI jobs (kind `frontend_ui`, or the brief mentions a whole
+word `screenshot`, `layout`, `ui` or `frontend`):
+
+1. How to call it:
+   `python -m curator look IMAGE.png "your question"` (or two images to compare).
+2. That its answer is a hint to verify with DOM measurements, not proof.
+   Also notes that a headless Chromium is available through
+   `PLAYWRIGHT_BROWSERS_PATH`.
+
+### 18.4 Logging
+
+Each call logs a structured line:
+```
+look call: status=ok duration=1.23s images=1 worktree=/path/to/worktree
+```
+Status values: `ok` (answer printed), `busy` (lock wait exceeded, exit 3),
+`unavailable` (vision server not healthy, exit 3), `failed` (any other error,
+exit 3). An error message goes to stderr; the answer goes to stdout.
+
+## 19. Stuck-job and verification-loop guards
 
 Two guards stop the supervisor from burning time on a job that cannot make
 progress.
 
-### 18.1 Verification-failure circuit breaker
+### 19.1 Verification-failure circuit breaker
 
 When an attempt commits work but post-commit verification fails, the supervisor
 already gives the same session a bounded in-session fix-up (existing behavior).
@@ -1281,7 +1347,7 @@ in logs and the event stream, not only the classification.
 This prevents the "committed once, then rotated forever" loop while preserving
 normal successful jobs and the existing in-session verify-fixup path.
 
-### 18.2 Stuck-job watchdog
+### 19.2 Stuck-job watchdog
 
 The server runs a periodic watchdog loop (`CURATOR_WATCHDOG_S`, default 60
 seconds; 0 disables). Each tick inspects running and queued jobs and escalates
@@ -1302,7 +1368,7 @@ just-completed job is never overwritten). A running supervisor observes the
 `needs_human` state and stops the attempt cleanly; if no live worker/lease
 remains, the watchdog closes orphaned attempts and releases leases.
 
-### 18.3 PI session tracking
+### 19.3 PI session tracking
 
 PI session records are normalized with stable id, directory, and updated/created
 timestamps (falling back to file mtime when needed) so session resolution and the
@@ -1311,7 +1377,7 @@ session id before/after process exit so PI attempts do not end with
 `session_id = None`, and `verify_no_writer` excludes the current attempt's own
 recorded session ids. OpenCode session behavior is unchanged.
 
-## Job recovery
+## 20. Job recovery
 
 - **Busy is not failed.** A job ends as `failed` only when every eligible route was tried and failed. If any
   route was at capacity or cooling down, the job goes back to `queued` (`CAPACITY_REQUEUE`). After a run that
@@ -1332,7 +1398,18 @@ recorded session ids. OpenCode session behavior is unchanged.
 - `PATCH /api/task-files/{id}/items/{item_id}` with `status` and/or `job_id` corrects an item after work was
   integrated by hand. Such an item is not changed again by the feeder.
 - **AI review** runs once per finished job, skips reviewers that are cooling down, and records
-  `AI_REVIEW_EXHAUSTED` when no reviewer gave a usable verdict.
+  `AI_REVIEW_EXHAUSTED` when no reviewer gave a usable verdict. It runs in a temporary detached
+  checkout of the job's commit, never inside the job's own worktree, so a review is not a writer
+  and cannot change the job's files; a new job for the same worktree starts normally while a review
+  is in progress. The review is skipped (with `AI_REVIEW_SKIPPED`) when a newer job took over the
+  worktree, when a person already reviewed the job, or when the job failed before any attempt.
+  An OSError at launch such as `Argument list too long` (a prompt over the CLI's 128 KiB argument
+  limit) is recorded as `AI_REVIEW_PROMPT_TOO_LARGE`: it is a Curator fault, so no other model is
+  tried with the same prompt and no route is cooled for it.
+- **reconcile-pushed** marks an `awaiting_review` job `committed_and_pushed` and `done` only when a
+  fresh `git fetch origin` shows the job's own commit (or a commit with the same stable patch id)
+  contained in `origin/main` or `origin/microservices`. A match on any other remote branch, on a
+  local branch, or on the commit subject alone is not proof: the job stays `awaiting_review`.
 - **Provider recovery.** A model whose probe failed for a passing reason (quota, capacity, throttle, credit,
   transport) is excluded from every job, so it is looked at again every 15 minutes, or every 5 while a job is
   queued, instead of at the 6-hour idle cadence. Each pass probes two models per account: the strongest and the

@@ -201,7 +201,7 @@ async def test_low_free_space_skips_the_save(tmp_path, monkeypatch, caplog):
 def test_compose_and_env_example_expose_the_new_knobs():
     compose = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))
     service = compose["services"]["alpaca-proxy"]
-    assert "./.slots-cache:/slots-cache" in service["volumes"]
+    assert "slots-cache-ram:/slots-cache" in service["volumes"]
     assert "./.slots-cache-prism:/slots-cache-prism" in service["volumes"]
     env = service["environment"]
     assert env["PRISM_SLOTS_CACHE_DIR"] == "/slots-cache-prism"

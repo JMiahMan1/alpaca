@@ -562,101 +562,26 @@ def _migration_014(conn: sqlite3.Connection) -> None:
 
 
 def _migration_015(conn: sqlite3.Connection) -> None:
-    # Code review comments: human and AI comments on job diffs.
-    # author_kind: 'human' or 'ai'. draft: comments are drafts until a verdict is submitted.
-    # file_path, line_start, line_end: location in the new file (head_sha).
-    # verdict_ref: the verdict this comment was submitted with (NULL for drafts).
+    # Add columns to provider_limits for capacity recovery tracking:
+    # - max_capacity: configurable maximum per account (nvidia default 8)
+    # - last_429_at: when the last 429 occurred (to delay recovery after rate limit)
+    # - last_raise_at: when capacity was last raised (to enforce sustained success period)
+    # - consecutive_success: count of consecutive successful acquisitions at full capacity
     conn.executescript(
         """
-        CREATE TABLE review_comments (
-            id TEXT PRIMARY KEY,
-            job_id TEXT NOT NULL REFERENCES jobs(id),
-            author_kind TEXT NOT NULL,
-            file_path TEXT NOT NULL,
-            line_start INTEGER NOT NULL,
-            line_end INTEGER NOT NULL,
-            text TEXT NOT NULL,
-            draft INTEGER NOT NULL DEFAULT 1,
-            verdict_ref TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-        CREATE INDEX review_comments_job ON review_comments(job_id);
-        CREATE INDEX review_comments_verdict ON review_comments(verdict_ref);
+        ALTER TABLE provider_limits ADD COLUMN max_capacity INTEGER;
+        ALTER TABLE provider_limits ADD COLUMN last_429_at TEXT;
+        ALTER TABLE provider_limits ADD COLUMN last_raise_at TEXT;
+        ALTER TABLE provider_limits ADD COLUMN consecutive_success INTEGER NOT NULL DEFAULT 0;
         """
     )
 
 
 def _migration_016(conn: sqlite3.Connection) -> None:
-    # Code review API contract alignment (per fixup-round-1):
-    # - author_kind: 'person' | 'ai' (was 'human' | 'ai')
-    # - side: 'old' | 'new' (which side of the diff the comment applies to)
-    # - line: single line number (new file), start_line/end_line for ranges
-    # - body: comment text (was 'text')
-    # - author: reviewer name/identifier
-    # - severity: 'high' | 'medium' | 'low' | NULL
-    # - head_sha: commit SHA the comment was made on
-    # - outdated: bool, true when a newer commit exists on the branch
-    # - resolved: bool, true when addressed
-    # - suggestion: optional replacement text for the commented lines
-    # - path can be empty for general comments (not file-specific)
-    # - line/start_line can be 0/NULL for general comments
+    # Code review API: create review_comments in final shape, api_idempotency table,
+    # and reviews.idempotency_key for verdict idempotency.
     conn.executescript(
         """
-        -- Add new columns to review_comments
-        ALTER TABLE review_comments ADD COLUMN side TEXT DEFAULT 'new';
-        ALTER TABLE review_comments ADD COLUMN line INTEGER;
-        ALTER TABLE review_comments ADD COLUMN body TEXT;
-        ALTER TABLE review_comments ADD COLUMN author TEXT;
-        ALTER TABLE review_comments ADD COLUMN severity TEXT;
-        ALTER TABLE review_comments ADD COLUMN head_sha TEXT;
-        ALTER TABLE review_comments ADD COLUMN outdated INTEGER NOT NULL DEFAULT 0;
-        ALTER TABLE review_comments ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0;
-        ALTER TABLE review_comments ADD COLUMN suggestion TEXT;
-
-        -- Migrate existing data: copy text->body, human->person, line_start->line
-        UPDATE review_comments SET body = text WHERE body IS NULL;
-        UPDATE review_comments SET author_kind = 'person' WHERE author_kind = 'human';
-        UPDATE review_comments SET line = line_start WHERE line IS NULL;
-        UPDATE review_comments SET author = 'human' WHERE author IS NULL;
-        UPDATE review_comments SET head_sha = '' WHERE head_sha IS NULL;
-
-        -- Allow empty file_path for general comments
-        -- (SQLite doesn't enforce NOT NULL on existing rows when altered, but new inserts will allow empty)
-
-        CREATE INDEX review_comments_head_sha ON review_comments(head_sha);
-        CREATE INDEX review_comments_outdated ON review_comments(outdated);
-        CREATE INDEX review_comments_resolved ON review_comments(resolved);
-        """
-    )
-
-
-def _migration_017(conn: sqlite3.Connection) -> None:
-    # Add idempotency_key column to reviews table for verdict idempotency
-    conn.executescript(
-        """
-        ALTER TABLE reviews ADD COLUMN idempotency_key TEXT;
-        CREATE INDEX reviews_idempotency ON reviews(job_id, idempotency_key);
-        """
-    )
-
-
-def _migration_018(conn: sqlite3.Connection) -> None:
-    # Add missing start_line and end_line columns to review_comments
-    # (migration 016 added 'line' but not 'start_line'/'end_line')
-    conn.executescript(
-        """
-        ALTER TABLE review_comments ADD COLUMN start_line INTEGER;
-        ALTER TABLE review_comments ADD COLUMN end_line INTEGER;
-        """
-    )
-
-
-def _migration_019(conn: sqlite3.Connection) -> None:
-    # Rebuild review_comments without the legacy NOT NULL columns from 015.
-    conn.executescript(
-        """
-        ALTER TABLE review_comments RENAME TO review_comments_legacy;
         CREATE TABLE review_comments (
             id TEXT PRIMARY KEY,
             job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
@@ -678,47 +603,15 @@ def _migration_019(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
-        INSERT INTO review_comments (
-            id, job_id, author_kind, file_path, side, line, start_line, end_line,
-            body, author, severity, head_sha, outdated, resolved, suggestion,
-            draft, verdict_ref, created_at, updated_at
-        )
-        SELECT
-            id,
-            job_id,
-            CASE WHEN author_kind = 'human' THEN 'person' ELSE COALESCE(author_kind, 'person') END,
-            COALESCE(file_path, ''),
-            COALESCE(side, 'new'),
-            COALESCE(line, line_start, 0),
-            COALESCE(start_line, line_start, 0),
-            COALESCE(end_line, line_end, 0),
-            COALESCE(body, text, ''),
-            COALESCE(author, 'human'),
-            severity,
-            COALESCE(head_sha, ''),
-            COALESCE(outdated, 0),
-            COALESCE(resolved, 0),
-            suggestion,
-            COALESCE(draft, 1),
-            verdict_ref,
-            created_at,
-            updated_at
-        FROM review_comments_legacy;
-        DROP TABLE review_comments_legacy;
         CREATE INDEX review_comments_job ON review_comments(job_id);
         CREATE INDEX review_comments_verdict ON review_comments(verdict_ref);
         CREATE INDEX review_comments_head_sha ON review_comments(head_sha);
         CREATE INDEX review_comments_outdated ON review_comments(outdated);
         CREATE INDEX review_comments_resolved ON review_comments(resolved);
-        """
-    )
 
+        ALTER TABLE reviews ADD COLUMN idempotency_key TEXT;
+        CREATE INDEX reviews_idempotency ON reviews(job_id, idempotency_key);
 
-def _migration_020(conn: sqlite3.Connection) -> None:
-    # Durable idempotency responses for verdict and edits endpoints. The
-    # primary key makes a concurrent duplicate claim impossible.
-    conn.executescript(
-        """
         CREATE TABLE api_idempotency (
             scope TEXT NOT NULL,
             job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
@@ -748,12 +641,7 @@ _MIGRATIONS: Sequence = (
     _migration_014,
     _migration_015,
     _migration_016,
-    _migration_017,
-    _migration_018,
-    _migration_019,
-    _migration_020,
 )
-
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API
 # layer, which imports this module.

@@ -24,7 +24,7 @@ TRANSPORT_BACKOFF_S = 20.0
 BACKOFF_JITTER_S = 5.0
 
 # Fall through to the next eligible route on these terminal classes.
-FALLTHROUGH_STATES = frozenset(TERMINAL_FOR_REQUEST) | {"transport_error_exhausted", "verification_failed", "unknown"}
+FALLTHROUGH_STATES = frozenset(TERMINAL_FOR_REQUEST) | {"transport_error_exhausted", "verification_failed", "unknown", "no_progress"}
 # Retry the same route on these, before any fallthrough.
 TRANSPORT_STATES = frozenset({"transport_error"})
 # Stop the job for correction instead of churning providers.
@@ -561,7 +561,9 @@ class Router:
                         if classification in {"rate_limited", "capacity_limited"}:
                             # Route/model level: only this specific route is cooled
                             # No need to add to throttled_groups; cooldown handles it
-                            pass
+                            # Also record the 429 for capacity recovery tracking
+                            if self.leases is not None:
+                                self.leases.record_429(entry.concurrency_group)
                         elif classification == "quota_exhausted":
                             # Quota group level
                             quota_group = entry.route.get("quota_group") or entry.concurrency_group

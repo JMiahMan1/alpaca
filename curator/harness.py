@@ -226,6 +226,45 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
         proc.kill()
 
 
+def _job_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build environment for job subprocesses: disable daemons, lower priority.
+
+    If ``env`` is provided, it is used as the base environment (not merged with
+    os.environ). Only the daemon settings are added on top. If ``env`` is None,
+    os.environ is inherited as the base.
+    """
+    base = dict(env) if env is not None else os.environ.copy()
+    # Disable Gradle daemon (idle daemon used 4 GB in production)
+    # Also disable Kotlin daemon via GRADLE_OPTS since KOTLIN_DAEMON_ENABLED
+    # is not a recognized setting.
+    gradle_opts = base.get("GRADLE_OPTS", "")
+    base["GRADLE_OPTS"] = (
+        "-Dorg.gradle.daemon=false "
+        "-Dkotlin.compiler.execution.strategy=in-process "
+        + gradle_opts
+    ).strip()
+    return base
+
+
+def _feed_prompt(proc: subprocess.Popen, prompt: str) -> None:
+    """Write the whole prompt to the worker's stdin and close it, so the worker sees its end."""
+    if proc.stdin is None:
+        return
+    # A worker that already exited leaves a closed pipe; its exit code tells the story.
+    with contextlib.suppress(OSError, ValueError), proc.stdin:
+        proc.stdin.write(prompt)
+
+
+def _nice_process(proc: subprocess.Popen[Any]) -> None:
+    """Lower the process priority to nice 10, ignoring errors.
+
+    Replaces the unsafe preexec_fn=os.nice(10) which can deadlock in a
+    threaded server after fork. This is called immediately after Popen.
+    """
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.setpriority(os.PRIO_PGRP, proc.pid, 10)
+
+
 def subprocess_runner(
     argv: list[str],
     *,
@@ -244,7 +283,9 @@ def subprocess_runner(
     The child is spawned with ``start_new_session=True`` (POSIX), so on
     ``TimeoutExpired`` the entire process group is killed (SIGTERM then
     SIGKILL) instead of leaving orphaned children holding a llama-server slot.
+    Job subprocesses run at nice 10 (below API) with daemons disabled.
     """
+    job_env = _job_env(env)
     if to_file:
         with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as handle:
             proc = subprocess.Popen(
@@ -254,9 +295,10 @@ def subprocess_runner(
                 stdout=handle,
                 stderr=subprocess.PIPE,
                 text=True,
-                env=env,
+                env=job_env,
                 start_new_session=True,
             )
+            _nice_process(proc)
             try:
                 _unused_stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -273,9 +315,10 @@ def subprocess_runner(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env=env,
+        env=job_env,
         start_new_session=True,
     )
+    _nice_process(proc)
     try:
         stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -604,9 +647,9 @@ class OpenCodeClient:
 
     def probe(self, model: str, prompt: str, *, cwd: str, timeout: float) -> CommandResult:
         return self.runner(
-            [self.binary, "run", "--auto", "-m", model, prompt],
+            [self.binary, "run", "--auto", "-m", model],
             cwd=cwd,
-            stdin_text="",
+            stdin_text=prompt,
             timeout=timeout,
         )
 
@@ -617,17 +660,22 @@ class OpenCodeClient:
         if session_id:
             # Continue an existing session on this model (throttle rotation).
             argv += ["-s", session_id]
-        argv.append(prompt)
+        job_env = _job_env()
         with open(log_path, "ab") if log_path else contextlib.nullcontext(subprocess.DEVNULL) as handle:
             proc = subprocess.Popen(
                 argv,
                 cwd=cwd,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
                 stdout=handle,
                 stderr=subprocess.STDOUT,
                 text=True,
                 start_new_session=True,
+                env=job_env,
             )
+            _nice_process(proc)  # below the API server
+            # Hand the prompt over beside the run: a worker that is slow to start
+            # must neither lose part of a long prompt nor hold up the supervisor.
+            threading.Thread(target=_feed_prompt, args=(proc, prompt), daemon=True).start()
         return RunHandle(proc, log_path)
 
     def sessions_in_worktree(self, worktree: str, *, cwd: str | None = None) -> list[dict[str, Any]]:

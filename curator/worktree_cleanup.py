@@ -124,10 +124,7 @@ def _base_repo_for_worktree(worktree: Path) -> Path | None:
     if not raw:
         return None
     common_path = Path(raw)
-    if not common_path.is_absolute():
-        common_path = (worktree / common_path).resolve()
-    else:
-        common_path = common_path.resolve()
+    common_path = (worktree / common_path).resolve() if not common_path.is_absolute() else common_path.resolve()
     # common dir is usually <base>/.git; the base repo is its parent.
     if common_path.name == ".git":
         return common_path.parent
@@ -247,10 +244,7 @@ def _gitdir_points_into(candidate: Path, other_worktree: Path) -> bool:
     if not target:
         return False
     target_path = Path(target)
-    if not target_path.is_absolute():
-        target_path = (other_worktree / target_path).resolve()
-    else:
-        target_path = target_path.resolve()
+    target_path = (other_worktree / target_path).resolve() if not target_path.is_absolute() else target_path.resolve()
     try:
         cand = candidate.resolve()
     except OSError:
@@ -420,6 +414,38 @@ def _delete_branch_if_safe(base_repo: Path, branch: str | None) -> tuple[bool, s
     return True, "deleted"
 
 
+def _is_locked_worktree(worktree: Path) -> bool:
+    """True if the worktree is locked (git worktree lock)."""
+    try:
+        git_dir = worktree / ".git"
+        if not git_dir.is_file():
+            return False
+        content = git_dir.read_text(encoding="utf-8", errors="replace").strip()
+        if not content.lower().startswith("gitdir:"):
+            return False
+        # A locked worktree has a 'locked' file in its gitdir.
+        gitdir_path = content.split(":", 1)[1].strip()
+        if not Path(gitdir_path).is_absolute():
+            gitdir_path = str((worktree / gitdir_path).resolve())
+        else:
+            gitdir_path = str(Path(gitdir_path).resolve())
+        locked_file = Path(gitdir_path) / "locked"
+        return locked_file.exists()
+    except OSError:
+        return False
+
+
+def _store_under_data_dir(store: Store) -> bool:
+    """True if the store's database file lives under /app/data."""
+    try:
+        store_path = store.path.resolve()
+        data_dir = Path("/app/data").resolve()
+        store_path.relative_to(data_dir)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def cleanup_merged_worktrees(
     store: Store,
     roots: list[Path],
@@ -435,10 +461,48 @@ def cleanup_merged_worktrees(
     grace = cleanup_grace_s() if grace_s is None else max(0, int(grace_s))
     removed: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
+
+    # If the store's database is NOT under /app/data, filter out the default
+    # roots (/app/data and /app/data/curator/worktrees) so that a temporary
+    # store (e.g. in tests) never cleans up production worktrees.
+    store_under_data = _store_under_data_dir(store)
+    if not store_under_data:
+        data_dir = Path("/app/data").resolve()
+        curator_worktrees_dir = Path("/app/data/curator/worktrees").resolve()
+        filtered_roots: list[Path] = []
+        for root in roots:
+            try:
+                resolved = root.resolve()
+            except OSError:
+                resolved = root
+            # Skip roots that are under /app/data when store is not under /app/data
+            try:
+                resolved.relative_to(data_dir)
+                # Root is under /app/data - skip it
+                continue
+            except ValueError:
+                pass
+            try:
+                resolved.relative_to(curator_worktrees_dir)
+                # Root is under /app/data/curator/worktrees - skip it
+                continue
+            except ValueError:
+                pass
+            filtered_roots.append(root)
+        roots = filtered_roots
+
     for worktree in discover_candidate_worktrees(roots):
         wt_path = str(worktree)
         try:
             jobs = _jobs_for_worktree(store, worktree)
+            # 0. Worktree with no job record in THIS store is never removed.
+            if not jobs:
+                skipped.append({"path": wt_path, "reason": "no job record in this store"})
+                continue
+            # 0b. Locked worktree (git worktree lock) is skipped.
+            if _is_locked_worktree(worktree):
+                skipped.append({"path": wt_path, "reason": "worktree is locked"})
+                continue
             # 1. No active/occupying job.
             active = [j for j in jobs if str(j.get("state") or "") in ACTIVE_JOB_STATES]
             if active:

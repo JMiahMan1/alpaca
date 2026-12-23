@@ -114,7 +114,7 @@ def test_prism_matches_the_main_servers_service_hygiene(services):
     assert "${TZ" in env["TZ"]
     assert env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
     assert str(env["GGML_CUDA_DISABLE_GRAPHS"]) == "1"
-    assert str(env["GGML_CUDA_ENABLE_UNIFIED_MEMORY"]) == "1"
+    assert str(env["GGML_CUDA_ENABLE_UNIFIED_MEMORY"]) == "0"
 
 
 def test_prism_memory_caps_agree_at_40g(services):
@@ -125,7 +125,8 @@ def test_prism_memory_caps_agree_at_40g(services):
 
 def test_prism_reserves_all_gpus(services):
     devices = services[PRISM_SERVICE]["deploy"]["resources"]["reservations"]["devices"]
-    assert any(d["driver"] == "nvidia" and str(d["count"]) == "all" and "gpu" in d["capabilities"] for d in devices)
+    want = ["${GPU_PRISM:-nvidia.com/gpu=all}"]
+    assert any(d["driver"] == "cdi" and d.get("device_ids") == want and "gpu" in d["capabilities"] for d in devices)
 
 
 def test_prism_publishes_host_8083_without_taking_the_audio_port(services):
@@ -163,7 +164,7 @@ def test_prism_mounts_a_slot_cache_separate_from_the_main_server(services):
     assert prism_host_path != "./.slots-cache", "Prism's saved slots must not mix with the main server's"
 
     main_mounts = [v for v in _volumes(services["llama-server"]) if mounts_at(v, "/slots-cache")]
-    assert "./.slots-cache:/slots-cache" in main_mounts
+    assert "slots-cache-ram:/slots-cache" in main_mounts
     assert prism_mounts[0] not in main_mounts
 
 

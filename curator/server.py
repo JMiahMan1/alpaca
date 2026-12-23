@@ -81,7 +81,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import __version__
+from . import __version__, self_recovery
 from .api import (
     HARNESS_NAMES,
     LOG_TAIL_DEFAULT,
@@ -139,6 +139,10 @@ from .task_files import (
     tick_all_task_files,
     tick_task_file,
 )
+
+
+def env_disabled(name: str) -> bool:
+    return os.environ.get(name, "1").strip().lower() in {"0", "false", "no", "off"}
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11436
@@ -940,6 +944,9 @@ def create_app(
         the dispatcher gate keeps it waiting while every eligible group is
         full, and starts it the moment any group has a free slot.
         """
+        # Fetch the job's original created_at so its age survives the requeue.
+        row = curator.store.fetchone("SELECT created_at FROM jobs WHERE id=?", (job_id,))
+        created_at = iso_to_epoch(row["created_at"]) if row and row.get("created_at") else time.time()
         is_local, group = classify_job(curator, request)
         groups = eligible_groups(curator, request)
         with pending_lock:
@@ -953,6 +960,7 @@ def create_app(
             is_local=is_local,
             group=group,
             groups=groups,
+            created_at=created_at,
         )
 
     def run_submitted(request: RunRequest, job_id: str) -> None:
@@ -980,11 +988,6 @@ def create_app(
             # requested there, and the job must finish as cancelled, not
             # failed. Terminal states are excluded for the same reason.
             excluded = sorted(TERMINAL_STATES | {"cancelling"})
-            placeholders = ",".join("?" for _ in excluded)
-            curator.store.execute(
-                f"UPDATE jobs SET state='failed', updated_at=? WHERE id=? AND state NOT IN ({placeholders})",
-                (utc_now_iso(), job_id, *excluded),
-            )
             row = curator.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
             state = str(row["state"]) if row is not None else ""
             if state == "cancelling":
@@ -995,9 +998,16 @@ def create_app(
                     curator.supervisor.reconcile_stale_cancelling(job_id)
                 except Exception:
                     log.exception("reconcile of cancelling job %s failed", job_id)
-            elif state == "failed":
+            elif state and state not in excluded:
+                # The reason first, then the state: whoever sees "failed" must
+                # also find out why.
                 curator.supervisor.emit(
                     job_id, "FAILED", {"job_id": job_id, "reason": "crashed", "error": str(exc)[:300]}
+                )
+                placeholders = ",".join("?" for _ in excluded)
+                curator.store.execute(
+                    f"UPDATE jobs SET state='failed', updated_at=? WHERE id=? AND state NOT IN ({placeholders})",
+                    (utc_now_iso(), job_id, *excluded),
                 )
         finally:
             # Auto AI review of a finished job awaiting review, guarded against
@@ -1026,7 +1036,7 @@ def create_app(
             else:
                 requeue_submitted(request, job_id)
 
-    def queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int) -> None:
+    def queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int, requested_by: str = "") -> None:
         """Re-queue an AI fixup run on the job's worktree through the priority queue.
 
         A fixup re-runs an existing job, so refresh its brief and re-request it
@@ -1042,7 +1052,7 @@ def create_app(
             lane=int(job.get("lane") or 3),
             priority=int(job.get("priority") or 3),
             privacy=job.get("privacy") or "private",
-            requested_by=f"ai-fixup-round-{fixup_round}",
+            requested_by=requested_by or f"ai-fixup-round-{fixup_round}",
             free_only=True,
             max_cost_microusd=0,
             min_context=job.get("min_context"),
@@ -1059,6 +1069,9 @@ def create_app(
         )
         is_local, group = classify_job(curator, fixup_run)
         groups = eligible_groups(curator, fixup_run)
+        # Use the job's original created_at so its age survives fixup rounds.
+        row = curator.store.fetchone("SELECT created_at FROM jobs WHERE id=?", (job_id,))
+        created_at = iso_to_epoch(row["created_at"]) if row and row.get("created_at") else time.time()
         with pending_lock:
             pending.add(job_id)
         jobs_pool.submit(
@@ -1070,6 +1083,7 @@ def create_app(
             is_local=is_local,
             group=group,
             groups=groups,
+            created_at=created_at,
         )
 
     def trigger_auto_ai_review(job_id: str) -> None:
@@ -1140,7 +1154,7 @@ def create_app(
             )
         rows = curator.store.fetchall(
             "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by, requested_model,"
-            " min_context, needs_vision, small_fix, owner_scope, harness FROM jobs"
+            " min_context, needs_vision, small_fix, owner_scope, harness, created_at FROM jobs"
             " WHERE state IN ('requested', 'queued', 'running') ORDER BY lane, priority, created_at"
         )
         resumed = []
@@ -1156,6 +1170,8 @@ def create_app(
             curator.store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
             is_local, group = classify_job(curator, run)
             groups = eligible_groups(curator, run)
+            # Use the job's original created_at so its age survives the restart.
+            created_at = iso_to_epoch(row["created_at"]) if row.get("created_at") else time.time()
             curator.supervisor.emit(job_id, "RESUMED", {"job_id": job_id, "reason": "curator restarted"})
             with pending_lock:
                 pending.add(job_id)
@@ -1168,6 +1184,7 @@ def create_app(
                 is_local=is_local,
                 group=group,
                 groups=groups,
+                created_at=created_at,
             )
             resumed.append(job_id)
         if resumed:
@@ -1354,9 +1371,58 @@ def create_app(
                     log.warning("curator watchdog escalated job: %s", action)
             except Exception:
                 log.exception("curator watchdog failed")
+            try:
+                result = self_recovery_once()
+                if any(result.values()):
+                    log.info("curator self-recovery: %s", result)
+            except Exception:
+                log.exception("curator self-recovery failed")
             if stop.wait(interval):
                 return
 
+    def self_recovery_once() -> dict[str, list[str]]:
+        """Continue stopped jobs, and review finished ones nobody has judged."""
+        done: dict[str, list[str]] = {"continued": [], "asked": [], "reviews": []}
+        if env_disabled("CURATOR_SELF_RECOVERY"):
+            return done
+        now = curator.clock()
+        for job in curator.store.fetchall(
+            "SELECT * FROM jobs WHERE state IN ('needs_human', 'failed') ORDER BY priority, updated_at"
+        ):
+            job_id = str(job["id"])
+            with pending_lock:
+                if job_id in pending:
+                    continue
+            decision = self_recovery.decide(
+                curator.store, job, now, alive=curator.supervisor._cancel_observer_alive
+            )
+            if decision.action == "ask":
+                curator.supervisor.emit(
+                    job_id, "RECOVERY_EXHAUSTED",
+                    {"job_id": job_id, "tries": decision.tries, "reason": decision.reason,
+                     "question": "It stopped again after every automatic try. Change the brief, split it, or drop it?"},
+                    dedupe=f"recovery_exhausted:{job_id}:{decision.tries}",
+                )
+                done["asked"].append(job_id)
+            elif decision.action == "continue":
+                path = job_artifact_dir(job_id).resolve() / f"continue-{decision.tries + 1}.md"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(self_recovery.continue_brief(job, decision.reason, decision.tries), encoding="utf-8")
+                curator.supervisor.emit(
+                    job_id, "JOB_RECOVERED",
+                    {"job_id": job_id, "try": decision.tries + 1, "reason": decision.reason, "was": job["state"]},
+                )
+                queue_fixup(job, str(path), 0, "self-recovery")
+                done["continued"].append(job_id)
+        if auto_ai_review:
+            for job in curator.store.fetchall("SELECT * FROM jobs WHERE state='awaiting_review' ORDER BY updated_at"):
+                if self_recovery.needs_review(curator.store, job, now):
+                    trigger_auto_ai_review(str(job["id"]))
+                    done["reviews"].append(str(job["id"]))
+                    break  # one at a time: a review holds a provider slot
+        return done
+
+    app.state.self_recovery_once = self_recovery_once
     app.state.sweep_once = sweep_once
     app.state.watchdog_tick = lambda: curator.supervisor.watchdog_tick()
 
@@ -1571,6 +1637,8 @@ def create_app(
         curator.store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
         is_local, group = classify_job(curator, run)
         groups = eligible_groups(curator, run)
+        # New job: its created_at is now (the create_job call just happened).
+        created_at = time.time()
         with pending_lock:
             ahead = len(pending)
             pending.add(job_id)
@@ -1583,6 +1651,7 @@ def create_app(
             is_local=is_local,
             group=group,
             groups=groups,
+            created_at=created_at,
         )
         job = curator.job(job_id) or {}
         return {
@@ -3549,9 +3618,33 @@ def create_app(
     return app
 
 
+def _log_memory_and_exit(signum: int | None = None, frame: Any | None = None) -> None:
+    """Log memory usage and exit code on shutdown."""
+    import resource
+    import sys
+    try:
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        # maxrss is in KB on Linux
+        max_rss_kb = usage.ru_maxrss
+        log.info("curator server shutdown: max_rss=%d KB (%.1f MB), signum=%s",
+                 max_rss_kb, max_rss_kb / 1024.0, signum)
+    except Exception:
+        log.exception("failed to log memory usage on shutdown")
+    if signum is not None:
+        sys.exit(128 + signum)
+
+
 def serve(host: str | None = None, port: int | None = None, store: Store | None = None) -> None:
     """Run the service with uvicorn (single process: SQLite is the state)."""
+    import contextlib
+    import signal
+
     import uvicorn
+
+    # Log memory usage on shutdown signals
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGQUIT):
+        with contextlib.suppress(ValueError, OSError):
+            signal.signal(sig, _log_memory_and_exit)
 
     app = create_app(store=store)
     uvicorn.run(
@@ -3560,3 +3653,5 @@ def serve(host: str | None = None, port: int | None = None, store: Store | None 
         port=int(port or os.environ.get("CURATOR_PORT", DEFAULT_PORT)),
         log_level="info",
     )
+    # Normal exit
+    _log_memory_and_exit()

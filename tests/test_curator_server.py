@@ -14,7 +14,7 @@ from curator.api import CuratorAPI
 from curator.catalog import Catalog, RefreshReport
 from curator.server import JobQueue, create_app
 from curator.store import Store, utc_now_iso
-from tests.curator_fakes import FakeHarness, local_route_row, seed_probe_ok, seed_route
+from tests.curator_fakes import FakeHarness, init_worktree, local_route_row, seed_probe_ok, seed_route
 
 LOCAL = "qwen3-30b--q4_k_m"
 
@@ -1825,3 +1825,70 @@ def test_backfill_attempt_tokens_does_not_double_provider_prefix(tmp_path):
     assert row["estimated_cost_source"] == "openrouter/qwen/qwen3.6-plus:free"
     assert not row["estimated_cost_source"].startswith("openrouter/openrouter/")
     store.close()
+
+
+def test_a_job_parked_by_the_watchdog_runs_again_by_itself(api, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    monkeypatch.chdir(tmp_path)
+    init_worktree(worktree)
+    briefs = []
+
+    def runner(curator, request, job_id):
+        briefs.append((request.requested_by, Path(request.brief_path).read_text(encoding="utf-8")))
+        curator.store.execute("UPDATE jobs SET state='needs_human' WHERE id=?", (job_id,))
+        curator.supervisor.emit(job_id, "JOB_NEEDS_HUMAN", {"job_id": job_id, "reason": "no progress for 1800s"})
+
+    app = create_app(api, job_runner=runner, brief_dir=tmp_path / "briefs")
+    client = TestClient(app)
+    job_id = client.post(
+        "/api/jobs", json={"title": "Test job", "worktree": str(worktree), "brief": "Build all of it.", "privacy": "dev"}
+    ).json()["job_id"]
+    assert wait_for(lambda: len(briefs) == 1 and api.job(job_id)["state"] == "needs_human")
+    real = api.clock
+    monkeypatch.setattr(api, "clock", lambda: real() + 120)
+    assert wait_for(lambda: app.state.self_recovery_once()["continued"] == [job_id])
+    assert wait_for(lambda: len(briefs) == 2)
+    who, text = briefs[1]
+    assert who == "self-recovery"
+    assert "Build all of it." in text and "no progress for 1800s" in text
+    # Turned off, it leaves the job for a person.
+    monkeypatch.setenv("CURATOR_SELF_RECOVERY", "0")
+    monkeypatch.setattr(api, "clock", lambda: real() + 9000)
+    assert app.state.self_recovery_once() == {"continued": [], "asked": [], "reviews": []}
+
+
+@pytest.mark.parametrize("retry_after_s", [30.0, 0.0])
+def test_a_requeued_job_waits_out_its_retry_time(api, tmp_path, worktree, monkeypatch, retry_after_s):
+    """Every route cooling down: running the job again at once would spin forever."""
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    timers: list[float] = []
+    runs: list[str] = []
+    ran_twice, timer_set = threading.Event(), threading.Event()
+
+    class FakeTimer:
+        daemon = False
+
+        def __init__(self, seconds, _fn, args=()):
+            timers.append(seconds)
+
+        def start(self):
+            timer_set.set()
+
+    def runner(_curator, _request, job_id):
+        runs.append(job_id)
+        if len(runs) > 1:
+            ran_twice.set()
+            return SimpleNamespace(status="done", result={})
+        return SimpleNamespace(status="requeued", result={"retry_after_s": retry_after_s})
+
+    monkeypatch.setattr("curator.server.threading.Timer", FakeTimer)
+    client = job_client(api, tmp_path, runner)
+    resp = client.post("/api/jobs", json={"title": "Test job", "worktree": str(worktree), "brief": "do it"})
+    assert resp.status_code == 202
+    if retry_after_s:
+        assert timer_set.wait(5)
+        assert not ran_twice.wait(0.3)
+        assert timers == [30.0]
+    else:
+        assert ran_twice.wait(10)
+        assert timers == []

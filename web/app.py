@@ -1528,7 +1528,8 @@ def _get_shared_llm_stats(current_tasks: dict[str, dict] | None = None) -> dict[
                 st["models_scores"][model_name] = max(prev_score, score)
                 st["models_lint"][model_name] = passed
 
-                validation = t.get("validation") if isinstance(t.get("validation"), dict) else {}
+                raw_validation = t.get("validation")
+                validation: dict[str, Any] = raw_validation if isinstance(raw_validation, dict) else {}
                 error = t.get("error") or validation.get("error") or ""
                 if not error and isinstance(validation.get("failed_cases"), list):
                     failed_cases = validation["failed_cases"]

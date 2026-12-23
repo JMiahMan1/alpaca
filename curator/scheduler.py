@@ -24,6 +24,9 @@ log = logging.getLogger(__name__)
 # Initial per-provider caps (section 3.5). A 429 lowers a cap immediately;
 # recovery is a conservative additive increase after sustained success.
 PROVIDER_CAPS: dict[str, int] = {"nvidia": 2, "opencode": 2, "openrouter": 1, "orcarouter": 1, "google": 1}
+# Maximum capacity per account (configurable, nvidia default 8).
+PROVIDER_MAX_CAPS: dict[str, int] = {"nvidia": 8}
+DEFAULT_MAX_CAP = 4
 DEFAULT_CAP = 1
 LOCAL_GPU_CAP = 1
 
@@ -37,6 +40,14 @@ LEASE_TTL_S = 900
 # an expired lease, a recovery raise); without this tick a waiting job would
 # only be looked at again on the next submission or completion.
 DISPATCH_RESCAN_S = 5.0
+
+# Capacity recovery settings:
+# - Sustained success period at full capacity before raising (default 20 minutes)
+CAPACITY_RAISE_SUSTAINED_S = 20 * 60
+# - Delay after 429 before allowing another raise attempt (default 60 minutes)
+CAPACITY_RAISE_DELAY_AFTER_429_S = 60 * 60
+# - How often to check for capacity recovery (default 5 minutes)
+CAPACITY_RECOVERY_CHECK_S = 5 * 60
 
 # Lanes ordered by priority. Each lane runs one job at a time; lane order
 # decides who receives scarce strong capacity.
@@ -74,9 +85,15 @@ class LeaseManager:
     and the fencing token rejects events from an older attempt.
     """
 
-    def __init__(self, store: Store, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        store: Store,
+        clock: Callable[[], float] = time.time,
+        on_release: Callable[[str], None] | None = None,
+    ) -> None:
         self.store = store
         self.clock = clock
+        self._on_release = on_release
 
     # ------------------------------------------------------------- capacity
     def capacity(self, group: str) -> int:
@@ -112,8 +129,146 @@ class LeaseManager:
     def raise_capacity(self, group: str, *, evidence_probe_id: str = "") -> int:
         """Recovery is a slow additive increase after sustained success."""
         value = self.capacity(group) + 1
-        self.set_capacity(group, value, evidence_probe_id=evidence_probe_id, recovery_state="raised")
+        now = utc_now_iso()
+        self.store.execute(
+            "INSERT INTO provider_limits (group_id, limit_value, learned_at, evidence_probe_id, recovery_state, last_raise_at)"
+            " VALUES (?,?,?,?,?,?)"
+            " ON CONFLICT(group_id) DO UPDATE SET limit_value=excluded.limit_value, learned_at=excluded.learned_at,"
+            " evidence_probe_id=excluded.evidence_probe_id, recovery_state=excluded.recovery_state, last_raise_at=excluded.last_raise_at",
+            (group, max(1, int(value)), now, evidence_probe_id or None, "raised", now),
+        )
         return value
+
+    def max_capacity(self, group: str) -> int:
+        """Get the configured maximum capacity for a group."""
+        row = self.store.fetchone("SELECT max_capacity FROM provider_limits WHERE group_id=?", (group,))
+        if row is not None and row["max_capacity"] is not None:
+            return int(row["max_capacity"])
+        # Default max capacities
+        if group.startswith("account:nvidia") or group == "account:nvidia":
+            return PROVIDER_MAX_CAPS.get("nvidia", DEFAULT_MAX_CAP)
+        for provider, cap in PROVIDER_MAX_CAPS.items():
+            if group == f"account:{provider}":
+                return cap
+        if group.startswith("local:"):
+            # Local GPU groups never have capacity raised
+            return LOCAL_GPU_CAP
+        return DEFAULT_MAX_CAP
+
+    def set_max_capacity(self, group: str, value: int) -> None:
+        """Set the maximum capacity for a group."""
+        self.store.execute(
+            "UPDATE provider_limits SET max_capacity=? WHERE group_id=?",
+            (max(1, int(value)), group),
+        )
+
+    def record_429(self, group: str, *, evidence_probe_id: str = "") -> int:
+        """Record a 429 rate limit: lower capacity immediately and record the time.
+
+        This prevents capacity recovery for CAPACITY_RAISE_DELAY_AFTER_429_S seconds.
+        """
+        now = utc_now_iso()
+        # Lower the capacity
+        new_cap = self.lower_capacity(group, evidence_probe_id=evidence_probe_id)
+        # Record the 429 time and reset consecutive success
+        self.store.execute(
+            "UPDATE provider_limits SET last_429_at=?, consecutive_success=0 WHERE group_id=?",
+            (now, group),
+        )
+        return new_cap
+
+    def record_success(self, group: str, *, at_full_capacity: bool = False) -> None:
+        """Record a successful acquisition for recovery tracking.
+
+        Increments consecutive_success only when at full capacity (all slots in use).
+        Does NOT update last_raise_at here; that is updated only when capacity is
+        actually raised (in raise_capacity), so the sustained-success check works.
+        """
+        if at_full_capacity:
+            self.store.execute(
+                "UPDATE provider_limits SET consecutive_success=consecutive_success+1 WHERE group_id=?",
+                (group,),
+            )
+        else:
+            # Not at full capacity - reset consecutive success
+            self.store.execute(
+                "UPDATE provider_limits SET consecutive_success=0 WHERE group_id=?",
+                (group,),
+            )
+
+    def maybe_raise_capacity(self, group: str) -> int | None:
+        """Check if capacity should be raised based on sustained success.
+
+        Returns the new capacity if raised, None otherwise.
+        Conditions:
+        - Not a local GPU group (they never get raised)
+        - Below max capacity (current < max)
+        - No recent 429 (last_429_at older than CAPACITY_RAISE_DELAY_AFTER_429_S)
+        - Sustained success period met (consecutive_success * LEASE_TTL_S >= CAPACITY_RAISE_SUSTAINED_S)
+        - Not already raised recently (last_raise_at older than CAPACITY_RAISE_SUSTAINED_S)
+        """
+        # Local GPU groups never get capacity raised
+        if group.startswith("local:"):
+            return None
+
+        row = self.store.fetchone(
+            "SELECT limit_value, max_capacity, last_429_at, last_raise_at, consecutive_success FROM provider_limits WHERE group_id=?",
+            (group,),
+        )
+        if row is None:
+            return None
+
+        cap = int(row["limit_value"])
+        max_cap = row["max_capacity"]
+        if max_cap is None:
+            max_cap = self.max_capacity(group)
+        max_cap = int(max_cap)
+
+        # Already at max
+        if cap >= max_cap:
+            return None
+
+        now = self.clock()
+
+        # Check 429 delay
+        last_429 = row["last_429_at"]
+        if last_429:
+            last_429_epoch = _iso_epoch(last_429)
+            if last_429_epoch and now - last_429_epoch < CAPACITY_RAISE_DELAY_AFTER_429_S:
+                return None
+
+        # Check sustained success: need enough consecutive successes at full capacity
+        # Each success represents a lease acquisition at full capacity, which lasts LEASE_TTL_S
+        consecutive = int(row["consecutive_success"] or 0)
+        sustained_s = consecutive * LEASE_TTL_S
+        if sustained_s < CAPACITY_RAISE_SUSTAINED_S:
+            return None
+
+        # Check not raised too recently
+        last_raise = row["last_raise_at"]
+        if last_raise:
+            last_raise_epoch = _iso_epoch(last_raise)
+            if last_raise_epoch and now - last_raise_epoch < CAPACITY_RAISE_SUSTAINED_S:
+                return None
+
+        # All conditions met - raise capacity
+        return self.raise_capacity(group)
+
+    def check_all_capacity_recovery(self) -> dict[str, int]:
+        """Check all provider limits for capacity recovery.
+
+        Returns a dict of group -> new capacity for each group that was raised.
+        """
+        rows = self.store.fetchall(
+            "SELECT group_id FROM provider_limits WHERE group_id NOT LIKE 'local:%'"
+        )
+        raised = {}
+        for row in rows:
+            group = row["group_id"]
+            new_cap = self.maybe_raise_capacity(group)
+            if new_cap is not None:
+                raised[group] = new_cap
+        return raised
 
     # ------------------------------------------------------------- leases
     def live_leases(self, group: str, now_epoch: float | None = None) -> list[dict[str, Any]]:
@@ -182,6 +337,11 @@ class LeaseManager:
                     " VALUES (?,?,?,?,?)",
                     (resource_id, owner_id, token, expires_at, heartbeat_at),
                 )
+                # Record success for capacity recovery tracking (provider groups only, not worktree)
+                # at_full_capacity is true when this acquisition filled the last free slot
+                if not group.startswith("worktree:"):
+                    at_full_capacity = (len(live) + 1) >= limit
+                    self.record_success(group, at_full_capacity=at_full_capacity)
                 return Lease(resource_id, owner_id, token, expires_at, heartbeat_at)
         return None
 
@@ -206,21 +366,96 @@ class LeaseManager:
         )
         return cursor.rowcount > 0
 
-    def release(self, lease: Lease | str, owner_id: str | None = None) -> None:
+    def release(self, lease: Lease | str, owner_id: str | None = None) -> bool:
+        """Release a lease, returning True if a row was actually deleted.
+
+        Only calls the on_release callback when a row was deleted, and only
+        when the group is a provider slot group (not worktree). This avoids
+        spurious wake-ups and lock-order issues with the dispatcher.
+        """
         if isinstance(lease, Lease):
             # Fencing: an older attempt whose slot was reclaimed must not
             # delete the new holder's lease.
-            self.store.execute(
+            # Extract group from resource_id: "slot:{group}:{slot_num}"
+            # Group may contain colons (e.g., "account:test"), so split and rejoin.
+            group = ""
+            if lease.resource_id.startswith("slot:"):
+                parts = lease.resource_id.split(":")
+                if len(parts) >= 3:
+                    group = ":".join(parts[1:-1])
+            cursor = self.store.execute(
                 "DELETE FROM leases WHERE resource_id=? AND owner_id=? AND fencing_token=?",
                 (lease.resource_id, lease.owner_id, lease.fencing_token),
             )
-            return
+            deleted = cursor.rowcount > 0
+            if deleted and group and self._on_release:
+                # Only call on_release for provider slot groups, not worktree.
+                # Call it outside any store transaction to avoid lock-order deadlock
+                # with the dispatcher's lock.
+                self._on_release(group)
+            return deleted
         if owner_id is None:
-            self.store.execute("DELETE FROM leases WHERE resource_id=?", (lease,))
-            return
-        self.store.execute(
+            cursor = self.store.execute("DELETE FROM leases WHERE resource_id=?", (lease,))
+            return cursor.rowcount > 0
+        cursor = self.store.execute(
             "DELETE FROM leases WHERE resource_id=? AND owner_id=?", (lease, owner_id)
         )
+        return cursor.rowcount > 0
+
+    def release_by_owner(self, owner_id: str) -> list[str]:
+        """Release all leases held by an owner (job), returning groups that had a deletion.
+
+        This wakes the dispatcher queue for any provider slot groups that were freed.
+        """
+        rows = self.store.fetchall(
+            "SELECT resource_id FROM leases WHERE owner_id=?", (owner_id,)
+        )
+        freed_groups = []
+        for row in rows:
+            resource_id = row["resource_id"]
+            group = ""
+            if resource_id.startswith("slot:"):
+                parts = resource_id.split(":")
+                if len(parts) >= 3:
+                    group = ":".join(parts[1:-1])
+            cursor = self.store.execute(
+                "DELETE FROM leases WHERE resource_id=? AND owner_id=?",
+                (resource_id, owner_id),
+            )
+            if cursor.rowcount > 0 and group and group not in freed_groups:
+                freed_groups.append(group)
+        for group in freed_groups:
+            if self._on_release:
+                self._on_release(group)
+        return freed_groups
+
+    def cleanup_expired(self) -> list[str]:
+        """Remove expired leases and return groups that had a deletion.
+
+        This wakes the dispatcher queue for any provider slot groups that were freed.
+        """
+        now = self.clock()
+        rows = self.store.fetchall("SELECT resource_id, expires_at FROM leases")
+        freed_groups = []
+        for row in rows:
+            expires = _iso_epoch(row["expires_at"])
+            if expires is not None and expires <= now:
+                resource_id = row["resource_id"]
+                group = ""
+                if resource_id.startswith("slot:"):
+                    parts = resource_id.split(":")
+                    if len(parts) >= 3:
+                        group = ":".join(parts[1:-1])
+                cursor = self.store.execute(
+                    "DELETE FROM leases WHERE resource_id=? AND expires_at=?",
+                    (resource_id, row["expires_at"]),
+                )
+                if cursor.rowcount > 0 and group and group not in freed_groups:
+                    freed_groups.append(group)
+        for group in freed_groups:
+            if self._on_release:
+                self._on_release(group)
+        return freed_groups
 
     def holders(self, group: str) -> list[str]:
         return [str(row["owner_id"]) for row in self.live_leases(group)]
@@ -245,6 +480,9 @@ class QueueEntry:
     # a hard pin. Empty means no group gate: the run's own router decides.
     groups: tuple[str, ...] = ()
     thread: threading.Thread | None = field(default=None, repr=False)
+    # When this entry was queued (wall-clock epoch seconds), for age-based priority boost.
+    # Uses the job's created_at so age survives requeues and restarts.
+    queued_at: float = 0.0
 
 
 class JobDispatcher:
@@ -273,6 +511,10 @@ class JobDispatcher:
     contention, which is what makes the scan deadlock-free.
     """
 
+    # Age boost: after this many seconds, priority improves by 1 (lower is better).
+    # Default: 300 seconds (5 minutes) per priority level.
+    AGE_BOOST_S = 300.0
+
     def __init__(
         self,
         leases: LeaseManager | None = None,
@@ -293,6 +535,9 @@ class JobDispatcher:
         self._closed = False
         self._rescan_s = max(0.0, float(rescan_s))
         self._rescan_stop = threading.Event()
+        # Wire up lease release callback for immediate wake-up
+        if self._leases is not None:
+            self._leases._on_release = self._on_lease_released
         if self._rescan_s > 0:
             # A queued job waits on capacity that changes outside the
             # dispatcher: another run releases its lease, a recovery raises a
@@ -301,6 +546,15 @@ class JobDispatcher:
             threading.Thread(
                 target=self._rescan_loop,
                 name=f"{self._thread_name_prefix}-rescan",
+                daemon=True,
+            ).start()
+        # Capacity recovery checker: periodically checks if provider limits
+        # should be raised based on sustained success at full capacity.
+        self._capacity_recovery_stop = threading.Event()
+        if self._leases is not None:
+            threading.Thread(
+                target=self._capacity_recovery_loop,
+                name=f"{self._thread_name_prefix}-capacity-recovery",
                 daemon=True,
             ).start()
 
@@ -316,12 +570,18 @@ class JobDispatcher:
         is_local: bool = False,
         group: str = "",
         groups: Sequence[str] = (),
+        created_at: float = 0.0,
     ) -> QueueEntry | None:
         """Queue ``fn`` and start it now if its gates pass, else wait in line.
 
         ``groups`` lists every capacity group the job may run on, preferred
         first (the requested model's group leads when one was set). The job
         starts as soon as ANY of them has a free slot.
+
+        ``created_at`` is the job's original creation time (wall-clock epoch
+        seconds). When provided, it is used for age-based priority so that
+        a job's age survives requeues and restarts. If not provided, the
+        current wall-clock time is used.
 
         Returns the entry, or None when the dispatcher is shut down (the job
         stays queued in the database and the next startup resumes it).
@@ -334,6 +594,9 @@ class JobDispatcher:
             for candidate in (str(group or ""), *(str(g or "") for g in groups)):
                 if candidate and candidate not in ordered_groups:
                     ordered_groups.append(candidate)
+            # Use wall-clock time for age; created_at is epoch seconds.
+            # If not provided, use current time.
+            queued_at = created_at if created_at > 0 else time.time()
             entry = QueueEntry(
                 job_id=str(job_id or ""),
                 fn=fn,
@@ -345,12 +608,13 @@ class JobDispatcher:
                 is_local=bool(is_local),
                 group=str(group or ""),
                 groups=tuple(ordered_groups),
+                queued_at=queued_at,
             )
             # Synchronous bookkeeping: the entry counts as active before
             # submit returns, so a second submission for the same worktree or
             # group sees it and cannot slip past the gate.
             self._queued.append(entry)
-            self._queued.sort(key=lambda e: (e.lane, e.priority, e.seq))
+            self._sort_queued_locked()
             self._rescan_locked()
             return entry
 
@@ -380,7 +644,34 @@ class JobDispatcher:
             for entry in self._queued:
                 if entry.job_id == job_id and groups:
                     entry.groups = tuple(dict.fromkeys(str(group) for group in groups if group))
+            self._sort_queued_locked()
             self._rescan_locked()
+
+    def _effective_priority(self, entry: QueueEntry, now: float) -> float:
+        """Compute effective priority with age boost.
+
+        Lower is better. Age boost reduces priority by 1 every AGE_BOOST_S seconds.
+        ``now`` and ``entry.queued_at`` are wall-clock epoch seconds.
+        """
+        age = now - entry.queued_at
+        if age < 0:
+            age = 0.0
+        boost = age / self.AGE_BOOST_S
+        return entry.priority - boost
+
+    def _sort_queued_locked(self) -> None:
+        """Sort queued entries by (lane, effective_priority, queued_at)."""
+        now = time.time()
+        self._queued.sort(key=lambda e: (e.lane, self._effective_priority(e, now), e.queued_at))
+
+    def _on_lease_released(self, group: str) -> None:
+        """Called when a lease is released; triggers immediate rescan for waiting jobs."""
+        # Only rescan if there are jobs waiting for this group
+        with self._lock:
+            for entry in self._queued:
+                if group in entry.groups:
+                    self._rescan_locked()
+                    break
 
     def shutdown(self, wait: bool = False, cancel_futures: bool = True) -> None:
         with self._lock:
@@ -390,6 +681,7 @@ class JobDispatcher:
                 # startup's resume_interrupted() picks them up.
                 self._queued.clear()
         self._rescan_stop.set()
+        self._capacity_recovery_stop.set()
         if not wait:
             return
         while True:
@@ -418,6 +710,7 @@ class JobDispatcher:
         """
         if self._closed:
             return
+        self._sort_queued_locked()
         for entry in list(self._queued):
             if self._gates_open_locked(entry):
                 self._queued.remove(entry)
@@ -443,6 +736,26 @@ class JobDispatcher:
                 return
             with self._lock:
                 self._rescan_locked()
+
+    def _capacity_recovery_loop(self) -> None:
+        """Periodic capacity recovery check for provider limits.
+
+        Checks if any provider limit should be raised based on sustained
+        success at full capacity. Runs every CAPACITY_RECOVERY_CHECK_S seconds.
+        """
+        while not self._capacity_recovery_stop.wait(CAPACITY_RECOVERY_CHECK_S):
+            if self._closed:
+                return
+            if self._leases is not None:
+                try:
+                    raised = self._leases.check_all_capacity_recovery()
+                    if raised:
+                        log.info("Capacity raised for groups: %s", raised)
+                        # Wake up the dispatcher for any groups that were raised
+                        for group in raised:
+                            self._on_lease_released(group)
+                except Exception:
+                    log.exception("Capacity recovery check failed")
 
     def wait_reason(self, job_id: str) -> str | None:
         """Why this queued job has not started yet, or None if not queued.

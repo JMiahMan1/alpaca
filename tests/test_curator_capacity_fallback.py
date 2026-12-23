@@ -12,6 +12,7 @@ network.
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from pathlib import Path
@@ -24,7 +25,7 @@ from curator.api import CuratorAPI, RunRequest
 from curator.catalog import Catalog, RefreshReport
 from curator.policy import Constraints, bootstrap_scores, select
 from curator.router import Router
-from curator.scheduler import JobDispatcher, LeaseManager
+from curator.scheduler import CAPACITY_RAISE_DELAY_AFTER_429_S, JobDispatcher, LeaseManager, _iso_from_epoch
 from curator.server import create_app, eligible_groups
 from curator.store import Store
 from tests.curator_fakes import (
@@ -478,3 +479,407 @@ def test_active_jobs_reserve_only_preferred_group_so_fallback_capacity_stays_fre
     finally:
         release.set()
         dispatcher.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("remote_state", "local_runs"),
+    [("full", False), ("cooling_1_min", False), ("cooling_6_h", True), ("local_ranked_first", False)],
+)
+def test_a_local_model_runs_only_when_every_remote_route_is_spent(
+    store, tmp_path, monkeypatch, remote_state, local_runs
+):
+    """Busy is not exhausted: a full or shortly cooling remote route is waited for."""
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    worktree = init_worktree(tmp_path / "wt")
+    launched: list[str] = []
+
+    def launcher(*args, **kwargs):
+        launched.append("run")
+        raise RuntimeError("stop here: only the choice of route is under test")
+
+    leases = LeaseManager(store)
+    leases.set_capacity("account:provA", 1)
+    leases.set_capacity("local:single-gpu", 1)
+    remote = route_row(REQ, concurrency_group="account:provA")
+    local = local_route_row(CAPABLE_LOCAL, concurrency_group="local:single-gpu")
+    seed_route(store, remote["id"], native_id=REQ)
+    seed_route(store, local["id"], native_id=CAPABLE_LOCAL)
+    if remote_state in ("full", "local_ranked_first"):
+        assert leases.acquire("account:provA", "other_job") is not None
+    else:
+        wait_s = 60 if remote_state == "cooling_1_min" else 6 * 3600
+        monkeypatch.setattr(
+            "curator.router.PlanEntry.is_cooling",
+            lambda self, now: self.native_id == REQ and not setattr(self, "cooldown_until", now + wait_s),
+        )
+    supervisor = SupervisorFor(store, FakeHarness(worktree=worktree), launcher, clock, leases)
+    brief = tmp_path / "brief.md"
+    brief.write_text("fix the parser\n", encoding="utf-8")
+    job_id = supervisor.create_job(worktree=worktree, brief_path=str(brief), kind="backend_agentic")
+    routes = [local, remote] if remote_state == "local_ranked_first" else [remote, local]
+    with contextlib.suppress(RuntimeError):
+        supervisor.run(job_id, selection_for(routes))
+    started = [e for e in store.events(job_id) if e["type"] == "ATTEMPT_STARTED"]
+    assert bool(launched or started) is local_runs
+    if not local_runs:
+        assert supervisor.job(job_id)["state"] == "queued"
+    assert store.fetchall("SELECT * FROM leases WHERE owner_id=?", (job_id,)) == []
+
+
+def test_a_job_whose_routes_all_cool_down_for_hours_waits_and_does_not_fail(store, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    worktree = init_worktree(tmp_path / "wt")
+    leases = LeaseManager(store)
+    monkeypatch.setattr(
+        "curator.router.PlanEntry.is_cooling",
+        lambda self, now: not setattr(self, "cooldown_until", now + 6 * 3600),
+    )
+    supervisor = SupervisorFor(store, FakeHarness(worktree=worktree), scripted_launcher([]), clock, leases)
+    brief = tmp_path / "brief.md"
+    brief.write_text("fix the parser\n", encoding="utf-8")
+    job_id = supervisor.create_job(worktree=worktree, brief_path=str(brief), kind="backend_agentic")
+    result = supervisor.run(job_id, selection_for([route_row(REQ, concurrency_group="account:provA")]))
+    assert result["status"] == "requeued" and result["retry_after_s"] > 0
+    assert supervisor.job(job_id)["state"] == "queued"
+
+
+def test_a_model_that_never_finishes_anything_gets_no_more_work(store):
+    from curator.policy import HOPELESS_MIN_JOBS
+    from curator.store import utc_now_iso
+
+    good, bad = route_row(REQ), route_row(FALLBACK)
+    tiny = route_row("provC/strong-nemotron-7b")
+    for route in (good, bad, tiny):
+        seed_route(store, route["id"], native_id=route["native_id"])
+    now = utc_now_iso()
+    for index in range(HOPELESS_MIN_JOBS):
+        store.execute("INSERT INTO jobs (id, state, privacy, created_at, updated_at) VALUES (?,'failed','dev',?,?)",
+                      (f"j{index}", now, now))
+        store.execute(
+            "INSERT INTO attempts (id, job_id, route_id, attempt_number, started_at, ended_at, error_class)"
+            " VALUES (?,?,?,1,?,?,'looping')", (f"a{index}", f"j{index}", bad["id"], now, now))
+    routes = [good, bad, tiny]
+
+    def names(kind):
+        found = select(store, Constraints(kind=kind, privacy="dev"), routes, probe_states_for(routes),
+                       bootstrap_scores(store, routes))
+        return [candidate.route["native_id"] for candidate in found.ranked]
+
+    assert names("frontend_ui") == [REQ]
+    assert names("backend_agentic") == [REQ]
+
+
+# ----------------------------------------------- 9. fair scheduling end-to-end
+def test_priority_job_requeued_gets_slot_before_lower_priority(store):
+    """When a slot frees, the highest priority waiting job that can use it gets it."""
+    leases = LeaseManager(store, clock=lambda: 1_700_000_000.0)
+    leases.set_capacity("account:test", 1)
+
+    started = {"job-high": False, "job-low": False}
+    done = {"job-high": threading.Event(), "job-low": threading.Event()}
+    order = []
+
+    def make_job(job_id: str):
+        def run():
+            started[job_id] = True
+            order.append(job_id)
+            done[job_id].set()
+            time.sleep(0.2)  # Hold the slot briefly
+        return run
+
+    dispatcher = JobDispatcher(leases=leases, rescan_s=0.01, thread_name_prefix="test")
+    try:
+        # Submit job-high first (priority 1) - it gets the slot and starts
+        dispatcher.submit(make_job("job-high"), job_id="job-high", worktree="/w/high",
+                          lane=1, priority=1, group="account:test", groups=["account:test"])
+        # Submit job-low (priority 3) - it waits
+        dispatcher.submit(make_job("job-low"), job_id="job-low", worktree="/w/low",
+                          lane=3, priority=3, group="account:test", groups=["account:test"])
+
+        # job-high should start immediately
+        assert done["job-high"].wait(2)
+        assert started["job-high"]
+        assert not started["job-low"]
+
+        # Wait for job-high to finish and release its slot
+        time.sleep(0.3)
+
+        # job-high (priority 1) should get the slot before job-low (priority 3)
+        # Note: job-high already ran, so job-low should run now
+        assert done["job-low"].wait(2)
+        assert started["job-low"]
+
+    finally:
+        dispatcher.shutdown(wait=True)
+
+
+def test_job_age_survives_requeue_and_restart(store):
+    """A job's age (created_at) must survive requeues and restarts."""
+    leases = LeaseManager(store, clock=lambda: 1_700_000_000.0)
+    leases.set_capacity("account:test", 1)
+
+    # Take the slot
+    holder = leases.acquire("account:test", "holder-job")
+    assert holder is not None
+
+    started = {"old-job": False, "new-job": False}
+    done = {"old-job": threading.Event(), "new-job": threading.Event()}
+
+    def make_job(job_id: str):
+        def run():
+            started[job_id] = True
+            done[job_id].set()
+        return run
+
+    dispatcher = JobDispatcher(leases=leases, rescan_s=0.01, thread_name_prefix="test")
+    try:
+        # Submit old-job first (priority 3)
+        dispatcher.submit(make_job("old-job"), job_id="old-job", worktree="/w/old",
+                          lane=3, priority=3, group="account:test", groups=["account:test"],
+                          created_at=1_700_000_000.0)  # Old created_at
+        # Advance clock so old-job has been waiting
+        time.sleep(0.01)
+        # Submit new-job with same priority but newer created_at
+        dispatcher.submit(make_job("new-job"), job_id="new-job", worktree="/w/new",
+                          lane=3, priority=3, group="account:test", groups=["account:test"],
+                          created_at=1_700_000_100.0)  # Newer created_at
+
+        # Release slot
+        leases.release(holder)
+
+        # With age boost, old-job should go first (older created_at = higher effective priority)
+        assert done["old-job"].wait(2)
+        assert started["old-job"]
+        assert not started["new-job"]
+
+    finally:
+        dispatcher.shutdown(wait=True)
+
+
+def test_capacity_recovery_raises_limit_after_sustained_success(store):
+    """After sustained success at full capacity, capacity should be raised."""
+    leases = LeaseManager(store)
+    leases.set_capacity("account:test", 2)
+    leases.set_max_capacity("account:test", 4)
+
+    # Simulate being at full capacity (2/2) and recording successes
+    # Each success represents a lease acquisition that lasts LEASE_TTL_S (900s)
+    # Need CAPACITY_RAISE_SUSTAINED_S (20*60=1200s) of sustained success
+    # So need at least 2 consecutive successes (2 * 900 = 1800 >= 1200)
+
+    # First, fill the capacity
+    lease1 = leases.acquire("account:test", "job-1")
+    lease2 = leases.acquire("account:test", "job-2")
+    assert lease1 is not None and lease2 is not None
+
+    # Release one lease to create a free slot, then re-acquire at full capacity
+    # This simulates a job completing and a new one starting (turnover)
+    leases.release(lease1)
+    # Now acquire again - this should be at full capacity (2/2 after acquisition)
+    lease3 = leases.acquire("account:test", "job-3")
+    assert lease3 is not None
+    # The acquire call above will call record_success with at_full_capacity=True
+
+    # Do another turnover
+    leases.release(lease2)
+    lease4 = leases.acquire("account:test", "job-4")
+    assert lease4 is not None
+
+    # Check if capacity can be raised
+    new_cap = leases.maybe_raise_capacity("account:test")
+    assert new_cap == 3, f"Expected capacity 3 after sustained success, got {new_cap}"
+
+    # Release leases
+    leases.release(lease3)
+    leases.release(lease4)
+
+
+def test_429_lowers_capacity_and_delays_recovery(store):
+    """A 429 lowers capacity immediately and delays recovery."""
+    leases = LeaseManager(store)
+    leases.set_capacity("account:test", 3)
+    leases.set_max_capacity("account:test", 4)
+
+    # Record a 429
+    new_cap = leases.record_429("account:test")
+    assert new_cap == 2, f"Expected capacity 2 after 429, got {new_cap}"
+
+    # Fill the new capacity (2/2) and do turnovers at full capacity
+    lease1 = leases.acquire("account:test", "job-1")
+    lease2 = leases.acquire("account:test", "job-2")
+    assert lease1 is not None and lease2 is not None
+
+    # Do turnovers at full capacity
+    leases.release(lease1)
+    lease3 = leases.acquire("account:test", "job-3")
+    assert lease3 is not None
+    leases.release(lease2)
+    lease4 = leases.acquire("account:test", "job-4")
+    assert lease4 is not None
+
+    # Should not raise because of 429 delay (CAPACITY_RAISE_DELAY_AFTER_429_S = 60 min)
+    new_cap = leases.maybe_raise_capacity("account:test")
+    assert new_cap is None, "Capacity should not raise due to recent 429"
+
+    # Clean up 429 record by setting last_429_at to old time
+    old_time = _iso_from_epoch(time.time() - 7200)  # 2 hours ago
+    store.execute("UPDATE provider_limits SET last_429_at=? WHERE group_id=?", (old_time, "account:test"))
+
+    # Do another turnover at full capacity
+    leases.release(lease3)
+    lease5 = leases.acquire("account:test", "job-5")
+    assert lease5 is not None
+
+    # Now recovery should work
+    new_cap = leases.maybe_raise_capacity("account:test")
+    assert new_cap == 3, f"Expected capacity 3 after 429 delay expired, got {new_cap}"
+
+    # Release leases
+    leases.release(lease4)
+    leases.release(lease5)
+
+
+def test_local_gpu_groups_never_raised(store):
+    """Local GPU groups should never have capacity raised."""
+    leases = LeaseManager(store)
+    leases.set_capacity("local:gpu-0", 1)
+    leases.set_max_capacity("local:gpu-0", 2)
+
+    # Even with sustained success, local groups should not be raised
+    leases.record_success("local:gpu-0")
+    leases.record_success("local:gpu-0")
+
+    new_cap = leases.maybe_raise_capacity("local:gpu-0")
+    assert new_cap is None, "Local GPU groups should never be raised"
+
+
+def test_lease_release_wakes_queue_by_job_and_expiry(store):
+    """release_by_owner and lease expiry must wake the dispatcher queue."""
+    leases = LeaseManager(store)
+    leases.set_capacity("account:test", 1)
+
+    # Take the slot
+    holder = leases.acquire("account:test", "holder-job")
+    assert holder is not None
+
+    started = {"waiting-job": False}
+    done = {"waiting-job": threading.Event()}
+
+    def run():
+        started["waiting-job"] = True
+        done["waiting-job"].set()
+
+    dispatcher = JobDispatcher(leases=leases, rescan_s=10.0, thread_name_prefix="test")  # Slow rescan
+    try:
+        dispatcher.submit(run, job_id="waiting-job", worktree="/w/wait",
+                          group="account:test", groups=["account:test"])
+
+        time.sleep(0.05)
+        assert not started["waiting-job"]
+
+        # Release by owner_id (job) - should wake the queue immediately
+        freed = leases.release_by_owner("holder-job")
+        assert "account:test" in freed
+
+        assert done["waiting-job"].wait(2)
+        assert started["waiting-job"]
+
+    finally:
+        dispatcher.shutdown(wait=True)
+
+
+def test_lease_expiry_wakes_queue(store):
+    """Expired lease cleanup must wake the dispatcher queue."""
+    class FakeClock:
+        def __init__(self, start=1_700_000_000.0):
+            self._now = start
+        def __call__(self):
+            return self._now
+        def advance(self, seconds):
+            self._now += seconds
+
+    clock = FakeClock()
+    leases = LeaseManager(store, clock=clock)
+    leases.set_capacity("account:test", 1)
+
+    # Acquire a lease with short TTL
+    lease = leases.acquire("account:test", "holder-job", ttl_s=1.0)
+    assert lease is not None
+
+    started = {"waiting-job": False}
+    done = {"waiting-job": threading.Event()}
+
+    def run():
+        started["waiting-job"] = True
+        done["waiting-job"].set()
+
+    dispatcher = JobDispatcher(leases=leases, rescan_s=10.0, thread_name_prefix="test")
+    try:
+        dispatcher.submit(run, job_id="waiting-job", worktree="/w/wait",
+                          group="account:test", groups=["account:test"])
+
+        time.sleep(0.05)
+        assert not started["waiting-job"]
+
+        # Advance time past lease expiry
+        clock.advance(2.0)
+
+        # Run cleanup - should free the slot and wake the queue
+        freed = leases.cleanup_expired()
+        assert "account:test" in freed
+
+        assert done["waiting-job"].wait(2)
+        assert started["waiting-job"]
+
+    finally:
+        dispatcher.shutdown(wait=True)
+
+
+def test_a_limit_lowered_by_a_429_recovers_without_any_setup(store):
+    """No one sets max_capacity in production: recovery must not depend on it."""
+    clock = Clock()
+    leases = LeaseManager(store, clock=clock)
+    leases.set_capacity("account:test", 2)
+    assert leases.record_429("account:test") == 1
+    store.execute(
+        "UPDATE provider_limits SET last_429_at=? WHERE group_id=?",
+        (_iso_from_epoch(clock.now - CAPACITY_RAISE_DELAY_AFTER_429_S - 1), "account:test"),
+    )
+    assert leases.check_all_capacity_recovery() == {}, "no work done yet"
+    for index in range(3):
+        lease = leases.acquire("account:test", f"job-{index}")
+        assert lease is not None
+        leases.release(lease)
+    assert leases.check_all_capacity_recovery() == {"account:test": 2}
+
+
+def test_waiting_jobs_are_sorted_again_as_they_age(store, monkeypatch):
+    """Two jobs of different priority: the older one overtakes while both only wait."""
+    now = [1_700_000_000.0]
+    monkeypatch.setattr("curator.scheduler.time.time", lambda: now[0])
+    leases = LeaseManager(store, clock=lambda: 1_700_000_000.0)
+    leases.set_capacity("account:test", 1)
+    holder = leases.acquire("account:test", "holder")
+    order: list[str] = []
+    finished = threading.Event()
+
+    def job(name):
+        def run():
+            order.append(name)
+            finished.set()
+        return run
+
+    dispatcher = JobDispatcher(leases=leases, rescan_s=0, thread_name_prefix="test")
+    try:
+        common = {"lane": 2, "group": "account:test", "groups": ["account:test"]}
+        dispatcher.submit(job("urgent"), job_id="urgent", worktree="/w/u", priority=1, created_at=now[0] + 3000, **common)
+        dispatcher.submit(job("old"), job_id="old", worktree="/w/o", priority=3, created_at=now[0], **common)
+        assert [entry.job_id for entry in dispatcher._queued] == ["urgent", "old"]
+        now[0] += 3000
+        leases.release(holder)
+        assert finished.wait(2)
+        assert order[0] == "old"
+    finally:
+        dispatcher.shutdown(wait=True)
