@@ -1660,30 +1660,6 @@
 
                  <!-- VIEW: CURATOR CODE REVIEW -->
                  <div id="view-curator-review" class="tab-view d-none">
-                     <style>
-                         @media (max-width: 1280px) {
-                             #view-curator-review .curator-review-verdict-actions .btn { flex:1 1 calc(50% - 0.25rem); min-width:0; }
-                         }
-                         @media (max-width: 640px) {
-                             #view-curator-review { padding: 0.25rem 0 2rem 0; }
-                             #view-curator-review .curator-review-header { padding:0.75rem 0.9rem; border-radius:12px; flex-direction:column; align-items:flex-start; }
-                             #view-curator-review .curator-review-title { font-size:1.1rem; }
-                             #view-curator-review .curator-review-brief { padding:0.75rem; }
-                             #view-curator-review .curator-subtab { padding:0.4rem 0.7rem; font-size:0.78rem; }
-                             #view-curator-review .curator-diff-line-gutter { min-width:100px; padding:0 0.5rem; }
-                             #view-curator-review .curator-diff-line-content { padding:0 0.5rem 0 0; font-size:0.75rem; }
-                             #view-curator-review .curator-comment-input { min-height:70px; font-size:0.78rem; }
-                             #view-curator-review .curator-review-verdict-bar { margin:-1rem 0 -2rem 0; padding:0.75rem 0.9rem; }
-                             #view-curator-review .curator-review-verdict-actions { gap:0.4rem; }
-                             #view-curator-review .curator-review-verdict-actions .btn { flex:1 1 calc(50% - 0.2rem); min-width:0; min-height:44px; font-size:0.8rem; }
-                             #view-curator-review .curator-commit-item { padding:0.75rem; }
-                             #view-curator-review .curator-conversation-thread { padding:0.75rem; }
-                             #view-curator-review .curator-review-queue-item { padding:0.65rem 0.85rem; }
-                         }
-                         @media (max-width: 480px) {
-                             #view-curator-review .curator-review-verdict-actions .btn { flex:1 1 100%; }
-                         }
-                     </style>
                      <div class="curator-review-header">
                          <div>
                              <div class="curator-review-title">🔍 Code Review</div>
@@ -1706,8 +1682,8 @@
                  </div>
 
                  <!-- Curator Editor Modal -->
-                 <div id="curator-editor-modal" class="tab-view d-none" style="position:fixed; inset:0; z-index:3000; background:rgba(2,6,23,0.9); display:flex; align-items:center; justify-content:center; padding:1rem; overflow:auto;">
-                     <div style="background:rgba(15,23,42,0.98); border:1px solid rgba(148,163,184,0.2); border-radius:14px; max-width:1100px; width:100%; max-height:95vh; display:flex; flex-direction:column; box-shadow:0 20px 60px rgba(0,0,0,0.5);">
+                 <div id="curator-editor-modal" class="tab-view d-none">
+                     <div style="background:rgba(15,23,42,0.98); border:1px solid rgba(148,163,184,0.2); border-radius:14px; max-width:1100px; width:100%; max-height:95vh; display:flex; flex-direction:column; box-shadow:0 20px 60px rgba(0,0,0,0.5);" id="curator-editor-root">
                          <div class="curator-editor-header" style="display:flex; align-items:center; justify-content:space-between; padding:1rem 1.5rem; border-bottom:1px solid rgba(148,163,184,0.15); flex-shrink:0;">
                              <h3 style="margin:0; color:#f8fafc; font-size:1.1rem;">Edit Files</h3>
                              <div style="display:flex; gap:0.5rem;">

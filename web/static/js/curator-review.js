@@ -779,8 +779,8 @@ function renderVerdictBar() {
         changeBtn.style.minWidth = '140px';
         changeBtn.style.minHeight = '44px';
         
-        // Send back to AI button
-        const sendBackBtn = createElement('button', 'btn btn-secondary', 'Send back to AI', {
+        // Send back with suggestions button
+        const sendBackBtn = createElement('button', 'btn btn-secondary', 'Send back with suggestions', {
             dataset: { verdict: 'send_back' },
             attributes: { type: 'button' }
         });
@@ -1940,6 +1940,16 @@ function showReviewPage(jobId) {
     if (reviewView) reviewView.classList.remove('d-none');
     // Update URL for deep linking
     history.pushState({ jobId }, '', `/curator/review/${jobId}`);
+    // Mark Curator tab as active in the main tab bar
+    if (typeof window !== 'undefined') {
+        const tabBtnCurator = document.getElementById('tab-btn-curator');
+        if (tabBtnCurator) tabBtnCurator.classList.add('active');
+        // Scroll to top
+        window.scrollTo(0, 0);
+        // Focus on the review title
+        const reviewTitle = document.querySelector('.curator-review-title');
+        if (reviewTitle) reviewTitle.focus();
+    }
     initReviewPage(jobId);
 }
 

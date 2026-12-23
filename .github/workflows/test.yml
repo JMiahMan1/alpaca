@@ -21,6 +21,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
           pip install mypy
+      - name: Install Playwright and Chromium
+        run: playwright install --with-deps chromium
       - name: Run lint
         run: ruff check .
       - name: Check for em/en dashes
@@ -31,7 +33,8 @@ jobs:
       # test_smoke_playwright) needs a running stack and lives in live.yml.
       - name: Run tests
         # One stuck test fails with its name and stack instead of blocking the job for hours.
-        run: pytest -m "not live" --timeout=180
+        # Browser tests will fail (not skip) if PLAYWRIGHT_HEADLESS is not set
+        run: PLAYWRIGHT_HEADLESS=1 pytest -m "not live" --timeout=180
       - name: Type check (strict files)
         run: mypy web/app.py llm_benchmark_suite.py
       - name: Type check (lenient files)

@@ -2476,7 +2476,16 @@ def create_app(
         total_additions = total_deletions = 0
         for f in diff.files:
             file_additions = file_deletions = 0
+            file_hunks: list[dict[str, Any]] = []
             for h in f.hunks:
+                file_hunks.append({
+                    "header": f"@@ -{h.old_start},{h.old_count} +{h.new_start},{h.new_count} @@",
+                    "old_start": h.old_start,
+                    "old_count": h.old_count,
+                    "new_start": h.new_start,
+                    "new_count": h.new_count,
+                    "lines": h.lines,
+                })
                 for line in h.lines:
                     if line.startswith("+"):
                         file_additions += 1
@@ -2491,6 +2500,7 @@ def create_app(
                 "deletions": file_deletions,
                 "generated": False,
                 "too_large": total_lines > 5000,
+                "hunks": file_hunks,
             })
             total_additions += file_additions
             total_deletions += file_deletions
