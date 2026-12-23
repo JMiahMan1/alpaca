@@ -342,7 +342,19 @@ def test_verify_completion_runs_checks(tmp_path, monkeypatch):
             # Write report to the path the supervisor expects: worktree/.curator-reports/{job_id}.json
             report_path = Path(worktree) / ".curator-reports" / f"{job_id}.json"
             report_path.parent.mkdir(parents=True, exist_ok=True)
-            write_worker_report(report_path, commit_sha=sha)
+            # write_worker_report expects a directory and creates report.json inside it,
+            # but the supervisor expects the report directly at the file path.
+            # Write directly to match worker_report_path.
+            report = {
+                "commit_sha": sha,
+                "test_counts": {"pytest": 12},
+                "checklist": [{"item": "fix", "status": "done"}],
+                "background_processes": [],
+                "files_changed": ["fix.py"],
+                "remaining_issues": [],
+                "ended_because": "complete",
+            }
+            report_path.write_text(json.dumps(report), encoding="utf-8")
             return 0
         return ScriptedHandle(on_poll)
 
@@ -409,7 +421,19 @@ def test_verify_completion_check_fails_verification(tmp_path, monkeypatch):
             # Write report to the path the supervisor expects: worktree/.curator-reports/{job_id}.json
             report_path = Path(worktree) / ".curator-reports" / f"{job_id}.json"
             report_path.parent.mkdir(parents=True, exist_ok=True)
-            write_worker_report(report_path, commit_sha=sha)
+            # write_worker_report expects a directory and creates report.json inside it,
+            # but the supervisor expects the report directly at the file path.
+            # Write directly to match worker_report_path.
+            report = {
+                "commit_sha": sha,
+                "test_counts": {"pytest": 12},
+                "checklist": [{"item": "fix", "status": "done"}],
+                "background_processes": [],
+                "files_changed": ["fix.py"],
+                "remaining_issues": [],
+                "ended_because": "complete",
+            }
+            report_path.write_text(json.dumps(report), encoding="utf-8")
             return 0
         return ScriptedHandle(on_poll)
 
@@ -478,7 +502,19 @@ def test_verify_completion_check_unavailable(tmp_path, monkeypatch):
             # Write report to the path the supervisor expects: worktree/.curator-reports/{job_id}.json
             report_path = Path(worktree) / ".curator-reports" / f"{job_id}.json"
             report_path.parent.mkdir(parents=True, exist_ok=True)
-            write_worker_report(report_path, commit_sha=sha)
+            # write_worker_report expects a directory and creates report.json inside it,
+            # but the supervisor expects the report directly at the file path.
+            # Write directly to match worker_report_path.
+            report = {
+                "commit_sha": sha,
+                "test_counts": {"pytest": 12},
+                "checklist": [{"item": "fix", "status": "done"}],
+                "background_processes": [],
+                "files_changed": ["fix.py"],
+                "remaining_issues": [],
+                "ended_because": "complete",
+            }
+            report_path.write_text(json.dumps(report), encoding="utf-8")
             return 0
         return ScriptedHandle(on_poll)
 
@@ -547,7 +583,19 @@ def test_check_results_stored_in_job(tmp_path, monkeypatch):
             # Write report to the path the supervisor expects: worktree/.curator-reports/{job_id}.json
             report_path = Path(worktree) / ".curator-reports" / f"{job_id}.json"
             report_path.parent.mkdir(parents=True, exist_ok=True)
-            write_worker_report(report_path, commit_sha=sha)
+            # write_worker_report expects a directory and creates report.json inside it,
+            # but the supervisor expects the report directly at the file path.
+            # Write directly to match worker_report_path.
+            report = {
+                "commit_sha": sha,
+                "test_counts": {"pytest": 12},
+                "checklist": [{"item": "fix", "status": "done"}],
+                "background_processes": [],
+                "files_changed": ["fix.py"],
+                "remaining_issues": [],
+                "ended_because": "complete",
+            }
+            report_path.write_text(json.dumps(report), encoding="utf-8")
             return 0
         return ScriptedHandle(on_poll)
 
@@ -574,11 +622,24 @@ def test_check_results_stored_in_job(tmp_path, monkeypatch):
 
 def test_review_lock_acquire_release():
     from curator.store import Store, acquire_review_lock, release_review_lock, is_review_locked
+    from curator.supervisor import Supervisor, SupervisorConfig
+    from tests.curator_fakes import FakeHarness, Clock, init_worktree
     import tempfile
 
     with tempfile.TemporaryDirectory() as tmpdir:
         store = Store(Path(tmpdir) / "curator.db")
-        job_id = "test_job_123"
+        harness = FakeHarness(worktree="")  # worktree not needed for these tests
+        clock = Clock()
+        supervisor = Supervisor(
+            store, harness, lambda *a, **kw: None,
+            clock=clock, sleep=lambda s: clock.advance(s),
+            config=SupervisorConfig(),
+        )
+        job_id = supervisor.create_job(
+            worktree=init_worktree(Path(tmpdir) / "wt"),
+            brief_path=str(Path(tmpdir) / "brief.md"),
+            kind="backend_agentic",
+        )
 
         # Acquire lock
         assert acquire_review_lock(store, job_id, "owner1") is True
@@ -607,12 +668,25 @@ def test_review_lock_acquire_release():
 
 def test_review_lock_expired():
     from curator.store import Store, acquire_review_lock, release_review_lock, is_review_locked
+    from curator.supervisor import Supervisor, SupervisorConfig
+    from tests.curator_fakes import FakeHarness, Clock, init_worktree
     import tempfile
     import time
 
     with tempfile.TemporaryDirectory() as tmpdir:
         store = Store(Path(tmpdir) / "curator.db")
-        job_id = "test_job_expired"
+        harness = FakeHarness(worktree="")
+        clock = Clock()
+        supervisor = Supervisor(
+            store, harness, lambda *a, **kw: None,
+            clock=clock, sleep=lambda s: clock.advance(s),
+            config=SupervisorConfig(),
+        )
+        job_id = supervisor.create_job(
+            worktree=init_worktree(Path(tmpdir) / "wt"),
+            brief_path=str(Path(tmpdir) / "brief.md"),
+            kind="backend_agentic",
+        )
 
         # Acquire lock with short TTL
         assert acquire_review_lock(store, job_id, "owner1", ttl_s=1) is True
