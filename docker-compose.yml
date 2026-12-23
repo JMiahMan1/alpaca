@@ -90,7 +90,7 @@ services:
         reservations:
           devices:
             - driver: cdi
-              device_ids: ["nvidia.com/gpu=all"]
+              device_ids: ["${GPU_PRIMARY:-nvidia.com/gpu=all}"]
               capabilities: [gpu]
 
   llama-server-prism:
@@ -168,7 +168,7 @@ services:
         reservations:
           devices:
             - driver: cdi
-              device_ids: ["nvidia.com/gpu=all"]
+              device_ids: ["${GPU_SECONDARY:-nvidia.com/gpu=all}"]
               capabilities: [gpu]
 
   llama-server-vision:
@@ -254,7 +254,7 @@ services:
         reservations:
           devices:
             - driver: cdi
-              device_ids: ["nvidia.com/gpu=all"]
+              device_ids: ["${GPU_SECONDARY:-nvidia.com/gpu=all}"]
               capabilities: [gpu]
 
   alpaca-proxy:
@@ -701,7 +701,7 @@ services:
         reservations:
           devices:
             - driver: cdi
-              device_ids: ["nvidia.com/gpu=all"]
+              device_ids: ["${GPU_SECONDARY:-nvidia.com/gpu=all}"]
               capabilities: [gpu]
 
   alpaca-tls:
@@ -769,7 +769,7 @@ services:
         reservations:
           devices:
             - driver: cdi
-              device_ids: ["nvidia.com/gpu=all"]
+              device_ids: ["${GPU_SECONDARY:-nvidia.com/gpu=all}"]
               capabilities: [gpu]
 
   whisper:
