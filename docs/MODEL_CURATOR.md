@@ -272,6 +272,90 @@ The ranker filters hard constraints first, then calculates a versioned utility f
 
 Every returned reason includes score, confidence, contributing source dates, expected cost, probe age, and policy filters. A score cannot explain away an exclusion.
 
+## 5.3 Model Roster
+
+The curator maintains a **Model Roster** so the orchestrator (the model that decides what runs next) knows its own capabilities and the models it can use. The roster is exposed at `GET /api/roster` and provides:
+
+### 5.3.1 Model Cards
+
+One card per usable model, built from real database columns (`routes` and `models` tables) and measured outcomes:
+
+| Field | Source |
+|---|---|
+| `model_id`, `route_id`, `provider_id`, `native_id`, `family` | `routes` table |
+| `context_tokens`, `context_provenance`, `output_tokens` | `routes` table |
+| `tool_support`, `vision`, `free`, `privacy_class`, `enabled` | `routes` table |
+| `price_in_microusd`, `price_out_microusd`, `price_observed_at` | `routes` table |
+| `modalities`, `structured_output`, `speed_tier`, `quota_info` | `routes.card_json` |
+| Measured results per kind | `scores`, `observations`, `attempts`, `reviews` tables |
+
+Each measured value includes its **source** (`scoring`, `observation`, `measured`) and **sample count**. Unknown values stay unknown—never invented.
+
+### 5.3.2 Skill Ratings
+
+Five skills are rated 0–100: `coding`, `review`, `planning`, `long_context`, `vision`.
+
+Ratings use **Bayesian shrinkage** toward the model's family prior:
+- Family priors come from public leaderboards (WebDev Arena, CursorBench, SWE-bench Pro) seeded in `scoring.py`
+- Measured scores (from `scores` table, normalized observations, job success rates) pull the rating toward evidence
+- Few samples → rating stays near family prior; many samples → rating reflects measurements
+- Each rating includes a one-sentence explanation: source, sample count, and how much it was pulled toward the prior
+
+### 5.3.3 Orchestrator Self-Knowledge
+
+The orchestrator's own card includes:
+- Its `model_id`, `route_id`, context size
+- Its own skill ratings and weak points (from calibration)
+- A summary table of all available models with ratings, availability, and cooling status
+- A **text form** (≤ 8k chars) the orchestrator model can read in-context:
+  ```
+  ORCHESTRATOR: qwen3-30b--q4_k_m
+    Context: 131072 tokens
+    Ratings: coding=72, review=68, planning=70, long_context=75, vision=55
+
+  AVAILABLE MODELS:
+    model_opencode_flint-40b-free (opencode) [OPEN]
+      Context: 131072, Tool: True, Vision: False, Free: True
+      Ratings: coding=80, review=75, planning=78, long_context=70, vision=35
+    ...
+  ```
+
+### 5.3.4 Reviewer Selection
+
+The roster enforces the reviewer rule: **a review goes to an available model rated higher for `review` than both the job's author and the orchestrator, from a different family where possible**. If no stronger model is open, the job waits (returns `None`)—it never silently accepts a weaker reviewer.
+
+For risky changes (login, payments, migrations, private data, etc.), **two independent reviewers** are selected. A serious finding from either sends the job back.
+
+### 5.3.5 Worker Selection
+
+The roster chooses the **smallest open model rated enough for the task**:
+- First attempt: lowest adequate rating (≥ 50 for the task's primary skill)
+- After failure: higher-rated model (≥ 60)
+- Free hosted models preferred; local models only when all free online accounts are exhausted
+- Quick local orchestration calls never block or evict GPU work
+
+### 5.3.6 API
+
+```
+GET /api/roster
+```
+
+Returns:
+```json
+{
+  "orchestrator": { ... },
+  "models": { "model_id": { ... ModelCard ... } },
+  "text_form": "ORCHESTRATOR: ...\nAVAILABLE MODELS: ...",
+  "updated_at": "2026-12-23T06:49:49.632736+00:00"
+}
+```
+
+Requires normal token auth (`Authorization: Bearer <CURATOR_TOKEN>`).
+
+### 5.3.7 Performance
+
+The roster builds the complete card list in **under 200 ms** with 1,200 routes and 50,000 attempts. The text form generation takes **under 50 ms** and is guaranteed to fit in 8k context.
+
 ## 6. Routing policy and fallback
 
 ### 6.1 Selection order
