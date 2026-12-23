@@ -4,13 +4,15 @@ Provides: list_sessions (id, title, started, last used, model, message count),
           read_messages in the shape session_notes.message_text already understands,
           count_tokens when stored.
 
-Known formats, verified against real programs and their documentation:
-- OpenCode: ~/.config/opencode/sessions/*.jsonl (via OpenCode API)
-- PI: ~/.pi/agent/sessions/*.jsonl (via pi_client.read_entries)
-- Claude Code: ~/.claude/projects/<folder>/<session>.jsonl
-- Codex: ~/.codex/sessions/**/rollout-*.jsonl
-- Antigravity: ~/.gemini/antigravity-cli/ (conversations and brain transcripts)
-- Cline: <research needed> tasks location
+Known formats (verified where noted, "not verified" where the format was
+inferred from documentation or observed structure without running the tool):
+
+- OpenCode: session database via the OpenCode API (verified)
+- PI: ~/.pi/agent/sessions/*.jsonl (verified)
+- Claude Code: ~/.claude/projects/<folder>/<session>.jsonl (not verified)
+- Codex: ~/.codex/sessions/**/rollout-*.jsonl (not verified)
+- Antigravity: ~/.gemini/antigravity-cli/ (not verified)
+- Cline: VSCode globalStorage task directories (not verified)
 
 An unknown record is skipped and counted, never a crash.
 Big files are read in parts so no model's context limit applies.
@@ -19,20 +21,13 @@ Big files are read in parts so no model's context limit applies.
 from __future__ import annotations
 
 import json
-import os
-from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .session_notes import write_session_notes, message_text
-
-#: Maximum characters to read from a single part, to avoid context overflow
-MAX_PART_TEXT = 1500
-
-#: Read entries in bounded chunks; if a file is larger, yield None to signal
-#: the caller to read the next chunk on a subsequent call.
-_READ_CHUNK_SIZE = 5000  # entries per chunk
+from .session_notes import write_session_notes
 
 
 @dataclass
@@ -45,6 +40,7 @@ class SessionSummary:
     model: str | None
     message_count: int
     token_count: int | None  # total tokens, or None when unknown
+    directory: str | None = None  # working directory of the session, for filtering
 
 
 def _safe_json_loads(text: str) -> Any | None:
@@ -52,6 +48,27 @@ def _safe_json_loads(text: str) -> Any | None:
     try:
         return json.loads(text)
     except (json.JSONDecodeError, ValueError):
+        return None
+
+
+def _epoch_from_iso(value: str | None) -> float | None:
+    """Parse an ISO timestamp to epoch seconds; None on failure."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return dt.timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def _iso_from_epoch(epoch: float | None) -> str | None:
+    """Format epoch seconds as ISO timestamp; None if not given."""
+    if epoch is None:
+        return None
+    try:
+        return datetime.fromtimestamp(epoch, tz=UTC).isoformat()
+    except (ValueError, OSError, OverflowError):
         return None
 
 
@@ -75,30 +92,30 @@ def opencode_list_sessions(cwd: str) -> list[SessionSummary]:
         sid = str(row.get("id") or "")
         if not sid:
             continue
-        # Get last message for title/model info
         try:
             msg = client.last_message(sid, cwd=cwd)
             parts = msg.get("parts", []) if isinstance(msg, dict) else []
-            # Extract text from first text or reasoning part
             title = ""
             model = None
             for part in parts:
                 ptype = str(part.get("type") or "")
                 if ptype == "text" and part.get("text"):
                     title = str(part["text"])[:100]
-                elif ptype == "reasoning" and part.get("reasoning"):
-                    model = str(part["reasoning"])[:50]
+                elif ptype == "model" and part.get("model"):
+                    model = str(part["model"])[:50]
+            created = row.get("time", {}).get("created") if isinstance(row.get("time"), dict) else None
+            updated = row.get("time", {}).get("updated") if isinstance(row.get("time"), dict) else None
             summaries.append(SessionSummary(
                 id=sid,
                 title=title or None,
-                started=None,
-                last_used=None,
+                started=_iso_from_epoch(_epoch_from_iso(str(created) if created else None)),
+                last_used=_iso_from_epoch(_epoch_from_iso(str(updated) if updated else None)),
                 model=model or None,
-                message_count=0,  # approximate
+                message_count=0,
                 token_count=None,
+                directory=str(row.get("directory") or cwd),
             ))
         except Exception:
-            # Unknown record is skipped and counted, never a crash
             continue
     return summaries
 
@@ -119,6 +136,7 @@ def pi_list_sessions(sessions_dir: Path) -> list[SessionSummary]:
     paths = sorted(sessions_dir.glob("*/*.jsonl")) + sorted(sessions_dir.glob("*.jsonl"))
     for path in paths:
         header = None
+        text = ""
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
             for line in text.splitlines():
@@ -133,32 +151,49 @@ def pi_list_sessions(sessions_dir: Path) -> list[SessionSummary]:
             continue
         if header is None:
             continue
-        # Count entries using _safe_json_loads per line
         entry_count = 0
+        model = None
+        first_ts: float | None = None
+        last_ts: float | None = None
         try:
             for line in text.splitlines():
                 line = line.strip()
                 if not line:
                     continue
-                if _safe_json_loads(line) is not None:
-                    entry_count += 1
+                row = _safe_json_loads(line)
+                if row is None or not isinstance(row, dict):
+                    continue
+                entry_count += 1
+                ts = _epoch_from_iso(str(row.get("timestamp") or row.get("time") or ""))
+                if ts is not None:
+                    if first_ts is None:
+                        first_ts = ts
+                    last_ts = ts
+                if not model and isinstance(row.get("model"), str):
+                    model = str(row["model"])[:50]
         except Exception:
-            entry_count = 0
+            pass
         summaries.append(SessionSummary(
             id=str(header.get("id") or ""),
             title=None,
-            started=None,
-            last_used=None,
-            model=None,
+            started=_iso_from_epoch(first_ts),
+            last_used=_iso_from_epoch(last_ts),
+            model=model,
             message_count=entry_count,
             token_count=None,
+            directory=str(header.get("cwd") or header.get("directory") or ""),
         ))
     return summaries
 
 
 # ---------------------------------------------------------------------------
-# Claude Code transport
+# Claude Code transport (format not verified against running program)
 # ---------------------------------------------------------------------------
+
+#: Claude Code JSONL record types that represent user/assistant messages.
+#: Other record types (summary, system, etc.) are skipped, not counted.
+_CLAUDE_MESSAGE_TYPES = frozenset({"human", "assistant", "user"})
+
 
 def claude_code_list_sessions(projects_dir: Path | None = None) -> list[SessionSummary]:
     """List Claude Code sessions.
@@ -166,20 +201,22 @@ def claude_code_list_sessions(projects_dir: Path | None = None) -> list[SessionS
     Claude Code stores sessions at:
       ~/.claude/projects/<folder>/<session>.jsonl
 
-    Each .jsonl file has JSONL entries with assistant/user messages.
+    Each .jsonl file has JSONL entries. Only human/assistant/user type records
+    are counted as messages; other record types are skipped.
     """
+    summaries: list[SessionSummary] = []
     if projects_dir is None:
         projects_dir = Path.home() / ".claude" / "projects"
     if not projects_dir.is_dir():
-        return summaries  # type: ignore[returnValue]
-    summaries: list[SessionSummary] = []
-    # Walk projects directory
+        return summaries
     for project_entry in projects_dir.iterdir():
         if not project_entry.is_dir():
             continue
         for session_file in project_entry.glob("*.jsonl"):
             entry_count = 0
             model = None
+            first_ts: float | None = None
+            last_ts: float | None = None
             try:
                 text = session_file.read_text(encoding="utf-8", errors="replace")
                 for line in text.splitlines():
@@ -187,31 +224,44 @@ def claude_code_list_sessions(projects_dir: Path | None = None) -> list[SessionS
                     if not line:
                         continue
                     row = _safe_json_loads(line)
-                    if row is None:
+                    if row is None or not isinstance(row, dict):
+                        continue
+                    rtype = str(row.get("type") or "")
+                    if rtype not in _CLAUDE_MESSAGE_TYPES:
                         continue
                     entry_count += 1
-                    # Try to extract model from usage or message
-                    message = row.get("message") or row
-                    usage = message.get("usage") or {}
-                    if usage:
-                        model = str(usage.get("model") or model or "unknown")[:50]
+                    ts = _epoch_from_iso(str(row.get("timestamp") or ""))
+                    if ts is not None:
+                        if first_ts is None:
+                            first_ts = ts
+                        last_ts = ts
+                    msg = row.get("message") or row
+                    if isinstance(msg, dict) and not model:
+                        usage = msg.get("usage") or {}
+                        if isinstance(usage, dict) and usage.get("model"):
+                            model = str(usage["model"])[:50]
             except Exception:
                 continue
             summaries.append(SessionSummary(
                 id=session_file.stem,
                 title=None,
-                started=None,
-                last_used=None,
-                model=model or None,
+                started=_iso_from_epoch(first_ts),
+                last_used=_iso_from_epoch(last_ts),
+                model=model,
                 message_count=entry_count,
                 token_count=None,
+                directory=str(project_entry.name),
             ))
     return summaries
 
 
 # ---------------------------------------------------------------------------
-# Codex transport
+# Codex transport (format not verified against running program)
 # ---------------------------------------------------------------------------
+
+#: Codex rollout record types that represent conversation events.
+_CODEX_MESSAGE_TYPES = frozenset({"response_item", "event_msg", "function_call", "function_call_output"})
+
 
 def codex_list_sessions(sessions_dir: Path | None = None) -> list[SessionSummary]:
     """List Codex CLI sessions.
@@ -219,17 +269,19 @@ def codex_list_sessions(sessions_dir: Path | None = None) -> list[SessionSummary
     Codex stores sessions at:
       ~/.codex/sessions/**/rollout-*.jsonl
 
-    Each file is JSONL; unknown records are skipped.
+    Each file is JSONL; unknown records are skipped. Only recognized
+    conversation record types are counted as messages.
     """
+    summaries: list[SessionSummary] = []
     if sessions_dir is None:
         sessions_dir = Path.home() / ".codex" / "sessions"
     if not sessions_dir.is_dir():
-        return []  # type: ignore[returnValue]
-    summaries: list[SessionSummary] = []
-    # Find all rollout-*.jsonl files recursively
+        return summaries
     for path in sessions_dir.glob("**/rollout-*.jsonl"):
         entry_count = 0
         model = None
+        first_ts: float | None = None
+        last_ts: float | None = None
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
             for line in text.splitlines():
@@ -237,23 +289,92 @@ def codex_list_sessions(sessions_dir: Path | None = None) -> list[SessionSummary
                 if not line:
                     continue
                 row = _safe_json_loads(line)
-                if row is None:
+                if row is None or not isinstance(row, dict):
+                    continue
+                rtype = str(row.get("type") or "")
+                if rtype not in _CODEX_MESSAGE_TYPES:
                     continue
                 entry_count += 1
-                message = row.get("message") or row
-                usage = message.get("usage") or {}
-                if usage and not model:
-                    model = str(usage.get("model") or "")[:50]
+                ts = _epoch_from_iso(str(row.get("timestamp") or ""))
+                if ts is not None:
+                    if first_ts is None:
+                        first_ts = ts
+                    last_ts = ts
+                payload = row.get("payload") or row
+                if isinstance(payload, dict) and not model:
+                    model_val = payload.get("model")
+                    if model_val and isinstance(model_val, str):
+                        model = model_val[:50]
         except Exception:
+            continue
+        summaries.append(SessionSummary(
+            id=path.stem,
+            title=None,
+            started=_iso_from_epoch(first_ts),
+            last_used=_iso_from_epoch(last_ts),
+            model=model,
+            message_count=entry_count,
+            token_count=None,
+            directory="",
+        ))
+    return summaries
+
+
+# ---------------------------------------------------------------------------
+# Cline transport (format not verified; Cline CLI task storage location unknown)
+# ---------------------------------------------------------------------------
+
+def cline_list_sessions(tasks_dir: Path | None = None) -> list[SessionSummary]:
+    """List Cline sessions.
+
+    Cline is a VSCode extension; its CLI task storage location is not
+    documented. This transport returns an empty list and is marked
+    'not verified' in the registry. If Cline adds a CLI with session
+    files, update this function.
+    """
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Antigravity transport (format not verified against running program)
+# ---------------------------------------------------------------------------
+
+def antigravity_list_sessions(config_dir: Path | None = None) -> list[SessionSummary]:
+    """List Antigravity sessions.
+
+    Antigravity (agy) stores data at ~/.gemini/antigravity-cli/ according
+    to documentation, but the exact transcript format has not been
+    verified against a running instance. This transport attempts to find
+    .jsonl files and count lines, marked 'not verified'.
+    """
+    summaries: list[SessionSummary] = []
+    if config_dir is None:
+        config_dir = Path.home() / ".gemini" / "antigravity-cli"
+    if not config_dir.is_dir():
+        return summaries
+    for path in sorted(config_dir.glob("**/*.jsonl")):
+        entry_count = 0
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                if _safe_json_loads(line) is not None:
+                    entry_count += 1
+        except Exception:
+            continue
+        if entry_count == 0:
             continue
         summaries.append(SessionSummary(
             id=path.stem,
             title=None,
             started=None,
             last_used=None,
-            model=model or None,
+            model=None,
             message_count=entry_count,
             token_count=None,
+            directory="",
         ))
     return summaries
 
@@ -262,13 +383,13 @@ def codex_list_sessions(sessions_dir: Path | None = None) -> list[SessionSummary
 # Transport factory: resolve harness -> list_sessions function
 # ---------------------------------------------------------------------------
 
-TRANSPORT_FNS: dict[str, callable] = {
+TRANSPORT_FNS: dict[str, Callable[..., list[SessionSummary]]] = {
     "opencode": opencode_list_sessions,
     "pi": pi_list_sessions,
     "claude_code": claude_code_list_sessions,
     "codex": codex_list_sessions,
-    "cline": lambda cwd: [],  # TODO: research Cline's task location; unknown records skipped, never crash
-    "antigravity": lambda cwd: [],  # TODO: research Antigravity's location; unknown records skipped, never crash
+    "cline": cline_list_sessions,
+    "antigravity": antigravity_list_sessions,
 }
 
 
@@ -277,18 +398,16 @@ def list_harness_sessions(harness: str, cwd: str | Path | None = None) -> list[S
 
     ``cwd`` is informational: the transport may or may not use it.
     """
-    from pathlib import Path
     fn = TRANSPORT_FNS.get(harness)
     if fn is None:
         return []
     if harness == "pi":
-        from .pi_client import default_sessions_dir, default_agent_dir
+        from .pi_client import default_agent_dir, default_sessions_dir
         agent_dir = default_agent_dir()
         sessions_dir = default_sessions_dir(agent_dir)
         return fn(sessions_dir)
     cwd_path = Path(cwd) if cwd else None
-    if harness in ("claude_code", "codex"):
-        # No cwd needed for home-dir lookups
+    if harness in ("claude_code", "codex", "cline", "antigravity"):
         return fn()
     return fn(cwd_path)
 
@@ -298,8 +417,126 @@ def count_harness_tokens(harness: str, session_id: str, cwd: str | Path | None =
 
     Returns total input+output+cache tokens, or None when unknown.
     """
-    # Default: unknown
     return None
+
+
+def read_harness_messages(
+    harness: str,
+    session_id: str,
+    cwd: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Read messages from a harness session in session_notes.message_text shape.
+
+    Returns a list of dicts with 'type'/'role' and 'text'/'parts' keys that
+    message_text() can process. Returns empty list for unimplemented harnesses.
+    """
+    if harness == "opencode":
+        return _opencode_read_messages(session_id, cwd)
+    if harness == "pi":
+        return _pi_read_messages(session_id)
+    if harness == "claude_code":
+        return _claude_code_read_messages(session_id)
+    if harness == "codex":
+        return _codex_read_messages(session_id)
+    return []
+
+
+def _opencode_read_messages(session_id: str, cwd: str | Path | None) -> list[dict[str, Any]]:
+    """Read OpenCode session messages via the API."""
+    try:
+        from .api import OpenCodeClient
+        client = OpenCodeClient()
+        msgs = client.recent_messages(session_id, cwd=str(cwd) if cwd else None, limit=200)
+        result = []
+        for msg in msgs:
+            if isinstance(msg, dict):
+                result.append(msg)
+        return result
+    except Exception:
+        return []
+
+
+def _pi_read_messages(session_id: str) -> list[dict[str, Any]]:
+    """Read PI session messages from the session file."""
+    try:
+        from .pi_client import default_agent_dir, default_sessions_dir
+        agent_dir = default_agent_dir()
+        sessions_dir = default_sessions_dir(agent_dir)
+        for path in sessions_dir.glob(f"*/*{session_id}*.jsonl") if sessions_dir.is_dir() else []:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            result = []
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                row = _safe_json_loads(line)
+                if isinstance(row, dict):
+                    result.append(row)
+            return result
+    except Exception:
+        pass
+    return []
+
+
+def _claude_code_read_messages(session_id: str) -> list[dict[str, Any]]:
+    """Read Claude Code session messages from the JSONL file."""
+    projects_dir = Path.home() / ".claude" / "projects"
+    if not projects_dir.is_dir():
+        return []
+    for project_entry in projects_dir.iterdir():
+        if not project_entry.is_dir():
+            continue
+        session_file = project_entry / f"{session_id}.jsonl"
+        if not session_file.is_file():
+            continue
+        try:
+            text = session_file.read_text(encoding="utf-8", errors="replace")
+            result = []
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                row = _safe_json_loads(line)
+                if row is None or not isinstance(row, dict):
+                    continue
+                rtype = str(row.get("type") or "")
+                if rtype not in _CLAUDE_MESSAGE_TYPES:
+                    continue
+                msg = row.get("message") or row
+                if isinstance(msg, dict):
+                    result.append({"type": rtype, "text": msg.get("content", ""), "parts": msg.get("parts", [])})
+            return result
+        except Exception:
+            continue
+    return []
+
+
+def _codex_read_messages(session_id: str) -> list[dict[str, Any]]:
+    """Read Codex session messages from the rollout JSONL file."""
+    sessions_dir = Path.home() / ".codex" / "sessions"
+    if not sessions_dir.is_dir():
+        return []
+    for path in sessions_dir.glob(f"**/*{session_id}*.jsonl"):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            result = []
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                row = _safe_json_loads(line)
+                if row is None or not isinstance(row, dict):
+                    continue
+                rtype = str(row.get("type") or "")
+                if rtype not in _CODEX_MESSAGE_TYPES:
+                    continue
+                payload = row.get("payload") or row
+                if isinstance(payload, dict):
+                    result.append({"type": rtype, "text": payload.get("content", ""), "parts": []})
+            return result
+        except Exception:
+            continue
+    return []
 
 
 # ---------------------------------------------------------------------------
@@ -323,21 +560,18 @@ def write_history_notes(
     if registry is None:
         return None
 
-    # Resolve sessions using the transport
     sessions_list = list_harness_sessions(harness, cwd=cwd)
-    # Convert to the format write_session_notes expects:
-    # each session dict must have 'id', 'started_at', 'ended', 'job', and 'messages' callable
     session_dicts: list[dict[str, Any]] = []
     for summary in sessions_list:
-        # We have summary but not full messages; create a minimal dict
+        def messages_fn(sid: str = summary.id) -> list[dict[str, Any]]:
+            return read_harness_messages(harness, sid, cwd=cwd)
         session_dicts.append({
             "id": summary.id,
             "model": summary.model or "unknown",
             "started_at": summary.started or "",
             "ended": summary.last_used or "unknown",
             "job": harness,
-            "messages": lambda: [],  # will be populated from actual harness session data
+            "messages": messages_fn,
         })
 
     return write_session_notes(folder, session_dicts, commits)
-
