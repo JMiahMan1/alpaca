@@ -56,7 +56,9 @@ from .reviewer import (
     DEFAULT_REVIEWER_TIMEOUT_S,
     MAX_AI_FIXUP_ROUNDS,
     MAX_REVIEWER_ATTEMPTS,
+    RESTATE_TIMEOUT_S,
     approval_counts,
+    build_restate_prompt,
     build_review_prompt,
     collect_review_context,
     parse_review_verdict,
@@ -2560,6 +2562,21 @@ class CuratorAPI:
             result = probe(reviewer_model, prompt, timeout, worktree)
         return getattr(result, "stdout", str(result)) if hasattr(result, "stdout") else str(result)
 
+    def _review_as_json(self, reviewer_route: dict[str, Any], review: str, cwd: str) -> dict[str, Any]:
+        """Ask a reviewer that answered in prose to restate its own review as JSON."""
+        if self.review_executor is not None:
+            return parse_review_verdict("")
+        from .probes import harness_executor
+
+        try:
+            with self._local_probe_guard(reviewer_route):
+                result = harness_executor(self.harness, cwd)(
+                    self._reviewer_route_model(reviewer_route), build_restate_prompt(review), RESTATE_TIMEOUT_S, cwd
+                )
+        except (OSError, subprocess.TimeoutExpired, LocalProbeBusy, RuntimeError):
+            return parse_review_verdict("")
+        return parse_review_verdict(str(getattr(result, "stdout", result)))
+
     def _find_repo_dir_containing(self, commit_sha: str) -> str | None:
         """Resolve a repo dir from CURATOR_WORKTREE_ROOTS that contains commit_sha."""
         roots_raw = os.environ.get("CURATOR_WORKTREE_ROOTS", "")
@@ -2986,8 +3003,14 @@ class CuratorAPI:
                     tried.append({"model": reviewer_model, "error": type(exc).__name__})
                     continue
                 verdict = parse_review_verdict(raw)
+                if verdict["verdict"] == "unparseable" and raw.strip():
+                    # The review is often there, only written as prose. Asking the
+                    # same model for the short form costs one small question.
+                    verdict = self._review_as_json(candidate, raw, effective_worktree)
                 if verdict["verdict"] == "unparseable":
-                    self._emit_ai_review_fallback(job_id, reviewer_model, "unparseable")
+                    self._emit_ai_review_fallback(
+                        job_id, reviewer_model, "unparseable", raw.strip()[-600:] or "empty answer"
+                    )
                     tried.append({"model": reviewer_model, "error": "unparseable"})
                     continue
                 # A valid verdict: proceed as before and stop trying candidates.
