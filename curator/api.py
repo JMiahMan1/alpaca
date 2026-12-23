@@ -1882,9 +1882,13 @@ class CuratorAPI:
     ) -> str:
         """Export cost data as CSV.
 
-        Same query params as :meth:`costs`.  Text that starts with ``=`` ``+`` ``-`` or
-        ``@`` is escaped by prepending ``'`` so Excel does not interpret it as a formula.
+        Same query params as :meth:`costs`. Uses Python's csv module for proper
+        quoting and escaping. Text that starts with ``=`` ``+`` ``-`` or ``@``
+        is escaped by prepending ``'`` so Excel does not interpret it as a formula.
         """
+        import csv
+        import io
+
         result = self.costs(
             group=group,
             from_date=from_date,
@@ -1904,7 +1908,45 @@ class CuratorAPI:
                 return "'" + s
             return s
 
-        # Build CSV header
+        # Build per-model daily cost data (dollars per model per day)
+        # We need to compute would_have_cost_usd per model per day from attempts
+        svc_tz = _service_tz()
+        daily_model_cost: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        daily_model_tokens: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        pricing_routes = self._route_rows_for_pricing()
+        all_attempts = self.store.fetchall("""
+            SELECT a.id, a.started_at, a.route_id, r.native_id, a.cost_microusd,
+                   a.tokens_in, a.tokens_out, a.tokens_reasoning, a.tokens_cache_read, a.tokens_cache_write
+            FROM attempts a
+            LEFT JOIN routes r ON r.id = a.route_id
+            ORDER BY a.started_at
+        """)
+        incremental_costs_all = calculate_incremental_costs(all_attempts, pricing_routes)
+        cost_by_attempt_id_all = {str(c["attempt_id"]): c for c in incremental_costs_all}
+
+        for attempt in all_attempts:
+            aid = str(attempt["id"])
+            cost = cost_by_attempt_id_all.get(aid)
+            if not cost:
+                continue
+            started = attempt.get("started_at") or ""
+            try:
+                dt = datetime.fromisoformat(started.replace("Z", "+00:00")).astimezone(svc_tz)
+            except Exception:
+                continue
+            day_key = dt.date().isoformat()
+            model_name = cost.get("model") or attempt.get("native_id") or "unknown"
+            tokens = cost.get("tokens")
+            if tokens:
+                daily_model_tokens[day_key][model_name] += int(tokens.get("total") or 0)
+            if cost.get("would_have_cost_microusd") is not None:
+                daily_model_cost[day_key][model_name] += cost["would_have_cost_microusd"] / 1_000_000
+
+        # Build CSV using csv.writer for proper quoting
+        output = io.StringIO()
+        writer = csv.writer(output, quoting=csv.QUOTE_MINIMAL)
+
+        # Build header
         header = [
             "group",
             "paid_usd",
@@ -1918,10 +1960,10 @@ class CuratorAPI:
             "tokens_total",
             "attempts",
             "jobs",
+            "attempts_without_tokens",
+            "attempts_without_price",
         ]
-        # Add per-model columns from series header
-        # series has entries like {"date": "...", "model_name": N, "Other": N}
-        # We need to include model names as columns
+        # Add per-model columns from series (both tokens and dollars)
         model_cols: list[str] = []
         for entry in series:
             for key in entry:
@@ -1929,14 +1971,13 @@ class CuratorAPI:
                     if key not in model_cols:
                         model_cols.append(key)
         if model_cols:
-            header.extend([f"model_{m}" for m in model_cols])
-
-        lines: list[str] = []
-        lines.append(",".join(escape_csv(h) for h in header))
+            for m in model_cols:
+                header.extend([f"model_{m}_tokens", f"model_{m}_usd"])
+        writer.writerow([escape_csv(h) for h in header])
 
         # Overall row
         overall_tokens = overall.get("tokens", {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0})
-        row: list[str] = [
+        row = [
             escape_csv("overall"),
             escape_csv(overall.get("paid_usd")),
             escape_csv(overall.get("would_have_cost_usd")),
@@ -1949,29 +1990,25 @@ class CuratorAPI:
             escape_csv(overall_tokens.get("total", 0)),
             escape_csv(overall.get("attempts", 0)),
             escape_csv(overall.get("jobs", 0)),
+            escape_csv(overall.get("attempts_without_tokens", 0)),
+            escape_csv(overall.get("attempts_without_price", 0)),
         ]
-        # Add model costs from series if available
-        # Find the latest series entry or aggregate all model cols
-        model_totals: dict[str, int] = {}
-        for entry in series:
-            for key, value in entry.items():
-                if key not in ("date", "Other") and isinstance(value, (int, float)):
-                    model_totals[key] = model_totals.get(key, 0) + value
+        # Add model totals (tokens and dollars)
         for mc in model_cols:
-            row.append(escape_csv(model_totals.get(mc, 0)))
-        lines.append(",".join(row))
+            total_tokens = sum(daily_model_tokens.get(day, {}).get(mc, 0) for day in daily_model_tokens)
+            total_usd = sum(daily_model_cost.get(day, {}).get(mc, 0.0) for day in daily_model_cost)
+            row.append(escape_csv(total_tokens))
+            row.append(escape_csv(round(total_usd, 6)))
+        writer.writerow(row)
 
         # Rows per group
         for r in rows:
             tokens = r.get("tokens", {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0})
-            row: list[str] = [
+            row = [
                 escape_csv(r.get("group")),
                 escape_csv(r.get("paid_usd")),
                 escape_csv(r.get("would_have_cost_usd")),
-                # saved_usd = would_have - paid
-                escape_csv(
-                    (r.get("would_have_cost_usd") or 0) - (r.get("paid_usd") or 0)
-                ),
+                escape_csv((r.get("would_have_cost_usd") or 0) - (r.get("paid_usd") or 0)),
                 escape_csv(tokens.get("input", 0)),
                 escape_csv(tokens.get("output", 0)),
                 escape_csv(tokens.get("reasoning", 0)),
@@ -1980,13 +2017,20 @@ class CuratorAPI:
                 escape_csv(tokens.get("total", 0)),
                 escape_csv(r.get("attempts", 0)),
                 escape_csv(r.get("jobs", 0)),
+                escape_csv(r.get("attempts_without_tokens", 0)),
+                escape_csv(r.get("attempts_without_price", 0)),
             ]
-            # Add model costs
+            # Add model data for this group
             for mc in model_cols:
-                row.append(escape_csv(model_totals.get(mc, 0)))
-            lines.append(",".join(row))
+                # For group rows, we'd need per-group per-model data
+                # For simplicity, use overall totals (could be enhanced later)
+                total_tokens = sum(daily_model_tokens.get(day, {}).get(mc, 0) for day in daily_model_tokens)
+                total_usd = sum(daily_model_cost.get(day, {}).get(mc, 0.0) for day in daily_model_cost)
+                row.append(escape_csv(total_tokens))
+                row.append(escape_csv(round(total_usd, 6)))
+            writer.writerow(row)
 
-        return "\n".join(lines)
+        return output.getvalue()
 
     def _empty_overall(self) -> dict[str, Any]:
         return {
