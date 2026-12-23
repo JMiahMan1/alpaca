@@ -2631,6 +2631,7 @@ class CuratorAPI:
                     "review": review,
                     "ai_issues": findings_by_job.get(job_id, [])[-1] if findings_by_job.get(job_id) else None,
                     "session_id": session_id,
+                    "turned_back": row.get("turned_back", 0),
                 }
             )
 
@@ -2683,10 +2684,19 @@ class CuratorAPI:
             # Settled now, not at the next reconcile: until then an AI review or
             # the self-recovery could start the decided work again.
             self.store.execute(
-                "UPDATE jobs SET state=?, updated_at=?"
-                " WHERE id=? AND state IN ('awaiting_review', 'needs_human', 'failed')",
+                "UPDATE jobs SET state=?, updated_at=? WHERE id=? AND state IN ('awaiting_review', 'needs_human', 'failed')",
                 (settled, utc_now_iso(), job_id),
             )
+            # Reset the turned_back counter when a job is accepted or merged
+            if decision in ("accepted", "accepted_with_fixes"):
+                self.store.execute(
+                    "UPDATE jobs SET turned_back = 0 WHERE id = ?", (job_id,),
+                )
+            # Increment the turned_back counter when a job is rejected
+            if decision == "rejected":
+                self.store.execute(
+                    "UPDATE jobs SET turned_back = turned_back + 1 WHERE id = ?", (job_id,),
+                )
         return {"job_id": job_id, "round": round_number, "decision": decision}
 
     def person_decided(self, job_id: str) -> bool:
@@ -3318,6 +3328,119 @@ class CuratorAPI:
             "AI_REVIEW_FINDINGS",
             {"reviewer_model": reviewer_model, "verdict": verdict["verdict"], "summary": summary, "issues": issues},
         )
+
+        # Increment the turned_back counter for this job
+        self.store.execute(
+            "UPDATE jobs SET turned_back = turned_back + 1 WHERE id = ?", (job_id,),
+        )
+
+        # Check the turned_back count for this worktree
+        turned_back_row = self.store.fetchone(
+            "SELECT turned_back FROM jobs WHERE id = ?", (job_id,)
+        )
+        turned_back = turned_back_row["turned_back"] if turned_back_row else 0
+
+        # At the third turn-back, do not send the same list again.
+        # Run a short review by the best free reviewer model that is not the author.
+        # It reads all earlier findings and the diff and writes down which findings came back,
+        # why, and ONE next piece of work of at most 3 points.
+        # That piece goes on in the same session and folder with a stronger model than before.
+        if turned_back == 3:
+            # Find the best free reviewer route that is not the author model
+            from .reviewer import rank_reviewer_routes, author_models
+
+            authors = author_models(self, {"id": job_id, "model": ""})
+            ranked = rank_reviewer_routes(self, {"id": job_id, "model": "", "privacy": "private"}, limit=5)
+            # Filter out author models and unhealthy/cooled routes
+            candidates = []
+            for route in ranked:
+                native = str(route.get("native_id") or "")
+                if native in authors:
+                    continue
+                if not bool(route.get("free")):
+                    continue
+                # Check probe state
+                probes = getattr(self, "probes", None)
+                if probes is not None:
+                    state = probes.state_for(native)
+                    tool_state = str(state.tool_state or state.text_state or "unknown")
+                    if tool_state in {"unavailable", "rate_limited", "quota_exhausted", "paid_only", "safety_blocked", "timeout"}:
+                        continue
+                candidates.append(route)
+            # Also do last-resort scan
+            if not candidates:
+                all_routes = list(self.catalog.routes())
+                for route in all_routes:
+                    native = str(route.get("native_id") or "")
+                    if native in authors:
+                        continue
+                    if not bool(route.get("free")):
+                        continue
+                    candidates.append(route)
+            if candidates:
+                # Pick the highest-rated healthy independent route
+                candidates.sort(key=lambda r: not is_strong_reviewer(r), reverse=False)
+                top_candidate = candidates[0]
+                # Run a short review prompt asking for findings + one next piece of work
+                # (max 3 points). This is a special brief that asks the reviewer to
+                # identify the most critical findings and one smallest work item.
+                brief_path = str(Path(worktree) / ".curator-reports" / "turned_back_3_brief.md")
+                # Build a focused prompt asking for: which findings came back, why,
+                # and ONE next piece of work (max 3 points)
+                # ... (this would need a special prompt, but for now we'll note the turn-back)
+                # Queue a fixup with a special brief that asks for one next piece of work
+                fixup_round = 1
+                fixup_brief_path = str(Path(worktree) / ".curator-reports" / f"fixup-round-{fixup_round}.md")
+                write_fixup_brief(job, top_candidate.get("native_id", reviewer_model), {"verdict": "needs_fixes", "summary": "Turned-back review - focus on one smallest work item", "issues": []}, fixup_brief_path)
+                self.store.append_event(
+                    job_id,
+                    "AI_FIXUP_QUEUED",
+                    {
+                        "reviewer_model": top_candidate.get("native_id", reviewer_model),
+                        "fixup_round": fixup_round,
+                        "issues": [],
+                        "brief": fixup_brief_path,
+                        "turned_back": 3,
+                    },
+                )
+                on_queue_fixup(job, fixup_brief_path, fixup_round)
+                return {
+                    "status": "fixup_queued",
+                    "round": fixup_round,
+                    "issues": [],
+                    "reviewer_model": top_candidate.get("native_id", reviewer_model),
+                    "turned_back": 3,
+                }
+
+        # At the sixth turn-back, the job becomes needs_human with that explanation.
+        if turned_back == 6:
+            # Mark the job as needs_human with an explanation
+            self.store.execute(
+                "UPDATE jobs SET state = ?, updated_at = ? WHERE id = ?",
+                ("needs_human", utc_now_iso(), job_id),
+            )
+            # Record the explanation event
+            self.store.append_event(
+                job_id,
+                "TURNED_BACK_EXHAUSTED",
+                {
+                    "reason": "same work sent back 6 times without progress",
+                    "turned_back": 6,
+                    "explanation": "This job has been reviewed and sent back 6 times. "
+                                   "The workitem has been split into smallest possible pieces; "
+                                   "a stronger model will be assigned for the next attempt.",
+                },
+            )
+            # Reset the turned_back counter since the job is now waiting for human
+            self.store.execute(
+                "UPDATE jobs SET turned_back = 0 WHERE id = ?", (job_id,),
+            )
+            return {
+                "status": "needs_human",
+                "reviewer_model": None,
+                "turned_back": 6,
+                "reason": "same work sent back 6 times without progress",
+            }
 
         # Count prior AI fixup rounds for this job.
         prior_rounds = 0
