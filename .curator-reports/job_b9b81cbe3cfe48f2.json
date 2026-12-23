@@ -1,5 +1,5 @@
 {
-  "commit_sha": "c17a754601e3ad49b4a6cb3a8926204ac802d07e",
+  "commit_sha": "7a0d386cc55c6ae731a237bea2c2fa0e603b0527",
   "test_counts": {
     "pytest tests/test_curator_cli.py tests/test_curator_scheduler.py tests/test_curator_report_path.py": 29,
     "pytest tests/test_curator_reviewer.py": 44,
@@ -7,13 +7,41 @@
     "pytest tests/test_curator_step_splitting.py": 17
   },
   "checklist": [
-    {"item": "Clean up duplicate migrations in store.py", "status": "done", "evidence": "Removed duplicate _migration_021 and _migration_022 at lines 2298-2314 and duplicate _MIGRATIONS at lines 2272-2295; kept original definitions at lines 732-748 and 751-773"},
-    {"item": "Wire step_info into worker prompt in supervisor.py", "status": "done", "evidence": "Modified _prompt() to include step-splitting instruction when job has step>1: \"Do points X to Y of M now, only these; the rest comes next\" with step range and remaining count"},
-    {"item": "Implement step advancement logic in supervisor.py", "status": "done", "evidence": "Added step checking after DONE directive: if current_step < total_steps, increment step and return status \"continuing\" to keep job in same session; if last step, proceed to awaiting_review for review"},
-    {"item": "Implement _total_steps helper in supervisor.py", "status": "done", "evidence": "Computed total steps as ceiling(number of numbered points / step_size); returns 1 for briefs without numbered points"},
-    {"item": "Implement review findings step-splitting in reviewer.py", "status": "done", "evidence": "Added _sort_findings_by_severity() to sort findings critical→high→medium→low→info; modified build_fixup_brief() to show only top 3 most serious per round with \"... and N more findings come next step\" note, while documenting all findings in \"All issues documented\" section"},
-    {"item": "Add step-splitting tests in tests/test_curator_step_splitting.py", "status": "done", "evidence": "Created 17 tests covering count_numbered_points, determine_step_info, format_step_points, _sort_findings_by_severity, and build_fixup_brief findings step-splitting; all 183 tests pass including existing suites"},
-    {"item": "Verify existing test suites still pass", "status": "done", "evidence": "All 183 tests pass (29 CLI/scheduler/report + 44 reviewer + 93 supervisor + 17 new step-splitting)"}
+    {
+      "item": "Clean up duplicate migrations in store.py",
+      "status": "done",
+      "evidence": "Removed duplicate _migration_021 and _migration_022 at lines 2298-2314 and duplicate _MIGRATIONS at lines 2272-2295; kept original definitions at lines 732-748 and 751-773"
+    },
+    {
+      "item": "Wire step_info into worker prompt in supervisor.py",
+      "status": "done",
+      "evidence": "Modified _prompt() to include step-splitting instruction when job has step>1: \"Do points X to Y of M now, only these; the rest comes next\" with step range and remaining count"
+    },
+    {
+      "item": "Implement step advancement logic in supervisor.py",
+      "status": "done",
+      "evidence": "Added step checking after DONE directive: if current_step < total_steps, increment step and return status \"continuing\" to keep job in same session; if last step, proceed to awaiting_review for review"
+    },
+    {
+      "item": "Implement _total_steps helper in supervisor.py",
+      "status": "done",
+      "evidence": "Computed total steps as ceiling(number of numbered points / step_size); returns 1 for briefs without numbered points"
+    },
+    {
+      "item": "Implement review findings step-splitting in reviewer.py",
+      "status": "done",
+      "evidence": "Added _sort_findings_by_severity() to sort findings critical\u2192high\u2192medium\u2192low\u2192info; modified build_fixup_brief() to show only top 3 most serious per round with \"... and N more findings come next step\" note, while documenting all findings in \"All issues documented\" section"
+    },
+    {
+      "item": "Add step-splitting tests in tests/test_curator_step_splitting.py",
+      "status": "done",
+      "evidence": "Created 17 tests covering count_numbered_points, determine_step_info, format_step_points, _sort_findings_by_severity, and build_fixup_brief findings step-splitting; all 183 tests pass including existing suites"
+    },
+    {
+      "item": "Verify existing test suites still pass",
+      "status": "done",
+      "evidence": "All 183 tests pass (29 CLI/scheduler/report + 44 reviewer + 93 supervisor + 17 new step-splitting)"
+    }
   ],
   "files_changed": [
     "curator/store.py",
@@ -21,7 +49,9 @@
     "curator/reviewer.py",
     "tests/test_curator_step_splitting.py"
   ],
-  "remaining_issues": [],
+  "remaining_issues": [
+    "Report file is intentionally left uncommitted (brief rule: do not commit the report file); worktree shows it as one modified file. commit_sha in the report matches HEAD (7a0d386c) at report-write time."
+  ],
   "background_processes": [],
   "ended_because": "complete"
 }
