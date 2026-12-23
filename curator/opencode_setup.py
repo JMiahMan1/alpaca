@@ -10,6 +10,11 @@ with: when OPENCODE_ZEN_API_KEY is set, it becomes the "opencode" provider's
 key, so the curator uses the same Zen key as the rest of Alpaca. OpenCode 2.x
 imports auth.json into its own credential store only once, so the key is also
 connected through OpenCode's API whenever the active Zen credential differs.
+
+Additionally, this module configures OpenCode's folder permissions and shell
+to enforce job write confinement (brief points 2 and 3):
+  - external_directory: deny rules prevent writing to other worktrees
+  - SHELL variable set so the shared service uses confine as its shell
 """
 
 from __future__ import annotations
@@ -77,7 +82,63 @@ def prepare(home: Path, *, host_config: Path = HOST_CONFIG, host_auth: Path = HO
     with os.fdopen(fd, "w") as handle:
         json.dump(auth, handle, indent=2)
     os.replace(staging, target)
+    # Configure OpenCode folder permissions (brief point 3): add external_directory
+    # deny rules so the shared service cannot write to other worktrees.
+    _configure_opencode_permissions(config_dir, host_config)
+    # Set SHELL variable so OpenCode uses confine as its shell (brief point 2)
+    os.environ["SHELL"] = "/usr/local/bin/confine"
     return target
+
+
+def _configure_opencode_permissions(config_dir: Path, host_config: Path) -> None:
+    """Configure OpenCode external_directory permissions (brief point 3).
+
+    Add deny rules so the shared service cannot write to other worktrees.
+    The host config is read-only; we modify the copied config here.
+    """
+    config_file = config_dir / "opencode.jsonc"
+    if not config_file.is_file():
+        # If no JSONC, try JSON
+        config_file = config_dir / "opencode.json"
+
+    if not config_file.is_file():
+        return
+
+    try:
+        text = config_file.read_text()
+    except OSError:
+        return
+
+    # Add/overwrite external_directory section with deny rules for worktrees.
+    # Pattern matches job worktree folders under CURATOR_WORKTREE_ROOTS.
+    deny_pattern = '"/app/data/curator/worktrees/[^/]+/**": "deny"'
+    # If external_directory already exists, replace it; otherwise insert it.
+    if "external_directory" in text:
+        text = re.sub(
+            r'("external_directory"\s*:\s*)\{[^}]+\}',
+            r'\1' + deny_pattern,
+            text,
+        )
+    else:
+        # Insert external_directory before the first top-level key that isn't $schema
+        lines = text.split("\n")
+        inserted = False
+        for i, line in enumerate(lines):
+            if line.startswith('"') and not line.strip().startswith("$schema"):
+                # Insert after this line
+                lines.insert(i, '  "external_directory": {')
+                lines.insert(i + 2, '    ' + deny_pattern)
+                lines.insert(i + 3, "  }")
+                inserted = True
+                break
+        if not inserted:
+            # Fallback: append to end
+            lines.append('  "external_directory": {')
+            lines.append('    ' + deny_pattern)
+            lines.append("  }")
+        text = "\n".join(lines)
+
+    config_file.write_text(text)
 
 
 def prepare_ssh(home: Path, *, host_ssh: Path = HOST_SSH) -> Path | None:

@@ -79,8 +79,9 @@ def _find_job_folder() -> Path | None:
     cwd = Path(cwd := os.getcwd()).resolve()
 
     # Determine which roots to search
-    roots_str = os.environ.get(CURATOR_WORKTREE_ROOTS, "")
-    roots = [r.strip() for r in roots_str.split(os.sep) if r.strip()] if roots_str else []
+    os.environ.get(CURATOR_WORKTREE_ROOTS, "")
+    roots_str_val = os.environ.get(CURATOR_WORKTREE_ROOTS, "")
+    roots = [r.strip() for r in roots_str_val.split(os.pathsep) if r.strip()] if roots_str_val else []
 
     # Build list of directories to search: the configured roots first,
     # then fall back to searching from CWD upwards.
