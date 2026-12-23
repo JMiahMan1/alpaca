@@ -1906,7 +1906,7 @@ function createReviewQueueItemElement(review) {
 function renderReviewQueue(reviews) {
     const container = document.getElementById('curator-review-queue');
     if (!container) return;
-    const waiting = reviews.filter(r => r.state === 'waiting');
+    const waiting = reviews.filter(r => r.state === 'waiting' || r.state === 'needs_human');
     if (!waiting.length) {
         container.replaceChildren();
         container.classList.add('d-none');

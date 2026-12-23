@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -111,40 +112,123 @@ class FakeCuratorHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(content_length).decode()) if content_length else {}
 
         if path == "/api/jobs/test-job-1/comments":
-            comment = {
-                "id": f"comment-{len(FakeCuratorHandler.comments['test-job-1']) + 1}",
-                "path": body.get("path", ""),
-                "side": body.get("side", "new"),
-                "line": body.get("line", 0),
-                "start_line": body.get("start_line", 0),
-                "body": body.get("body", ""),
-                "author": body.get("author", "dashboard"),
-                "author_kind": "person",
-                "created_at": "2024-01-01T12:00:00Z",
-                "resolved": False
-            }
+            # Validate required fields for line comment
+            if "path" in body and "line" in body:
+                # Line comment
+                if not isinstance(body.get("path"), str) or not body["path"]:
+                    self.send_json(400, {"error": "path is required for line comment"})
+                    return
+                if not isinstance(body.get("line"), int) or body["line"] < 0:
+                    self.send_json(400, {"error": "line must be a non-negative integer"})
+                    return
+                if body.get("side") not in ("old", "new"):
+                    self.send_json(400, {"error": "side must be 'old' or 'new'"})
+                    return
+                comment = {
+                    "id": f"comment-{len(FakeCuratorHandler.comments['test-job-1']) + 1}",
+                    "path": body["path"],
+                    "side": body.get("side", "new"),
+                    "line": body["line"],
+                    "start_line": body.get("start_line", body["line"]),
+                    "body": body.get("body", ""),
+                    "author": body.get("author", "dashboard"),
+                    "author_kind": "person",
+                    "created_at": "2024-01-01T12:00:00Z",
+                    "resolved": False
+                }
+            else:
+                # General comment
+                if not body.get("body"):
+                    self.send_json(400, {"error": "body is required for general comment"})
+                    return
+                comment = {
+                    "id": f"comment-{len(FakeCuratorHandler.comments['test-job-1']) + 1}",
+                    "path": "",
+                    "side": "",
+                    "line": 0,
+                    "start_line": 0,
+                    "body": body["body"],
+                    "author": body.get("author", "dashboard"),
+                    "author_kind": "person",
+                    "created_at": "2024-01-01T12:00:00Z",
+                    "resolved": False
+                }
             FakeCuratorHandler.comments["test-job-1"].append(comment)
             self.send_json(200, comment)
         elif path == "/api/jobs/test-job-1/verdict":
+            # Validate verdict payload
+            if not body.get("verdict"):
+                self.send_json(400, {"error": "verdict is required"})
+                return
+            if body["verdict"] not in ("approve", "disapprove", "send_back", "comment"):
+                self.send_json(400, {"error": "invalid verdict"})
+                return
+            if body["verdict"] in ("disapprove", "send_back") and not body.get("body"):
+                self.send_json(400, {"error": "body is required for disapprove/send_back"})
+                return
             idempotency_key = body.get("idempotency_key", "")
+            if not idempotency_key:
+                self.send_json(400, {"error": "idempotency_key is required"})
+                return
             if idempotency_key in FakeCuratorHandler.idempotency_keys:
                 self.send_json(200, {"status": "duplicate", "message": "Already processed"})
+                return
+            # Validate head_sha is hex
+            head_sha = body.get("head_sha", "")
+            if head_sha and not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+                self.send_json(400, {"error": "head_sha must be 40-char hex"})
                 return
             FakeCuratorHandler.idempotency_keys.add(idempotency_key)
             FakeCuratorHandler.verdicts["test-job-1"] = body
             self.send_json(200, {"status": "ok", "verdict": body.get("verdict")})
         elif path == "/api/jobs/test-job-1/edits":
-            file_path = body.get("path", "")
-            blob_sha = body.get("blob_sha", "")
-            expected_blob = FakeCuratorHandler.edits["test-job-1"].get(file_path, {}).get("blob_sha", "")
-            if blob_sha != expected_blob:
-                self.send_json(409, {"error": "Conflict", "blob_sha": expected_blob})
+            # Validate edits payload - expects { files: [{ path, content, blob_sha }], message, head_sha, idempotency_key }
+            files = body.get("files")
+            if not isinstance(files, list) or not files:
+                self.send_json(400, {"error": "files must be a non-empty array"})
                 return
-            FakeCuratorHandler.edits["test-job-1"][file_path] = {
-                "content": body.get("content", ""),
-                "blob_sha": "new-blob-" + str(time.time())
-            }
-            self.send_json(200, {"status": "ok"})
+            message = body.get("message", "")
+            if not message:
+                self.send_json(400, {"error": "message is required"})
+                return
+            idempotency_key = body.get("idempotency_key", "")
+            if not idempotency_key:
+                self.send_json(400, {"error": "idempotency_key is required"})
+                return
+            head_sha = body.get("head_sha", "")
+            if head_sha and not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+                self.send_json(400, {"error": "head_sha must be 40-char hex"})
+                return
+
+            # Check each file
+            for file_edit in files:
+                if not isinstance(file_edit, dict):
+                    self.send_json(400, {"error": "each file must be an object"})
+                    return
+                file_path = file_edit.get("path", "")
+                if not file_path or not isinstance(file_path, str):
+                    self.send_json(400, {"error": "file path is required"})
+                    return
+                if "content" not in file_edit:
+                    self.send_json(400, {"error": "file content is required"})
+                    return
+                blob_sha = file_edit.get("blob_sha", "")
+                if blob_sha and not re.fullmatch(r"[0-9a-f]{40}", blob_sha):
+                    self.send_json(400, {"error": "blob_sha must be 40-char hex"})
+                    return
+                expected_blob = FakeCuratorHandler.edits["test-job-1"].get(file_path, {}).get("blob_sha", "")
+                if blob_sha and blob_sha != expected_blob:
+                    self.send_json(409, {"error": "Conflict", "blob_sha": expected_blob})
+                    return
+
+            # All validations passed - apply edits
+            for file_edit in files:
+                file_path = file_edit["path"]
+                FakeCuratorHandler.edits["test-job-1"][file_path] = {
+                    "content": file_edit["content"],
+                    "blob_sha": "new-blob-" + str(time.time())
+                }
+            self.send_json(200, {"status": "ok", "head_sha": "new-head-sha-" + str(time.time())})
         else:
             self.send_json(404, {"error": "Not found"})
 
@@ -198,8 +282,8 @@ class TestCuratorReviewPage:
         cls.curator_thread = threading.Thread(target=cls.curator_server.serve_forever, daemon=True)
         cls.curator_thread.start()
 
-        # Start Flask app
-        cls.flask_port = 15000  # Use a fixed free port
+        # Start Flask app on a random free port
+        cls.flask_port = cls._get_free_port()
         os.environ["CURATOR_URL"] = f"http://127.0.0.1:{cls.curator_port}"
         os.environ["CURATOR_TOKEN"] = "test-token"
         os.environ["ALPACA_API_KEY"] = "test-api-key"
@@ -211,11 +295,32 @@ class TestCuratorReviewPage:
         )
         cls.flask_thread.start()
 
-        # Wait for servers to start
-        time.sleep(2)
+        # Wait for servers to start - poll instead of fixed sleep
+        cls._wait_for_server(f"http://127.0.0.1:{cls.flask_port}", timeout=10)
+        cls._wait_for_server(f"http://127.0.0.1:{cls.curator_port}/health", timeout=10)
 
         cls.base_url = f"http://127.0.0.1:{cls.flask_port}"
         cls.curator_url = f"http://127.0.0.1:{cls.curator_port}"
+
+    @staticmethod
+    def _get_free_port():
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(('127.0.0.1', 0))
+            return s.getsockname()[1]
+
+    @staticmethod
+    def _wait_for_server(url: str, timeout: float = 10.0):
+        import urllib.error
+        import urllib.request
+        start = time.time()
+        while time.time() - start < timeout:
+            try:
+                urllib.request.urlopen(url, timeout=1).close()
+                return
+            except (urllib.error.URLError, ConnectionError, TimeoutError):
+                time.sleep(0.1)
+        raise TimeoutError(f"Server at {url} did not start within {timeout}s")
 
     @classmethod
     def teardown_class(cls):

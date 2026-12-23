@@ -4077,8 +4077,11 @@ def curator_proxy_api(sub: str):
             # Forward the model query for models/detail (safe chars only, no traversal).
             if sub == "models/detail" and "model" in request.args:
                 model = request.args.get("model", "")
-                if _CURATOR_MODEL_RE.fullmatch(model) and ".." not in model and "//" not in model:
-                    params["model"] = model
+                if _CURATOR_MODEL_RE.fullmatch(model) and "//" not in model:
+                    # Check for '..' as a path part, not just anywhere in the string
+                    parts = model.split("/")
+                    if ".." not in parts:
+                        params["model"] = model
             # Forward query args for review endpoints with strict validation.
             if sub == "reviews" and "state" in request.args:
                 state = request.args.get("state", "")
