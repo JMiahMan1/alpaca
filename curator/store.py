@@ -664,6 +664,26 @@ def _migration_018(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_019(conn: sqlite3.Connection) -> None:
+    # Rejection tracking and job continuation linkage.
+    # rejection_reason: the human-readable reason for rejection (never empty for new rejections)
+    # rejection_by: 'person' or 'ai'
+    # rejection_at: ISO timestamp when rejected
+    # follow_up_job_id: the job that continued from this rejected job
+    # continues_job_id: the rejected job this job continues from
+    # work_kept_json: JSON with worktree, branch, head_sha, commits, uncommitted files
+    conn.executescript(
+        """
+        ALTER TABLE jobs ADD COLUMN rejection_reason TEXT;
+        ALTER TABLE jobs ADD COLUMN rejection_by TEXT;
+        ALTER TABLE jobs ADD COLUMN rejection_at TEXT;
+        ALTER TABLE jobs ADD COLUMN follow_up_job_id TEXT REFERENCES jobs(id);
+        ALTER TABLE jobs ADD COLUMN continues_job_id TEXT REFERENCES jobs(id);
+        ALTER TABLE jobs ADD COLUMN work_kept_json TEXT;
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -683,6 +703,7 @@ _MIGRATIONS: Sequence = (
     _migration_016,
     _migration_017,
     _migration_018,
+    _migration_019,
 )
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API

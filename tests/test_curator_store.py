@@ -12,7 +12,7 @@ from curator.store import Store
 
 def test_migrations_apply_in_order_and_record_version(tmp_path):
     store = Store(tmp_path / "curator.db")
-    assert store.schema_version == 18
+    assert store.schema_version == 19
     tables = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='table'")}
     for required in (
         "providers",
@@ -53,10 +53,14 @@ def test_migrations_are_idempotent_on_reopen(tmp_path):
     )
     first.close()
     second = Store(path)
-    assert second.schema_version == 18
+    assert second.schema_version == 19
     # Migration 007: the harness column, defaulted for every pre-existing row.
     assert second.job("job_1")["worktree"] == "/w"
     assert second.job("job_1")["harness"] == "opencode"
+    # Migration 019: rejection tracking columns, NULL for pre-existing rows.
+    assert second.job("job_1")["rejection_reason"] is None
+    assert second.job("job_1")["follow_up_job_id"] is None
+    assert second.job("job_1")["continues_job_id"] is None
     second.close()
 
 
