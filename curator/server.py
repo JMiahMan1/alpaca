@@ -2104,12 +2104,15 @@ def create_app(
         no commits are excluded. needs_human jobs always stay listed.
         """
         clamped = max(1, min(200, limit))
+        total_all = None
         if state not in (None, "waiting", "all"):
             raise HTTPException(status_code=422, detail="state must be 'waiting' or 'all'")
         if state == "all":
             rows = curator.store.fetchall(
-                "SELECT * FROM jobs ORDER BY updated_at DESC"
+                "SELECT * FROM jobs ORDER BY updated_at DESC LIMIT ?", (clamped,)
             )
+            # Each row costs several git calls, so only the shown ones are read.
+            total_all = curator.store.fetchone("SELECT COUNT(*) AS n FROM jobs")
         else:
             rows = curator.store.fetchall(
                 "SELECT * FROM jobs WHERE state IN ('needs_human', 'awaiting_review') ORDER BY updated_at DESC"
@@ -2123,7 +2126,7 @@ def create_app(
             head_sha, repo_dir = _job_head(row)
 
             # For awaiting_review jobs with no commits, skip them in 'waiting' state
-            if state == "waiting" and row.get("state") == "awaiting_review" and not head_sha:
+            if state != "all" and row.get("state") == "awaiting_review" and not head_sha:
                 continue
 
             additions = deletions = files_changed = 0
@@ -2207,7 +2210,7 @@ def create_app(
             })
 
         # Apply limit after filtering
-        total = len(reviews)
+        total = int(total_all["n"]) if state == "all" and total_all else len(reviews)
         reviews = reviews[:clamped]
         return {"reviews": reviews, "total": total}
 
