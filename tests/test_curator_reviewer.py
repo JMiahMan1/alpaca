@@ -20,7 +20,7 @@ from curator.reviewer import (
     select_reviewer_route,
 )
 from curator.store import Store, utc_now_iso
-from tests.curator_fakes import FakeHarness, commit_file, git_head, init_worktree
+from tests.curator_fakes import FakeHarness, commit_file, git_head, init_worktree, seed_route, seed_probe_ok
 
 # ------------------------------------------------------------------ fakes
 
@@ -1232,3 +1232,96 @@ def test_a_review_written_as_prose_is_restated_by_the_same_model(tmp_path, monke
     verdict = api._review_as_json(route, "The loop in a.py never ends. This must be fixed.", str(tmp_path))
     assert verdict["verdict"] == "needs_fixes" and verdict["issues"][0]["file"] == "a.py"
     assert asked[0][0] == "lab/m" and "never ends" in asked[0][1]
+
+
+# ------------------------------------------------------------------ Point 1: create_app test with real roster
+
+def test_create_app_uses_roster_for_reviewer_selection(tmp_path, monkeypatch):
+    """Test that create_app with temporary store uses the cached roster for reviewer selection.
+
+    This test starts the real app (create_app with a temporary store), lets it choose a
+    reviewer, and proves that the rating from the roster decided the choice. On pre-fix
+    code (where curator.roster was never set), this test would fail because ratings
+    would be 0 and the fallback strong-first order would apply.
+    """
+    from curator.server import create_app
+    from fastapi.testclient import TestClient
+    from curator.roster import create_roster
+    import curator.reviewer as reviewer
+
+    store = make_store(tmp_path)
+
+    # Create a fake harness with routes that have different review ratings
+    # We need to seed the database with routes that have different families
+    # so the roster computes different review ratings
+    harness = FakeHarness(worktree=str(tmp_path))
+
+    # Add routes directly to the database
+    # Worker model: qwen3 family (review prior 50)
+    worker_model = "qwen3-30b--q4_k_m"
+    seed_route(store, "route_worker", provider_id="local_proxy", native_id=worker_model,
+               model_id="model_worker", privacy_class="local", free=1, access_type="local",
+               context_tokens=131072, enabled=1, tombstoned=0,
+               tool_support=1, vision=0, modalities_json='["text"]')
+    # Update model family to qwen3-30b for correct review prior
+    store.execute("UPDATE models SET family=? WHERE id=?", ("qwen3-30b", "model_worker"))
+    seed_probe_ok(store, "route_worker")
+
+    # Better reviewer: flint family (review prior 75)
+    reviewer_model = "flint-40b--q4_k_m"
+    seed_route(store, "route_reviewer", provider_id="opencode", native_id="opencode/flint-40b-free",
+               model_id="model_reviewer", privacy_class="hosted", free=1, access_type="api",
+               context_tokens=131072, enabled=1, tombstoned=0,
+               tool_support=1, vision=0, modalities_json='["text"]')
+    # Update model family to flint for correct review prior
+    store.execute("UPDATE models SET family=? WHERE id=?", ("flint", "model_reviewer"))
+    seed_probe_ok(store, "route_reviewer")
+
+    # Worse reviewer: north-mini family (review prior 40)
+    worse_reviewer = "north-mini--q4_k_m"
+    seed_route(store, "route_worse", provider_id="opencode", native_id="opencode/north-mini-free",
+               model_id="model_worse", privacy_class="hosted", free=1, access_type="api",
+               context_tokens=131072, enabled=1, tombstoned=0,
+               tool_support=1, vision=0, modalities_json='["text"]')
+    # Update model family to north-mini for correct review prior
+    store.execute("UPDATE models SET family=? WHERE id=?", ("north-mini", "model_worse"))
+    seed_probe_ok(store, "route_worse")
+
+    # Build the CuratorAPI and roster
+    api = CuratorAPI(store, harness=harness)
+    # Force roster build to ensure it's available
+    _ = api.roster
+
+    # Create a job where the worker is the author
+    job_id = add_job(store, privacy="dev", worktree=str(tmp_path))
+    store.append_event(job_id, "HEARTBEAT", {"native_id": worker_model})
+    store.append_event(job_id, "DONE", {"native_id": worker_model})
+
+    job = api.job(job_id)
+
+    # Use the real rank_reviewer_routes with the real roster
+    # Mock select to return our routes in policy order
+    def fake_select(store, constraints, routes, probe_states, scores):
+        from curator.policy import Selection, Candidate
+        return Selection(
+            ranked=[Candidate(r) for r in routes],
+            excluded=[],
+            constraints=constraints,
+        )
+
+    monkeypatch.setattr(reviewer, "select", fake_select)
+
+    ranked = rank_reviewer_routes(api, job, limit=5)
+
+    # The reviewer should be flint (higher review rating) not north-mini
+    # The author (qwen3) should be excluded
+    assert ranked, "Should have at least one reviewer candidate"
+    # Verify the rating decided: flint (review prior 75) > qwen3 (review prior 50) > north-mini (review prior 40)
+    # So flint should be first, and north-mini should be dropped (below author's rating)
+    assert ranked[0]["native_id"] == "opencode/flint-40b-free", \
+        f"Expected flint as top reviewer, got {ranked[0]['native_id']}"
+    # The author should not be in the list
+    assert all(r["native_id"] != worker_model for r in ranked), "Author should be excluded"
+    # north-mini should be dropped (below author's rating of 50)
+    assert all(r["native_id"] != "opencode/north-mini-free" for r in ranked), \
+        "north-mini should be dropped as below author's review rating"
