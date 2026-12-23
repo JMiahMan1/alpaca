@@ -1647,6 +1647,8 @@ class CuratorAPI:
             "would_have_cost_microusd": 0,
             "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0},
             "attempts": 0,
+            "attempts_without_tokens": 0,
+            "attempts_without_price": 0,
             "jobs": set(),
             "models": defaultdict(int),  # for series
         })
@@ -1662,10 +1664,14 @@ class CuratorAPI:
             agg["paid_microusd"] += cost.get("actual_cost_microusd") or 0
             if cost.get("would_have_cost_microusd") is not None:
                 agg["would_have_cost_microusd"] += int(cost["would_have_cost_microusd"])
+            else:
+                agg["attempts_without_price"] += 1
             tokens = cost.get("tokens")
             if tokens:
                 for k in ("input", "output", "reasoning", "cache_read", "cache_write", "total"):
                     agg["tokens"][k] += int(tokens.get(k) or 0)
+            else:
+                agg["attempts_without_tokens"] += 1
             agg["attempts"] += 1
             if attempt.get("job_id"):
                 agg["jobs"].add(attempt["job_id"])
@@ -1684,6 +1690,8 @@ class CuratorAPI:
                 "tokens": agg["tokens"],
                 "attempts": agg["attempts"],
                 "jobs": len(agg["jobs"]),
+                "attempts_without_tokens": agg["attempts_without_tokens"],
+                "attempts_without_price": agg["attempts_without_price"],
             })
 
         # Sort rows
