@@ -75,7 +75,7 @@ from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -2269,6 +2269,119 @@ def create_app(
         curator.store.execute("DELETE FROM task_file_items WHERE task_file_id=?", (task_file_id,))
         curator.store.execute("DELETE FROM task_files WHERE id=?", (task_file_id,))
         return {"deleted": task_file_id}
+
+    @app.get("/api/costs", dependencies=auth)
+    def costs_endpoint(
+        group: str | None = None,
+        from_: str | None = Query(None, alias="from"),
+        to: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Aggregate cost data from attempts.
+
+        Query params:
+            group: day, week, month, model, provider, project, job, kind, or none (overall only)
+            from: start date (YYYY-MM-DD)
+            to: end date (YYYY-MM-DD)
+            model: filter by model native_id
+            provider: filter by provider_id
+            project: filter by worktree repo name
+        """
+        try:
+            return curator.costs(
+                group=group,
+                from_date=from_,
+                to_date=to,
+                model=model,
+                provider=provider,
+                project=project,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/costs.csv", dependencies=auth)
+    def costs_csv_endpoint(
+        group: str | None = None,
+        from_: str | None = Query(None, alias="from"),
+        to: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
+        project: str | None = None,
+    ) -> Response:
+        """Same data as /api/costs but as CSV for spreadsheet import."""
+        import csv
+        import io
+
+        data = curator.costs(
+            group=group,
+            from_date=from_,
+            to_date=to,
+            model=model,
+            provider=provider,
+            project=project,
+        )
+
+        output = io.StringIO()
+        writer = csv.writer(output)
+
+        # Header row
+        writer.writerow(["group", "paid_usd", "would_have_cost_usd", "tokens_input", "tokens_output",
+                         "tokens_reasoning", "tokens_cache_read", "tokens_cache_write", "tokens_total",
+                         "attempts", "jobs"])
+
+        # Overall row
+        overall = data["overall"]
+        writer.writerow([
+            "overall",
+            overall["paid_usd"],
+            overall["would_have_cost_usd"],
+            overall["tokens"]["input"],
+            overall["tokens"]["output"],
+            overall["tokens"]["reasoning"],
+            overall["tokens"]["cache_read"],
+            overall["tokens"]["cache_write"],
+            overall["tokens"]["total"],
+            overall["attempts"],
+            overall["jobs"],
+        ])
+
+        # Per-group rows
+        for row in data["rows"]:
+            writer.writerow([
+                row["group"],
+                row["paid_usd"],
+                row["would_have_cost_usd"],
+                row["tokens"]["input"],
+                row["tokens"]["output"],
+                row["tokens"]["reasoning"],
+                row["tokens"]["cache_read"],
+                row["tokens"]["cache_write"],
+                row["tokens"]["total"],
+                row["attempts"],
+                row["jobs"],
+            ])
+
+        # Escape cells that start with = + - @ to prevent formula injection
+        csv_text = output.getvalue()
+        lines = csv_text.splitlines()
+        escaped_lines = []
+        for line in lines:
+            cells = line.split(",")
+            escaped_cells = []
+            for cell in cells:
+                stripped = cell.lstrip()
+                if stripped and stripped[0] in "=+-@":
+                    cell = "'" + cell
+                escaped_cells.append(cell)
+            escaped_lines.append(",".join(escaped_cells))
+
+        return Response(
+            content="\n".join(escaped_lines),
+            media_type="text/csv",
+            headers={"Content-Disposition": "attachment; filename=costs.csv"},
+        )
 
     @app.exception_handler(KeyError)
     async def missing(_request: Request, exc: KeyError) -> JSONResponse:

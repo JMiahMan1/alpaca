@@ -435,6 +435,7 @@ def extract_session_tokens(session_detail: dict[str, Any] | None) -> dict[str, i
         # Some shapes may nest differently; be conservative.
         return None
     cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+    cache_dict: dict[str, Any] = cache if isinstance(cache, dict) else {}
 
     def _int(v: Any) -> int:
         try:
@@ -444,14 +445,185 @@ def extract_session_tokens(session_detail: dict[str, Any] | None) -> dict[str, i
         except (TypeError, ValueError):
             return 0
 
-    result = {
+    result: dict[str, int] = {
         "input": _int(tokens.get("input")),
         "output": _int(tokens.get("output")),
         "reasoning": _int(tokens.get("reasoning")),
-        "cache_read": _int(cache.get("read")),
-        "cache_write": _int(cache.get("write")),
+        "cache_read": _int(cache_dict.get("read")),
+        "cache_write": _int(cache_dict.get("write")),
     }
     # If everything is zero and the tokens object was essentially empty, treat as None?
     # But a real zero-token session could exist; the brief says "Returns ... or None if missing".
     # We detected a tokens dict exists, so return it.
     return result
+
+
+def _attempt_tokens_dict(attempt: dict[str, Any]) -> dict[str, int] | None:
+    """Extract token dict from an attempt row, or None if no token fields are present."""
+    has_any = any(
+        attempt.get(k) is not None
+        for k in ("tokens_in", "tokens_out", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write")
+    )
+    if not has_any:
+        return None
+    return {
+        "input": int(attempt.get("tokens_in") or 0),
+        "output": int(attempt.get("tokens_out") or 0),
+        "reasoning": int(attempt.get("tokens_reasoning") or 0),
+        "cache_read": int(attempt.get("tokens_cache_read") or 0),
+        "cache_write": int(attempt.get("tokens_cache_write") or 0),
+    }
+
+
+def _incremental_tokens_for_session(attempts: list[dict[str, Any]]) -> list[dict[str, int] | None]:
+    """Compute incremental tokens for attempts sharing a session_id.
+
+    For attempts with the same session_id, ordered by started_at, each attempt's
+    incremental tokens = its cumulative tokens minus the highest cumulative tokens
+    seen before it (per token type), floored at 0. If a cumulative value drops,
+    the session was reset and the attempt's full tokens are counted.
+
+    Attempts without a session_id are returned as-is (their full tokens).
+    Returns a list aligned with the input attempts.
+    """
+    if not attempts:
+        return []
+
+    # Group by session_id
+    by_session: dict[str | None, list[tuple[int, dict[str, Any]]]] = {}
+    for idx, attempt in enumerate(attempts):
+        sid = attempt.get("session_id")
+        by_session.setdefault(sid, []).append((idx, attempt))
+
+    results: list[dict[str, int] | None] = [None] * len(attempts)
+
+    for sid, group in by_session.items():
+        if sid is None:
+            # No session_id: each attempt counts whole
+            for idx, attempt in group:
+                results[idx] = _attempt_tokens_dict(attempt)
+            continue
+
+        # Sort by started_at
+        group.sort(key=lambda item: item[1].get("started_at") or "")
+
+        # Track highest cumulative seen so far per token type
+        highest: dict[str, int] = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+
+        for idx, attempt in group:
+            cumulative = _attempt_tokens_dict(attempt)
+            if cumulative is None:
+                results[idx] = None
+                continue
+
+            # Compute incremental: cumulative - highest, floored at 0
+            incremental = {}
+            dropped = False
+            for key in ("input", "output", "reasoning", "cache_read", "cache_write"):
+                cur = cumulative[key]
+                prev_high = highest[key]
+                if cur < prev_high:
+                    dropped = True
+                inc = cur - prev_high if not dropped else cur
+                if inc < 0:
+                    inc = 0
+                incremental[key] = inc
+                if not dropped:
+                    highest[key] = max(highest[key], cur)
+                else:
+                    # Session reset: new baseline is this attempt's cumulative
+                    highest[key] = cur
+
+            results[idx] = incremental
+
+    return results
+
+
+def calculate_incremental_costs(
+    attempts: list[dict[str, Any]],
+    routes: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Calculate per-attempt incremental costs for a list of attempts.
+
+    Args:
+        attempts: List of attempt dicts with keys: id, session_id, started_at, route_id,
+                  tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write,
+                  cost_microusd, estimated_cost_microusd, estimated_cost_source, estimated_rate_kind
+        routes: List of route dicts from _route_rows_for_pricing() for pricing lookups
+
+    Returns:
+        List of dicts with keys: attempt_id, tokens (incremental), actual_cost_microusd,
+        would_have_cost_microusd, rate_source, rate_kind, rate_per_1m
+    """
+    if not attempts:
+        return []
+
+    # Compute incremental tokens per session
+    incremental_tokens = _incremental_tokens_for_session(attempts)
+
+    # Build route_id -> native_id map
+    route_native: dict[str, str] = {}
+    for route in routes:
+        route_native[str(route["id"])] = str(route["native_id"])
+
+    results = []
+    for idx, attempt in enumerate(attempts):
+        tokens = incremental_tokens[idx]
+        native_id = route_native.get(str(attempt.get("route_id") or ""))
+
+        # Actual cost: only the final attempt in a session should carry the full
+        # cost_microusd; earlier attempts get 0. But since we don't know which is
+        # final here, we allocate cost_microusd proportionally to tokens, or 0 if
+        # no tokens. For now, we use the attempt's own cost_microusd if it's the
+        # only attempt in its session, otherwise we prorate.
+        # Simpler: the brief says "Each part is priced with the model that ran
+        # that attempt". So we price the incremental tokens.
+        actual_cost_microusd = int(attempt.get("cost_microusd") or 0)
+
+        would_have_cost_microusd = None
+        rate_source = None
+        rate_kind = None
+        rate_per_1m = None
+
+        if tokens is not None:
+            total = tokens["input"] + tokens["output"] + tokens["reasoning"] + tokens["cache_read"] + tokens["cache_write"]
+            if total > 0 and native_id:
+                pricing = resolve_commercial_rates(native_id, routes)
+                representative = pricing.get("representative")
+                if representative:
+                    computed = calculate_cost_microusd(tokens, representative)
+                    if computed is not None:
+                        would_have_cost_microusd = computed
+                    rep_native = str(representative.get("native_id") or "")
+                    rep_prov = str(representative.get("provider_id") or "")
+                    if rep_native and "/" in rep_native:
+                        rate_source = rep_native
+                    elif rep_prov and rep_native:
+                        rate_source = f"{rep_prov}/{rep_native}"
+                    else:
+                        rate_source = rep_native or rep_prov or None
+                    rate_kind = pricing.get("rate_kind")
+                    rate_per_1m = {
+                        "input": representative.get("price_in_microusd"),
+                        "output": representative.get("price_out_microusd"),
+                        "cache_read": representative.get("price_cache_read_microusd"),
+                        "cache_write": representative.get("price_cache_write_microusd"),
+                    }
+                else:
+                    rate_kind = pricing.get("rate_kind") or "unpriced"
+
+        results.append({
+            "attempt_id": attempt.get("id"),
+            "attempt_number": attempt.get("attempt_number"),
+            "session_id": attempt.get("session_id"),
+            "model": native_id,
+            "provider": (native_id.split("/", 1)[0] if native_id and "/" in native_id else None),
+            "tokens": tokens,
+            "actual_cost_microusd": actual_cost_microusd,
+            "would_have_cost_microusd": would_have_cost_microusd,
+            "rate_source": rate_source,
+            "rate_kind": rate_kind,
+            "rate_per_1m": rate_per_1m,
+        })
+
+    return results

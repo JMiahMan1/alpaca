@@ -17,10 +17,11 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,7 @@ from .policy import (
 )
 from .pricing import (
     calculate_cost_microusd,
+    calculate_incremental_costs,
     canonical_model_key,
     extract_session_tokens,
     family_model_key,
@@ -1003,26 +1005,21 @@ class CuratorAPI:
         job_ids = [row["id"] for row in rows]
         marks = ", ".join("?" for _ in job_ids)
         attempts = self.store.fetchall(
-            "SELECT id, job_id, route_id, attempt_number, cost_microusd, tokens_in, tokens_out, tokens_reasoning,"
+            "SELECT id, job_id, route_id, attempt_number, session_id, started_at, cost_microusd, tokens_in, tokens_out, tokens_reasoning,"
             " tokens_cache_read, tokens_cache_write, estimated_cost_microusd, estimated_cost_source, estimated_rate_kind"
             f" FROM attempts WHERE job_id IN ({marks}) ORDER BY job_id, attempt_number",
             job_ids,
         )
         by_job: dict[str, list[dict[str, Any]]] = {}
-        route_ids: set[str] = set()
         for attempt in attempts:
             by_job.setdefault(str(attempt["job_id"]), []).append(attempt)
-            if attempt.get("route_id"):
-                route_ids.add(str(attempt["route_id"]))
-        route_native: dict[str, str] = {}
-        if route_ids:
-            rmarks = ", ".join("?" for _ in route_ids)
-            for r in self.store.fetchall(f"SELECT id, native_id FROM routes WHERE id IN ({rmarks})", sorted(route_ids)):
-                route_native[str(r["id"])] = str(r["native_id"])
         pricing_routes = self._route_rows_for_pricing()
 
         for row in rows:
             job_attempts = by_job.get(row["id"], [])
+            # Use the new incremental cost calculation
+            incremental_costs = calculate_incremental_costs(job_attempts, pricing_routes)
+
             attempt_costs = []
             total_tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}
             actual_cost_microusd = 0
@@ -1030,24 +1027,35 @@ class CuratorAPI:
             would_have_any = False
             would_source = None
             would_kind = None
-            for attempt in job_attempts:
-                native = route_native.get(str(attempt.get("route_id") or ""))
-                cost_row = self._attempt_cost_row(attempt, native, pricing_routes)
-                attempt_costs.append(cost_row)
-                tok = cost_row.get("tokens")
-                if tok:
+            for cost_row in incremental_costs:
+                # Convert to the format expected by the frontend
+                tokens = cost_row.get("tokens")
+                if tokens:
                     for k in ("input", "output", "reasoning", "cache_read", "cache_write", "total"):
-                        total_tokens[k] += int(tok.get(k) or 0)
-                actual_cost_microusd += int(attempt.get("cost_microusd") or 0)
-                if cost_row.get("would_have_cost_usd") is not None:
+                        total_tokens[k] += int(tokens.get(k) or 0)
+                actual_cost_microusd += int(cost_row.get("actual_cost_microusd") or 0)
+                if cost_row.get("would_have_cost_microusd") is not None:
                     would_have_any = True
-                    # reconstruct microusd from usd for summation precision? use representative calculation
-                    # easier: sum via usd then round
-                    would_cost_microusd_total += round(float(cost_row["would_have_cost_usd"]) * 1_000_000)
+                    would_cost_microusd_total += int(cost_row["would_have_cost_microusd"])
                     would_source = would_source or cost_row.get("rate_source")
                     would_kind = would_kind or cost_row.get("rate_kind")
                 elif cost_row.get("rate_kind"):
                     would_kind = would_kind or cost_row.get("rate_kind")
+
+                # Build attempt_costs entry in the format the frontend expects
+                attempt_costs.append({
+                    "attempt_id": cost_row.get("attempt_id"),
+                    "attempt_number": cost_row.get("attempt_number"),
+                    "model": cost_row.get("model"),
+                    "provider": cost_row.get("provider"),
+                    "tokens": tokens,
+                    "actual_cost_usd": round(int(cost_row.get("actual_cost_microusd") or 0) / 1_000_000, 6),
+                    "would_have_cost_usd": round(int(cost_row["would_have_cost_microusd"]) / 1_000_000, 6) if cost_row.get("would_have_cost_microusd") is not None else None,
+                    "rate_source": cost_row.get("rate_source"),
+                    "rate_kind": cost_row.get("rate_kind"),
+                    "rate_per_1m": cost_row.get("rate_per_1m"),
+                })
+
             row["tokens"] = total_tokens
             row["actual_cost_usd"] = round(actual_cost_microusd / 1_000_000, 6)
             row["would_have_cost_usd"] = round(would_cost_microusd_total / 1_000_000, 6) if would_have_any else None
@@ -1101,6 +1109,8 @@ class CuratorAPI:
                 native_id = str(row.get("native_id") or "")
                 pricing = self._pricing_for_native(native_id, routes) if native_id else {"rate_kind": "unpriced", "representative": None}
                 representative = pricing.get("representative")
+                if not isinstance(representative, dict):
+                    representative = None
                 estimated_cost = calculate_cost_microusd(tokens, representative)
                 source = None
                 if representative:
@@ -1213,6 +1223,302 @@ class CuratorAPI:
                 "last_seen_at": last_seen_at,
             })
         return {"count": len(models), "models": models}
+
+    def costs(
+        self,
+        *,
+        group: str | None = None,
+        from_date: str | None = None,
+        to_date: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Aggregate cost data from attempts, grouped by the specified dimension.
+
+        Args:
+            group: Grouping dimension - day, week, month, model, provider, project, job, kind, or None for overall
+            from_date: Filter attempts from this date (inclusive, ISO date)
+            to_date: Filter attempts to this date (inclusive, ISO date)
+            model: Filter by model native_id
+            provider: Filter by provider_id
+            project: Filter by project (worktree repo name)
+
+        Returns:
+            Dict with overall totals, rows (per group), series (daily split by top 6 models), and coverage info.
+        """
+        # Validate group parameter
+        valid_groups = {None, "day", "week", "month", "model", "provider", "project", "job", "kind"}
+        if group not in valid_groups:
+            raise ValueError(f"group must be one of: {', '.join(sorted(g for g in valid_groups if g))}")
+
+        # Build WHERE clause for filters
+        where_parts = []
+        params: list[Any] = []
+
+        if from_date:
+            where_parts.append("date(a.started_at) >= ?")
+            params.append(from_date)
+        if to_date:
+            where_parts.append("date(a.started_at) <= ?")
+            params.append(to_date)
+
+        # Join routes for model/provider/project filters
+        if model or provider or project:
+            where_parts.append("EXISTS (SELECT 1 FROM routes r WHERE r.id = a.route_id" + (
+                " AND r.native_id = ?" if model else "") + (
+                " AND r.provider_id = ?" if provider else "") + ")")
+            if model:
+                params.append(model)
+            if provider:
+                params.append(provider)
+            # project filter requires joining jobs table for worktree
+            if project:
+                where_parts.append("EXISTS (SELECT 1 FROM jobs j WHERE j.id = a.job_id AND j.worktree LIKE ?)")
+                params.append(f"%/{project}")
+
+        where_sql = " WHERE " + " AND ".join(where_parts) if where_parts else ""
+
+        # Get all attempts with route and job info needed for grouping
+        base_sql = f"""
+            SELECT
+                a.id,
+                a.job_id,
+                a.route_id,
+                a.attempt_number,
+                a.session_id,
+                a.started_at,
+                a.cost_microusd,
+                a.tokens_in,
+                a.tokens_out,
+                a.tokens_reasoning,
+                a.tokens_cache_read,
+                a.tokens_cache_write,
+                r.native_id,
+                r.provider_id,
+                j.worktree,
+                j.kind
+            FROM attempts a
+            LEFT JOIN routes r ON r.id = a.route_id
+            LEFT JOIN jobs j ON j.id = a.job_id
+            {where_sql}
+            ORDER BY a.started_at
+        """
+        attempts = self.store.fetchall(base_sql, params)
+
+        if not attempts:
+            return {
+                "overall": self._empty_overall(),
+                "rows": [],
+                "series": [],
+                "coverage": self._empty_coverage(),
+            }
+
+        # Calculate incremental costs for all attempts
+        pricing_routes = self._route_rows_for_pricing()
+        incremental_costs = calculate_incremental_costs(attempts, pricing_routes)
+
+        # Build a map from attempt id to incremental cost result
+        cost_by_attempt_id = {str(c["attempt_id"]): c for c in incremental_costs}
+
+        # Determine grouping key for each attempt
+        from datetime import datetime
+
+        def group_key(attempt: dict[str, Any], cost: dict[str, Any]) -> str:
+            started = attempt.get("started_at") or ""
+            try:
+                dt = datetime.fromisoformat(started.replace("Z", "+00:00"))
+            except Exception:
+                dt = datetime.now(UTC)
+
+            if group == "day":
+                return dt.date().isoformat()
+            elif group == "week":
+                # Week starting Monday
+                monday = dt - timedelta(days=dt.weekday())
+                return monday.date().isoformat()
+            elif group == "month":
+                return dt.strftime("%Y-%m")
+            elif group == "model":
+                return cost.get("model") or attempt.get("native_id") or "unknown"
+            elif group == "provider":
+                return cost.get("provider") or attempt.get("provider_id") or "unknown"
+            elif group == "project":
+                worktree = attempt.get("worktree") or ""
+                # Extract repo name from worktree path
+                parts = [p for p in worktree.split("/") if p]
+                return parts[-1] if parts else "unknown"
+            elif group == "job":
+                return attempt.get("job_id") or "unknown"
+            elif group == "kind":
+                return attempt.get("kind") or "unknown"
+            else:
+                return "overall"
+
+        # Aggregate
+
+        aggregates: dict[str, dict[str, Any]] = defaultdict(lambda: {
+            "paid_microusd": 0,
+            "would_have_cost_microusd": 0,
+            "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0},
+            "attempts": 0,
+            "jobs": set(),
+            "models": defaultdict(int),  # for series
+        })
+
+        for attempt in attempts:
+            aid = str(attempt["id"])
+            cost = cost_by_attempt_id.get(aid)
+            if not cost:
+                continue
+            key = group_key(attempt, cost)
+
+            agg = aggregates[key]
+            agg["paid_microusd"] += int(attempt.get("cost_microusd") or 0)
+            if cost.get("would_have_cost_microusd") is not None:
+                agg["would_have_cost_microusd"] += int(cost["would_have_cost_microusd"])
+            tokens = cost.get("tokens")
+            if tokens:
+                for k in ("input", "output", "reasoning", "cache_read", "cache_write", "total"):
+                    agg["tokens"][k] += int(tokens.get(k) or 0)
+            agg["attempts"] += 1
+            if attempt.get("job_id"):
+                agg["jobs"].add(attempt["job_id"])
+            model_name = cost.get("model") or attempt.get("native_id") or "unknown"
+            agg["models"][model_name] += int(tokens.get("total") or 0) if tokens else 0
+
+        # Build rows sorted appropriately
+        rows = []
+        for key, agg in sorted(aggregates.items(), key=lambda item: (
+            item[0] if group in ("day", "week", "month") else -item[1]["would_have_cost_microusd"]
+        )):
+            rows.append({
+                "group": key,
+                "paid_usd": round(agg["paid_microusd"] / 1_000_000, 6),
+                "would_have_cost_usd": round(agg["would_have_cost_microusd"] / 1_000_000, 6),
+                "tokens": agg["tokens"],
+                "attempts": agg["attempts"],
+                "jobs": len(agg["jobs"]),
+            })
+
+        # Sort rows
+        if group in ("day", "week", "month"):
+            rows.sort(key=lambda r: r["group"])
+        else:
+            rows.sort(key=lambda r: (-r["would_have_cost_usd"] or 0, r["group"]))
+
+        # Build series (daily split by top 6 models)
+        series = []
+        if group in (None, "day", "week", "month"):
+            # Get daily aggregates per model
+            daily_model: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+            daily_total: dict[str, int] = defaultdict(int)
+
+            for attempt in attempts:
+                aid = str(attempt["id"])
+                cost = cost_by_attempt_id.get(aid)
+                if not cost:
+                    continue
+                started = attempt.get("started_at") or ""
+                try:
+                    dt = datetime.fromisoformat(started.replace("Z", "+00:00"))
+                except Exception:
+                    continue
+                day_key = dt.date().isoformat()
+                model_name = cost.get("model") or attempt.get("native_id") or "unknown"
+                tokens = cost.get("tokens")
+                total = int(tokens.get("total") or 0) if tokens else 0
+                daily_model[day_key][model_name] += total
+                daily_total[day_key] += total
+
+            # Find top 6 models overall
+            model_totals: dict[str, int] = defaultdict(int)
+            for day_models in daily_model.values():
+                for model_name, total in day_models.items():
+                    model_totals[model_name] += total
+            top_models = sorted(model_totals, key=model_totals.get, reverse=True)[:6]
+            top_set = set(top_models)
+
+            for day in sorted(daily_model.keys()):
+                entry = {"date": day}
+                other = 0
+                for model_name, total in daily_model[day].items():
+                    if model_name in top_set:
+                        entry[model_name] = total
+                    else:
+                        other += total
+                if other:
+                    entry["Other"] = other
+                series.append(entry)
+
+        # Coverage info
+        total_attempts = len(attempts)
+        attempts_with_tokens = sum(1 for a in attempts if any(
+            a.get(k) is not None for k in ("tokens_in", "tokens_out", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write")
+        ))
+        attempts_priced = sum(1 for c in incremental_costs if c.get("would_have_cost_microusd") is not None)
+
+        # Earliest date with tokens
+        first_token_date = None
+        for attempt in attempts:
+            if any(attempt.get(k) is not None for k in ("tokens_in", "tokens_out", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write")):
+                started = attempt.get("started_at") or ""
+                try:
+                    dt = datetime.fromisoformat(started.replace("Z", "+00:00"))
+                    first_token_date = dt.date().isoformat()
+                    break
+                except Exception:
+                    pass
+
+        coverage = {
+            "recorded_since": first_token_date,
+            "attempts_without_tokens": total_attempts - attempts_with_tokens,
+            "attempts_without_price": total_attempts - attempts_priced,
+        }
+
+        # Overall totals
+        overall_paid = sum(a["paid_microusd"] for a in aggregates.values())
+        overall_would = sum(a["would_have_cost_microusd"] for a in aggregates.values())
+        overall_tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}
+        for a in aggregates.values():
+            for k in overall_tokens:
+                overall_tokens[k] += a["tokens"][k]
+        overall_jobs = set()
+        for a in aggregates.values():
+            overall_jobs.update(a["jobs"])
+
+        overall = {
+            "paid_usd": round(overall_paid / 1_000_000, 6),
+            "would_have_cost_usd": round(overall_would / 1_000_000, 6),
+            "saved_usd": round((overall_would - overall_paid) / 1_000_000, 6),
+            "tokens": overall_tokens,
+            "attempts": total_attempts,
+            "jobs": len(overall_jobs),
+        }
+
+        return {
+            "overall": overall,
+            "rows": rows,
+            "series": series,
+            "coverage": coverage,
+        }
+
+    def _empty_overall(self) -> dict[str, Any]:
+        return {
+            "paid_usd": 0.0,
+            "would_have_cost_usd": 0.0,
+            "saved_usd": 0.0,
+            "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0},
+            "attempts": 0,
+            "jobs": 0,
+        }
+
+    def _empty_coverage(self) -> dict[str, Any]:
+        return {
+            "recorded_since": None,
+            "attempts_without_tokens": 0,
+            "attempts_without_price": 0,
+        }
 
     def model_detail(self, model_query: str) -> dict[str, Any] | None:
         """Model card + live usage + comparison for one model/canonical key."""
