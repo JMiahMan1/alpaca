@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from .compact import compact_selection_row
 from .probes import RouteProbeState
 from .provider_status import provider_vision_caveat
 from .scoring import (
@@ -759,9 +760,11 @@ def select(
     if not eligible:
         reasons = [f"no eligible route meets capability floor for {kind_for_floor}"]
         selection_id = new_id("sel")
+        stamp = utc_now_iso()
+        ranked_json, excluded_json = compact_selection_row([], [item.as_dict() for item in excluded])
         store.execute(
             "INSERT INTO selections (id, request_metadata_json, policy_version, scoring_version, ranked_json,"
-            " excluded_json, free_certificate_id, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            " excluded_json, free_certificate_id, created_at, shrunk_at) VALUES (?,?,?,?,?,?,?,?,?)",
             (
                 selection_id,
                 json.dumps(
@@ -778,10 +781,11 @@ def select(
                 ),
                 POLICY_VERSION,
                 SCORING_VERSION,
-                json.dumps([], sort_keys=True),
-                json.dumps([item.as_dict() for item in excluded], sort_keys=True),
+                ranked_json,
+                excluded_json,
                 None,
-                utc_now_iso(),
+                stamp,
+                stamp,
             ),
         )
         return Selection(
@@ -893,9 +897,13 @@ def select(
                 )
 
     selection_id = new_id("sel")
+    stamp = utc_now_iso()
+    ranked_json, excluded_json = compact_selection_row(
+        [candidate.as_dict() for candidate in ranked], [item.as_dict() for item in excluded]
+    )
     store.execute(
         "INSERT INTO selections (id, request_metadata_json, policy_version, scoring_version, ranked_json,"
-        " excluded_json, free_certificate_id, created_at) VALUES (?,?,?,?,?,?,?,?)",
+        " excluded_json, free_certificate_id, created_at, shrunk_at) VALUES (?,?,?,?,?,?,?,?,?)",
         (
             selection_id,
             json.dumps(
@@ -912,10 +920,11 @@ def select(
             ),
             POLICY_VERSION,
             SCORING_VERSION,
-            json.dumps([candidate.as_dict() for candidate in ranked], sort_keys=True),
-            json.dumps([item.as_dict() for item in excluded], sort_keys=True),
+            ranked_json,
+            excluded_json,
             certificate.job_id if certificate else None,
-            utc_now_iso(),
+            stamp,
+            stamp,
         ),
     )
     reasons.append(f"{len(eligible)} eligible, {len(excluded)} excluded")

@@ -664,6 +664,22 @@ def _migration_018(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_019(conn: sqlite3.Connection) -> None:
+    # The small-database work: a marker column so the background shrink pass
+    # (curator/shrink.py) finds only the rows it has not compacted yet, and
+    # partial indexes that stay small because compacted rows leave the index.
+    # New rows are written in the compact shape and marked at insert
+    # (curator/compact.py), so the pass only ever rewrites the old rows.
+    conn.executescript(
+        """
+        ALTER TABLE selections ADD COLUMN shrunk_at TEXT;
+        ALTER TABLE job_events ADD COLUMN shrunk_at TEXT;
+        CREATE INDEX selections_shrink_pending ON selections(shrunk_at, id) WHERE shrunk_at IS NULL;
+        CREATE INDEX job_events_shrink_pending ON job_events(shrunk_at, type) WHERE shrunk_at IS NULL;
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -683,6 +699,7 @@ _MIGRATIONS: Sequence = (
     _migration_016,
     _migration_017,
     _migration_018,
+    _migration_019,
 )
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API
@@ -810,6 +827,37 @@ class Store:
     def schema_version(self) -> int:
         return int(self.conn.execute("PRAGMA user_version").fetchone()[0])
 
+    # ------------------------------------------------------------ size stats
+    def database_size(self) -> dict[str, int]:
+        """The file's size and what a rebuild would give back; instant, for /health."""
+        free_pages = int(self.conn.execute("PRAGMA freelist_count").fetchone()[0])
+        page_size = int(self.conn.execute("PRAGMA page_size").fetchone()[0])
+        size = self.path.stat().st_size if self.path.exists() else 0
+        return {"size_bytes": size, "reclaimable_bytes": free_pages * page_size}
+
+    def database_stats(self) -> dict[str, Any]:
+        """The size of the database file and its largest tables, for /api/database.
+
+        ``size_bytes`` is the main database file on disk (the WAL is separate
+        and transient). ``largest_tables`` comes from the ``dbstat`` virtual
+        table; a SQLite build without it reports an empty list rather than
+        guessing, and the health answer says so.
+        """
+        size = self.path.stat().st_size if self.path.exists() else 0
+        tables: list[dict[str, Any]] = []
+        unavailable = False
+        try:
+            rows = self.fetchall(
+                "SELECT name, SUM(pgsize) AS bytes FROM dbstat GROUP BY name ORDER BY bytes DESC LIMIT 5"
+            )
+            tables = [{"table": str(row["name"]), "bytes": int(row["bytes"] or 0)} for row in rows]
+        except sqlite3.Error:
+            unavailable = True
+        stats: dict[str, Any] = {"size_bytes": size, "largest_tables": tables}
+        if unavailable:
+            stats["largest_tables_error"] = "dbstat unavailable in this SQLite build"
+        return stats
+
     # ------------------------------------------------------------- transactions
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -865,10 +913,13 @@ class Store:
                 "SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM job_events WHERE job_id=?",
                 (job_id,),
             ).fetchone()
+            # Every new event is written in its current (compact) shape and
+            # marked at insert, so the background shrink pass only ever
+            # rewrites the old rows that predate this marker (migration 019).
             conn.execute(
-                "INSERT INTO job_events (job_id, sequence, type, payload_json, created_at, dedupe_key)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (job_id, row["next"], event_type, payload_json, stamp, dedupe_key),
+                "INSERT INTO job_events (job_id, sequence, type, payload_json, created_at, dedupe_key, shrunk_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (job_id, row["next"], event_type, payload_json, stamp, dedupe_key, stamp),
             )
         return {
             "job_id": job_id,
