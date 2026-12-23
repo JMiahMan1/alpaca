@@ -1365,18 +1365,50 @@ function buildReviewQueueItem(review) {
     </button>`;
 }
 
+// Create a review queue item as a DOM element (for browser rendering without innerHTML)
+function createReviewQueueItemElement(review) {
+    const id = escapeHtml(review.job_id);
+    const title = escapeHtml((review.title || '').trim() || review.job_id);
+    const why = escapeHtml(review.why || '');
+    const question = escapeHtml(review.question || '');
+    const size = `+${review.additions || 0} -${review.deletions || 0}`;
+    const age = review.updated_at ? relTime(review.updated_at) : '';
+    
+    const btn = createElement('button', 'curator-review-queue-item', null, {
+        dataset: { reviewJob: id },
+        attributes: { type: 'button', title: why }
+    });
+    
+    const titleDiv = createElement('div', 'curator-review-queue-title', title);
+    const whyDiv = createElement('div', 'curator-review-queue-why', why);
+    const questionDiv = createElement('div', 'curator-review-queue-question', question);
+    const metaDiv = createElement('div', 'curator-review-queue-meta', `${size} • ${age}`);
+    
+    btn.append(titleDiv, whyDiv, questionDiv, metaDiv);
+    return btn;
+}
+
 function renderReviewQueue(reviews) {
     const container = document.getElementById('curator-review-queue');
     if (!container) return;
     const waiting = reviews.filter(r => r.state === 'waiting');
     if (!waiting.length) {
-        container.innerHTML = '';
+        container.replaceChildren();
         container.classList.add('d-none');
         return;
     }
     container.classList.remove('d-none');
-    container.innerHTML = `<div class="curator-review-queue-header">Needs your review (${waiting.length})</div>
-        <div class="curator-review-queue-list">${waiting.map(buildReviewQueueItem).join('')}</div>`;
+    
+    // Build using DOM elements
+    const header = createElement('div', 'curator-review-queue-header', `Needs your review (${waiting.length})`);
+    const list = createElement('div', 'curator-review-queue-list');
+    waiting.forEach(review => {
+        list.appendChild(createReviewQueueItemElement(review));
+    });
+    
+    container.replaceChildren(header, list);
+    
+    // Attach click handlers
     container.querySelectorAll('[data-review-job]').forEach(btn => {
         btn.onclick = () => {
             const jobId = btn.dataset.reviewJob;
