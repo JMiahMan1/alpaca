@@ -1472,3 +1472,27 @@ created, before every job that was still waiting. After a power cut or a kill,
 interrupted jobs are queued again too. A job that finished before it could be
 stopped stays finished, and one job that cannot be read is marked failed without
 keeping the service from starting.
+
+## 22. One session per job, whatever model works in it
+
+A job keeps its session for its whole life. When a model runs out of free quota,
+turns paid, stops answering, fails its checks or loses its connection, the next
+model goes on in the same session, on OpenCode and on PI. The same holds after a
+stall, after waiting in the queue, after a restart, and for a sent-back or
+follow-up job in the same worktree. The AI reviewer keeps its own session.
+
+**The session has no size limit.** Models that hold the whole session are tried
+first. When only a smaller model is free, it works in a compacted copy, made by a
+model that can read all of it. The full session is never shortened, and the small
+model can read it as a file.
+
+**A new session** is started only when the old one no longer exists, two providers
+refused its content, three different models in a row could not work in it, or no
+model could make a copy small enough. A worker that has earlier sessions behind it
+finds them as text files in `.curator-reports/sessions/` (never committed, secrets
+removed), with an `INDEX.md`, and every prompt it gets reminds it to look there.
+
+Sessions of open jobs, and the newest one of each worktree, are kept by the
+cleanup sweep however long they are idle. The events `SESSION_CARRIED`,
+`SESSION_COMPACTED` and `SESSION_NEW` (with the reason) show what happened, and
+`GET /api/jobs/{id}` has `sessions_used`.
