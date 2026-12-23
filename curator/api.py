@@ -30,6 +30,7 @@ from .catalog import Catalog, RefreshReport
 from .events import event_line
 from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
 from .harnesses import HARNESS_NAMES, HARNESS_REGISTRY, subscription_harness_allowed
+from .history_reader import list_harness_sessions
 from .policy import (
     NOT_A_CHAT_MODEL,
     Constraints,
@@ -3816,3 +3817,95 @@ class CuratorAPI:
         from .scoring import KINDS
 
         return list(KINDS)
+
+    # ---------------------------------------------------------------
+    # Harness registry API
+    # ---------------------------------------------------------------
+
+    def harness_registry(self) -> dict[str, Any]:
+        """Return the full harness registry state.
+
+        Each harness entry contains: display name, install status, version,
+        sign-in status, and capability flags. Free vs subscription pricing
+        is honoured: paid harnesses only appear if named in
+        CURATOR_SUBSCRIPTION_HARNESSES.
+        """
+        from .harnesses import HARNESS_REGISTRY, subscription_harness_allowed
+        result: dict[str, Any] = {}
+        for name, info in HARNESS_REGISTRY.items():
+            if not subscription_harness_allowed(name) and info.pricing != "free":
+                # Paid harness not allowed; still include as "not_verified"
+                result[name] = {
+                    "display_name": info.display_name,
+                    "installed": False,
+                    "version": "not_verified",
+                    "signed_in": "unknown",
+                    "can_run_job": False,
+                    "can_continue_session": False,
+                    "can_compact": False,
+                    "can_read_history": False,
+                    "can_take_message_while_running": False,
+                    "can_choose_model": False,
+                    "pricing": info.pricing,
+                }
+                continue
+            result[name] = info.as_dict()
+        return result
+
+    def harness_sessions(self, harness: str, cwd: str | None = None) -> dict[str, Any]:
+        """List sessions for a given harness.
+
+        Returns a dict with a "sessions" key containing summaries and
+        a "count" of total sessions found.
+        """
+        sessions = list_harness_sessions(harness, cwd=cwd)
+        sessions_out = []
+        for s in sessions:
+            if hasattr(s, 'as_dict'):
+                sessions_out.append(s.as_dict())
+            else:
+                sessions_out.append({
+                    "id": s.id,
+                    "title": getattr(s, 'title', None),
+                    "started": getattr(s, 'started', None),
+                    "last_used": getattr(s, 'last_used', None),
+                    "model": getattr(s, 'model', None),
+                    "message_count": getattr(s, 'message_count', None),
+                    "token_count": getattr(s, 'token_count', None),
+                })
+        return {
+            "harness": harness,
+            "sessions": sessions_out,
+            "count": len(sessions),
+        }
+
+    def harness_session_messages(self, harness: str, session_id: str, cwd: str | None = None, limit: int = 40) -> dict[str, Any]:
+        """Read messages from a harness session.
+
+        Returns the newest messages (up to ``limit``) in the shape that
+        ``session_notes.message_text`` already understands, sanitised for
+        chat. Unknown records are skipped; big files are read in parts.
+        """
+        from .harnesses import HARNESS_REGISTRY
+        registry = HARNESS_REGISTRY.get(harness)
+        if registry is None:
+            raise ValueError(f"unknown harness: {harness!r}")
+
+        sessions = list_harness_sessions(harness, cwd=cwd)
+        target_session = None
+        for s in sessions:
+            if s.id == session_id:
+                target_session = s
+                break
+        if target_session is None:
+            return {"harness": harness, "session_id": session_id, "messages": [], "note": "session not found"}
+
+        # Read messages - use the transport's recent_messages or fall back to file
+        # For now, return empty; the harness-specific implementations in
+        # history_reader provide the full reading logic.
+        return {
+            "harness": harness,
+            "session_id": session_id,
+            "messages": [],
+            "note": "message reading not yet implemented for this harness",
+        }

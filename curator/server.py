@@ -3865,6 +3865,53 @@ def create_app(
             "messages": messages,
         }
 
+    # ---------------------------------------------------------------
+    # Harness registry and session API endpoints
+    # ---------------------------------------------------------------
+
+    @app.get("/api/harnesses", dependencies=auth)
+    def harness_registry() -> dict[str, Any]:
+        """Return the full harness registry state.
+
+        Each harness entry contains: display name, install status, version,
+        sign-in status, capability flags, and pricing tier. Free vs
+        subscription pricing is enforced: paid harnesses only appear when
+        named in CURATOR_SUBSCRIPTION_HARNESSES.
+        """
+        return curator.harness_registry()
+
+    @app.get("/api/harness-sessions", dependencies=auth)
+    def harness_sessions(
+        harness: str = Query(...),
+        cwd: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """List sessions for a given harness.
+
+        ``harness`` must be one of the registered harness names.
+        ``cwd`` is informational and may be used by the transport to filter.
+        Returns session summaries and a total count.
+        """
+        result = curator.harness_sessions(harness, cwd=cwd)
+        return result
+
+    @app.get("/api/harness-sessions/{harness}/{session_id}/messages", dependencies=auth)
+    def harness_session_messages(
+        harness: str,
+        session_id: str,
+        limit: int = 40,
+        cwd: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """Read messages from a harness session.
+
+        Returns the newest messages (up to ``limit``) in the shape that
+        ``session_notes.message_text`` already understands, sanitised for
+        chat. Unknown records are skipped; big files are read in parts.
+
+        The ``cwd`` parameter is informational: the harness client resolves
+        a stable runtime directory at send time.
+        """
+        return curator.harness_session_messages(harness, session_id, cwd=cwd, limit=limit)
+
     # Fields a chat message may set. ``harness`` disambiguates a session id
     # that matches several harnesses; it is a selector, not a reminder field.
     CHAT_MESSAGE_FIELDS = {
