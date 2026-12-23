@@ -2021,6 +2021,127 @@ function initReviewPage(jobId) {
     if (backBtn) {
         backBtn.onclick = showCuratorView;
     }
+    // Keyboard navigation shortcuts (j/k for files, c for comment, ? for help)
+    attachKeyboardNav();
+}
+
+// Attach keyboard navigation event listeners.
+function attachKeyboardNav() {
+    if (reviewState.keyboardNavAttached) return;
+    document.addEventListener('keydown', handleKeyboardNav);
+    reviewState.keyboardNavAttached = true;
+}
+
+function detachKeyboardNav() {
+    if (reviewState.keyboardNavAttached) {
+        document.removeEventListener('keydown', handleKeyboardNav);
+        reviewState.keyboardNavAttached = false;
+    }
+}
+
+function handleKeyboardNav(e) {
+    // Only handle shortcuts when the review page is active
+    if (!reviewState.jobId) return;
+
+    const key = e.key;
+
+    // j/k navigation between files in the changes tab
+    if (reviewState.activeTab === 'changes') {
+        const fileListItems = document.querySelectorAll('.curator-file-list-item');
+        if (key === 'j') {
+            e.preventDefault();
+            // Find the currently active/focused item
+            const focused = document.activeElement;
+            let nextIndex = 0;
+            if (focused && focused.classList.contains('curator-file-list-item')) {
+                const currentIdx = Array.from(fileListItems).indexOf(focused);
+                nextIndex = currentIdx + 1;
+            } else {
+                nextIndex = 0; // start from first
+            }
+            if (nextIndex < fileListItems.length) {
+                fileListItems[nextIndex].focus();
+            }
+            return;
+        }
+        if (key === 'k') {
+            e.preventDefault();
+            const focused = document.activeElement;
+            let nextIndex = 0;
+            if (focused && focused.classList.contains('curator-file-list-item')) {
+                const currentIdx = Array.from(fileListItems).indexOf(focused);
+                nextIndex = currentIdx - 1;
+            } else {
+                nextIndex = fileListItems.length - 1; // start from last
+            }
+            if (nextIndex >= 0) {
+                fileListItems[nextIndex].focus();
+            }
+            return;
+        }
+    }
+
+    // c key: focus on comments (switch to conversation tab or focus comment area)
+    if (key === 'c') {
+        e.preventDefault();
+        if (reviewState.activeTab === 'changes') {
+            switchTab('conversation');
+        } else {
+            // Focus the first comment textarea if on conversation tab
+            const firstTextarea = document.querySelector('.curator-comment-input');
+            if (firstTextarea) firstTextarea.focus();
+        }
+        return;
+    }
+
+    // ? key: show keyboard shortcuts help
+    if (key === '?') {
+        e.preventDefault();
+        showKeyboardHelp();
+        return;
+    }
+}
+
+function showKeyboardHelp() {
+    const existing = document.getElementById('curator-keyboard-help');
+    if (existing) {
+        existing.remove();
+        return;
+    }
+    const panel = createElement('div', 'curator-verdict-panel d-none', null, {
+        role: 'dialog',
+        'aria-modal': 'true'
+    });
+    panel.setAttribute('aria-labelledby', 'curator-verdict-title');
+    const title = createElement('h3', 'curator-verdict-title', 'Keyboard Shortcuts');
+    const shortcuts = createElement('div', 'curator-muted');
+    shortcuts.innerHTML = [
+        '<kbd>j</kbd>: Down (next file)',
+        '<kbd>k</kbd>: Up (previous file)',
+        '<kbd>c</kbd>: Comments / conversation',
+        '<kbd>?</kbd>: This help'
+    ].join('<br>');
+    const actions = createElement('div', 'curator-verdict-actions');
+    const closeBtn = createElement('button', 'btn btn-secondary', 'Close', {
+        attributes: { type: 'button' }
+    });
+    closeBtn.style.minWidth = '80px';
+    closeBtn.style.minHeight = '36px';
+    actions.append(closeBtn);
+    panel.append(title, shortcuts, actions);
+    document.body.appendChild(panel);
+    panel.classList.remove('d-none');
+
+    const handleClose = () => {
+        panel.classList.add('d-none');
+        setTimeout(() => panel.remove(), 150);
+    };
+    closeBtn.onclick = handleClose;
+    panel.addEventListener('click', (e) => {
+        if (e.target === closeBtn || e.target === panel) handleClose();
+    });
+    const focusables = panel.querySelectorAll('button, [tabindex]');
+    if (focusables.length > 0) focusables[0].focus();
 }
 
 // Export pure functions for node tests
