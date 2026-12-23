@@ -507,7 +507,9 @@ def create_test_app(tmp_path: Path):
     brief_dir = tmp_path / "briefs"
     brief_dir.mkdir()
 
-    app = create_app(api=api, store=store, job_runner=None, brief_dir=brief_dir)
+    # A sent-back job is started again by a background thread. Here that run does
+    # nothing, so the job stays queued and its state does not depend on timing.
+    app = create_app(api=api, store=store, job_runner=lambda *_args: None, brief_dir=brief_dir)
     client = TestClient(app)
     return client, store, api
 
@@ -597,9 +599,7 @@ class TestCodeReviewAPIIntegration:
         assert data["verdict"] == "send_back"
         assert data["state"] == "queued"
 
-        # The verdict returns state="queued" before the background fixup runs.
-        # The background fixup will fail (no real harness), so we manually set
-        # the state to awaiting_review to simulate a successful fixup completion.
+        # Stand in for the second attempt finishing.
         store.execute("UPDATE jobs SET state='awaiting_review', updated_at=? WHERE id=?", ("2024-01-02T00:00:00+00:00", job_id))
 
         # Now check GET /api/reviews (state=waiting) - job should appear
