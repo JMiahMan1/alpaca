@@ -560,7 +560,7 @@ function saveViewedFiles() {
 function renderTabs() {
     const tabs = document.getElementById('curator-review-tabs');
     if (!tabs) return;
-    tabs.innerHTML = ''; // Clear first
+    tabs.replaceChildren(); // Clear first
     const tabItems = [
         { id: 'changes', label: 'Changes', count: reviewState.review?.files?.length || 0 },
         { id: 'commits', label: 'Commits', count: reviewState.review?.commits?.length || 0 },
@@ -585,7 +585,7 @@ function renderTabs() {
 function renderTabContent() {
     const container = document.getElementById('curator-review-tab-content');
     if (!container) return;
-    container.innerHTML = '';
+    container.replaceChildren();
     let content;
     if (reviewState.activeTab === 'changes') {
         content = renderChangesTab(reviewState.review, reviewState.comments, reviewState.headSha, reviewState.viewedFiles);
@@ -756,7 +756,7 @@ function attachListeners() {
 function renderVerdictBar() {
     const bar = document.getElementById('curator-review-verdict-bar');
     if (!bar) return;
-    bar.innerHTML = '';
+    bar.replaceChildren();
     const actions = createElement('div', 'curator-review-verdict-actions');
     
     const isAwaiting = reviewState.review && (reviewState.review.state === 'awaiting_review' || reviewState.review.state === 'needs_human');
@@ -859,8 +859,21 @@ async function submitVerdict(verdict, extraBody) {
 
     setStatus(`Submitting ${verdict}...`);
     showLoading(true);
+    
+    // Use a per-panel idempotency key stored in reviewState
+    if (!reviewState.verdictIdempotencyKeys) {
+        reviewState.verdictIdempotencyKeys = {};
+    }
+    if (!reviewState.verdictIdempotencyKeys[verdict]) {
+        reviewState.verdictIdempotencyKeys[verdict] = `${reviewState.jobId}-${verdict}-${crypto.randomUUID()}`;
+    }
+    const idempotencyKey = reviewState.verdictIdempotencyKeys[verdict];
+    
+    // Disable verdict buttons while sending
+    const verdictButtons = document.querySelectorAll('[data-verdict]');
+    verdictButtons.forEach(btn => { btn.disabled = true; });
+    
     try {
-        const idempotencyKey = `${reviewState.jobId}-${verdict}-${Date.now()}`;
         await postJson(`jobs/${encodeURIComponent(reviewState.jobId)}/verdict`, {
             verdict,
             body: extraBody?.body || '',
@@ -870,6 +883,8 @@ async function submitVerdict(verdict, extraBody) {
         setStatus('Verdict submitted');
         // Clear drafts on successful verdict
         localStorage.removeItem(`curator-drafts-${reviewState.jobId}`);
+        // Clear the used idempotency key so a new panel gets a new key
+        delete reviewState.verdictIdempotencyKeys[verdict];
         await loadReview();
     } catch (err) {
         if (err.status === 409 && err.data && err.data.head_sha) {
@@ -883,6 +898,7 @@ async function submitVerdict(verdict, extraBody) {
         }
     } finally {
         showLoading(false);
+        verdictButtons.forEach(btn => { btn.disabled = false; });
     }
 }
 
@@ -1010,10 +1026,14 @@ function openEditor() {
 async function loadEditorFiles() {
     const container = document.getElementById('curator-editor-files');
     if (!container) return;
-    container.innerHTML = '<div class="curator-muted" style="padding:1rem;">Loading files...</div>';
+    container.replaceChildren(createElement('div', 'curator-muted', 'Loading files...', {
+        style: 'padding:1rem;'
+    }));
     
     if (!reviewState.review || !reviewState.review.files) {
-        container.innerHTML = '<div class="curator-muted" style="padding:1rem;">No files in this review.</div>';
+        container.replaceChildren(createElement('div', 'curator-muted', 'No files in this review.', {
+            style: 'padding:1rem;'
+        }));
         return;
     }
     
@@ -1042,14 +1062,16 @@ async function loadEditorFiles() {
             selectEditorFile(0);
         }
     } catch (err) {
-        container.innerHTML = `<div class="curator-error" style="padding:1rem;">Failed to load files: ${err.message}</div>`;
+        container.replaceChildren(createElement('div', 'curator-error', 'Failed to load files: ' + err.message, {
+            style: 'padding:1rem;'
+        }));
     }
 }
 
 function renderEditorFileList() {
     const container = document.getElementById('curator-editor-files');
     if (!container) return;
-    container.innerHTML = '';
+    container.replaceChildren();
     
     reviewState.editorFiles.forEach((file, index) => {
         const item = createElement('button', `curator-editor-file-item ${index === reviewState.editorCurrentFile ? 'active' : ''}`, '', {
@@ -1121,9 +1143,10 @@ function updateLineNumbers() {
     
     const lines = textarea.value.split('\n');
     const lineHeight = 1.6; // em
-    const fontSize = 0.8; // rem
     // Simple approach: just show line numbers
-    lineNumbersEl.innerHTML = lines.map((_, i) => `<div style="height:${lineHeight}em; line-height:${lineHeight}em; padding-right:0.5rem;">${i + 1}</div>`).join('');
+    lineNumbersEl.replaceChildren(...lines.map((_, i) => createElement('div', null, String(i + 1), {
+        style: 'height:' + lineHeight + 'em; line-height:' + lineHeight + 'em; padding-right:0.5rem;'
+    })));
 }
 
 function updateDiffPreview() {
@@ -1138,50 +1161,96 @@ function updateDiffPreview() {
         diffEl.classList.remove('d-none');
         const original = reviewState.editorOriginalContent;
         const current = textarea.value;
-        const diff = computeDiff(original, current);
-        diffContentEl.innerHTML = diff;
+        const diffLines = computeDiff(original, current);
+        diffContentEl.replaceChildren(renderDiff(diffLines));
     } else {
         diffEl.classList.add('d-none');
     }
 }
 
+// Proper LCS-based line diff with size limit
+const COMPUTE_DIFF_MAX_LINES = 5000;
+
 function computeDiff(oldText, newText) {
     const oldLines = oldText.split('\n');
     const newLines = newText.split('\n');
-    const maxLines = Math.max(oldLines.length, newLines.length);
     
-    let html = '';
-    let i = 0, j = 0;
+    // Size limit
+    if (oldLines.length > COMPUTE_DIFF_MAX_LINES || newLines.length > COMPUTE_DIFF_MAX_LINES) {
+        return [{ type: 'error', text: 'Diff too large to display (max ' + COMPUTE_DIFF_MAX_LINES + ' lines)' }];
+    }
     
-    while (i < oldLines.length || j < newLines.length) {
-        if (i < oldLines.length && j < newLines.length && oldLines[i] === newLines[j]) {
-            html += `<div style="color:#64748b;">  ${escapeHtml(oldLines[i])}</div>`;
-            i++;
-            j++;
-        } else if (j < newLines.length && (i >= oldLines.length || (i + 1 < oldLines.length && oldLines[i + 1] === newLines[j]))) {
-            // Added line
-            html += `<div style="color:#4ade80; background:rgba(34,197,94,0.1);">+ ${escapeHtml(newLines[j])}</div>`;
-            j++;
-        } else if (i < oldLines.length && (j >= newLines.length || (j + 1 < newLines.length && oldLines[i] === newLines[j + 1]))) {
-            // Removed line
-            html += `<div style="color:#f87171; background:rgba(239,68,68,0.1);">- ${escapeHtml(oldLines[i])}</div>`;
-            i++;
-        } else if (i < oldLines.length && j < newLines.length) {
-            // Modified line (show as remove + add)
-            html += `<div style="color:#f87171; background:rgba(239,68,68,0.1);">- ${escapeHtml(oldLines[i])}</div>`;
-            html += `<div style="color:#4ade80; background:rgba(34,197,94,0.1);">+ ${escapeHtml(newLines[j])}</div>`;
-            i++;
-            j++;
-        } else if (i < oldLines.length) {
-            html += `<div style="color:#f87171; background:rgba(239,68,68,0.1);">- ${escapeHtml(oldLines[i])}</div>`;
-            i++;
-        } else if (j < newLines.length) {
-            html += `<div style="color:#4ade80; background:rgba(34,197,94,0.1);">+ ${escapeHtml(newLines[j])}</div>`;
-            j++;
+    // Build LCS table
+    const m = oldLines.length;
+    const n = newLines.length;
+    const dp = Array(m + 1).fill(null).map(() => Array(n + 1).fill(0));
+    
+    for (let i = 1; i <= m; i++) {
+        for (let j = 1; j <= n; j++) {
+            if (oldLines[i - 1] === newLines[j - 1]) {
+                dp[i][j] = dp[i - 1][j - 1] + 1;
+            } else {
+                dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
+            }
         }
     }
     
-    return html || '<div class="curator-muted">No changes</div>';
+    // Reconstruct the diff
+    const result = [];
+    let i = m, j = n;
+    
+    while (i > 0 || j > 0) {
+        if (i > 0 && j > 0 && oldLines[i - 1] === newLines[j - 1]) {
+            // Common line
+            result.unshift({ type: 'context', text: oldLines[i - 1] });
+            i--;
+            j--;
+        } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
+            // Added line
+            result.unshift({ type: 'add', text: newLines[j - 1] });
+            j--;
+        } else if (i > 0) {
+            // Removed line
+            result.unshift({ type: 'del', text: oldLines[i - 1] });
+            i--;
+        }
+    }
+    
+    return result.length > 0 ? result : [{ type: 'context', text: 'No changes' }];
+}
+
+function renderDiff(diffLines) {
+    const container = createElement('div');
+    diffLines.forEach(line => {
+        const lineEl = createElement('div');
+        lineEl.style.fontFamily = 'ui-monospace,monospace';
+        lineEl.style.fontSize = '0.75rem';
+        lineEl.style.lineHeight = '1.6';
+        if (line.type === 'context') {
+            lineEl.style.color = '#64748b';
+            lineEl.textContent = '  ' + line.text;
+        } else if (line.type === 'add') {
+            lineEl.style.color = '#4ade80';
+            lineEl.style.background = 'rgba(34,197,94,0.1)';
+            lineEl.textContent = '+ ' + line.text;
+        } else if (line.type === 'del') {
+            lineEl.style.color = '#f87171';
+            lineEl.style.background = 'rgba(239,68,68,0.1)';
+            lineEl.textContent = '- ' + line.text;
+        } else if (line.type === 'error') {
+            lineEl.className = 'curator-muted';
+            lineEl.textContent = line.text;
+        }
+        container.appendChild(lineEl);
+    });
+    return container;
+}
+
+// Export for node tests
+if (typeof module !== 'undefined' && module.exports) {
+    module.exports.computeDiff = computeDiff;
+    module.exports.COMPUTE_DIFF_MAX_LINES = COMPUTE_DIFF_MAX_LINES;
+    module.exports.renderDiff = renderDiff;
 }
 
 function attachEditorListeners() {
@@ -1192,9 +1261,27 @@ function attachEditorListeners() {
     const closeBtn = document.getElementById('curator-editor-close');
     const statusEl = document.getElementById('curator-editor-status');
     
-    // Close modal
+    // Track unsaved changes
+    let hasUnsavedChanges = false;
+    
+    function checkUnsavedChanges() {
+        if (reviewState.editorCurrentFile !== null && 
+            reviewState.editorCurrentFile < reviewState.editorFiles.length) {
+            const file = reviewState.editorFiles[reviewState.editorCurrentFile];
+            hasUnsavedChanges = textarea.value !== file.originalContent;
+        } else {
+            hasUnsavedChanges = false;
+        }
+    }
+    
+    // Close modal with unsaved changes check
     const closeModal = () => {
+        if (hasUnsavedChanges) {
+            const confirmed = confirm('You have unsaved changes. Discard them and close the editor?');
+            if (!confirmed) return;
+        }
         modal.classList.add('d-none');
+        hasUnsavedChanges = false;
     };
     
     closeBtn.onclick = closeModal;
@@ -1202,12 +1289,15 @@ function attachEditorListeners() {
         if (e.target === modal) closeModal();
     };
     
-    // Escape key to close
-    document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && !modal.classList.contains('d-none')) {
-            closeModal();
-        }
-    });
+    // Escape key to close (added once)
+    if (!window._curatorEditorEscapeListenerAttached) {
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && !modal.classList.contains('d-none')) {
+                closeModal();
+            }
+        });
+        window._curatorEditorEscapeListenerAttached = true;
+    }
     
     // Tab key support in textarea
     textarea.addEventListener('keydown', (e) => {
@@ -1227,6 +1317,7 @@ function attachEditorListeners() {
     textarea.addEventListener('input', () => {
         updateLineNumbers();
         updateDiffPreview();
+        checkUnsavedChanges();
     });
     
     // Scroll sync for line numbers
@@ -1243,7 +1334,21 @@ function attachEditorListeners() {
     // Save button
     saveBtn.onclick = async () => {
         await saveEditorFile();
+        checkUnsavedChanges();
     };
+    
+    // Update unsaved state when switching files
+    const originalSelectEditorFile = window.selectEditorFile;
+    if (originalSelectEditorFile && !window._curatorEditorSelectWrapped) {
+        window.selectEditorFile = function(index) {
+            originalSelectEditorFile(index);
+            checkUnsavedChanges();
+        };
+        window._curatorEditorSelectWrapped = true;
+    }
+    
+    // Initial check
+    checkUnsavedChanges();
 }
 
 async function saveEditorFile() {
@@ -1252,7 +1357,7 @@ async function saveEditorFile() {
     const textarea = document.getElementById('curator-editor-textarea');
     
     if (reviewState.editorCurrentFile === null || reviewState.editorCurrentFile >= reviewState.editorFiles.length) {
-        if (statusEl) statusEl.innerHTML = '<span class="curator-error">No file selected</span>';
+        if (statusEl) statusEl.replaceChildren(createElement('span', 'curator-error', 'No file selected'));
         return;
     }
     
@@ -1260,13 +1365,13 @@ async function saveEditorFile() {
     const newContent = textarea.value;
     
     if (newContent === file.originalContent) {
-        if (statusEl) statusEl.innerHTML = '<span class="curator-muted">No changes to save</span>';
+        if (statusEl) statusEl.replaceChildren(createElement('span', 'curator-muted', 'No changes to save'));
         return;
     }
     
     saveBtn.disabled = true;
     saveBtn.textContent = 'Saving...';
-    if (statusEl) statusEl.innerHTML = '<span class="curator-muted">Saving...</span>';
+    if (statusEl) statusEl.replaceChildren(createElement('span', 'curator-muted', 'Saving...'));
     
     try {
         await postJson(`jobs/${encodeURIComponent(reviewState.jobId)}/edits`, {
@@ -1281,7 +1386,9 @@ async function saveEditorFile() {
         file.originalContent = newContent;
         reviewState.editorOriginalContent = newContent;
         
-        if (statusEl) statusEl.innerHTML = '<span style="color:#4ade80;">Saved successfully</span>';
+        if (statusEl) statusEl.replaceChildren(createElement('span', null, 'Saved successfully', {
+            style: 'color:#4ade80;'
+        }));
         saveBtn.textContent = 'Save Changes';
         saveBtn.disabled = false;
         
@@ -1297,38 +1404,112 @@ async function saveEditorFile() {
     } catch (err) {
         if (err.status === 409 && err.data && err.data.blob_sha) {
             // Conflict - file was changed by someone else
-            if (statusEl) {
-                statusEl.innerHTML = `
-                    <span class="curator-error">File was modified by another process.</span>
-                    <button id="curator-editor-reload" class="btn btn-secondary btn-sm" style="margin-left:0.5rem;">Reload & Keep My Changes</button>
-                `;
-                const reloadBtn = document.getElementById('curator-editor-reload');
-                if (reloadBtn) {
-                    reloadBtn.onclick = async () => {
-                        // Reload the file content but keep our changes in textarea
+            // Load the current file at HEAD to show the diff
+            try {
+                const params = new URLSearchParams();
+                params.append('path', file.path);
+                // Use empty ref to get current HEAD
+                params.append('ref', '');
+                const res = await getJson(`jobs/${encodeURIComponent(reviewState.jobId)}/file?${params.toString()}`);
+                const serverContent = res.content || '';
+                const serverBlobSha = res.blob_sha || '';
+                
+                const userContent = textarea.value;
+                
+                if (statusEl) {
+                    // Build conflict resolution UI using DOM
+                    statusEl.replaceChildren();
+                    
+                    const errorText = createElement('span', 'curator-error', 'File was modified by another process. ');
+                    statusEl.appendChild(errorText);
+                    
+                    // Show diff between server version and user version
+                    const diffContainer = createElement('div', 'curator-conflict-diff', null, {
+                        style: 'margin-top:0.5rem; max-height:200px; overflow:auto; font-family:ui-monospace,monospace; font-size:0.75rem; background:#1e293b; border-radius:4px; padding:0.5rem;'
+                    });
+                    const diffLines = computeDiff(serverContent, userContent);
+                    diffContainer.appendChild(renderDiff(diffLines));
+                    statusEl.appendChild(diffContainer);
+                    
+                    // Action buttons
+                    const actionsDiv = createElement('div', 'curator-conflict-actions', null, {
+                        style: 'margin-top:0.5rem; display:flex; gap:0.5rem; flex-wrap:wrap;'
+                    });
+                    
+                    // Save anyway button (replaces newer version)
+                    const saveAnywayBtn = createElement('button', 'btn btn-danger', 'Save Anyway (Replace Newer Version)', {
+                        attributes: { type: 'button' },
+                        style: 'min-width:140px; min-height:44px;'
+                    });
+                    saveAnywayBtn.onclick = async () => {
+                        saveBtn.disabled = true;
+                        saveBtn.textContent = 'Saving...';
+                        if (statusEl) statusEl.replaceChildren(createElement('span', 'curator-muted', 'Saving...'));
                         try {
-                            const params = new URLSearchParams();
-                            params.append('path', file.path);
-                            if (reviewState.headSha) params.append('ref', reviewState.headSha);
-                            const res = await getJson(`jobs/${encodeURIComponent(reviewState.jobId)}/file?${params.toString()}`);
-                            file.content = res.content || '';
-                            file.blob_sha = res.blob_sha || '';
-                            file.originalContent = res.content || '';
-                            reviewState.editorOriginalContent = res.content || '';
-                            
-                            // Keep textarea content (user's changes)
-                            updateLineNumbers();
-                            updateDiffPreview();
-                            
-                            if (statusEl) statusEl.innerHTML = '<span style="color:#4ade80;">Reloaded - your changes preserved</span>';
+                            await postJson(`jobs/${encodeURIComponent(reviewState.jobId)}/edits`, {
+                                path: file.path,
+                                content: userContent,
+                                blob_sha: serverBlobSha, // Use the NEW blob_sha from server
+                                head_sha: reviewState.headSha,
+                            });
+                            // Update local state
+                            file.content = userContent;
+                            file.blob_sha = serverBlobSha;
+                            file.originalContent = userContent;
+                            reviewState.editorOriginalContent = userContent;
+                            if (statusEl) statusEl.replaceChildren(createElement('span', 'curator-error', 'Saved - replaced newer version'));
+                            saveBtn.textContent = 'Save Changes';
+                            saveBtn.disabled = false;
+                            setTimeout(() => {
+                                const modal = document.getElementById('curator-editor-modal');
+                                if (modal) modal.classList.add('d-none');
+                            }, 1000);
+                            await loadReview();
                         } catch (e) {
-                            if (statusEl) statusEl.innerHTML = `<span class="curator-error">Failed to reload: ${e.message}</span>`;
+                            if (statusEl) statusEl.replaceChildren(createElement('span', 'curator-error', 'Save failed: ' + e.message));
+                            saveBtn.textContent = 'Save Changes';
+                            saveBtn.disabled = false;
                         }
                     };
+                    
+                    // Copy my text button
+                    const copyBtn = createElement('button', 'btn btn-secondary', 'Copy My Text', {
+                        attributes: { type: 'button' },
+                        style: 'min-width:140px; min-height:44px;'
+                    });
+                    copyBtn.onclick = () => {
+                        navigator.clipboard.writeText(userContent).then(() => {
+                            if (statusEl) statusEl.replaceChildren(createElement('span', 'curator-error', 'Your version copied to clipboard'));
+                        }).catch(() => {
+                            if (statusEl) statusEl.replaceChildren(createElement('span', 'curator-error', 'Failed to copy'));
+                        });
+                    };
+                    
+                    // Use newer file button
+                    const useNewerBtn = createElement('button', 'btn btn-secondary', 'Use Newer File', {
+                        attributes: { type: 'button' },
+                        style: 'min-width:140px; min-height:44px;'
+                    });
+                    useNewerBtn.onclick = () => {
+                        textarea.value = serverContent;
+                        file.content = serverContent;
+                        file.blob_sha = serverBlobSha;
+                        file.originalContent = serverContent;
+                        reviewState.editorOriginalContent = serverContent;
+                        updateLineNumbers();
+                        updateDiffPreview();
+                        if (statusEl) statusEl.replaceChildren(createElement('span', 'curator-error', 'Loaded newer file - your changes discarded'));
+                    };
+                    
+                    actionsDiv.append(saveAnywayBtn, copyBtn, useNewerBtn);
+                    statusEl.appendChild(actionsDiv);
+                    
                 }
+            } catch (e) {
+                if (statusEl) statusEl.replaceChildren(createElement('span', 'curator-error', 'Failed to load server version: ' + e.message));
             }
         } else {
-            if (statusEl) statusEl.innerHTML = `<span class="curator-error">Save failed: ${err.message}</span>`;
+            if (statusEl) statusEl.replaceChildren(createElement('span', 'curator-error', 'Save failed: ' + err.message));
         }
         saveBtn.textContent = 'Save Changes';
         saveBtn.disabled = false;
@@ -1537,8 +1718,11 @@ if (typeof module !== 'undefined' && module.exports) {
         severityClass,
         severityLabel,
         parseStructuredDiff,
-        buildReviewQueueItem,
+        createReviewQueueItemElement,
         showVerdictPanel,
+        computeDiff,
+        COMPUTE_DIFF_MAX_LINES,
+        renderDiff,
     };
 }
 
