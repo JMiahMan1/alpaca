@@ -1806,6 +1806,30 @@ def create_app(
         return {"window_days": TRACK_WINDOW_DAYS, "typical_minutes_per_finished_job": round(reference, 1),
                 "count": len(rows), "models": rows}
 
+    @app.get("/api/work", dependencies=auth)
+    def work_endpoint(
+        by: str = "day",
+        from_iso: str | None = None,
+        to_iso: str | None = None,
+        project: str | None = None,
+        tz: str = "UTC",
+    ) -> dict[str, Any]:
+        """Get work aggregates by hour, day, or week."""
+        try:
+            return curator.get_work(by=by, from_iso=from_iso, to_iso=to_iso, project=project, tz=tz)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+
+    @app.get("/api/work/finished", dependencies=auth)
+    def work_finished_endpoint(
+        from_iso: str | None = None,
+        to_iso: str | None = None,
+        project: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Get finished features list."""
+        return curator.get_work_finished(from_iso=from_iso, to_iso=to_iso, project=project, limit=limit)
+
     @app.post("/api/curate", dependencies=auth)
     async def curate(request: Request) -> dict[str, Any]:
         try:

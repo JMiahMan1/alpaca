@@ -20,7 +20,8 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any
 
@@ -3336,3 +3337,192 @@ class CuratorAPI:
         from .scoring import KINDS
 
         return list(KINDS)
+
+    # ---------------------------------------------------------------- work tracking
+    def get_work(
+        self,
+        *,
+        by: str,
+        from_iso: str | None = None,
+        to_iso: str | None = None,
+        project: str | None = None,
+        tz: str = "UTC",
+    ) -> dict[str, Any]:
+        """Get work tracking aggregates by hour/day/week."""
+        if by not in ("hour", "day", "week"):
+            raise ValueError("by must be hour, day, or week")
+        now = datetime.now(UTC)
+        if from_iso is None:
+            # Default to last 7 days for day, 24 hours for hour, 4 weeks for week
+            if by == "hour":
+                from_dt = now - timedelta(hours=24)
+            elif by == "day":
+                from_dt = now - timedelta(days=7)
+            else:
+                from_dt = now - timedelta(weeks=4)
+            from_iso = from_dt.isoformat(timespec="microseconds")
+        if to_iso is None:
+            to_iso = now.isoformat(timespec="microseconds")
+
+        # Get periods from store
+        periods = self.store.get_work_periods(by, from_iso, to_iso, project)
+
+        # Generate all periods in range (including empty ones)
+        all_periods = self._generate_periods(by, from_iso, to_iso, tz)
+
+        # Build a lookup for existing periods
+        period_lookup = {p["period_start"]: p for p in periods}
+
+        # Fill in missing periods with zeros
+        result_periods = []
+        for period_start in all_periods:
+            if period_start in period_lookup:
+                p = period_lookup[period_start]
+            else:
+                p = self._empty_period(by, period_start, project)
+            # Get previous period for change calculation
+            prev = self.store.get_work_period_before(by, period_start, project)
+            if prev:
+                p["change"] = self._period_change(p, prev)
+            else:
+                p["change"] = None
+            result_periods.append(p)
+
+        # Calculate totals
+        totals = self._calculate_totals(result_periods)
+
+        return {
+            "by": by,
+            "from": from_iso,
+            "to": to_iso,
+            "project": project,
+            "tz": tz,
+            "periods": result_periods,
+            "totals": totals,
+        }
+
+    def get_work_finished(
+        self,
+        from_iso: str | None = None,
+        to_iso: str | None = None,
+        project: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Get finished features list."""
+        finished = self.store.get_work_finished(from_iso, to_iso, project, limit)
+        return {"finished": finished}
+
+    def _generate_periods(
+        self, by: str, from_iso: str, to_iso: str, tz: str
+    ) -> list[str]:
+        """Generate all period start timestamps in range."""
+        # Convert to timezone-aware datetimes
+        tz_obj = ZoneInfo(tz) if tz != "UTC" else UTC
+        from_dt = datetime.fromisoformat(from_iso.replace("Z", "+00:00")).astimezone(tz_obj)
+        to_dt = datetime.fromisoformat(to_iso.replace("Z", "+00:00")).astimezone(tz_obj)
+
+        periods = []
+        current = self._floor_period(from_dt, by)
+
+        while current <= to_dt:
+            periods.append(current.isoformat(timespec="microseconds"))
+            current = self._next_period(current, by)
+
+        return periods
+
+    def _floor_period(self, dt: datetime, by: str) -> datetime:
+        """Floor datetime to period boundary."""
+        if by == "hour":
+            return dt.replace(minute=0, second=0, microsecond=0)
+        elif by == "day":
+            return dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        else:  # week
+            # Monday start
+            days_ahead = dt.weekday()
+            return (dt - timedelta(days=days_ahead)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+
+    def _next_period(self, dt: datetime, by: str) -> datetime:
+        """Get next period start."""
+        if by == "hour":
+            return dt + timedelta(hours=1)
+        elif by == "day":
+            return dt + timedelta(days=1)
+        else:  # week
+            return dt + timedelta(weeks=1)
+
+    def _empty_period(
+        self, by: str, period_start: str, project: str | None
+    ) -> dict[str, Any]:
+        """Create an empty period dict."""
+        return {
+            "period_start": period_start,
+            "period_type": by,
+            "project": project,
+            "features_finished": 0,
+            "jobs_finished": 0,
+            "accepted": 0,
+            "accepted_with_fixes": 0,
+            "sent_back": 0,
+            "stopped": 0,
+            "commits": 0,
+            "lines_added": 0,
+            "lines_removed": 0,
+            "files_changed": 0,
+            "model_work_seconds": 0,
+            "top_model_1": None,
+            "top_model_2": None,
+            "top_model_3": None,
+            "change": None,
+        }
+
+    def _period_change(
+        self, current: dict[str, Any], previous: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Calculate change between two periods."""
+        numeric_fields = [
+            "features_finished",
+            "jobs_finished",
+            "accepted",
+            "accepted_with_fixes",
+            "sent_back",
+            "stopped",
+            "commits",
+            "lines_added",
+            "lines_removed",
+            "files_changed",
+            "model_work_seconds",
+        ]
+        change = {}
+        for field in numeric_fields:
+            curr_val = current.get(field) or 0
+            prev_val = previous.get(field) or 0
+            if prev_val != 0:
+                change[field] = round((curr_val - prev_val) / prev_val * 100, 1)
+            elif curr_val != 0:
+                change[field] = 100.0
+            else:
+                change[field] = 0.0
+        return change
+
+    def _calculate_totals(self, periods: list[dict[str, Any]]) -> dict[str, Any]:
+        """Calculate totals across all periods."""
+        numeric_fields = [
+            "features_finished",
+            "jobs_finished",
+            "accepted",
+            "accepted_with_fixes",
+            "sent_back",
+            "stopped",
+            "commits",
+            "lines_added",
+            "lines_removed",
+            "files_changed",
+            "model_work_seconds",
+        ]
+        totals = {field: 0 for field in numeric_fields}
+        for p in periods:
+            for field in numeric_fields:
+                totals[field] += p.get(field) or 0
+        return totals
