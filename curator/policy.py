@@ -493,28 +493,6 @@ def eligible_free_routes(
                     Excluded(route_id, native, provider, "insufficient_context", f"{context} < {min_context}")
                 )
                 continue
-        # Point E: never choose a local model as reviewer for a prompt that does not fit.
-        # Use a shared token estimate (characters / 3, plus room for the answer)
-        # and the context the proxy reports for the model as configured on this machine
-        # (from the catalog, not the model card's context_tokens figure).
-        # The check runs wherever a local model is the reviewer, with the real prompt length.
-        if is_local_route(route):
-            if constraints.task_text:
-                # Rough token estimate: characters over 3 plus template overhead per message.
-                prompt_ctx_estimate = len(constraints.task_text) // 3 + 16 * len(constraints.task_text.split())
-            else:
-                # No task_text prompt: use a minimal estimate so the check is lenient.
-                prompt_ctx_estimate = 0
-            route_ctx = route.get("context_tokens")
-            if route_ctx is not None and prompt_ctx_estimate > route_ctx:
-                excluded.append(Excluded(
-                    str(route.get("id") or ""),
-                    str(route.get("native_id") or ""),
-                    str(route.get("provider_id") or route.get("provider") or ""),
-                    "prompt_exceeds_model_context",
-                    f"prompt estimated {prompt_ctx_estimate} tokens exceeds model context {route_ctx}",
-                ))
-                continue
         if not is_free_route(route) and over_budget(route, constraints.max_cost_microusd):
             excluded.append(Excluded(route_id, native, provider, "over_budget", "above max cost"))
             continue

@@ -8,6 +8,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from curator.api import CuratorAPI, LocalProbeBusy
 from curator.reviewer import (
     DEFAULT_REVIEWER_TIMEOUT_S,
@@ -207,6 +209,19 @@ def test_run_reviewer_uses_positional_args(tmp_path, monkeypatch):
     assert "## Brief" in prompt and "## Git diff" in prompt
     assert timeout == DEFAULT_REVIEWER_TIMEOUT_S
     assert cwd == wt
+
+
+def test_a_review_that_does_not_fit_a_local_model_is_not_sent(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr("curator.probes.harness_executor", _recording_executor(calls))
+    wt = str(tmp_path / "wt")
+    api = CuratorAPI(make_store(tmp_path), harness=FakeHarness(worktree=wt))
+    small = {"id": "l", "native_id": "local-x", "privacy_class": "local", "context_tokens": 4096}
+    brief = tmp_path / "brief.md"
+    brief.write_text("word " * 3000, encoding="utf-8")
+    with pytest.raises(RuntimeError, match="does not fit into 4096"):
+        api._run_reviewer(small, wt, str(brief), None, "base")
+    assert calls == []
 
 
 def test_run_reviewer_local_guard_busy_when_lock_held(tmp_path, monkeypatch):

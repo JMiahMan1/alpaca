@@ -9619,9 +9619,7 @@ MTP_INCOMPATIBLE_MODELS = set()
 
 SAFE_SETTINGS_FILE = os.path.join(ROUTER_MODELS_DIR, ".safe_settings_models.json")
 SAFE_SETTINGS_MODELS = set()
-# Track which models have had the safe-settings n_ctx cap applied in this session.
-# This distinguishes "first load after being put in safe settings" from "subsequent load
-# after the one-time cap was already used"; the payload may not contain n_ctx for all requests.
+# Marked models that were loaded with safe settings since the start: their next load is a normal one.
 SAFE_SETTINGS_CAP_APPLIED: set[str] = set()
 
 
@@ -10111,10 +10109,8 @@ async def prompt_keeper_loop() -> None:
             await prompt_keeper_once()
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # a failed replay must not end the loop; treat as recoverable failure
+        except Exception as exc:  # a failed replay must not end the loop
             logger.warning(f"[prompt-keeper] check failed: {exc}")
-            # Treat exceptions as recoverable failures with backoff (1 min, doubling, max 30 min),
-            # one log line per loop iteration, not one per try.
 
 
 async def wait_for_llama_server(timeout=300.0, engine: str = ENGINE_MAIN):
@@ -11955,33 +11951,22 @@ async def _ensure_model_impl(
             logger.info(f"Model {backend_model} is marked as MTP incompatible. Disabling speculative decoding.")
 
     if may_use_safe_settings and backend_model in SAFE_SETTINGS_MODELS:
-        # If this is a normal load (not OOM recovery), restore the model's
-        # original context once and remove it from safe-settings tracking.
-        if backend_model not in SAFE_SETTINGS_CAP_APPLIED:
-            # First time hitting safe settings for this model in this session:
-            # cap n_ctx to 8192 and mark for one-time restoration at next clean load.
-            load_payload["flash_attn"] = False
-            load_payload["n_ctx"] = 8192
-            load_payload["n_parallel"] = 1
-            SAFE_SETTINGS_CAP_APPLIED.add(backend_model)
-            logger.info(
-                f"Model {backend_model} marked for safe settings. "
-                "n_ctx will be restored at next clean load."
-            )
-        else:
-            # Subsequent load after the one-time cap: restore normal context
-            # and remove from safe-settings tracking.
+        if backend_model in SAFE_SETTINGS_CAP_APPLIED:
+            # It ran with the small settings once: give it its own again. When it runs out of
+            # memory after all it is marked anew, and starts small anew.
+            SAFE_SETTINGS_CAP_APPLIED.discard(backend_model)
             SAFE_SETTINGS_MODELS.discard(backend_model)
             save_safe_settings_models()
-            n_ctx = int(
-                load_payload.get("n_ctx") or _read_ini_model_setting(backend_model, "ctx-size", "32768", engine=engine)
-            )
+            logger.info(f"Model {backend_model} gets its normal settings back after one load with safe settings.")
+        else:
+            SAFE_SETTINGS_CAP_APPLIED.add(backend_model)
             load_payload["flash_attn"] = False
-            load_payload["n_ctx"] = n_ctx
+            load_payload["n_ctx"] = 8192
+            # One slot: every extra slot is more compute and KV memory, so "safe" means one.
             load_payload["n_parallel"] = 1
             logger.info(
-                f"Model {backend_model} restored normal n_ctx={n_ctx} from safe settings "
-                "and removed from tracking."
+                f"Model {backend_model} is marked for safe settings. Disabling flash attention, capping n_ctx to 8192, "
+                "one slot; the next load tries its normal settings."
             )
 
     # Cap concurrent inference slots to 2 for large models to prevent multiple
@@ -12068,55 +12053,16 @@ async def _ensure_model_impl(
         except (httpx.RequestError, httpx.HTTPStatusError) as overlap_exc:
             if not release_incomplete:
                 raise
-            # Refused while a model still held its memory: not this model's fault, so no
-            # MTP/safe-settings escalation. Ask the router to unload any model still reported
-            # as loaded/loading, wait for memory to drop, restart only that engine, then load.
+            # Refused while the swapped-out model still held its memory: not this model's
+            # fault, so no MTP/safe-settings escalation. Wait for the release, retry once; a
+            # second failure (card now free) goes through the normal handling below.
+            release_incomplete = False
             logger.warning(
                 f"Load of {backend_model} failed while {', '.join(swapped_out)} was still releasing GPU "
-                f"memory ({overlap_exc}); not counted against this model."
+                f"memory ({overlap_exc}); not counted against this model. Waiting for the release and retrying once."
             )
-            # Unload any model still reported as loaded/loading
-            for other_id in [*swapped_out, backend_model]:
-                other_status = await router_model_state(other_id)
-                if other_status in ("loaded", "loading"):
-                    with suppress(Exception):
-                        await post_router_model_action("unload", other_id)
-            # Wait for memory to drop, with a generous limit
-            release_incomplete = not await _wait_release_for_engine(
-                engine, [*swapped_out, backend_model], vram_before_swap
-            )
-            if release_incomplete:
-                # Memory still held after the first wait: do NOT escalate to safe settings or
-                # count as a crash of the new model. Do NOT load on top of a resident model.
-                # Instead, ask the router to unload the still-resident model, wait with a limit,
-                # then restart only that engine, then load the new model.
-                logger.warning(
-                    f"GPU memory still held after release wait for {backend_model}; "
-                    "proceeding with original preset - OOM was due to resident model, not this model."
-                )
-                # Ask the router to unload the still-resident model
-                for still_resident in [*swapped_out, backend_model]:
-                    other_status = await router_model_state(still_resident)
-                    if other_status in ("loaded", "loading"):
-                        with suppress(Exception):
-                            await post_router_model_action("unload", still_resident)
-                # Wait again with a limit for memory to fully drop
-                release_incomplete = not await _wait_release_for_engine(
-                    engine, [*swapped_out, backend_model], vram_before_swap
-                )
-                # If memory is now free, restart the engine that had the resident model
-                if not release_incomplete:
-                    with suppress(Exception):
-                        await post_router_model_action("restart_engine", swapped_out[0] if swapped_out else backend_model)
-            # Never load while another model is resident; if something is still loaded,
-            # skip the load and let it autoload naturally on the next request
-            resident_after_wait = await _router_resident_ids()
-            if not any(r in resident_after_wait for r in swapped_out) and backend_model not in resident_after_wait:
-                await post_router_model_action("load", load_payload)
-            else:
-                logger.info(
-                    f"Skip load of {backend_model}: another model is still resident, will autoload later."
-                )
+            await _wait_release_for_engine(engine, [*swapped_out, backend_model], vram_before_swap)
+            await post_router_model_action("load", load_payload)
     except RouterManagementUnsupported:
         logger.warning("Router load endpoint unavailable; relying on request-time model autoload.")
         await record_model_loaded(model_name)

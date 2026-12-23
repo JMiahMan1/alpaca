@@ -783,6 +783,42 @@ async def test_ensure_model_uses_saved_safe_settings_immediately(monkeypatch):
     )
 
 
+@pytest.mark.asyncio
+async def test_safe_settings_last_for_one_load(monkeypatch):
+    alpaca_proxy.ensure_model = REAL_ENSURE_MODEL
+    model = "qwen3.5--9b.gguf"
+    saved = MagicMock()
+    monkeypatch.setattr(alpaca_proxy, "runtime_gpu_override_allowed", lambda engine: True)
+    monkeypatch.setattr(alpaca_proxy, "save_safe_settings_models", saved)
+    monkeypatch.setattr(alpaca_proxy, "SAFE_SETTINGS_MODELS", {model})
+    monkeypatch.setattr(alpaca_proxy, "SAFE_SETTINGS_CAP_APPLIED", set())
+    alpaca_proxy.resolve_router_model = AsyncMock(
+        return_value={
+            "model_name": "qwen3.5:9b",
+            "backend_model": model,
+            "entry": {"id": model, "status": {"value": "unloaded"}},
+            "manifest_path": "/tmp/manifest",
+            "manifest": make_manifest(digest="sha256:qwen35"),
+            "router_models": [{"id": model, "status": {"value": "unloaded"}}],
+        }
+    )
+    alpaca_proxy.post_router_model_action = AsyncMock()
+
+    async def load():
+        await alpaca_proxy.ensure_model("qwen3.5:9b")
+        return alpaca_proxy.post_router_model_action.await_args.args[1]
+
+    small = await load()
+    assert (small["n_ctx"], small["n_parallel"]) == (8192, 1)
+    normal = await load()
+    assert normal.get("n_ctx") != 8192 and normal.get("flash_attn") is not False
+    assert not alpaca_proxy.SAFE_SETTINGS_MODELS
+    saved.assert_called_once()
+    # Out of memory again: marked anew, so it starts small anew.
+    alpaca_proxy.SAFE_SETTINGS_MODELS.add(model)
+    assert (await load())["n_ctx"] == 8192
+
+
 @pytest.mark.parametrize(
     ("section", "expected"),
     [
