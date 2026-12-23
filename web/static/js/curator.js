@@ -1908,7 +1908,7 @@ if (typeof document !== 'undefined') {
             const todayWouldPct = today.would_change_pct;
 
             function formatPct(pct) {
-                if (pct === null || pct === undefined) return '—';
+                if (pct === null || pct === undefined) return '-';
                 const sign = pct > 0 ? '+' : '';
                 return `${sign}${pct}%`;
             }

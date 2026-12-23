@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from curator.pricing import (
     _incremental_tokens_for_session,
-    calculate_incremental_costs,
     calculate_cost_microusd,
-    resolve_commercial_rates,
+    calculate_incremental_costs,
     canonical_model_key,
+    resolve_commercial_rates,
 )
 
 
@@ -71,7 +71,7 @@ class TestIncrementalTokensForSession:
         attempts = [_make_attempt(session_id=None, tokens_in=100, tokens_out=50)]
         result = _incremental_tokens_for_session(attempts)
         assert len(result) == 1
-        assert result[0] == {"input": 100, "output": 50, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+        assert result[0] == {"input": 100, "output": 50, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 150}
 
     def test_two_attempts_different_sessions(self):
         attempts = [
@@ -79,8 +79,8 @@ class TestIncrementalTokensForSession:
             _make_attempt(session_id="sess_2", tokens_in=200, tokens_out=100, started_at="2025-01-01T01:00:00+00:00"),
         ]
         result = _incremental_tokens_for_session(attempts)
-        assert result[0] == {"input": 100, "output": 50, "reasoning": 0, "cache_read": 0, "cache_write": 0}
-        assert result[1] == {"input": 200, "output": 100, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+        assert result[0] == {"input": 100, "output": 50, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 150}
+        assert result[1] == {"input": 200, "output": 100, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 300}
 
     def test_growing_tokens_same_session(self):
         attempts = [
@@ -89,9 +89,9 @@ class TestIncrementalTokensForSession:
             _make_attempt(session_id="sess_1", tokens_in=500, tokens_out=250, started_at="2025-01-01T02:00:00+00:00"),
         ]
         result = _incremental_tokens_for_session(attempts)
-        assert result[0] == {"input": 100, "output": 50, "reasoning": 0, "cache_read": 0, "cache_write": 0}
-        assert result[1] == {"input": 200, "output": 100, "reasoning": 0, "cache_read": 0, "cache_write": 0}
-        assert result[2] == {"input": 200, "output": 100, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+        assert result[0] == {"input": 100, "output": 50, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 150}
+        assert result[1] == {"input": 200, "output": 100, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 300}
+        assert result[2] == {"input": 200, "output": 100, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 300}
 
     def test_equal_tokens_same_session(self):
         attempts = [
@@ -99,8 +99,8 @@ class TestIncrementalTokensForSession:
             _make_attempt(session_id="sess_1", tokens_in=100, tokens_out=50, started_at="2025-01-01T01:00:00+00:00"),
         ]
         result = _incremental_tokens_for_session(attempts)
-        assert result[0] == {"input": 100, "output": 50, "reasoning": 0, "cache_read": 0, "cache_write": 0}
-        assert result[1] == {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+        assert result[0] == {"input": 100, "output": 50, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 150}
+        assert result[1] == {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}
 
     def test_dropping_tokens_same_session(self):
         """When cumulative tokens drop, the session was reset; count the full new value."""
@@ -109,9 +109,9 @@ class TestIncrementalTokensForSession:
             _make_attempt(session_id="sess_1", tokens_in=100, tokens_out=50, started_at="2025-01-01T01:00:00+00:00"),
         ]
         result = _incremental_tokens_for_session(attempts)
-        assert result[0] == {"input": 500, "output": 250, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+        assert result[0] == {"input": 500, "output": 250, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 750}
         # Session dropped -> count whole new value
-        assert result[1] == {"input": 100, "output": 50, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+        assert result[1] == {"input": 100, "output": 50, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 150}
 
     def test_mixed_sessions(self):
         """Multiple sessions interleaved; each tracked independently."""
@@ -123,10 +123,10 @@ class TestIncrementalTokensForSession:
         ]
         result = _incremental_tokens_for_session(attempts)
         # sess_1: 100->300 (incremental 200), sess_2: 200->400 (incremental 200)
-        assert result[0] == {"input": 100, "output": 50, "reasoning": 0, "cache_read": 0, "cache_write": 0}
-        assert result[1] == {"input": 200, "output": 100, "reasoning": 0, "cache_read": 0, "cache_write": 0}
-        assert result[2] == {"input": 200, "output": 100, "reasoning": 0, "cache_read": 0, "cache_write": 0}
-        assert result[3] == {"input": 200, "output": 100, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+        assert result[0] == {"input": 100, "output": 50, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 150}
+        assert result[1] == {"input": 200, "output": 100, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 300}
+        assert result[2] == {"input": 200, "output": 100, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 300}
+        assert result[3] == {"input": 200, "output": 100, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 300}
 
     def test_missing_tokens_returns_none(self):
         attempts = [
@@ -136,7 +136,7 @@ class TestIncrementalTokensForSession:
         result = _incremental_tokens_for_session(attempts)
         assert result[0] is None
         # Second attempt has tokens, first didn't - count whole second
-        assert result[1] == {"input": 100, "output": 50, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+        assert result[1] == {"input": 100, "output": 50, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 150}
 
     def test_order_by_started_at_not_input_order(self):
         """Attempts should be ordered by started_at, not input list order."""
@@ -147,8 +147,8 @@ class TestIncrementalTokensForSession:
         result = _incremental_tokens_for_session(attempts)
         # First in time (a1): 100, 50
         # Second in time (a2): 300-100=200, 150-50=100
-        assert result[1] == {"input": 100, "output": 50, "reasoning": 0, "cache_read": 0, "cache_write": 0}
-        assert result[0] == {"input": 200, "output": 100, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+        assert result[1] == {"input": 100, "output": 50, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 150}
+        assert result[0] == {"input": 200, "output": 100, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 300}
 
 
 class TestCalculateIncrementalCosts:
@@ -160,7 +160,7 @@ class TestCalculateIncrementalCosts:
         results = calculate_incremental_costs([attempt], [route])
         assert len(results) == 1
         r = results[0]
-        assert r["tokens"] == {"input": 1000, "output": 500, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+        assert r["tokens"] == {"input": 1000, "output": 500, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 1500}
         # 1000 * 20000 + 500 * 60000 = 20,000,000 + 30,000,000 = 50,000,000 microusd = $0.05
         # Wait: calculate_cost_microusd divides by 1_000_000
         # (1000 * 20000 + 500 * 60000) / 1_000_000 = (20M + 30M) / 1M = 50
@@ -178,6 +178,8 @@ class TestCalculateIncrementalCosts:
         # a2 incremental: 2000 in, 1000 out -> 2000*20000 + 1000*60000 = 40M + 60M = 100M / 1M = 100 microusd
         assert results[0]["would_have_cost_microusd"] == 50
         assert results[1]["would_have_cost_microusd"] == 100
+        assert results[0]["tokens"] == {"input": 1000, "output": 500, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 1500}
+        assert results[1]["tokens"] == {"input": 2000, "output": 1000, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 3000}
 
     def test_model_change_inside_session(self):
         """When model changes within a session, each attempt priced at its own model."""
@@ -291,7 +293,6 @@ class TestCostMicrousdField:
 
     def test_cost_microusd_for_paid_route(self):
         """cost_microusd should be set to computed cost for paid routes."""
-        from curator.pricing import calculate_cost_microusd, resolve_commercial_rates
         route = _make_route()  # free=0 by default, has prices -> paid
         routes = [route]
         rate_info = resolve_commercial_rates("openrouter/qwen3-30b-a3b", routes)
@@ -307,7 +308,6 @@ class TestCostMicrousdField:
 
     def test_cost_microusd_for_free_route(self):
         """cost_microusd should be 0 for free routes."""
-        from curator.pricing import calculate_cost_microusd, resolve_commercial_rates
         route = _make_route(free=1)  # explicitly free
         routes = [route]
         rate_info = resolve_commercial_rates("openrouter/qwen3-30b-a3b", routes)

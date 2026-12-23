@@ -4052,6 +4052,11 @@ def curator_proxy_api(sub: str):
                 model = request.args.get("model", "")
                 if _CURATOR_MODEL_RE.fullmatch(model) and ".." not in model and "//" not in model:
                     params["model"] = model
+            # Forward costs/costs.csv query parameters.
+            if sub in ("costs", "costs.csv"):
+                for key in ("group", "from", "to", "model", "provider", "project"):
+                    if key in request.args:
+                        params[key] = request.args[key]
             resp = httpx.get(target, headers=headers, params=params or None, timeout=timeout)
         else:
             resp = httpx.post(target, headers=headers, json=request.get_json(silent=True) or {}, timeout=timeout)

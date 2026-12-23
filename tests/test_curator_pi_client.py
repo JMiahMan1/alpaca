@@ -662,4 +662,5 @@ def test_session_detail_aggregates_pi_token_usage(tmp_path: Path):
         "reasoning": 4,
         "cache_read": 3,
         "cache_write": 1,
+        "total": 33,
     }
