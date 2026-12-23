@@ -142,7 +142,7 @@ class TestCodeReviewGitOperations:
         assert len(result["lines"]) > 0
         # Should include context lines
         assert any("MODIFIED" in line["text"] for line in result["lines"])
-        
+
         # Also test old file side (at base_sha, the file exists with original content)
         result_old = expand_context_lines(
             str(repo), base_sha, new_head, "long.txt", "old", 10, 11

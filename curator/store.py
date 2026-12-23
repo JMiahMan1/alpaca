@@ -652,6 +652,85 @@ def _migration_018(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_019(conn: sqlite3.Connection) -> None:
+    # Rebuild review_comments without the legacy NOT NULL columns from 015.
+    conn.executescript(
+        """
+        ALTER TABLE review_comments RENAME TO review_comments_legacy;
+        CREATE TABLE review_comments (
+            id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            author_kind TEXT NOT NULL DEFAULT 'person',
+            file_path TEXT NOT NULL DEFAULT '',
+            side TEXT NOT NULL DEFAULT 'new',
+            line INTEGER NOT NULL DEFAULT 0,
+            start_line INTEGER NOT NULL DEFAULT 0,
+            end_line INTEGER NOT NULL DEFAULT 0,
+            body TEXT NOT NULL DEFAULT '',
+            author TEXT NOT NULL DEFAULT '',
+            severity TEXT,
+            head_sha TEXT NOT NULL DEFAULT '',
+            outdated INTEGER NOT NULL DEFAULT 0,
+            resolved INTEGER NOT NULL DEFAULT 0,
+            suggestion TEXT,
+            draft INTEGER NOT NULL DEFAULT 1,
+            verdict_ref TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO review_comments (
+            id, job_id, author_kind, file_path, side, line, start_line, end_line,
+            body, author, severity, head_sha, outdated, resolved, suggestion,
+            draft, verdict_ref, created_at, updated_at
+        )
+        SELECT
+            id,
+            job_id,
+            CASE WHEN author_kind = 'human' THEN 'person' ELSE COALESCE(author_kind, 'person') END,
+            COALESCE(file_path, ''),
+            COALESCE(side, 'new'),
+            COALESCE(line, line_start, 0),
+            COALESCE(start_line, line_start, 0),
+            COALESCE(end_line, line_end, 0),
+            COALESCE(body, text, ''),
+            COALESCE(author, 'human'),
+            severity,
+            COALESCE(head_sha, ''),
+            COALESCE(outdated, 0),
+            COALESCE(resolved, 0),
+            suggestion,
+            COALESCE(draft, 1),
+            verdict_ref,
+            created_at,
+            updated_at
+        FROM review_comments_legacy;
+        DROP TABLE review_comments_legacy;
+        CREATE INDEX review_comments_job ON review_comments(job_id);
+        CREATE INDEX review_comments_verdict ON review_comments(verdict_ref);
+        CREATE INDEX review_comments_head_sha ON review_comments(head_sha);
+        CREATE INDEX review_comments_outdated ON review_comments(outdated);
+        CREATE INDEX review_comments_resolved ON review_comments(resolved);
+        """
+    )
+
+
+def _migration_020(conn: sqlite3.Connection) -> None:
+    # Durable idempotency responses for verdict and edits endpoints. The
+    # primary key makes a concurrent duplicate claim impossible.
+    conn.executescript(
+        """
+        CREATE TABLE api_idempotency (
+            scope TEXT NOT NULL,
+            job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            idempotency_key TEXT NOT NULL,
+            response_json TEXT,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (scope, job_id, idempotency_key)
+        );
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -671,6 +750,8 @@ _MIGRATIONS: Sequence = (
     _migration_016,
     _migration_017,
     _migration_018,
+    _migration_019,
+    _migration_020,
 )
 
 # The harnesses a reminder or subscription may target. Mirrors
@@ -1593,6 +1674,8 @@ class Store:
                 # Reviews and approvals reference the job too: foreign keys are
                 # on, so they go before the parent or every sweep fails.
                 conn.execute("DELETE FROM job_events WHERE job_id=?", (job_id,))
+                conn.execute("DELETE FROM review_comments WHERE job_id=?", (job_id,))
+                conn.execute("DELETE FROM api_idempotency WHERE job_id=?", (job_id,))
                 conn.execute("DELETE FROM reviews WHERE job_id=?", (job_id,))
                 conn.execute("DELETE FROM approvals WHERE job_id=?", (job_id,))
                 conn.execute(
@@ -1659,20 +1742,14 @@ class Store:
             raise StoreError("severity must be 'high', 'medium', or 'low'")
         stamp = now or utc_now_iso()
         comment_id = new_id("rc")
-        # For general comments, use 0 for line numbers
         line_val = line or 0
         start_line_val = start_line or 0
         end_line_val = end_line or 0
-        # Also set old columns for backward compatibility (they have NOT NULL constraints)
-        line_start_val = start_line_val
-        line_end_val = end_line_val
-        text_val = body
         self.execute(
             """INSERT INTO review_comments (id, job_id, author_kind, file_path, side, line,
                start_line, end_line, body, author, severity, head_sha, suggestion,
-               draft, verdict_ref, created_at, updated_at,
-               line_start, line_end, text)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               draft, verdict_ref, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 comment_id,
                 job_id,
@@ -1691,9 +1768,6 @@ class Store:
                 verdict_ref,
                 stamp,
                 stamp,
-                line_start_val,
-                line_end_val,
-                text_val,
             ),
         )
         return self.get_review_comment(comment_id)
@@ -1743,8 +1817,14 @@ class Store:
             row = conn.execute("SELECT * FROM review_comments WHERE id=?", (comment_id,)).fetchone()
             if row is None:
                 return None
-            if int(row["draft"]) == 0 and resolved is None:
-                # Allow updating 'resolved' on finalized comments
+            if int(row["draft"]) == 0 and any(
+                value is not None
+                for value in (
+                    body, side, line, start_line, end_line, author,
+                    severity, suggestion, draft,
+                )
+            ):
+                # Only 'resolved' may change on a finalized comment.
                 raise StoreError("only draft comments can be updated (except 'resolved')")
             updates: list[str] = []
             params: list[Any] = []
@@ -1839,6 +1919,51 @@ class Store:
             (stamp, job_id, head_sha),
         )
         return cur.rowcount
+
+    # ---------------------------------------------------------- idempotency
+    def get_idempotency_response(
+        self, scope: str, job_id: str, idempotency_key: str
+    ) -> dict[str, Any] | None:
+        """Return a stored response payload, or None if not present/complete."""
+        row = self.fetchone(
+            "SELECT response_json FROM api_idempotency WHERE scope=? AND job_id=? AND idempotency_key=?",
+            (scope, job_id, idempotency_key),
+        )
+        if row is None or not row.get("response_json"):
+            return None
+        try:
+            return json.loads(row["response_json"])
+        except (TypeError, ValueError):
+            return None
+
+    def claim_idempotency(self, scope: str, job_id: str, idempotency_key: str) -> bool:
+        """Atomically claim a key. False when another request already owns it."""
+        try:
+            self.execute(
+                "INSERT INTO api_idempotency (scope, job_id, idempotency_key, response_json, created_at)"
+                " VALUES (?,?,?,NULL,?)",
+                (scope, job_id, idempotency_key, utc_now_iso()),
+            )
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+    def store_idempotency_response(
+        self, scope: str, job_id: str, idempotency_key: str, response: dict[str, Any]
+    ) -> None:
+        """Persist the response body and status for an already claimed key."""
+        self.execute(
+            "UPDATE api_idempotency SET response_json=? WHERE scope=? AND job_id=? AND idempotency_key=?",
+            (json.dumps(response, sort_keys=True), scope, job_id, idempotency_key),
+        )
+
+    def release_idempotency(self, scope: str, job_id: str, idempotency_key: str) -> None:
+        """Release an unfinished claim after a failed request."""
+        self.execute(
+            "DELETE FROM api_idempotency WHERE scope=? AND job_id=? AND idempotency_key=?"
+            " AND response_json IS NULL",
+            (scope, job_id, idempotency_key),
+        )
 
 
 def env_flag(name: str, default: bool = False) -> bool:

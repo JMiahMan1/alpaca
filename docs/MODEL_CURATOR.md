@@ -84,16 +84,16 @@ The curator runs as the `alpaca-curator` compose service (`Dockerfile.curator`, 
 | `POST /api/jobs/{id}/review` | Record a review verdict (`decision`, `note`); rounds and the `REVIEWED` event accumulate. |
 | `GET /api/jobs/{id}/events?after=<sequence>&limit=<n>&hide_heartbeats=<bool>` | Persisted job events, including `THROTTLE_ROTATE`. `hide_heartbeats` drops routine heartbeat and healthy stall-check ticks; the reply carries `next_after`, `total_events`, and `omitted_heartbeats`. |
 | `GET /api/reviews?state=waiting&limit=50` | List reviews needing human attention. State can be `waiting` (default) or `all`. |
-| `GET /api/jobs/{id}/diff` | Get diff between base_sha and HEAD with base/head SHAs and file list. |
-| `GET /api/jobs/{id}/diff/file?file_path=<path>` | Get individual file diff with hunks. |
-| `GET /api/jobs/{id}/diff/lines?file_path=<path>&new_start=<n>&new_end=<m>&context_lines=3` | Expand context lines around a hunk range. |
-| `GET /api/jobs/{id}/comments?draft=<bool>&verdict_ref=<id>&limit=200` | Get comments (AI and human) for a job. |
-| `POST /api/jobs/{id}/comments` | Post a comment (draft until verdict). Body: `author_kind`, `file_path`, `line_start`, `line_end`, `text`. |
-| `PATCH /api/comments/{id}` | Update a draft comment. Body: `text`, `line_start`, `line_end`, `draft`. |
+| `GET /api/jobs/{id}/diff?base=&head=&context=3` | Get diff between base and head with base/head SHAs, commits, file list, totals, and uncommitted flag. |
+| `GET /api/jobs/{id}/diff/file?path=<path>&base=&head=&context=3&from_hunk=0` | Get one changed file's diff with structured hunks; pages at 5000 lines with `too_large` and `next_hunk`. |
+| `GET /api/jobs/{id}/diff/lines?path=<path>&side=old|new&start=<n>&end=<m>` | Read lines from the old or new side of a changed file, at most 200 lines. |
+| `GET /api/jobs/{id}/comments?draft=<bool>&verdict_ref=<id>&limit=200` | Get comments (AI findings and human comments) for a job. |
+| `POST /api/jobs/{id}/comments` | Post a draft comment. Body: `author_kind`, `path` (empty for general), `side`, `line`, `start_line`, `end_line`, `body`, `author`, `severity`, `head_sha`, `suggestion`. |
+| `PATCH /api/comments/{id}` | Update a draft comment. Body: `body`, `resolved` (finalized comments accept only `resolved`). |
 | `DELETE /api/comments/{id}` | Delete a draft comment. |
-| `POST /api/jobs/{id}/verdict` | Submit verdict: `approve`, `send_back`, `disapprove`, `comment`. Body: `verdict`, `note`, `suggestion` (for send_back). |
-| `GET /api/jobs/{id}/file?file_path=<path>&commit=HEAD` | Get file content from the job's branch at a commit. |
-| `POST /api/jobs/{id}/edits` | Commit multiple file edits as one commit. Body: `edits[]` (file_path, content), `commit_message`. |
+| `POST /api/jobs/{id}/verdict` | Submit verdict: `approve`, `send_back`, `disapprove`, `comment`. Body: `verdict`, `body`, `head_sha`, `author`, `idempotency_key`. |
+| `GET /api/jobs/{id}/file?path=<path>&ref=HEAD` | Get tracked UTF-8 text file content from the job's branch (1 MB limit). |
+| `POST /api/jobs/{id}/edits` | Commit multiple file edits as one commit. Body: `files` (`path`, `content`, `blob_sha`, `new_path`), `message`, `head_sha`, `author`, `idempotency_key`. |
 
 `POST /api/jobs` is the HTTP form of `python -m curator run`: OpenCode runs the brief with `--auto` in the given worktree, on free models only, and the supervisor rotates to another provider when one throttles, continuing the same session. The body takes `worktree` and exactly one of `brief` (the brief text, saved under `data/curator/briefs/`) or `brief_path` (a file inside the worktree), plus the optional `kind`, `lane`, `priority`, `privacy` (`private` means local models only; `dev` allows free hosted ones), `model`, `min_context`, `needs_vision`, `small_fix`, `owner_scope`, and `requested_by`. `free_only`, `allow_paid`, and `max_cost_microusd` are refused: a paid run stays a deliberate CLI call. A job's worktree must sit under one of the `CURATOR_WORKTREE_ROOTS` directories (`os.pathsep`-separated); with none set the endpoint answers 403. In the container the default root is `/app/data/curator/worktrees` (the host's `data/curator/worktrees`); mount another directory and add it to the variable to run jobs elsewhere. Jobs run in parallel when their capacity gates allow: one job per worktree, local (GPU) jobs one at a time, and online jobs bounded by their provider account's capacity. A submitted job waits in state `queued` (never a fake `running`) until a worker starts it, then flips to `running` atomically; `jobs_ahead` in the reply counts submissions still ahead of it. Cancelling a queued job removes it from the queue so it never starts; a job killed by a restart is resumed as `queued`. `alpaca-web` does not relay job submission, because its LAN clients need no login and a job runs an agent with `--auto`; call the service on the host loopback:
 

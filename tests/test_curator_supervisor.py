@@ -207,8 +207,6 @@ def test_a_stalled_generation_restarts_fresh_on_the_same_model(store, worktree, 
     assert types.count("STALL_CHECK") == 1
     assert types.count("STALLED") == 1
     assert types.count("RESTARTED") == 1
-    # DONE is emitted for completed work
-    assert "DONE" in types
     assert types[-1] == "DONE"
     # The stalled session is interrupted by ID before the fresh restart.
     assert harness.interrupted == ["ses_stall_0"]
@@ -225,7 +223,7 @@ def test_a_stalled_generation_restarts_fresh_on_the_same_model(store, worktree, 
     lines = supervisor.lines
     assert any(line.startswith("STALLED ses_stall_0") for line in lines)
     assert any(line.startswith(f"RESTARTED {MODEL} fresh (1/2)") for line in lines)
-    assert "DONE" in " ".join(lines)
+    assert lines[-1] == f"DONE {job_id} on {MODEL}"
 
 
 def test_two_fresh_restarts_then_fall_through_with_evidence(store, worktree, harness, tmp_path, monkeypatch):
@@ -299,8 +297,6 @@ def test_long_reasoning_is_not_killed(store, worktree, tmp_path, monkeypatch):
     assert "STALLED" not in types
     assert harness.interrupted == []
     assert "COMMIT" in types
-    # DONE is emitted for completed work
-    assert "DONE" in types
     assert types[-1] == "DONE"
 
 
@@ -336,8 +332,6 @@ def test_a_long_shell_tool_is_not_killed(store, worktree, harness, tmp_path, mon
     assert "STALLED" not in types
     assert "WATCH_NOTE" in types  # recorded as exempt, with the evidence
     assert harness.interrupted == []
-    # DONE is emitted for completed work
-    assert "DONE" in types
     assert types[-1] == "DONE"
 
 
@@ -2147,8 +2141,6 @@ def test_active_file_and_log_activity_prevent_false_no_progress(store, worktree,
     types = event_types(store, job_id)
     assert "NO_PROGRESS" not in types
     assert "STALLED" not in types
-    # DONE is emitted for completed work
-    assert "DONE" in types
     assert types[-1] == "DONE"
 
 
