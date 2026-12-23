@@ -369,3 +369,23 @@ def test_a_model_that_rarely_finishes_is_tried_last(store, worktree, harness, tm
     assert supervisor._demote_silent_routes(job_id, plan, keep=MODEL_A) == plan
     store.append_event(job_id, "DONE", {"native_id": MODEL_A})
     assert supervisor._rarely_finishing() == set()
+
+
+@pytest.mark.parametrize(("working", "stopped"), [(MODEL_B, False), (MODEL_A, True)])
+def test_watchdog_judges_a_model_by_its_own_failures(store, worktree, harness, tmp_path, monkeypatch, working, stopped):
+    """Two bad reports of one model stopped the stronger model that had just taken over (Dec 2026)."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CURATOR_MAX_VERIFICATION_FAILURES", "2")
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    store.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+    failure = {"reasons": ["brief checklist items are not all accounted for"], "native_id": MODEL_A}
+    for _ in range(2):
+        store.append_event(job_id, "VERIFICATION_FAILED", failure)
+    store.append_event(job_id, "ATTEMPT_STARTED", {"native_id": working})
+
+    supervisor.watchdog_tick()
+
+    state = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"]
+    assert state == ("needs_human" if stopped else "running")

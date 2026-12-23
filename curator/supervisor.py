@@ -1528,6 +1528,14 @@ class Supervisor:
             " AND sequence>? ORDER BY sequence ASC",
             (job_id, since),
         )
+        newest_attempt = self.store.fetchone(
+            "SELECT payload_json FROM job_events WHERE job_id=? AND type='ATTEMPT_STARTED' ORDER BY sequence DESC LIMIT 1",
+            (job_id,),
+        )
+        try:
+            working_model = json.loads((newest_attempt or {}).get("payload_json") or "{}").get("native_id")
+        except ValueError:
+            working_model = None
         repeated_identical_verification = 0
         last_verification_reason = None
         for row in verification_failures:
@@ -1535,6 +1543,11 @@ class Supervisor:
                 payload = json.loads(row["payload_json"] or "{}")
             except Exception:
                 payload = {}
+            failed_model = payload.get("native_id")
+            if failed_model and working_model and failed_model != working_model:
+                # Another model has taken over since: it is judged by its own work.
+                repeated_identical_verification, last_verification_reason = 0, None
+                continue
             reason_key = json.dumps(payload.get("reasons") or payload.get("detail") or "", sort_keys=True)
             if reason_key == last_verification_reason:
                 repeated_identical_verification += 1
