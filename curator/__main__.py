@@ -105,6 +105,14 @@ def build_parser() -> argparse.ArgumentParser:
     sweep = sub.add_parser("sweep", help="session cleanup sweep")
     sweep.add_argument("--dry-run", action="store_true")
 
+    maintenance = sub.add_parser("maintenance", help="maintenance mode: drain, status, cancel")
+    maintenance_sub = maintenance.add_subparsers(dest="maintenance_command", required=True)
+    maintenance_drain = maintenance_sub.add_parser("drain", help="enter maintenance drain mode")
+    maintenance_drain.add_argument("--minutes", type=int, default=10, help="minutes to wait for running jobs (1-1440)")
+    maintenance_drain.add_argument("--reason", default="maintenance drain", help="reason for drain")
+    maintenance_sub.add_parser("status", help="show maintenance status")
+    maintenance_sub.add_parser("cancel", help="cancel maintenance drain mode")
+
     serve = sub.add_parser("serve", help="run the curator HTTP service (default 127.0.0.1:11436)")
     serve.add_argument("--host", default=None, help="bind address (default $CURATOR_HOST or 127.0.0.1)")
     serve.add_argument("--port", type=int, default=None, help="port (default $CURATOR_PORT or 11436)")
@@ -393,6 +401,86 @@ def cmd_sweep(args: argparse.Namespace, store: Store) -> int:
     return 0
 
 
+def cmd_maintenance(args: argparse.Namespace, store: Store) -> int:
+    import time
+
+    from .store import epoch_to_iso, iso_to_epoch, utc_now_iso
+
+    if args.maintenance_command == "drain":
+        minutes = max(1, min(1440, args.minutes))
+        deadline_epoch = time.time() + minutes * 60
+        deadline_iso = epoch_to_iso(deadline_epoch)
+        now_iso = utc_now_iso()
+
+        existing = store.maintenance_get("drain_active")
+        if existing == "1":
+            deadline = store.maintenance_get("drain_deadline")
+            reason = store.maintenance_get("drain_reason")
+            print(f"Drain already active. Deadline: {deadline}, Reason: {reason}", flush=True)
+            return 0
+
+        store.maintenance_set("drain_active", "1", now_iso)
+        store.maintenance_set("drain_deadline", deadline_iso, now_iso)
+        store.maintenance_set("drain_reason", args.reason, now_iso)
+        store.maintenance_set("drain_started_at", now_iso, now_iso)
+
+        _print_json({
+            "active": True,
+            "deadline": deadline_iso,
+            "reason": args.reason,
+            "message": f"Drain started. Safe to shut down after {deadline_iso}."
+        })
+        return 0
+
+    if args.maintenance_command == "status":
+        active = store.maintenance_get("drain_active") == "1"
+        deadline = store.maintenance_get("drain_deadline")
+        reason = store.maintenance_get("drain_reason")
+        started_at = store.maintenance_get("drain_started_at")
+
+        running_still = []
+        if active:
+            for row in store.maintenance_job_list():
+                job = store.fetchone("SELECT state FROM jobs WHERE id=?", (row["job_id"],))
+                current_state = str(job["state"]) if job else "unknown"
+                if current_state in ("running", "cancelling", "paused_checking", "starting"):
+                    running_still.append({
+                        "job_id": row["job_id"],
+                        "worktree": row["worktree"],
+                        "branch": row["branch"],
+                        "state": current_state,
+                        "wip_commit_sha": row["wip_commit_sha"],
+                        "session_id": row["session_id"],
+                    })
+
+        safe_to_shutdown = active and not running_still and (deadline is None or iso_to_epoch(deadline) <= time.time())
+
+        _print_json({
+            "active": active,
+            "deadline": deadline,
+            "reason": reason,
+            "started_at": started_at,
+            "running_jobs": running_still,
+            "safe_to_shutdown": safe_to_shutdown,
+        })
+        return 0
+
+    if args.maintenance_command == "cancel":
+        was_active = store.maintenance_get("drain_active") == "1"
+        store.maintenance_clear("drain_active")
+        store.maintenance_clear("drain_deadline")
+        store.maintenance_clear("drain_reason")
+        store.maintenance_clear("drain_started_at")
+
+        _print_json({
+            "was_active": was_active,
+            "message": "Maintenance drain cancelled. New jobs can start."
+        })
+        return 0
+
+    return 1
+
+
 def cmd_serve(args: argparse.Namespace, store: Store) -> int:
     from .server import serve
 
@@ -473,6 +561,7 @@ COMMANDS = {
     "jobs": cmd_jobs,
     "events": cmd_events,
     "sweep": cmd_sweep,
+    "maintenance": cmd_maintenance,
     "serve": cmd_serve,
     "reminders": cmd_reminders,
     "look": cmd_look,

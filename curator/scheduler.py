@@ -710,6 +710,9 @@ class JobDispatcher:
         """
         if self._closed:
             return
+        # Respect maintenance drain: no new jobs start while draining
+        if self._maintenance_drain_active():
+            return
         self._sort_queued_locked()
         for entry in list(self._queued):
             if self._gates_open_locked(entry):
@@ -723,6 +726,14 @@ class JobDispatcher:
                 )
                 entry.thread = thread
                 thread.start()
+
+    def _maintenance_drain_active(self) -> bool:
+        """Check if maintenance drain is active."""
+        if self._leases is not None and hasattr(self._leases, 'store'):
+            store = self._leases.store
+            if hasattr(store, 'maintenance_get'):
+                return store.maintenance_get("drain_active") == "1"
+        return False
 
     def _rescan_loop(self) -> None:
         """Periodic gate re-evaluation for queued entries (daemon thread).

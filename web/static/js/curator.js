@@ -2112,6 +2112,94 @@ if (typeof document !== 'undefined') {
             if (probe) probe.addEventListener('click', doProbeSweep);
             const heartbeats = document.getElementById('curator-show-heartbeats');
             if (heartbeats) heartbeats.addEventListener('change', onHeartbeatToggleChange);
+
+            // Maintenance drain modal handlers
+            const drainConfirm = document.getElementById('maintenance-drain-confirm');
+            if (drainConfirm) {
+                drainConfirm.addEventListener('click', async () => {
+                    const minutesInput = document.getElementById('maintenance-drain-minutes');
+                    const reasonInput = document.getElementById('maintenance-drain-reason');
+                    const statusDiv = document.getElementById('maintenance-drain-status');
+                    const minutes = Math.max(1, Math.min(1440, parseInt(minutesInput?.value || '10', 10)));
+                    const reason = (reasonInput?.value || 'maintenance drain').slice(0, 200);
+                    drainConfirm.disabled = true;
+                    drainConfirm.textContent = 'Starting...';
+                    if (statusDiv) { statusDiv.classList.add('d-none'); statusDiv.textContent = ''; }
+                    try {
+                        const res = await getJson('maintenance/drain', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ minutes, reason }),
+                        });
+                        if (statusDiv) {
+                            statusDiv.classList.remove('d-none');
+                            statusDiv.textContent = res.message || 'Drain started.';
+                        }
+                        // Show cancel button, hide confirm
+                        const cancelBtn = document.getElementById('maintenance-drain-cancel');
+                        if (cancelBtn) { cancelBtn.classList.remove('d-none'); }
+                        drainConfirm.classList.add('d-none');
+                        await load(true);
+                    } catch (err) {
+                        if (statusDiv) {
+                            statusDiv.classList.remove('d-none');
+                            statusDiv.textContent = `Failed: ${err.message}`;
+                        }
+                    } finally {
+                        drainConfirm.disabled = false;
+                        drainConfirm.textContent = 'Start Drain';
+                    }
+                });
+            }
+            const drainCancel = document.getElementById('maintenance-drain-cancel');
+            if (drainCancel) {
+                drainCancel.addEventListener('click', async () => {
+                    const statusDiv = document.getElementById('maintenance-drain-status');
+                    drainCancel.disabled = true;
+                    drainCancel.textContent = 'Cancelling...';
+                    try {
+                        const res = await getJson('maintenance/cancel', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: '{}',
+                        });
+                        if (statusDiv) {
+                            statusDiv.classList.remove('d-none');
+                            statusDiv.textContent = res.message || 'Drain cancelled.';
+                        }
+                        // Show confirm button, hide cancel
+                        const confirmBtn = document.getElementById('maintenance-drain-confirm');
+                        if (confirmBtn) { confirmBtn.classList.remove('d-none'); }
+                        drainCancel.classList.add('d-none');
+                        await load(true);
+                    } catch (err) {
+                        if (statusDiv) {
+                            statusDiv.classList.remove('d-none');
+                            statusDiv.textContent = `Failed: ${err.message}`;
+                        }
+                    } finally {
+                        drainCancel.disabled = false;
+                        drainCancel.textContent = 'Cancel Drain';
+                    }
+                });
+            }
+            // When modal is hidden, reset form
+            const drainModal = document.getElementById('maintenance-drain-modal');
+            if (drainModal) {
+                drainModal.addEventListener('hidden.bs.modal', () => {
+                    const minutesInput = document.getElementById('maintenance-drain-minutes');
+                    const reasonInput = document.getElementById('maintenance-drain-reason');
+                    const statusDiv = document.getElementById('maintenance-drain-status');
+                    const confirmBtn = document.getElementById('maintenance-drain-confirm');
+                    const cancelBtn = document.getElementById('maintenance-drain-cancel');
+                    if (minutesInput) minutesInput.value = '10';
+                    if (reasonInput) reasonInput.value = 'maintenance drain';
+                    if (statusDiv) { statusDiv.classList.add('d-none'); statusDiv.textContent = ''; }
+                    if (confirmBtn) { confirmBtn.classList.remove('d-none'); confirmBtn.disabled = false; confirmBtn.textContent = 'Start Drain'; }
+                    if (cancelBtn) { cancelBtn.classList.add('d-none'); cancelBtn.disabled = false; cancelBtn.textContent = 'Cancel Drain'; }
+                });
+            }
+
             document.addEventListener('keydown', (event) => {
                 if (event.key === 'Escape' && inspectorModelId) {
                     closeModelInspector();

@@ -563,6 +563,9 @@ services:
     container_name: alpaca-curator
     restart: always
     init: true
+    # Clean stop: SIGTERM triggers maintenance drain with 30s deadline.
+    # stop_grace_period must be long enough for the drain to complete.
+    stop_grace_period: 45s
     # Each job runs OpenCode here plus the worker's own checks (type checks,
     # unit tests, a headless browser). At 512m the kernel killed OpenCode 46
     # times in one evening (2026-12-11) and every attempt failed at once with
