@@ -571,6 +571,35 @@ def test_a_model_that_never_finishes_anything_gets_no_more_work(store):
     assert names("backend_agentic") == [REQ]
 
 
+@pytest.mark.parametrize(("passed", "expected"), [(0, [REQ]), (1, [REQ, FALLBACK])])
+def test_a_model_whose_work_never_passes_review_rests(store, passed, expected):
+    from curator.policy import HOPELESS_MIN_REVIEWS
+    from curator.store import utc_now_iso
+
+    good, bad = route_row(REQ), route_row(FALLBACK)
+    for route in (good, bad):
+        seed_route(store, route["id"], native_id=route["native_id"])
+    now = utc_now_iso()
+    for index in range(HOPELESS_MIN_REVIEWS):
+        store.execute("INSERT INTO jobs (id, state, privacy, created_at, updated_at) VALUES (?,'done','dev',?,?)",
+                      (f"j{index}", now, now))
+        store.execute(
+            "INSERT INTO attempts (id, job_id, route_id, attempt_number, started_at, ended_at, error_class)"
+            " VALUES (?,?,?,1,?,?,'ok')", (f"a{index}", f"j{index}", bad["id"], now, now))
+        store.execute("INSERT INTO reviews (job_id, round, decision, created_at) VALUES (?,1,?,?)",
+                      (f"j{index}", "ai_reviewed_committed" if index < passed else "ai_issues_found", now))
+    routes = [good, bad]
+
+    def ranked(kind, given):
+        found = select(store, Constraints(kind=kind, privacy="dev"), given, probe_states_for(given),
+                       bootstrap_scores(store, given))
+        return [candidate.route["native_id"] for candidate in found.ranked]
+
+    assert sorted(ranked("backend_agentic", routes)) == sorted(expected)
+    # With nothing better free, a weak model is still better than none.
+    assert ranked("backend_agentic", [bad]) == [FALLBACK]
+
+
 # ----------------------------------------------- 9. fair scheduling end-to-end
 def test_priority_job_requeued_gets_slot_before_lower_priority(store):
     """When a slot frees, the highest priority waiting job that can use it gets it."""

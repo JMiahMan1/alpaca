@@ -2228,3 +2228,20 @@ def test_cost_microusd_paid_route_schema_support(client, store, api):
     assert data["overall"]["paid_usd"] == 0.00005
     assert data["overall"]["would_have_cost_usd"] > 0
     assert data["overall"]["saved_usd"] == data["overall"]["would_have_cost_usd"] - data["overall"]["paid_usd"]
+
+
+def test_the_sweep_shrinks_old_choices_and_health_tells_the_size(api, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    monkeypatch.setattr(api, "refresh_catalog", lambda **kw: RefreshReport(0, 0, 0, 0))
+    api.store.execute(
+        "INSERT INTO selections (id, request_metadata_json, policy_version, scoring_version, ranked_json, excluded_json, created_at)"
+        " VALUES ('old', '{}', 'p', 's', '[{\"route_id\": \"r\", \"native_id\": \"m\"}]', '[]', ?)",
+        (utc_now_iso(),),
+    )
+    app = create_app(api)
+    app.state.sweep_once()
+    row = api.store.fetchone("SELECT ranked_json, shrunk_at FROM selections WHERE id='old'")
+    assert json.loads(row["ranked_json"])["v"] == 2 and row["shrunk_at"]
+    with TestClient(app) as client:
+        assert client.get("/health").json()["database"]["size_bytes"] > 0
+        assert client.get("/api/database").json()["largest_tables"]

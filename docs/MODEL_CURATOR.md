@@ -328,6 +328,23 @@ counts; `python -m curator probe --all` prints one line per model instead.
 
 ## 4. Storage and schemas
 
+### 4.1 Keeping the curator's database small
+
+The curator's database (`data/curator/curator.db`) can grow large because old choices repeat every route in full at every selection (about 500 KB per row), and the `SELECTION` and `CAPABLE_MODEL_RECHECK` events hold the same lists again.
+
+**Compact choice shape** (brief, points 1–2): A choice now stores only what is needed to explain it: the chosen route and the plan's order (route id, native id, score, main reasons), and for excluded routes the count per reason with up to 5 examples each. This reduces each row from ~500 KB to under 10 KB. The shape uses a version marker ``"v": 2``: a full-shape `ranked_json` is a JSON list, a compact one is an object with ``"v": 2``. The plan stores the first 40 routes (configurable via `PLAN_CAP`) plus the total count; when the budget must shrink, the prefix is truncated but the total count and exclusion summary are never cut.
+
+**Background shrink pass** (brief, points 2–3): Rewrites old full-shape rows into the compact shape in small batches (10 choices or 40 events each), for at most a minute in every sweep. Safety properties:
+- **Beside running jobs**: a batch holds the write lock for a fraction of a second, with a pause after it. Each batch is one transaction, so a crash loses at most that batch.
+- **Rebuild when quiet**: only the `VACUUM` that gives the space back waits until no job is running.
+- **Safe to stop and start again**: every rewritten row is marked `shrunk_at` (migration 019) and pending queries skip marked rows, so a restart simply continues. Rows of open jobs sort last.
+- **Free space first**: the pass checks free disk space before rewriting and refuses with a clear message when a rewrite would not fit. Override the minimum free MB with `CURATOR_SHRINK_MIN_FREE_MB`.
+- **Retention**: full detail of heartbeats and capacity skips is kept for 14 days (`DETAIL_RETENTION_DAYS = 14`), then collapsed to one summary event per finished job. Costs, attempts, reviews, sessions and results are never deleted.
+
+**Health check** (brief, point 3): `/health` reports the file's `size_bytes` and `reclaimable_bytes`; `GET /api/database` adds the largest tables from `dbstat`, which reads every page. The shrink pass gives back space with `VACUUM` whose working set is the now-small live content, not a second copy of the old file.
+
+### 4.2 Storage and schemas
+
 Use standard-library SQLite at `data/curator/curator.db`, in WAL mode with foreign keys and a schema version. The curator service is the only writer; CLI commands call its API. Every state transition and route attempt is transactional. JSON import files carry `schema_version`, `source`, `source_date`, and `retrieved_at`. Secrets remain in existing credential stores and environment variables and are never database fields.
 
 | Table | Important fields |
@@ -1387,8 +1404,17 @@ jobs that show:
 - excessive attempts (`CURATOR_JOB_MAX_ATTEMPTS_TOTAL`, default 30)
 - excessive route fallthroughs (`CURATOR_JOB_MAX_FALLTHROUGHS`, default 20)
 - repeated identical verification failures (uses `CURATOR_MAX_VERIFICATION_FAILURES`)
-- capacity requeue loops (`CURATOR_JOB_MAX_REQUEUE_LOOPS`, default 10) or a queued
-  job stuck after requeues for `CURATOR_JOB_STUCK_QUEUED_S` seconds (default 1800)
+- capacity requeue loops (`CURATOR_JOB_MAX_REQUEUE_LOOPS`, default 10), counting only runs that tried a model
+
+A queued job is never stopped for waiting, however long no free model has room. If the dispatcher no longer
+holds a queued job after `CURATOR_JOB_STUCK_QUEUED_S` seconds (default 1800), the job is put back in front of
+it (`JOB_REQUEUE_KICKED`).
+
+A stopped job shows `continues_at` and `recovery_try` while it goes on by itself. `asks_person` is true only when no
+automatic try is left or possible; only then is it listed in `/api/reviews` and sent as a notification.
+
+Separately, one attempt stops after 30 minutes (`CURATOR_MAX_RUNTIME_S`). While it still changes files or
+commits, it gets up to three times that.
 
 On escalation the watchdog emits a durable `JOB_WATCHDOG` warning event with the
 reason(s) and counters, then marks the job `needs_human` with a `JOB_NEEDS_HUMAN`
