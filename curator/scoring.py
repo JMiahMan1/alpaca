@@ -655,11 +655,8 @@ def catalog_family_index(store: Store) -> dict[str, str]:
     for row in store.fetchall("SELECT m.id AS model_id, m.family, r.native_id FROM models m LEFT JOIN routes r ON r.model_id=m.id"):
         family = row.get("family")
         if not family:
-            # Extract family from native_id by stripping known prefixes
-            native = str(row.get("native_id") or "")
-            family = native.split(":")[0] if ":" in native else native
-            for prefix in ("opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/", "cohere/", "cline-pass/", "cloudflare-workers-ai/", "local/"):
-                family = family.removeprefix(prefix)
+            # Use the centralized family extraction function
+            family = family_of_route({"native_id": row.get("native_id"), "family": row.get("family")})
         if family:
             index.setdefault(family, row["model_id"])
     return index

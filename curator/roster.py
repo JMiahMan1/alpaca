@@ -35,6 +35,7 @@ from typing import Any
 
 from .scoring import (
     STRENGTH_ORDER,
+    family_of_route,
     job_track_record,
     strength_rank,
     track_key,
@@ -401,10 +402,8 @@ class ModelRoster:
         native_id = str(route.get("native_id") or "")
         family = str(route.get("family") or "")
         if not family:
-            # Extract family from native_id by stripping known prefixes
-            family = native_id.split(":")[0] if ":" in native_id else native_id
-            for prefix in ("opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/", "cohere/", "cline-pass/", "cloudflare-workers-ai/", "local/"):
-                family = family.removeprefix(prefix)
+            # Use the centralized family extraction function from scoring.py
+            family = family_of_route(route)
         if not family:
             family = native_id  # fallback
         card_json = route.get("card_json")

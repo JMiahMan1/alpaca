@@ -115,7 +115,6 @@ from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route, write_fixup_brief
-from .roster import create_roster
 from .scheduler import DISPATCH_RESCAN_S, JobDispatcher
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
 from .store import (
@@ -1814,15 +1813,25 @@ def create_app(
         Returns the orchestrator's own model card and a list of all models with
         their ratings, capabilities, and availability. Includes a text form
         that fits in 8k context for the orchestrator model to read.
+
+        Uses the shared cached roster (built at first use, kept for 60s,
+        rebuilt in a background thread) so no request waits on a fresh build.
         """
-        # Get orchestrator route from environment or use first local route
-        orchestrator_route_id = os.environ.get("CURATOR_ORCHESTRATOR_ROUTE")
-        roster = create_roster(curator.store, curator, orchestrator_route_id)
+        roster = curator.roster
+        if roster is None:
+            return {
+                "orchestrator": None,
+                "models": {},
+                "text_form": "ORCHESTRATOR: unavailable (roster build failed)",
+                "updated_at": utc_now_iso(),
+                "available": False,
+            }
         return {
             "orchestrator": roster.get_orchestrator_card().as_dict() if roster.get_orchestrator_card() else None,
             "models": {mid: card.as_dict() for mid, card in roster.get_all_cards().items()},
             "text_form": roster.to_text_form(),
             "updated_at": utc_now_iso(),
+            "available": True,
         }
 
     @app.post("/api/curate", dependencies=auth)
