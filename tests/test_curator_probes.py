@@ -194,6 +194,7 @@ def test_all_taxonomy_states_are_present_as_constants():
         "transport_error",
         "unavailable",
         "unknown",
+        "probe_failed",
     }
 
 

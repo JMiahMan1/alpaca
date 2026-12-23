@@ -297,6 +297,33 @@ The router acquires a persistent lease before dispatch. Leases exist for a provi
 
 Initial per-provider caps are provisional and measured, not aspirational: NVIDIA NIM 2, the OpenCode shared allowance 2, OpenRouter 1, OrcaRouter 1, Google 1, and every other provider 1 until evidence supports more. That is about four strong concurrent jobs, which matches what the free tiers actually sustained. The first controlled comparison started at 2 concurrent jobs (one NVIDIA, one other provider) with everything else queued one at a time, after a baseline of 5 to 9 concurrent jobs on about 3 strong slots produced frequent 429s, constant model churn, and 1 to 2 hours to first commit. The scheduler records time to commit and model switches per concurrency setting and updates the default cap per provider and account group from that evidence.
 
+### 3.6 Free-tier accounts and the live availability loop
+
+`CURATOR_FREE_TIER_ACCOUNTS` is a comma-separated list of provider IDs (default
+empty) whose accounts have no billing, so their catalog-listed routes are
+eligible as free. They surface as `free_tier` (never `free`) in the API and
+survive catalog refreshes. All other paid routes stay refused. If such a route
+answers that billing is required, the model is marked `paid_only` and is not
+retried more than once a day. Setting it to
+`CURATOR_FREE_TIER_ACCOUNTS=google,groq,cloudflare,huggingface` matches the
+confirmed no-billing accounts.
+
+The service runs a daemon thread named `curator-availability` from the app
+lifespan when `CURATOR_AVAILABILITY_S` is above 0. The default is off: its
+checks are not yet limited by each account's daily allowance, so on small free
+accounts they would use up what jobs need. It keeps a live availability table for every free or
+free-tier model of every provider: direct checks of open models every 15
+minutes (5 while a job waits), closed ones at their known reset time, spread
+across providers so none gets a burst (at most 3 checks per provider per
+cycle, one check per account quota group), a full model-list refresh every 6
+hours, and `slow` marking after two failures in a row. Real job results update
+the table at once: success opens the route, a 429 closes it until reset. When
+a closed model opens, queued jobs waiting on it are re-eligible immediately.
+`GET /api/provider-overview` returns one line per configured provider: status
+(`open_now`, `closed_until`, `slow`, `paid_only`, `unknown`), last direct
+check, answer, next check time (all timestamps are Unix seconds), and route
+counts; `python -m curator probe --all` prints one line per model instead.
+
 ## 4. Storage and schemas
 
 Use standard-library SQLite at `data/curator/curator.db`, in WAL mode with foreign keys and a schema version. The curator service is the only writer; CLI commands call its API. Every state transition and route attempt is transactional. JSON import files carry `schema_version`, `source`, `source_date`, and `retrieved_at`. Secrets remain in existing credential stores and environment variables and are never database fields.

@@ -20,10 +20,10 @@ import re
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from .store import Store, new_id, utc_now_iso
+from .store import Store, epoch_to_iso, new_id, utc_now_iso
 
 USER_AGENT = "Alpaca-Curator/0.1"
 
@@ -174,45 +174,120 @@ def parse_retry_after(headers: dict[str, str], now_epoch: float | None = None) -
     return stamp.timestamp()
 
 
-def classify_http_status(status: int, body: str = "", headers: dict[str, str] | None = None) -> tuple[str, str]:
-    """Classify an HTTP response into (state, code) for the health taxonomy.
+# Provider-specific 429 patterns for reset time parsing
+FREEPI_DAILY_CAP = re.compile(r"daily[_-]?cap.*resets? at utc midnight", re.IGNORECASE)
+DUCKAI_COOLDOWN = re.compile(r"cooling down or daily cap reached", re.IGNORECASE)
+GOOGLE_HIGH_DEMAND = re.compile(r"high demand", re.IGNORECASE)
+GROQ_REQUEST_LIMIT = re.compile(r"limit (\d+), requested (\d+)", re.IGNORECASE)
+MODEL_NO_LONGER_AVAILABLE = re.compile(r"no longer available", re.IGNORECASE)
+BILLING_REQUIRED = re.compile(r"billing (?:is )?required|plan does not include|requires (?:a )?paid", re.IGNORECASE)
+
+
+def _parse_groq_limit(body: str) -> int | None:
+    """Extract max request tokens from Groq 413/429 error."""
+    match = GROQ_REQUEST_LIMIT.search(body)
+    if match:
+        try:
+            return int(match.group(1))
+        except (ValueError, IndexError):
+            return None
+    return None
+
+
+def _parse_google_retry(body: str, now_epoch: float | None = None) -> float | None:
+    """Parse Google's relative retry message into exact UTC epoch."""
+    return parse_reset(body, now_epoch)
+
+
+def classify_http_status(status: int, body: str = "", headers: dict[str, str] | None = None, *, provider: str = "") -> tuple[str, str, dict[str, Any]]:
+    """Classify an HTTP response into (state, code, extra) for the health taxonomy.
 
     A Cloudflare 403 with error code 1010 is a User-Agent block, not a bad key;
     only after the User-Agent is fixed does a 401 identify a real key problem
     such as ``api_key_expired``.
+
+    Returns extra dict with optional keys: reset_at, max_request_tokens, paid_only_daily.
     """
     headers = headers or {}
     text = body or ""
     lowered = text.lower()
+    extra: dict[str, Any] = {}
+
     if status == 200:
-        return "ok", ""
+        return "ok", "", extra
     if status == 429:
         if "capacity" in lowered or "retry shortly" in lowered:
-            return "capacity_limited", "capacity"
+            return "capacity_limited", "capacity", extra
+        # Provider-specific 429 handling (check these BEFORE generic patterns)
+        if provider == "freepi" and FREEPI_DAILY_CAP.search(text):
+            # Freepi daily cap resets at UTC midnight
+            reset_at = _next_utc_midnight(now_epoch=time.time())
+            extra["reset_at"] = reset_at
+            return "quota_exhausted", "freepi_daily_cap", extra
+        if provider == "duckai" and DUCKAI_COOLDOWN.search(text):
+            # Duck.ai cooldown: retry in 15 minutes
+            reset_at = epoch_to_iso(time.time() + 15 * 60)
+            extra["reset_at"] = reset_at
+            return "rate_limited", "duckai_cooldown", extra
+        if provider == "google":
+            # Google quota is per model, not per account
+            # "high demand" = 503 handled below, 429 with relative time = per-model quota
+            reset_epoch = _parse_google_retry(text)
+            if reset_epoch:
+                extra["reset_at"] = epoch_to_iso(reset_epoch)
+            return "quota_exhausted", "google_per_model_quota", extra
+        if provider == "groq":
+            # Groq request size limit: "Limit 7000, Requested 10544"
+            max_tokens = _parse_groq_limit(text)
+            if max_tokens:
+                extra["max_request_tokens"] = max_tokens
+                return "too_large", "request_too_large", extra
         # "rate limit" contains "limit": a rate-limit message is checked before
         # the quota branch, or every 429 that names its own limit reads as spent.
         if "rate limit" in lowered or "rate_limit" in lowered or "too many requests" in lowered:
-            return "rate_limited", "http_429"
+            return "rate_limited", "http_429", extra
         if "quota" in lowered or "limit" in lowered:
-            return "quota_exhausted", "quota"
-        return "rate_limited", "http_429"
+            return "quota_exhausted", "quota", extra
+        return "rate_limited", "http_429", extra
     if status in (401, 403):
         if "1010" in text or "error code: 1010" in lowered:
-            return "unavailable", "user_agent_blocked"
+            return "unavailable", "user_agent_blocked", extra
         if "api_key_expired" in lowered or "invalid api key" in lowered:
-            return "unavailable", "auth_failed"
+            return "unavailable", "auth_failed", extra
+        if BILLING_REQUIRED.search(text):
+            return "paid_only", "billing_required", extra
         if status == 403:
-            return "unavailable", "forbidden"
-        return "unavailable", "auth_failed"
+            return "unavailable", "forbidden", extra
+        return "unavailable", "auth_failed", extra
     if status == 402:
-        return "paid_only", "payment_required"
+        # Check for billing required patterns even on 402
+        if BILLING_REQUIRED.search(text):
+            return "paid_only", "billing_required", extra
+        return "paid_only", "payment_required", extra
     if status in (404, 410):
-        return "unavailable", "model_not_found"
+        if MODEL_NO_LONGER_AVAILABLE.search(text):
+            return "unavailable", "tombstone", extra
+        return "unavailable", "model_not_found", extra
     if status == 413 or "too large" in lowered or "request too large" in lowered:
-        return "too_large", "request_too_large"
+        max_tokens = _parse_groq_limit(text)
+        if max_tokens:
+            extra["max_request_tokens"] = max_tokens
+        return "too_large", "request_too_large", extra
+    if status == 503 and provider == "google" and GOOGLE_HIGH_DEMAND.search(text):
+        extra["reset_at"] = epoch_to_iso(time.time() + 5 * 60)
+        return "capacity_limited", "google_high_demand", extra
     if status in (500, 502, 503, 504) or status == 0:
-        return "transport_error", f"http_{status}"
-    return "unknown", f"http_{status}"
+        return "transport_error", f"http_{status}", extra
+    return "unknown", f"http_{status}", extra
+
+
+def _next_utc_midnight(now_epoch: float) -> str:
+    """Return ISO timestamp for next UTC midnight."""
+    moment = datetime.fromtimestamp(now_epoch, tz=UTC)
+    midnight = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+    if moment >= midnight:
+        midnight += timedelta(days=1)
+    return midnight.isoformat(timespec="seconds")
 
 
 @dataclass
@@ -569,16 +644,6 @@ def poll_provider(
 
 def _epoch_to_iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, tz=UTC).isoformat(timespec="seconds")
-
-
-def _next_utc_midnight(now_epoch: float) -> str:
-    moment = datetime.fromtimestamp(now_epoch, tz=UTC)
-    midnight = moment.replace(hour=0, minute=0, second=0, microsecond=0)
-    if moment >= midnight:
-        from datetime import timedelta
-
-        midnight += timedelta(days=1)
-    return midnight.isoformat(timespec="seconds")
 
 
 def providers_for_routes(routes: Iterable[Any]) -> list[str]:
