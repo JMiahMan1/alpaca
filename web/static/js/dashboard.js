@@ -12350,6 +12350,87 @@ document.addEventListener('DOMContentLoaded', () => {
     const badgeStatusDeepseekHarness = document.getElementById('badge-status-deepseek');
     const badgeStatusPiHarness = document.getElementById('badge-status-pi');
 
+    // Agent harness badges: fetch from API and render
+    const harnessBadgesContainer = document.getElementById('harness-badges');
+
+    async function renderHarnessBadges() {
+        try {
+            const res = await fetch('/api/harnesses');
+            if (!res.ok) throw new Error('Failed to fetch harnesses');
+            const data = await res.json();
+            const harnesses = Object.entries(data || {});
+
+            // Define all harness names and their badge labels
+            const harnessMap = {
+                opencode: { label: 'OpenCode', key: 'opencode' },
+                pi: { label: 'Pi', key: 'pi' },
+                claude_code: { label: 'Claude Code', key: 'claude_code' },
+                codex: { label: 'Codex', key: 'codex' },
+                cline: { label: 'Cline', key: 'cline' },
+                antigravity: { label: 'Antigravity', key: 'antigravity' },
+            };
+
+            // Clear existing badges
+            harnessBadgesContainer.innerHTML = '';
+
+            for (const [name, info] of harnesses) {
+                const harness = harnessMap[name];
+                if (!harness) continue;
+                const details = info as any;
+
+                const installed = details.installed !== false;
+                const signedIn = details.signed_in;
+                const version = details.version || 'unknown';
+                const pricing = details.pricing || 'free';
+
+                const badgeClass = installed ? 'badge badge-success' : 'badge badge-secondary';
+                const badgeText = installed
+                    ? `${harness.label}: v${version}${signedIn !== 'unknown' ? ' • signed in' : ''}${pricing !== 'free' ? ` • ${pricing}` : ''}`
+                    : `${harness.label}: Not installed`;
+
+                const badge = document.createElement('span');
+                badge.className = badgeClass;
+                badge.style.fontSize = '0.68rem';
+                badge.textContent = badgeText;
+                harnessBadgesContainer.appendChild(badge);
+            }
+
+            // Add missing harnesses as not installed
+            for (const [name, harness] of Object.entries(harnessMap)) {
+                const already = document.querySelector(`span[badge-text*="${harness.label}"]`);
+                if (!already) {
+                    const badge = document.createElement('span');
+                    badge.className = 'badge badge-secondary';
+                    badge.style.fontSize = '0.68rem';
+                    badge.textContent = `${harness.label}: Not installed`;
+                    harnessBadgesContainer.appendChild(badge);
+                }
+            }
+        } catch (err) {
+            console.error('Failed to render harness badges:', err);
+            // Fallback: show all harnesses as not installed
+            const harnessMap = {
+                opencode: { label: 'OpenCode' },
+                pi: { label: 'Pi' },
+                claude_code: { label: 'Claude Code' },
+                codex: { label: 'Codex' },
+                cline: { label: 'Cline' },
+                antigravity: { label: 'Antigravity' },
+            };
+            harnessBadgesContainer.innerHTML = '';
+            for (const [, harness] of Object.entries(harnessMap)) {
+                const badge = document.createElement('span');
+                badge.className = 'badge badge-secondary';
+                badge.style.fontSize = '0.68rem';
+                badge.textContent = `${harness.label}: Not installed`;
+                harnessBadgesContainer.appendChild(badge);
+            }
+        }
+    }
+
+    // Initial render on load
+    renderHarnessBadges().catch(console.error);
+
     const inputLlmBudget = document.getElementById('input-llm-budget');
     const inputLlmFormat = document.getElementById('input-llm-format');
     const btnSaveLlmServer = document.getElementById('btn-save-llm-server');

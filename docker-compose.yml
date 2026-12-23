@@ -599,12 +599,23 @@ services:
       - /home/jeremiah/.local/share/opencode/auth.json:/opt/opencode-auth.json:ro
       - /home/jeremiah/.config/opencode:/opt/opencode-config:ro
       - /home/jeremiah/.ssh:/opt/ssh:ro
-      # PI's own config, credentials, and session files: the host's ~/.pi is
-      # mounted read-write, so PI keeps its models.json (custom providers like
-      # orcarouter), auth.json, and sessions across restarts, and jobs run on
-      # the host's PI exactly as configured. curator/pi_setup.py syncs the
-      # provider keys into it at start (never printing them).
-      - /home/jeremiah/.pi:/home/alpaca/.pi:rw
+      # History folders mounted read-only so the container never overwrites
+      # host data. Paths are resolved from environment variables so the same
+      # compose file works on any host user account. A missing folder is
+      # tolerated – the container starts and the harness code handles the
+      # absence gracefully.
+      # PI sessions
+      - ${PI_SESSIONS_DIR:-/home/jeremiah/.pi}:/home/alpaca/.pi:ro
+      # Claude Code projects
+      - ${CLAUDE_CODE_PROJECTS_DIR:-/home/jeremiah/.claude}:/home/alpaca/.claude:ro
+      # Codex sessions
+      - ${CODEX_SESSIONS_DIR:-/home/jeremiah/.codex}:/home/alpaca/.codex:ro
+      # Cline config
+      - ${CLINE_CONFIG_DIR:-/home/jeremiah/.cline}:/home/alpaca/.cline:ro
+      # Antigravity transcripts
+      - ${ANTIGRAVITY_CONFIG_DIR:-/home/jeremiah/.gemini/antigravity-cli}:/home/alpaca/.gemini/antigravity-cli:ro
+      # OpenCode config (already read-only above; keep for compatibility)
+      - /home/jeremiah/.config/opencode:/home/alpaca/.config/opencode:ro
     env_file:
       - ./.env
     environment:
