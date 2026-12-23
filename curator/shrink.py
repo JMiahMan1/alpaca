@@ -3,16 +3,16 @@
 Existing rows repeat every route in full at every choice (about 500 KB a
 row) and the ``SELECTION`` and ``CAPABLE_MODEL_RECHECK`` events hold the
 same lists again. This pass rewrites them into the compact shape
-(:mod:`curator.compact`) in small batches, only while no job is active, and
+(:mod:`curator.compact`) in small batches beside the running jobs, and
 gives the space back to the disk with a ``VACUUM`` whose working set is the
 (now small) live content, not a second copy of the old file: measured, a
 205 MB file with 10 MB of live content vacuums in 0.18 s.
 
 Safety properties, from the brief:
 
-- Small batches: one bounded batch per table per call; a crash loses at most
+- Small batches with pauses: a job's write waits a fraction of a second; a crash loses at most
   the current batch, because each batch is one transaction.
-- Idle only: the pass refuses to run while any job is active.
+- The ``VACUUM`` alone waits until no job is running.
 - Safe to stop and start again: every rewritten row is marked ``shrunk_at``
   (migration 019) and the pending queries skip marked rows, so a restart
   simply continues. Rows of open jobs sort last.
@@ -31,6 +31,7 @@ import os
 import shutil
 import sqlite3
 import time
+from collections.abc import Callable
 from typing import Any
 
 from .compact import shrink_event_payload, shrink_excluded_json, shrink_ranked_json
@@ -38,8 +39,7 @@ from .store import Store, epoch_to_iso, utc_now_iso
 
 log = logging.getLogger(__name__)
 
-# The pass never runs while a job is in one of these states: a queued job
-# could start at any moment, so "queued" counts as active here.
+# Open jobs: their rows are rewritten last.
 BLOCKING_JOB_STATES = frozenset(
     {"requested", "queued", "running", "cancelling", "paused_checking", "starting", "stopping_maintenance"}
 )
@@ -51,8 +51,11 @@ ROUTINE_EVENT_TYPES = ("HEARTBEAT", "CAPABLE_MODEL_RECHECK", "CAPACITY_REQUEUE")
 DETAIL_RETENTION_DAYS = 14
 # Bounds per call: the pass is small, frequent, and resumes where it stopped.
 SUMMARY_JOBS_PER_CALL = 20
-SELECTIONS_PER_CALL = 50
-EVENTS_PER_CALL = 200
+SELECTIONS_PER_CALL = 10
+EVENTS_PER_CALL = 40
+# One pass works this long at most, with a pause after each batch.
+PASS_SECONDS = 60.0
+PAUSE_S = 0.05
 # The free-space floor before any rewrite. The disk has to hold the database,
 # its journal, and headroom; override with CURATOR_SHRINK_MIN_FREE_MB.
 DEFAULT_MIN_FREE_MB = 512
@@ -70,12 +73,9 @@ def _min_free_bytes() -> int:
     return DEFAULT_MIN_FREE_MB * 1024 * 1024
 
 
-def active_job_count(store: Store) -> int:
-    """Jobs that could start or are running: the pass refuses around them."""
-    marks = ",".join("?" for _ in BLOCKING_JOB_STATES)
-    row = store.fetchone(
-        f"SELECT COUNT(*) AS n FROM jobs WHERE state IN ({marks})", tuple(sorted(BLOCKING_JOB_STATES))
-    )
+def running_job_count(store: Store) -> int:
+    """Jobs at work now: the database is not rebuilt under them."""
+    row = store.fetchone("SELECT COUNT(*) AS n FROM jobs WHERE state IN ('running', 'cancelling', 'starting')")
     return int(row["n"]) if row else 0
 
 
@@ -166,15 +166,20 @@ def shrink_pending_selections(store: Store, *, limit: int = SELECTIONS_PER_CALL)
     rewrite, so the pass converges even on rows written between migrations.
     """
     state_marks = ",".join("?" for _ in BLOCKING_JOB_STATES)
-    rows = store.fetchall(
-        "SELECT s.id AS id, s.ranked_json AS ranked_json, s.excluded_json AS excluded_json"
-        " FROM selections s WHERE s.shrunk_at IS NULL"
+    # Ids first, from the index alone: sorting whole rows would read every old
+    # choice (gigabytes) again for each batch.
+    picked = store.fetchall(
+        "SELECT s.id AS id FROM selections s WHERE s.shrunk_at IS NULL"
         " ORDER BY (CASE WHEN s.id IN (SELECT a.selection_id FROM attempts a JOIN jobs j ON j.id = a.job_id"
-        f" WHERE j.state IN ({state_marks})) THEN 1 ELSE 0 END), s.created_at LIMIT ?",
+        f" WHERE j.state IN ({state_marks})) THEN 1 ELSE 0 END), s.id LIMIT ?",
         (*sorted(BLOCKING_JOB_STATES), limit),
     )
+    rows = [
+        row
+        for item in picked
+        if (row := store.fetchone("SELECT id, ranked_json, excluded_json FROM selections WHERE id=?", (item["id"],)))
+    ]
     stamp = utc_now_iso()
-    rewritten = 0
     with store.transaction() as conn:
         for row in rows:
             new_ranked = shrink_ranked_json(row["ranked_json"])
@@ -188,8 +193,7 @@ def shrink_pending_selections(store: Store, *, limit: int = SELECTIONS_PER_CALL)
                 " WHERE id=?",
                 (new_ranked, new_excluded, stamp, row["id"]),
             )
-            rewritten += 1
-    return rewritten
+    return len(rows)
 
 
 def shrink_pending_events(store: Store, *, limit: int = EVENTS_PER_CALL) -> int:
@@ -201,15 +205,22 @@ def shrink_pending_events(store: Store, *, limit: int = EVENTS_PER_CALL) -> int:
     recorded is kept.
     """
     state_marks = ",".join("?" for _ in BLOCKING_JOB_STATES)
-    rows = store.fetchall(
-        "SELECT e.rowid AS rowid, e.job_id AS job_id, e.type AS type, e.payload_json AS payload_json"
-        " FROM job_events e LEFT JOIN jobs j ON j.id = e.job_id"
+    picked = store.fetchall(
+        "SELECT e.rowid AS rowid FROM job_events e LEFT JOIN jobs j ON j.id = e.job_id"
         " WHERE e.shrunk_at IS NULL AND e.type IN ('SELECTION', 'CAPABLE_MODEL_RECHECK')"
         f" ORDER BY (CASE WHEN j.state IN ({state_marks}) THEN 1 ELSE 0 END), e.rowid LIMIT ?",
         (*sorted(BLOCKING_JOB_STATES), limit),
     )
+    rows = [
+        row
+        for item in picked
+        if (
+            row := store.fetchone(
+                "SELECT rowid AS rowid, job_id, type, payload_json FROM job_events WHERE rowid=?", (item["rowid"],)
+            )
+        )
+    ]
     stamp = utc_now_iso()
-    rewritten = 0
     with store.transaction() as conn:
         for row in rows:
             payload_json = row["payload_json"]
@@ -232,8 +243,7 @@ def shrink_pending_events(store: Store, *, limit: int = EVENTS_PER_CALL) -> int:
                 "UPDATE job_events SET payload_json=?, shrunk_at=? WHERE rowid=?",
                 (new_payload, stamp, row["rowid"]),
             )
-            rewritten += 1
-    return rewritten
+    return len(rows)
 
 
 # ------------------------------------------------------------------- reclaim
@@ -266,15 +276,16 @@ def shrink_pass(
     store: Store,
     *,
     now_epoch: float | None = None,
-    selections_batch: int = SELECTIONS_PER_CALL,
-    events_batch: int = EVENTS_PER_CALL,
+    seconds: float = PASS_SECONDS,
+    pause_s: float = PAUSE_S,
+    stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """One bounded background pass; safe to call repeatedly and to interrupt.
+    """One background pass of at most ``seconds``; safe to repeat and to interrupt.
 
-    Returns a report of what was rewritten, summarized, and reclaimed, or
-    the refusal: a job is active, or the free disk space is too low for the
-    rewrite. Refusals are reported, never raised: the sweep loop logs them
-    and the next idle window tries again.
+    Rewriting happens beside running jobs: a batch holds the write lock for a
+    fraction of a second, and the pause between batches lets the jobs write.
+    Only the ``VACUUM`` waits until no job is running. Too little free disk
+    space is reported in ``refused``, never raised.
     """
     report: dict[str, Any] = {
         "selections_rewritten": 0,
@@ -282,34 +293,33 @@ def shrink_pass(
         "jobs_summarized": 0,
         "reclaimed": None,
         "refused": None,
-        "free_bytes": None,
+        "free_bytes": _free_bytes(store),
     }
-    active = active_job_count(store)
-    if active:
-        report["refused"] = f"{active} job(s) active: the shrink pass never runs while a job is active"
-        log.warning("curator shrink pass refused: %s", report["refused"])
-        return report
-    free = _free_bytes(store)
-    report["free_bytes"] = free
     min_free = _min_free_bytes()
-    if free < min_free:
+    if report["free_bytes"] < min_free:
         report["refused"] = (
-            f"not enough free disk space to rewrite the curator database: {free} bytes free,"
-            f" {min_free} required; refusing the rewrite (CURATOR_SHRINK_MIN_FREE_MB adjusts the floor)"
+            f"not enough free disk space to rewrite the curator database: {report['free_bytes']} bytes free,"
+            f" {min_free} required (CURATOR_SHRINK_MIN_FREE_MB adjusts the floor)"
         )
         log.warning("curator shrink pass refused: %s", report["refused"])
         return report
-    try:
-        report["jobs_summarized"] = summarize_old_routine_events(store, now_epoch=now_epoch)
-        report["selections_rewritten"] = shrink_pending_selections(store, limit=selections_batch)
-        report["events_rewritten"] = shrink_pending_events(store, limit=events_batch)
+    deadline = time.monotonic() + seconds
+    steps: tuple[tuple[str, Callable[[], int]], ...] = (
+        ("jobs_summarized", lambda: summarize_old_routine_events(store, now_epoch=now_epoch)),
+        ("selections_rewritten", lambda: shrink_pending_selections(store)),
+        ("events_rewritten", lambda: shrink_pending_events(store)),
+    )
+    for name, step in steps:
+        while time.monotonic() < deadline and not (stop is not None and stop()):
+            handled = step()
+            if not handled:
+                break
+            report[name] += handled
+            time.sleep(pause_s)
+    if not running_job_count(store):
         try:
             report["reclaimed"] = reclaim_space(store)
         except sqlite3.Error as exc:
-            # A locked or busy database: the freelist stays, the next pass retries.
+            # A locked or busy database: the free pages stay, the next pass retries.
             log.warning("curator shrink pass reclaim skipped: %s", exc)
-    except Exception:
-        # Housekeeping must never cost a job or the sweep: log and continue.
-        log.exception("curator shrink pass failed")
-        raise
     return report

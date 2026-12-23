@@ -828,8 +828,15 @@ class Store:
         return int(self.conn.execute("PRAGMA user_version").fetchone()[0])
 
     # ------------------------------------------------------------ size stats
+    def database_size(self) -> dict[str, int]:
+        """The file's size and what a rebuild would give back; instant, for /health."""
+        free_pages = int(self.conn.execute("PRAGMA freelist_count").fetchone()[0])
+        page_size = int(self.conn.execute("PRAGMA page_size").fetchone()[0])
+        size = self.path.stat().st_size if self.path.exists() else 0
+        return {"size_bytes": size, "reclaimable_bytes": free_pages * page_size}
+
     def database_stats(self) -> dict[str, Any]:
-        """The size of the database file and its largest tables, for /health.
+        """The size of the database file and its largest tables, for /api/database.
 
         ``size_bytes`` is the main database file on disk (the WAL is separate
         and transient). ``largest_tables`` comes from the ``dbstat`` virtual

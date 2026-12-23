@@ -120,6 +120,7 @@ from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_cavea
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route, write_fixup_brief
 from .scheduler import DISPATCH_RESCAN_S, JobDispatcher
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
+from .shrink import shrink_pass
 from .store import (
     MAX_REMINDER_METADATA_BYTES,
     MAX_REMINDER_TEXT_CHARS,
@@ -1587,6 +1588,14 @@ def create_app(
         except Exception:
             log.exception("curator sweep worktree cleanup failed")
 
+        # 4) Old choices into the small shape, at most a minute per sweep.
+        try:
+            shrunk = shrink_pass(curator.store, stop=is_drain_active)
+            if shrunk["selections_rewritten"] or shrunk["events_rewritten"] or shrunk["reclaimed"]:
+                log.info("curator sweep shrank the database: %s", shrunk)
+        except Exception:
+            log.exception("curator sweep shrink pass failed")
+
         return {"routes": report.routes, "probed": probed, "waiting": max(0, len(candidates) - max_probes)}
 
     def is_drain_active() -> bool:
@@ -1929,7 +1938,13 @@ def create_app(
         return {"status": "ok", "service": "alpaca-curator", "version": __version__,
                 "auth": bool(_token()), "db": str(curator.store.path),
                 "awaiting_review_count": backlog["awaiting_review_count"],
-                "oldest_unreviewed_age_s": backlog["oldest_unreviewed_age_s"]}
+                "oldest_unreviewed_age_s": backlog["oldest_unreviewed_age_s"],
+                "database": curator.store.database_size()}
+
+    @app.get("/api/database", dependencies=auth)
+    def database() -> dict[str, Any]:
+        """The database's size and largest tables; reads every page, so not part of /health."""
+        return curator.store.database_stats()
 
     @app.get("/api/routes", dependencies=auth)
     def routes() -> dict[str, Any]:
