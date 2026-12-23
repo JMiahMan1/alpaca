@@ -1401,91 +1401,19 @@ class Supervisor:
 
     def _check_maintenance_drain(self) -> list[dict[str, Any]]:
         """Handle maintenance drain: stop running jobs gracefully when deadline passes."""
-        actions: list[dict[str, Any]] = []
-        drain_active = self.store.maintenance_get("drain_active")
-        if drain_active != "1":
-            return actions
+        from .maintenance import process_drain_deadline
 
-        deadline_str = self.store.maintenance_get("drain_deadline")
-        if not deadline_str:
-            return actions
+        # Use the shared maintenance module's process_drain_deadline
+        # This handles the full drain deadline lifecycle:
+        # 1. Signal running jobs to cancel
+        # 2. Wait for worker processes to end
+        # 3. Force-stop any remaining jobs with WIP commits
+        # 4. Mark jobs as queued with interrupted mark (not cancelled!)
+        # 5. Clear drain state (SIGTERM is always "resume")
+        result = process_drain_deadline(self.store, self, timeout_s=60)
 
-        from .store import iso_to_epoch
-        deadline_epoch = iso_to_epoch(deadline_str)
-        if deadline_epoch is None:
-            return actions
-
-        now = self.clock()
-        if now < deadline_epoch:
-            # Still within grace period, just signal jobs to prepare
-            return actions
-
-        # Deadline passed: force-stop any still-running jobs
-        running_jobs = self.store.fetchall(
-            "SELECT id, worktree, branch FROM jobs WHERE state IN ('running', 'cancelling', 'paused_checking', 'starting')"
-        )
-        for job in running_jobs:
-            job_id = str(job["id"])
-            worktree = str(job["worktree"] or "")
-            branch = str(job["branch"] or "")
-            if not worktree or not Path(worktree).is_dir():
-                continue
-
-            # Try to get the session ID and commit WIP
-            attempt = self.store.fetchone(
-                "SELECT session_id FROM attempts WHERE job_id=? AND ended_at IS NULL ORDER BY attempt_number DESC LIMIT 1",
-                (job_id,),
-            )
-            session_id = str(attempt["session_id"]) if attempt and attempt.get("session_id") else ""
-
-            # Commit WIP if there are uncommitted changes
-            wip_sha = None
-            if worktree:
-                try:
-                    from .harness import subprocess_runner
-                    result = subprocess_runner(["git", "status", "--porcelain"], cwd=worktree, timeout=30)
-                    if result.returncode == 0 and result.stdout.strip():
-                        # Has uncommitted changes, make a WIP commit
-                        git = GitRepo(worktree, subprocess_runner)
-                        wip_sha = git.commit(
-                            "WIP: maintenance drain checkpoint (auto-commit)",
-                            "Curator <curator@localhost>"
-                        )
-                        self.emit(
-                            job_id,
-                            "MAINTENANCE_WIP_COMMIT",
-                            {"job_id": job_id, "commit_sha": wip_sha, "worktree": worktree},
-                            dedupe=f"maintenance_wip:{job_id}"
-                        )
-                except Exception:
-                    pass  # Best effort
-
-            # Update maintenance_jobs with WIP commit and session
-            self.store.maintenance_job_add(
-                job_id=job_id,
-                worktree=worktree,
-                branch=branch,
-                state_at_drain=self.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"],
-                wip_commit_sha=wip_sha,
-                session_id=session_id,
-            )
-
-            # Force stop the job
-            self.emit(
-                job_id,
-                "MAINTENANCE_DRAIN_FORCE_STOP",
-                {"job_id": job_id, "reason": "maintenance drain deadline passed", "wip_commit_sha": wip_sha},
-                dedupe=f"maintenance_force_stop:{job_id}"
-            )
-
-            # Mark as cancelled
-            self.store.execute(
-                "UPDATE jobs SET state='cancelled', updated_at=? WHERE id=? AND state IN ('running','cancelling','paused_checking','starting')",
-                (utc_now_iso(), job_id)
-            )
-
-            actions.append({"job_id": job_id, "action": "force_stopped", "wip_commit_sha": wip_sha})
-
+        # The shared module returns stopped jobs; adapt to supervisor actions
+        actions: list[dict[str, Any]] = result.get("stopped", [])
         return actions
 
     def _watchdog_check_job(self, job: dict[str, Any], now: float, cfg: dict[str, int]) -> dict[str, Any] | None:

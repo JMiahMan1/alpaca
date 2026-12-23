@@ -537,8 +537,9 @@ def cmd_look(args: argparse.Namespace, store: Store) -> int:
 
 def cmd_restore(args: argparse.Namespace, store: Store) -> int:
     """Restore the database from a backup file."""
-    import shutil
-    from .store import env_flag
+    from pathlib import Path
+
+    from .store import StoreError
 
     # Refuse to restore while the service runs (drain active)
     if store.maintenance_get("drain_active") == "1":
