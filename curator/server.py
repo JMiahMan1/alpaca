@@ -99,6 +99,7 @@ from .api import (
     default_probe_executor,
     job_artifact_dir,
     make_harness_launcher,
+    _redact_line,
 )
 from .catalog import LOCAL_OPENCODE_PROVIDER, LOCAL_PRIVACY_CLASS, _strip_local_prefix
 from .chat import (
@@ -3936,10 +3937,22 @@ def create_app(
         directory is inside the configured worktree roots are accessible.
         """
         roots = worktree_roots()
-        # Check the session exists and is within allowed worktree
-        job = curator.job(session_id)  # type: ignore[attr-defined]
-        if job is None or not _inside(Path(job.get("worktree", "")), [Path(r) for r in roots]):
-            raise HTTPException(status_code=404, detail="session not found or access denied")
+        # Resolve the session via the harness transport; fall back to job lookup
+        # if the session cannot be found through the transport.
+        session = None
+        for s in curator.harness_sessions(harness, cwd=cwd).get("sessions", []):
+            if s.get("id") == session_id:
+                session = s
+                break
+        if session is None:
+            # Fall back to job lookup for backwards compatibility
+            job = curator.job(session_id)  # type: ignore[attr-defined]
+            if job is None or not _inside(Path(job.get("worktree", "")), [Path(r) for r in roots]):
+                raise HTTPException(status_code=404, detail="session not found or access denied")
+            session = {"id": session_id, "worktree": job.get("worktree", ""), "directory": job.get("worktree", "")}
+        # Check worktree access
+        if not any(session.get("worktree", "") == root or root in Path(session.get("worktree", "")).parents for root in roots):
+            raise HTTPException(status_code=403, detail="session outside allowed worktree roots")
         result = curator.harness_session_messages(harness, session_id, cwd=cwd, limit=limit)
         # Redact any sensitive text in returned messages
         messages = result.get("messages", [])
