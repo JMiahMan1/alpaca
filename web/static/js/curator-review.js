@@ -188,7 +188,18 @@ function createFileDiffElement(file, commentsByLocation, headSha, viewedFiles) {
         dataset: { file: file.path }
     });
 
-    header.append(statusBadge, pathSpan, statsSpan, viewBtn);
+    // Fold toggle button
+    const foldToggle = createElement('button', 'curator-diff-fold-toggle btn btn-sm', '▲', {
+        dataset: { fold: 'true' },
+        attributes: { type: 'button', 'aria-label': 'Fold/unfold hunk' }
+    });
+    foldToggle.style.minWidth = '24px';
+    foldToggle.style.minHeight = '24px';
+    foldToggle.style.padding = '0';
+    foldToggle.style.fontSize = '0.7rem';
+    foldToggle.style.lineHeight = '1';
+
+    header.append(statusBadge, pathSpan, statsSpan, viewBtn, foldToggle);
 
     // Fold generated/large/binary files
     if (file.binary) {
@@ -724,6 +735,20 @@ function attachListeners() {
                 b.classList.toggle('viewed', reviewState.viewedFiles.has(key));
                 b.textContent = reviewState.viewedFiles.has(key) ? '✓ Viewed' : (b.classList.contains('curator-file-list-item') ? 'View' : 'Mark viewed');
             });
+        };
+    });
+
+    // Hunk fold toggle
+    document.querySelectorAll('.curator-diff-fold-toggle').forEach(btn => {
+        btn.onclick = (e) => {
+            e.stopPropagation();
+            const hunkEl = btn.closest('.curator-diff-hunk');
+            if (hunkEl) {
+                hunkEl.classList.toggle('curator-diff-hunk-folded');
+                const isFolded = hunkEl.classList.contains('curator-diff-hunk-folded');
+                btn.textContent = isFolded ? '▶' : '▲';
+                btn.setAttribute('aria-expanded', !isFolded);
+            }
         };
     });
 

@@ -301,6 +301,18 @@
     border-top: none;
 }
 
+.curator-diff-hunk-folded .curator-diff-hunk-header {
+    display: none;
+}
+
+.curator-diff-hunk-folded .curator-diff-line-gutter {
+    display: none;
+}
+
+.curator-diff-hunk-folded .curator-diff-line-content {
+    display: none;
+}
+
 .curator-diff-hunk-header {
     padding: 0.35rem 0.75rem;
     background: rgba(15, 23, 42, 0.8);
