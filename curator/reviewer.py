@@ -115,45 +115,45 @@ def _dedupe_by_native_id(routes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return deduped
 
 
-def _build_native_rating_lookup(roster: Any) -> dict[str, float]:
-    """Build a route_id -> review_rating lookup dict for efficient access.
+def _build_rating_lookup(roster: Any) -> dict[str, tuple[float, float]]:
+    """Build a route_id -> (rating, family_prior) lookup dict for efficient access.
 
-    Keyed by route_id (unique per route) rather than native_id, so that the
-    same model name from different providers each gets its own entry.
+    Keyed by route_id (unique per route) so that the same model name from
+    different providers each gets its own entry. Returns tuple of (rating, family_prior).
+    Family prior is used when rating is None (unknown), keeping measured 0.0 distinct.
     """
-    lookup: dict[str, float] = {}
+    lookup: dict[str, tuple[float, float]] = {}
     if roster is None:
         return lookup
     for card in roster.get_all_cards().values():
         rid = card.route_id
         if rid:
             rating = card.get_rating("review")
-            if rating is not None:
-                lookup[rid] = rating
+            detail = card.get_rating_detail("review")
+            family_prior = 0.0
+            if detail and "family_prior" in detail:
+                family_prior = detail["family_prior"]
+            # Store as (rating, family_prior), rating may be None for unknown
+            # Use 0.0 as default for unknown, but family_prior is still accessible
+            lookup[rid] = (rating, family_prior)
     return lookup
 
 
-def _get_review_rating(lookup: dict[str, float], native_id: str,
-                       roster: Any | None = None) -> float:
-    """Get review rating for a native_id, falling back to family prior if unknown.
+def _get_review_rating(lookup: dict[str, tuple[float, float]], route_id: str) -> float:
+    """Get review rating for a route_id, falling back to family prior if unknown.
 
     If the model has no review rating in the lookup, return the family prior from
-    the roster card (if available), otherwise return 0.0.  The family prior is
-    preferred over 0.0 so that unknown models are not automatically ranked below
-    known-bad models.
+    the roster card (if available), otherwise return 0.0.
     """
-    rating = lookup.get(native_id)
-    if rating is not None:
-        return rating
-    # Unknown: try family prior from roster
-    if roster is not None:
-        for card in roster.get_all_cards().values():
-            if card.native_id == native_id:
-                review_detail = card.get_rating_detail("review")
-                if review_detail and "family_prior" in review_detail:
-                    return review_detail["family_prior"]
-                break
-    return 0.0
+    entry = lookup.get(route_id)
+    if entry is None:
+        return 0.0
+    rating, family_prior = entry
+    # Family prior is preferred over unknown (None rating) so unknown models
+    # are not automatically ranked below known-bad models
+    if rating is None:
+        return family_prior
+    return rating
 
 
 def _author_model(curator: Any, job: dict[str, Any]) -> str:
@@ -298,43 +298,38 @@ def rank_reviewer_routes(
     unknown = [r for r in candidates if not is_verified_ok(r)]
     ordered = verified + unknown
 
-    # Build efficient native_id -> review_rating lookup (Point 3)
-    native_rating_lookup = _build_native_rating_lookup(roster) if roster else {}
+    # Build efficient rating lookup with family_prior (Point 3: build one dict, O(1) lookups)
+    rating_lookup = _build_rating_lookup(roster) if roster else {}
 
     # Get author's review rating from roster (if available), using family prior if unknown
+    # Fall back to family prior only when rating is absent (None), keeping measured 0.0 distinct (LOW fix)
     author_review_rating = 0.0
     if roster:
         for author_native_id in authors:
-            # Use lookup dict for efficiency
-            rating = native_rating_lookup.get(author_native_id)
-            if rating is None or rating == 0.0:
-                # Unknown rating: use family prior (Point 3)
-                # Find the card for this native_id to get family
-                for card in roster.get_all_cards().values():
-                    if card.native_id == author_native_id:
-                        review_detail = card.get_rating_detail("review")
-                        if review_detail and "family_prior" in review_detail:
-                            rating = review_detail["family_prior"]
-                        break
-            if rating is not None and rating > author_review_rating:
-                author_review_rating = rating
+            # Look up by native_id: find the author's card to get route_id for lookup
+            author_rating = 0.0
+            for card in roster.get_all_cards().values():
+                if card.native_id == author_native_id:
+                    entry = rating_lookup.get(card.route_id)
+                    if entry is not None:
+                        rating, family_prior = entry
+                        # Family prior is preferred for unknown (None rating)
+                        author_rating = family_prior if rating is None else rating
+                    break
+            if author_rating > author_review_rating:
+                author_review_rating = author_rating
 
     # Sort by review rating (descending), drop models rated below author.
     # If roster is unavailable, fall back to old strong-first order (strong reviewers first).
     if roster:
         def review_rating(route: dict[str, Any]) -> float:
             rid = str(route.get("id") or "")
-            rating = native_rating_lookup.get(rid)
-            if rating is None:
-                # Unknown rating: use family prior (Point 3)
-                for card in roster.get_all_cards().values():
-                    if card.route_id == rid:
-                        review_detail = card.get_rating_detail("review")
-                        if review_detail and "family_prior" in review_detail:
-                            return review_detail["family_prior"]
-                        break
+            entry = rating_lookup.get(rid)
+            if entry is None:
                 return 0.0
-            return rating
+            rating, family_prior = entry
+            # Family prior is preferred for unknown (None rating)
+            return family_prior if rating is None else rating
 
         ordered.sort(key=lambda route: review_rating(route), reverse=True)
 
@@ -344,36 +339,46 @@ def rank_reviewer_routes(
         # Exploration: 1 in 10 reviews goes to most promising unproven free model (small changes only)
         # Use stable hash from job id, not random (Point 4)
         is_small_fix = bool(job.get("small_fix"))
-        if is_small_fix and roster:
-            # Find unproven free models (no review rating or 0 samples)
-            unproven = []
-            for route in ordered:
-                native = _native_id(route)
-                if not bool(route.get("free")):
-                    continue
-                # Check if model has review history
-                has_review_history = False
+        # Point 4 fix: gather unproven candidates BEFORE the below-author drop
+        # so we can find them even when they're not the highest-rated
+        unproven = []
+        for route in ordered:
+            if not bool(route.get("free")):
+                continue
+            # Check if model has review history using efficient lookup
+            # A route is unproven if it has no review rating (None in lookup)
+            entry = rating_lookup.get(str(route.get("id") or ""))
+            if entry is None or entry[0] is None:
+                unproven.append(route)
+            else:
+                rating, _ = entry
+                # Check if samples > 0 via card (lookup doesn't have samples)
                 for card in roster.get_all_cards().values():
-                    if card.native_id == native:
+                    if card.route_id == str(route.get("id") or ""):
                         review_detail = card.get_rating_detail("review")
                         if review_detail and review_detail.get("samples", 0) > 0:
-                            has_review_history = True
-                        break
-                if not has_review_history:
+                            break
+                else:
                     unproven.append(route)
-            if unproven:
-                # Pick the most promising (highest family prior / strength rank)
-                # Use stable hash from job id instead of random (Point 4)
-                job_id = str(job.get("id") or "")
-                if job_id:
-                    # Deterministic pseudo-random from job id
-                    hash_val = int(hashlib.md5(job_id.encode()).hexdigest()[:8], 16)
-                    if (hash_val % 10) == 0:  # 1 in 10
-                        # Move the top unproven to front
-                        top_unproven = unproven[0]
-                        if top_unproven in ordered:
-                            ordered.remove(top_unproven)
-                            ordered.insert(0, top_unproven)
+
+        ordered.sort(key=lambda route: review_rating(route), reverse=True)
+
+        # Drop models rated below the author for review (strictly below)
+        ordered = [r for r in ordered if review_rating(r) >= author_review_rating]
+
+        # Exploration: 1 in 10 reviews goes to most promising unproven free model (small changes only)
+        # Use stable hash from job id instead of random (Point 4)
+        if is_small_fix and unproven:
+            job_id = str(job.get("id") or "")
+            if job_id:
+                # Deterministic pseudo-random from job id
+                hash_val = int(hashlib.md5(job_id.encode()).hexdigest()[:8], 16)
+                if (hash_val % 10) == 0:  # 1 in 10
+                    # Move the top unproven to front
+                    top_unproven = unproven[0]
+                    if top_unproven in ordered:
+                        ordered.remove(top_unproven)
+                        ordered.insert(0, top_unproven)
     else:
         # Fallback: old strong-first order. Log once per process.
         if not getattr(rank_reviewer_routes, "_fallback_logged", False):
@@ -401,7 +406,9 @@ def rank_reviewer_routes(
             from datetime import datetime as dt
             started = dt.fromisoformat(str(job["reviewer_wait_started"]).replace("Z", "+00:00"))
             # Use curator's clock (UTC now), not job.started_at
-            now = dt.now(dt.timezone.utc)
+            # Allow injection for testing via curator.clock (returns epoch seconds)
+            clock_fn = getattr(curator, "clock", None)
+            now = dt.fromtimestamp(clock_fn(), tz=dt.timezone.utc) if callable(clock_fn) else dt.now(dt.timezone.utc)
             wait_seconds = max(0, (now - started).total_seconds())
         except Exception:
             wait_seconds = 0
@@ -418,31 +425,32 @@ def rank_reviewer_routes(
     else:
         # 30 minutes elapsed - take the best independent model
         # Use the same filtering logic as the normal path (Point 2)
+        # Bind job_id before the takeover block for event persistence (Point 1 fix)
+        job_id = str(job.get("id") or "")
         independent_candidates = _filter_independent_candidates(
             routes, authors, privacy, is_healthy_probe, curator.store
         )
 
         if independent_candidates:
             # Sort by review rating using efficient lookup (Point 3)
-            native_to_rating = _build_native_rating_lookup(roster) if roster else {}
+            rating_lookup = _build_rating_lookup(roster) if roster else {}
             independent_candidates.sort(
-                key=lambda r: _get_review_rating(native_to_rating, _native_id(r), roster),
+                key=lambda r: _get_review_rating(rating_lookup, str(r.get("id") or "")),
                 reverse=True
             )
             chosen = independent_candidates[0]
             # Note the event that we took the best independent model after 30 min wait
-            # This should be persisted via the store, not just the job dict
-            try:
-                job["reviewer_model_selected"] = chosen.get("native_id", "unknown")
-                job["reviewer_selected_after_wait"] = True
-                job["reviewer_wait_minutes"] = int(wait_seconds / 60)
-                store.append_event(
+            # This should be persisted via the store, not just the job dict (Point 1 fix)
+            job["reviewer_model_selected"] = chosen.get("native_id", "unknown")
+            job["reviewer_selected_after_wait"] = True
+            job["reviewer_wait_minutes"] = int(wait_seconds / 60)
+            # Persist the event to store (unbound job_id and undefined store fixed)
+            if job_id and getattr(curator, "store", None):
+                curator.store.append_event(
                     job_id,
                     "REVIEWER_SELECTED_AFTER_WAIT",
                     {"native_id": chosen.get("native_id", "unknown"), "wait_minutes": job["reviewer_wait_minutes"]},
                 )
-            except Exception:
-                pass
 
             # De-duplicate by native_id while preserving order.
             independent_candidates = _dedupe_by_native_id(independent_candidates)
