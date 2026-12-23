@@ -34,7 +34,14 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from .scoring import STRENGTH_ORDER, job_track_record, track_key, track_points, track_reference
+from .scoring import (
+    STRENGTH_ORDER,
+    job_track_record,
+    strength_rank,
+    track_key,
+    track_points,
+    track_reference,
+)
 from .store import Store, utc_now_iso
 
 log = logging.getLogger("curator.roster")
@@ -385,13 +392,6 @@ class ModelRoster:
             cooling_until=cooling_until,
         )
 
-    def _family_of(self, native_id: str) -> str:
-        """Extract family from native_id, matching scoring.py logic."""
-        family = native_id.split(":")[0]
-        for prefix in ("opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/", "cohere/", "cline-pass/", "cloudflare-workers-ai/", "local/"):
-            family = family.removeprefix(prefix)
-        return family
-
     def _load_measured_data(self) -> None:
         """Load measured outcomes from observations, scores, attempts, reviews."""
         # Load scores (from scoring.py)
@@ -631,26 +631,12 @@ class ModelRoster:
     def _compute_ratings(self) -> None:
         """Compute skill ratings with Bayesian shrinkage towards family strength.
 
-        Formula: (mean * samples + prior * 5) / (samples + 5)
-        All scores on 0-100 scale. Prior comes from family strength order (STRENGTH_ORDER).
+        Formula per evidence source: (score * samples + prior * 5) / (samples + 5)
+        All scores on 0-100 scale. Prior comes from family strength order via strength_rank.
         """
         # Load track record for utility points
         track = job_track_record(self.store)
         track_reference(track)
-
-        # Build family strength prior from STRENGTH_ORDER
-        # Position 0 = strongest (100), position N = weakest (decreasing)
-        family_strength_prior: dict[str, dict[str, float]] = {}
-        for skill in SKILLS:
-            # Map skill to kind for strength_rank
-            {v: k for k, v in KIND_TO_SKILL.items()}
-            # Use the first kind that maps to this skill
-            kind = next((k for k, v in KIND_TO_SKILL.items() if v == skill), "backend_agentic")
-            order = STRENGTH_ORDER.get(kind, ())
-            family_strength_prior[skill] = {}
-            for idx, family_pattern in enumerate(order):
-                # Strength decreases with position: 100, 90, 80, ...
-                family_strength_prior[skill][family_pattern] = max(30, 100 - idx * 10)
 
         # Now compute each card's rating per skill with shrinkage
         for card in self._cards.values():
@@ -659,10 +645,8 @@ class ModelRoster:
             family = card.family or "unknown"
 
             for skill in SKILLS:
-                # Gather evidence for this card+skill
-                evidence_scores = []
-                evidence_sources = []
-                evidence_samples = 0
+                # Gather evidence for this card+skill as (score, samples, source)
+                evidence: list[tuple[float, int, str]] = []
 
                 # Check measured data for relevant kinds
                 for kind, measured in card.measured.items():
@@ -670,66 +654,64 @@ class ModelRoster:
                         continue
                     # Score from scores table (highest priority)
                     if "score" in measured and measured["score"] is not None:
-                        evidence_scores.append(measured["score"])
-                        evidence_sources.append(measured.get("source", "unknown"))
-                        evidence_samples += measured.get("samples", 1)
+                        evidence.append((measured["score"], measured.get("samples", 1), measured.get("source", "scoring")))
                     # Normalized score from observations
                     elif "normalized_score" in measured and measured["normalized_score"] is not None:
-                        evidence_scores.append(measured["normalized_score"])
-                        evidence_sources.append(measured.get("source_type", "observation"))
-                        evidence_samples += measured.get("sample_size", 1)
+                        evidence.append((measured["normalized_score"], measured.get("sample_size", 1), measured.get("source_type", "observation")))
                     # Raw value from observations as fallback
                     elif "raw_value" in measured and measured["raw_value"] is not None:
-                        evidence_scores.append(measured["raw_value"])
-                        evidence_sources.append(measured.get("source_type", "observation"))
-                        evidence_samples += measured.get("sample_size", 1)
+                        evidence.append((measured["raw_value"], measured.get("sample_size", 1), measured.get("source_type", "observation")))
                     # Also use success_rate as evidence (0-100 scale)
                     if "success_rate" in measured:
-                        evidence_scores.append(measured["success_rate"] * 100)
-                        evidence_sources.append("measured_success_rate")
-                        evidence_samples += measured.get("attempts", 1)
+                        evidence.append((measured["success_rate"] * 100, measured.get("attempts", 1), "measured_success_rate"))
 
                 # Track record points (from our own jobs)
                 if "track" in card.measured:
                     track_points_val = card.measured["track"].get("points", 0)
                     if track_points_val != 0:
                         # Convert track points (-30 to +15) to 0-100 scale contribution
-                        # +15 points -> +100, -30 points -> 0, centered at 50
                         track_score = 50 + (track_points_val / 45.0) * 50
                         track_score = max(0, min(100, track_score))
-                        evidence_scores.append(track_score)
-                        evidence_sources.append("track_record")
-                        evidence_samples += card.measured["track"].get("finished", 1)
+                        evidence.append((track_score, card.measured["track"].get("finished", 1), "track_record"))
 
-                # Family prior from strength order
-                family_prior_score = DEFAULT_PRIOR.get(skill, 50)
-                for pattern, score in family_strength_prior.get(skill, {}).items():
-                    if pattern.lower() in family.lower():
-                        family_prior_score = score
-                        break
-
-                # Bayesian shrinkage: (mean * samples + prior * 5) / (samples + 5)
-                if evidence_scores:
-                    mean_score = sum(evidence_scores) / len(evidence_scores)
-                    shrunk_score = (mean_score * evidence_samples + family_prior_score * PRIOR_WEIGHT) / (evidence_samples + PRIOR_WEIGHT)
+                # Family prior from strength order using strength_rank
+                kind_for_rank = next((k for k, v in KIND_TO_SKILL.items() if v == skill), "backend_agentic")
+                rank = strength_rank(kind_for_rank, {"family": family, "native_id": family})
+                order = STRENGTH_ORDER.get(kind_for_rank, ())
+                order_len = max(1, len(order) + 1)
+                # If family not in strength order, use DEFAULT_PRIOR; otherwise compute from rank
+                if rank >= len(order):
+                    family_prior_score = DEFAULT_PRIOR.get(skill, 50)
                 else:
-                    shrunk_score = family_prior_score
+                    family_prior_score = max(30, 100 - rank * 100 // order_len)
+
+                # Apply shrinkage per evidence source, then average the shrunk scores
+                if evidence:
+                    shrunk_scores = []
+                    total_samples = 0
+                    sources = []
+                    for score, samples, src in evidence:
+                        shrunk = (score * samples + family_prior_score * PRIOR_WEIGHT) / (samples + PRIOR_WEIGHT)
+                        shrunk_scores.append(shrunk)
+                        total_samples += samples
+                        sources.append(src)
+                    final_score = sum(shrunk_scores) / len(shrunk_scores)
+                    evidence_samples = total_samples
+                    source = ", ".join(set(sources))
+                    evidence_str = f"Based on {evidence_samples} samples from {source}, pulled toward family '{family}' prior of {family_prior_score:.0f}."
+                else:
+                    final_score = family_prior_score
                     evidence_samples = 0
+                    source = "family_prior"
+                    evidence_str = f"No direct measurements; using family '{family}' prior of {family_prior_score:.0f}."
 
                 confidence = min(1.0, evidence_samples / (evidence_samples + PRIOR_WEIGHT))
-                source = ", ".join(set(evidence_sources)) if evidence_sources else "family_prior"
-
-                # Generate evidence sentence
-                if evidence_scores:
-                    evidence = f"Based on {evidence_samples} samples from {source}, pulled toward family '{family}' prior of {family_prior_score:.0f}."
-                else:
-                    evidence = f"No direct measurements; using family '{family}' prior of {family_prior_score:.0f}."
 
                 card.ratings[skill] = {
-                    "score": round(shrunk_score, 1),
+                    "score": round(final_score, 1),
                     "confidence": round(confidence, 2),
                     "source": source,
-                    "evidence": evidence,
+                    "evidence": evidence_str,
                     "samples": evidence_samples,
                     "family_prior": family_prior_score,
                 }
@@ -742,7 +724,7 @@ class ModelRoster:
 
         An approval that a person then rejected counts against it.
         One that a person accepted counts for it.
-        No data: use family's normal rating, and say so.
+        No data: use family's normal rating via strength_rank, and say so.
         """
         # Get reviews where this model was the REVIEWER
         review_rows = self.store.fetchall(
@@ -757,20 +739,20 @@ class ModelRoster:
             (card.model_id,)
         )
 
+        family = card.family or "unknown"
+        # Family prior from strength order - review skill uses backend_agentic as default kind
+        kind_for_rank = next((k for k, v in KIND_TO_SKILL.items() if v == "review"), "backend_agentic")
+        rank = strength_rank(kind_for_rank, {"family": family, "native_id": family})
+        order = STRENGTH_ORDER.get(kind_for_rank, ())
+        order_len = max(1, len(order) + 1)
+        # If family not in strength order, use DEFAULT_PRIOR; otherwise compute from rank
+        if rank >= len(order):
+            family_prior_score = DEFAULT_PRIOR.get("review", 50)
+        else:
+            family_prior_score = max(30, 100 - rank * 100 // order_len)
+
         if not review_rows:
             # No review data - use family prior and note it
-            family = card.family or "unknown"
-            family_prior_score = DEFAULT_PRIOR.get("review", 50)
-            for pattern, score in {
-                "deepseek-v4.1-flash": 70, "kimi-k3": 65, "glm-5.3": 68,
-                "flint": 75, "nemotron": 75, "nemotron-3-ultra": 80,
-                "gemini": 65, "north-mini": 40, "qwen3": 60, "qwen4": 68,
-                "llama": 55, "local": 60,
-            }.items():
-                if pattern.lower() in family.lower():
-                    family_prior_score = score
-                    break
-
             card.ratings["review"] = {
                 "score": round(family_prior_score, 1),
                 "confidence": 0.0,
@@ -808,18 +790,6 @@ class ModelRoster:
 
         # Score: proportion that held up, scaled to 0-100
         # With shrinkage toward family prior
-        family = card.family or "unknown"
-        family_prior_score = DEFAULT_PRIOR.get("review", 50)
-        for pattern, score in {
-            "deepseek-v4.1-flash": 70, "kimi-k3": 65, "glm-5.3": 68,
-            "flint": 75, "nemotron": 75, "nemotron-3-ultra": 80,
-            "gemini": 65, "north-mini": 40, "qwen3": 60, "qwen4": 68,
-            "llama": 55, "local": 60,
-        }.items():
-            if pattern.lower() in family.lower():
-                family_prior_score = score
-                break
-
         held_up_rate = held_up / total_reviews if total_reviews > 0 else 0.5
         evidence_score = held_up_rate * 100
         evidence_samples = total_reviews
@@ -840,16 +810,14 @@ class ModelRoster:
         }
 
     def _build_orchestrator_card(self) -> None:
-        """Build the orchestrator's self-knowledge card."""
-        if not self.orchestrator_route_id:
-            # Try to find a local route as default orchestrator
-            for card in self._cards.values():
-                if card.privacy_class == "local" and card.is_usable():
-                    self.orchestrator_route_id = card.route_id
-                    break
+        """Build the orchestrator's self-knowledge card.
 
+        Uses CURATOR_ORCHESTRATOR_ROUTE if set. If not set, orchestrator is "not set".
+        Does not fall back to the first local model.
+        """
+        # Use orchestrator_route_id passed in (from CURATOR_ORCHESTRATOR_ROUTE)
         if not self.orchestrator_route_id:
-            self._orchestrator_card = OrchestratorCard(model_id="unknown")
+            self._orchestrator_card = OrchestratorCard(model_id="not set")
             return
 
         # Find the orchestrator's card
@@ -860,7 +828,7 @@ class ModelRoster:
                 break
 
         if not orch_card:
-            self._orchestrator_card = OrchestratorCard(model_id="unknown")
+            self._orchestrator_card = OrchestratorCard(model_id="not set")
             return
 
         # Get available models summary
