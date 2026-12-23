@@ -311,43 +311,36 @@
         if (comments.length) bubble.setAttribute('data-count', String(comments.length));
         gutter.appendChild(bubble);
         // Always build the thread when the line number gutter is tapped,
-        // even if there are no existing comments yet.  The thread starts
-        // closed for human comments and open for AI findings.
+        // even if there are no existing comments yet. The thread is a sibling
+        // after the gutter, created once and toggled with d-none.
         gutter.onclick = () => {
-            // toggle visibility: if thread is already open, close it;
-            // otherwise open it (AI findings start open, human threads start closed).
-            let thread = false;
-            const next = gutter.nextElementSibling;
-            if (next && next.classList) {
-                thread = next.classList.contains('d-none');
+            // Find the thread sibling (it is inserted right after the gutter).
+            let threadNode = null;
+            const sibling = gutter.nextElementSibling;
+            if (sibling && sibling.classList && sibling.classList.contains('curator-comment-thread')) {
+                threadNode = sibling;
             }
-            // build the thread if it does not exist yet
-            if (!gutter.querySelector('.curator-comment-thread')) {
-                // insert the thread right after the gutter bubble
-                const newThread = buildThread(lineKey, commentsByLocation[lineKey] || [], state);
-                gutter.parentNode.insertBefore(newThread, gutter.nextSibling);
+            // Create the thread only when absent, as a sibling after the gutter.
+            if (!threadNode) {
+                threadNode = buildThread(lineKey, commentsByLocation[lineKey] || [], state);
+                gutter.parentNode.insertBefore(threadNode, gutter.nextSibling);
             }
-            // toggle the thread's visibility
-            if (thread) {
-                // currently open – close it
-                const next = gutter.nextElementSibling;
-                if (next && next.classList) next.classList.add('d-none');
-            } else {
-                // currently closed – open it (AI findings stay open, humans close)
-                // remove any pre-existing thread
-                const oldThread = gutter.querySelector('.curator-comment-thread');
-                if (oldThread) gutter.removeChild(oldThread);
-                const newThread = buildThread(lineKey, commentsByLocation[lineKey] || [], state);
-                gutter.appendChild(newThread);
+            // Toggle visibility.
+            const wasHidden = threadNode.classList.contains('d-none');
+            threadNode.classList.toggle('d-none', !wasHidden);
+            if (wasHidden) {
+                const ta = threadNode.querySelector('.curator-comment-input');
+                if (ta) ta.focus();
             }
+            gutter.setAttribute('aria-expanded', String(wasHidden));
         };
-        side.appendChild(gutter);
+        gutterSide.appendChild(gutter);
 
         const content = createElement('div', 'curator-diff-line-content');
         content.appendChild(createElement('span', 'curator-diff-line-prefix', type === 'add' ? '+' : (type === 'del' ? '-' : '')));
         content.appendChild(createElement('span', 'curator-diff-line-text', line && line.text != null ? String(line.text) : ''));
-        side.appendChild(content);
-        return { side, lineKey, comments };
+        gutterSide.appendChild(content);
+        return { side: gutterSide, lineKey, comments };
     }
 
     // Keep track of which files have been loaded from the diff API so we can
