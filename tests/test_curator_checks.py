@@ -881,7 +881,6 @@ def test_review_lock_expired():
 
 def test_get_job_shows_checks_and_reviewer_prompt_includes_them(tmp_path, monkeypatch):
     """Integration test: GET /api/jobs/{id} shows checks, and reviewer prompt includes them."""
-    import os
     from fastapi.testclient import TestClient
 
     from curator.api import CuratorAPI

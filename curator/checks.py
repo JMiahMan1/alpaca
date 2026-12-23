@@ -156,7 +156,7 @@ class ChecksFile:
             try:
                 checks.append(CheckSpec.from_dict(entry))
             except ValueError as e:
-                raise ValueError(f"checks[{i}]: {e}")
+                raise ValueError(f"checks[{i}]: {e}") from e
         # Duplicate name check
         seen = set()
         for check in checks:
@@ -478,10 +478,3 @@ def detect_test_failure_in_report(report: Any) -> list[str]:
         flags.append(f"ended_because: {ended}")
 
     return flags
-
-
-# Import at module level for type checking
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    pass
