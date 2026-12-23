@@ -433,24 +433,32 @@ def run_checks_concurrently(
     return results
 
 
+def _report_field(report: Any, name: str, default: Any) -> Any:
+    """Read one field from a WorkerReport object or a plain dict."""
+    if isinstance(report, dict):
+        return report.get(name, default)
+    return getattr(report, name, default)
+
+
 def detect_test_failure_in_report(report: Any) -> list[str]:
     """Detect phrases in a worker report that indicate tests were not run or failed.
 
-    Returns a list of flagged phrases found.
+    Works on a WorkerReport object and on a plain dict (as loaded from the
+    report file). Returns a list of flagged phrases found.
     """
     flags = []
     if not report:
         return flags
 
     # Check test_counts for "0 passed" or "N failed" patterns
-    test_counts = getattr(report, "test_counts", {}) or {}
+    test_counts = _report_field(report, "test_counts", {}) or {}
     for cmd, count in test_counts.items():
         if isinstance(count, int) and count == 0:
             flags.append(f"test_counts.{cmd}: 0 passed")
         # Can't detect "N failed" from just a count, but we can check remaining_issues
 
     # Check remaining_issues for failure phrases
-    remaining = getattr(report, "remaining_issues", []) or []
+    remaining = _report_field(report, "remaining_issues", []) or []
     for issue in remaining:
         text = str(issue).lower()
         if any(phrase in text for phrase in [
@@ -462,10 +470,10 @@ def detect_test_failure_in_report(report: Any) -> list[str]:
             "playwright",
             "layout spec",
         ]):
-            flags.append(f"remaining_issues: {issue[:200]}")
+            flags.append(f"remaining_issues: {str(issue)[:200]}")
 
     # Check ended_because
-    ended = getattr(report, "ended_because", "") or ""
+    ended = _report_field(report, "ended_because", "") or ""
     if ended not in ("complete", "checkpoint"):
         flags.append(f"ended_because: {ended}")
 

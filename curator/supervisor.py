@@ -3557,6 +3557,13 @@ class Supervisor:
             if report.remaining_issues and not report.checklist_accounted():
                 reasons.append("remaining issues reported without per-item evidence")
 
+        if report is not None:
+            # Lines that say tests failed or did not run: they belong in the
+            # verification reasons (and so the needs_human reason) and in the
+            # AI review prompt.
+            for flag in detect_test_failure_in_report(report):
+                reasons.append(flag)
+
         commits = git.commits_since(base_sha)
         head = git.head()
         if not commits:

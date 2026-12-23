@@ -731,6 +731,75 @@ def test_watchdog_holds_off_while_a_project_check_runs(tmp_path, monkeypatch):
     assert json.loads(stored["check_results_json"])[0]["name"] == "slow_check"
 
 
+def test_detect_test_failure_in_report_lines_reach_reasons_and_prompt(tmp_path, monkeypatch):
+    from curator.supervisor import Supervisor, SupervisorConfig, WorkerReport
+    from curator.reviewer import build_review_prompt, collect_review_context
+    from curator.store import Store
+    from tests.curator_fakes import FakeHarness
+
+    monkeypatch.chdir(tmp_path)
+    worktree = init_worktree(tmp_path / "wt")
+    base_sha = subprocess.run(
+        ["git", "-C", worktree, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    clock = Clock()
+    store = Store(tmp_path / "curator.db")
+    supervisor = Supervisor(
+        store, FakeHarness(worktree=worktree), lambda *a, **kw: None,
+        clock=clock, sleep=lambda s: clock.advance(s),
+        config=SupervisorConfig(poll_s=1, stall_secs=300),
+    )
+    job_id = supervisor.create_job(worktree=worktree, brief_path=str(tmp_path / "brief.md"), kind="backend_agentic")
+    (tmp_path / "brief.md").write_text("fix the parser\n")
+
+    fix_file = Path(worktree) / "fix.py"
+    fix_file.write_text("print('fixed')\n")
+    subprocess.run(["git", "-C", worktree, "add", "fix.py"], capture_output=True, check=True)
+    subprocess.run(["git", "-C", worktree, "commit", "-m", "Curator: fix"], capture_output=True, check=True)
+    sha = subprocess.run(
+        ["git", "-C", worktree, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    # A report that says tests failed: the flag lines must reach the
+    # verification reasons (and so the needs_human reason) and the prompt.
+    report_data = {
+        "commit_sha": sha,
+        "test_counts": {"pytest": 12},
+        "checklist": [{"item": "fix", "status": "done"}],
+        "background_processes": [],
+        "files_changed": ["fix.py"],
+        "remaining_issues": ["playwright layout spec failed: 0 passed"],
+        "ended_because": "complete",
+    }
+    # The report file lives outside the worktree: a report written inside
+    # the worktree would make the tree dirty and stop verification early.
+    report_path = tmp_path / "reports" / f"{job_id}.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(report_data), encoding="utf-8")
+
+    store.execute(
+        "UPDATE jobs SET state='running', base_sha=? WHERE id=?",
+        (base_sha, job_id),
+    )
+    job = dict(store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,)) or {})
+    report = WorkerReport.load(report_path)
+    assert report is not None
+
+    # 1) verify_completion reasons carry the flag line (this is what the
+    #    circuit breaker puts into the needs_human text).
+    ok, reasons = supervisor.verify_completion(job, report, "", "")
+    assert ok is False
+    assert any("playwright layout spec failed" in reason for reason in reasons), reasons
+
+    # 2) The same report, read as a dict by the reviewer, lands in the prompt.
+    ctx = collect_review_context(worktree, base_sha, str(tmp_path / "brief.md"), str(report_path), commit_sha=sha)
+    assert any("playwright layout spec failed" in flag for flag in ctx["test_failure_flags"]), ctx["test_failure_flags"]
+    prompt = build_review_prompt(ctx)
+    assert "Test-failure signals" in prompt
+    assert "playwright layout spec failed" in prompt
+
+
 def test_review_lock_acquire_release():
     from curator.store import Store
     from curator.supervisor import Supervisor, SupervisorConfig
