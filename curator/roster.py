@@ -523,14 +523,13 @@ class ModelRoster:
             """
         )
 
-        # Get reviews - single query
+        # Get reviews - single query (no join on attempt_number=round; verdict belongs to
+        # the model that did the work per HEARTBEAT/DONE events)
         review_rows = self.store.fetchall(
             """
-            SELECT r.job_id, r.round, r.decision, r.reviewer_route_id, r.created_at,
-                   a.route_id as worker_route_id
-            FROM reviews r
-            LEFT JOIN attempts a ON a.job_id = r.job_id AND a.attempt_number = r.round
-            WHERE r.decision IS NOT NULL
+            SELECT job_id, round, decision, reviewer_route_id, created_at
+            FROM reviews
+            WHERE decision IS NOT NULL
             """
         )
 
