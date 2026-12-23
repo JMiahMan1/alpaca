@@ -465,6 +465,8 @@ class CuratorAPI:
         # local probes on the single GPU and prevents GGUF VRAM thrashing.
         self._probe_locks: dict[str, threading.Lock] = {}
         self._probe_locks_guard = threading.Lock()
+        # Roster rebuild lock: prevents concurrent roster rebuild threads.
+        self._roster_rebuild_running = False
         self.leases = LeaseManager(self.store, clock=clock)
         # The quiesce callback reaches the supervisor, which owns the sessions;
         # it is resolved at call time because the supervisor is built below.
@@ -503,6 +505,9 @@ class CuratorAPI:
                 self._roster_built_at = self.clock()
         except Exception:
             log.exception("Background roster rebuild failed")
+        finally:
+            with self._probe_locks_guard:
+                self._roster_rebuild_running = False
 
     def _get_roster(self) -> ModelRoster | None:
         """Get roster, building at first use and refreshing after 60s in background."""
@@ -520,7 +525,12 @@ class CuratorAPI:
                     return None
             # Cache expired: trigger background rebuild, return stale roster
             elif now - self._roster_built_at > 60.0:
-                # Fire-and-forget background rebuild
+                # Only trigger one rebuild at a time; skip if already rebuilding.
+                with self._probe_locks_guard:
+                    if self._roster_rebuild_running:
+                        pass  # caller gets stale roster without waiting
+                    else:
+                        self._roster_rebuild_running = True
                 threading.Thread(
                     target=self._rebuild_roster_background,
                     name="curator-roster-rebuild",
