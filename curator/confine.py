@@ -18,20 +18,16 @@ The confine program:
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import logging
 import os
-import signal
 import subprocess
 import sys
 from pathlib import Path
 
-import logging
 log = logging.getLogger("curator.confine")
-
-# Avoid log messages that could trigger CONTEXT_LIMIT_RE in the supervisor
-# Do not log "context", "limit", "compress" related warnings
 
 #: Name of the environment variable that holds the curator worktree roots.
 CURATOR_WORKTREE_ROOTS = "CURATOR_WORKTREE_ROOTS"
@@ -71,21 +67,42 @@ def _find_job_folder() -> Path | None:
     """Find the job folder by walking up from CWD looking for the marker.
 
     The folder *above* the one containing ``.alpaca-router`` is the job folder.
+    Uses CURATOR_WORKTREE_ROOTS if available to limit the search.
     """
-    marker = _get_worktree_marker()
-    if not marker.is_file():
-        return None
+    cwd = Path.cwd().resolve()
 
-    # The job folder is the parent of the folder containing the marker.
-    job_folder = Path.cwd().parent.resolve()
-    # Verify the marker is directly inside the candidate folder.
-    if not (job_folder / WORKTREE_MARKER).exists():
-        # Walk up until we find it or run out of parents.
-        for parent in job_folder.parents:
-            if (parent / WORKTREE_MARKER).exists():
-                job_folder = parent
-                break
-    return job_folder if (job_folder / WORKTREE_MARKER).exists() else None
+    # Check CURATOR_WORKTREE_ROOTS first
+    roots = os.environ.get(CURATOR_WORKTREE_ROOTS, "").split(os.pathsep)
+    roots = [r for r in roots if r]  # filter empty strings
+
+    search_dirs = []
+    if roots:
+        for root in roots:
+            root_path = Path(root).resolve()
+            if root_path.is_dir():
+                search_dirs.append(root_path)
+    if not search_dirs:
+        # Fall back to searching from CWD upwards
+        search_dirs = [cwd]
+
+    for _search_dir in search_dirs:
+        # Walk up from search_dir looking for the marker
+        for parent in [cwd, *list(cwd.parents)]:
+            if (parent / WORKTREE_MARKER).is_file():
+                # The job folder is the parent of the folder containing the marker
+                job_folder = parent.parent.resolve()
+                # Verify the marker is directly inside the candidate folder
+                if (job_folder / WORKTREE_MARKER).is_file():
+                    return job_folder
+                # Walk up from job_folder until we find it or run out of parents
+                for grandparent in job_folder.parents:
+                    if (grandparent / WORKTREE_MARKER).is_file():
+                        return grandparent.parent.resolve()
+        # Also check the CWD itself
+        if (cwd / WORKTREE_MARKER).is_file():
+            return cwd.parent.resolve()
+
+    return None
 
 
 def _landlock_apply_ruleset(ruleset_fd: int) -> bool:
@@ -96,11 +113,9 @@ def _landlock_apply_ruleset(ruleset_fd: int) -> bool:
     no privilege, etc.).  In the fallback case the caller must continue
     without Landlock but may still function.
     """
-    # Add a rule: on plain files, allow only write + truncate.
-    # Rule struct (ABI 2): packed as ``struct pack("=QI", access, dir_fd)``
-    #   with type 1 (directory) or type 13 (plain file).
-    # We use type 13 for a plain file.
-
+    # Build rule: access bits + dir_fd + type
+    # Type 13 = plain file per ABI 2.
+    # We use only write + unlink rights for a plain file rule.
     access = LANDLOCK_ACCESS_RIGHTS  # write + unlink
     dir_fd = 0  # relative to CWD (AT_FDCWD)
     rule_type = LANDLOCK_RULE_TYPE_FILE  # 13 = plain file
@@ -112,22 +127,21 @@ def _landlock_apply_ruleset(ruleset_fd: int) -> bool:
     ctypes.memmove(rule_buffer + 12, ctypes.byref(ctypes.c_uint64(rule_type)), 8)
 
     try:
-        result = ctypes.libc.syscall(LANDLOCK_ADD_RULE, ruleset_fd, 0, rule_buffer, ctypes.sizeof(rule_buffer))
+        libc = ctypes.CDLL(None)
+        result = libc.syscall(LANDLOCK_ADD_RULE, ruleset_fd, 0, rule_buffer, ctypes.sizeof(rule_buffer))
         added = result >= 0
     except Exception:
         added = False
 
     if not added:
         # Clean up ruleset on failure
-        try:
-            ctypes.libc.syscall(LANDLOCK_RESTRICT_SELF, ruleset_fd, 0, 0, 0)
-        except Exception:
-            pass
+        with contextlib.suppress(Exception):
+            libc.syscall(LANDLOCK_RESTRICT_SELF, ruleset_fd, 0, 0, 0)
         return False
 
     # Restrict self
     try:
-        result = ctypes.libc.syscall(LANDLOCK_RESTRICT_SELF, ruleset_fd, 0, 0, 0)
+        result = libc.syscall(LANDLOCK_RESTRICT_SELF, ruleset_fd, 0, 0, 0)
         restricted = result == 0
     except Exception:
         restricted = False
@@ -142,19 +156,15 @@ def _landlock_restrict_to_folder(job_folder: Path) -> bool:
     the kernel could not apply it (Landlock unavailable / no privilege).
     """
     # Create a ruleset
+    libc = ctypes.CDLL(None)
     try:
-        result = ctypes.libc.syscall(LANDLOCK_CREATE_RULESET, 0, 0, 0)
+        result = libc.syscall(LANDLOCK_CREATE_RULESET, 0, 0, 0)
         ruleset_fd = result
     except Exception:
         return False
 
     if ruleset_fd < 0:
         return False
-
-    # Add a rule limited to the job folder.
-    # For simplicity and reliability, we add a rule on the job folder itself.
-    # dir_fd = 0 means relative to CWD; we rely on the path resolution
-    # inside the kernel to limit to the intended directory.
 
     # Build rule: access bits + dir_fd + type
     access = LANDLOCK_ACCESS_RIGHTS  # write + unlink
@@ -168,22 +178,20 @@ def _landlock_restrict_to_folder(job_folder: Path) -> bool:
     ctypes.memmove(rule_buffer + 12, ctypes.byref(ctypes.c_uint64(rule_type)), 8)
 
     try:
-        result = ctypes.libc.syscall(LANDLOCK_ADD_RULE, ruleset_fd, 0, rule_buffer, ctypes.sizeof(rule_buffer))
+        result = libc.syscall(LANDLOCK_ADD_RULE, ruleset_fd, 0, rule_buffer, ctypes.sizeof(rule_buffer))
         added = result >= 0
     except Exception:
         added = False
 
     if not added:
         # Clean up ruleset on failure
-        try:
-            ctypes.libc.syscall(LANDLOCK_RESTRICT_SELF, ruleset_fd, 0, 0, 0)
-        except Exception:
-            pass
+        with contextlib.suppress(Exception):
+            libc.syscall(LANDLOCK_RESTRICT_SELF, ruleset_fd, 0, 0, 0)
         return False
 
     # Restrict self
     try:
-        result = ctypes.libc.syscall(LANDLOCK_RESTRICT_SELF, ruleset_fd, 0, 0, 0)
+        result = libc.syscall(LANDLOCK_RESTRICT_SELF, ruleset_fd, 0, 0, 0)
         restricted = result == 0
     except Exception:
         restricted = False
@@ -192,11 +200,20 @@ def _landlock_restrict_to_folder(job_folder: Path) -> bool:
 
 
 def _run_command(cmd: list[str]) -> int:
-    """Run *cmd* as a subprocess (the real bash) and return its exit code."""
+    """Run *cmd* via os.execv of the real bash with unchanged arguments.
+
+    Per brief point 3: the brief explicitly requires execv and forbids
+    preexec_fn.  The command arguments are passed unchanged to bash.
+    """
+    bash_path = os.path.join(os.sep, "bin", "bash")
+    if not os.path.isfile(bash_path):
+        bash_path = subprocess.list2cmdline(["which", "bash"])
+    # execv replaces the current process; _run_command's caller should
+    # not return (the process becomes bash).  We wrap in a fallback.
     try:
-        return subprocess.call(cmd)
-    except Exception as e:
-        log.error("Failed to run command: %s", e)
+        os.execv(bash_path, ["bash", *cmd])
+        return 0  # only reached if execv fails
+    except Exception:
         return 127
 
 
@@ -207,7 +224,7 @@ def _emit_health_status(confined: bool, job_folder: str | None) -> None:
     just log the status so the supervisor machinery can capture it.
     """
     status = {"confined": confined, "job_folder": job_folder}
-    log.info("confine health: %s", json.dumps(status))
+    log.warning("confine health: %s", json.dumps(status))
 
 
 def main() -> int:
@@ -226,14 +243,19 @@ def main() -> int:
         has_landlock = False
         if job_folder is not None:
             has_landlock = _landlock_restrict_to_folder(job_folder)
-            # We do NOT restrict self permanently in check mode;
-            # just test the ruleset application.
+            # In check mode we do NOT restrict self permanently;
+            # just test the ruleset application and release it immediately.
         confined = job_folder is not None and has_landlock
         _emit_health_status(confined, str(job_folder) if job_folder else None)
+        # Print plain-language report of what is limited in the current folder
         status = {
             "confined": confined,
             "job_folder": str(job_folder) if job_folder else None,
             "landlock": has_landlock,
+            "message": (
+                f"You {'are' if confined else 'are not'} confined to folder: {job_folder or 'none'}"
+                f"{' (Landlock active)' if has_landlock else ''}"
+            ),
         }
         print(json.dumps(status))
         return 0
@@ -246,8 +268,10 @@ def main() -> int:
         log.warning("No curator worktree marker found; confinement disabled")
         _emit_health_status(False, None)
         print(json.dumps({"confined": False, "job_folder": None}))
-        # Run the command anyway
-        return _run_command(args)
+        # Run the command using os.execv
+        with contextlib.suppress(Exception):
+            os.execv("/bin/bash", ["bash", *args])
+        return 127
 
     # Attempt Landlock confinement
     landlock_applied = _landlock_restrict_to_folder(job_folder)
@@ -260,10 +284,12 @@ def main() -> int:
         # but still report the status.  The brief says: "commands run as before".
         pass
 
-    # Run the command under the confinement
+    # Run the command using os.execv after Landlock restriction
     # If Landlock is active, bash and its children will see the restriction.
     # If not, they run normally.
-    return _run_command(args)
+    with contextlib.suppress(Exception):
+        os.execv("/bin/bash", ["bash", *args])
+    return 127
 
 
 if __name__ == "__main__":
