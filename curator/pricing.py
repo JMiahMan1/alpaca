@@ -563,6 +563,7 @@ def _incremental_tokens_for_session(attempts: list[dict[str, Any]]) -> list[dict
 def calculate_incremental_costs(
     attempts: list[dict[str, Any]],
     routes: list[dict[str, Any]],
+    pricing_cache: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Calculate per-attempt incremental costs for a list of attempts.
 
@@ -571,6 +572,9 @@ def calculate_incremental_costs(
                   tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write,
                   cost_microusd, estimated_cost_microusd, estimated_cost_source, estimated_rate_kind
         routes: List of route dicts from _route_rows_for_pricing() for pricing lookups
+        pricing_cache: Optional cache for resolve_commercial_rates results, keyed by canonical model key.
+                       If not provided, a new local cache is created. Pass a shared dict to reuse
+                       across multiple calls (e.g., when enriching multiple jobs).
 
     Returns:
         List of dicts with keys: attempt_id, tokens (incremental), actual_cost_microusd,
@@ -588,7 +592,8 @@ def calculate_incremental_costs(
         route_native[str(route["id"])] = str(route["native_id"])
 
     # Cache for resolve_commercial_rates per canonical model key
-    pricing_cache: dict[str, dict[str, Any]] = {}
+    if pricing_cache is None:
+        pricing_cache = {}
 
     # Compute incremental actual cost per session from cost_microusd field
     # Group by session_id
