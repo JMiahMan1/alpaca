@@ -1222,6 +1222,10 @@ def create_app(
         job until they expired. The leases are dropped and each job goes back
         to state 'queued' (never a fake 'running') and runs again, oldest
         first, in its worktree as the interrupted run left it.
+
+        Jobs marked MAINTENANCE_INTERRUPTED (from a maintenance drain) are
+        resumed first, in their original order, with their WIP commits preserved.
+        After all maintenance-interrupted jobs are handled, their mark is cleared.
         """
         curator.store.execute("DELETE FROM leases")
         # A cancel that a restart cut off: its process died with the restart.
@@ -1234,6 +1238,49 @@ def create_app(
             curator.supervisor.emit(
                 job_id, "CANCELLED", {"job_id": job_id, "was": "cancelling", "reason": "the server restarted"}
             )
+        # First, handle maintenance-interrupted jobs (from a drain before restart)
+        # These are jobs marked with MAINTENANCE_INTERRUPTED event that have WIP commits.
+        # They resume first, in their original order.
+        maintenance_interrupted = curator.store.fetchall(
+            "SELECT job_id FROM job_events WHERE type='MAINTENANCE_INTERRUPTED'"
+        )
+        maintenance_job_ids = {row["job_id"] for row in maintenance_interrupted}
+
+        # Resume maintenance-interrupted jobs first
+        for row in maintenance_interrupted:
+            job_id = row["job_id"]
+            job = curator.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+            if not job:
+                continue
+            if not Path(job["worktree"]).is_dir() or not Path(job["brief_path"]).is_file():
+                curator.supervisor.emit(job_id, "FAILED", {"job_id": job_id, "reason": "worktree or brief gone after a restart"})
+                curator.store.execute("UPDATE jobs SET state='failed' WHERE id=?", (job_id,))
+                continue
+
+            run = request_from_row(job)
+            # An interrupted job is queued again, never fake-running: it waits
+            # for its capacity gates like any fresh submission.
+            curator.store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
+            is_local, group = classify_job(curator, run)
+            groups = eligible_groups(curator, run)
+            # Use the job's original created_at so its age survives the restart.
+            created_at = iso_to_epoch(job["created_at"]) if job.get("created_at") else time.time()
+            curator.supervisor.emit(job_id, "RESUMED", {"job_id": job_id, "reason": "maintenance drain interrupted", "wip_commit_sha": row.get("wip_commit_sha")})
+            with pending_lock:
+                pending.add(job_id)
+            jobs_pool.submit(
+                lambda _run=run, _job_id=job_id: run_submitted(_run, _job_id),
+                lane=run.lane,
+                priority=run.priority,
+                job_id=job_id,
+                worktree=run.worktree,
+                is_local=is_local,
+                group=group,
+                groups=groups,
+                created_at=created_at,
+            )
+
+        # Now handle regular jobs that were interrupted (requested, queued, running)
         rows = curator.store.fetchall(
             "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by, requested_model,"
             " min_context, needs_vision, small_fix, owner_scope, harness, created_at FROM jobs"
@@ -1242,6 +1289,9 @@ def create_app(
         resumed = []
         for row in rows:
             job_id = row["id"]
+            # Skip if this was already handled as maintenance-interrupted
+            if job_id in maintenance_job_ids:
+                continue
             if not Path(row["worktree"]).is_dir() or not Path(row["brief_path"]).is_file():
                 curator.supervisor.emit(job_id, "FAILED", {"job_id": job_id, "reason": "worktree or brief gone after a restart"})
                 curator.store.execute("UPDATE jobs SET state='failed' WHERE id=?", (job_id,))
@@ -1269,8 +1319,18 @@ def create_app(
                 created_at=created_at,
             )
             resumed.append(job_id)
-        if resumed:
-            log.info("resumed %d interrupted curator jobs: %s", len(resumed), ", ".join(resumed))
+
+        # Clear the maintenance marks after all interrupted jobs have been handled
+        curator.store.maintenance_clear("drain_active")
+        curator.store.maintenance_clear("drain_deadline")
+        curator.store.maintenance_clear("drain_reason")
+        curator.store.maintenance_clear("drain_started_at")
+        curator.store.maintenance_clear("drain_after_restart")
+
+        if resumed or maintenance_interrupted:
+            log.info("resumed %d interrupted curator jobs (maintenance: %d, regular: %d)",
+                     len(resumed) + len(maintenance_interrupted),
+                     len(maintenance_interrupted), len(resumed))
         return resumed
 
     app.state.resume_interrupted = resume_interrupted
@@ -2000,6 +2060,7 @@ def create_app(
             minutes=body.minutes,
             reason=body.reason,
             after_restart=body.after_restart,
+            supervisor=curator.supervisor,
         )
 
     @app.get("/api/maintenance", dependencies=auth)
