@@ -483,6 +483,8 @@ class QueueEntry:
     # When this entry was queued (wall-clock epoch seconds), for age-based priority boost.
     # Uses the job's created_at so age survives requeues and restarts.
     queued_at: float = 0.0
+    # A job maintenance stopped mid-work goes before anything that was still waiting.
+    resumed: bool = False
 
 
 class JobDispatcher:
@@ -571,6 +573,7 @@ class JobDispatcher:
         group: str = "",
         groups: Sequence[str] = (),
         created_at: float = 0.0,
+        resumed: bool = False,
     ) -> QueueEntry | None:
         """Queue ``fn`` and start it now if its gates pass, else wait in line.
 
@@ -582,6 +585,9 @@ class JobDispatcher:
         seconds). When provided, it is used for age-based priority so that
         a job's age survives requeues and restarts. If not provided, the
         current wall-clock time is used.
+
+        ``resumed`` marks a job maintenance stopped mid-work: it starts before
+        every job that was still waiting, whatever their lane or age.
 
         Returns the entry, or None when the dispatcher is shut down (the job
         stays queued in the database and the next startup resumes it).
@@ -609,6 +615,7 @@ class JobDispatcher:
                 group=str(group or ""),
                 groups=tuple(ordered_groups),
                 queued_at=queued_at,
+                resumed=resumed,
             )
             # Synchronous bookkeeping: the entry counts as active before
             # submit returns, so a second submission for the same worktree or
@@ -660,9 +667,10 @@ class JobDispatcher:
         return entry.priority - boost
 
     def _sort_queued_locked(self) -> None:
-        """Sort queued entries by (lane, effective_priority, queued_at)."""
+        """Resumed jobs first, in the order they were created, then by (lane, effective_priority, queued_at)."""
         now = time.time()
-        self._queued.sort(key=lambda e: (e.lane, self._effective_priority(e, now), e.queued_at))
+        self._queued.sort(key=lambda e: (0, 0, 0.0, e.queued_at) if e.resumed
+                          else (1, e.lane, self._effective_priority(e, now), e.queued_at))
 
     def _on_lease_released(self, group: str) -> None:
         """Called when a lease is released; triggers immediate rescan for waiting jobs."""

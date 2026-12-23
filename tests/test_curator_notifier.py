@@ -102,7 +102,7 @@ def test_migration_chain_upgrades_a_database_at_version_8(tmp_path):
     conn.commit()
     conn.close()
     store = Store(path)
-    # Opening the database runs every later migration, through 018.
+    # Opening the database runs every later migration.
     assert store.schema_version == 18
     tables = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"reminders", "job_subscriptions", "subscription_event_receipts"} <= tables

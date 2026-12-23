@@ -9,7 +9,6 @@ micro-USD and every timestamp is UTC ISO 8601.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import sqlite3
@@ -579,30 +578,6 @@ def _migration_015(conn: sqlite3.Connection) -> None:
 
 
 def _migration_016(conn: sqlite3.Connection) -> None:
-    # Maintenance mode state for drain, clean stop, and recovery.
-    # Tracks whether a drain is active, its deadline, reason, and which jobs
-    # were interrupted with their WIP commit SHAs and session IDs.
-    conn.executescript(
-        """
-        CREATE TABLE maintenance_state (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-        CREATE TABLE maintenance_jobs (
-            job_id TEXT PRIMARY KEY,
-            worktree TEXT NOT NULL,
-            branch TEXT NOT NULL,
-            wip_commit_sha TEXT,
-            session_id TEXT,
-            state_at_drain TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        );
-        """
-    )
-
-
-def _migration_017(conn: sqlite3.Connection) -> None:
     # Code review API: create review_comments in final shape, api_idempotency table,
     # and reviews.idempotency_key for verdict idempotency.
     conn.executescript(
@@ -649,7 +624,7 @@ def _migration_017(conn: sqlite3.Connection) -> None:
     )
 
 
-def _migration_018(conn: sqlite3.Connection) -> None:
+def _migration_017(conn: sqlite3.Connection) -> None:
     # Free tier accounts (no billing, so a listed price is never charged), the
     # largest request a route takes, direct provider checks, and the day a free
     # tier route last asked for billing.
@@ -667,13 +642,24 @@ def _migration_018(conn: sqlite3.Connection) -> None:
     )
 
 
-def _migration_019(conn: sqlite3.Connection) -> None:
-    # Own flag on the running attempt for a maintenance drain stop. Checked in
-    # the same places as the cancel flag so the attempt loop ends the worker
-    # cleanly without counting the stop as a try or a failure.
+def _migration_018(conn: sqlite3.Connection) -> None:
+    # Maintenance mode: whether a drain is on, and the jobs it stopped.
     conn.executescript(
         """
-        ALTER TABLE attempts ADD COLUMN maintenance_stop INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE maintenance_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE maintenance_jobs (
+            job_id TEXT PRIMARY KEY,
+            worktree TEXT NOT NULL,
+            branch TEXT NOT NULL,
+            wip_commit_sha TEXT,
+            session_id TEXT,
+            state_at_drain TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
         """
     )
 
@@ -697,7 +683,6 @@ _MIGRATIONS: Sequence = (
     _migration_016,
     _migration_017,
     _migration_018,
-    _migration_019,
 )
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API
@@ -1643,122 +1628,6 @@ class Store:
             ).rowcount
         return {"probes": probes, "verbose_events": events, "finished_jobs": len(finished)}
 
-    # ----------------------------------------------------------- maintenance
-    def maintenance_get(self, key: str) -> str | None:
-        """Get a maintenance state value by key."""
-        row = self.fetchone("SELECT value FROM maintenance_state WHERE key=?", (key,))
-        return str(row["value"]) if row else None
-
-    def maintenance_set(self, key: str, value: str, now: str | None = None) -> None:
-        """Set a maintenance state value."""
-        stamp = now or utc_now_iso()
-        self.execute(
-            "INSERT INTO maintenance_state (key, value, updated_at) VALUES (?,?,?)"
-            " ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-            (key, value, stamp),
-        )
-
-    def maintenance_clear(self, key: str) -> None:
-        """Clear a maintenance state value."""
-        self.execute("DELETE FROM maintenance_state WHERE key=?", (key,))
-
-    def maintenance_get_all(self) -> dict[str, str]:
-        """Get all maintenance state key-value pairs."""
-        rows = self.fetchall("SELECT key, value FROM maintenance_state")
-        return {str(row["key"]): str(row["value"]) for row in rows}
-
-    def maintenance_job_add(
-        self,
-        job_id: str,
-        worktree: str,
-        branch: str,
-        state_at_drain: str,
-        wip_commit_sha: str | None = None,
-        session_id: str | None = None,
-        now: str | None = None,
-    ) -> None:
-        """Record a job that was interrupted during drain."""
-        stamp = now or utc_now_iso()
-        self.execute(
-            "INSERT INTO maintenance_jobs (job_id, worktree, branch, wip_commit_sha, session_id, state_at_drain, created_at)"
-            " VALUES (?,?,?,?,?,?,?)"
-            " ON CONFLICT(job_id) DO UPDATE SET"
-            " worktree=excluded.worktree, branch=excluded.branch,"
-            " wip_commit_sha=excluded.wip_commit_sha, session_id=excluded.session_id,"
-            " state_at_drain=excluded.state_at_drain",
-            (job_id, worktree, branch, wip_commit_sha, session_id, state_at_drain, stamp),
-        )
-
-    def maintenance_job_get(self, job_id: str) -> dict[str, Any] | None:
-        """Get a maintenance job record."""
-        row = self.fetchone("SELECT * FROM maintenance_jobs WHERE job_id=?", (job_id,))
-        return dict(row) if row else None
-
-    def maintenance_job_list(self) -> list[dict[str, Any]]:
-        """List all maintenance job records."""
-        rows = self.fetchall("SELECT * FROM maintenance_jobs ORDER BY created_at")
-        return [dict(row) for row in rows]
-
-    def maintenance_job_clear(self, job_id: str) -> None:
-        """Clear a maintenance job record."""
-        self.execute("DELETE FROM maintenance_jobs WHERE job_id=?", (job_id,))
-
-    def maintenance_clear_all(self) -> None:
-        """Clear all maintenance state and job records."""
-        self.execute("DELETE FROM maintenance_state")
-        self.execute("DELETE FROM maintenance_jobs")
-
-    def backup_database(self, destination: str | os.PathLike[str]) -> None:
-        """Create a backup of the database using SQLite's backup API.
-
-        This creates a consistent snapshot without locking the database for long.
-        """
-        dest_path = Path(destination)
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        # Use the main thread's connection for the backup
-        source_conn = self.conn
-        with sqlite3.connect(str(dest_path)) as dest_conn:
-            source_conn.backup(dest_conn)
-
-    def restore_database(self, source: str | os.PathLike[str]) -> None:
-        """Restore the database from a backup using SQLite's backup API.
-
-        This replaces the current database with the backup. The connection is
-        reopened after the restore. Uses SQLite's backup API into a closed
-        database, then removes -wal and -shm files.
-
-        Key: The backup is first verified with PRAGMA quick_check, then restored
-        into a closed database using SQLite's backup API. The old -wal and -shm
-        files are removed to prevent corruption of the restored database.
-        """
-        source_path = Path(source)
-        if not source_path.is_file():
-            raise StoreError(f"backup file not found: {source_path}")
-
-        # Verify backup integrity first
-        with sqlite3.connect(str(source_path)) as src_conn:
-            result = src_conn.execute("PRAGMA quick_check").fetchone()
-            if result and result[0] != "ok":
-                raise StoreError(f"backup quick_check failed: {result[0]}")
-
-        # Close current connection
-        self.close()
-
-        target_path = self.path
-        # Use SQLite's backup API to restore into a closed database
-        with sqlite3.connect(str(target_path)) as tgt_conn, sqlite3.connect(str(source_path)) as src_conn:
-            src_conn.backup(tgt_conn)
-
-        # Remove any WAL/SHM files from the target (already cleaned up by backup API)
-        # but explicitly remove them as a safety measure
-        for suffix in ["-wal", "-shm"]:
-            wal_path = target_path.with_suffix(target_path.suffix + suffix)
-            if wal_path.exists():
-                with contextlib.suppress(OSError):
-                    wal_path.unlink()
-
-        # Reopen connection (will happen on next access)
-
     # ------------------------------------------------------- review comments
     def create_review_comment(
         self,
@@ -2025,6 +1894,56 @@ class Store:
             " AND response_json IS NULL",
             (scope, job_id, idempotency_key),
         )
+
+    # ----------------------------------------------------------- maintenance
+    def maintenance_get(self, key: str) -> str | None:
+        """Get a maintenance state value by key."""
+        row = self.fetchone("SELECT value FROM maintenance_state WHERE key=?", (key,))
+        return str(row["value"]) if row else None
+
+    def maintenance_set(self, key: str, value: str, now: str | None = None) -> None:
+        """Set a maintenance state value."""
+        stamp = now or utc_now_iso()
+        self.execute(
+            "INSERT INTO maintenance_state (key, value, updated_at) VALUES (?,?,?)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            (key, value, stamp),
+        )
+
+    def maintenance_clear(self, key: str) -> None:
+        """Clear a maintenance state value."""
+        self.execute("DELETE FROM maintenance_state WHERE key=?", (key,))
+
+    def maintenance_job_add(
+        self,
+        job_id: str,
+        worktree: str,
+        branch: str,
+        state_at_drain: str,
+        wip_commit_sha: str | None = None,
+        session_id: str | None = None,
+        now: str | None = None,
+    ) -> None:
+        """Record a job that was interrupted during drain."""
+        stamp = now or utc_now_iso()
+        self.execute(
+            "INSERT INTO maintenance_jobs (job_id, worktree, branch, wip_commit_sha, session_id, state_at_drain, created_at)"
+            " VALUES (?,?,?,?,?,?,?)"
+            " ON CONFLICT(job_id) DO UPDATE SET"
+            " worktree=excluded.worktree, branch=excluded.branch,"
+            " wip_commit_sha=excluded.wip_commit_sha, session_id=excluded.session_id,"
+            " state_at_drain=excluded.state_at_drain",
+            (job_id, worktree, branch, wip_commit_sha, session_id, state_at_drain, stamp),
+        )
+
+    def maintenance_job_get(self, job_id: str) -> dict[str, Any] | None:
+        """Get a maintenance job record."""
+        row = self.fetchone("SELECT * FROM maintenance_jobs WHERE job_id=?", (job_id,))
+        return dict(row) if row else None
+
+    def maintenance_job_clear(self, job_id: str) -> None:
+        """Clear a maintenance job record."""
+        self.execute("DELETE FROM maintenance_jobs WHERE job_id=?", (job_id,))
 
 
 def env_flag(name: str, default: bool = False) -> bool:

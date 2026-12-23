@@ -15,8 +15,10 @@ import json
 import logging
 import os
 import re
+import signal
 import sqlite3
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -1171,6 +1173,8 @@ class Supervisor:
         # the worktree lease each run holds (watch-loop heartbeat) and the
         # per-run launcher each queued job installs before it starts.
         self._worktree_leases: dict[str, Any] = {}
+        #: Jobs a maintenance drain is stopping: every loop of the job looks here.
+        self.maintenance_stopping: set[str] = set()
         self._job_launchers: dict[str, Launcher] = {}
         # A default router shares these leases and the quiesce callback, or a
         # lease acquired through the supervisor is never released and quiesce
@@ -1594,8 +1598,8 @@ class Supervisor:
     def stop_for_maintenance(self, job_id: str, deadline: float) -> dict[str, Any]:
         """Stop a running job for a maintenance drain.
 
-        a. Mark the running attempt "stop for maintenance" (its own flag beside
-           the cancel flag, checked in the same places).
+        a. Mark the job "stop for maintenance" (its own mark beside the cancel,
+           checked in the same places).
         b. End the worker process the way a cancel does and wait until the
            process group is gone.
         c. Only then: WIP commit if the tree is dirty, store commit and session
@@ -1625,30 +1629,19 @@ class Supervisor:
         )
         session_id = str(attempt["session_id"]) if attempt and attempt.get("session_id") else None
         pgid = str(attempt["process_group"]) if attempt and attempt.get("process_group") else None
-        if attempt:
-            self.store.execute("UPDATE attempts SET maintenance_stop=1 WHERE id=?", (attempt["id"],))
+        self.maintenance_stopping.add(job_id)
 
-        # (b) End the worker process the way a cancel does (signal process group)
-        # and wait until the process group is gone.
-        if pgid and process_group_alive(pgid):
-            self._terminate_process_group(pgid)
-        deadline_wait = max(0.0, float(deadline))
-        while True:
-            if not pgid or not process_group_alive(pgid):
-                break
-            if self.clock() >= deadline_wait:
-                break
+        # (b) End the worker and its session, and wait until it is really gone.
+        # Saving while it still writes would save half a file.
+        interrupter = threading.Thread(target=self._interrupt_quietly, args=(session_id, worktree), daemon=True)
+        interrupter.start()
+        self._signal_process_group(pgid, signal.SIGTERM)
+        while pgid and process_group_alive(pgid) and self.clock() < deadline - 2.0:
             self.sleep(0.2)
-            # Re-read pgid in case attempt row changed.
-            attempt2 = self.store.fetchone(
-                "SELECT process_group FROM attempts WHERE job_id=? AND ended_at IS NULL ORDER BY attempt_number DESC LIMIT 1",
-                (job_id,),
-            )
-            pgid2 = str(attempt2["process_group"]) if attempt2 and attempt2.get("process_group") else pgid
-            if pgid2 != pgid:
-                pgid = pgid2
-                if pgid and process_group_alive(pgid):
-                    self._terminate_process_group(pgid)
+        if pgid and process_group_alive(pgid):
+            self._signal_process_group(pgid, signal.SIGKILL)
+            self.sleep(0.5)
+        interrupter.join(timeout=max(0.0, deadline - 1.0 - self.clock()))
 
         # (c) Only then: WIP commit if dirty, store commit/session, queue, event.
         wip_commit_sha = None
@@ -1785,29 +1778,24 @@ class Supervisor:
         row = self.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
         return bool(row) and row["state"] in ("cancelling", "cancelled", "needs_human")
 
-    def _maintenance_stop_requested(self, job_id: str) -> bool:
-        row = self.store.fetchone(
-            "SELECT 1 FROM attempts WHERE job_id=? AND ended_at IS NULL AND maintenance_stop=1 LIMIT 1",
-            (job_id,),
-        )
-        return bool(row)
+    def _raise_if_stopped(self, job_id: str) -> None:
+        """End this run when a drain or a cancel asked for it."""
+        if job_id in self.maintenance_stopping:
+            raise MaintenanceStop(job_id)
+        if self._cancel_requested(job_id):
+            raise JobCancelled(job_id)
 
-    def _terminate_process_group(self, pgid_text: str | None) -> None:
-        """Send SIGTERM to a process group, same as a cancel stop."""
-        if not pgid_text:
-            return
-        try:
-            pgid = int(pgid_text)
-        except (TypeError, ValueError):
-            return
-        if pgid <= 0:
-            return
-        try:
-            os.killpg(pgid, 15)
-        except ProcessLookupError:
-            return
-        except Exception:
-            return
+    def _interrupt_quietly(self, session_id: str | None, worktree: str) -> None:
+        if session_id:
+            with contextlib.suppress(Exception):
+                self.harness.interrupt_session(session_id, cwd=worktree)
+
+    @staticmethod
+    def _signal_process_group(pgid_text: str | None, signum: int) -> None:
+        with contextlib.suppress(TypeError, ValueError, OSError):
+            pgid = int(pgid_text or 0)
+            if pgid > 0:
+                os.killpg(pgid, signum)
 
     def _wait_no_writer(self, worktree: str, *, exclude: Iterable[str] = (), settle: bool = False) -> bool:
         """Confirm no other writer is active.
@@ -1831,6 +1819,7 @@ class Supervisor:
 
     def run(self, job_id: str, selection: Any) -> dict[str, Any]:
         """Supervise the job to a terminal state, projecting events as it goes."""
+        self.maintenance_stopping.discard(job_id)
         try:
             return self._run(job_id, selection)
         except JobCancelled:
@@ -1880,8 +1869,7 @@ class Supervisor:
             "UPDATE jobs SET state='running', updated_at=? WHERE id=? AND state NOT IN ('cancelled', 'cancelling')",
             (utc_now_iso(), job_id),
         )
-        if self._cancel_requested(job_id):
-            raise JobCancelled(job_id)
+        self._raise_if_stopped(job_id)
         self.emit(job_id, "JOB_STARTED", {"worktree": worktree, "base_sha": base_sha, "kind": job.get("kind")})
 
         # A restart cut this job off mid-attempt: continue its newest session,
@@ -1924,8 +1912,7 @@ class Supervisor:
             writer_wait_deadline = writer_wait_start + self.config.writer_max_wait_s
             poll_interval_s = 2.0  # Check every 2 seconds so cancel is seen quickly
             while self.clock() < writer_wait_deadline:
-                if self._cancel_requested(job_id):
-                    raise JobCancelled(job_id)
+                self._raise_if_stopped(job_id)
                 self.sleep(poll_interval_s)
                 if self._wait_no_writer(worktree, exclude=stopped, settle=False):
                     self.emit(
@@ -2087,8 +2074,7 @@ class Supervisor:
                     poll_interval_s = 2.0
                     acquired = False
                     while self.clock() < wait_deadline:
-                        if self._cancel_requested(job_id):
-                            raise JobCancelled(job_id)
+                        self._raise_if_stopped(job_id)
                         self.sleep(poll_interval_s)
                         # Try to acquire the strong route again
                         if self.router.acquire(strong_route, self.leases, job_id):
@@ -2140,8 +2126,7 @@ class Supervisor:
             attempted_routes += 1
             try:
                 while True:
-                    if self._cancel_requested(job_id):
-                        raise JobCancelled(job_id)
+                    self._raise_if_stopped(job_id)
                     attempts_before = entry.attempt_numbers
                     outcome = self._supervise_attempt(
                         job, entry, continue_session=carry_session, fixup_reasons=carry_fixup,
@@ -2826,7 +2811,7 @@ class Supervisor:
         has_novel_edit = False
         while True:
             handle = state.handle
-            if self._maintenance_stop_requested(job_id):
+            if job_id in self.maintenance_stopping:
                 if state.session_id:
                     with contextlib.suppress(Exception):
                         self.harness.interrupt_session(state.session_id, cwd=worktree)

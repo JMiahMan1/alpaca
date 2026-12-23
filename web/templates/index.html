@@ -1643,39 +1643,8 @@
                              <button id="curator-probe-routes" type="button" class="btn btn-secondary">Probe free routes</button>
                              <button id="curator-refresh-catalog" type="button" class="btn btn-primary">Refresh catalog</button>
 <button id="curator-sync-pushed" type="button" class="btn btn-secondary">Sync pushed</button>
-<button id="curator-maintenance-drain" type="button" class="btn btn-warning" data-bs-toggle="modal" data-bs-target="#maintenance-drain-modal">⚙️ Maintenance Drain</button>
                          </div>
                      </div>
-
-                     <!-- Maintenance Drain Modal -->
-                     <div class="modal fade" id="maintenance-drain-modal" tabindex="-1" aria-labelledby="maintenance-drain-modal-label" aria-hidden="true">
-                         <div class="modal-dialog modal-dialog-centered">
-                             <div class="modal-content" style="background:#1e293b; border:1px solid rgba(148,163,184,0.2); border-radius:12px;">
-                                 <div class="modal-header" style="border-bottom:1px solid rgba(148,163,184,0.15); padding:1rem 1.25rem;">
-                                     <h5 class="modal-title" id="maintenance-drain-modal-label" style="color:#f8fafc; margin:0;">⚙️ Maintenance Drain</h5>
-                                     <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
-                                 </div>
-                                 <div class="modal-body" style="padding:1rem 1.25rem; color:#e2e8f0;">
-                                     <div class="mb-3">
-                                         <label for="maintenance-drain-minutes" class="form-label" style="color:#94a3b8; font-size:0.85rem;">Minutes to wait for running jobs</label>
-                                         <input type="number" class="form-control" id="maintenance-drain-minutes" value="10" min="1" max="1440" style="background:#0f172a; border:1px solid rgba(148,163,184,0.3); color:#e2e8f0; border-radius:8px; padding:0.5rem;">
-                                         <div class="form-text" style="color:#64748b; font-size:0.75rem;">Running workers get this many minutes to commit and stop. After the deadline, uncommitted work is saved as a WIP commit.</div>
-                                     </div>
-                                     <div class="mb-3">
-                                         <label for="maintenance-drain-reason" class="form-label" style="color:#94a3b8; font-size:0.85rem;">Reason</label>
-                                         <input type="text" class="form-control" id="maintenance-drain-reason" value="maintenance drain" maxlength="200" style="background:#0f172a; border:1px solid rgba(148,163,184,0.3); color:#e2e8f0; border-radius:8px; padding:0.5rem;">
-                                     </div>
-                                     <div id="maintenance-drain-status" class="d-none" style="padding:0.75rem; background:rgba(30,41,59,0.5); border-radius:8px; font-size:0.85rem; margin-bottom:1rem;"></div>
-                                 </div>
-                                 <div class="modal-footer" style="border-top:1px solid rgba(148,163,184,0.15); padding:0.75rem 1.25rem; display:flex; gap:0.5rem; justify-content:flex-end;">
-                                     <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-                                     <button type="button" id="maintenance-drain-confirm" class="btn btn-warning">Start Drain</button>
-                                     <button type="button" id="maintenance-drain-cancel" class="btn btn-danger d-none">Cancel Drain</button>
-                                 </div>
-                             </div>
-                         </div>
-                     </div>
-
                      <div id="curator-root"></div>
                  </div>
 
