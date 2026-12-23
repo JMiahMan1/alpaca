@@ -230,6 +230,19 @@ class LocalProbeBusy(RuntimeError):
     """
 
 
+class RejectionReasonRequired(ValueError):
+    """A rejection decision arrived without a plain-word reason.
+
+    Raised by :meth:`CuratorAPI.record_review` (and the continuation flow) when
+    the decision is ``rejected`` but the note is empty. The HTTP layer turns this
+    into a 422 with the message so callers learn exactly what to fill in.
+    """
+
+
+#: Shown for jobs rejected before reasons were required; never invented.
+NO_RECORDED_REASON = "No reason was recorded"
+
+
 #: Concurrency groups that hold the single local GPU slot. A probe for a route
 #: in one of these groups serializes against every other probe in the same
 #: group, so at most one local probe ever runs at a time.
@@ -373,6 +386,24 @@ def _brief_summary(brief_path: str | None, max_chars: int = 4000) -> str | None:
     if len(text) > max_chars:
         return text[:max_chars] + "\n...[truncated]"
     return text
+
+
+def _review_note(ci_evidence_json: Any) -> str | None:
+    """The plain-word note stored in a reviews row's ci_evidence_json, or None.
+
+    Returns None for missing or empty notes so callers can tell "no reason was
+    recorded" from a real reason; never invents a reason.
+    """
+    if not ci_evidence_json:
+        return None
+    try:
+        data = json.loads(ci_evidence_json) if isinstance(ci_evidence_json, str) else ci_evidence_json
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    note = str(data.get("note") or "").strip()
+    return note or None
 
 
 @dataclass
@@ -2624,14 +2655,123 @@ class CuratorAPI:
                     "review": review,
                     "ai_issues": findings_by_job.get(job_id, [])[-1] if findings_by_job.get(job_id) else None,
                     "session_id": session_id,
+                    "rejection": self._rejection_payload(row),
                 }
             )
         return rows
 
+    def _rejection_payload(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        """The ``rejection`` block for a job row, or None when not rejected.
+
+        Shape: {reason, by, at, follow_up_job_id, work_kept}. ``reason`` is the
+        stored plain-word reason; jobs rejected before reasons were required
+        show "No reason was recorded" rather than an invented one. ``work_kept``
+        describes the code left behind: worktree, branch, head sha, the job's
+        commits, and uncommitted files.
+        """
+        state = str(row.get("state") or "")
+        reason = (row.get("rejection_reason") or "").strip()
+        if state != "rejected" and not reason:
+            return None
+        work_kept: dict[str, Any] | None = None
+        raw = row.get("work_kept_json")
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    work_kept = parsed
+            except (TypeError, ValueError):
+                work_kept = None
+        return {
+            "reason": reason or NO_RECORDED_REASON,
+            "by": row.get("rejection_by"),
+            "at": row.get("rejection_at"),
+            "follow_up_job_id": row.get("follow_up_job_id"),
+            "work_kept": work_kept,
+        }
+
+    def _work_snapshot_json(self, job_id: str) -> str | None:
+        """Snapshot of the work left in a job's worktree, as JSON, or None.
+
+        Captures worktree, branch, head sha, the job's own commits, and any
+        uncommitted files so a rejection can point at the code it left behind.
+        Best effort: a missing or unreadable worktree yields the row facts
+        (worktree, branch) with empty commit and file lists, never an error.
+        """
+        job = self.store.fetchone("SELECT worktree, branch, base_sha FROM jobs WHERE id=?", (job_id,))
+        if job is None:
+            return None
+        worktree = str(job.get("worktree") or "")
+        branch = str(job.get("branch") or "")
+        base_sha = str(job.get("base_sha") or "")
+        head_sha: str | None = None
+        commits: list[dict[str, str]] = []
+        uncommitted: list[str] = []
+        if worktree and Path(worktree).is_dir():
+            try:
+                head = subprocess.run(
+                    ["git", "rev-parse", "HEAD"],
+                    cwd=worktree,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if head.returncode == 0:
+                    head_sha = head.stdout.strip() or None
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                log = subprocess.run(
+                    ["git", "log", "--pretty=%H\t%s", "-n", "50", f"{base_sha}..HEAD"],
+                    cwd=worktree,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if log.returncode == 0:
+                    for line in log.stdout.splitlines():
+                        if "\t" in line:
+                            sha, subject = line.split("\t", 1)
+                            commits.append({"sha": sha, "subject": subject})
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                status = subprocess.run(
+                    ["git", "status", "--short"],
+                    cwd=worktree,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if status.returncode == 0:
+                    uncommitted = [ln for ln in status.stdout.splitlines() if ln.strip()][:100]
+            except (OSError, subprocess.SubprocessError):
+                pass
+        snapshot = {
+            "worktree": worktree,
+            "branch": branch,
+            "head_sha": head_sha,
+            "commits": commits,
+            "uncommitted": uncommitted,
+        }
+        return json.dumps(snapshot)
+
     def record_review(self, job_id: str, decision: str, note: str) -> dict[str, Any]:
-        """Persist a human review verdict as a reviews row plus a REVIEWED event."""
+        """Persist a human review verdict as a reviews row plus a REVIEWED event.
+
+        A ``rejected`` verdict must carry a plain-word reason: an empty note is
+        refused with :class:`RejectionReasonRequired` (422 at the HTTP layer) so
+        a rejection is never silent. When the verdict settles the job to
+        ``rejected``, the reason, who gave it, when, and a snapshot of the work
+        left in the worktree are stored on the job row.
+        """
         if self.store.fetchone("SELECT id FROM jobs WHERE id=?", (job_id,)) is None:
             raise KeyError(job_id)
+        if decision == "rejected" and not (note or "").strip():
+            raise RejectionReasonRequired(
+                "A rejection needs a reason. Write a short note in plain words "
+                "explaining what must change before this job can be rejected."
+            )
         row = self.store.fetchone(
             "SELECT COALESCE(MAX(round), 0) AS top_round FROM reviews WHERE job_id=?", (job_id,)
         )
@@ -2648,10 +2788,25 @@ class CuratorAPI:
         if settled:
             # Settled now, not at the next reconcile: until then an AI review or
             # the self-recovery could start the decided work again.
+            now = utc_now_iso()
+            if settled == "rejected":
+                # The reason travels with the review row even if the state guard
+                # below does not apply: a rejection is never silent.
+                self.store.execute(
+                    "UPDATE jobs SET rejection_reason=?, rejection_by=?, rejection_at=?,"
+                    " work_kept_json=? WHERE id=?",
+                    (
+                        (note or "").strip(),
+                        "person",
+                        now,
+                        self._work_snapshot_json(job_id),
+                        job_id,
+                    ),
+                )
             self.store.execute(
                 "UPDATE jobs SET state=?, updated_at=?"
                 " WHERE id=? AND state IN ('awaiting_review', 'needs_human', 'failed')",
-                (settled, utc_now_iso(), job_id),
+                (settled, now, job_id),
             )
         return {"job_id": job_id, "round": round_number, "decision": decision}
 
@@ -2817,14 +2972,30 @@ class CuratorAPI:
         for job in jobs:
             job_id = job["id"]
             existing = self.store.fetchone(
-                "SELECT decision FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1",
+                "SELECT decision, ci_evidence_json, reviewer_route_id FROM reviews"
+                " WHERE job_id=? ORDER BY round DESC LIMIT 1",
                 (job_id,),
             )
             if existing and str(existing["decision"]) == "rejected":
                 # Out of the backlog, but never 'done': that would count refused
-                # work as finished and tick off its task-file item.
+                # work as finished and tick off its task-file item. The reason
+                # from the review row travels with it; old reviews with an empty
+                # note leave rejection_reason NULL so the page says "No reason
+                # was recorded" instead of inventing one.
+                now = utc_now_iso()
+                reason = _review_note(existing.get("ci_evidence_json"))
+                by = "ai" if existing.get("reviewer_route_id") else "person"
                 self.store.execute(
-                    "UPDATE jobs SET state='rejected', updated_at=? WHERE id=?", (utc_now_iso(), job_id)
+                    "UPDATE jobs SET state='rejected', updated_at=?, rejection_reason=?,"
+                    " rejection_by=?, rejection_at=?, work_kept_json=? WHERE id=?",
+                    (
+                        now,
+                        reason,
+                        by,
+                        now,
+                        self._work_snapshot_json(job_id),
+                        job_id,
+                    ),
                 )
                 self.store.append_event(job_id, "REJECTED_RECONCILED", {"job_id": job_id})
                 reconciled += 1
