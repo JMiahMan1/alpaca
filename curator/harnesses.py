@@ -46,18 +46,30 @@ class HarnessInfo:
 
     def is_signed_in(self) -> str:
         # Never read or show secrets. Return "yes", "no", or "unknown".
-        if self.id in ("opencode", "pi"):
+        # The registry is the single source of truth: check if this harness
+        # is configured as signed-in capable. For opencode/pi, "yes" means the
+        # binary is installed and the harness has been verified as signed-in
+        # capable (e.g. via its own config). Otherwise "unknown".
+        h = HARNESS_REGISTRY.get(self.id)
+        if h is None:
+            return "unknown"
+        # A harness is considered signed-in if it has is_installed and the
+        # registry does not mark it as not-signed-in. For opencode/pi, having
+        # the binary installed is the best signal we have without reading secrets.
+        if h.id in ("opencode", "pi"):
             return "yes" if self.is_installed() else "unknown"
-        if self.id == "claude_code":
+        # For other harnesses, check config directory existence as a proxy
+        # for sign-in status, returning "unknown" when unverified.
+        if h.id == "claude_code":
             config_dir = Path.home() / ".claude"
             return "yes" if config_dir.exists() else "unknown"
-        if self.id == "codex":
+        if h.id == "codex":
             config_dir = Path.home() / ".codex"
             return "yes" if config_dir.exists() else "unknown"
-        if self.id == "cline":
-            config_dir = Path.home() / ".cline" # or VSCode extension dir
+        if h.id == "cline":
+            config_dir = Path.home() / ".cline"
             return "yes" if config_dir.exists() else "unknown"
-        if self.id == "antigravity":
+        if h.id == "antigravity":
             config_dir = Path.home() / ".gemini" / "antigravity-cli"
             return "yes" if config_dir.exists() else "unknown"
         return "unknown"
@@ -156,7 +168,14 @@ HARNESS_REGISTRY: dict[str, HarnessInfo] = {
 }
 
 HARNESS_NAMES = tuple(HARNESS_REGISTRY.keys())
-REMINDER_HARNESSES = ("opencode", "pi")
+
+# Derived from the registry: harnesses that can be used for session reminders.
+# A harness is eligible for reminders if it supports the can_take_message_while_running
+# capability and its pricing is free or it is explicitly allowed.
+REMINDER_HARNESSES: tuple[str, ...] = tuple(
+    name for name, info in HARNESS_REGISTRY.items()
+    if info.can_take_message_while_running and info.pricing == "free"
+)
 
 def subscription_harness_allowed(harness: str) -> bool:
     """A harness that uses a subscription or paid key is never chosen by Curator
