@@ -25,10 +25,10 @@ pytest.importorskip("flask")
 # Add alpaca repo to path so curator can be imported
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import web.app as web_app_mod  # noqa: E402
 from curator.api import CuratorAPI  # noqa: E402
 from curator.server import create_app  # noqa: E402
 from curator.store import Store, utc_now_iso  # noqa: E402
-import web.app as web_app_mod  # noqa: E402
 from web.app import app as flask_app  # noqa: E402
 
 # This suite starts its own Curator + Flask services on loopback and talks to
