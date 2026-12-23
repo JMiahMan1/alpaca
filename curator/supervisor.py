@@ -3284,6 +3284,11 @@ class Supervisor:
         Rejects exit zero without a new commit, with a dirty tree, with
         background tests still running, with exhausted context, with an
         unaccounted checklist, or when the diff carries weak-model artifacts.
+
+        Also runs project-defined checks from .curator/checks.json at the BASE
+        commit. A failed check becomes a verification failure with the last
+        60 useful lines. A check that could not run becomes CHECK_UNAVAILABLE
+        and counts against nobody.
         """
         reasons: list[str] = []
         worktree = job["worktree"]
@@ -3338,6 +3343,47 @@ class Supervisor:
         # something is not evidence of a context failure.
         if CONTEXT_LIMIT_RE.search(log_tail or ""):
             reasons.append("worker stopped on a context limit or compression")
+
+        # Run project-defined checks from .curator/checks.json at BASE commit
+        if not reasons:  # Only run checks if basic verification passed
+            checks_file = read_checks_file(worktree, base_sha)
+            if checks_file is not None:
+                changed_paths = git.changed_paths(base_sha)
+                matched = match_checks(checks_file, changed_paths, worktree)
+                if matched:
+                    check_results = run_checks_concurrently(matched, worktree)
+                    check_results_json = []
+                    for result in check_results:
+                        check_results_json.append(result.as_dict())
+                        if result.passed is True:
+                            self.emit(
+                                job["id"],
+                                "CHECK_PASSED",
+                                {"job_id": job["id"], "check": result.as_dict()},
+                            )
+                        elif result.passed is False:
+                            self.emit(
+                                job["id"],
+                                "CHECK_FAILED",
+                                {"job_id": job["id"], "check": result.as_dict()},
+                            )
+                            # Failed check becomes verification failure with last 60 lines
+                            reasons.append(
+                                f"check '{result.name}' failed: {'; '.join(result.last_lines[-60:])}"
+                            )
+                        else:  # None = unavailable
+                            self.emit(
+                                job["id"],
+                                "CHECK_UNAVAILABLE",
+                                {"job_id": job["id"], "check": result.as_dict()},
+                            )
+                    # Store check results on the job row
+                    import json as _json
+                    self.store.execute(
+                        "UPDATE jobs SET check_results_json=? WHERE id=?",
+                        (_json.dumps(check_results_json), job["id"]),
+                    )
+
         return (not reasons), reasons
 
     # ----------------------------------------------------------- correct edit
