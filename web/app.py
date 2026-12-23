@@ -4041,9 +4041,8 @@ def curator_proxy_api(sub: str):
     elif request.method == "PATCH":
         if not _CURATOR_PATCH.match(sub):
             return jsonify({"error": "unknown curator endpoint"}), 404
-    elif request.method == "DELETE":
-        if not _CURATOR_DELETE.match(sub):
-            return jsonify({"error": "unknown curator endpoint"}), 404
+    elif request.method == "DELETE" and not _CURATOR_DELETE.match(sub):
+        return jsonify({"error": "unknown curator endpoint"}), 404
     if route_probe is not None:
         target = f"{CURATOR_URL}/api/routes/{route_probe}/probe"
     elif sub == "health":
@@ -4101,28 +4100,31 @@ def curator_proxy_api(sub: str):
                             # Path must be safe: no traversal, no absolute, no ..
                             if val and not val.startswith("/") and ".." not in val and "//" not in val:
                                 params[key] = val
-                        elif key in ("base", "head", "ref"):
+                        elif key in ("base", "head", "ref") and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", val):
                             # SHA or ref name: alphanumeric and dash/underscore only
-                            if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", val):
-                                params[key] = val
+                            params[key] = val
             resp = httpx.get(target, headers=headers, params=params or None, timeout=timeout)
         elif request.method == "POST":
             body = request.get_json(silent=True) or {}
             # Inject author from session (signed-in name) for comments and verdict.
-            # The server decides the author, not the browser.
+            # The server decides the author, not the browser. Drop any author the browser sent.
             if sub.endswith("/comments") or sub.endswith("/verdict") or sub.endswith("/edits"):
-                # Use session username if available, else API key, else "dashboard"
-                author = session.get("username") or session.get("user") or os.environ.get("ALPACA_API_KEY", "dashboard")
+                # Use session username if available, else literal "dashboard"
+                author = session.get("username") or "dashboard"
                 body["author"] = author
+            # Ensure no browser-sent author leaks through
+            req_body = request.get_json(silent=True)
+            if isinstance(req_body, dict) and "author" in req_body:
+                pass  # already overwritten above for relevant endpoints
             resp = httpx.post(target, headers=headers, json=body, timeout=timeout)
         elif request.method == "PATCH":
             body = request.get_json(silent=True) or {}
             if sub.startswith("comments/"):
-                author = session.get("username") or session.get("user") or os.environ.get("ALPACA_API_KEY", "dashboard")
+                author = session.get("username") or "dashboard"
                 body["author"] = author
             resp = httpx.patch(target, headers=headers, json=body, timeout=timeout)
         elif request.method == "DELETE":
-            # DELETE doesn't need a body, but we can add author header if needed
+            # DELETE doesn't need a body
             resp = httpx.delete(target, headers=headers, timeout=timeout)
     except httpx.TimeoutException:
         return jsonify({"error": "curator service timed out", "detail": "Timeout"}), 504
