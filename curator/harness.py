@@ -499,6 +499,9 @@ class EventActivity:
 
 
 #: OpenCode now and then answers a session list with nothing at all.
+# A summary by a free model can take minutes; giving up means a new session.
+COMPACT_TIMEOUT_S = 240.0
+COMPACT_POLL_S = 3.0
 SESSION_LIST_TRIES = 3
 SESSION_LIST_WAIT_S = 1.0
 
@@ -622,6 +625,70 @@ class OpenCodeClient:
         if isinstance(data, dict):
             data = data.get("data") or []
         return [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
+
+    def all_messages(self, session_id: str, *, cwd: str) -> list[dict[str, Any]]:
+        """The whole session, oldest first, however long it is."""
+        path = f"/api/session/{quote(session_id, safe='')}/message?limit=200"
+        rows: list[dict[str, Any]] = []
+        query = "&order=asc"
+        for _page in range(200):
+            data = self.api_get(path + query, cwd=cwd)
+            page = data.get("data") if isinstance(data, dict) else data
+            if not isinstance(page, list) or not page:
+                break
+            rows.extend(row for row in page if isinstance(row, dict))
+            following = (data.get("cursor") or {}).get("next") if isinstance(data, dict) else None
+            if not following:
+                break
+            query = f"&cursor={quote(str(following), safe='')}"
+        return rows
+
+    def session_tokens(self, session_id: str, *, cwd: str) -> int | None:
+        """How many tokens the session's live context holds, or None when unknown."""
+        try:
+            data = self.api_get(f"/api/experimental/session/{quote(session_id, safe='')}/context/usage", cwd=cwd)
+            total = (data.get("data") or {}).get("estimatedTotal")
+            return int(total) if total is not None else None
+        except Exception:  # an older OpenCode has no such call: unknown, not empty
+            return None
+
+    def compacted_copy(
+        self, session_id: str, model: str, *, cwd: str, timeout: float = COMPACT_TIMEOUT_S
+    ) -> str:
+        """A copy of the session, compacted by ``model``. "" when that did not work.
+
+        The original is not touched: a model with a small limit works in the
+        copy, and nothing is lost for the others.
+        """
+        provider, _, model_id = model.partition("/")
+        copy = self.api_post(f"/api/session/{quote(session_id, safe='')}/fork", cwd=cwd, body={})
+        info = (copy.get("data") or copy) if isinstance(copy, dict) else {}
+        copy_id = str(info.get("id") or "")
+        if not copy_id or copy_id == session_id:
+            return ""
+        base = f"/api/session/{quote(copy_id, safe='')}"
+        compacted = False
+        try:
+            if self._api_post_raw(
+                f"{base}/model", cwd=cwd, body={"model": {"id": model_id, "providerID": provider}}
+            ).returncode == 0 and self._api_post_raw(f"{base}/compact", cwd=cwd, body={}).returncode == 0:
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    time.sleep(COMPACT_POLL_S)
+                    states = [
+                        str(row.get("status")) for row in self.recent_messages(copy_id, cwd=cwd, limit=5)
+                        if row.get("type") == "compaction"
+                    ]
+                    if states and states[0] != "running":
+                        compacted = states[0] == "completed"
+                        break
+        finally:
+            # OpenCode goes on working by itself after a compaction, with nobody
+            # watching. The copy is only wanted once the next model is started in it.
+            self.interrupt_session(copy_id, cwd=cwd)
+            if not compacted:
+                self.delete_session(copy_id, cwd=cwd)
+        return copy_id if compacted else ""
 
     def running_background_shells(self, session_id: str, *, cwd: str) -> list[dict[str, Any]]:
         """Background shell jobs still running for this session (and its subagents).

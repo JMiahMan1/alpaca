@@ -16,6 +16,8 @@ from typing import Any
 
 import pytest
 
+import curator.supervisor as supervisor_module
+from curator.harness import subprocess_runner
 from curator.router import Router
 from curator.scheduler import LeaseManager
 from curator.store import Store
@@ -25,6 +27,7 @@ from curator.supervisor import (
     NO_PROGRESS_S,
     STALL_SECS,
     TOOL_MAX_SECS,
+    GitRepo,
     StallWatchdog,
     Supervisor,
     SupervisorConfig,
@@ -176,10 +179,11 @@ def stalling_worker(harness: FakeHarness, worktree: str, parts: list[dict[str, A
     """A scripted attempt whose generation never grows: a confirmed stall."""
 
     def behavior(entry: Any, prompt: str, resume: bool, state: Any) -> FakeHandle:
-        session_id = f"{session_prefix}_{entry.stall_restarts}"
+        session_id = state.continue_session_id or f"{session_prefix}_{entry.stall_restarts}"
         epoch = clock.now if clock is not None else None
         harness.add_session(session_id, worktree, updated_epoch=epoch)
-        harness.set_message(session_id, parts)
+        # Every try says something before it stops: a model that says nothing is a silent route.
+        harness.set_message(session_id, [*parts, FakeHarness.text_part(f"try {entry.stall_restarts}")] if parts else [])
         return FakeHandle(exit_after=None)
 
     return behavior
@@ -189,7 +193,7 @@ STATIC_PARTS = [FakeHarness.text_part("half a thought")]
 
 
 # --------------------------------------------------------------- stall rules
-def test_a_stalled_generation_restarts_fresh_on_the_same_model(store, worktree, harness, tmp_path, monkeypatch):
+def test_a_stalled_generation_restarts_in_its_session_on_the_same_model(store, worktree, harness, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     behaviors: list[Any] = []
@@ -211,11 +215,13 @@ def test_a_stalled_generation_restarts_fresh_on_the_same_model(store, worktree, 
     assert types[-1] == "DONE"
     # The stalled session is interrupted by ID before the fresh restart.
     assert harness.interrupted == ["ses_stall_0"]
-    # The fresh session resumes from git state on the same model.
+    # The restart goes on in the same session, on the same model.
     calls = launcher.calls
     assert len(calls) == 2
     assert calls[0]["resume"] is False
     assert calls[1]["resume"] is True
+    assert calls[1]["state"].continue_session_id == "ses_stall_0"
+    assert "from where this session stopped" in calls[1]["prompt"]
     assert "git status" in calls[1]["prompt"]
     assert {call["entry"].native_id for call in calls} == {MODEL}
     restarted = next(event for event in store.events(job_id) if event["type"] == "RESTARTED")
@@ -223,11 +229,11 @@ def test_a_stalled_generation_restarts_fresh_on_the_same_model(store, worktree, 
     assert restarted["payload"]["native_id"] == MODEL
     lines = supervisor.lines
     assert any(line.startswith("STALLED ses_stall_0") for line in lines)
-    assert any(line.startswith(f"RESTARTED {MODEL} fresh (1/2)") for line in lines)
+    assert any(line.startswith(f"RESTARTED {MODEL} in its session (1/2)") for line in lines)
     assert lines[-1] == f"DONE {job_id} on {MODEL}"
 
 
-def test_two_fresh_restarts_then_fall_through_with_evidence(store, worktree, harness, tmp_path, monkeypatch):
+def test_two_restarts_then_fall_through_with_evidence(store, worktree, harness, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     behaviors: list[Any] = []
@@ -242,7 +248,7 @@ def test_two_fresh_restarts_then_fall_through_with_evidence(store, worktree, har
     assert types.count("STALLED") == 3
     assert types.count("RESTARTED") == 2
     assert types.count("FALLTHROUGH_AFTER_STALL") == 1
-    assert harness.interrupted == ["ses_stall_0", "ses_stall_1", "ses_stall_2"]
+    assert harness.interrupted == ["ses_stall_0"] * 3
     fallthroughs = result["fallthroughs"]
     assert len(fallthroughs) == 1
     assert fallthroughs[0]["classification"] == "stalled_exhausted"
@@ -733,6 +739,8 @@ def test_commit_idle_and_heartbeat_lines_are_projected(store, worktree, harness,
     assert types.index("IDLE15m") < types.index("COMMIT") < types.index("DONE")
     assert types.count("IDLE15m") == 1  # deduplicated for dashboards
     assert types.count("HEARTBEAT") >= 1
+    beat = next(e for e in store.events(job_id) if e["type"] == "HEARTBEAT")
+    assert beat["payload"]["last_activity_at"]  # the watchdog reads it
 
 
 def test_a_failed_job_emits_the_failed_line(store, worktree, harness, tmp_path, monkeypatch):
@@ -1142,12 +1150,11 @@ def test_the_next_route_starts_from_the_committed_work_and_the_reasons(store, wo
     supervisor.run(job_id, plan)
 
     calls = launcher.calls
-    # Two fix-up turns on the first route, then the second route is told.
-    assert event_types(store, job_id).count("VERIFY_FIXUP") == 2
+    # Two fix-up turns on the first route, then the second goes on in the same session.
+    assert [call["entry"].native_id for call in calls[:3]] == [MODEL] * 3
     assert calls[3]["entry"].native_id == "other-model"
-    assert "A previous model already carried out the instructions" in calls[3]["prompt"]
     assert "worker ended because of done, i think" in calls[3]["prompt"]
-    assert calls[3]["state"].continue_session_id == ""
+    assert calls[3]["state"].continue_session_id == calls[2]["state"].session_id != ""
 
 
 def test_a_route_silent_on_a_recent_job_is_tried_last(store, worktree, harness, tmp_path, monkeypatch):
@@ -2226,6 +2233,62 @@ def test_max_runtime_s_caps_runaway_job(store, worktree, harness, tmp_path, monk
     assert cap is not None
 
 
+@pytest.mark.parametrize(("works_until_s", "stopped_after_s"), [(10_000, 1800), (900, 900)])
+def test_runtime_cap_leaves_a_model_that_is_still_working(
+    store, worktree, harness, tmp_path, monkeypatch, works_until_s, stopped_after_s
+):
+    # Edits go to files inside a brand-new folder, which git status shows as one
+    # line. While they come, the attempt gets three times the cap; once they
+    # stop, the cap of 600 seconds applies as soon as the last edit is old.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(supervisor_module, "RUNTIME_PROGRESS_S", 120)
+    clock = Clock()
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(
+        store, harness, scripted_launcher(behaviors), clock,
+        max_runtime_s=600, stall_secs=100_000, no_progress_s=100_000, max_stall_restarts=0,
+    )
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    started = clock.now
+
+    def worker(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
+        harness.add_session("ses_busy", worktree)
+        harness.set_message("ses_busy", [FakeHarness.text_part("working")])
+
+        def on_poll(polls: int) -> int | None:
+            if clock.now - started < works_until_s:
+                path = Path(worktree, "new_folder", "deep", "part.py")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"step = {polls}\n", encoding="utf-8")
+                os.utime(path, (clock.now, clock.now))
+            return None
+
+        return ScriptedHandle(on_poll)
+
+    behaviors.append(worker)
+    supervisor.run(job_id, selection(local_route_row(MODEL)))
+    cap = next(
+        e for e in store.events(job_id)
+        if e["type"] == "JOB_WATCHDOG" and e["payload"]["action"] == "runtime_cap"
+    )
+    assert stopped_after_s <= cap["payload"]["run_s"] <= stopped_after_s + 240
+
+
+def test_an_edit_inside_a_new_folder_is_seen(worktree):
+    git = GitRepo(worktree, subprocess_runner)
+    path = Path(worktree, "new folder", "tief", "größe.py")
+    path.parent.mkdir(parents=True)
+    path.write_text("a = 1\n", encoding="utf-8")
+    os.utime(path, (1000, 1000))
+    first, before = git.newest_change_mtime(), git.worktree_fingerprint()
+    path.write_text("a = 2\n", encoding="utf-8")
+    os.utime(path, (2000, 2000))
+    assert (first, git.newest_change_mtime()) == (1000, 2000)
+    assert git.worktree_fingerprint() != before
+    path.write_text("a = 1\n", encoding="utf-8")
+    assert git.worktree_fingerprint() == before
+
+
 def test_first_attempt_stall_rotates_before_needs_human(store, worktree, harness, tmp_path, monkeypatch):
     # A genuine stall on the first attempt rotates (max_stall_restarts=0) instead
     # of restarting forever or escalating to needs_human.
@@ -2436,7 +2499,7 @@ def test_log_chatter_without_novel_edits_does_not_prevent_no_progress(
 
 def test_default_max_runtime_s_halts_runaway_attempt(store, worktree, harness, tmp_path, monkeypatch):
     # Default config sets a runtime cap so a runaway attempt cannot loop forever
-    # even when it keeps making novel edits.
+    # even when it keeps making novel edits: those get three times the cap, no more.
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     behaviors: list[Any] = []
@@ -2446,8 +2509,8 @@ def test_default_max_runtime_s_halts_runaway_attempt(store, worktree, harness, t
         harness,
         scripted_launcher(behaviors),
         clock,
-        stall_secs=3600,
-        no_progress_s=3600,
+        stall_secs=100_000,
+        no_progress_s=100_000,
     )
     job_id = create_job(supervisor, worktree, write_brief(tmp_path))
 
@@ -2475,4 +2538,4 @@ def test_default_max_runtime_s_halts_runaway_attempt(store, worktree, harness, t
         for e in store.events(job_id)
         if e["type"] == "JOB_WATCHDOG" and e["payload"]["action"] == "runtime_cap"
     )
-    assert cap is not None
+    assert MAX_RUNTIME_S * 3 <= cap["payload"]["run_s"] < MAX_RUNTIME_S * 3 + 300

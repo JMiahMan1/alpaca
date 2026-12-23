@@ -642,6 +642,44 @@ def _migration_017(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_018(conn: sqlite3.Connection) -> None:
+    # Maintenance mode: whether a drain is on, and the jobs it stopped.
+    conn.executescript(
+        """
+        CREATE TABLE maintenance_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE maintenance_jobs (
+            job_id TEXT PRIMARY KEY,
+            worktree TEXT NOT NULL,
+            branch TEXT NOT NULL,
+            wip_commit_sha TEXT,
+            session_id TEXT,
+            state_at_drain TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+
+
+def _migration_019(conn: sqlite3.Connection) -> None:
+    # The small-database work: a marker column so the background shrink pass
+    # (curator/shrink.py) finds only the rows it has not compacted yet, and
+    # partial indexes that stay small because compacted rows leave the index.
+    # New rows are written in the compact shape and marked at insert
+    # (curator/compact.py), so the pass only ever rewrites the old rows.
+    conn.executescript(
+        """
+        ALTER TABLE selections ADD COLUMN shrunk_at TEXT;
+        ALTER TABLE job_events ADD COLUMN shrunk_at TEXT;
+        CREATE INDEX selections_shrink_pending ON selections(shrunk_at, id) WHERE shrunk_at IS NULL;
+        CREATE INDEX job_events_shrink_pending ON job_events(shrunk_at, type) WHERE shrunk_at IS NULL;
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -660,6 +698,8 @@ _MIGRATIONS: Sequence = (
     _migration_015,
     _migration_016,
     _migration_017,
+    _migration_018,
+    _migration_019,
 )
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API
@@ -787,6 +827,37 @@ class Store:
     def schema_version(self) -> int:
         return int(self.conn.execute("PRAGMA user_version").fetchone()[0])
 
+    # ------------------------------------------------------------ size stats
+    def database_size(self) -> dict[str, int]:
+        """The file's size and what a rebuild would give back; instant, for /health."""
+        free_pages = int(self.conn.execute("PRAGMA freelist_count").fetchone()[0])
+        page_size = int(self.conn.execute("PRAGMA page_size").fetchone()[0])
+        size = self.path.stat().st_size if self.path.exists() else 0
+        return {"size_bytes": size, "reclaimable_bytes": free_pages * page_size}
+
+    def database_stats(self) -> dict[str, Any]:
+        """The size of the database file and its largest tables, for /api/database.
+
+        ``size_bytes`` is the main database file on disk (the WAL is separate
+        and transient). ``largest_tables`` comes from the ``dbstat`` virtual
+        table; a SQLite build without it reports an empty list rather than
+        guessing, and the health answer says so.
+        """
+        size = self.path.stat().st_size if self.path.exists() else 0
+        tables: list[dict[str, Any]] = []
+        unavailable = False
+        try:
+            rows = self.fetchall(
+                "SELECT name, SUM(pgsize) AS bytes FROM dbstat GROUP BY name ORDER BY bytes DESC LIMIT 5"
+            )
+            tables = [{"table": str(row["name"]), "bytes": int(row["bytes"] or 0)} for row in rows]
+        except sqlite3.Error:
+            unavailable = True
+        stats: dict[str, Any] = {"size_bytes": size, "largest_tables": tables}
+        if unavailable:
+            stats["largest_tables_error"] = "dbstat unavailable in this SQLite build"
+        return stats
+
     # ------------------------------------------------------------- transactions
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -842,10 +913,13 @@ class Store:
                 "SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM job_events WHERE job_id=?",
                 (job_id,),
             ).fetchone()
+            # Every new event is written in its current (compact) shape and
+            # marked at insert, so the background shrink pass only ever
+            # rewrites the old rows that predate this marker (migration 019).
             conn.execute(
-                "INSERT INTO job_events (job_id, sequence, type, payload_json, created_at, dedupe_key)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (job_id, row["next"], event_type, payload_json, stamp, dedupe_key),
+                "INSERT INTO job_events (job_id, sequence, type, payload_json, created_at, dedupe_key, shrunk_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (job_id, row["next"], event_type, payload_json, stamp, dedupe_key, stamp),
             )
         return {
             "job_id": job_id,
@@ -1871,6 +1945,70 @@ class Store:
             " AND response_json IS NULL",
             (scope, job_id, idempotency_key),
         )
+
+    # ----------------------------------------------------------- maintenance
+    def sessions_in_use(self) -> set[str]:
+        """Sessions a job can still go on in.
+
+        Every session of an open job, and the newest one of each worktree: a
+        follow-up job in that worktree goes on where the last one stopped.
+        """
+        rows = self.fetchall(
+            "SELECT a.session_id FROM attempts a JOIN jobs j ON j.id=a.job_id"
+            " WHERE a.session_id IS NOT NULL AND (j.state NOT IN ('done', 'cancelled', 'rejected')"
+            " OR a.started_at=(SELECT MAX(a2.started_at) FROM attempts a2 JOIN jobs j2 ON j2.id=a2.job_id"
+            " WHERE j2.worktree=j.worktree AND a2.session_id IS NOT NULL))"
+        )
+        return {str(row["session_id"]) for row in rows if row["session_id"]}
+
+    def maintenance_get(self, key: str) -> str | None:
+        """Get a maintenance state value by key."""
+        row = self.fetchone("SELECT value FROM maintenance_state WHERE key=?", (key,))
+        return str(row["value"]) if row else None
+
+    def maintenance_set(self, key: str, value: str, now: str | None = None) -> None:
+        """Set a maintenance state value."""
+        stamp = now or utc_now_iso()
+        self.execute(
+            "INSERT INTO maintenance_state (key, value, updated_at) VALUES (?,?,?)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            (key, value, stamp),
+        )
+
+    def maintenance_clear(self, key: str) -> None:
+        """Clear a maintenance state value."""
+        self.execute("DELETE FROM maintenance_state WHERE key=?", (key,))
+
+    def maintenance_job_add(
+        self,
+        job_id: str,
+        worktree: str,
+        branch: str,
+        state_at_drain: str,
+        wip_commit_sha: str | None = None,
+        session_id: str | None = None,
+        now: str | None = None,
+    ) -> None:
+        """Record a job that was interrupted during drain."""
+        stamp = now or utc_now_iso()
+        self.execute(
+            "INSERT INTO maintenance_jobs (job_id, worktree, branch, wip_commit_sha, session_id, state_at_drain, created_at)"
+            " VALUES (?,?,?,?,?,?,?)"
+            " ON CONFLICT(job_id) DO UPDATE SET"
+            " worktree=excluded.worktree, branch=excluded.branch,"
+            " wip_commit_sha=excluded.wip_commit_sha, session_id=excluded.session_id,"
+            " state_at_drain=excluded.state_at_drain",
+            (job_id, worktree, branch, wip_commit_sha, session_id, state_at_drain, stamp),
+        )
+
+    def maintenance_job_get(self, job_id: str) -> dict[str, Any] | None:
+        """Get a maintenance job record."""
+        row = self.fetchone("SELECT * FROM maintenance_jobs WHERE job_id=?", (job_id,))
+        return dict(row) if row else None
+
+    def maintenance_job_clear(self, job_id: str) -> None:
+        """Clear a maintenance job record."""
+        self.execute("DELETE FROM maintenance_jobs WHERE job_id=?", (job_id,))
 
 
 def env_flag(name: str, default: bool = False) -> bool:
