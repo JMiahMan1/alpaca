@@ -1037,6 +1037,18 @@ def index():
     return render_template("index.html")
 
 
+@app.route("/curator/review/<job_id>")
+def curator_review_page(job_id: str):
+    """Serve the standalone curator review page for a specific job."""
+    return render_template("curator_review.html")
+
+
+@app.route("/curator/reviews")
+def curator_reviews_list():
+    """Serve the standalone curator reviews list page."""
+    return render_template("curator_review.html")
+
+
 @app.route("/ui/launcher/<container_id>")
 def ui_launcher_page(container_id: str):
     """Full-page launcher for a running UI sandbox container (opened by ⛶ Expand)."""
@@ -3986,12 +3998,21 @@ CURATOR_TOKEN = os.environ.get("CURATOR_TOKEN", "").strip()
 _CURATOR_GET = re.compile(
     r"^(health|routes|route-health|provider-status|provider-overview|track-record|pricing|models/detail|jobs"
     r"|jobs/[A-Za-z0-9_-]+|jobs/[A-Za-z0-9_-]+/events|jobs/[A-Za-z0-9_-]+/status"
-    r"|costs|costs\.csv)$"
+    r"|jobs/[A-Za-z0-9_-]+/diff|jobs/[A-Za-z0-9_-]+/diff/file|jobs/[A-Za-z0-9_-]+/diff/lines"
+    r"|jobs/[A-Za-z0-9_-]+/comments|jobs/[A-Za-z0-9_-]+/file"
+    r"|reviews|costs|costs\.csv)$"
 )
 _CURATOR_MODEL_RE = re.compile(r"^[A-Za-z0-9/_.:\-@~+]{1,200}$")
 _CURATOR_POST = re.compile(
     r"^(curate|catalog/refresh|probes/run|worktrees/cleanup|jobs/[A-Za-z0-9_-]+/cancel|jobs/[A-Za-z0-9_-]+/review"
-    r"|jobs/[A-Za-z0-9_-]+/ai-review|jobs/reconcile-pushed)$"
+    r"|jobs/[A-Za-z0-9_-]+/ai-review|jobs/reconcile-pushed"
+    r"|jobs/[A-Za-z0-9_-]+/comments|jobs/[A-Za-z0-9_-]+/verdict|jobs/[A-Za-z0-9_-]+/edits)$"
+)
+_CURATOR_PATCH = re.compile(
+    r"^comments/[A-Za-z0-9_-]+$"
+)
+_CURATOR_DELETE = re.compile(
+    r"^comments/[A-Za-z0-9_-]+$"
 )
 #: A single-route probe. The id is one safe path segment (route ids are
 #: ``route_<hex>``), so a dot or a slash can never ride along as a traversal.
@@ -4000,22 +4021,32 @@ _CURATOR_ROUTE_PROBE = re.compile(r"^routes/([A-Za-z0-9_-]{1,128})/probe$")
 #: and ``hide_heartbeats`` must take to be forwarded at all. ``log_lines``
 #: rides to the per-job status endpoint and must be digits only.
 _CURATOR_EVENT_PARAMS = ("after", "limit", "hide_heartbeats", "log_lines")
+#: Query args for the new review endpoints, all strictly validated.
+_CURATOR_REVIEW_GET_PARAMS = {
+    "reviews": ("state", "limit"),
+    "jobs": ("base", "head", "context", "path", "side", "start", "end", "ref", "from_hunk"),
+}
 _CURATOR_BOOL_PARAMS = {"true", "false", "1", "0"}
 
 
-@app.route("/api/curator/<path:sub>", methods=["GET", "POST"])
+@app.route("/api/curator/<path:sub>", methods=["GET", "POST", "PATCH", "DELETE"])
 def curator_proxy_api(sub: str):
     """Relay the Curator tab's calls to the alpaca-curator service."""
     route_probe = None
     if request.method == "GET":
         if not _CURATOR_GET.match(sub):
             return jsonify({"error": "unknown curator endpoint"}), 404
-    else:
+    elif request.method == "POST":
         match = _CURATOR_ROUTE_PROBE.match(sub)
         if match:
             route_probe = match.group(1)
         elif not _CURATOR_POST.match(sub):
             return jsonify({"error": "unknown curator endpoint"}), 404
+    elif request.method == "PATCH":
+        if not _CURATOR_PATCH.match(sub):
+            return jsonify({"error": "unknown curator endpoint"}), 404
+    elif request.method == "DELETE" and not _CURATOR_DELETE.match(sub):
+        return jsonify({"error": "unknown curator endpoint"}), 404
     if route_probe is not None:
         target = f"{CURATOR_URL}/api/routes/{route_probe}/probe"
     elif sub == "health":
@@ -4057,9 +4088,60 @@ def curator_proxy_api(sub: str):
                 for key in ("group", "from", "to", "model", "provider", "project"):
                     if key in request.args:
                         params[key] = request.args[key]
+            # Forward query args for review endpoints with strict validation.
+            if sub == "reviews" and "state" in request.args:
+                state = request.args.get("state", "")
+                if state in ("waiting",):
+                    params["state"] = state
+            # For jobs/* diff and file endpoints
+            if sub.startswith("jobs/") and ("/diff" in sub or sub.endswith("/file")):
+                allowed = _CURATOR_REVIEW_GET_PARAMS.get("jobs", ())
+                for key in allowed:
+                    if key in request.args:
+                        val = request.args.get(key, "")
+                        if key in ("context", "start", "end", "limit", "from_hunk"):
+                            if val.isdigit():
+                                params[key] = val
+                        elif key == "side":
+                            if val in ("old", "new"):
+                                params[key] = val
+                        elif key == "path":
+                            # Path must be safe: no traversal, no absolute, no '..' as path part
+                            if val and not val.startswith("/") and "//" not in val:
+                                # Split on '/' and check no part is exactly '..'
+                                parts = val.split("/")
+                                if ".." not in parts:
+                                    params[key] = val
+                        elif key in ("base", "head", "ref") and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", val):
+                            # SHA or ref name: alphanumeric and dash/underscore only
+                            params[key] = val
             resp = httpx.get(target, headers=headers, params=params or None, timeout=timeout)
-        else:
-            resp = httpx.post(target, headers=headers, json=request.get_json(silent=True) or {}, timeout=timeout)
+        elif request.method == "POST":
+            # Validate JSON body is an object (not array, string, number, null)
+            raw_body = request.get_json(silent=True)
+            if raw_body is not None and not isinstance(raw_body, dict):
+                return jsonify({"error": "Request body must be a JSON object"}), 400
+            body = raw_body or {}
+            # Inject author from session (signed-in name) for comments and verdict.
+            # The server decides the author, not the browser. Drop any author the browser sent.
+            if sub.endswith("/comments") or sub.endswith("/verdict") or sub.endswith("/edits"):
+                # Use session username if available, else literal "dashboard"
+                author = session.get("username") or "dashboard"
+                body["author"] = author
+            resp = httpx.post(target, headers=headers, json=body, timeout=timeout)
+        elif request.method == "PATCH":
+            # Validate JSON body is an object
+            raw_body = request.get_json(silent=True)
+            if raw_body is not None and not isinstance(raw_body, dict):
+                return jsonify({"error": "Request body must be a JSON object"}), 400
+            body = raw_body or {}
+            if sub.startswith("comments/"):
+                author = session.get("username") or "dashboard"
+                body["author"] = author
+            resp = httpx.patch(target, headers=headers, json=body, timeout=timeout)
+        elif request.method == "DELETE":
+            # DELETE doesn't need a body
+            resp = httpx.delete(target, headers=headers, timeout=timeout)
     except httpx.TimeoutException:
         return jsonify({"error": "curator service timed out", "detail": "Timeout"}), 504
     except httpx.HTTPError as exc:

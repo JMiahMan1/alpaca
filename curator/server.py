@@ -2615,6 +2615,44 @@ def create_app(
             return repo_dir
         return worktree or (repo_dir or "")
 
+    def _review_question(row: dict[str, Any]) -> tuple[str, str]:
+        """Why a person looks at this job, and what they are asked."""
+        if row.get("state") == "needs_human":
+            return (
+                "Job needs a human decision before it can continue.",
+                "Should this job be approved, sent back for fixes, or disapproved?",
+            )
+        return (
+            "Job finished and has committed changes waiting for review.",
+            "Should these changes be approved, sent back for fixes, or disapproved?",
+        )
+
+    def _review_facts(job: dict[str, Any]) -> dict[str, Any]:
+        """Whether a person can decide now; if not, what was decided, by whom and why."""
+        state = str(job.get("state") or "")
+        can_decide = state in ("awaiting_review", "needs_human")
+        why, question = _review_question(job) if can_decide else ("", "")
+        last = curator.store.fetchone(
+            "SELECT decision, reviewer_route_id, ci_evidence_json, created_at FROM reviews"
+            " WHERE job_id=? ORDER BY round DESC LIMIT 1",
+            (job["id"],),
+        ) or {}
+        try:
+            evidence = json.loads(last.get("ci_evidence_json") or "{}")
+        except ValueError:
+            evidence = {}
+        note = evidence.get("note") if isinstance(evidence, dict) else ""
+        return {
+            "state": state,
+            "can_decide": can_decide,
+            "why": why,
+            "question": question,
+            "decision": last.get("decision"),
+            "decided_by": ("AI" if last.get("reviewer_route_id") else "a person") if last else None,
+            "decided_at": last.get("created_at"),
+            "note": str(note or ""),
+        }
+
     @app.get("/api/reviews", dependencies=auth)
     def list_reviews(
         state: str | None = None,
@@ -2700,12 +2738,7 @@ def create_app(
             repo = row.get("repo_id") or ""
             if isinstance(repo, str) and ("/" in repo or "\\" in repo):
                 repo = Path(repo).name
-            if row.get("state") == "needs_human":
-                why = "Job needs a human decision before it can continue."
-                question = "Should this job be approved, sent back for fixes, or disapproved?"
-            else:
-                why = "Job finished and has committed changes waiting for review."
-                question = "Should these changes be approved, sent back for fixes, or disapproved?"
+            why, question = _review_question(row)
             reviews.append({
                 "job_id": job_id,
                 "title": row.get("title") or "",
@@ -2791,7 +2824,16 @@ def create_app(
         total_additions = total_deletions = 0
         for f in diff.files:
             file_additions = file_deletions = 0
+            file_hunks: list[dict[str, Any]] = []
             for h in f.hunks:
+                file_hunks.append({
+                    "header": f"@@ -{h.old_start},{h.old_count} +{h.new_start},{h.new_count} @@",
+                    "old_start": h.old_start,
+                    "old_count": h.old_count,
+                    "new_start": h.new_start,
+                    "new_count": h.new_count,
+                    "lines": h.lines,
+                })
                 for line in h.lines:
                     if line.startswith("+"):
                         file_additions += 1
@@ -2806,6 +2848,7 @@ def create_app(
                 "deletions": file_deletions,
                 "generated": False,
                 "too_large": total_lines > 5000,
+                "hunks": file_hunks,
             })
             total_additions += file_additions
             total_deletions += file_deletions
@@ -2819,6 +2862,7 @@ def create_app(
             "job_id": job_id,
             "title": job.get("title") or "",
             "brief": _job_brief(job),
+            "review": _review_facts(job),
             "base_sha": actual_base,
             "base_kind": base_kind,
             "head_sha": actual_head,
