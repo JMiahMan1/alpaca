@@ -290,9 +290,11 @@ def _project_from_worktree(worktree: str) -> str:
         if result.returncode == 0:
             common_dir = result.stdout.strip()
             if common_dir:
-                # The common dir is typically <repo_root>/.git
-                # Get the repo name from the parent of .git
+                # The common dir is typically <repo_root>/.git; git may print it
+                # relative to the worktree, so resolve it first.
                 common_path = Path(common_dir)
+                if not common_path.is_absolute():
+                    common_path = (Path(worktree) / common_path).resolve()
                 if common_path.name == ".git":
                     project = common_path.parent.name
                 else:
@@ -1261,11 +1263,14 @@ class CuratorAPI:
         for attempt in attempts:
             by_job.setdefault(str(attempt["job_id"]), []).append(attempt)
         pricing_routes = self._route_rows_for_pricing()
+        # One shared cache for the whole batch: resolve_commercial_rates runs
+        # once per canonical model per list, not once per row.
+        pricing_cache: dict[str, dict[str, Any]] = {}
 
         for row in rows:
             job_attempts = by_job.get(row["id"], [])
             # Use the new incremental cost calculation
-            incremental_costs = calculate_incremental_costs(job_attempts, pricing_routes)
+            incremental_costs = calculate_incremental_costs(job_attempts, pricing_routes, pricing_cache)
 
             attempt_costs = []
             total_tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}

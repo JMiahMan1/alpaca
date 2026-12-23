@@ -2067,17 +2067,21 @@ def test_costs_endpoint_group_by_week(client, store, api):
     assert data["rows"][1]["group"] == "2025-01-06"
 
 
-def test_costs_endpoint_filters(client, store, api):
+def test_costs_endpoint_filters(client, store, api, tmp_path):
     """GET /api/costs with model, provider, project, from, to filters."""
     _seed_priced_route(store, "route_f1", "openrouter", "openrouter/model-f1", 20000, 60000)
     _seed_priced_route(store, "route_f2", "nvidia", "nvidia/model-f2", 20000, 60000)
     from curator.store import new_id, epoch_to_iso
+    from tests.curator_fakes import init_worktree
+
+    wt1 = init_worktree(tmp_path / "repo1")
+    wt2 = init_worktree(tmp_path / "repo2")
 
     job1 = "job_f1"
     store.execute(
         """INSERT INTO jobs (id, worktree, kind, state, created_at, updated_at)
            VALUES (?,?,?,?,?,?)""",
-        (job1, "/tmp/repo1", "backend_agentic", "done", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
+        (job1, wt1, "backend_agentic", "done", "2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00")
     )
     store.execute(
         """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
@@ -2091,7 +2095,7 @@ def test_costs_endpoint_filters(client, store, api):
     store.execute(
         """INSERT INTO jobs (id, worktree, kind, state, created_at, updated_at)
            VALUES (?,?,?,?,?,?)""",
-        (job2, "/tmp/repo2", "backend_agentic", "done", "2025-01-02T00:00:00+00:00", "2025-01-02T00:00:00+00:00")
+        (job2, wt2, "backend_agentic", "done", "2025-01-02T00:00:00+00:00", "2025-01-02T00:00:00+00:00")
     )
     store.execute(
         """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,

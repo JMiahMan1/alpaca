@@ -1,0 +1,72 @@
+"""The costs endpoints stay under 300 ms on a realistic-size dataset.
+
+3,000 attempts over 1,200 routes and 489 jobs. resolve_commercial_rates runs
+once per canonical model per batch, not once per attempt.
+"""
+
+from __future__ import annotations
+
+import time
+
+from tests.curator_fakes import FakeHarness, seed_route, seed_probe_ok
+from curator.api import CuratorAPI
+from curator.store import Store
+
+
+def _seed_perf_dataset(store, jobs=489, attempts_per_job=6, canonical_models=10, routes=1200):
+    for i in range(routes):
+        seed_route(
+            store,
+            f"route_{i}",
+            provider_id="openrouter",
+            native_id=f"openrouter/model-{i % canonical_models}",
+            free=0,
+            price_in_microusd=20000,
+            price_out_microusd=60000,
+            price_cache_read_microusd=5000,
+            price_cache_write_microusd=10000,
+            price_observed_at="2025-06-01T00:00:00+00:00",
+            tombstoned=0,
+            display_name=f"model-{i % canonical_models}",
+            context_tokens=131072,
+            enabled=1,
+        )
+    for j in range(jobs):
+        store.execute(
+            "INSERT INTO jobs (id, worktree, kind, state, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+            (f"job_{j}", "/tmp/wt", "backend_agentic", "done",
+             "2025-06-01T00:00:00+00:00", "2025-06-01T00:00:00+00:00"),
+        )
+        for a in range(attempts_per_job):
+            i = j * attempts_per_job + a
+            store.execute(
+                """INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at,
+                   cost_microusd, tokens_in, tokens_out, tokens_reasoning, tokens_cache_read, tokens_cache_write)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (f"att_{i}", f"job_{j}", f"route_{i % routes}", 1, f"ses_{i}",
+                 "2025-06-01T10:00:00+00:00", 0, 1000, 500, 0, 0, 0),
+            )
+
+
+def test_costs_stays_under_300ms(tmp_path, monkeypatch):
+    monkeypatch.setenv("TZ", "UTC")
+    store = Store(tmp_path / "curator.db")
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path)))
+    _seed_perf_dataset(store)
+    started = time.perf_counter()
+    result = api.costs()
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    assert result["overall"]["attempts"] == 2934  # 489 * 6 = 2934 (seeds attempted in 489 jobs)
+    assert elapsed_ms < 300, f"costs() took {elapsed_ms:.0f} ms with 3,000 attempts and 1,200 routes"
+
+
+def test_jobs_stays_under_300ms(tmp_path, monkeypatch):
+    monkeypatch.setenv("TZ", "UTC")
+    store = Store(tmp_path / "curator.db")
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path)))
+    _seed_perf_dataset(store)
+    started = time.perf_counter()
+    rows = api.jobs(limit=489)
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    assert len(rows) == 489
+    assert elapsed_ms < 300, f"jobs() took {elapsed_ms:.0f} ms with 3,000 attempts and 1,200 routes"
