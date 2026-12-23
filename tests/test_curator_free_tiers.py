@@ -61,6 +61,55 @@ class TestFreeTierAccounts:
         assert route2.free_tier is False
 
 
+class TestFreeTierFollowsEnvOnRefresh:
+    """Model list refresh updates free_tier based on current CURATOR_FREE_TIER_ACCOUNTS."""
+
+    def test_free_tier_becomes_false_when_account_removed_from_env(self, tmp_path, monkeypatch):
+        """When an account is removed from CURATOR_FREE_TIER_ACCOUNTS, free_tier becomes False on refresh."""
+        from curator.api import CuratorAPI
+        from curator.catalog import Catalog
+
+        store = Store(tmp_path / "test.db")
+        try:
+            # Start with google in free tier accounts
+            monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "google,groq")
+            catalog = Catalog(store)
+            catalog.reconcile([route_from_native("google/gemini-free")])
+            route = store.fetchone("SELECT id, free_tier FROM routes WHERE native_id=?", ("google/gemini-free",))
+            assert route["free_tier"] == 1  # Initially True
+
+            # Remove google from free tier accounts
+            monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "groq")
+            # Refresh catalog - this simulates a model list refresh
+            catalog.reconcile([route_from_native("google/gemini-free")])
+            route = store.fetchone("SELECT id, free_tier FROM routes WHERE native_id=?", ("google/gemini-free",))
+            assert route["free_tier"] == 0  # Now False
+        finally:
+            store.close()
+
+    def test_free_tier_becomes_true_when_account_added_to_env(self, tmp_path, monkeypatch):
+        """When an account is added to CURATOR_FREE_TIER_ACCOUNTS, free_tier becomes True on refresh."""
+        from curator.api import CuratorAPI
+        from curator.catalog import Catalog
+
+        store = Store(tmp_path / "test.db")
+        try:
+            # Start without google in free tier accounts
+            monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "groq")
+            catalog = Catalog(store)
+            catalog.reconcile([route_from_native("google/gemini-free")])
+            route = store.fetchone("SELECT id, free_tier FROM routes WHERE native_id=?", ("google/gemini-free",))
+            assert route["free_tier"] == 0  # Initially False
+
+            # Add google to free tier accounts
+            monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "google,groq")
+            catalog.reconcile([route_from_native("google/gemini-free")])
+            route = store.fetchone("SELECT id, free_tier FROM routes WHERE native_id=?", ("google/gemini-free",))
+            assert route["free_tier"] == 1  # Now True
+        finally:
+            store.close()
+
+
 class TestMaxRequestTokens:
     """Tests for max_request_tokens field."""
 

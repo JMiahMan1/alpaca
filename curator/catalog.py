@@ -925,8 +925,9 @@ class Catalog:
         if incoming_has_price or incoming.free != existing.free:
             # Prefer incoming's free determination when it carries fresh info.
             free = incoming.free
-        # free_tier: if incoming has explicit free_tier=True, prefer it; otherwise keep existing
-        free_tier = existing.free_tier or incoming.free_tier
+        # free_tier: recompute from current CURATOR_FREE_TIER_ACCOUNTS, not merged.
+        # If the provider is no longer in the free tier accounts list, free_tier becomes False.
+        free_tier = incoming.provider.lower() in _free_tier_accounts()
         # max_request_tokens: prefer non-None value
         max_request_tokens = pick(existing.max_request_tokens, incoming.max_request_tokens)
         return replace(
