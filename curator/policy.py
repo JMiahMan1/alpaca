@@ -234,6 +234,8 @@ PAID_DISPOSITIONS = (
 #: none gets no more substantive work until those tries have aged out.
 HOPELESS_MIN_JOBS = 4
 HOPELESS_WINDOW_DAYS = 7
+#: The same rest for a model whose work was reviewed this often and never passed once.
+HOPELESS_MIN_REVIEWS = 8
 
 APPROVAL_KINDS = ("paid_dispatch", "push", "merge", "deploy")
 
@@ -736,13 +738,17 @@ def select(
         # model was started on dozens of jobs and never finished a single one).
         recent = job_track_record(store, now_epoch=now_epoch, window_days=HOPELESS_WINDOW_DAYS)
 
-        def hopeless(route: dict[str, Any]) -> bool:
+        def hopeless(route: dict[str, Any]) -> str:
+            """Why this model gets no more substantive work for now; empty when it does."""
             native = str(route.get("native_id") or "")
             record = recent.get(track_key(native))
-            return (
-                native != requested and record is not None
-                and record.jobs >= HOPELESS_MIN_JOBS and record.finished == 0
-            )
+            if native == requested or record is None:
+                return ""
+            if record.jobs >= HOPELESS_MIN_JOBS and record.finished == 0:
+                return f"finished none of its jobs in the last {HOPELESS_WINDOW_DAYS} days"
+            if record.judged >= HOPELESS_MIN_REVIEWS and record.passed == 0:
+                return f"none of its {record.judged} reviewed results passed in the last {HOPELESS_WINDOW_DAYS} days"
+            return ""
 
         if any(not hopeless(route) and not is_local_route(route) for route in floor_eligible):
             for route in [route for route in floor_eligible if hopeless(route)]:
@@ -752,7 +758,7 @@ def select(
                     str(route.get("native_id") or ""),
                     str(route.get("provider_id") or route.get("provider") or ""),
                     "below_capability_floor",
-                    f"finished none of its jobs in the last {HOPELESS_WINDOW_DAYS} days",
+                    hopeless(route),
                 ))
         eligible = floor_eligible
 
