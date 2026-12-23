@@ -2250,7 +2250,7 @@ def create_app(
 
     def _resolve_diff_range(
         job: dict[str, Any], base: str | None, head: str | None
-    ) -> tuple[str, str | None, str, str, str]:
+    ) -> tuple[str, str | None, str, str, str, str]:
         if base and not cr.HEX_SHA_RE.match(base):
             raise HTTPException(status_code=422, detail="base must be a 40-character hex SHA")
         if head and not cr.HEX_SHA_RE.match(head):
@@ -2267,43 +2267,18 @@ def create_app(
         if not cr.is_ancestor(worktree or (repo_dir or ""), actual_head, branch_head, repo_dir=repo_dir):
             raise HTTPException(status_code=422, detail="head must be a commit of this job branch")
         actual_base = base
+        base_kind = "explicit" if base else "job_start"
         if not actual_base:
+            # One function decides the base for every review read: the merge-base
+            # with the job's upstream branch, else the commit the job started from.
             job_base_sha = job.get("base_sha")
-            # Use the new integration branch finder
-            integration_ref = cr._get_integration_branch(
+            resolved, base_kind = cr.review_base(
                 worktree or (repo_dir or ""),
-                job_base_sha if job_base_sha else None,
+                actual_head,
+                str(job_base_sha) if job_base_sha else None,
                 repo_dir=repo_dir,
             )
-            if integration_ref:
-                actual_base = cr.get_merge_base(
-                    worktree or (repo_dir or ""), actual_head, integration_ref, repo_dir=repo_dir
-                )
-            # Rule 4: If base_sha is an ancestor of HEAD and nothing was merged in since,
-            # keep base_sha. Check if base_sha is an ancestor of actual_head and the
-            # merge-base of actual_head with integration_ref equals base_sha.
-            if not actual_base and job_base_sha:
-                job_base = str(job_base_sha)
-                if cr.HEX_SHA_RE.match(job_base) and cr.get_commit_sha(
-                    worktree or (repo_dir or ""), job_base, repo_dir=repo_dir
-                ) and cr.is_ancestor(worktree or (repo_dir or ""), job_base, actual_head, repo_dir=repo_dir):
-                    # Check if nothing was merged in since base_sha
-                    if integration_ref:
-                        merge_base = cr.get_merge_base(
-                            worktree or (repo_dir or ""), actual_head, integration_ref, repo_dir=repo_dir
-                        )
-                        if merge_base == job_base:
-                            actual_base = job_base
-                    else:
-                        actual_base = job_base
-            if not actual_base and job_base_sha:
-                job_base = str(job_base_sha)
-                if cr.HEX_SHA_RE.match(job_base) and cr.get_commit_sha(
-                    worktree or (repo_dir or ""), job_base, repo_dir=repo_dir
-                ):
-                    actual_base = cr.get_merge_base(
-                        worktree or (repo_dir or ""), actual_head, job_base, repo_dir=repo_dir
-                    ) or job_base
+            actual_base = resolved
             if not actual_base:
                 raise HTTPException(status_code=400, detail="cannot resolve a base commit for this job")
         if not cr.HEX_SHA_RE.match(actual_base):
@@ -2314,7 +2289,7 @@ def create_app(
             raise HTTPException(status_code=422, detail="base must be a commit of this job branch")
         if not cr.is_ancestor(worktree or (repo_dir or ""), actual_base, actual_head, repo_dir=repo_dir):
             raise HTTPException(status_code=422, detail="base must be an ancestor of head")
-        return worktree, repo_dir, actual_base, actual_head, branch_head
+        return worktree, repo_dir, actual_base, actual_head, branch_head, base_kind
 
     def _git_cwd(worktree: str, repo_dir: str | None) -> str:
         if worktree and Path(worktree).is_dir() and (Path(worktree) / ".git").exists():
@@ -2364,46 +2339,27 @@ def create_app(
             binary_files = 0
             actual_base = ""
             actual_head = head_sha or ""
+            base_kind = "job_start"
 
             if head_sha:
-                # Use _resolve_diff_range to get the correct base (handles rebased branches)
+                # One function decides the base for every review read.
                 try:
-                    worktree, repo_dir, actual_base, actual_head, _branch_head = _resolve_diff_range(row, None, None)
-                    # Use git diff --numstat for fast counts, including binary files
-                    cwd = _git_cwd(worktree, repo_dir)
-                    if cwd:
-                        rc, out, _err = cr.run_git_status(
-                            cwd, "diff", "--numstat", "-z", f"{actual_base}..{actual_head}"
-                        )
-                        if rc == 0:
-                            # Parse null-separated output to handle paths with spaces and binary files
-                            tokens = out.split("\0")
-                            idx = 0
-                            while idx < len(tokens):
-                                token = tokens[idx]
-                                idx += 1
-                                if not token:
-                                    continue
-                                parts = token.split("\t", 2)
-                                if len(parts) < 3:
-                                    continue
-                                add_str, del_str, _path_raw = parts[0], parts[1], parts[2]
-                                if add_str == "-" and del_str == "-":
-                                    # Binary file
-                                    binary_files += 1
-                                    files_changed += 1
-                                else:
-                                    try:
-                                        additions += int(add_str)
-                                        deletions += int(del_str)
-                                        files_changed += 1
-                                    except ValueError:
-                                        pass
+                    worktree, repo_dir, actual_base, actual_head, _branch_head, base_kind = _resolve_diff_range(
+                        row, None, None
+                    )
+                    counts = cr.diff_counts(
+                        worktree, actual_base, actual_head, repo_dir=repo_dir
+                    )
+                    additions = counts["additions"]
+                    deletions = counts["deletions"]
+                    files_changed = counts["files_changed"]
+                    binary_files = counts["binary_files"]
                 except HTTPException:
                     # If we can't resolve the diff range, fall back to zero counts
                     additions = deletions = files_changed = 0
                     binary_files = 0
                     actual_base = ""
+                    base_kind = "job_start"
 
             rounds_row = curator.store.fetchone(
                 "SELECT COUNT(*) AS n FROM reviews WHERE job_id=?", (job_id,)
@@ -2435,6 +2391,7 @@ def create_app(
                 "binary_files": binary_files,
                 "head_sha": head_sha or "",
                 "base_sha": actual_base or "",
+                "base_kind": base_kind,
                 "updated_at": row.get("updated_at"),
                 "rounds": int(rounds_row["n"]) if rounds_row else 0,
                 "ai_verdict": verdict_row["decision"] if verdict_row else None,
@@ -2458,7 +2415,9 @@ def create_app(
             raise HTTPException(status_code=404, detail="no such job")
         if context < 0:
             raise HTTPException(status_code=422, detail="context must be >= 0")
-        worktree, repo_dir, actual_base, actual_head, _branch_head = _resolve_diff_range(job, base, head)
+        worktree, repo_dir, actual_base, actual_head, _branch_head, base_kind = _resolve_diff_range(
+            job, base, head
+        )
         diff = cr.get_diff(
             worktree, actual_base, actual_head, repo_dir=repo_dir, context_lines=context
         )
@@ -2524,6 +2483,7 @@ def create_app(
             "title": job.get("title") or "",
             "brief": _job_brief(job),
             "base_sha": actual_base,
+            "base_kind": base_kind,
             "head_sha": actual_head,
             "commits": commits,
             "files": files,
@@ -2595,7 +2555,9 @@ def create_app(
             raise HTTPException(status_code=422, detail="context must be >= 0")
         if from_hunk < 0:
             raise HTTPException(status_code=422, detail="from_hunk must be >= 0")
-        worktree, repo_dir, actual_base, actual_head, _branch_head = _resolve_diff_range(job, base, head)
+        worktree, repo_dir, actual_base, actual_head, _branch_head, base_kind = _resolve_diff_range(
+            job, base, head
+        )
         changed_files = cr.list_changed_files(worktree, actual_base, actual_head, repo_dir=repo_dir)
         if path not in changed_files:
             raise HTTPException(status_code=404, detail="path not found in diff")
@@ -2615,6 +2577,9 @@ def create_app(
                 "too_large": False,
                 "binary": True,
                 "next_hunk": None,
+                "base_sha": actual_base,
+                "base_kind": base_kind,
+                "head_sha": actual_head,
             }
 
         chunks = _chunk_hunks(file_diff.hunks)
@@ -2674,6 +2639,9 @@ def create_app(
             "too_large": too_large,
             "binary": False,
             "next_hunk": next_hunk,
+            "base_sha": actual_base,
+            "base_kind": base_kind,
+            "head_sha": actual_head,
         }
 
     @app.get("/api/jobs/{job_id}/diff/lines", dependencies=auth)
@@ -2694,7 +2662,9 @@ def create_app(
             raise HTTPException(status_code=422, detail="invalid line range")
         if end - start + 1 > 200:
             raise HTTPException(status_code=422, detail="range exceeds 200 lines")
-        worktree, repo_dir, actual_base, actual_head, _branch_head = _resolve_diff_range(job, None, None)
+        worktree, repo_dir, actual_base, actual_head, _branch_head, base_kind = _resolve_diff_range(
+            job, None, None
+        )
         changed_files = cr.list_changed_files(worktree, actual_base, actual_head, repo_dir=repo_dir)
         if path not in changed_files:
             raise HTTPException(status_code=404, detail="path not found in diff")
@@ -2713,7 +2683,12 @@ def create_app(
         result_lines = []
         for i in range(start - 1, min(end, len(lines))):
             result_lines.append({"n": i + 1, "text": lines[i]})
-        return {"lines": result_lines}
+        return {
+            "lines": result_lines,
+            "base_sha": actual_base,
+            "base_kind": base_kind,
+            "head_sha": actual_head,
+        }
 
     @app.get("/api/jobs/{job_id}/comments", dependencies=auth)
     def job_comments(
@@ -2743,7 +2718,9 @@ def create_app(
         if path:
             _validate_relative_path(path)
             # Resolve the diff range first; if it fails, the HTTPException propagates.
-            worktree, repo_dir, actual_base, actual_head, _branch_head = _resolve_diff_range(job, None, None)
+            worktree, repo_dir, actual_base, actual_head, _branch_head, _base_kind = _resolve_diff_range(
+                job, None, None
+            )
             changed = cr.list_changed_files(worktree, actual_base, actual_head, repo_dir=repo_dir)
             if path not in changed:
                 raise HTTPException(status_code=404, detail="path not found in diff")
@@ -2962,7 +2939,9 @@ def create_app(
             original_brief = _job_brief(job)
             # Use _resolve_diff_range to get the correct base (handles rebased branches)
             try:
-                _worktree, _repo_dir, base_sha, actual_head, _branch_head = _resolve_diff_range(job, None, None)
+                _worktree, _repo_dir, base_sha, actual_head, _branch_head, _base_kind = _resolve_diff_range(
+                    job, None, None
+                )
             except HTTPException:
                 base_sha = str(job.get("base_sha") or "")
                 actual_head = current_head

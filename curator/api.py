@@ -2159,7 +2159,28 @@ class CuratorAPI:
         self.store.append_event(
             job_id, "REVIEWED", {"decision": decision, "note": note, "round": round_number}
         )
+        if decision == "rejected":
+            # Settled now, not at the next reconcile: until then an AI review
+            # that was still running could queue the refused work again.
+            self.store.execute(
+                "UPDATE jobs SET state='rejected', updated_at=?"
+                " WHERE id=? AND state IN ('awaiting_review', 'needs_human', 'failed')",
+                (utc_now_iso(), job_id),
+            )
         return {"job_id": job_id, "round": round_number, "decision": decision}
+
+    def person_decided(self, job_id: str) -> bool:
+        """Whether a person's verdict is newer than the job's last attempt.
+
+        A job that was sent back and ran again is open for an AI review.
+        """
+        row = self.store.fetchone(
+            "SELECT COALESCE(MAX(CASE WHEN type='REVIEWED' THEN sequence END), 0) AS person,"
+            " COALESCE(MAX(CASE WHEN type='ATTEMPT_STARTED' THEN sequence END), 0) AS attempt"
+            " FROM job_events WHERE job_id=? AND type IN ('REVIEWED', 'ATTEMPT_STARTED')",
+            (job_id,),
+        )
+        return bool(row and int(row["person"]) > int(row["attempt"]))
 
     # ---------------------------------------------------------- pushed jobs
 
@@ -2673,6 +2694,11 @@ class CuratorAPI:
         """Handle a valid (parseable) reviewer verdict. Returns a result dict, or None to keep trying."""
         reviewer_route_id = str((reviewer_route or {}).get("id") or "")
 
+        if self.person_decided(job_id):
+            # Somebody decided while this review was running: that stands.
+            self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "already_reviewed_by_person"})
+            return {"status": "skipped_already_reviewed", "reviewer_model": None}
+
         if verdict["verdict"] == "approved" and not approval_counts(self, job, reviewer_route or {}):
             self.store.append_event(
                 job_id, "AI_REVIEW_WEAK",
@@ -2801,10 +2827,9 @@ class CuratorAPI:
             return {"status": "skipped_newer_job", "reviewer_model": None}
 
         # Skip if already reviewed by a person (REVIEWED event or human review decision).
-        for event in self.store.events(job_id):
-            if event["type"] == "REVIEWED":
-                self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "already_reviewed_by_person"})
-                return {"status": "skipped_already_reviewed", "reviewer_model": None}
+        if self.person_decided(job_id):
+            self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "already_reviewed_by_person"})
+            return {"status": "skipped_already_reviewed", "reviewer_model": None}
         existing_review = self.store.fetchone(
             "SELECT decision FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1", (job_id,)
         )

@@ -1163,3 +1163,26 @@ def test_no_model_that_worked_on_the_job_reviews_it(tmp_path, monkeypatch):
     assert reviewer.author_models(curator, job) == {routes[0].native_id, routes[1].native_id}
     ranked = reviewer.rank_reviewer_routes(curator, job)
     assert [route.native_id for route in ranked] == [routes[2].native_id]
+
+
+def test_a_persons_verdict_beats_an_ai_review_that_is_still_running(tmp_path):
+    store = make_store(tmp_path)
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path / "wt")))
+    job_id = add_job(store, privacy="dev", worktree=str(tmp_path / "wt"))
+    store.append_event(job_id, "ATTEMPT_STARTED", {"native_id": "lab/m"})
+    assert api.person_decided(job_id) is False
+    api.record_review(job_id, "rejected", "shows no code")
+    queued = []
+    for verdict in (
+        {"verdict": "needs_fixes", "summary": "x", "issues": [{"severity": "high", "file": "a", "detail": "b"}]},
+        {"verdict": "approved", "summary": "fine", "issues": []},
+    ):
+        result = api._handle_reviewer_verdict(
+            api.job(job_id), job_id, "lab/r", {"id": "r"}, verdict, "abc", True, 2,
+            lambda *args: queued.append(args), str(tmp_path / "wt"),
+        )
+        assert result == {"status": "skipped_already_reviewed", "reviewer_model": None}
+    assert queued == [] and api.job(job_id)["state"] == "rejected"
+    # Sent back and worked on again: open for the next review.
+    store.append_event(job_id, "ATTEMPT_STARTED", {"native_id": "lab/m"})
+    assert api.person_decided(job_id) is False

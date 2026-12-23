@@ -104,6 +104,8 @@ curl -s -X POST http://127.0.0.1:11436/api/jobs \
 curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/events?after=0" -H "Authorization: Bearer $CURATOR_TOKEN"
 ```
 
+Review diffs compare a job head with `git merge-base <head> <upstream>` when the worktree's upstream branch is known, and fall back to the recorded job start commit when it is not. The same resolved base is used by the review list, diff, file diff, line reads, comment anchoring, and edit checks, and each response reports it as `base_kind` (`upstream` or `job_start`).
+
 Code review API examples:
 
 ```bash
