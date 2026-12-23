@@ -1195,7 +1195,10 @@ def create_app(
 
     def _pick_committed_and_pushed_job() -> str | None:
         """Pick at most one done job whose latest review is committed_and_pushed
-        and which has not yet been AI reviewed (ai_reviewed_committed / ai_issues_found)."""
+        and which has not yet been AI reviewed after the latest sent_back.
+
+        An AI review older than the newest sent_back must not count.
+        """
         rows = curator.store.fetchall(
             "SELECT id FROM jobs WHERE state='done' ORDER BY updated_at DESC LIMIT 25"
         )
@@ -1206,10 +1209,16 @@ def create_app(
             )
             if not latest or str(latest["decision"]) != "committed_and_pushed":
                 continue
+            # Find the round of the latest sent_back (if any)
+            sent_back_round = curator.store.fetchone(
+                "SELECT MAX(round) AS r FROM reviews WHERE job_id=? AND decision='sent_back'", (job_id,)
+            )
+            sent_back_round_val = int(sent_back_round["r"]) if sent_back_round and sent_back_round["r"] is not None else -1
+            # Check for AI review that is newer than the latest sent_back
             ai_reviewed = curator.store.fetchone(
                 "SELECT 1 FROM reviews WHERE job_id=? AND decision IN ('ai_reviewed_committed','ai_issues_found')"
-                " ORDER BY round DESC LIMIT 1",
-                (job_id,),
+                " AND round > ? ORDER BY round DESC LIMIT 1",
+                (job_id, sent_back_round_val),
             )
             if ai_reviewed:
                 continue
@@ -2028,13 +2037,36 @@ def create_app(
             raise HTTPException(status_code=422, detail="head must be a commit of this job branch")
         actual_base = base
         if not actual_base:
-            default_branch = cr.get_default_branch(worktree or (repo_dir or ""), repo_dir=repo_dir)
-            if default_branch:
+            job_base_sha = job.get("base_sha")
+            # Use the new integration branch finder
+            integration_ref = cr._get_integration_branch(
+                worktree or (repo_dir or ""),
+                job_base_sha if job_base_sha else None,
+                repo_dir=repo_dir,
+            )
+            if integration_ref:
                 actual_base = cr.get_merge_base(
-                    worktree or (repo_dir or ""), actual_head, default_branch, repo_dir=repo_dir
+                    worktree or (repo_dir or ""), actual_head, integration_ref, repo_dir=repo_dir
                 )
-            if not actual_base and job.get("base_sha"):
-                job_base = str(job["base_sha"])
+            # Rule 4: If base_sha is an ancestor of HEAD and nothing was merged in since,
+            # keep base_sha. Check if base_sha is an ancestor of actual_head and the
+            # merge-base of actual_head with integration_ref equals base_sha.
+            if not actual_base and job_base_sha:
+                job_base = str(job_base_sha)
+                if cr.HEX_SHA_RE.match(job_base) and cr.get_commit_sha(
+                    worktree or (repo_dir or ""), job_base, repo_dir=repo_dir
+                ) and cr.is_ancestor(worktree or (repo_dir or ""), job_base, actual_head, repo_dir=repo_dir):
+                    # Check if nothing was merged in since base_sha
+                    if integration_ref:
+                        merge_base = cr.get_merge_base(
+                            worktree or (repo_dir or ""), actual_head, integration_ref, repo_dir=repo_dir
+                        )
+                        if merge_base == job_base:
+                            actual_base = job_base
+                    else:
+                        actual_base = job_base
+            if not actual_base and job_base_sha:
+                job_base = str(job_base_sha)
                 if cr.HEX_SHA_RE.match(job_base) and cr.get_commit_sha(
                     worktree or (repo_dir or ""), job_base, repo_dir=repo_dir
                 ):
@@ -2068,7 +2100,8 @@ def create_app(
         """List reviews needing human attention.
 
         waiting = needs_human jobs, plus awaiting_review jobs that actually have
-        commits between their base and current HEAD.
+        commits between their base and current HEAD. Awaiting_review jobs with
+        no commits are excluded. needs_human jobs always stay listed.
         """
         clamped = max(1, min(200, limit))
         if state not in (None, "waiting", "all"):
@@ -2082,44 +2115,60 @@ def create_app(
                 "SELECT * FROM jobs WHERE state IN ('needs_human', 'awaiting_review') ORDER BY updated_at DESC"
             )
 
-        total = len(rows)
-        # For state='all', only compute diffs for the first 'clamped' rows
-        # to avoid running git diff for hundreds of jobs.
-        rows_to_process = rows[:clamped] if state == "all" else rows
-
+        # For state='waiting', filter out awaiting_review jobs with no commits
+        # and compute diffs for all to get accurate counts, then apply limit.
         reviews: list[dict[str, Any]] = []
-        for row in rows_to_process:
+        for row in rows:
             job_id = row["id"]
             head_sha, repo_dir = _job_head(row)
-            if not head_sha:
-                # No commits yet
-                additions = deletions = files_changed = 0
-                actual_base = ""
-            else:
+
+            # For awaiting_review jobs with no commits, skip them in 'waiting' state
+            if state == "waiting" and row.get("state") == "awaiting_review" and not head_sha:
+                continue
+
+            additions = deletions = files_changed = 0
+            binary_files = 0
+            actual_base = ""
+            actual_head = head_sha or ""
+
+            if head_sha:
                 # Use _resolve_diff_range to get the correct base (handles rebased branches)
                 try:
                     worktree, repo_dir, actual_base, actual_head, _branch_head = _resolve_diff_range(row, None, None)
-                    # Use git diff --numstat for fast counts
+                    # Use git diff --numstat for fast counts, including binary files
                     cwd = _git_cwd(worktree, repo_dir)
                     if cwd:
                         rc, out, _err = cr.run_git_status(
-                            cwd, "diff", "--numstat", f"{actual_base}..{actual_head}"
+                            cwd, "diff", "--numstat", "-z", f"{actual_base}..{actual_head}"
                         )
                         if rc == 0:
-                            for line in out.splitlines():
-                                parts = line.split("\t")
-                                if len(parts) >= 3:
-                                    add_str, del_str, _path = parts[0], parts[1], parts[2]
-                                    if add_str != "-" and del_str != "-":
-                                        try:
-                                            additions += int(add_str)
-                                            deletions += int(del_str)
-                                            files_changed += 1
-                                        except ValueError:
-                                            pass
+                            # Parse null-separated output to handle paths with spaces and binary files
+                            tokens = out.split("\0")
+                            idx = 0
+                            while idx < len(tokens):
+                                token = tokens[idx]
+                                idx += 1
+                                if not token:
+                                    continue
+                                parts = token.split("\t", 2)
+                                if len(parts) < 3:
+                                    continue
+                                add_str, del_str, _path_raw = parts[0], parts[1], parts[2]
+                                if add_str == "-" and del_str == "-":
+                                    # Binary file
+                                    binary_files += 1
+                                    files_changed += 1
+                                else:
+                                    try:
+                                        additions += int(add_str)
+                                        deletions += int(del_str)
+                                        files_changed += 1
+                                    except ValueError:
+                                        pass
                 except HTTPException:
                     # If we can't resolve the diff range, fall back to zero counts
                     additions = deletions = files_changed = 0
+                    binary_files = 0
                     actual_base = ""
 
             rounds_row = curator.store.fetchone(
@@ -2149,6 +2198,7 @@ def create_app(
                 "files_changed": files_changed,
                 "additions": additions,
                 "deletions": deletions,
+                "binary_files": binary_files,
                 "head_sha": head_sha or "",
                 "base_sha": actual_base or "",
                 "updated_at": row.get("updated_at"),
@@ -2156,6 +2206,9 @@ def create_app(
                 "ai_verdict": verdict_row["decision"] if verdict_row else None,
             })
 
+        # Apply limit after filtering
+        total = len(reviews)
+        reviews = reviews[:clamped]
         return {"reviews": reviews, "total": total}
 
     @app.get("/api/jobs/{job_id}/diff", dependencies=auth)
@@ -2455,22 +2508,13 @@ def create_app(
         head_sha = body.head_sha
         if path:
             _validate_relative_path(path)
-            # Use _resolve_diff_range to get the correct base (handles rebased branches)
-            try:
-                worktree, repo_dir, actual_base, actual_head, _branch_head = _resolve_diff_range(job, None, None)
-                changed = cr.list_changed_files(worktree, actual_base, actual_head, repo_dir=repo_dir)
-                if path not in changed:
-                    raise HTTPException(status_code=404, detail="path not found in diff")
-            except HTTPException:
-                # If we can't resolve the diff range, fall back to branch head
-                worktree = job.get("worktree") or ""
-                branch_head, repo_dir = _job_head(job)
-                if branch_head:
-                    changed = cr.list_changed_files(worktree, job.get("base_sha") or "", branch_head, repo_dir=repo_dir)
-                    if path not in changed:
-                        raise HTTPException(status_code=404, detail="path not found in diff")
+            # Resolve the diff range first; if it fails, the HTTPException propagates.
+            worktree, repo_dir, actual_base, actual_head, _branch_head = _resolve_diff_range(job, None, None)
+            changed = cr.list_changed_files(worktree, actual_base, actual_head, repo_dir=repo_dir)
+            if path not in changed:
+                raise HTTPException(status_code=404, detail="path not found in diff")
             if not head_sha:
-                head_sha = actual_head if 'actual_head' in locals() else (branch_head or "")
+                head_sha = actual_head
         elif not head_sha:
             head_sha, _repo_dir = _job_head(job)
             head_sha = head_sha or ""
