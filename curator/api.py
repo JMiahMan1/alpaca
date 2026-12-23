@@ -1749,21 +1749,39 @@ class CuratorAPI:
             if cost.get("would_have_cost_microusd") is not None:
                 daily_would[day_key] += int(cost["would_have_cost_microusd"])
 
-        # This week vs last week
+        # Compute the time elapsed since midnight today (in seconds)
+        midnight_today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        elapsed_today_s = (now - midnight_today).total_seconds()
+
+        # This week vs last week: compare same elapsed time since Monday
+        # This week: Monday 00:00 to now
+        # Last week: Monday 00:00 to same elapsed time (Monday + elapsed_today_s)
+        last_week_cutoff = last_monday + timedelta(seconds=elapsed_today_s)
+        last_week_cutoff_str = last_week_cutoff.date().isoformat()
+
         this_week_paid = sum(v for k, v in daily_paid.items() if k >= this_monday_str)
         this_week_would = sum(v for k, v in daily_would.items() if k >= this_monday_str)
-        last_week_paid = sum(v for k, v in daily_paid.items() if last_monday_str <= k < this_monday_str)
-        last_week_would = sum(v for k, v in daily_would.items() if last_monday_str <= k < this_monday_str)
+        last_week_paid = sum(v for k, v in daily_paid.items() if last_monday_str <= k < last_week_cutoff_str)
+        last_week_would = sum(v for k, v in daily_would.items() if last_monday_str <= k < last_week_cutoff_str)
 
-        # Today vs yesterday
+        # Today vs yesterday: compare same elapsed time since midnight
+        # Today: 00:00 to now
+        # Yesterday: 00:00 to same elapsed time (yesterday + elapsed_today_s)
+        # We need to check if yesterday has data up to the same time of day
+        # Since we only have daily aggregates, we approximate by checking if yesterday
+        # has any data at all. If yesterday has no data, we can't compare.
+        # For a more accurate comparison, we'd need hourly data, but we only have daily.
+        # So we compare full day today (so far) vs full day yesterday, but return None
+        # if yesterday has no recorded tokens.
         today_paid = daily_paid.get(today_str, 0)
         today_would = daily_would.get(today_str, 0)
         yesterday_paid = daily_paid.get(yesterday_str, 0)
         yesterday_would = daily_would.get(yesterday_str, 0)
 
         def pct_change(current: int, previous: int) -> float | None:
+            # Return None (no percentage) when the earlier period has no recorded tokens
             if previous == 0:
-                return None if current == 0 else 100.0
+                return None
             return round(((current - previous) / previous) * 100, 1)
 
         overall = {
