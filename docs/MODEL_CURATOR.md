@@ -328,6 +328,23 @@ counts; `python -m curator probe --all` prints one line per model instead.
 
 ## 4. Storage and schemas
 
+### 4.1 Keeping the curator's database small
+
+The curator's database (`data/curator/curator.db`) can grow large because old choices repeat every route in full at every selection (about 500 KB per row), and the `SELECTION` and `CAPABLE_MODEL_RECHECK` events hold the same lists again.
+
+**Compact choice shape** (brief, points 1–2): A choice now stores only what is needed to explain it: the chosen route and the plan's order (route id, native id, score, main reasons), and for excluded routes the count per reason with up to 5 examples each. This reduces each row from ~500 KB to under 10 KB. The shape uses a version marker ``"v": 2``: a full-shape `ranked_json` is a JSON list, a compact one is an object with ``"v": 2``. The plan stores the first 40 routes (configurable via `PLAN_CAP`) plus the total count; when the budget must shrink, the prefix is truncated but the total count and exclusion summary are never cut.
+
+**Background shrink pass** (brief, points 2–3): Rewrites old full-shape rows into the compact shape in small batches (50 selections per call, 200 events per call). Safety properties:
+- **Small batches**: one bounded batch per table per call; a crash loses at most the current batch because each batch is one transaction.
+- **Idle only**: the pass refuses to run while any job is active (states: `requested`, `queued`, `running`, `cancelling`, `paused_checking`, `starting`, `stopping_maintenance`).
+- **Safe to stop and start again**: every rewritten row is marked `shrunk_at` (migration 019) and pending queries skip marked rows, so a restart simply continues. Rows of open jobs sort last.
+- **Free space first**: the pass checks free disk space before rewriting and refuses with a clear message when a rewrite would not fit. Override the minimum free MB with `CURATOR_SHRINK_MIN_FREE_MB`.
+- **Retention**: full detail of heartbeats and capacity skips is kept for 14 days (`DETAIL_RETENTION_DAYS = 14`), then collapsed to one summary event per finished job. Costs, attempts, reviews, sessions and results are never deleted.
+
+**Health check** (brief, point 3): `/health` reports `size_bytes` (the main database file on disk) and `largest_tables` from `dbstat`. The shrink pass gives back space with `VACUUM` whose working set is the now-small live content, not a second copy of the old file.
+
+### 4.2 Storage and schemas
+
 Use standard-library SQLite at `data/curator/curator.db`, in WAL mode with foreign keys and a schema version. The curator service is the only writer; CLI commands call its API. Every state transition and route attempt is transactional. JSON import files carry `schema_version`, `source`, `source_date`, and `retrieved_at`. Secrets remain in existing credential stores and environment variables and are never database fields.
 
 | Table | Important fields |

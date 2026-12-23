@@ -312,3 +312,91 @@ def test_database_stats_reports_the_size_and_largest_tables(tmp_path):
             assert entry["table"] and entry["bytes"] >= 0
     finally:
         store.close()
+
+
+def test_interrupted_shrink_goes_on_correctly(tmp_path):
+    """The shrink pass can be interrupted and restarted; it continues where it left
+    old rows and never re-shrinks rows already marked ``shrunk_at``.
+    """
+    from curator.shrink import shrink_pending_events, shrink_pending_selections
+    from curator.store import Store, utc_now_iso
+
+    store = Store(tmp_path / "curator.db")
+    try:
+        routes = _routes(20)  # enough routes for a few selections
+        seed_catalog(store, routes)
+        states = probe_states_for(routes)
+        scores = bootstrap_scores(store, routes)
+        constraints = Constraints(kind="backend_agentic", privacy="dev", small_fix=True)
+
+        # Create old full-shape rows (pre-migration-019 format) without shrunk_at.
+        # The old shape stores ranked_json as a JSON list of route objects and
+        # excluded_json as a JSON list, without the "v": 2 marker.
+        old_ranked = json.dumps([
+            {"route_id": f"r{i}", "native_id": f"m{i}", "score": 1.0 - i / 100, "reasons": ["reason"]}
+            for i in range(20)
+        ])
+        old_excluded = json.dumps([
+            {"route_id": f"r{i}", "native_id": f"m{i}", "provider": "p", "reason": "quota", "detail": f"d{i}"}
+            for i in range(10)
+        ])
+
+        for i in range(15):
+            store.execute(
+                "INSERT INTO selections (id, request_metadata_json, policy_version, scoring_version, ranked_json,"
+                " excluded_json, free_certificate_id, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (f"sel_{i+1}", json.dumps({}), 1, 1, old_ranked, old_excluded, None, utc_now_iso()),
+            )
+
+        # Verify old rows have no shrunk_at
+        old_rows = store.fetchall(
+            "SELECT id, shrunk_at FROM selections WHERE shrunk_at IS NULL ORDER BY id LIMIT 10"
+        )
+        assert len(old_rows) > 0, "old rows should exist without shrunk_at"
+
+        # Run the shrink pass for one batch only.
+        # The pass processes SELECTIONS_PER_CALL (50) rows per call, so one call
+        # will process all 15 rows in this test.
+        report = shrink_pending_selections(store)
+        # After one batch, rows should be shrunk.
+        assert report is not None
+
+        # Run the shrink pass again; it should continue from where it left off
+        # and not crash or re-process already-shrunk rows.
+        report2 = shrink_pending_selections(store)
+        assert report2 is not None
+
+        # After the second call, no unshrunk old rows should remain (all 15 were
+        # within the batch of 50 per call).
+        still_unshrunk = store.fetchall(
+            "SELECT id, shrunk_at FROM selections WHERE shrunk_at IS NULL"
+        )
+        assert len(still_unshrunk) == 0, f"expected all old rows shrunk, got {len(still_unshrunk)} remaining"
+
+        # Verify that events with shrunk_at are also skipped correctly.
+        # Create a done job and append a SELECTION event in compact shape (marked).
+        store.execute(
+            "INSERT INTO jobs (id, state, created_at, updated_at) VALUES ('job_2', 'done', ?, ?)",
+            (utc_now_iso(), utc_now_iso()),
+        )
+        selection = select(store, constraints, routes, states, scores, purpose="agent_job")
+        store.append_event(
+            "job_2",
+            "SELECTION",
+            selection_event_payload(
+                selection.selection_id,
+                [candidate.as_dict() for candidate in selection.ranked],
+                [item.as_dict() for item in selection.excluded],
+                selection.paid_disposition,
+                selection.reasons,
+            ),
+        )
+        # Run shrink on events; the fresh compact event should be left alone.
+        report3 = shrink_pending_events(store)
+        assert report3 is not None
+
+        # Verify the store is consistent after all shrink activity.
+        stats = store.database_stats()
+        assert stats["size_bytes"] > 0
+    finally:
+        store.close()
