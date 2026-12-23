@@ -1409,19 +1409,28 @@ def create_app(
                     outcome = curator.probes.probe_direct_text(route_row)
                     state = outcome.state
 
-                    # If closed model just opened, wake up waiting jobs on this route
+                    # If closed model just opened, wake up waiting jobs that may use this route
                     if state == "ok":
-                        # Find jobs waiting on this model
-                        jobs = curator.store.fetchall(
-                            "SELECT id FROM jobs WHERE state='queued' AND requested_model=?",
-                            (route_row.get("native_id"),)
+                        # The route's capacity group(s)
+                        route_quota_group = route_row.get("quota_group") or f"quota:{route_row.get('provider_id')}"
+                        route_account_group = f"account:{route_row.get('provider_id')}" if route_row.get("provider_id") else ""
+                        route_groups = {g for g in (route_quota_group, route_account_group) if g}
+
+                        # Check all queued jobs, not just those with matching requested_model
+                        queued_jobs = curator.store.fetchall(
+                            "SELECT id FROM jobs WHERE state='queued'"
                         )
-                        for job in jobs:
+                        for job in queued_jobs:
                             job_row = curator.store.fetchone("SELECT * FROM jobs WHERE id=?", (job["id"],))
-                            if job_row:
+                            if not job_row:
+                                continue
+                            # Compute eligible groups for this job
+                            job_groups = set(eligible_groups(curator, request_from_row(job_row)))
+                            # If any of the route's groups is in the job's eligible groups, wake it
+                            if route_groups & job_groups:
                                 jobs_pool.update_groups(
                                     job["id"],
-                                    eligible_groups(curator, request_from_row(job_row))
+                                    list(job_groups)
                                 )
 
                     # Schedule next check based on state

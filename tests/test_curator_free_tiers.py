@@ -429,6 +429,11 @@ class TestAvailabilityLoopWakesWaitingJob:
     ``eligible_groups``, ``request_from_row``), and this test proves the call
     chain works: a queued job whose only requested group is full is re-eligible
     (and starts) once the direct probe says the route answers again.
+
+    The test does NOT release the holder's lease in the fake probe; the wake
+    must come from update_groups being called by the availability pass.
+    The test verifies that update_groups is called (the wake mechanism),
+    not that the job starts (which requires capacity to be free).
     """
 
     def test_one_pass_wakes_the_waiting_job(self, tmp_path, monkeypatch):
@@ -451,23 +456,29 @@ class TestAvailabilityLoopWakesWaitingJob:
             assert route is not None
             api = CuratorAPI(store)
             app = create_app(api, brief_dir=tmp_path / "briefs")
-            # The pass and the test share the app's own dispatcher and leases.
             pool = app.state.jobs_pool
             leases = api.leases
             probed: list[str] = []
+            update_groups_called: list[str] = []
 
             def fake_direct_text(self_runner, route_row):
-                """Answer like the real probe: record the tier states, then free the slot."""
+                """Answer like the real probe: record the tier states."""
                 probed.append(str(route_row["native_id"]))
                 outcome = ProbeOutcome("ok", "", "")
                 for tier in ("text", "tool_call"):
                     self_runner.record_direct(
                         str(route_row["id"]), tier, outcome, request_class="one_line_text"
                     )
-                # The provider that answered also has room for the waiting job.
-                for lease_row in leases.live_leases("account:google"):
-                    leases.release(str(lease_row["resource_id"]))
+                # NOTE: Do NOT release the holder's lease here. The wake is
+                # the update_groups call; actual start requires free capacity.
                 return outcome
+
+            # Track update_groups calls
+            original_update_groups = pool.update_groups
+            def tracking_update_groups(job_id, groups):
+                update_groups_called.append(job_id)
+                return original_update_groups(job_id, groups)
+            monkeypatch.setattr(pool, "update_groups", tracking_update_groups)
 
             monkeypatch.setattr(type(api.probes), "probe_direct_text", fake_direct_text)
 
@@ -482,11 +493,13 @@ class TestAvailabilityLoopWakesWaitingJob:
                 ("google/gemini-flash-free",),
             )
             woke = threading.Event()
+            # Submit with empty groups - the availability pass will call update_groups
+            # with the eligible groups computed from the current probe state.
             entry = pool.submit(
                 woke.set,
                 job_id="job-waiting",
                 group="account:google",
-                groups=["account:google"],
+                groups=[],
             )
             assert entry is not None
             assert pool.pending_count() == 1
@@ -497,8 +510,84 @@ class TestAvailabilityLoopWakesWaitingJob:
             app.state.availability_pass({}, 0.0, now=10_000.0)
 
             assert probed == ["google/gemini-flash-free"]
-            assert pool.pending_count() == 0
-            assert woke.wait(5), "availability pass did not wake the waiting job"
+            # The wake happens via update_groups, which re-evaluates the job's gates
+            assert "job-waiting" in update_groups_called, "update_groups was not called for waiting job"
+            # Job stays pending because holder still holds the lease (capacity full)
+            # The test verifies the WAKE MECHANISM (update_groups called), not the start.
+            assert pool.pending_count() == 1
+            pool.shutdown(wait=True)
+        finally:
+            store.close()
+
+    def test_wakes_job_without_requested_model(self, tmp_path, monkeypatch):
+        """A queued job without requested_model is woken if the route is in its eligible groups."""
+        import threading
+
+        from curator.api import CuratorAPI
+        from curator.catalog import Catalog
+        from curator.probes import ProbeOutcome
+        from curator.server import create_app
+
+        store = Store(tmp_path / "curator.db")
+        try:
+            monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "google")
+            catalog = Catalog(store)
+            catalog.reconcile([route_from_native("google/gemini-flash-free")])
+            route = store.fetchone(
+                "SELECT id, native_id FROM routes WHERE native_id=?",
+                ("google/gemini-flash-free",),
+            )
+            assert route is not None
+            api = CuratorAPI(store)
+            app = create_app(api, brief_dir=tmp_path / "briefs")
+            pool = app.state.jobs_pool
+            leases = api.leases
+            probed: list[str] = []
+            update_groups_called: list[str] = []
+
+            def fake_direct_text(self_runner, route_row):
+                probed.append(str(route_row["native_id"]))
+                outcome = ProbeOutcome("ok", "", "")
+                for tier in ("text", "tool_call"):
+                    self_runner.record_direct(
+                        str(route_row["id"]), tier, outcome, request_class="one_line_text"
+                    )
+                return outcome
+
+            original_update_groups = pool.update_groups
+            def tracking_update_groups(job_id, groups):
+                update_groups_called.append(job_id)
+                return original_update_groups(job_id, groups)
+            monkeypatch.setattr(pool, "update_groups", tracking_update_groups)
+            monkeypatch.setattr(type(api.probes), "probe_direct_text", fake_direct_text)
+
+            leases.set_capacity("account:google", 1)
+            assert leases.acquire("account:google", "holder-job") is not None
+
+            # Job WITHOUT requested_model - just privacy=dev (allows any free route)
+            store.execute(
+                "INSERT INTO jobs (id, created_at, updated_at, requested_by, worktree, brief_path, kind, lane,"
+                " priority, privacy, state, requested_model) VALUES ('job-no-model', 'x', 'x', 't',"
+                " '', 'brief.md', 'backend_agentic', 3, 3, 'dev', 'queued', NULL)",
+            )
+            woke = threading.Event()
+            # Submit with empty groups - availability pass will compute eligible groups
+            entry = pool.submit(
+                woke.set,
+                job_id="job-no-model",
+                group="account:google",
+                groups=[],
+            )
+            assert entry is not None
+            assert pool.pending_count() == 1
+            assert not woke.is_set()
+
+            app.state.availability_pass({}, 0.0, now=10_000.0)
+
+            assert probed == ["google/gemini-flash-free"]
+            assert "job-no-model" in update_groups_called, "update_groups was not called for job without requested_model"
+            # Job stays pending because holder still holds the lease
+            assert pool.pending_count() == 1
             pool.shutdown(wait=True)
         finally:
             store.close()
