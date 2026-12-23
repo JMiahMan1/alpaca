@@ -3866,8 +3866,10 @@ def _work_period_bounds(
     """Every period window touching [from_dt, to_dt], in the person's zone.
 
     Days run local midnight to local midnight, so a clock-change day is 23 or
-    25 hours and stays right; weeks start on Monday. Hours step in absolute
-    time, so a short day simply has fewer of them.
+    25 hours and stays right; weeks start on Monday. Hours step in local wall
+    clock time, so a short day may have fewer or more hours depending on the
+    clock change; a repeated local hour (fall-back) is possible and must be
+    handled by the caller; weeks start on Monday.
     """
     out: list[tuple[datetime, datetime]] = []
     if by == "hour":
