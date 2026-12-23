@@ -66,7 +66,6 @@ class TestFreeTierFollowsEnvOnRefresh:
 
     def test_free_tier_becomes_false_when_account_removed_from_env(self, tmp_path, monkeypatch):
         """When an account is removed from CURATOR_FREE_TIER_ACCOUNTS, free_tier becomes False on refresh."""
-        from curator.api import CuratorAPI
         from curator.catalog import Catalog
 
         store = Store(tmp_path / "test.db")
@@ -89,7 +88,6 @@ class TestFreeTierFollowsEnvOnRefresh:
 
     def test_free_tier_becomes_true_when_account_added_to_env(self, tmp_path, monkeypatch):
         """When an account is added to CURATOR_FREE_TIER_ACCOUNTS, free_tier becomes True on refresh."""
-        from curator.api import CuratorAPI
         from curator.catalog import Catalog
 
         store = Store(tmp_path / "test.db")
@@ -235,8 +233,8 @@ class TestStateForIgnoresProbeFailed:
 
     def test_state_for_ignores_probe_failed(self, tmp_path):
         from curator.api import CuratorAPI
-        from curator.probes import ProbeOutcome
         from curator.catalog import Catalog
+        from curator.probes import ProbeOutcome
 
         store = Store(tmp_path / "test.db")
         try:
@@ -266,8 +264,8 @@ class TestStateForIgnoresProbeFailed:
 
     def test_consecutive_failures_not_incremented_for_probe_failed(self, tmp_path):
         from curator.api import CuratorAPI
-        from curator.probes import ProbeOutcome
         from curator.catalog import Catalog
+        from curator.probes import ProbeOutcome
 
         store = Store(tmp_path / "test.db")
         try:
@@ -329,7 +327,7 @@ class TestAvailabilityPassUsesHarnessProbeWhenNoEndpoint:
             monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "freepi")
             catalog = Catalog(store)
             catalog.reconcile([route_from_native("freepi/some-model")])
-            route = store.fetchone("SELECT id FROM routes WHERE native_id=?", ("freepi/some-model",))
+            store.fetchone("SELECT id FROM routes WHERE native_id=?", ("freepi/some-model",))
             api = CuratorAPI(store)
             app = create_app(api, brief_dir=tmp_path / "briefs")
 
@@ -369,7 +367,7 @@ class TestAvailabilityPassUsesHarnessProbeWhenNoEndpoint:
             monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "google")
             catalog = Catalog(store)
             catalog.reconcile([route_from_native("google/gemini-free")])
-            route = store.fetchone("SELECT id FROM routes WHERE native_id=?", ("google/gemini-free",))
+            store.fetchone("SELECT id FROM routes WHERE native_id=?", ("google/gemini-free",))
             api = CuratorAPI(store)
             app = create_app(api, brief_dir=tmp_path / "briefs")
 
@@ -780,7 +778,7 @@ class TestAvailabilityPassPerAccountScheduling:
             monkeypatch.setattr(type(api.probes), "probe_text", fake_probe_text)
 
             route_next_check: dict[str, float] = {}
-            route_id = store.fetchone("SELECT id FROM routes WHERE native_id=?", ("google/gemini-flash-free",))["id"]
+            store.fetchone("SELECT id FROM routes WHERE native_id=?", ("google/gemini-flash-free",))["id"]
 
             # At now=1000, route is due (next_check=0) -> should probe
             app.state.availability_pass(route_next_check, 0.0, now=1000.0)
