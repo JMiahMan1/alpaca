@@ -203,6 +203,14 @@ code, pre, .curator-diff-line-text, #curator-editor-textarea {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    overflow-wrap: break-word;
+}
+
+.curator-review-title.wrap-on-mobile {
+    white-space: normal;
+    line-height: 1.2;
+    max-height: 2.4em;
+    text-overflow: clip;
 }
 
 /* ---- question + More ------------------------------------------------------ */

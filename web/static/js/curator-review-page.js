@@ -187,9 +187,30 @@
 
     function renderHeader() {
         const r = state.review || {};
+        const titleText = (r.title || '').trim() || 'Code review';
         const title = $('curator-review-title');
-        if (title) title.textContent = (r.title || '').trim() || 'Code review';
-        document.title = `${(r.title || 'Code review').trim()} - Alpaca Curator`;
+        if (title) {
+            title.textContent = titleText;
+            // Add "More" toggle on narrow viewports (390px)
+            if (window.innerWidth <= 390) {
+                title.classList.add('wrap-on-mobile');
+                // Check if there's already a "More" element
+                let moreBtn = document.querySelector('.curator-review-title-more');
+                if (!moreBtn) {
+                    moreBtn = el('span', 'curator-review-title-more', 'More');
+                    moreBtn.onclick = () => {
+                        title.classList.toggle('full-title');
+                        moreBtn.textContent = title.classList.contains('full-title') ? 'Less' : 'More';
+                    };
+                    title.appendChild(moreBtn);
+                }
+            } else {
+                title.classList.remove('wrap-on-mobile');
+                const existing = document.querySelector('.curator-review-title-more');
+                if (existing) existing.remove();
+            }
+        }
+        document.title = `${titleText} - Alpaca Curator`;
     }
 
     // One highlighted line with the question; behind "More": why a person,
