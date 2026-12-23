@@ -1903,13 +1903,20 @@ function createReviewQueueItemElement(review) {
     return btn;
 }
 
+// Show empty state in the curator review queue when no reviews are waiting.
+function showReviewQueueEmptyState(container) {
+    container.replaceChildren();
+    container.classList.add('d-none');
+    const empty = createElement('div', 'curator-review-queue-empty', 'Nothing needs you');
+    container.appendChild(empty);
+}
+
 function renderReviewQueue(reviews) {
     const container = document.getElementById('curator-review-queue');
     if (!container) return;
     const waiting = reviews.filter(r => r.state === 'waiting' || r.state === 'needs_human');
     if (!waiting.length) {
-        container.replaceChildren();
-        container.classList.add('d-none');
+        showReviewQueueEmptyState(container);
         return;
     }
     container.classList.remove('d-none');
