@@ -56,7 +56,9 @@ from .reviewer import (
     DEFAULT_REVIEWER_TIMEOUT_S,
     MAX_AI_FIXUP_ROUNDS,
     MAX_REVIEWER_ATTEMPTS,
+    RESTATE_TIMEOUT_S,
     approval_counts,
+    build_restate_prompt,
     build_review_prompt,
     collect_review_context,
     parse_review_verdict,
@@ -2159,7 +2161,29 @@ class CuratorAPI:
         self.store.append_event(
             job_id, "REVIEWED", {"decision": decision, "note": note, "round": round_number}
         )
+        settled = {"rejected": "rejected", "accepted": "done", "accepted_with_fixes": "done"}.get(decision)
+        if settled:
+            # Settled now, not at the next reconcile: until then an AI review or
+            # the self-recovery could start the decided work again.
+            self.store.execute(
+                "UPDATE jobs SET state=?, updated_at=?"
+                " WHERE id=? AND state IN ('awaiting_review', 'needs_human', 'failed')",
+                (settled, utc_now_iso(), job_id),
+            )
         return {"job_id": job_id, "round": round_number, "decision": decision}
+
+    def person_decided(self, job_id: str) -> bool:
+        """Whether a person's verdict is newer than the job's last attempt.
+
+        A job that was sent back and ran again is open for an AI review.
+        """
+        row = self.store.fetchone(
+            "SELECT COALESCE(MAX(CASE WHEN type='REVIEWED' THEN sequence END), 0) AS person,"
+            " COALESCE(MAX(CASE WHEN type='ATTEMPT_STARTED' THEN sequence END), 0) AS attempt"
+            " FROM job_events WHERE job_id=? AND type IN ('REVIEWED', 'ATTEMPT_STARTED')",
+            (job_id,),
+        )
+        return bool(row and int(row["person"]) > int(row["attempt"]))
 
     # ---------------------------------------------------------- pushed jobs
 
@@ -2538,6 +2562,21 @@ class CuratorAPI:
             result = probe(reviewer_model, prompt, timeout, worktree)
         return getattr(result, "stdout", str(result)) if hasattr(result, "stdout") else str(result)
 
+    def _review_as_json(self, reviewer_route: dict[str, Any], review: str, cwd: str) -> dict[str, Any]:
+        """Ask a reviewer that answered in prose to restate its own review as JSON."""
+        if self.review_executor is not None:
+            return parse_review_verdict("")
+        from .probes import harness_executor
+
+        try:
+            with self._local_probe_guard(reviewer_route):
+                result = harness_executor(self.harness, cwd)(
+                    self._reviewer_route_model(reviewer_route), build_restate_prompt(review), RESTATE_TIMEOUT_S, cwd
+                )
+        except (OSError, subprocess.TimeoutExpired, LocalProbeBusy, RuntimeError):
+            return parse_review_verdict("")
+        return parse_review_verdict(str(getattr(result, "stdout", result)))
+
     def _find_repo_dir_containing(self, commit_sha: str) -> str | None:
         """Resolve a repo dir from CURATOR_WORKTREE_ROOTS that contains commit_sha."""
         roots_raw = os.environ.get("CURATOR_WORKTREE_ROOTS", "")
@@ -2673,6 +2712,11 @@ class CuratorAPI:
         """Handle a valid (parseable) reviewer verdict. Returns a result dict, or None to keep trying."""
         reviewer_route_id = str((reviewer_route or {}).get("id") or "")
 
+        if self.person_decided(job_id):
+            # Somebody decided while this review was running: that stands.
+            self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "already_reviewed_by_person"})
+            return {"status": "skipped_already_reviewed", "reviewer_model": None}
+
         if verdict["verdict"] == "approved" and not approval_counts(self, job, reviewer_route or {}):
             self.store.append_event(
                 job_id, "AI_REVIEW_WEAK",
@@ -2801,10 +2845,9 @@ class CuratorAPI:
             return {"status": "skipped_newer_job", "reviewer_model": None}
 
         # Skip if already reviewed by a person (REVIEWED event or human review decision).
-        for event in self.store.events(job_id):
-            if event["type"] == "REVIEWED":
-                self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "already_reviewed_by_person"})
-                return {"status": "skipped_already_reviewed", "reviewer_model": None}
+        if self.person_decided(job_id):
+            self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "already_reviewed_by_person"})
+            return {"status": "skipped_already_reviewed", "reviewer_model": None}
         existing_review = self.store.fetchone(
             "SELECT decision FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1", (job_id,)
         )
@@ -2960,8 +3003,14 @@ class CuratorAPI:
                     tried.append({"model": reviewer_model, "error": type(exc).__name__})
                     continue
                 verdict = parse_review_verdict(raw)
+                if verdict["verdict"] == "unparseable" and raw.strip():
+                    # The review is often there, only written as prose. Asking the
+                    # same model for the short form costs one small question.
+                    verdict = self._review_as_json(candidate, raw, effective_worktree)
                 if verdict["verdict"] == "unparseable":
-                    self._emit_ai_review_fallback(job_id, reviewer_model, "unparseable")
+                    self._emit_ai_review_fallback(
+                        job_id, reviewer_model, "unparseable", raw.strip()[-600:] or "empty answer"
+                    )
                     tried.append({"model": reviewer_model, "error": "unparseable"})
                     continue
                 # A valid verdict: proceed as before and stop trying candidates.

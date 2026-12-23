@@ -624,12 +624,12 @@ def test_job_age_survives_requeue_and_restart(store):
     holder = leases.acquire("account:test", "holder-job")
     assert holder is not None
 
-    started = {"old-job": False, "new-job": False}
+    order: list[str] = []
     done = {"old-job": threading.Event(), "new-job": threading.Event()}
 
     def make_job(job_id: str):
         def run():
-            started[job_id] = True
+            order.append(job_id)
             done[job_id].set()
         return run
 
@@ -650,10 +650,52 @@ def test_job_age_survives_requeue_and_restart(store):
         leases.release(holder)
 
         # With age boost, old-job should go first (older created_at = higher effective priority)
-        assert done["old-job"].wait(2)
-        assert started["old-job"]
-        assert not started["new-job"]
+        # The new job may start the moment the old one ends, so only the order counts.
+        assert done["old-job"].wait(5)
+        assert done["new-job"].wait(5)
+        assert order == ["old-job", "new-job"]
 
+    finally:
+        dispatcher.shutdown(wait=True)
+
+
+def test_a_slot_freed_during_a_pass_goes_to_the_older_job(store, monkeypatch):
+    """The older job saw "full", then the slot came free: the newer one must not take it."""
+    leases = LeaseManager(store)
+    leases.set_capacity("account:test", 1)
+    holder = leases.acquire("account:test", "holder-job")
+    assert holder is not None
+    order: list[str] = []
+    both = threading.Event()
+
+    def make_job(job_id: str):
+        def run():
+            order.append(job_id)
+            if len(order) == 2:
+                both.set()
+        return run
+
+    dispatcher = JobDispatcher(leases=leases, rescan_s=60, thread_name_prefix="test")
+    try:
+        for age, job_id in enumerate(("old-job", "new-job")):
+            dispatcher.submit(make_job(job_id), job_id=job_id, worktree=f"/w/{job_id}", lane=3, priority=3,
+                              group="account:test", groups=["account:test"], created_at=1_700_000_000.0 + age * 100)
+        look = dispatcher._group_holders_locked
+        freed = False
+
+        def free_after_the_first_look(group: str) -> set[str]:
+            nonlocal freed
+            seen = look(group)
+            if not freed:
+                freed = True
+                store.execute("DELETE FROM leases")
+            return seen
+
+        monkeypatch.setattr(dispatcher, "_group_holders_locked", free_after_the_first_look)
+        with dispatcher._lock:
+            dispatcher._rescan_locked()
+        assert both.wait(5)
+        assert order == ["old-job", "new-job"]
     finally:
         dispatcher.shutdown(wait=True)
 
