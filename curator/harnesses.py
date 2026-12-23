@@ -47,32 +47,20 @@ class HarnessInfo:
 
     def is_signed_in(self) -> str:
         # Never read or show secrets. Return "yes", "no", or "unknown".
-        # The registry is the single source of truth: check if this harness
-        # is configured as signed-in capable. For opencode/pi, "yes" means the
-        # binary is installed and the harness has been verified as signed-in
-        # capable (e.g. via its own config). Otherwise "unknown".
-        h = HARNESS_REGISTRY.get(self.id)
-        if h is None:
-            return "unknown"
-        # A harness is considered signed-in if it has is_installed and the
-        # registry does not mark it as not-signed-in. For opencode/pi, having
-        # the binary installed is the best signal we have without reading secrets.
-        if h.id in ("opencode", "pi"):
-            return "yes" if self.is_installed() else "unknown"
-        # For other harnesses, check config directory existence as a proxy
-        # for sign-in status, returning "unknown" when unverified.
-        if h.id == "claude_code":
-            config_dir = Path.home() / ".claude"
-            return "yes" if config_dir.exists() else "unknown"
-        if h.id == "codex":
-            config_dir = Path.home() / ".codex"
-            return "yes" if config_dir.exists() else "unknown"
-        if h.id == "cline":
-            config_dir = Path.home() / ".cline"
-            return "yes" if config_dir.exists() else "unknown"
-        if h.id == "antigravity":
-            config_dir = Path.home() / ".gemini" / "antigravity-cli"
-            return "yes" if config_dir.exists() else "unknown"
+        # Sign-in can only be indicated by a config directory marker, never by
+        # the mere presence of the binary. A harness with no readable config
+        # marker is "unknown", never a fabricated "yes".
+        config_by_id: dict[str, Path] = {
+            "opencode": Path.home() / ".config" / "opencode",
+            "pi": Path.home() / ".pi",
+            "claude_code": Path.home() / ".claude",
+            "codex": Path.home() / ".codex",
+            "cline": Path.home() / ".cline",
+            "antigravity": Path.home() / ".gemini" / "antigravity-cli",
+        }
+        config_dir = config_by_id.get(self.id)
+        if config_dir is not None and config_dir.exists():
+            return "yes"
         return "unknown"
 
     def as_dict(self) -> dict[str, Any]:
