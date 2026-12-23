@@ -250,6 +250,21 @@ function createFileDiffElement(file, commentsByLocation, headSha, viewedFiles) {
                 attributes: { placeholder: 'Add a comment...', maxlength: '2000', 'aria-label': 'Comment', rows: '3' }
             });
             textarea.style.minHeight = '80px';
+            
+            // Restore draft if exists
+            const draft = reviewState.draftComments.get(lineKey);
+            if (draft && draft.body) {
+                textarea.value = draft.body;
+            }
+            
+            // Save draft on input
+            textarea.addEventListener('input', () => {
+                const draftData = reviewState.draftComments.get(lineKey) || { path: '', side: 'new', line: 0, start_line: 0 };
+                draftData.body = textarea.value;
+                reviewState.draftComments.set(lineKey, draftData);
+                saveDrafts();
+            });
+            
             const actions = createElement('div', 'curator-comment-form-actions');
             const submitBtn = createElement('button', 'btn btn-primary btn-sm', 'Comment', { attributes: { type: 'submit' } });
             const cancelBtn = createElement('button', 'btn btn-secondary btn-sm curator-comment-cancel', 'Cancel', { attributes: { type: 'button' } });
@@ -387,6 +402,22 @@ function renderConversationTab(comments) {
     const textarea = createElement('textarea', 'curator-comment-input', '', {
         attributes: { placeholder: 'Add a general comment...', maxlength: '2000', 'aria-label': 'General comment', rows: '3' }
     });
+    const generalKey = 'general';
+    
+    // Restore draft if exists
+    const generalDraft = reviewState.draftComments.get(generalKey);
+    if (generalDraft && generalDraft.body) {
+        textarea.value = generalDraft.body;
+    }
+    
+    // Save draft on input
+    textarea.addEventListener('input', () => {
+        const draftData = reviewState.draftComments.get(generalKey) || { path: '', side: '', line: 0, start_line: 0 };
+        draftData.body = textarea.value;
+        reviewState.draftComments.set(generalKey, draftData);
+        saveDrafts();
+    });
+    
     const actions = createElement('div', 'curator-comment-form-actions');
     const submitBtn = createElement('button', 'btn btn-primary btn-sm', 'Comment', { attributes: { type: 'submit' } });
     actions.appendChild(submitBtn);
@@ -652,6 +683,8 @@ function attachListeners() {
                     head_sha: reviewState.headSha,
                 });
                 textarea.value = '';
+                reviewState.draftComments.delete('general');
+                saveDrafts();
                 await loadReview();
                 setStatus('Comment posted');
             } catch (err) {
