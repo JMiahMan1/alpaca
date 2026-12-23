@@ -1344,6 +1344,8 @@ class Supervisor:
         owner_scope: str = "",
         harness: str = "opencode",
         title: str | None = None,
+        step: int = 1,
+        step_size: int = 3,
     ) -> str:
         """Create a durable job row with its brief hash and supervisor identity.
 
@@ -1360,7 +1362,7 @@ class Supervisor:
             "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
             " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
             " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
-            " owner_scope, harness, title)"
+            " owner_scope, harness, title, step, step_size)"
             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 job_id,
@@ -1389,6 +1391,8 @@ class Supervisor:
                 owner_scope or None,
                 harness or "opencode",
                 (title or "").strip()[:120] or None,
+                step,
+                step_size,
             ),
         )
         return job_id

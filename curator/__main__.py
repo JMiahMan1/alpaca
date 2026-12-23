@@ -13,6 +13,7 @@ Phase 1 commands::
     python -m curator serve [--host 127.0.0.1] [--port 11436]
     python -m curator reminders list|create|cancel|subscriptions
 
+
 The run command is an API client, not a second database writer. It accepts a
 preferred free model and never a paid first model. Events are persisted first
 and then projected: structured JSON lines, plus the compatibility lines
@@ -24,6 +25,7 @@ starting with ``{"event"``.
 
 from __future__ import annotations
 
+from . import _brief_utils
 import argparse
 import json
 import signal
@@ -203,6 +205,10 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
     harness = api.harness_for(args.harness)
     if harness is None:
         raise RuntimeError(f"unknown harness {args.harness!r}: not registered with the curator")
+
+    # Determine step information from the brief
+    step_number, end_point_idx, step_info = _brief_utils.determine_step_info(args.brief, step_size=args.lane)
+
     request = RunRequest(
         brief_path=args.brief,
         worktree=args.worktree,
@@ -234,6 +240,9 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
         small_fix=args.small_fix,
         owner_scope=args.owner_scope,
         harness=args.harness,
+        # Store step information
+        step=step_number,
+        step_size=args.lane,  # lane defaults to 3, which is the step_size
     )
     # This process runs one job: the supervisor drives the harness the job
     # names, and its launcher starts attempts through that same client.

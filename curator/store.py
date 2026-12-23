@@ -729,6 +729,25 @@ def _migration_020(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_021(conn: sqlite3.Connection) -> None:
+    """Add step and step_size columns to jobs table."""
+    conn.executescript(
+        """
+        ALTER TABLE jobs ADD COLUMN step INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE jobs ADD COLUMN step_size INTEGER NOT NULL DEFAULT 3;
+        """
+    )
+
+
+def _migration_022(conn: sqlite3.Connection) -> None:
+    """Add findings_json column to jobs table for review finding tracking."""
+    conn.executescript(
+        """
+        ALTER TABLE jobs ADD COLUMN findings_json TEXT;
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -750,6 +769,8 @@ _MIGRATIONS: Sequence = (
     _migration_018,
     _migration_019,
     _migration_020,
+    _migration_021,
+    _migration_022,
 )
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API
@@ -2246,3 +2267,48 @@ def get_cooling_routes(store: Store, now_epoch: float | None = None) -> list[str
         "SELECT route_id FROM route_health WHERE cooldown_until > ?", (now_iso,)
     )
     return [row["route_id"] for row in rows]
+
+
+_MIGRATIONS: Sequence = (
+    _migration_001,
+    _migration_002,
+    _migration_003,
+    _migration_004,
+    _migration_005,
+    _migration_006,
+    _migration_007,
+    _migration_008,
+    _migration_009,
+    _migration_010,
+    _migration_011,
+    _migration_012,
+    _migration_013,
+    _migration_014,
+    _migration_015,
+    _migration_016,
+    _migration_017,
+    _migration_018,
+    _migration_019,
+    _migration_020,
+    _migration_021,
+    _migration_022,
+)
+
+
+def _migration_021(conn: sqlite3.Connection) -> None:
+    """Add step and step_size columns to jobs table."""
+    conn.executescript(
+        """
+        ALTER TABLE jobs ADD COLUMN step INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE jobs ADD COLUMN step_size INTEGER NOT NULL DEFAULT 3;
+        """
+    )
+
+
+def _migration_022(conn: sqlite3.Connection) -> None:
+    """Add findings_json column to jobs table for review finding tracking."""
+    conn.executescript(
+        """
+        ALTER TABLE jobs ADD COLUMN findings_json TEXT;
+        """
+    )
