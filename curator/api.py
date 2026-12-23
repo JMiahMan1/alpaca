@@ -29,6 +29,7 @@ from zoneinfo import ZoneInfo
 from .catalog import Catalog, RefreshReport
 from .events import event_line
 from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
+from .harnesses import HARNESS_NAMES, HARNESS_REGISTRY, subscription_harness_allowed
 from .policy import (
     NOT_A_CHAT_MODEL,
     Constraints,
@@ -421,12 +422,6 @@ class RunOutcome:
     selection: Selection | None = None
     result: dict[str, Any] = field(default_factory=dict)
     report_path: str = ""
-
-
-#: The harnesses a job can run on. OpenCode is the default; PI is the second
-#: first-class harness (:mod:`curator.pi_client`). Every validation point
-#: (CLI, HTTP, store) checks against this tuple.
-HARNESS_NAMES = ("opencode", "pi")
 
 
 def default_harness() -> HarnessClient:

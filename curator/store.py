@@ -684,10 +684,7 @@ _MIGRATIONS: Sequence = (
     _migration_017,
     _migration_018,
 )
-# The harnesses a reminder or subscription may target. Mirrors
-# ``curator.api.HARNESS_NAMES``; the store validates without importing the API
-# layer, which imports this module.
-REMINDER_HARNESSES = ("opencode", "pi")
+from .harnesses import REMINDER_HARNESSES
 
 # Reminder bounds enforced by the store; the HTTP layer validates first so a
 # violation surfaces as a 422 instead of a 500.

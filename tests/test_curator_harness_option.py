@@ -256,7 +256,7 @@ def test_cli_harness_names_match_the_api(store: Store):
     parser = curator_main.build_parser()
     args = parser.parse_args(["run", "--brief", "b", "--worktree", "w"])
     assert args.harness == "opencode"
-    assert HARNESS_NAMES == ("opencode", "pi")
+    assert HARNESS_NAMES == ("opencode", "pi", "claude_code", "codex", "cline", "antigravity")
     # argparse refuses anything else (exercised above); the tuple is the contract.
     assert "pi" in HARNESS_NAMES
 
