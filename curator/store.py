@@ -729,6 +729,20 @@ def _migration_020(conn: sqlite3.Connection) -> None:
     )
 
 
+
+def _migration_021(conn: sqlite3.Connection) -> None:
+    # check_results_json column on the jobs table (used by supervisor.verify_completion).
+    import contextlib as _cl
+    import sqlite3 as _sq
+    with _cl.suppress(_sq.OperationalError):
+        conn.execute("ALTER TABLE jobs ADD COLUMN check_results_json TEXT")
+    # review_locks table (used by acquire_review_lock, release_review_lock, is_review_locked).
+    with _cl.suppress(_sq.OperationalError):
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS review_locks "
+            "(job_id TEXT PRIMARY KEY REFERENCES jobs(id), owner TEXT NOT NULL, acquired_at TEXT NOT NULL, expires_at TEXT NOT NULL)"
+        )
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
