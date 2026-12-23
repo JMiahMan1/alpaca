@@ -293,8 +293,11 @@
     // One side of a line: its gutter (tap to comment) and its code.
     function buildSide(file, line, type, commentsByLocation, state, handlers) {
         const gutterSide = createElement('div', `curator-diff-side curator-side-${type}`);
-        const lineSide = line.type === 'del' ? 'old' : 'new';
-        const lineNum = line.type === 'del' ? (line.old || 0) : (line.new || 0);
+        // The empty side of an added-only or removed-only row passes line=null;
+        // guard every line access so the row still renders (its gutter is hidden).
+        const isDel = !!line && line.type === 'del';
+        const lineSide = isDel ? 'old' : 'new';
+        const lineNum = line ? (isDel ? (line.old || 0) : (line.new || 0)) : 0;
         const lineKey = `${file.path}:${lineSide}:${lineNum}`;
         const comments = commentsByLocation[lineKey] || [];
 
@@ -347,6 +350,10 @@
     // Keep track of which files have been loaded from the diff API so we can
     // lazily build their hunks when the user scrolls near them.
     const diffFilesByPath = {};
+    // Live per-file context (comments, page state, handlers). These carry Maps
+    // and functions that JSON cannot represent, so they are kept by reference
+    // here instead of being serialised into dataset attributes.
+    const fileContexts = {};
 
     // One file: header with status and counts, then hunks. Removed and added
     // lines pair into rows so the layout can go side by side as a choice.
@@ -409,10 +416,9 @@
             hunksBox.parentNode.insertBefore(collapseBtn, hunksBox);
         }
 
-        // Store context for lazy hunk loading.
-        wrapper.dataset.commentsByLocation = JSON.stringify(commentsByLocation);
-        wrapper.dataset.state = JSON.stringify(state);
-        wrapper.dataset.handlers = JSON.stringify(handlers);
+        // Store context for lazy hunk loading by reference (state holds a Map
+        // and handlers holds functions, which JSON.stringify would drop).
+        fileContexts[file.path] = { commentsByLocation, state, handlers };
 
         // Initialize the IntersectionObserver once (it's cheap) and register this file.
         initDiffObserver();
@@ -451,10 +457,9 @@
         const hunksBox = fileEl.querySelector('.curator-diff-hunks');
         if (!hunksBox) return;
         // Render all hunks (the API data is already parsed by loadReview).
-        const commentsByLocation = JSON.parse(fileEl.dataset.commentsByLocation || '{}');
-        const state = JSON.parse(fileEl.dataset.state || '{}');
-        const handlers = JSON.parse(fileEl.dataset.handlers || '{}');
-        renderHunks(file, hunksBox, commentsByLocation, state, handlers);
+        // The context is kept by reference so Maps and functions survive.
+        const ctx = fileContexts[fileEl.dataset.file] || {};
+        renderHunks(file, hunksBox, ctx.commentsByLocation || {}, ctx.state || {}, ctx.handlers || {});
     }
 
     function renderHunks(file, container, commentsByLocation, state, handlers) {
