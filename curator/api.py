@@ -2075,72 +2075,6 @@ class CuratorAPI:
         # Base branches that count as "pushed" for reconciliation.
         BASE_REFS = ("origin/main", "origin/microservices")
 
-        def _patch_ids(cwd: str, rev_range: str) -> set[str]:
-            """Return the set of patch IDs for commits in rev_range."""
-            try:
-                result = subprocess.run(
-                    ["git", "log", "--format=%H", "--reverse", rev_range],
-                    cwd=cwd,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                if result.returncode != 0:
-                    return set()
-                patch_ids: set[str] = set()
-                for commit_sha in result.stdout.splitlines():
-                    commit_sha = commit_sha.strip()
-                    if not commit_sha:
-                        continue
-                    pid_result = subprocess.run(
-                        ["git", "show", commit_sha, "--pretty=format:", "--patch"],
-                        cwd=cwd,
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                    )
-                    if pid_result.returncode != 0:
-                        continue
-                    patchid_result = subprocess.run(
-                        ["git", "patch-id", "--stable"],
-                        cwd=cwd,
-                        input=pid_result.stdout,
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                    )
-                    if patchid_result.returncode == 0 and patchid_result.stdout.strip():
-                        patch_ids.add(patchid_result.stdout.split()[0])
-                return patch_ids
-            except (OSError, subprocess.SubprocessError):
-                return set()
-
-        def _commit_patch_id(cwd: str, sha: str) -> str | None:
-            """Return the patch ID for a single commit."""
-            try:
-                show_result = subprocess.run(
-                    ["git", "show", sha, "--pretty=format:", "--patch"],
-                    cwd=cwd,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                if show_result.returncode != 0:
-                    return None
-                patchid_result = subprocess.run(
-                    ["git", "patch-id", "--stable"],
-                    cwd=cwd,
-                    input=show_result.stdout,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                if patchid_result.returncode == 0 and patchid_result.stdout.strip():
-                    return patchid_result.stdout.split()[0]
-                return None
-            except (OSError, subprocess.SubprocessError):
-                return None
-
         def _base_ref_containing(cwd: str | None, sha: str) -> str | None:
             """Return the base ref (origin/main or origin/microservices) that contains sha, or None."""
             if cwd is None:
@@ -2161,14 +2095,27 @@ class CuratorAPI:
             return None
 
         def _equivalent_patch_in_base(cwd: str | None, sha: str, base_ref: str) -> bool:
-            """Check if the commit's patch ID exists in the base ref's history."""
+            """True when base_ref holds a commit with the same change as sha (rebased or cherry-picked).
+
+            ``git cherry <upstream> <head> <limit>`` prints ``- <sha>`` when the change is upstream
+            and ``+ <sha>`` when it is not. Never compare with ``base_ref..HEAD``: those are the
+            job's own unmerged commits, so every unpushed job would count as pushed.
+            """
             if cwd is None:
                 return False
-            commit_pid = _commit_patch_id(cwd, sha)
-            if not commit_pid:
+            try:
+                result = subprocess.run(
+                    ["git", "cherry", base_ref, sha, f"{sha}~1"],
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+            except (OSError, subprocess.SubprocessError):
                 return False
-            base_pids = _patch_ids(cwd, f"{base_ref}..HEAD")
-            return commit_pid in base_pids
+            return result.returncode == 0 and any(
+                line.startswith("- ") for line in result.stdout.splitlines()
+            )
 
         reconciled = 0
         checked = 0

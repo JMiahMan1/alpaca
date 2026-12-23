@@ -7,6 +7,7 @@ on:
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,7 +30,8 @@ jobs:
       # The live suite (test_live_services / test_dashboard_e2e /
       # test_smoke_playwright) needs a running stack and lives in live.yml.
       - name: Run tests
-        run: pytest -m "not live"
+        # One stuck test fails with its name and stack instead of blocking the job for hours.
+        run: pytest -m "not live" --timeout=180
       - name: Type check (strict files)
         run: mypy web/app.py llm_benchmark_suite.py
       - name: Type check (lenient files)

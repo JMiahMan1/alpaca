@@ -246,6 +246,15 @@ def _job_env(env: dict[str, str] | None = None) -> dict[str, str]:
     return base
 
 
+def _feed_prompt(proc: subprocess.Popen, prompt: str) -> None:
+    """Write the whole prompt to the worker's stdin and close it, so the worker sees its end."""
+    if proc.stdin is None:
+        return
+    # A worker that already exited leaves a closed pipe; its exit code tells the story.
+    with contextlib.suppress(OSError, ValueError), proc.stdin:
+        proc.stdin.write(prompt)
+
+
 def _nice_process(proc: subprocess.Popen[Any]) -> None:
     """Lower the process priority to nice 10, ignoring errors.
 
@@ -664,11 +673,9 @@ class OpenCodeClient:
                 env=job_env,
             )
             _nice_process(proc)  # below the API server
-            try:
-                proc.communicate(input=prompt, timeout=5.0)
-            except subprocess.TimeoutExpired:
-                # If stdin write times out, the process continues without the prompt.
-                pass
+            # Hand the prompt over beside the run: a worker that is slow to start
+            # must neither lose part of a long prompt nor hold up the supervisor.
+            threading.Thread(target=_feed_prompt, args=(proc, prompt), daemon=True).start()
         return RunHandle(proc, log_path)
 
     def sessions_in_worktree(self, worktree: str, *, cwd: str | None = None) -> list[dict[str, Any]]:

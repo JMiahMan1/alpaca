@@ -1086,3 +1086,23 @@ def test_a_huge_change_still_fits_one_argument_and_hides_no_file():
     prompt = build_review_prompt({"brief": "\u00e9" * 16_000, "diff": "\u00e9" * 80_000, "report": {"x": "y" * 90_000}})
     assert len(prompt.encode()) < PROMPT_MAX_BYTES + 200 < 131_072
     assert "CUT HERE" in prompt
+
+
+def test_reconcile_pushed_jobs_unmerged_commit_on_top_of_main_stays_awaiting_review(tmp_path, monkeypatch):
+    """The usual case: main is on the remote and the job's commit is not. It must never count as pushed."""
+    wt = init_worktree(tmp_path / "wt")
+    base = git_head(wt)
+    origin = _make_bare_origin(tmp_path)
+    _push_commit(wt, origin)
+    commit_file(wt, "feature.txt", "feature\n", "Add the new feature here for testing")
+    sha = git_head(wt)
+
+    store = make_store(tmp_path)
+    job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=str(wt))
+    add_commit_event(store, job_id, sha)
+
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(wt)))
+    result = api.reconcile_pushed_jobs(fetch=True, search_roots=[str(tmp_path)])
+    assert result["reconciled"] == 0
+    row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert row["state"] == "awaiting_review"

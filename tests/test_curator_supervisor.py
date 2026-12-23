@@ -8,6 +8,7 @@ healthy work that must not be killed, and exit zero is not done.
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -999,31 +1000,31 @@ def test_the_harness_launcher_continues_a_carried_session(tmp_path):
     assert fresh.session_id == ""
 
 
-def test_opencode_run_passes_the_session_to_continue(monkeypatch, tmp_path):
-    import subprocess as sp
-
+def test_opencode_run_passes_the_session_and_the_whole_prompt(tmp_path):
+    """A real child that starts slowly still reads every byte, and run() does not wait for it."""
     from curator.harness import OpenCodeClient
 
-    seen: dict[str, Any] = {}
+    fake = tmp_path / "opencode"
+    fake.write_text(
+        "#!/bin/sh\nsleep 0.5\ncat > prompt.txt\nprintf '%s\\n' \"$@\" > argv.txt\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    prompt = "read this\n" * 30_000  # far beyond one pipe buffer
+    client = OpenCodeClient(binary=str(fake))
+    log = tmp_path / "run.log"
 
-    class P:
-        pid = os.getpid()
+    started = time.monotonic()
+    handle = client.run("m/x", prompt, cwd=str(tmp_path), log_path=str(log), session_id="ses_1")
+    assert time.monotonic() - started < 0.4
+    assert handle.proc.wait(timeout=20) == 0
+    assert (tmp_path / "prompt.txt").read_text(encoding="utf-8") == prompt
+    assert (tmp_path / "argv.txt").read_text().split() == ["run", "--auto", "-m", "m/x", "-s", "ses_1"]
 
-        def __init__(self, argv, **_kw):
-            seen["argv"] = argv
-            seen["stdin_text"] = _kw.get("stdin_text", "")
-
-        def communicate(self, input=None, timeout=None):
-            seen["communicate_input"] = input
-            return ("", "")
-
-    monkeypatch.setattr(sp, "Popen", P)
-    OpenCodeClient(binary="opencode").run("m/x", "go", cwd=str(tmp_path), session_id="ses_1")
-    assert seen["argv"] == ["opencode", "run", "--auto", "-m", "m/x", "-s", "ses_1"]
-    assert seen["communicate_input"] == "go"
-    OpenCodeClient(binary="opencode").run("m/x", "go", cwd=str(tmp_path))
-    assert seen["argv"] == ["opencode", "run", "--auto", "-m", "m/x"]
-    assert seen["communicate_input"] == "go"
+    handle = client.run("m/x", "go", cwd=str(tmp_path), log_path=str(log))
+    assert handle.proc.wait(timeout=20) == 0
+    assert (tmp_path / "prompt.txt").read_text(encoding="utf-8") == "go"
+    assert (tmp_path / "argv.txt").read_text().split() == ["run", "--auto", "-m", "m/x"]
 
 
 # ------------------------------------------------- rejected finishes, silence

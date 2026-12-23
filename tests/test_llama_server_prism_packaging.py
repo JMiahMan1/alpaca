@@ -125,7 +125,8 @@ def test_prism_memory_caps_agree_at_40g(services):
 
 def test_prism_reserves_all_gpus(services):
     devices = services[PRISM_SERVICE]["deploy"]["resources"]["reservations"]["devices"]
-    assert any(d["driver"] == "cdi" and d.get("device_ids") == ["nvidia.com/gpu=all"] and "gpu" in d["capabilities"] for d in devices)
+    want = ["${GPU_PRISM:-nvidia.com/gpu=all}"]
+    assert any(d["driver"] == "cdi" and d.get("device_ids") == want and "gpu" in d["capabilities"] for d in devices)
 
 
 def test_prism_publishes_host_8083_without_taking_the_audio_port(services):
