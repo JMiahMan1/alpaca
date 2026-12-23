@@ -560,7 +560,7 @@ code, pre, .curator-diff-line-text, #curator-editor-textarea {
     align-items: center;
     gap: 0.4rem;
     padding: 0 0.5rem;
-    min-width: 118px;
+    min-width: 58px;
     flex-shrink: 0;
     border: none;
     background: transparent;
@@ -569,8 +569,19 @@ code, pre, .curator-diff-line-text, #curator-editor-textarea {
     font-size: 0.7rem;
     cursor: pointer;
     user-select: none;
-    min-height: 44px;
+    height: 22px;
+    position: relative;
     transition: background var(--cr-speed) ease, color var(--cr-speed) ease;
+}
+
+.curator-diff-line-gutter::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    cursor: pointer;
 }
 
 .curator-diff-line-gutter:hover { color: var(--cr-text-strong); background: var(--cr-accent-soft); }
@@ -591,6 +602,7 @@ code, pre, .curator-diff-line-text, #curator-editor-textarea {
     color: var(--cr-text-faint);
     opacity: 0;
     transition: opacity var(--cr-speed) ease, color var(--cr-speed) ease;
+    flex-shrink: 0;
 }
 
 .curator-diff-line-gutter:hover .curator-comment-toggle,
