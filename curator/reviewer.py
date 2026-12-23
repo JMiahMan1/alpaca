@@ -404,7 +404,7 @@ def rank_reviewer_routes(
             # Sort by review rating using efficient lookup (Point 3)
             native_to_rating = _build_native_rating_lookup(roster) if roster else {}
             independent_candidates.sort(
-                key=lambda r: _get_review_rating(native_to_rating, _native_id(r)),
+                key=lambda r: _get_review_rating(native_to_rating, _native_id(r), roster),
                 reverse=True
             )
             chosen = independent_candidates[0]
@@ -414,8 +414,12 @@ def rank_reviewer_routes(
                 job["reviewer_model_selected"] = chosen.get("native_id", "unknown")
                 job["reviewer_selected_after_wait"] = True
                 job["reviewer_wait_minutes"] = int(wait_seconds / 60)
+                store.append_event(
+                    job_id,
+                    "REVIEWER_SELECTED_AFTER_WAIT",
+                    {"native_id": chosen.get("native_id", "unknown"), "wait_minutes": job["reviewer_wait_minutes"]},
+                )
             except Exception:
-                pass
                 pass
 
             # De-duplicate by native_id while preserving order.
