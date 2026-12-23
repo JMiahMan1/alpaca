@@ -96,10 +96,11 @@ from .api import (
     CuratorAPI,
     LocalProbeBusy,
     RunRequest,
+    _redact_line,
     default_probe_executor,
     job_artifact_dir,
     make_harness_launcher,
-    _redact_line,
+    subscription_harness_allowed,
 )
 from .catalog import LOCAL_OPENCODE_PROVIDER, LOCAL_PRIVACY_CLASS, _strip_local_prefix
 from .chat import (
@@ -370,6 +371,17 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
     if not isinstance(harness, str) or harness not in HARNESS_NAMES:
         raise HTTPException(
             status_code=422, detail=f"harness must be one of: {', '.join(HARNESS_NAMES)}"
+        )
+    # Free models first: a subscription or paid harness is never chosen unless
+    # the operator named it in CURATOR_SUBSCRIPTION_HARNESSES. Refuse at the
+    # gate so a job can never be queued onto a paid harness by accident.
+    if not subscription_harness_allowed(harness):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"harness {harness!r} uses a subscription or paid key; set "
+                "CURATOR_SUBSCRIPTION_HARNESSES to allow it"
+            ),
         )
 
     raw_title = body.get("title")
