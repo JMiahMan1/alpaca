@@ -1763,6 +1763,84 @@
                          @media (max-width: 480px) {
                              #view-curator-review .curator-review-verdict-actions .btn { flex:1 1 100%; }
                          }
+                         /* Verdict confirmation panel */
+                         .curator-verdict-panel {
+                             position: fixed;
+                             inset: 0;
+                             background: rgba(2, 6, 23, 0.85);
+                             display: flex;
+                             align-items: center;
+                             justify-content: center;
+                             z-index: 2000;
+                             padding: 1rem;
+                             backdrop-filter: blur(4px);
+                         }
+                         .curator-verdict-panel.d-none { display: none; }
+                         .curator-verdict-panel > div {
+                             background: rgba(15, 23, 42, 0.95);
+                             border: 1px solid rgba(148, 163, 184, 0.2);
+                             border-radius: 14px;
+                             padding: 1.5rem;
+                             max-width: 480px;
+                             width: 100%;
+                             box-shadow: 0 20px 40px rgba(0, 0, 0, 0.4);
+                             animation: curator-panel-in 0.15s ease;
+                         }
+                         @keyframes curator-panel-in {
+                             from { opacity: 0; transform: scale(0.95) translateY(10px); }
+                             to { opacity: 1; transform: scale(1) translateY(0); }
+                         }
+                         .curator-verdict-panel h3 {
+                             color: #f8fafc;
+                             font-size: 1.1rem;
+                             font-weight: 600;
+                             margin: 0 0 0.5rem 0;
+                         }
+                         .curator-verdict-panel .curator-muted {
+                             color: #94a3b8;
+                             font-size: 0.85rem;
+                             line-height: 1.5;
+                             margin: 0 0 1rem 0;
+                         }
+                         .curator-verdict-input-wrapper {
+                             margin-bottom: 1rem;
+                         }
+                         .curator-verdict-input-label {
+                             display: block;
+                             color: #cbd5e1;
+                             font-size: 0.75rem;
+                             font-weight: 500;
+                             margin-bottom: 0.35rem;
+                         }
+                         .curator-verdict-input {
+                             background: #0f172a;
+                             border: 1px solid rgba(148, 163, 184, 0.28);
+                             color: #e2e8f0;
+                             border-radius: 8px;
+                             padding: 0.5rem 0.75rem;
+                             font-size: 0.8rem;
+                             font-family: inherit;
+                             resize: vertical;
+                             width: 100%;
+                             box-sizing: border-box;
+                         }
+                         .curator-verdict-input:focus {
+                             outline: none;
+                             border-color: #38bdf8;
+                             box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.2);
+                         }
+                         .curator-verdict-input[aria-invalid="true"] {
+                             border-color: #f87171;
+                         }
+                         .curator-verdict-actions {
+                             display: flex;
+                             gap: 0.5rem;
+                             justify-content: flex-end;
+                         }
+                         .curator-verdict-actions .btn {
+                             min-width: 100px;
+                             min-height: 44px;
+                         }
                      </style>
                      <div class="curator-review-header">
                          <div>

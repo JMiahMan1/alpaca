@@ -797,24 +797,25 @@ function renderVerdictBar() {
     bar.appendChild(actions);
 }
 
-async function submitVerdict(verdict) {
-    // Ask for confirmation for approve/disapprove
-    if (verdict === 'approve') {
-        const confirmed = confirm('Approve this change? This does not merge or deploy - it records your approval for the Curator.');
+async function submitVerdict(verdict, extraBody) {
+    // Show confirmation panel for approve/disapprove/send_back
+    if (verdict === 'approve' || verdict === 'disapprove' || verdict === 'send_back') {
+        const confirmed = await showVerdictPanel(verdict);
         if (!confirmed) return;
-    }
-    if (verdict === 'disapprove') {
-        const reason = prompt('Reason for disapproval (required):');
-        if (!reason || !reason.trim()) return;
-        // Include reason in body
+        // For disapprove, the reason is in extraBody from the panel
+        if (verdict === 'disapprove') {
+            extraBody = { ...extraBody, body: confirmed.reason };
+        } else if (verdict === 'send_back') {
+            extraBody = { ...extraBody, body: confirmed.body };
+        }
     }
     
-    // For send_back, require body or comment
+    // For send_back, require body or comment (checked in panel, but double-check)
     if (verdict === 'send_back') {
         const hasComments = reviewState.comments.some(c => !c.resolved);
-        const body = prompt('Fix suggestions (optional):');
+        const body = extraBody?.body;
         if (!body && !hasComments) {
-            alert('Send back requires at least one comment or a fix suggestion.');
+            setStatus('Send back requires at least one comment or a fix suggestion.', true);
             return;
         }
     }
@@ -825,7 +826,7 @@ async function submitVerdict(verdict) {
         const idempotencyKey = `${reviewState.jobId}-${verdict}-${Date.now()}`;
         await postJson(`jobs/${encodeURIComponent(reviewState.jobId)}/verdict`, {
             verdict,
-            body: verdict === 'disapprove' ? prompt('Reason for disapproval (required):') || '' : '',
+            body: extraBody?.body || '',
             head_sha: reviewState.headSha,
             idempotency_key: idempotencyKey,
         });
@@ -846,6 +847,109 @@ async function submitVerdict(verdict) {
     } finally {
         showLoading(false);
     }
+}
+
+// Show in-page verdict confirmation panel (replaces confirm/prompt)
+function showVerdictPanel(verdict) {
+    return new Promise((resolve) => {
+        const panel = createElement('div', 'curator-verdict-panel d-none');
+        panel.setAttribute('role', 'dialog');
+        panel.setAttribute('aria-modal', 'true');
+        panel.setAttribute('aria-labelledby', 'curator-verdict-title');
+        
+        let title, message, showInput = false, inputLabel = '', inputPlaceholder = '', inputRequired = false;
+        
+        switch (verdict) {
+            case 'approve':
+                title = 'Approve this change?';
+                message = 'This records your approval for the Curator. It does not merge or deploy.';
+                break;
+            case 'disapprove':
+                title = 'Disapprove this change?';
+                message = 'A reason is required.';
+                showInput = true;
+                inputLabel = 'Reason for disapproval';
+                inputPlaceholder = 'Enter reason...';
+                inputRequired = true;
+                break;
+            case 'send_back':
+                title = 'Send back to AI with fix suggestions?';
+                message = 'Optional: provide specific fix suggestions. At least one comment or suggestion is required.';
+                showInput = true;
+                inputLabel = 'Fix suggestions (optional)';
+                inputPlaceholder = 'Describe the fixes needed...';
+                inputRequired = false;
+                break;
+        }
+        
+        const titleEl = createElement('h3', null, title, { id: 'curator-verdict-title' });
+        const msgEl = createElement('p', 'curator-muted', message);
+        
+        const inputWrapper = createElement('div', 'curator-verdict-input-wrapper');
+        let textarea;
+        if (showInput) {
+            const label = createElement('label', 'curator-verdict-input-label', inputLabel);
+            textarea = createElement('textarea', 'curator-verdict-input', '', {
+                attributes: { placeholder: inputPlaceholder, maxlength: '2000', 'aria-label': inputLabel, rows: '3', required: inputRequired }
+            });
+            textarea.style.minHeight = '80px';
+            textarea.style.width = '100%';
+            textarea.style.boxSizing = 'border-box';
+            inputWrapper.append(label, textarea);
+        }
+        
+        const actions = createElement('div', 'curator-verdict-actions');
+        const confirmBtn = createElement('button', 'btn btn-primary', 'Confirm', {
+            attributes: { type: 'button' }
+        });
+        confirmBtn.style.minWidth = '100px';
+        confirmBtn.style.minHeight = '44px';
+        
+        const cancelBtn = createElement('button', 'btn btn-secondary', 'Go back', {
+            attributes: { type: 'button' }
+        });
+        cancelBtn.style.minWidth = '100px';
+        cancelBtn.style.minHeight = '44px';
+        
+        actions.append(cancelBtn, confirmBtn);
+        panel.append(titleEl, msgEl, inputWrapper, actions);
+        
+        // Add to document
+        document.body.appendChild(panel);
+        panel.classList.remove('d-none');
+        if (textarea) textarea.focus();
+        
+        const cleanup = () => {
+            panel.classList.add('d-none');
+            setTimeout(() => panel.remove(), 150);
+        };
+        
+        confirmBtn.onclick = () => {
+            if (showInput && inputRequired && (!textarea.value.trim())) {
+                textarea.setAttribute('aria-invalid', 'true');
+                textarea.focus();
+                return;
+            }
+            const result = showInput ? { reason: textarea.value.trim(), body: textarea.value.trim() } : true;
+            cleanup();
+            resolve(result);
+        };
+        
+        cancelBtn.onclick = () => {
+            cleanup();
+            resolve(false);
+        };
+        
+        // Close on Escape
+        const handleEscape = (e) => {
+            if (e.key === 'Escape') {
+                cleanup();
+                document.removeEventListener('keydown', handleEscape);
+                resolve(false);
+            }
+        };
+        document.addEventListener('keydown', handleEscape);
+    });
 }
 
 // Open the file editor for "Change code myself"
