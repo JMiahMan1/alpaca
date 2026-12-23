@@ -611,10 +611,10 @@ class ModelRoster:
                 # Provider issue - track separately but don't count against model
                 stat["provider_failure"] += 1
             else:
-                # Unknown error class - count conservatively
-                stat["attempts"] += 1
-                stat["samples"] += 1
-                stat["failed"] += 1
+                # Unknown error class - do not count against model capability.
+                # Provider limits, lost connections, cancelled jobs, Curator restarts,
+                # and very short attempts are not the model's fault.
+                pass
 
             # Time (for finished attempts only)
             if error_class == "ok":
