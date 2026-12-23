@@ -109,12 +109,13 @@ def author_models(curator: Any, job: dict[str, Any]) -> set[str]:
 def rank_reviewer_routes(
     curator: Any, job: dict[str, Any], *, limit: int = MAX_REVIEWER_ATTEMPTS
 ) -> list[dict[str, Any]]:
-    """Rank independent reviewer candidates for one job.
+    """Rank independent reviewer candidates for one job by review rating.
 
-    Returns up to ``limit`` route dicts, highest-rated healthy independent
+    Returns up to ``limit`` route dicts, highest review-rated healthy independent
     route first. The job's author model is excluded when other candidates
     exist. Privacy is strictly enforced: a private job only ever sees local
-    routes, so no hosted fallback leak.
+    routes, so no hosted fallback leak. Models rated below the author for review
+    are dropped; if none is left, wait (return empty) as today.
 
     Candidates come from ``policy.select`` with ``kind='reasoning_planning'``,
     ``free_only=True`` and real ``bootstrap_scores``. Routes whose probe state
@@ -122,6 +123,7 @@ def rank_reviewer_routes(
     are filtered out, and routes with a verified ok probe state
     (``tool_state == 'ok'`` or ``text_state == 'ok'``) are boosted ahead of
     unknown-probe routes while preserving policy ranking within each group.
+    Then sorted by review rating (descending).
     """
     authors = author_models(curator, job)
     privacy = str(job.get("privacy") or "private")
@@ -193,16 +195,39 @@ def rank_reviewer_routes(
     verified = [r for r in candidates if is_verified_ok(r)]
     unknown = [r for r in candidates if not is_verified_ok(r)]
     ordered = verified + unknown
-    ordered.sort(key=lambda route: not is_strong_reviewer(route))
+
+    # Get author's review rating from roster (if available)
+    author_review_rating = 0.0
+    roster = getattr(curator, "roster", None)
+    if roster:
+        for author_native_id in authors:
+            # Find card by native_id
+            for card in roster.get_all_cards().values():
+                if card.native_id == author_native_id:
+                    author_review_rating = max(author_review_rating, card.get_rating("review") or 0.0)
+
+    # Sort by review rating (descending), drop models rated below author
+    def review_rating(route: dict[str, Any]) -> float:
+        if not roster:
+            return 0.0
+        native = _native_id(route)
+        for card in roster.get_all_cards().values():
+            if card.native_id == native:
+                return card.get_rating("review") or 0.0
+        return 0.0
+
+    ordered.sort(key=lambda route: review_rating(route), reverse=True)
+
+    # Drop models rated below the author for review (strictly below)
+    ordered = [r for r in ordered if review_rating(r) >= author_review_rating]
 
     # Exclude the author model when other candidates exist.
+    # Authors are native_ids from HEARTBEAT/DONE events
     result: list[dict[str, Any]] = []
     others = [r for r in ordered if _native_id(r) not in authors]
     if others:
         result.extend(others)
-    elif ordered:
-        # The author is the only candidate: keep it rather than returning none.
-        result.extend(ordered)
+    # If no others, return empty (wait) - do not accept weaker reviewer
 
     # De-duplicate by native_id while preserving order.
     seen: set[str] = set()

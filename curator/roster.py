@@ -28,11 +28,13 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
+from .scoring import STRENGTH_ORDER, job_track_record, track_key, track_points, track_reference
 from .store import Store, utc_now_iso
 
 log = logging.getLogger("curator.roster")
@@ -57,41 +59,53 @@ KIND_TO_SKILL = {
     "writing": "coding",
 }
 
-# Family strength priors (from scoring.py STRENGTH_ORDER)
-# These are the baseline ratings per family per skill before any measurements
-FAMILY_PRIORS: dict[str, dict[str, float]] = {
-    "deepseek-v4.1-flash": {"coding": 75, "review": 70, "planning": 75, "long_context": 70, "vision": 40},
-    "kimi-k3": {"coding": 70, "review": 65, "planning": 70, "long_context": 65, "vision": 35},
-    "glm-5.3": {"coding": 72, "review": 68, "planning": 72, "long_context": 68, "vision": 35},
-    "flint": {"coding": 80, "review": 75, "planning": 78, "long_context": 70, "vision": 35},
-    "nemotron": {"coding": 70, "review": 75, "planning": 80, "long_context": 85, "vision": 40},
-    "nemotron-3-ultra": {"coding": 75, "review": 80, "planning": 85, "long_context": 90, "vision": 40},
-    "gemini": {"coding": 68, "review": 65, "planning": 70, "long_context": 75, "vision": 45},
-    "north-mini": {"coding": 45, "review": 40, "planning": 40, "long_context": 40, "vision": 30},
-    "qwen3": {"coding": 65, "review": 60, "planning": 62, "long_context": 60, "vision": 50},
-    "qwen4": {"coding": 72, "review": 68, "planning": 70, "long_context": 75, "vision": 55},
-    "llama": {"coding": 60, "review": 55, "planning": 58, "long_context": 60, "vision": 35},
-    "local": {"coding": 65, "review": 60, "planning": 65, "long_context": 60, "vision": 40},
-}
-
+# Default prior when no family strength is known (0-100 scale)
 DEFAULT_PRIOR: dict[str, float] = {"coding": 50, "review": 50, "planning": 50, "long_context": 50, "vision": 30}
 
+# Prior weight for Bayesian shrinkage (equivalent to 5 samples)
+PRIOR_WEIGHT = 5
 
-def _family_of(native_id: str) -> str:
-    """Extract family from native_id, matching scoring.py logic."""
-    family = native_id.split(":")[0]
-    for prefix in ("opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/", "cohere/", "cline-pass/", "cloudflare-workers-ai/", "local/"):
-        family = family.removeprefix(prefix)
-    return family
+# Error classes that reflect the model's own work (not provider issues)
+MODEL_ERROR_CLASSES = frozenset({
+    "ok",
+    "verification_failed",
+    "unknown",
+    "stalled",
+    "looping",
+    "timeout",
+    "caller_error",
+    "invalid_brief",
+})
 
+# Error classes that are provider issues (don't reflect on model capability)
+PROVIDER_ERROR_CLASSES = frozenset({
+    "quota_exhausted",
+    "paid_only",
+    "cancelled",
+    "capacity_limited",
+    "rate_limited",
+    "unavailable",
+    "credit_error",
+    "auth_error",
+    "transport_error",
+    "transport_error_exhausted",
+})
 
-def _get_family_prior(family: str) -> dict[str, float]:
-    """Get prior ratings for a family, with fuzzy matching."""
-    family_lower = family.lower()
-    for key, priors in FAMILY_PRIORS.items():
-        if key.lower() in family_lower or family_lower in key.lower():
-            return priors
-    return DEFAULT_PRIOR
+# Review decisions that count as "sent back" (model needs to fix work)
+REVIEW_SENT_BACK_DECISIONS = frozenset({
+    "rejected",
+    "accepted_with_fixes",
+    "ai_issues_found",
+    "sent_back",  # legacy, kept for compatibility
+})
+
+# Review decisions that count as "accepted" (work was approved)
+REVIEW_ACCEPTED_DECISIONS = frozenset({
+    "accepted",
+    "ai_reviewed_committed",
+    "committed_and_pushed",
+    "accepted_with_fixes",  # person accepted with fixes - counts as approval
+})
 
 
 @dataclass
@@ -302,7 +316,7 @@ class ModelRoster:
         """Build a ModelCard from a route record (real columns only)."""
         model_id = str(route.get("model_id") or route.get("native_id") or route["id"])
         native_id = str(route.get("native_id") or "")
-        family = str(route.get("family") or _family_of(native_id))
+        family = str(route.get("family") or self._family_of(native_id))
         card_json = route.get("card_json")
         card_data = {}
         if card_json:
@@ -323,14 +337,21 @@ class ModelRoster:
                 "text_at": state.text_at,
                 "tool_at": state.tool_at,
             }
-            # Check cooling from route_health
+            # Check cooling from route_health - only cooling if cooldown_until > now
             health = self.store.fetchone(
                 "SELECT cooldown_until FROM route_health WHERE route_id=?",
                 (str(route["id"]),)
             )
             if health and health.get("cooldown_until"):
-                is_cooling = True
-                cooling_until = health["cooldown_until"]
+                # Only cooling if cooldown_until is in the future
+                try:
+                    cooldown_time = datetime.fromisoformat(health["cooldown_until"].replace("Z", "+00:00"))
+                    now = datetime.now(UTC)
+                    if cooldown_time > now:
+                        is_cooling = True
+                        cooling_until = health["cooldown_until"]
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -363,6 +384,13 @@ class ModelRoster:
             is_cooling=is_cooling,
             cooling_until=cooling_until,
         )
+
+    def _family_of(self, native_id: str) -> str:
+        """Extract family from native_id, matching scoring.py logic."""
+        family = native_id.split(":")[0]
+        for prefix in ("opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/", "cohere/", "cline-pass/", "cloudflare-workers-ai/", "local/"):
+            family = family.removeprefix(prefix)
+        return family
 
     def _load_measured_data(self) -> None:
         """Load measured outcomes from observations, scores, attempts, reviews."""
@@ -412,12 +440,20 @@ class ModelRoster:
                         "samples": row["sample_size"],
                     })
 
-        # Load job outcomes (attempts, reviews)
+        # Load job outcomes (attempts, reviews) - single query per table
         self._load_job_outcomes()
 
+        # Load track record from our own jobs (scoring.py job_track_record)
+        self._load_track_record()
+
     def _load_job_outcomes(self) -> None:
-        """Load measured job outcomes per model per kind."""
-        # Get attempts with their route and job outcome
+        """Load measured job outcomes per model per kind.
+
+        Count only attempts that say something about the model's work.
+        Provider issues (quota, paid, cancelled, capacity) are not the model's fault.
+        Review verdict belongs to the model that did the work (HEARTBEAT/DONE events).
+        """
+        # Get attempts with their route and job outcome - single query
         rows = self.store.fetchall(
             """
             SELECT a.route_id, a.job_id, a.attempt_number, a.error_class, a.result_class,
@@ -432,19 +468,7 @@ class ModelRoster:
             """
         )
 
-        # Aggregate per model per kind
-        stats: dict[str, dict[str, dict[str, Any]]] = defaultdict(lambda: defaultdict(lambda: {
-            "attempts": 0,
-            "finished": 0,
-            "failed": 0,
-            "stalled": 0,
-            "review_sent_back": 0,
-            "rework_rounds": 0,
-            "total_time_s": 0.0,
-            "samples": 0,
-        }))
-
-        # Also load reviews for rework rounds
+        # Get reviews - single query
         review_rows = self.store.fetchall(
             """
             SELECT r.job_id, r.round, r.decision, r.reviewer_route_id, r.created_at,
@@ -455,9 +479,36 @@ class ModelRoster:
             """
         )
 
+        # Get models that worked on each job from HEARTBEAT and DONE events
+        work_models = self.store.fetchall(
+            """
+            SELECT DISTINCT job_id, json_extract(payload_json, '$.native_id') AS native_id
+            FROM job_events
+            WHERE type IN ('HEARTBEAT', 'DONE') AND json_extract(payload_json, '$.native_id') IS NOT NULL
+            """
+        )
+        job_work_models: dict[str, list[str]] = defaultdict(list)
+        for row in work_models:
+            job_work_models[str(row["job_id"])].append(str(row["native_id"]))
+
+        # Build review lookup by job_id -> list of (decision, worker_native_id)
         review_by_job: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for rr in review_rows:
             review_by_job[str(rr["job_id"])].append(dict(rr))
+
+        # Aggregate per model per kind
+        stats: dict[str, dict[str, dict[str, Any]]] = defaultdict(lambda: defaultdict(lambda: {
+            "attempts": 0,
+            "finished": 0,
+            "failed": 0,
+            "stalled": 0,
+            "provider_failure": 0,
+            "review_sent_back": 0,
+            "review_accepted": 0,
+            "rework_rounds": 0,
+            "total_time_s": 0.0,
+            "samples": 0,
+        }))
 
         for row in rows:
             model_id = str(row["model_id"] or row["native_id"] or "")
@@ -465,34 +516,53 @@ class ModelRoster:
                 continue
             kind = str(row["kind"] or "unknown")
             stat = stats[model_id][kind]
-            stat["attempts"] += 1
-            stat["samples"] += 1
 
             error_class = str(row["error_class"] or "")
-            if error_class == "ok":
-                stat["finished"] += 1
-            elif error_class in ("stalled", "looping", "timeout"):
-                stat["stalled"] += 1
+            # Only count attempts that reflect on the model's capability
+            if error_class in MODEL_ERROR_CLASSES:
+                stat["attempts"] += 1
+                stat["samples"] += 1
+                if error_class == "ok":
+                    stat["finished"] += 1
+                elif error_class in ("stalled", "looping", "timeout"):
+                    stat["stalled"] += 1
+                else:
+                    stat["failed"] += 1
+            elif error_class in PROVIDER_ERROR_CLASSES:
+                # Provider issue - track separately but don't count against model
+                stat["provider_failure"] += 1
             else:
+                # Unknown error class - count conservatively
+                stat["attempts"] += 1
+                stat["samples"] += 1
                 stat["failed"] += 1
 
-            # Time
-            try:
-                start = datetime.fromisoformat(str(row["started_at"]).replace("Z", "+00:00"))
-                end = datetime.fromisoformat(str(row["ended_at"]).replace("Z", "+00:00"))
-                stat["total_time_s"] += (end - start).total_seconds()
-            except Exception:
-                pass
+            # Time (for finished attempts only)
+            if error_class == "ok":
+                try:
+                    start = datetime.fromisoformat(str(row["started_at"]).replace("Z", "+00:00"))
+                    end = datetime.fromisoformat(str(row["ended_at"]).replace("Z", "+00:00"))
+                    stat["total_time_s"] += (end - start).total_seconds()
+                except Exception:
+                    pass
 
-            # Reviews
+            # Reviews - verdict belongs to the model that did the work
             job_id = str(row["job_id"])
             if job_id in review_by_job:
-                reviews = review_by_job[job_id]
-                for rev in reviews:
-                    if rev.get("decision") in ("needs_fixes", "rejected"):
-                        stat["review_sent_back"] += 1
-                    if rev.get("round", 0) > 1:
-                        stat["rework_rounds"] += rev.get("round", 1) - 1
+                work_native_ids = job_work_models.get(job_id, [model_id])
+                for rev in review_by_job[job_id]:
+                    # The review verdict applies to the model that did the work
+                    # (the worker model, not the reviewer model)
+                    for worker_native_id in work_native_ids:
+                        if worker_native_id == model_id:
+                            decision = str(rev.get("decision") or "")
+                            if decision in REVIEW_SENT_BACK_DECISIONS:
+                                stat["review_sent_back"] += 1
+                            elif decision in REVIEW_ACCEPTED_DECISIONS:
+                                stat["review_accepted"] += 1
+                            if rev.get("round", 0) > 1:
+                                stat["rework_rounds"] += rev.get("round", 1) - 1
+                            break
 
         # Write measured data to cards
         for model_id, kinds in stats.items():
@@ -500,7 +570,8 @@ class ModelRoster:
             if not card:
                 continue
             for kind, stat in kinds.items():
-                if stat["attempts"] == 0:
+                total_attempts = stat["attempts"] + stat["provider_failure"]
+                if total_attempts == 0:
                     continue
                 success_rate = stat["finished"] / stat["attempts"] if stat["attempts"] > 0 else 0
                 avg_time = stat["total_time_s"] / stat["finished"] if stat["finished"] > 0 else 0
@@ -512,7 +583,9 @@ class ModelRoster:
                         "finished": stat["finished"],
                         "failed": stat["failed"],
                         "stalled": stat["stalled"],
+                        "provider_failure": stat["provider_failure"],
                         "review_sent_back": stat["review_sent_back"],
+                        "review_accepted": stat["review_accepted"],
                         "rework_rounds": stat["rework_rounds"],
                         "source": "measured",
                         "samples": stat["attempts"],
@@ -525,49 +598,65 @@ class ModelRoster:
                         "finished": stat["finished"],
                         "failed": stat["failed"],
                         "stalled": stat["stalled"],
+                        "provider_failure": stat["provider_failure"],
                         "review_sent_back": stat["review_sent_back"],
+                        "review_accepted": stat["review_accepted"],
                         "rework_rounds": stat["rework_rounds"],
                         "source": "measured",
                         "samples": stat["attempts"],
                     }
 
+    def _load_track_record(self) -> None:
+        """Load track record from our own jobs using scoring.py functions."""
+        try:
+            track = job_track_record(self.store)
+            reference = track_reference(track)
+            for model_id, card in self._cards.items():
+                key = track_key(card.native_id or model_id)
+                record = track.get(key)
+                if record:
+                    card.measured["track"] = {
+                        "minutes": record.minutes,
+                        "jobs": record.jobs,
+                        "finished": record.finished,
+                        "fallthroughs": record.fallthroughs,
+                        "expected_minutes_per_finished_job": record.expected_minutes(reference),
+                        "points": track_points(record, reference),
+                        "source": "track_record",
+                        "samples": record.finished,
+                    }
+        except Exception as e:
+            log.warning("Failed to load track record: %s", e)
+
     def _compute_ratings(self) -> None:
-        """Compute skill ratings with Bayesian shrinkage towards family prior."""
-        # First, collect all measured scores per family per skill
-        family_skill_scores: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+        """Compute skill ratings with Bayesian shrinkage towards family strength.
 
-        for card in self._cards.values():
-            if not card.is_usable():
-                continue
-            family = card.family or "unknown"
-            for kind, measured in card.measured.items():
-                skill = KIND_TO_SKILL.get(kind)
-                if not skill:
-                    continue
-                # Use score from scores table
-                if "score" in measured and measured["score"] is not None:
-                    family_skill_scores[family][skill].append(measured["score"])
-                # Also use normalized_score from observations
-                elif "normalized_score" in measured and measured["normalized_score"] is not None:
-                    family_skill_scores[family][skill].append(measured["normalized_score"])
-                # Or raw_value as fallback
-                elif "raw_value" in measured and measured["raw_value"] is not None:
-                    family_skill_scores[family][skill].append(measured["raw_value"])
+        Formula: (mean * samples + prior * 5) / (samples + 5)
+        All scores on 0-100 scale. Prior comes from family strength order (STRENGTH_ORDER).
+        """
+        # Load track record for utility points
+        track = job_track_record(self.store)
+        track_reference(track)
 
-        # Compute family averages
-        family_avg: dict[str, dict[str, float]] = {}
-        for family, skills in family_skill_scores.items():
-            family_avg[family] = {}
-            for skill, scores in skills.items():
-                if scores:
-                    family_avg[family][skill] = sum(scores) / len(scores)
+        # Build family strength prior from STRENGTH_ORDER
+        # Position 0 = strongest (100), position N = weakest (decreasing)
+        family_strength_prior: dict[str, dict[str, float]] = {}
+        for skill in SKILLS:
+            # Map skill to kind for strength_rank
+            {v: k for k, v in KIND_TO_SKILL.items()}
+            # Use the first kind that maps to this skill
+            kind = next((k for k, v in KIND_TO_SKILL.items() if v == skill), "backend_agentic")
+            order = STRENGTH_ORDER.get(kind, ())
+            family_strength_prior[skill] = {}
+            for idx, family_pattern in enumerate(order):
+                # Strength decreases with position: 100, 90, 80, ...
+                family_strength_prior[skill][family_pattern] = max(30, 100 - idx * 10)
 
         # Now compute each card's rating per skill with shrinkage
         for card in self._cards.values():
             if not card.is_usable():
                 continue
             family = card.family or "unknown"
-            prior = _get_family_prior(family)
 
             for skill in SKILLS:
                 # Gather evidence for this card+skill
@@ -600,23 +689,39 @@ class ModelRoster:
                         evidence_sources.append("measured_success_rate")
                         evidence_samples += measured.get("attempts", 1)
 
-                # Bayesian shrinkage: weighted average of evidence and family prior
-                family_prior_score = prior.get(skill, 50)
-                family_prior_weight = 5  # equivalent to 5 samples of prior
+                # Track record points (from our own jobs)
+                if "track" in card.measured:
+                    track_points_val = card.measured["track"].get("points", 0)
+                    if track_points_val != 0:
+                        # Convert track points (-30 to +15) to 0-100 scale contribution
+                        # +15 points -> +100, -30 points -> 0, centered at 50
+                        track_score = 50 + (track_points_val / 45.0) * 50
+                        track_score = max(0, min(100, track_score))
+                        evidence_scores.append(track_score)
+                        evidence_sources.append("track_record")
+                        evidence_samples += card.measured["track"].get("finished", 1)
 
+                # Family prior from strength order
+                family_prior_score = DEFAULT_PRIOR.get(skill, 50)
+                for pattern, score in family_strength_prior.get(skill, {}).items():
+                    if pattern.lower() in family.lower():
+                        family_prior_score = score
+                        break
+
+                # Bayesian shrinkage: (mean * samples + prior * 5) / (samples + 5)
                 if evidence_scores:
-                    evidence_weight = evidence_samples
-                    shrunk_score = (sum(evidence_scores) + family_prior_score * family_prior_weight) / (evidence_weight + family_prior_weight)
+                    mean_score = sum(evidence_scores) / len(evidence_scores)
+                    shrunk_score = (mean_score * evidence_samples + family_prior_score * PRIOR_WEIGHT) / (evidence_samples + PRIOR_WEIGHT)
                 else:
                     shrunk_score = family_prior_score
-                    evidence_weight = 0
+                    evidence_samples = 0
 
-                confidence = min(1.0, evidence_weight / (evidence_weight + family_prior_weight))
+                confidence = min(1.0, evidence_samples / (evidence_samples + PRIOR_WEIGHT))
                 source = ", ".join(set(evidence_sources)) if evidence_sources else "family_prior"
 
                 # Generate evidence sentence
                 if evidence_scores:
-                    evidence = f"Based on {evidence_weight} samples from {source}, pulled toward family '{family}' prior of {family_prior_score:.0f}."
+                    evidence = f"Based on {evidence_samples} samples from {source}, pulled toward family '{family}' prior of {family_prior_score:.0f}."
                 else:
                     evidence = f"No direct measurements; using family '{family}' prior of {family_prior_score:.0f}."
 
@@ -625,9 +730,114 @@ class ModelRoster:
                     "confidence": round(confidence, 2),
                     "source": source,
                     "evidence": evidence,
-                    "samples": evidence_weight,
+                    "samples": evidence_samples,
                     "family_prior": family_prior_score,
                 }
+
+            # Compute review skill specifically from how reviews held up
+            self._compute_review_skill_from_reviews(card)
+
+    def _compute_review_skill_from_reviews(self, card: ModelCard) -> None:
+        """Compute review skill from how this model's reviews held up.
+
+        An approval that a person then rejected counts against it.
+        One that a person accepted counts for it.
+        No data: use family's normal rating, and say so.
+        """
+        # Get reviews where this model was the REVIEWER
+        review_rows = self.store.fetchall(
+            """
+            SELECT r.decision, r.job_id, r.round, j.state as job_state
+            FROM reviews r
+            JOIN jobs j ON j.id = r.job_id
+            WHERE r.reviewer_route_id IN (
+                SELECT id FROM routes WHERE model_id = ?
+            )
+            """,
+            (card.model_id,)
+        )
+
+        if not review_rows:
+            # No review data - use family prior and note it
+            family = card.family or "unknown"
+            family_prior_score = DEFAULT_PRIOR.get("review", 50)
+            for pattern, score in {
+                "deepseek-v4.1-flash": 70, "kimi-k3": 65, "glm-5.3": 68,
+                "flint": 75, "nemotron": 75, "nemotron-3-ultra": 80,
+                "gemini": 65, "north-mini": 40, "qwen3": 60, "qwen4": 68,
+                "llama": 55, "local": 60,
+            }.items():
+                if pattern.lower() in family.lower():
+                    family_prior_score = score
+                    break
+
+            card.ratings["review"] = {
+                "score": round(family_prior_score, 1),
+                "confidence": 0.0,
+                "source": "family_prior",
+                "evidence": f"No review history; using family '{family}' prior of {family_prior_score:.0f}.",
+                "samples": 0,
+                "family_prior": family_prior_score,
+            }
+            return
+
+        # Count how reviews held up
+        held_up = 0  # person accepted
+        overturned = 0  # person rejected
+        total_reviews = 0
+
+        for row in review_rows:
+            decision = str(row["decision"] or "")
+            job_state = str(row["job_state"] or "")
+            total_reviews += 1
+
+            # AI reviewer approval that was later accepted by person
+            if decision in ("ai_reviewed_committed", "approved") and job_state == "done":
+                held_up += 1
+            # AI reviewer approval that was rejected by person
+            elif decision in ("ai_reviewed_committed", "approved") and job_state in ("awaiting_review", "failed"):
+                overturned += 1
+            # AI found issues - person agreed (accepted_with_fixes or committed_and_pushed after fixup)
+            elif (decision == "ai_issues_found" and job_state in ("done", "awaiting_review")) or decision == "accepted" or decision == "committed_and_pushed":
+                held_up += 1
+            elif decision == "rejected":
+                overturned += 1
+
+        if total_reviews == 0:
+            return
+
+        # Score: proportion that held up, scaled to 0-100
+        # With shrinkage toward family prior
+        family = card.family or "unknown"
+        family_prior_score = DEFAULT_PRIOR.get("review", 50)
+        for pattern, score in {
+            "deepseek-v4.1-flash": 70, "kimi-k3": 65, "glm-5.3": 68,
+            "flint": 75, "nemotron": 75, "nemotron-3-ultra": 80,
+            "gemini": 65, "north-mini": 40, "qwen3": 60, "qwen4": 68,
+            "llama": 55, "local": 60,
+        }.items():
+            if pattern.lower() in family.lower():
+                family_prior_score = score
+                break
+
+        held_up_rate = held_up / total_reviews if total_reviews > 0 else 0.5
+        evidence_score = held_up_rate * 100
+        evidence_samples = total_reviews
+
+        shrunk_score = (evidence_score * evidence_samples + family_prior_score * PRIOR_WEIGHT) / (evidence_samples + PRIOR_WEIGHT)
+
+        confidence = min(1.0, evidence_samples / (evidence_samples + PRIOR_WEIGHT))
+        source = "review_history"
+        evidence = f"Based on {total_reviews} reviews: {held_up} held up, {overturned} overturned. Pulled toward family prior {family_prior_score:.0f}."
+
+        card.ratings["review"] = {
+            "score": round(shrunk_score, 1),
+            "confidence": round(confidence, 2),
+            "source": source,
+            "evidence": evidence,
+            "samples": evidence_samples,
+            "family_prior": family_prior_score,
+        }
 
     def _build_orchestrator_card(self) -> None:
         """Build the orchestrator's self-knowledge card."""
@@ -702,196 +912,64 @@ class ModelRoster:
         """Get the orchestrator card."""
         return self._orchestrator_card
 
-    def select_reviewer(self, job: dict[str, Any], author_model_id: str) -> ModelCard | None:
-        """Select a reviewer: higher review rating than author, different model, available now.
 
-        When none is open, wait (return None), do not accept a weaker one silently.
-        """
-        author_card = self._cards.get(author_model_id)
-        author_review_rating = author_card.get_rating("review") if author_card else 0.0
-        if author_review_rating is None:
-            author_review_rating = 0.0
 
-        # Get orchestrator review rating too
-        orch_review_rating = 0.0
-        if self._orchestrator_card:
-            orch_review_rating = self._orchestrator_card.get_rating("review") or 0.0
-            if orch_review_rating is None:
-                orch_review_rating = 0.0
-
-        min_review_rating = max(author_review_rating, orch_review_rating)
-
-        # Find candidates: available, different from author, review rating > min
-        candidates = []
-        for card in self._cards.values():
-            if not card.is_usable():
-                continue
-            if not card.is_available_now():
-                continue
-            if card.model_id == author_model_id:
-                continue
-            review_rating = card.get_rating("review") or 0.0
-            if review_rating is None:
-                review_rating = 0.0
-            if review_rating > min_review_rating:
-                # Prefer different family
-                candidates.append((review_rating, card.family != (author_card.family if author_card else ""), card))
-
-        if not candidates:
-            return None
-
-        # Sort by review rating desc, then prefer different family
-        candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        return candidates[0][2]
-
-    def select_risky_reviewers(self, job: dict[str, Any], author_model_id: str) -> list[ModelCard]:
-        """Select two reviewers for risky changes. A serious finding from one is enough."""
-        reviewers = []
-        # First reviewer: highest review rating, not author
-        first = self.select_reviewer(job, author_model_id)
-        if first:
-            reviewers.append(first)
-
-        # Second reviewer: next highest, not author, not first
-        author_card = self._cards.get(author_model_id)
-        author_review_rating = author_card.get_rating("review") if author_card else 0.0
-        if author_review_rating is None:
-            author_review_rating = 0.0
-        orch_review_rating = self._orchestrator_card.get_rating("review") if self._orchestrator_card else 0.0
-        if orch_review_rating is None:
-            orch_review_rating = 0.0
-        min_review_rating = max(author_review_rating, orch_review_rating)
-
-        candidates = []
-        for card in self._cards.values():
-            if not card.is_usable() or not card.is_available_now():
-                continue
-            if card.model_id == author_model_id or (first and card.model_id == first.model_id):
-                continue
-            review_rating = card.get_rating("review") or 0.0
-            if review_rating is None:
-                review_rating = 0.0
-            if review_rating > min_review_rating:
-                candidates.append((review_rating, card.family != (author_card.family if author_card else ""), card))
-
-        candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        if candidates:
-            reviewers.append(candidates[0][2])
-
-        return reviewers
-
-    def choose_worker(self, job: dict[str, Any], previous_failure: bool = False) -> ModelCard | None:
-        """Choose the smallest open model rated enough for this task.
-
-        After a failure, choose a higher-rated one.
-        Quick local calls for orchestration do not block/evict.
-        Local models as workers only when all free online accounts used up.
-        """
-        kind = job.get("kind", "backend_agentic")
-        privacy = job.get("privacy", "private")
-        skill = KIND_TO_SKILL.get(kind, "coding")
-
-        # Get available models
-        available = []
-        for card in self._cards.values():
-            if not card.is_usable():
-                continue
-            if not card.is_available_now():
-                continue
-            if privacy == "private" and card.privacy_class != "local":
-                continue
-            rating = card.get_rating(skill) or 0
-            min_rating = 60 if previous_failure else 50
-            if rating >= min_rating:
-                available.append(card)
-
-        if not available:
-            return None
-
-        # Sort by rating ascending for "smallest adequate" (but descending for retry)
-        def rating_key(card: ModelCard) -> float:
-            val = card.get_rating(skill) or 0
-            if isinstance(val, (int, float)):
-                return float(val)
-            return 0.0
-
-        available.sort(key=rating_key, reverse=previous_failure)
-
-        # Prefer free online first, local last (unless privacy=private)
-        if privacy == "private":
-            return available[0]
-
-        online = [c for c in available if c.privacy_class != "local"]
-        local = [c for c in available if c.privacy_class == "local"]
-
-        if (online and not previous_failure) or online:
-            return online[0]
-        elif local:
-            return local[0]
-
-        return None
-
-    def is_risky_change(self, job: dict[str, Any]) -> bool:
-        """Check if a job involves risky changes requiring two reviewers."""
-        brief = str(job.get("brief_path") or "").lower()
-        title = str(job.get("title") or "").lower()
-        text = brief + " " + title
-        risky_keywords = (
-            "login", "permissions", "alarms", "payments", "deletion",
-            "migrations", "private_data", "auth", "security", "encryption", "secrets"
-        )
-        return any(risk in text for risk in risky_keywords)
-
-    def can_self_approve(self, job: dict[str, Any], worker_model_id: str) -> tuple[bool, str]:
-        """Check if orchestrator can approve work directly (never for its own output)."""
-        if self._orchestrator_card and worker_model_id == self._orchestrator_card.model_id:
-            return False, "orchestrator cannot review its own output"
-
-        worker_card = self._cards.get(worker_model_id)
-        if not worker_card or not self._orchestrator_card:
-            return False, "missing model cards"
-
-        worker_review = worker_card.get_rating("review") or 0
-        orch_review = self._orchestrator_card.get_rating("review") or 0
-
-        if worker_review > orch_review:
-            return False, f"worker model rated higher for review ({worker_review:.0f} > {orch_review:.0f})"
-
-        return True, "ok"
-
-    def to_text_form(self, max_chars: int = 8000) -> str:
-        """Generate a short text form that fits in 8k context for orchestrator."""
+    def to_text_form(self, max_chars: int = 6000) -> str:
+        """Generate a short text form for orchestrator: who am I, best 5 open per skill,
+        best 5 coming back soon with time. Within 6000 chars. Not the whole catalog."""
         lines = []
 
         # Orchestrator identity
-        if self._orchestrator_card:
+        orchestrator_route_id = os.environ.get("CURATOR_ORCHESTRATOR_ROUTE", "").strip()
+        if self._orchestrator_card and orchestrator_route_id:
             lines.append(f"ORCHESTRATOR: {self._orchestrator_card.model_id}")
             lines.append(f"  Context: {self._orchestrator_card.context_size} tokens")
             rating_parts = [f"{k}={v.get('score', '?')}" for k, v in self._orchestrator_card.ratings.items()]
             lines.append(f"  Ratings: {', '.join(rating_parts)}")
             if self._orchestrator_card.weak_points:
                 lines.append(f"  Weak points: {', '.join(self._orchestrator_card.weak_points)}")
-            lines.append("")
+        else:
+            lines.append("ORCHESTRATOR: not set")
+        lines.append("")
 
-        # Available models
-        lines.append("AVAILABLE MODELS:")
-        for card in self._cards.values():
-            if not card.is_usable():
-                continue
-            status = "OPEN" if card.is_available_now() else ("COOLING" if card.is_cooling else "UNAVAILABLE")
-            rating_parts = [f"{k}={v.get('score', '?')}" for k, v in card.ratings.items()]
-            rating_str = ", ".join(rating_parts)
-            lines.append(f"  {card.model_id} ({card.provider_id}) [{status}]")
-            lines.append(f"    Context: {card.context_tokens or '?'}k, Tool: {card.tool_support}, Vision: {card.vision}, Free: {card.free}")
-            lines.append(f"    Ratings: {rating_str}")
-            if card.weak_points:
-                lines.append(f"    Weak: {', '.join(card.weak_points)}")
-            if card.cooling_until:
-                lines.append(f"    Free at: {card.cooling_until}")
+        # Get usable, available cards grouped by skill
+        usable_cards = [c for c in self._cards.values() if c.is_usable()]
+
+        # For each skill, show best 5 open now, then best 5 cooling with time
+        for skill in SKILLS:
+            # Filter cards that have this skill rating
+            skill_cards = [c for c in usable_cards if c.get_rating(skill) is not None]
+
+            # Open now (available)
+            open_now = [c for c in skill_cards if c.is_available_now()]
+            open_now.sort(key=lambda c: c.get_rating(skill) or 0, reverse=True)
+
+            # Cooling (coming back soon)
+            cooling = [c for c in skill_cards if c.is_cooling and c.cooling_until]
+            cooling.sort(key=lambda c: c.cooling_until or "")
+
+            lines.append(f"{skill.upper()}:")
+
+            # Best 5 open now
+            count = 0
+            for card in open_now[:5]:
+                rating = card.get_rating(skill) or 0
+                lines.append(f"  {card.model_id} ({card.provider_id}) [{rating:.0f}] OPEN")
+                count += 1
+
+            # Best 5 coming back soon
+            for card in cooling[:5 - count]:
+                rating = card.get_rating(skill) or 0
+                lines.append(f"  {card.model_id} ({card.provider_id}) [{rating:.0f}] COOLING until {card.cooling_until}")
+                count += 1
+
+            if count == 0:
+                lines.append("  (none)")
+
+            lines.append("")
 
         text = "\n".join(lines)
         if len(text) > max_chars:
-            # Reserve space for truncation marker
             marker = "\n...[truncated]"
             text = text[:max_chars - len(marker)] + marker
         return text

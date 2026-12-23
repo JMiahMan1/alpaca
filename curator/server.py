@@ -114,7 +114,6 @@ from .harness import OpenCodeClient
 from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
-<<<<<<< HEAD
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route, write_fixup_brief
 from .roster import create_roster
 from .scheduler import DISPATCH_RESCAN_S, JobDispatcher
