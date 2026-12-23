@@ -305,10 +305,53 @@ class ModelRoster:
     def _load_cards(self) -> None:
         """Load model cards from database routes table. One card per route."""
         routes = self.curator.catalog.routes()
+        
+        # Collect all route_ids for batch queries
+        route_ids = [str(route["id"]) for route in routes]
+        
+        # Batch fetch probe states for all routes - single query
+        probe_states: dict[str, dict[str, Any]] = {}
+        if route_ids:
+            placeholders = ",".join(["?"] * len(route_ids))
+            probe_rows = self.store.fetchall(
+                f"""
+                SELECT route_id, tier, state, started_at, reset_at
+                FROM probes
+                WHERE route_id IN ({placeholders}) AND state != 'probe_failed'
+                ORDER BY route_id, tier, started_at DESC
+                """,
+                tuple(route_ids),
+            )
+            # Keep only the latest per route_id + tier
+            seen: set[tuple[str, str]] = set()
+            for row in probe_rows:
+                key = (str(row["route_id"]), str(row["tier"]))
+                if key not in seen:
+                    seen.add(key)
+                    route_id = str(row["route_id"])
+                    if route_id not in probe_states:
+                        probe_states[route_id] = {}
+                    probe_states[route_id][row["tier"]] = {
+                        "state": row["state"],
+                        "started_at": row["started_at"],
+                        "reset_at": row["reset_at"],
+                    }
+        
+        # Batch fetch route_health for all routes - single query
+        health_data: dict[str, str | None] = {}
+        if route_ids:
+            placeholders = ",".join(["?"] * len(route_ids))
+            health_rows = self.store.fetchall(
+                f"SELECT route_id, cooldown_until FROM route_health WHERE route_id IN ({placeholders})",
+                tuple(route_ids),
+            )
+            for row in health_rows:
+                health_data[str(row["route_id"])] = row["cooldown_until"]
+
         for route in routes:
             route_id = str(route["id"])
             model_id = str(route.get("model_id") or route.get("native_id") or route_id)
-            card = self._build_card_from_route(route)
+            card = self._build_card_from_route(route, probe_states.get(route_id), health_data.get(route_id))
             self._cards[route_id] = card
             self._cards_by_model[model_id].append(route_id)
 
@@ -321,7 +364,12 @@ class ModelRoster:
         # Build orchestrator card
         self._build_orchestrator_card()
 
-    def _build_card_from_route(self, route: dict[str, Any]) -> ModelCard:
+    def _build_card_from_route(
+        self,
+        route: dict[str, Any],
+        probe_state_data: dict[str, Any] | None = None,
+        cooldown_until: str | None = None,
+    ) -> ModelCard:
         """Build a ModelCard from a route record (real columns only)."""
         model_id = str(route.get("model_id") or route.get("native_id") or route["id"])
         native_id = str(route.get("native_id") or "")
@@ -339,37 +387,32 @@ class ModelRoster:
             with contextlib.suppress(json.JSONDecodeError):
                 card_data = json.loads(card_json)
 
-        # Get probe state
+        # Use pre-fetched probe state (batched query)
         probe_state = None
+        if probe_state_data:
+            probe_state = {
+                "text_state": probe_state_data.get("text", {}).get("state"),
+                "tool_state": probe_state_data.get("tool_call", {}).get("state"),
+                "text_reset_at": probe_state_data.get("text", {}).get("reset_at"),
+                "tool_reset_at": probe_state_data.get("tool_call", {}).get("reset_at"),
+                "text_at": probe_state_data.get("text", {}).get("started_at"),
+                "tool_at": probe_state_data.get("tool_call", {}).get("started_at"),
+            }
+            # Filter out None values
+            probe_state = {k: v for k, v in probe_state.items() if v is not None}
+
+        # Check cooling from pre-fetched route_health - only cooling if cooldown_until > now
         is_cooling = False
         cooling_until = None
-        try:
-            state = self.curator.probes.state_for(str(route["id"]))
-            probe_state = {
-                "text_state": state.text_state,
-                "tool_state": state.tool_state,
-                "text_reset_at": state.text_reset_at,
-                "tool_reset_at": state.tool_reset_at,
-                "text_at": state.text_at,
-                "tool_at": state.tool_at,
-            }
-            # Check cooling from route_health - only cooling if cooldown_until > now
-            health = self.store.fetchone(
-                "SELECT cooldown_until FROM route_health WHERE route_id=?",
-                (str(route["id"]),)
-            )
-            if health and health.get("cooldown_until"):
-                # Only cooling if cooldown_until is in the future
-                try:
-                    cooldown_time = datetime.fromisoformat(health["cooldown_until"].replace("Z", "+00:00"))
-                    now = datetime.now(UTC)
-                    if cooldown_time > now:
-                        is_cooling = True
-                        cooling_until = health["cooldown_until"]
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        if cooldown_until:
+            try:
+                cooldown_time = datetime.fromisoformat(cooldown_until.replace("Z", "+00:00"))
+                now = datetime.now(UTC)
+                if cooldown_time > now:
+                    is_cooling = True
+                    cooling_until = cooldown_until
+            except Exception:
+                pass
 
         return ModelCard(
             model_id=model_id,
