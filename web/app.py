@@ -1037,6 +1037,14 @@ def index():
     return render_template("index.html")
 
 
+@app.route("/curator/review/<job_id>")
+def curator_review_page(job_id: str):
+    """Serve the dashboard HTML for deep-linked curator review page.
+    The JavaScript will read the job_id from the URL and show the review page.
+    """
+    return render_template("index.html")
+
+
 @app.route("/ui/launcher/<container_id>")
 def ui_launcher_page(container_id: str):
     """Full-page launcher for a running UI sandbox container (opened by ⛶ Expand)."""

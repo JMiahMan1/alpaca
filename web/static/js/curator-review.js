@@ -1485,6 +1485,18 @@ if (typeof window !== 'undefined') {
             showCuratorView();
         }
     });
+    
+    // Handle deep link on initial page load: /curator/review/<job_id>
+    const match = window.location.pathname.match(/^\/curator\/review\/([^/]+)$/);
+    if (match) {
+        const jobId = match[1];
+        // Wait for DOM to be ready
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', () => showReviewPage(jobId));
+        } else {
+            showReviewPage(jobId);
+        }
+    }
 }
 
 // Initialize the review page for a given job ID.
