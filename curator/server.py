@@ -59,8 +59,10 @@ follow one with ``GET /api/jobs/{job_id}/events``.
 
 from __future__ import annotations
 
+import csv
 import heapq
 import hmac
+import io
 import itertools
 import json
 import logging
@@ -3891,9 +3893,6 @@ def create_app(
         project: str | None = None,
     ) -> Response:
         """Same data as /api/costs but as CSV for spreadsheet import."""
-        import csv
-        import io
-
         data = curator.costs(
             group=group,
             from_date=from_,
@@ -3903,17 +3902,27 @@ def create_app(
             project=project,
         )
 
+        def escape_cell(value: Any) -> str:
+            # Prepend an apostrophe so spreadsheets do not parse a cell
+            # starting with = + - @ as a formula. Escape BEFORE the csv
+            # writer gets the cell, never post-process the finished text.
+            s = str(value) if value is not None else ""
+            if s and s[0] in ("=", "+", "-", "@"):
+                return "'" + s
+            return s
+
         output = io.StringIO()
         writer = csv.writer(output)
 
-        # Header row
-        writer.writerow(["group", "paid_usd", "would_have_cost_usd", "tokens_input", "tokens_output",
-                         "tokens_reasoning", "tokens_cache_read", "tokens_cache_write", "tokens_total",
-                         "attempts", "jobs"])
+        def writerow(cells: list[Any]) -> None:
+            writer.writerow([escape_cell(cell) for cell in cells])
 
-        # Overall row
+        writerow(["group", "paid_usd", "would_have_cost_usd", "tokens_input", "tokens_output",
+                  "tokens_reasoning", "tokens_cache_read", "tokens_cache_write", "tokens_total",
+                  "attempts", "jobs"])
+
         overall = data["overall"]
-        writer.writerow([
+        writerow([
             "overall",
             overall["paid_usd"],
             overall["would_have_cost_usd"],
@@ -3927,9 +3936,8 @@ def create_app(
             overall["jobs"],
         ])
 
-        # Per-group rows
         for row in data["rows"]:
-            writer.writerow([
+            writerow([
                 row["group"],
                 row["paid_usd"],
                 row["would_have_cost_usd"],
@@ -3943,22 +3951,8 @@ def create_app(
                 row["jobs"],
             ])
 
-        # Escape cells that start with = + - @ to prevent formula injection
-        csv_text = output.getvalue()
-        lines = csv_text.splitlines()
-        escaped_lines = []
-        for line in lines:
-            cells = line.split(",")
-            escaped_cells = []
-            for cell in cells:
-                stripped = cell.lstrip()
-                if stripped and stripped[0] in "=+-@":
-                    cell = "'" + cell
-                escaped_cells.append(cell)
-            escaped_lines.append(",".join(escaped_cells))
-
         return Response(
-            content="\n".join(escaped_lines),
+            content=output.getvalue(),
             media_type="text/csv",
             headers={"Content-Disposition": "attachment; filename=costs.csv"},
         )

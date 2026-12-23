@@ -1978,7 +1978,7 @@ if (typeof document !== 'undefined') {
 
                     <!-- Chart -->
                     <div class="curator-card" style="margin-bottom:1rem;">
-                        <div class="curator-card-title">Cost Over Time (Stacked by Model)</div>
+                        <div class="curator-card-title">Estimated Commercial Cost Over Time (Stacked by Model)</div>
                         <div class="chart-wrapper" style="height:300px; position:relative;">
                             <canvas id="curator-costs-chart"></canvas>
                         </div>
@@ -2123,7 +2123,7 @@ if (typeof document !== 'undefined') {
                             mode: 'index',
                             intersect: false,
                             callbacks: {
-                                label: (ctx) => `${ctx.dataset.label}: ${formatTokens(ctx.parsed.y)}`,
+                                label: (ctx) => `${ctx.dataset.label}: ${formatUsd(ctx.parsed.y)}`,
                                 labelTextColor: () => '#f8fafc',
                                 footerTextColor: () => '#94a3b8',
                             },
@@ -2131,7 +2131,7 @@ if (typeof document !== 'undefined') {
                     },
                     scales: {
                         x: { stacked: true, grid: { display: false }, ticks: { color: '#94a3b8', maxRotation: 45, minRotation: 45, font: { size: 10 } } },
-                        y: { stacked: true, beginAtZero: true, grid: { color: 'rgba(148,163,184,0.1)' }, ticks: { color: '#94a3b8', font: { size: 10 }, callback: (val) => formatTokens(val) } },
+                        y: { stacked: true, beginAtZero: true, grid: { color: 'rgba(148,163,184,0.1)' }, ticks: { color: '#94a3b8', font: { size: 10 }, callback: (val) => formatUsd(val) } },
                     },
                 },
             });
