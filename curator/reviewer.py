@@ -510,9 +510,28 @@ def parse_review_verdict(raw_output: str) -> dict[str, Any]:
     }
 
 
+def _sort_findings_by_severity(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sort findings by severity, highest first.
+
+    Severity order (high to low): critical, high, medium, low, info.
+    Unknown severities are placed after known ones.
+    """
+    severity_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+    def severity_key(issue: dict[str, Any]) -> tuple[int, str]:
+        s = (issue.get("severity") or "info").lower()
+        return (severity_order.get(s, 5), issue.get("file", "") or "")
+    return sorted(issues, key=severity_key)
+
+
 def build_fixup_brief(job: dict[str, Any], reviewer_model: str, verdict: dict[str, Any]) -> str:
-    """Write a crisp ASCII markdown fixup brief citing the original brief and every issue."""
+    """Write a crisp ASCII markdown fixup brief citing the original brief and every issue.
+
+    Findings are step-split: when there are more than 3, only the 3 most serious
+    are presented in the current round; the rest are noted as coming next step.
+    No finding may be dropped: all are documented, but only 3 are actioned per round.
+    """
     issues = verdict.get("issues") or []
+    sorted_issues = _sort_findings_by_severity(issues)
     lines: list[str] = []
     lines.append("# AI fixup brief")
     lines.append("")
@@ -534,12 +553,27 @@ def build_fixup_brief(job: dict[str, Any], reviewer_model: str, verdict: dict[st
     lines.append("## Issues to fix")
     if not issues:
         lines.append("No issues were noted.")
-    for issue in issues:
-        lines.append(f"- [{issue.get('severity')}] {issue.get('file')}: {issue.get('detail')}")
+    else:
+        # Step-split findings: show only the 3 most serious per round
+        if len(sorted_issues) > 3:
+            top3 = sorted_issues[:3]
+            remaining = sorted_issues[3:]
+            for issue in top3:
+                lines.append(f"- [{issue.get('severity')}] {issue.get('file')}: {issue.get('detail')}")
+            lines.append(f"- ... and {len(remaining)} more {'finding' if len(remaining) == 1 else 'findings'} come next step.")
+            # Document all findings but only action the top 3
+            all_lines = [f"- [{i.get('severity')}] {i.get('file')}: {i.get('detail')}" for i in sorted_issues]
+            lines.append("")
+            lines.append("## All issues documented")
+            lines.append("(The full list of issues detected is recorded below; only the top 3 are actioned per round.)")
+            lines.extend(all_lines)
+        else:
+            for issue in sorted_issues:
+                lines.append(f"- [{issue.get('severity')}] {issue.get('file')}: {issue.get('detail')}")
     lines.append("")
     lines.append("## Instructions")
     lines.append("- Keep all prior commits; do not rewrite history.")
-    lines.append("- Fix ONLY the issues listed above.")
+    lines.append("- Fix ONLY the issues listed above (the most serious 3, or all if 3 or fewer).")
     lines.append("- Re-run the project's tests after each fix.")
     lines.append("- Commit the fixes on this worktree and push to its branch.")
     lines.append("")

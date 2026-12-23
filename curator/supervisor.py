@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from ._brief_utils import determine_step_info, extract_numbered_points
 from .harness import (
     CommandResult,
     HarnessClient,
@@ -265,6 +266,22 @@ CONTEXT_LIMIT_RE = re.compile(
     r"compress(?:ion)? (?:failed|error)",
     re.IGNORECASE,
 )
+def _total_steps(job: dict[str, Any], step_size: int | None = None) -> int:
+    """Compute the total number of steps for a job based on its brief and step_size.
+
+    Returns the ceiling of (number of numbered points / step_size).
+    If the brief has no numbered points, returns 1.
+    """
+    if step_size is None:
+        step_size = job.get("step_size", 3)
+    brief_path = job.get("brief_path") or ""
+    points = extract_numbered_points(brief_path) if brief_path else []
+    num_points = len(points)
+    if num_points == 0:
+        return 1
+    return (num_points + step_size - 1) // step_size  # ceiling division
+
+
 #: Checklist statuses that are the absence of evidence, not evidence.
 _NOT_DONE_STATUSES = frozenset(
     {"", "no", "false", "not done", "pending", "todo", "failed", "skipped", "incomplete", "blocked"}
@@ -2240,22 +2257,50 @@ class Supervisor:
                         # Record the success (and clear any stale cooldown) so
                         # the next job sees this route as healthy.
                         self._persist_route_outcome(job_id, entry, outcome, ok=True)
-                        self._set_state(job_id, "awaiting_review")
-                        self.emit(
-                            job_id,
-                            "DONE",
-                            {"job_id": job_id, "native_id": entry.native_id, "worktree": worktree},
-                        )
-                        # A completed job supersedes any older needs_human jobs
-                        # on the same worktree: close them so they do not clutter
-                        # the needs-human queue.
-                        self.close_superseded_needs_human(job_id)
-                        return {
-                            "status": "awaiting_review",
-                            "native_id": entry.native_id,
-                            "attempts": attempts,
-                            "fallthroughs": fallthroughs,
-                        }
+
+                        # Check if there are more steps to advance to
+                        job = self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+                        if job is not None:
+                            current_step = job.get("step", 1)
+                            step_size = job.get("step_size", 3)
+                            if current_step < _total_steps(job, step_size):
+                                # More steps remain: increment step and continue in same session
+                                new_step = current_step + 1
+                                self.store.execute(
+                                    "UPDATE jobs SET step=?, updated_at=? WHERE id=?",
+                                    (new_step, utc_now_iso(), job_id),
+                                )
+                                self.emit(
+                                    job_id,
+                                    "STEP_ADVANCED",
+                                    {"job_id": job_id, "new_step": new_step, "old_step": current_step},
+                                )
+                                return {
+                                    "status": "continuing",
+                                    "native_id": entry.native_id,
+                                    "attempts": attempts,
+                                    "fallthroughs": fallthroughs,
+                                    "step_advanced": True,
+                                    "message": f"Step {new_step} of {_total_steps(job, step_size)} continues in same session",
+                                }
+                            else:
+                                # This was the last step: job goes to review
+                                self._set_state(job_id, "awaiting_review")
+                                self.emit(
+                                    job_id,
+                                    "DONE",
+                                    {"job_id": job_id, "native_id": entry.native_id, "worktree": worktree},
+                                )
+                                # A completed job supersedes any older needs_human jobs
+                                # on the same worktree: close them so they do not clutter
+                                # the needs-human queue.
+                                self.close_superseded_needs_human(job_id)
+                                return {
+                                    "status": "awaiting_review",
+                                    "native_id": entry.native_id,
+                                    "attempts": attempts,
+                                    "fallthroughs": fallthroughs,
+                                }
                     if directive is Directive.RETRY_SAME:
                         # If this job was resumed after a restart and this is the first
                         # transport error, forgive it (don't count towards retry limit).
@@ -3405,6 +3450,40 @@ class Supervisor:
                 " git log --oneline -5 and git diff --stat in this worktree to see what the previous session"
                 " already did, keep what is right, and continue from there. Commit after each working step."
             )
+
+        # Add step-splitting instruction when job has step > 1
+        if job is not None and job.get("step", 1) > 1:
+            step = job.get("step", 1)
+            step_size = job.get("step_size", 3)
+            try:
+                points = extract_numbered_points(brief_path) if brief_path else []
+                num_points = len(points)
+                if num_points > 0:
+                    # Calculate the range for this step (1-based)
+                    step_start = (step - 1) * step_size + 1  # 1-based
+                    step_end = min(step * step_size, num_points)
+                    if step_start <= num_points:
+                        # Format info string showing current step points
+                        current_points = points[step_start - 1:step_end]
+                        remaining = points[step_end:]
+                        lines = [f"Do points {step_start} to {step_end} of {num_points} now, only these; the rest comes next."]
+                        for i, point in enumerate(current_points, start=step_start):
+                            lines.append(f"  {i}. {point}")
+                        if remaining:
+                            lines.append(f"\n{len(remaining)} more points come next step.")
+                        step_info = "\n".join(lines)
+                        instruction = (
+                            f"{instruction} **Step {step} of {num_points // step_size + (1 if num_points % step_size > 0 else 0)}:** "
+                            f"{step_info}"
+                        )
+                    else:
+                        instruction = instruction + report + vision_helper
+                        return instruction
+                # else: no numbered points, continue as normal
+            except Exception:
+                # If step info computation fails, continue without step-splitting
+                pass
+
         return instruction + report + vision_helper
 
     def _resolve_session(self, worktree: str, state: AttemptState | None = None) -> str:
