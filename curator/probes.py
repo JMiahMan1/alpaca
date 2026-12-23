@@ -97,6 +97,7 @@ PAID_PATTERNS = re.compile(
     r"requires a paid|upgrade",
     re.IGNORECASE,
 )
+DAILY_ALLOWANCE_PATTERNS = re.compile(r"used up your daily free allocation", re.IGNORECASE)
 TRIAL_KEY_PATTERNS = re.compile(r"trial key", re.IGNORECASE)
 TRIAL_LIMIT_PATTERNS = re.compile(
     r"api calls / month|monthly limit|limited to \d+ API calls", re.IGNORECASE
@@ -108,7 +109,7 @@ CREDIT_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 AUTH_PATTERNS = re.compile(
-    r"invalid api key|authentication failed|unauthorized|invalid token|"
+    r"invalid api key|invalid username or password|authentication failed|unauthorized|invalid token|"
     r"api key (?:invalid|missing|expired)|access denied|forbidden|401|403",
     re.IGNORECASE,
 )
@@ -171,6 +172,9 @@ def classify_output(text: str, returncode: int = 0, *, tier: str = "text") -> Pr
     # Before the paid check: Groq's size message ends with an offer to upgrade.
     if TOO_LARGE_PATTERNS.search(cleaned):
         return ProbeOutcome("too_large", "request_too_large", error, reset_at)
+    if DAILY_ALLOWANCE_PATTERNS.search(cleaned):
+        # Cloudflare: free again tomorrow, though the message offers a paid plan.
+        return ProbeOutcome("quota_exhausted", "quota", error, reset_at or parse_reset("resets at utc midnight"))
     if PAID_PATTERNS.search(cleaned):
         return ProbeOutcome("paid_only", "paid_only", error, reset_at)
     if CREDIT_PATTERNS.search(cleaned):

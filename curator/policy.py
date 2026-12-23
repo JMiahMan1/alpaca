@@ -425,7 +425,7 @@ def over_budget(route: dict[str, Any], max_cost_microusd: int) -> bool:
 # Chat models that also read images (the -vl ones) are not excluded.
 NOT_A_CHAT_MODEL = re.compile(
     r"(content-safety|safety-guard|safeguard|guard-|-guard|embed|rerank|reward"
-    r"|[-_/]image\b|image[-_]edit|image[-_][0-9]|translate|paligemma|aya-vision|calibration)",
+    r"|[-_/]image\b|image[-_]edit|image[-_][0-9]|translate|paligemma|aya-vision|calibration|deep-research|robotics)",
     re.IGNORECASE,
 )
 

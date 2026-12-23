@@ -361,3 +361,32 @@ def test_a_size_limit_that_offers_an_upgrade_is_not_paid_only():
         "today at https://console.groq.com/settings/billing"
     )
     assert classify_output(text, 1, tier="tool_call").state == "too_large"
+
+
+def test_a_rejected_sign_in_is_an_account_failure():
+    from curator.probes import classify_output
+
+    assert classify_output("> build\nError: Invalid username or password.", 1).state == "auth_error"
+
+
+def test_a_used_up_daily_allowance_comes_back_at_utc_midnight():
+    from curator.probes import classify_output
+    from curator.router import cooldown_seconds
+
+    text = (
+        "AiError: you have used up your daily free allocation of 10,000 neurons, please upgrade to "
+        "Cloudflare's Workers Paid plan if you would like to continue usage."
+    )
+    outcome = classify_output(text, 1, tier="tool_call")
+    assert outcome.state == "quota_exhausted"
+    assert outcome.reset_at is not None and outcome.reset_at % 86400 == 0
+    ten_pm = 1_800_000_000 // 86400 * 86400 + 22 * 3600
+    assert cooldown_seconds("quota_exhausted", text, now=ten_pm) == 2 * 3600
+
+
+def test_research_and_robot_models_are_not_coding_assistants():
+    from curator.policy import NOT_A_CHAT_MODEL
+
+    assert NOT_A_CHAT_MODEL.search("google/deep-research-max-preview-04-2026")
+    assert NOT_A_CHAT_MODEL.search("google/gemini-robotics-er-2-preview")
+    assert not NOT_A_CHAT_MODEL.search("google/gemini-3.8-flash")
