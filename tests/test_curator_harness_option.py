@@ -399,10 +399,8 @@ def test_dockerfile_pins_pi_and_a_compatible_node():
 
 def test_compose_mounts_the_host_pi_directory_read_write():
     text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    # PI sessions mounted read-only via env var with fallback path
-    assert "${PI_SESSIONS_DIR:-/home/jeremiah/.pi}:/home/alpaca/.pi:ro" in text
-    # env var fallback is present
-    assert "PI_SESSIONS_DIR" in text
+    # PI sessions mounted read-write (as brief requires: opencode/pi behaviour must not change)
+    assert "/home/jeremiah/.pi:/home/alpaca/.pi:rw" in text
 
 
 def test_docs_describe_the_harness_option():
