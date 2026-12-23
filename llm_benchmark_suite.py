@@ -324,7 +324,7 @@ def _model_sampling_options(model: str) -> dict:
     options: dict[str, Any] = {}
     for ini_key, (param, typ) in _SAMPLING_KEYMAP.items():
         raw = profile.get(ini_key)
-        if raw in (None, ""):
+        if raw is None or raw == "":
             continue
         try:
             options[param] = typ(float(raw))

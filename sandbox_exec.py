@@ -867,36 +867,36 @@ def check_python_static_bugs(code: str) -> list[str]:
             locally_assigned.update(scope.assigned)
             locally_assigned.update(scope.params)
 
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call):
             continue
-        if not isinstance(node.func, ast.Name):
+        if not isinstance(call.func, ast.Name):
             continue
-        fname = node.func.id
+        fname = call.func.id
         if fname not in arities:
             continue
         if fname in module_assigned_nonfunc or fname in locally_assigned:
             continue
-        if node.keywords:
+        if call.keywords:
             # skip calls with keyword args (conservative)
             continue
-        if any(isinstance(a, ast.Starred) for a in node.args):
+        if any(isinstance(a, ast.Starred) for a in call.args):
             continue
         # skip if any keyword is like **kwargs (represented in keywords with arg None) - already handled
-        if any(k.arg is None for k in node.keywords):
+        if any(k.arg is None for k in call.keywords):
             continue
         min_pos, max_pos, has_vararg, _has_kw = arities[fname]
-        npos = len(node.args)
+        npos = len(call.args)
         if has_vararg:
             if npos < min_pos:
                 issues.append(
-                    f"TypeError L{getattr(node, 'lineno', 0)}: '{fname}()' called with {npos} positional args but expects at least {min_pos}"
+                    f"TypeError L{getattr(call, 'lineno', 0)}: '{fname}()' called with {npos} positional args but expects at least {min_pos}"
                 )
         else:
             if max_pos is not None and (npos < min_pos or npos > max_pos):
                 expected = str(min_pos) if min_pos == max_pos else f"{min_pos}..{max_pos}"
                 issues.append(
-                    f"TypeError L{getattr(node, 'lineno', 0)}: '{fname}()' called with {npos} positional args but expects {expected}"
+                    f"TypeError L{getattr(call, 'lineno', 0)}: '{fname}()' called with {npos} positional args but expects {expected}"
                 )
 
     # Deduplicate while preserving order

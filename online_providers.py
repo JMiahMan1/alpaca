@@ -1312,7 +1312,8 @@ class OnlineModelProvider:
                             ):
                                 continue
                             slug = m_id if m_id.startswith("cline-pass/") else f"cline-pass/{m_id}"
-                            limit = info.get("limit") if isinstance(info.get("limit"), dict) else {}
+                            raw_limit = info.get("limit")
+                            limit: dict[str, Any] = raw_limit if isinstance(raw_limit, dict) else {}
                             sub_models.append(
                                 {
                                     "id": slug,
@@ -1503,8 +1504,10 @@ class OnlineModelProvider:
                             raw_list = data.get("data") or data.get("models") or []
                             if isinstance(raw_list, list) and raw_list:
                                 for m in raw_list:
-                                    m_id = m.get("id") or m.get("name") if isinstance(m, dict) else str(m)
+                                    m_id = str((m.get("id") or m.get("name") or "") if isinstance(m, dict) else m)
                                     m_type = m.get("type") if isinstance(m, dict) else None
+                                    if not m_id:
+                                        continue
                                     if not self._is_usable_chat_model(m_id, model_type=m_type):
                                         continue
                                     label = m.get("label") or m.get("name") or m_id if isinstance(m, dict) else m_id
@@ -2911,7 +2914,7 @@ class OnlineModelProvider:
                                 "response": content,
                                 "thinking": thinking,
                                 "finish_reason": finish,
-                                "tokens_generated": tokens or len(content.split()),
+                                "tokens_generated": tokens or len((content or "").split()),
                                 "error": None,
                             }
                         content = result.get("response", "") if isinstance(result, dict) else ""
