@@ -244,6 +244,8 @@ def _blended_cost(rate: dict[str, Any]) -> int:
     return inp_i + out_i
 
 
+from .pricing_cache import get_cached_rate, set_cached_rate
+
 def resolve_commercial_rates(native_id: str, routes: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Resolve commercial paid-rate equivalents for a model across providers.
 
@@ -251,7 +253,17 @@ def resolve_commercial_rates(native_id: str, routes: Sequence[dict[str, Any]]) -
     no exact paid match exists. Returns representative cheapest standard paid
     rate, min/median/max, and per-provider lists.
     """
+    cached = get_cached_rate(native_id, routes)
+    if cached:
+        return cached
+
     canonical = canonical_model_key(native_id)
+    # ... (rest of the function)
+    result = {
+        # ...
+    }
+    set_cached_rate(native_id, routes, result)
+    return result
     family = family_model_key(canonical)
 
     exact_matches = [r for r in routes if canonical_model_key(str(r.get("native_id") or "")) == canonical]
