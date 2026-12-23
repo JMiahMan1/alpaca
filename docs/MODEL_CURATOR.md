@@ -1447,11 +1447,61 @@ recorded session ids. OpenCode session behavior is unchanged.
   `free-models-per-day` limit resets at UTC midnight. Probes run on their own thread and never block the API,
   take a job slot, or use the local GPU.
 
-## 21. Cost tracking
+## 21. Maintenance: stop cleanly, go on afterwards
+
+Use this before you turn the machine off or update Curator.
+
+- `POST /api/maintenance/drain` (or `python -m curator maintenance drain`) with
+  `minutes` (1 to 1440, default 10), `reason` and `after_restart`. From that
+  moment no new job, AI review or probe starts. New submissions are accepted and
+  wait. Running jobs may finish until the time is up; then each one is stopped,
+  its work is saved in a commit on its branch, and it goes back to the queue.
+- `GET /api/maintenance` (or `maintenance status`) says how far it is.
+- `POST /api/maintenance/cancel` (or `maintenance cancel`) ends it. Jobs it had
+  already stopped are queued again.
+- `after_restart: resume` clears maintenance at the next start. `stay` keeps it
+  on through restarts until somebody cancels it.
+
+A plain stop of the service does the same in short: every running job is stopped,
+its work is committed, and it goes on at the next start.
+`CURATOR_DRAIN_TIMEOUT_S` (default 30) limits how long that may take, and must stay
+below the container's `stop_grace_period`.
+
+At a start, jobs that maintenance stopped go first, in the order they were
+created, before every job that was still waiting. After a power cut or a kill,
+interrupted jobs are queued again too. A job that finished before it could be
+stopped stays finished, and one job that cannot be read is marked failed without
+keeping the service from starting.
+
+## 22. One session per job, whatever model works in it
+
+A job keeps its session for its whole life. When a model runs out of free quota,
+turns paid, stops answering, fails its checks or loses its connection, the next
+model goes on in the same session, on OpenCode and on PI. The same holds after a
+stall, after waiting in the queue, after a restart, and for a sent-back or
+follow-up job in the same worktree. The AI reviewer keeps its own session.
+
+**The session has no size limit.** Models that hold the whole session are tried
+first. When only a smaller model is free, it works in a compacted copy, made by a
+model that can read all of it. The full session is never shortened, and the small
+model can read it as a file.
+
+**A new session** is started only when the old one no longer exists, two providers
+refused its content, three different models in a row could not work in it, or no
+model could make a copy small enough. A worker that has earlier sessions behind it
+finds them as text files in `.curator-reports/sessions/` (never committed, secrets
+removed), with an `INDEX.md`, and every prompt it gets reminds it to look there.
+
+Sessions of open jobs, and the newest one of each worktree, are kept by the
+cleanup sweep however long they are idle. The events `SESSION_CARRIED`,
+`SESSION_COMPACTED` and `SESSION_NEW` (with the reason) show what happened, and
+`GET /api/jobs/{id}` has `sessions_used`.
+
+## 23. Cost tracking
 
 The curator records token usage and commercial-equivalent costs for every attempt. Because a single session can span multiple attempts with cumulative token counts, the true per-attempt cost is computed by taking the incremental tokens for each attempt (current cumulative minus highest previous cumulative, floored at zero; if tokens drop the session was reset and the full value is counted). Each incremental token chunk is priced at the model that ran that attempt.
 
-### 21.1 API
+### 23.1 API
 
 - `GET /api/costs` - Aggregate cost data with query parameters:
   - `group`: `day`, `week`, `month`, `model`, `provider`, `project`, `job`, `kind`, or none (overall only)
@@ -1466,7 +1516,7 @@ The curator records token usage and commercial-equivalent costs for every attemp
 
 Both endpoints require the normal token check when `CURATOR_TOKEN` is set. Weeks start on Monday; days and weeks follow the service's configured time zone (not UTC).
 
-### 21.2 Dashboard
+### 23.2 Dashboard
 
 The Curator tab includes a "Costs" subtab showing:
 
@@ -1481,7 +1531,7 @@ The Curator tab includes a "Costs" subtab showing:
 - **Responsive**: Mobile (390px) uses 2-column KPI grid, card-style tables, no horizontal scroll. Tablet (820px) and desktop (1440px) use full width.
 - **Accessibility**: Screen-reader table with same data, 44px touch targets, tabular figures for numbers.
 
-### 21.3 Data integrity
+### 23.3 Data integrity
 
 - Token totals use integer micro-USD; rounding only for display.
 - Sum over every breakdown equals the overall total exactly.

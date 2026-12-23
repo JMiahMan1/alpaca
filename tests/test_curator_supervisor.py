@@ -176,10 +176,11 @@ def stalling_worker(harness: FakeHarness, worktree: str, parts: list[dict[str, A
     """A scripted attempt whose generation never grows: a confirmed stall."""
 
     def behavior(entry: Any, prompt: str, resume: bool, state: Any) -> FakeHandle:
-        session_id = f"{session_prefix}_{entry.stall_restarts}"
+        session_id = state.continue_session_id or f"{session_prefix}_{entry.stall_restarts}"
         epoch = clock.now if clock is not None else None
         harness.add_session(session_id, worktree, updated_epoch=epoch)
-        harness.set_message(session_id, parts)
+        # Every try says something before it stops: a model that says nothing is a silent route.
+        harness.set_message(session_id, [*parts, FakeHarness.text_part(f"try {entry.stall_restarts}")] if parts else [])
         return FakeHandle(exit_after=None)
 
     return behavior
@@ -189,7 +190,7 @@ STATIC_PARTS = [FakeHarness.text_part("half a thought")]
 
 
 # --------------------------------------------------------------- stall rules
-def test_a_stalled_generation_restarts_fresh_on_the_same_model(store, worktree, harness, tmp_path, monkeypatch):
+def test_a_stalled_generation_restarts_in_its_session_on_the_same_model(store, worktree, harness, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     behaviors: list[Any] = []
@@ -211,11 +212,13 @@ def test_a_stalled_generation_restarts_fresh_on_the_same_model(store, worktree, 
     assert types[-1] == "DONE"
     # The stalled session is interrupted by ID before the fresh restart.
     assert harness.interrupted == ["ses_stall_0"]
-    # The fresh session resumes from git state on the same model.
+    # The restart goes on in the same session, on the same model.
     calls = launcher.calls
     assert len(calls) == 2
     assert calls[0]["resume"] is False
     assert calls[1]["resume"] is True
+    assert calls[1]["state"].continue_session_id == "ses_stall_0"
+    assert "from where this session stopped" in calls[1]["prompt"]
     assert "git status" in calls[1]["prompt"]
     assert {call["entry"].native_id for call in calls} == {MODEL}
     restarted = next(event for event in store.events(job_id) if event["type"] == "RESTARTED")
@@ -223,11 +226,11 @@ def test_a_stalled_generation_restarts_fresh_on_the_same_model(store, worktree, 
     assert restarted["payload"]["native_id"] == MODEL
     lines = supervisor.lines
     assert any(line.startswith("STALLED ses_stall_0") for line in lines)
-    assert any(line.startswith(f"RESTARTED {MODEL} fresh (1/2)") for line in lines)
+    assert any(line.startswith(f"RESTARTED {MODEL} in its session (1/2)") for line in lines)
     assert lines[-1] == f"DONE {job_id} on {MODEL}"
 
 
-def test_two_fresh_restarts_then_fall_through_with_evidence(store, worktree, harness, tmp_path, monkeypatch):
+def test_two_restarts_then_fall_through_with_evidence(store, worktree, harness, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     behaviors: list[Any] = []
@@ -242,7 +245,7 @@ def test_two_fresh_restarts_then_fall_through_with_evidence(store, worktree, har
     assert types.count("STALLED") == 3
     assert types.count("RESTARTED") == 2
     assert types.count("FALLTHROUGH_AFTER_STALL") == 1
-    assert harness.interrupted == ["ses_stall_0", "ses_stall_1", "ses_stall_2"]
+    assert harness.interrupted == ["ses_stall_0"] * 3
     fallthroughs = result["fallthroughs"]
     assert len(fallthroughs) == 1
     assert fallthroughs[0]["classification"] == "stalled_exhausted"
@@ -733,6 +736,8 @@ def test_commit_idle_and_heartbeat_lines_are_projected(store, worktree, harness,
     assert types.index("IDLE15m") < types.index("COMMIT") < types.index("DONE")
     assert types.count("IDLE15m") == 1  # deduplicated for dashboards
     assert types.count("HEARTBEAT") >= 1
+    beat = next(e for e in store.events(job_id) if e["type"] == "HEARTBEAT")
+    assert beat["payload"]["last_activity_at"]  # the watchdog reads it
 
 
 def test_a_failed_job_emits_the_failed_line(store, worktree, harness, tmp_path, monkeypatch):
@@ -1142,12 +1147,11 @@ def test_the_next_route_starts_from_the_committed_work_and_the_reasons(store, wo
     supervisor.run(job_id, plan)
 
     calls = launcher.calls
-    # Two fix-up turns on the first route, then the second route is told.
-    assert event_types(store, job_id).count("VERIFY_FIXUP") == 2
+    # Two fix-up turns on the first route, then the second goes on in the same session.
+    assert [call["entry"].native_id for call in calls[:3]] == [MODEL] * 3
     assert calls[3]["entry"].native_id == "other-model"
-    assert "A previous model already carried out the instructions" in calls[3]["prompt"]
     assert "worker ended because of done, i think" in calls[3]["prompt"]
-    assert calls[3]["state"].continue_session_id == ""
+    assert calls[3]["state"].continue_session_id == calls[2]["state"].session_id != ""
 
 
 def test_a_route_silent_on_a_recent_job_is_tried_last(store, worktree, harness, tmp_path, monkeypatch):

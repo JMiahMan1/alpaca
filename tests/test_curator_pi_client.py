@@ -664,3 +664,53 @@ def test_session_detail_aggregates_pi_token_usage(tmp_path: Path):
         "cache_write": 1,
         "total": 33,
     }
+
+
+def test_the_whole_session_and_its_size_are_readable(tmp_path: Path):
+    client = PiClient(sessions_dir=tmp_path)
+    answer = message_entry("a1", "assistant", [{"type": "text", "text": "chose a queue"}], "2026-12-20T10:00:02.000Z")
+    answer["message"]["usage"] = {"input": 900, "output": 50, "cacheRead": 9000, "cacheWrite": 0}
+    question = message_entry("u1", "user", "please fix it", "2026-12-20T10:00:01.000Z")
+    write_session(tmp_path, "ses-1", str(tmp_path), [question, answer])
+    rows = client.all_messages("ses-1", cwd=str(tmp_path))
+    assert [row["role"] for row in rows] == ["user", "assistant"]
+    assert rows[0]["parts"][0]["text"] == "please fix it"
+    assert client.session_tokens("ses-1", cwd=str(tmp_path)) == 9950
+    summary = {"type": "compaction", "id": "c1", "timestamp": "2026-12-20T10:01:00.000Z", "summary": "so far: a queue"}
+    write_session(tmp_path, "ses-2", str(tmp_path), [question, answer, summary])
+    assert client.session_tokens("ses-2", cwd=str(tmp_path)) is None
+    assert client.all_messages("ses-2", cwd=str(tmp_path))[-1]["summary"] == "so far: a queue"
+    assert client.session_tokens("nope", cwd=str(tmp_path)) is None
+
+
+@pytest.mark.parametrize("works", [True, False])
+def test_a_compacted_copy_leaves_the_original_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, works: bool):
+    write_session(tmp_path, "ses-1", str(tmp_path), [])
+    write_session(tmp_path, "ses-copy", str(tmp_path), [])
+    started: list[list[str]] = []
+    closed: list[bool] = []
+
+    class Rpc:
+        def get_state(self, *, timeout: float) -> dict[str, Any]:
+            return {"sessionId": "ses-copy"}
+
+        def compact(self, *, timeout: float) -> dict[str, Any]:
+            if not works:
+                raise RuntimeError("no model")
+            return {}
+
+        def close(self) -> None:
+            closed.append(True)
+
+    def start(argv: list[str], *, cwd: str) -> Rpc:
+        started.append(argv)
+        return Rpc()
+
+    monkeypatch.setattr("curator.pi_client.start_pi_rpc_process", start)
+    client = PiClient(sessions_dir=tmp_path)
+    copy = client.compacted_copy("ses-1", "openrouter/some/model", cwd=str(tmp_path))
+    assert copy == ("ses-copy" if works else "")
+    assert started[0][-2] == "--fork" and closed == [True]
+    assert client.find_session_file("ses-1") is not None
+    assert (client.find_session_file("ses-copy") is not None) is works
+
