@@ -257,6 +257,9 @@ def test_rejected_work_is_never_done_and_its_note_reaches_the_retry(store, tmp_p
     feed.end("awaiting_review")
     feed.tick()
     api.record_review("job_1", "rejected", "the value is never used")
+    assert api.job("job_1")["state"] == "rejected"
+    # A job refused before that was settled at once is still cleared up later.
+    store.execute("UPDATE jobs SET state='awaiting_review' WHERE id='job_1'")
     result = api.reconcile_pushed_jobs(fetch=False, search_roots=[])
     assert result["jobs"] == [{"job_id": "job_1", "decision": "rejected"}]
     assert api.job("job_1")["state"] == "rejected"
