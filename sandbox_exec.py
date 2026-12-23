@@ -129,7 +129,7 @@ _SAMPLE_STDIN = (
 try:  # pragma: no cover - present in both web and sandbox images
     import PIL.Image as _PILImage
 except Exception:  # pragma: no cover - fall back to "unknown content"
-    _PILImage = None  # type: ignore[assignment]
+    _PILImage = None
 
 
 #: Luminance-weighted distance from the frame's background at which a pixel
