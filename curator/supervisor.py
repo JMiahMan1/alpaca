@@ -1202,6 +1202,11 @@ class Supervisor:
         # recent, and verification then rejected finished work as having
         # "a harness session still active" (Dec 2026).
         self._preflight_stopped: dict[str, set[str]] = {}
+        # Job ids whose project checks are running right now (or waiting their
+        # turn on the check semaphore): while one runs the job is making
+        # progress, so the watchdog and the job's time limit hold off.
+        self._checks_running: set[str] = set()
+        self._checks_running_lock = threading.Lock()
         # The newest session each route's attempts used, for the router's
         # quiesce on a same-route retry: an interrupted session must not keep
         # writing while the retry starts beside it.
@@ -1497,6 +1502,11 @@ class Supervisor:
         job_id = str(job["id"])
         state = str(job["state"])
         reasons: list[str] = []
+        # A project check running inside verification is progress, not a
+        # stall: it may take longer than every limit here. Hold off until it
+        # ends (covers the wait for a slot on the check semaphore too).
+        if self.checks_running_for(job_id):
+            return None
         # A continued or sent-back job starts its counts again: with the old
         # ones it would be stopped at once for what the last run did.
         since = restart_sequence(self.store, job_id)
@@ -3492,6 +3502,21 @@ class Supervisor:
         except OSError:
             return ""
 
+    # ------------------------------------------------- project check registry
+    def _checks_running_begin(self, job_id: str) -> None:
+        """Mark a job's project checks as running (or waiting their turn)."""
+        with self._checks_running_lock:
+            self._checks_running.add(job_id)
+
+    def _checks_running_end(self, job_id: str) -> None:
+        with self._checks_running_lock:
+            self._checks_running.discard(job_id)
+
+    def checks_running_for(self, job_id: str) -> bool:
+        """Is a project check running (or waiting its turn) for this job?"""
+        with self._checks_running_lock:
+            return job_id in self._checks_running
+
     # ----------------------------------------------------------- verification
     def verify_completion(
         self,
@@ -3572,7 +3597,14 @@ class Supervisor:
                 changed_paths = git.changed_paths(base_sha)
                 matched = match_checks(checks_file, changed_paths, worktree)
                 if matched:
-                    check_results = run_checks_concurrently(matched, worktree)
+                    # A check may run longer than the job's own time limit:
+                    # mark it so the watchdog holds off while it runs or waits
+                    # its turn on the check semaphore.
+                    self._checks_running_begin(job["id"])
+                    try:
+                        check_results = run_checks_concurrently(matched, worktree)
+                    finally:
+                        self._checks_running_end(job["id"])
                     check_results_json = []
                     for result in check_results:
                         check_results_json.append(result.as_dict())
@@ -3599,10 +3631,9 @@ class Supervisor:
                                 {"job_id": job["id"], "check": result.as_dict()},
                             )
                     # Store check results on the job row
-                    import json as _json
                     self.store.execute(
                         "UPDATE jobs SET check_results_json=? WHERE id=?",
-                        (_json.dumps(check_results_json), job["id"]),
+                        (json.dumps(check_results_json), job["id"]),
                     )
 
         return (not reasons), reasons

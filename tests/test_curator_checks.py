@@ -620,6 +620,117 @@ def test_check_results_stored_in_job(tmp_path, monkeypatch):
     assert checks[0]["passed"] is True
 
 
+def test_watchdog_holds_off_while_a_project_check_runs(tmp_path, monkeypatch):
+    import threading
+    from typing import Any
+
+    from curator.supervisor import Supervisor, SupervisorConfig, WorkerReport
+    from curator.store import Store
+    from tests.curator_fakes import FakeHarness
+
+    monkeypatch.chdir(tmp_path)
+    # Limits far shorter than the check: without the hold-off the watchdog
+    # would stop the job while its check is still running.
+    monkeypatch.setenv("CURATOR_JOB_NO_PROGRESS_S", "1")
+    monkeypatch.setenv("CURATOR_JOB_MAX_RUNTIME_S", "1")
+    worktree = init_worktree(tmp_path / "wt")
+
+    started = tmp_path / "check_started"
+    release = tmp_path / "check_release"
+    check_body = (
+        "import os, time\n"
+        f"open({str(started)!r}, 'w').close()\n"
+        "for _ in range(300):\n"
+        f"    if os.path.exists({str(release)!r}):\n"
+        "        break\n"
+        "    time.sleep(0.1)\n"
+    )
+    checks_dir = Path(worktree) / ".curator"
+    checks_dir.mkdir()
+    (checks_dir / "checks.json").write_text(json.dumps({
+        "checks": [
+            {"name": "slow_check", "run": ["python3", "-c", check_body], "when_changed": ["**/*.py"]}
+        ]
+    }))
+    subprocess.run(["git", "add", ".curator/checks.json"], cwd=worktree, check=True)
+    subprocess.run(["git", "commit", "-m", "add checks"], cwd=worktree, check=True)
+    base_sha = subprocess.run(
+        ["git", "-C", worktree, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    clock = Clock()
+    store = Store(tmp_path / "curator.db")
+    supervisor = Supervisor(
+        store, FakeHarness(worktree=worktree), lambda *a, **kw: None,
+        clock=clock, sleep=lambda s: clock.advance(s),
+        config=SupervisorConfig(poll_s=1, stall_secs=300),
+    )
+    job_id = supervisor.create_job(worktree=worktree, brief_path=str(tmp_path / "brief.md"), kind="backend_agentic")
+    (tmp_path / "brief.md").write_text("fix the parser\n")
+
+    # A worker commit so the check matches its when_changed pattern.
+    fix_file = Path(worktree) / "fix.py"
+    fix_file.write_text("print('fixed')\n")
+    subprocess.run(["git", "-C", worktree, "add", "fix.py"], capture_output=True, check=True)
+    subprocess.run(["git", "-C", worktree, "commit", "-m", "Curator: fix"], capture_output=True, check=True)
+    sha = subprocess.run(
+        ["git", "-C", worktree, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    report = WorkerReport(
+        commit_sha=sha,
+        test_counts={"pytest": 3},
+        checklist=[{"item": "fix", "status": "done"}],
+        files_changed=["fix.py"],
+        ended_because="complete",
+    )
+
+    # The job looks like a long-running, quiet job: exactly what the
+    # watchdog is built to escalate. base_sha is what an attempt start
+    # records in the real flow.
+    store.execute(
+        "UPDATE jobs SET state='running', base_sha=?,"
+        " updated_at='2000-01-01T00:00:00+00:00',"
+        " created_at='2000-01-01T00:00:00+00:00' WHERE id=?",
+        (base_sha, job_id),
+    )
+    job: dict[str, Any] = dict(store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,)) or {})
+    outcome: dict[str, Any] = {}
+
+    def run_verify() -> None:
+        ok, reasons = supervisor.verify_completion(job, report, "", "")
+        outcome["ok"] = ok
+        outcome["reasons"] = reasons
+
+    worker = threading.Thread(target=run_verify)
+    worker.start()
+    # Wait until the check has really started inside verify_completion.
+    for _ in range(100):
+        if started.exists():
+            break
+        time.sleep(0.1)
+    assert started.exists(), "check never started"
+
+    # The check runs (it started) and lasts longer than the limits: the
+    # watchdog must hold off and leave the job alone.
+    actions = supervisor.watchdog_tick()
+    assert actions == []
+    row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert row is not None and row["state"] == "running"
+    assert "JOB_WATCHDOG" not in [e["type"] for e in store.events(job_id)]
+    assert "JOB_NEEDS_HUMAN" not in [e["type"] for e in store.events(job_id)]
+
+    # Release the check; verification must complete as a pass.
+    release.write_text("go")
+    worker.join(timeout=60)
+    assert not worker.is_alive()
+    assert outcome.get("ok") is True, outcome.get("reasons")
+    events = [e["type"] for e in store.events(job_id)]
+    assert "CHECK_PASSED" in events
+    stored = store.fetchone("SELECT check_results_json FROM jobs WHERE id=?", (job_id,))
+    assert stored is not None and stored["check_results_json"] is not None
+    assert json.loads(stored["check_results_json"])[0]["name"] == "slow_check"
+
+
 def test_review_lock_acquire_release():
     from curator.store import Store
     from curator.supervisor import Supervisor, SupervisorConfig
