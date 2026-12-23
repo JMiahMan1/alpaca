@@ -125,7 +125,7 @@ def pi_list_sessions(sessions_dir: Path) -> list[SessionSummary]:
                 line = line.strip()
                 if not line:
                     continue
-                header = json.loads(line)
+                header = _safe_json_loads(line)
                 if isinstance(header, dict) and str(header.get("id") or ""):
                     break
                 header = None
@@ -133,20 +133,15 @@ def pi_list_sessions(sessions_dir: Path) -> list[SessionSummary]:
             continue
         if header is None:
             continue
-        # Count entries
+        # Count entries using _safe_json_loads per line
         entry_count = 0
         try:
-            entries = json.load(path.read_text(encoding="utf-8", errors="replace"))  # noqa:treepy
-            # Actually read line by line
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            for line in text.splitlines():
                 line = line.strip()
                 if not line:
                     continue
-                try:
-                    json.loads(line)
+                if _safe_json_loads(line) is not None:
                     entry_count += 1
-                except (json.JSONDecodeError, ValueError):
-                    continue
         except Exception:
             entry_count = 0
         summaries.append(SessionSummary(
@@ -272,8 +267,8 @@ TRANSPORT_FNS: dict[str, callable] = {
     "pi": pi_list_sessions,
     "claude_code": claude_code_list_sessions,
     "codex": codex_list_sessions,
-    "cline": lambda cwd: [],  # TODO: research Cline's task location,
-    "antigravity": lambda cwd: [],  # TODO: research Antigravity's location,
+    "cline": lambda cwd: [],  # TODO: research Cline's task location; unknown records skipped, never crash
+    "antigravity": lambda cwd: [],  # TODO: research Antigravity's location; unknown records skipped, never crash
 }
 
 
@@ -329,7 +324,7 @@ def write_history_notes(
         return None
 
     # Resolve sessions using the transport
-    sessions_list = list_sessions(harness, cwd=cwd)
+    sessions_list = list_harness_sessions(harness, cwd=cwd)
     # Convert to the format write_session_notes expects:
     # each session dict must have 'id', 'started_at', 'ended', 'job', and 'messages' callable
     session_dicts: list[dict[str, Any]] = []
