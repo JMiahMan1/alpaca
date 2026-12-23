@@ -904,6 +904,7 @@ def create_app(
 
     def run_submitted(request: RunRequest, job_id: str) -> None:
         requeued = False
+        retry_after_s = 0.0
         try:
             # A job cancelled while it waited in the queue must never start:
             # the cancel may have landed between the dispatcher's gate check
@@ -919,6 +920,7 @@ def create_app(
             # attempt and the job is back to 'queued'. Re-enter the waiting
             # pool so a released lease starts it; never leave it stranded.
             requeued = str(getattr(outcome, "status", "") or "") == "requeued"
+            retry_after_s = float((getattr(outcome, "result", None) or {}).get("retry_after_s") or 0.0)
         except Exception as exc:  # a crashed run must still end as failed, never stay queued
             log.exception("curator job %s crashed", job_id)
             # A crash must never flip a job out of 'cancelling': a cancel was
@@ -957,12 +959,19 @@ def create_app(
             with pending_lock:
                 pending.discard(job_id)
         if requeued:
-            # Back in the waiting pool: the job stays a candidate for its
-            # groups and starts as soon as one of them releases a slot,
-            # before any job with a worse (lane, priority, age). Its age
-            # (queued_at) is the job's created time, so it survives the
-            # requeue.
-            requeue_submitted(request, job_id)
+            # Back in the waiting pool: requeue_submitted re-adds the job to
+            # the pending set and the dispatcher queue, where the capacity
+            # gates hold it until some eligible group has a free slot.
+            if retry_after_s > 0:
+                # Still 'queued' and still pending while it waits: a restart
+                # resumes it and nothing else submits it a second time.
+                with pending_lock:
+                    pending.add(job_id)
+                timer = threading.Timer(retry_after_s, requeue_submitted, args=(request, job_id))
+                timer.daemon = True
+                timer.start()
+            else:
+                requeue_submitted(request, job_id)
 
     def queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int) -> None:
         """Re-queue an AI fixup run on the job's worktree through the priority queue.

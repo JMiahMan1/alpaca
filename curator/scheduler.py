@@ -202,7 +202,7 @@ class LeaseManager:
         Returns the new capacity if raised, None otherwise.
         Conditions:
         - Not a local GPU group (they never get raised)
-        - At full capacity (current == max)
+        - Below max capacity (current < max)
         - No recent 429 (last_429_at older than CAPACITY_RAISE_DELAY_AFTER_429_S)
         - Sustained success period met (consecutive_success * LEASE_TTL_S >= CAPACITY_RAISE_SUSTAINED_S)
         - Not already raised recently (last_raise_at older than CAPACITY_RAISE_SUSTAINED_S)
@@ -260,7 +260,7 @@ class LeaseManager:
         Returns a dict of group -> new capacity for each group that was raised.
         """
         rows = self.store.fetchall(
-            "SELECT group_id FROM provider_limits WHERE max_capacity IS NOT NULL AND limit_value < max_capacity"
+            "SELECT group_id FROM provider_limits WHERE group_id NOT LIKE 'local:%'"
         )
         raised = {}
         for row in rows:
@@ -710,6 +710,7 @@ class JobDispatcher:
         """
         if self._closed:
             return
+        self._sort_queued_locked()
         for entry in list(self._queued):
             if self._gates_open_locked(entry):
                 self._queued.remove(entry)
