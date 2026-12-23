@@ -296,19 +296,21 @@ class ModelRoster:
         self.store = store
         self.curator = curator_api
         self.orchestrator_route_id = orchestrator_route_id
-        self._cards: dict[str, ModelCard] = {}
+        self._cards: dict[str, ModelCard] = {}  # keyed by route_id
+        self._cards_by_model: dict[str, list[str]] = defaultdict(list)  # model_id -> list of route_ids
         self._orchestrator_card: OrchestratorCard | None = None
         self._family_stats: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
         self._load_cards()
 
     def _load_cards(self) -> None:
-        """Load model cards from database routes table."""
+        """Load model cards from database routes table. One card per route."""
         routes = self.curator.catalog.routes()
         for route in routes:
             route_id = str(route["id"])
             model_id = str(route.get("model_id") or route.get("native_id") or route_id)
             card = self._build_card_from_route(route)
-            self._cards[model_id] = card
+            self._cards[route_id] = card
+            self._cards_by_model[model_id].append(route_id)
 
         # Load measured data from observations, scores, attempts, reviews
         self._load_measured_data()
@@ -401,34 +403,37 @@ class ModelRoster:
 
     def _load_measured_data(self) -> None:
         """Load measured outcomes from observations, scores, attempts, reviews."""
-        # Load scores (from scoring.py)
+        # Load scores (from scoring.py) - apply to all routes of this model
         score_rows = self.store.fetchall(
             "SELECT model_id, kind, score, confidence, source_count, scoring_version, computed_at FROM scores"
         )
         for row in score_rows:
             model_id = str(row["model_id"])
             kind = str(row["kind"])
-            if model_id in self._cards:
-                card = self._cards[model_id]
-                card.measured[kind] = {
-                    "score": row["score"],
-                    "confidence": row["confidence"],
-                    "source_count": row["source_count"],
-                    "scoring_version": row["scoring_version"],
-                    "computed_at": row["computed_at"],
-                    "source": "scoring",
-                    "samples": row["source_count"],
-                }
+            for route_id in self._cards_by_model.get(model_id, []):
+                card = self._cards.get(route_id)
+                if card:
+                    card.measured[kind] = {
+                        "score": row["score"],
+                        "confidence": row["confidence"],
+                        "source_count": row["source_count"],
+                        "scoring_version": row["scoring_version"],
+                        "computed_at": row["computed_at"],
+                        "source": "scoring",
+                        "samples": row["source_count"],
+                    }
 
-        # Load observations
+        # Load observations - apply to all routes of this model
         obs_rows = self.store.fetchall(
             "SELECT model_id, kind, source_type, source_id, raw_value, normalized_score, sample_size, grader_version, metadata_json, created_at FROM observations"
         )
         for row in obs_rows:
             model_id = str(row["model_id"])
             kind = str(row["kind"])
-            if model_id in self._cards:
-                card = self._cards[model_id]
+            for route_id in self._cards_by_model.get(model_id, []):
+                card = self._cards.get(route_id)
+                if not card:
+                    continue
                 if kind not in card.measured:
                     card.measured[kind] = {}
                 existing = card.measured[kind]
@@ -503,7 +508,7 @@ class ModelRoster:
         for rr in review_rows:
             review_by_job[str(rr["job_id"])].append(dict(rr))
 
-        # Aggregate per model per kind
+        # Aggregate per route per kind (one card per route)
         stats: dict[str, dict[str, dict[str, Any]]] = defaultdict(lambda: defaultdict(lambda: {
             "attempts": 0,
             "finished": 0,
@@ -518,11 +523,11 @@ class ModelRoster:
         }))
 
         for row in rows:
-            model_id = str(row["model_id"] or row["native_id"] or "")
-            if not model_id or model_id not in self._cards:
+            route_id = str(row["route_id"] or "")
+            if not route_id or route_id not in self._cards:
                 continue
             kind = str(row["kind"] or "unknown")
-            stat = stats[model_id][kind]
+            stat = stats[route_id][kind]
 
             error_class = str(row["error_class"] or "")
             # Only count attempts that reflect on the model's capability
@@ -556,24 +561,26 @@ class ModelRoster:
             # Reviews - verdict belongs to the model that did the work
             job_id = str(row["job_id"])
             if job_id in review_by_job:
-                work_native_ids = job_work_models.get(job_id, [model_id])
-                for rev in review_by_job[job_id]:
-                    # The review verdict applies to the model that did the work
-                    # (the worker model, not the reviewer model)
-                    for worker_native_id in work_native_ids:
-                        if worker_native_id == model_id:
-                            decision = str(rev.get("decision") or "")
-                            if decision in REVIEW_SENT_BACK_DECISIONS:
-                                stat["review_sent_back"] += 1
-                            elif decision in REVIEW_ACCEPTED_DECISIONS:
-                                stat["review_accepted"] += 1
-                            if rev.get("round", 0) > 1:
-                                stat["rework_rounds"] += rev.get("round", 1) - 1
-                            break
+                card = self._cards.get(route_id)
+                if card:
+                    work_native_ids = job_work_models.get(job_id, [card.native_id])
+                    for rev in review_by_job[job_id]:
+                        # The review verdict applies to the model that did the work
+                        # (the worker model, not the reviewer model)
+                        for worker_native_id in work_native_ids:
+                            if worker_native_id == card.native_id:
+                                decision = str(rev.get("decision") or "")
+                                if decision in REVIEW_SENT_BACK_DECISIONS:
+                                    stat["review_sent_back"] += 1
+                                elif decision in REVIEW_ACCEPTED_DECISIONS:
+                                    stat["review_accepted"] += 1
+                                if rev.get("round", 0) > 1:
+                                    stat["rework_rounds"] += rev.get("round", 1) - 1
+                                break
 
         # Write measured data to cards
-        for model_id, kinds in stats.items():
-            card = self._cards.get(model_id)
+        for route_id, kinds in stats.items():
+            card = self._cards.get(route_id)
             if not card:
                 continue
             for kind, stat in kinds.items():
@@ -618,8 +625,8 @@ class ModelRoster:
         try:
             track = job_track_record(self.store)
             reference = track_reference(track)
-            for model_id, card in self._cards.items():
-                key = track_key(card.native_id or model_id)
+            for route_id, card in self._cards.items():
+                key = track_key(card.native_id or route_id)
                 record = track.get(key)
                 if record:
                     card.measured["track"] = {
@@ -729,23 +736,21 @@ class ModelRoster:
             self._compute_review_skill_from_reviews(card)
 
     def _compute_review_skill_from_reviews(self, card: ModelCard) -> None:
-        """Compute review skill from how this model's reviews held up.
+        """Compute review skill from how this route's reviews held up.
 
         An approval that a person then rejected counts against it.
         One that a person accepted counts for it.
         No data: use family's normal rating via strength_rank, and say so.
         """
-        # Get reviews where this model was the REVIEWER
+        # Get reviews where this ROUTE was the REVIEWER (per-route, not per-model)
         review_rows = self.store.fetchall(
             """
             SELECT r.decision, r.job_id, r.round, j.state as job_state
             FROM reviews r
             JOIN jobs j ON j.id = r.job_id
-            WHERE r.reviewer_route_id IN (
-                SELECT id FROM routes WHERE model_id = ?
-            )
+            WHERE r.reviewer_route_id = ?
             """,
-            (card.model_id,)
+            (card.route_id,)
         )
 
         family = card.family or "unknown"
@@ -878,11 +883,22 @@ class ModelRoster:
         return summary
 
     def get_model_card(self, model_id: str) -> ModelCard | None:
-        """Get a model card by model_id."""
-        return self._cards.get(model_id)
+        """Get a model card by model_id (returns first route's card for this model)."""
+        route_ids = self._cards_by_model.get(model_id, [])
+        if route_ids:
+            return self._cards.get(route_ids[0])
+        return None
+
+    def get_model_cards(self, model_id: str) -> list[ModelCard]:
+        """Get all model cards for a given model_id (multiple routes per model)."""
+        return [self._cards[rid] for rid in self._cards_by_model.get(model_id, []) if rid in self._cards]
+
+    def get_card_by_route(self, route_id: str) -> ModelCard | None:
+        """Get a model card by route_id."""
+        return self._cards.get(route_id)
 
     def get_all_cards(self) -> dict[str, ModelCard]:
-        """Get all model cards."""
+        """Get all model cards (keyed by route_id)."""
         return self._cards
 
     def get_orchestrator_card(self) -> OrchestratorCard | None:
