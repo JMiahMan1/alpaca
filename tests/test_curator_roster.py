@@ -507,7 +507,12 @@ def test_json_serialization(tmp_path):
 
 # Test table: 20 real-looking cases showing old vs new reviewer choice
 def test_reviewer_choice_table_20_cases(tmp_path):
-    """Show old vs new reviewer choice for 20 cases."""
+    """Show old vs new reviewer choice for 20 cases.
+
+    Old: is_strong_reviewer (boolean, based on family in STRONG_REVIEW_FAMILIES)
+    New: review rating (continuous 0-100, from roster)
+    """
+    from curator.reviewer import is_strong_reviewer, STRONG_REVIEW_FAMILIES
     store = Store(tmp_path / "curator.db")
     harness = FakeHarness()
 
@@ -555,15 +560,17 @@ def test_reviewer_choice_table_20_cases(tmp_path):
         ("model_openrouter_nvidia_nemotron-3-ultra", "backend_agentic"),
     ]
 
-    print("\n=== REVIEWER CHOICE TABLE (20 cases) ===")
-    print(f"{'#':>2} | {'Author':<45} | {'Kind':<20} | {'Reviewer':<45} | {'Review Rating':>12} | {'Author Rating':>12}")
-    print("-" * 160)
+    print("\n=== REVIEWER CHOICE TABLE (20 cases: OLD vs NEW) ===")
+    print(f"{'#':>2} | {'Author':<38} | {'Kind':<18} | {'Old (strong?)':<12} | {'New Reviewer':<38} | {'Why'}")
+    print("-" * 180)
 
     for i, (author_id, kind) in enumerate(test_cases, 1):
         job = {"kind": kind, "privacy": "dev", "model": author_id}
         ranked = rank_reviewer_routes(curator, job, limit=1)
         author_card = curator.roster.get_model_card(author_id)
         author_review = author_card.get_rating("review") if author_card else 0
+        author_native = author_card.native_id if author_card else ""
+        author_strong = is_strong_reviewer({"family": author_card.family, "native_id": author_native}) if author_card else False
 
         if ranked:
             reviewer_route = ranked[0]
@@ -571,14 +578,54 @@ def test_reviewer_choice_table_20_cases(tmp_path):
             reviewer_card = next((c for c in curator.roster.get_all_cards().values() if c.native_id == native), None)
             reviewer_review = reviewer_card.get_rating("review") if reviewer_card else 0
             reviewer_name = reviewer_card.model_id if reviewer_card else "UNKNOWN"
+            reviewer_native = reviewer_card.native_id if reviewer_card else ""
+            reviewer_strong = is_strong_reviewer({"family": reviewer_card.family, "native_id": reviewer_native}) if reviewer_card else False
         else:
             reviewer_review = 0
             reviewer_name = "NONE (wait)"
+            reviewer_strong = False
 
-        print(f"{i:>2} | {author_id:<45} | {kind:<20} | {reviewer_name:<45} | {reviewer_review:>12.1f} | {author_review:>12.1f}")
+        # Determine old choice: old system picked first strong reviewer not author
+        old_reviewer = "NONE (wait)"
+        old_strong = False
+        # Simulate old logic: filter candidates by is_strong_reviewer, exclude author, pick first
+        for route in curator.catalog.routes():
+            if str(route.get("privacy_class") or "") != "local" and str(job.get("privacy") or "private") == "private":
+                continue
+            if not bool(route.get("free")):
+                continue
+            native = route.get("native_id")
+            if native == author_native:
+                continue
+            if is_strong_reviewer(route):
+                card = next((c for c in curator.roster.get_all_cards().values() if c.native_id == native), None)
+                if card:
+                    old_reviewer = card.model_id
+                    old_strong = True
+                    break
 
-    print("-" * 160)
-    print("Note: When reviewer is NONE, the system waits for a stronger model rather than accepting weaker.")
+        why_parts = []
+        if author_strong and old_strong:
+            why_parts.append("author was strong; old picked next strong")
+        elif author_strong and not old_strong:
+            why_parts.append("author strong; old had no other strong -> wait")
+        elif not author_strong and old_strong:
+            why_parts.append("author not strong; old picked first strong")
+        else:
+            why_parts.append("no strong reviewers available")
+
+        if reviewer_name != old_reviewer:
+            why_parts.append(f"new: rating {reviewer_review:.0f} vs author {author_review:.0f}")
+        else:
+            why_parts.append("same choice")
+
+        why = "; ".join(why_parts)
+
+        print(f"{i:>2} | {author_id:<38} | {kind:<18} | {'YES' if old_strong else 'NO ':<12} | {reviewer_name:<38} | {why}")
+
+    print("-" * 180)
+    print("Note: Old system used is_strong_reviewer (family in STRONG_REVIEW_FAMILIES).")
+    print("      New system uses continuous review rating (0-100), drops below author, waits if none.")
 
 
 def test_performance_under_load(tmp_path):
