@@ -80,3 +80,26 @@ def test_too_little_free_space_is_said_and_nothing_is_changed(store, monkeypatch
     monkeypatch.setattr(shrink, "_free_bytes", lambda s: 1)
     assert "not enough free disk space" in shrink.shrink_pass(store)["refused"]
     assert pending(store) == 3
+
+
+def test_a_rebuild_keeps_each_subscriptions_place(store, monkeypatch):
+    """SQLite may number the rows anew when it rebuilds the file; here it does."""
+    add_job(store, "job_a", "done")
+    for number in range(6):
+        store.append_event("job_a", f"E{number}", {})
+    store.execute("DELETE FROM job_events WHERE type IN ('E0', 'E1')")
+    now = utc_now_iso()
+    store.execute(
+        "INSERT INTO job_subscriptions (id, harness, session_id, status, last_event_rowid, created_at, updated_at)"
+        " VALUES ('s', 'opencode', 'ses', 'active', 4, ?, ?)", (now, now))
+    real = store.execute
+
+    def execute(sql, params=()):
+        if sql == "VACUUM":
+            return real("UPDATE job_events SET rowid = rowid - 2")
+        return real(sql, params)
+
+    monkeypatch.setattr(store, "execute", execute)
+    shrink.reclaim_space(store, min_reclaim_bytes=0)
+    cursor = store.fetchone("SELECT last_event_rowid AS n FROM job_subscriptions")["n"]
+    assert [event["type"] for event in store.events_since_rowid(cursor)] == ["E4", "E5"]

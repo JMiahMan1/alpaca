@@ -1568,13 +1568,19 @@ if (typeof document !== 'undefined') {
                 ${tabBtn('models', 'Models & Pricing', modelsCount)}
                 ${tabBtn('providers', 'Providers & Routing', provCount)}
                 ${tabBtn('costs', 'Costs', costsCount)}
+                <button type="button" class="curator-subtab ${activeSubtab === 'lessons' ? 'active' : ''}" data-curator-subtab="lessons">Learned</button>
             </div>`;
         }
 
         /** Redraw the page, keeping the costs panel: it loads its own numbers and may be in use. */
         function drawAll(root, payload) {
             const costs = root.querySelector('[data-curator-panel="costs"]');
+            const learned = root.querySelector('[data-curator-panel="lessons"]');
             root.innerHTML = renderAll(payload);
+            if (learned && learned.childElementCount) {
+                learned.classList.toggle('d-none', activeSubtab !== 'lessons');
+                root.querySelector('[data-curator-panel="lessons"]').replaceWith(learned);
+            }
             if (costs && costs.childElementCount) {
                 costs.classList.toggle('d-none', activeSubtab !== 'costs');
                 root.querySelector('[data-curator-panel="costs"]').replaceWith(costs);
@@ -1620,7 +1626,8 @@ if (typeof document !== 'undefined') {
                     ${renderPreview()}
                     ${renderRoutes(health, routes, pricingSummary)}
                 </div>
-                <div class="curator-panel ${activeSubtab === 'costs' ? '' : 'd-none'}" data-curator-panel="costs"></div>`;
+                <div class="curator-panel ${activeSubtab === 'costs' ? '' : 'd-none'}" data-curator-panel="costs"></div>
+                <div class="curator-panel ${activeSubtab === 'lessons' ? '' : 'd-none'}" data-curator-panel="lessons"></div>`;
         }
 
         function renderRoutes(health, rows, pricingSummary) {
@@ -2429,6 +2436,7 @@ if (typeof document !== 'undefined') {
             if (subtabBtn) {
                 event.preventDefault();
                 showSubtab(subtabBtn.getAttribute('data-curator-subtab') || 'jobs');
+                if (activeSubtab === 'lessons') window.CuratorLessons.load(document.querySelector('[data-curator-panel="lessons"]'));
                 if (activeSubtab === 'costs') {
                     updateUrlFromCostsState();
                     loadCosts(true);
