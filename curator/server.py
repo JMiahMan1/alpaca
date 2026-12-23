@@ -936,6 +936,10 @@ def create_app(
     # started; the API reads it through this hook when enriching job rows.
     curator.wait_reason_for = jobs_pool.wait_reason
     curator.queued_reason_for = jobs_pool.queued_reason
+    # The watchdog kicks only jobs the dispatcher does not hold any more:
+    # a tracked job waits on its gates and the rescan starts it when a route
+    # frees, an untracked one would sit queued forever.
+    curator.supervisor.dispatcher_tracks = jobs_pool.tracks
     pending: set[str] = set()
     pending_lock = threading.Lock()
     # Auto AI review of finished/pushed jobs (CURATOR_AUTO_AI_REVIEW).
@@ -1204,6 +1208,48 @@ def create_app(
 
     app.state.resume_interrupted = resume_interrupted
 
+    def resubmit_queued(job_id: str) -> bool:
+        """Put a queued job the dispatcher lost back in front of it.
+
+        The watchdog kicks a job that sat queued past the stuck window with
+        no dispatch attempt: its queue entry is gone, so nothing would ever
+        start it. Rebuild the request from the stored row (the same read the
+        restart resume uses) and submit it again; the capacity gates hold it
+        while every fitting route is full and the rescan starts it the moment
+        one frees. False when the job is no longer queued or already pending.
+        """
+        row = curator.store.fetchone(
+            "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by, requested_model,"
+            " min_context, needs_vision, small_fix, owner_scope, harness, created_at FROM jobs"
+            " WHERE id=? AND state='queued'",
+            (job_id,),
+        )
+        if row is None:
+            return False
+        with pending_lock:
+            if job_id in pending:
+                return False
+        run = request_from_row(row)
+        is_local, group = classify_job(curator, run)
+        groups = eligible_groups(curator, run)
+        created_at = iso_to_epoch(row["created_at"]) if row.get("created_at") else time.time()
+        with pending_lock:
+            pending.add(job_id)
+        jobs_pool.submit(
+            lambda _run=run, _job_id=job_id: run_submitted(_run, _job_id),
+            lane=run.lane,
+            priority=run.priority,
+            job_id=job_id,
+            worktree=run.worktree,
+            is_local=is_local,
+            group=group,
+            groups=groups,
+            created_at=created_at,
+        )
+        return True
+
+    app.state.resubmit_queued = resubmit_queued
+
     def _pick_committed_and_pushed_job() -> str | None:
         """Pick at most one done job whose latest review is committed_and_pushed
         and which has not yet been AI reviewed after the latest sent_back.
@@ -1388,6 +1434,13 @@ def create_app(
             try:
                 actions = curator.supervisor.watchdog_tick()
                 for action in actions:
+                    if action.get("action") == "requeue_kicked":
+                        # Not an escalation: the job goes back in front of the
+                        # dispatcher and stays queued.
+                        kicked = str(action.get("job_id") or "")
+                        if kicked and resubmit_queued(kicked):
+                            log.warning("curator watchdog re-queued a stranded job: %s", kicked)
+                        continue
                     log.warning("curator watchdog escalated job: %s", action)
             except Exception:
                 log.exception("curator watchdog failed")

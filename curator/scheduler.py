@@ -634,6 +634,19 @@ class JobDispatcher:
         with self._lock:
             return [entry.job_id for entry in self._queued]
 
+    def tracks(self, job_id: str) -> bool:
+        """True while the dispatcher holds this job, queued or running.
+
+        The watchdog uses this to tell a job that waits on capacity gates
+        (tracked: the rescan starts it when a route frees) from one whose
+        queue entry was lost (nobody will ever start it).
+        """
+        job_id = str(job_id or "")
+        with self._lock:
+            if any(entry.job_id == job_id for entry in self._queued):
+                return True
+            return any(entry.job_id == job_id for entry in self._active.values())
+
     def update_groups(self, job_id: str, groups: Sequence[str]) -> None:
         """Replace the groups a waiting job may run on, and check its gates.
 
