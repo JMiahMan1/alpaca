@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from .harness import subprocess_runner
 from .store import Store, epoch_to_iso, iso_to_epoch, utc_now_iso
-from .supervisor import GitRepo
+from .supervisor import GitRepo, process_group_alive
 
 
 def start_drain(
@@ -23,6 +23,7 @@ def start_drain(
     minutes: int,
     reason: str,
     after_restart: Literal["resume", "stay"] = "resume",
+    supervisor: Any | None = None,
 ) -> dict[str, Any]:
     """Enter maintenance drain mode.
 
@@ -31,6 +32,10 @@ def start_drain(
     uncommitted work is saved as a clearly marked WIP commit on the job's
     branch and the session id is stored. The status lists what still runs
     and says when it is safe to shut down.
+
+    At the start of the drain, we signal running jobs to commit and finish
+    through the supervisor's path (same as a cancel), so they can gracefully
+    save their progress before the drain deadline.
     """
     now_iso = utc_now_iso()
     existing = store.maintenance_get("drain_active")
@@ -49,7 +54,9 @@ def start_drain(
     store.maintenance_set("drain_started_at", now_iso, now_iso)
     store.maintenance_set("drain_after_restart", after_restart, now_iso)
 
-    # Interrupt running jobs: they will see the drain state and commit/stop
+    # Signal running jobs to commit and finish through the supervisor's cancel path
+    # This is the correct path: it sets state to 'cancelling' and emits CANCEL_REQUESTED,
+    # allowing the worker to finish its current attempt and commit before draining.
     running_jobs = []
     for job in store.fetchall(
         "SELECT id, worktree, branch FROM jobs WHERE state IN ('running', 'cancelling', 'paused_checking', 'starting')"
@@ -67,6 +74,18 @@ def start_drain(
             state_at_drain=store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"],
             now=now_iso,
         )
+        # Signal the job to commit and finish gracefully
+        # Use supervisor's cancel path which properly handles the stop sequence
+        if supervisor is not None:
+            try:
+                supervisor.cancel(job_id)
+            except Exception:
+                # If cancel fails, at least emit the event so the worker knows to stop
+                supervisor.emit(
+                    job_id, "MAINTENANCE_DRAIN",
+                    {"job_id": job_id, "deadline": deadline_iso, "reason": reason},
+                    dedupe=f"maintenance_drain:{job_id}"
+                )
 
     return {
         "active": True,
@@ -97,7 +116,7 @@ def cancel_drain(store: Store) -> dict[str, Any]:
     }
 
 
-def drain_status(store: Store) -> dict[str, Any]:
+def drain_status(store: Store, supervisor: Any | None = None) -> dict[str, Any]:
     """Get current maintenance state with live running jobs and recovery status."""
     active = store.maintenance_get("drain_active") == "1"
     deadline = store.maintenance_get("drain_deadline")
@@ -106,6 +125,7 @@ def drain_status(store: Store) -> dict[str, Any]:
     after_restart = store.maintenance_get("drain_after_restart") or "resume"
 
     # Run startup recovery to get current issues (PRAGMA quick_check etc.)
+    # Pass the store so it uses the same connection
     from .server import startup_recovery
 
     recovery = startup_recovery(store)
@@ -117,6 +137,13 @@ def drain_status(store: Store) -> dict[str, Any]:
             job = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
             current_state = str(job["state"]) if job else "unknown"
             if current_state in ("running", "cancelling", "paused_checking", "starting"):
+                # Check if the worker process is still alive
+                attempt = store.fetchone(
+                    "SELECT process_group FROM attempts WHERE job_id=? AND ended_at IS NULL ORDER BY attempt_number DESC LIMIT 1",
+                    (job_id,),
+                )
+                pgid = str(attempt["process_group"]) if attempt and attempt.get("process_group") else None
+                process_alive = process_group_alive(pgid) if pgid else False
                 running_still.append({
                     "job_id": job_id,
                     "worktree": row["worktree"],
@@ -124,6 +151,7 @@ def drain_status(store: Store) -> dict[str, Any]:
                     "state": current_state,
                     "wip_commit_sha": row["wip_commit_sha"],
                     "session_id": row["session_id"],
+                    "process_alive": process_alive,
                 })
 
     # Also check for jobs that started just before the drain and aren't in maintenance_jobs
@@ -133,6 +161,12 @@ def drain_status(store: Store) -> dict[str, Any]:
         ):
             job_id = str(job["id"])
             if not any(r["job_id"] == job_id for r in running_still):
+                attempt = store.fetchone(
+                    "SELECT process_group FROM attempts WHERE job_id=? AND ended_at IS NULL ORDER BY attempt_number DESC LIMIT 1",
+                    (job_id,),
+                )
+                pgid = str(attempt["process_group"]) if attempt and attempt.get("process_group") else None
+                process_alive = process_group_alive(pgid) if pgid else False
                 running_still.append({
                     "job_id": job_id,
                     "worktree": str(job["worktree"] or ""),
@@ -140,6 +174,7 @@ def drain_status(store: Store) -> dict[str, Any]:
                     "state": str(job["state"]),
                     "wip_commit_sha": None,
                     "session_id": None,
+                    "process_alive": process_alive,
                 })
 
     # Safe to shut down when nothing runs and nothing is uncommitted
@@ -247,6 +282,144 @@ def complete_drain_on_startup(store: Store) -> dict[str, Any]:
     return {"was_draining": True, "stopped": stopped, "message": "Completed drain from previous run", "after_restart": after_restart}
 
 
+def process_drain_deadline(
+    store: Store,
+    supervisor: Any,
+    *,
+    timeout_s: int | None = None,
+) -> dict[str, Any]:
+    """Process maintenance drain deadline: wait for workers, then force-stop.
+
+    This is called from the lifespan shutdown and the supervisor's watchdog.
+    It should:
+    1. Signal running jobs to cancel (if not already done)
+    2. Wait for worker processes to end, up to timeout_s
+    3. Force-stop any remaining jobs with WIP commits
+    4. Mark jobs as queued with interrupted mark
+    5. Clear drain state (if after_restart is "resume")
+
+    Args:
+        store: The store instance
+        supervisor: The supervisor instance (for cancel and process checking)
+        timeout_s: Maximum seconds to wait for workers to stop. If None, uses
+            the remaining time until drain deadline.
+
+    Returns:
+        Dict with stopped jobs and whether drain was cleared.
+    """
+    drain_active = store.maintenance_get("drain_active")
+    if drain_active != "1":
+        return {"was_draining": False}
+
+    deadline_str = store.maintenance_get("drain_deadline")
+    deadline_epoch = iso_to_epoch(deadline_str) if deadline_str else 0
+    after_restart = store.maintenance_get("drain_after_restart") or "resume"
+
+    now = time.time()
+    if timeout_s is None:
+        timeout_s = max(1, int(deadline_epoch - now)) if deadline_epoch else 30
+
+    deadline_wait = now + timeout_s
+
+    # Signal running jobs to cancel through the supervisor's cancel path
+    # This is idempotent - if already cancelling, it's a no-op
+    for row in store.maintenance_job_list():
+        job_id = row["job_id"]
+        job = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+        current_state = str(job["state"]) if job else "unknown"
+        if current_state in ("running", "paused_checking", "starting"):
+            # Use supervisor's cancel path: sets state to 'cancelling' and emits CANCEL_REQUESTED
+            supervisor.cancel(job_id)
+        elif current_state == "cancelling":
+            # Already cancelling, just ensure the event was emitted
+            supervisor.emit(job_id, "CANCEL_REQUESTED", {"job_id": job_id}, dedupe=f"cancel_requested:{job_id}")
+
+    # Wait for worker processes to end
+    while time.time() < deadline_wait:
+        all_stopped = True
+        for row in store.maintenance_job_list():
+            job_id = row["job_id"]
+            job = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+            current_state = str(job["state"]) if job else "unknown"
+            if current_state in ("running", "cancelling", "paused_checking", "starting"):
+                # Check if the worker process is still alive
+                attempt = store.fetchone(
+                    "SELECT process_group FROM attempts WHERE job_id=? AND ended_at IS NULL ORDER BY attempt_number DESC LIMIT 1",
+                    (job_id,),
+                )
+                pgid = str(attempt["process_group"]) if attempt and attempt.get("process_group") else None
+                if pgid and process_group_alive(pgid):
+                    all_stopped = False
+                    break
+        if all_stopped:
+            break
+        time.sleep(1)
+
+    # Force-stop any remaining jobs with WIP commits
+    stopped = []
+    for row in store.maintenance_job_list():
+        job_id = row["job_id"]
+        worktree = row["worktree"]
+        branch = row["branch"]
+        job = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+        current_state = str(job["state"]) if job else "unknown"
+        if current_state in ("running", "cancelling", "paused_checking", "starting"):
+            # Try to commit WIP
+            wip_sha = None
+            commit_error = None
+            if worktree and Path(worktree).is_dir():
+                try:
+                    result = subprocess_runner(["git", "status", "--porcelain"], cwd=worktree, timeout=30)
+                    if result.returncode == 0 and result.stdout.strip():
+                        git = GitRepo(worktree, subprocess_runner)
+                        wip_sha = git.commit(
+                            "WIP: maintenance drain checkpoint (deadline passed)",
+                            "Curator <curator@localhost>"
+                        )
+                        supervisor.emit(
+                            job_id,
+                            "MAINTENANCE_WIP_COMMIT",
+                            {"job_id": job_id, "commit_sha": wip_sha, "worktree": worktree},
+                            dedupe=f"maintenance_wip:{job_id}"
+                        )
+                except Exception as e:
+                    commit_error = str(e)
+            # Update maintenance job record
+            store.maintenance_job_add(
+                job_id=job_id,
+                worktree=worktree,
+                branch=branch,
+                state_at_drain=current_state,
+                wip_commit_sha=wip_sha,
+                session_id=row["session_id"],
+            )
+            # Mark job as queued with interrupted mark (not cancelled!)
+            store.execute(
+                "UPDATE jobs SET state='queued', updated_at=? WHERE id=? AND state IN ('running','cancelling','paused_checking','starting')",
+                (utc_now_iso(), job_id)
+            )
+            # Add a mark that this was interrupted by maintenance
+            event_payload = {"job_id": job_id, "reason": "maintenance drain deadline passed", "wip_commit_sha": wip_sha}
+            if commit_error:
+                event_payload["commit_error"] = commit_error
+            store.append_event(
+                job_id, "MAINTENANCE_INTERRUPTED",
+                event_payload,
+                dedupe_key=f"maintenance_interrupted:{job_id}"
+            )
+            stopped.append({"job_id": job_id, "wip_commit_sha": wip_sha, "commit_error": commit_error})
+
+    # Clear drain state if after_restart is "resume"
+    if after_restart == "resume":
+        store.maintenance_clear("drain_active")
+        store.maintenance_clear("drain_deadline")
+        store.maintenance_clear("drain_reason")
+        store.maintenance_clear("drain_started_at")
+        store.maintenance_clear("drain_after_restart")
+
+    return {"was_draining": True, "stopped": stopped, "message": "Completed drain at deadline", "after_restart": after_restart, "drain_cleared": after_restart == "resume"}
+
+
 def is_drain_active(store: Store) -> bool:
     """Check if a maintenance drain is currently active."""
     return store.maintenance_get("drain_active") == "1"
@@ -336,3 +509,264 @@ def restore_database(store: Store, source: str | os.PathLike[str]) -> None:
                 wal_path.unlink()
 
     # Reopen connection (will happen on next access)
+
+
+def maybe_backup_before_migrations(store: Store) -> None:
+    """Create a backup before running migrations, if not disabled."""
+    if os.environ.get("CURATOR_SKIP_BACKUP_BEFORE_MIGRATIONS", "").strip().lower() in {"1", "true", "yes"}:
+        return
+    backup_dir = Path("data/curator/backups")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    backup_path = backup_dir / f"curator-pre-migration-{timestamp}.db"
+    backup_database(store, backup_path)
+
+
+def maybe_backup_on_clean_stop(store: Store) -> None:
+    """Create a backup on clean stop, if not disabled."""
+    if os.environ.get("CURATOR_SKIP_BACKUP_ON_STOP", "").strip().lower() in {"1", "true", "yes"}:
+        return
+    backup_dir = Path("data/curator/backups")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    backup_path = backup_dir / f"curator-pre-stop-{timestamp}.db"
+    backup_database(store, backup_path)
+
+
+def resume_interrupted_jobs(store: Store, curator: Any) -> list[str]:
+    """Queue again the jobs a restart cut off (maintenance drain or SIGTERM).
+
+    Jobs run in this process only, so after a restart no job is running:
+    a job still marked requested, queued, or running was interrupted and
+    would stay that way forever. The leases are dropped and each job goes back
+    to state 'queued' (never a fake 'running') and runs again, oldest
+    first, in its worktree as the interrupted run left it.
+
+    This stop must not use up their tries. If the providers cannot be reached
+    at start, wait and try again with a growing delay; that is not a failed try either.
+    """
+    from .api import RunRequest
+
+    store.execute("DELETE FROM leases")
+    # A cancel that a restart cut off: its process died with the restart.
+    # Record the same terminal evidence the reconcile path does, so the
+    # events and attempt rows do not stay open either.
+    cut_off = [str(row["id"]) for row in store.fetchall("SELECT id FROM jobs WHERE state='cancelling'")]
+    store.execute("UPDATE jobs SET state='cancelled' WHERE state='cancelling'")
+    for job_id in cut_off:
+        curator.supervisor.close_orphaned_attempts(job_id, "cancelled")
+        curator.supervisor.emit(
+            job_id, "CANCELLED", {"job_id": job_id, "was": "cancelling", "reason": "the server restarted"}
+        )
+
+    # First, handle maintenance-interrupted jobs (they have priority and WIP commits)
+    maintenance_jobs = store.maintenance_job_list()
+    maintenance_job_ids = {row["job_id"] for row in maintenance_jobs}
+
+    # Get all jobs that need resuming, ordered by lane, priority, created_at
+    rows = store.fetchall(
+        "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by, requested_model,"
+        " min_context, needs_vision, small_fix, owner_scope, harness, created_at FROM jobs"
+        " WHERE state IN ('requested', 'queued', 'running') ORDER BY lane, priority, created_at"
+    )
+
+    resumed = []
+    for row in rows:
+        job_id = row["id"]
+        # Skip if this job was already handled as maintenance-interrupted
+        if job_id in maintenance_job_ids:
+            continue
+
+        if not Path(row["worktree"]).is_dir() or not Path(row["brief_path"]).is_file():
+            curator.supervisor.emit(job_id, "FAILED", {"job_id": job_id, "reason": "worktree or brief gone after a restart"})
+            store.execute("UPDATE jobs SET state='failed' WHERE id=?", (job_id,))
+            continue
+
+        run = RunRequest(
+            brief_path=row["brief_path"],
+            worktree=row["worktree"],
+            kind=row["kind"],
+            lane=int(row["lane"]),
+            priority=int(row["priority"]),
+            privacy=row["privacy"],
+            requested_by=row["requested_by"],
+            model=row["requested_model"] or None,
+            free_only=True,
+            max_cost_microusd=0,
+            min_context=row["min_context"],
+            needs_vision=bool(row["needs_vision"]),
+            small_fix=bool(row["small_fix"]),
+            owner_scope=row["owner_scope"] or "",
+            harness=str(row["harness"] or "opencode"),
+        )
+        # An interrupted job is queued again, never fake-running: it waits
+        # for its capacity gates like any fresh submission.
+        store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
+
+        from .server import classify_job, eligible_groups
+        is_local, group = classify_job(curator, run)
+        groups = eligible_groups(curator, run)
+
+        # Use the job's original created_at so its age survives the restart.
+        created_at = iso_to_epoch(row["created_at"]) if row.get("created_at") else time.time()
+
+        # Check if this was a maintenance-interrupted job (has WIP commit)
+        is_maintenance_interrupted = job_id in maintenance_job_ids
+        if is_maintenance_interrupted:
+            mj = store.maintenance_job_get(job_id)
+            wip_sha = mj.get("wip_commit_sha") if mj else None
+            curator.supervisor.emit(job_id, "RESUMED", {"job_id": job_id, "reason": "maintenance drain interrupted", "wip_commit_sha": wip_sha})
+        else:
+            curator.supervisor.emit(job_id, "RESUMED", {"job_id": job_id, "reason": "curator restarted"})
+
+        curator.supervisor.job_dispatcher.add_job(
+            job_id=job_id,
+            run=run,
+            is_local=is_local,
+            group=group,
+            groups=groups,
+            created_at=created_at,
+        )
+        resumed.append(job_id)
+
+    # Now handle maintenance-interrupted jobs (they go first, in their original order)
+    for row in maintenance_jobs:
+        job_id = row["job_id"]
+        if job_id in resumed:
+            continue
+        job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+        if not job:
+            continue
+        if not Path(job["worktree"]).is_dir() or not Path(job["brief_path"]).is_file():
+            curator.supervisor.emit(job_id, "FAILED", {"job_id": job_id, "reason": "worktree or brief gone after a restart"})
+            store.execute("UPDATE jobs SET state='failed' WHERE id=?", (job_id,))
+            continue
+
+        run = RunRequest(
+            brief_path=job["brief_path"],
+            worktree=job["worktree"],
+            kind=job["kind"],
+            lane=int(job["lane"]),
+            priority=int(job["priority"]),
+            privacy=job["privacy"],
+            requested_by=job["requested_by"],
+            model=job["requested_model"] or None,
+            free_only=True,
+            max_cost_microusd=0,
+            min_context=job["min_context"],
+            needs_vision=bool(job["needs_vision"]),
+            small_fix=bool(job["small_fix"]),
+            owner_scope=job["owner_scope"] or "",
+            harness=str(job["harness"] or "opencode"),
+        )
+        store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
+
+        from .server import classify_job, eligible_groups
+        is_local, group = classify_job(curator, run)
+        groups = eligible_groups(curator, run)
+
+        created_at = iso_to_epoch(job["created_at"]) if job.get("created_at") else time.time()
+        wip_sha = row.get("wip_commit_sha")
+        curator.supervisor.emit(job_id, "RESUMED", {"job_id": job_id, "reason": "maintenance drain interrupted", "wip_commit_sha": wip_sha})
+
+        curator.supervisor.job_dispatcher.add_job(
+            job_id=job_id,
+            run=run,
+            is_local=is_local,
+            group=group,
+            groups=groups,
+            created_at=created_at,
+        )
+        resumed.append(job_id)
+
+    if resumed:
+        import logging
+        log = logging.getLogger("curator.maintenance")
+        log.info("resumed %d interrupted curator jobs: %s", len(resumed), ", ".join(resumed))
+    return resumed
+
+
+def is_review_running(store: Store, job_id: str) -> bool:
+    """Check if an AI review is currently running for a job."""
+    # Check ai_review_in_progress in the server - we can't access it directly from here
+    # but we can check for recent AI_REVIEW_STARTED events without corresponding completion
+    row = store.fetchone(
+        "SELECT 1 FROM job_events WHERE job_id=? AND type='AI_REVIEW_STARTED' AND sequence > "
+        "COALESCE((SELECT sequence FROM job_events WHERE job_id=? AND type IN ('AI_REVIEW_COMPLETED', 'AI_REVIEW_FAILED') ORDER BY sequence DESC LIMIT 1), 0)",
+        (job_id, job_id)
+    )
+    return row is not None
+
+
+def should_block_new_work(store: Store) -> bool:
+    """Check if new work (jobs, reviews, probes, recovery, requeue) should be blocked due to maintenance drain."""
+    return store.maintenance_get("drain_active") == "1"
+
+
+def check_database_health(store: Store) -> dict[str, Any]:
+    """Run PRAGMA quick_check and return database health status."""
+    issues = []
+    try:
+        result = store.conn.execute("PRAGMA quick_check").fetchone()
+        if result and result[0] != "ok":
+            issues.append({"type": "database_corrupt", "detail": result[0]})
+    except Exception as e:
+        issues.append({"type": "database_check_failed", "detail": str(e)})
+
+    # Check for missing or broken worktrees
+    for job in store.fetchall("SELECT id, worktree, branch, state FROM jobs WHERE worktree IS NOT NULL AND worktree != ''"):
+        job_id = str(job["id"])
+        worktree = str(job["worktree"] or "")
+        state = str(job["state"])
+        if not worktree:
+            continue
+        wt_path = Path(worktree)
+        if not wt_path.is_dir():
+            # Finished jobs whose worktree was cleaned up are normal - don't list as issue
+            if state in ("done", "failed", "cancelled", "awaiting_review"):
+                continue
+            issues.append({"type": "missing_worktree", "job_id": job_id, "worktree": worktree, "state": state})
+            continue
+        # Check if it's a valid git worktree
+        try:
+            result = subprocess_runner(["git", "rev-parse", "--git-dir"], cwd=worktree, timeout=10)
+            if result.returncode != 0:
+                if state in ("done", "failed", "cancelled", "awaiting_review"):
+                    continue
+                issues.append({"type": "broken_worktree", "job_id": job_id, "worktree": worktree, "state": state, "error": result.stderr})
+                continue
+        except (OSError, subprocess_runner.SubprocessError) as e:
+            if state in ("done", "failed", "cancelled", "awaiting_review"):
+                continue
+            issues.append({"type": "broken_worktree", "job_id": job_id, "worktree": worktree, "state": state, "error": str(e)})
+            continue
+
+    return {"issues": issues, "repaired": []}
+
+
+def check_orphaned_processes(store: Store) -> list[dict[str, Any]]:
+    """Check for leftover processes Curator started (via attempt process_group).
+
+    A process group id can be reused after a reboot: compare the start time
+    or the command before calling it Curator's own.
+    """
+    issues = []
+    for attempt in store.fetchall("SELECT id, job_id, process_group, started_at FROM attempts WHERE ended_at IS NULL AND process_group IS NOT NULL AND process_group != ''"):
+        pgid_text = str(attempt["process_group"])
+        try:
+            pgid = int(pgid_text)
+            # Check if process group exists
+            os.killpg(pgid, 0)
+            # Process exists but attempt is not ended - could be stale
+            job_id = str(attempt["job_id"])
+            job = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+            job_state = str(job["state"]) if job else "unknown"
+            if job_state in ("done", "failed", "cancelled", "awaiting_review"):
+                # Check if this process is actually ours by looking at the command
+                # This is a best-effort check; we can't reliably identify Curator's processes
+                # without more metadata. For now, flag as potential orphan.
+                issues.append({"type": "orphaned_process", "attempt_id": attempt["id"], "job_id": job_id, "pgid": pgid, "job_state": job_state})
+        except (ValueError, ProcessLookupError, PermissionError, OSError):
+            # Process doesn't exist or can't check - not an issue
+            pass
+    return issues

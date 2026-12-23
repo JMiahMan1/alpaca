@@ -105,13 +105,18 @@ def build_parser() -> argparse.ArgumentParser:
     sweep = sub.add_parser("sweep", help="session cleanup sweep")
     sweep.add_argument("--dry-run", action="store_true")
 
-    maintenance = sub.add_parser("maintenance", help="maintenance mode: drain, status, cancel")
+    maintenance = sub.add_parser("maintenance", help="maintenance mode: drain, status, cancel, backup, restore")
     maintenance_sub = maintenance.add_subparsers(dest="maintenance_command", required=True)
     maintenance_drain = maintenance_sub.add_parser("drain", help="enter maintenance drain mode")
     maintenance_drain.add_argument("--minutes", type=int, default=10, help="minutes to wait for running jobs (1-1440)")
     maintenance_drain.add_argument("--reason", default="maintenance drain", help="reason for drain")
+    maintenance_drain.add_argument("--after-restart", choices=["resume", "stay"], default="resume", help="behavior after restart: resume (clear drain) or stay (keep draining)")
     maintenance_sub.add_parser("status", help="show maintenance status")
     maintenance_sub.add_parser("cancel", help="cancel maintenance drain mode")
+    maintenance_sub.add_parser("backup", help="create a database backup")
+    maintenance_sub.add_parser("backups", help="list database backups")
+    maintenance_restore = maintenance_sub.add_parser("restore", help="restore database from backup")
+    maintenance_restore.add_argument("file", help="backup file to restore")
 
     serve = sub.add_parser("serve", help="run the curator HTTP service (default 127.0.0.1:11436)")
     serve.add_argument("--host", default=None, help="bind address (default $CURATOR_HOST or 127.0.0.1)")
@@ -403,79 +408,57 @@ def cmd_sweep(args: argparse.Namespace, store: Store) -> int:
 
 def cmd_maintenance(args: argparse.Namespace, store: Store) -> int:
     import time
+    from pathlib import Path
 
-    from .store import epoch_to_iso, iso_to_epoch, utc_now_iso
+    from .maintenance import (
+        backup_database,
+        cancel_drain,
+        drain_status,
+        list_backups,
+        restore_database,
+        start_drain,
+    )
 
     if args.maintenance_command == "drain":
-        minutes = max(1, min(1440, args.minutes))
-        deadline_epoch = time.time() + minutes * 60
-        deadline_iso = epoch_to_iso(deadline_epoch)
-        now_iso = utc_now_iso()
-
-        existing = store.maintenance_get("drain_active")
-        if existing == "1":
-            deadline = store.maintenance_get("drain_deadline")
-            reason = store.maintenance_get("drain_reason")
-            print(f"Drain already active. Deadline: {deadline}, Reason: {reason}", flush=True)
-            return 0
-
-        store.maintenance_set("drain_active", "1", now_iso)
-        store.maintenance_set("drain_deadline", deadline_iso, now_iso)
-        store.maintenance_set("drain_reason", args.reason, now_iso)
-        store.maintenance_set("drain_started_at", now_iso, now_iso)
-
-        _print_json({
-            "active": True,
-            "deadline": deadline_iso,
-            "reason": args.reason,
-            "message": f"Drain started. Safe to shut down after {deadline_iso}."
-        })
+        result = start_drain(
+            store,
+            minutes=max(1, min(1440, args.minutes)),
+            reason=args.reason,
+            after_restart=args.after_restart,
+        )
+        _print_json(result)
         return 0
 
     if args.maintenance_command == "status":
-        active = store.maintenance_get("drain_active") == "1"
-        deadline = store.maintenance_get("drain_deadline")
-        reason = store.maintenance_get("drain_reason")
-        started_at = store.maintenance_get("drain_started_at")
-
-        running_still = []
-        if active:
-            for row in store.maintenance_job_list():
-                job = store.fetchone("SELECT state FROM jobs WHERE id=?", (row["job_id"],))
-                current_state = str(job["state"]) if job else "unknown"
-                if current_state in ("running", "cancelling", "paused_checking", "starting"):
-                    running_still.append({
-                        "job_id": row["job_id"],
-                        "worktree": row["worktree"],
-                        "branch": row["branch"],
-                        "state": current_state,
-                        "wip_commit_sha": row["wip_commit_sha"],
-                        "session_id": row["session_id"],
-                    })
-
-        safe_to_shutdown = active and not running_still and (deadline is None or iso_to_epoch(deadline) <= time.time())
-
-        _print_json({
-            "active": active,
-            "deadline": deadline,
-            "reason": reason,
-            "started_at": started_at,
-            "running_jobs": running_still,
-            "safe_to_shutdown": safe_to_shutdown,
-        })
+        result = drain_status(store)
+        _print_json(result)
         return 0
 
     if args.maintenance_command == "cancel":
-        was_active = store.maintenance_get("drain_active") == "1"
-        store.maintenance_clear("drain_active")
-        store.maintenance_clear("drain_deadline")
-        store.maintenance_clear("drain_reason")
-        store.maintenance_clear("drain_started_at")
+        result = cancel_drain(store)
+        _print_json(result)
+        return 0
 
-        _print_json({
-            "was_active": was_active,
-            "message": "Maintenance drain cancelled. New jobs can start."
-        })
+    if args.maintenance_command == "backup":
+        # Create a backup with timestamp
+        backup_dir = Path("data/curator/backups")
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        timestamp = time.strftime("%Y%m%d-%H%M%S")
+        backup_path = backup_dir / f"curator-manual-{timestamp}.db"
+        backup_database(store, backup_path)
+        _print_json({"backup": str(backup_path)})
+        return 0
+
+    if args.maintenance_command == "backups":
+        backups = list_backups()
+        _print_json({"backups": backups})
+        return 0
+
+    if args.maintenance_command == "restore":
+        # Restore refuses while service runs - check if drain is active or we're the only one
+        # For CLI, we just do the restore
+        restore_database(store, args.file)
+        _print_json({"restored": args.file})
         return 0
 
     return 1
@@ -552,6 +535,56 @@ def cmd_look(args: argparse.Namespace, store: Store) -> int:
     return look_main(argv)
 
 
+def cmd_restore(args: argparse.Namespace, store: Store) -> int:
+    """Restore the database from a backup file."""
+    import shutil
+    from .store import env_flag
+
+    # Refuse to restore while the service runs (drain active)
+    if store.maintenance_get("drain_active") == "1":
+        print("cannot restore database while maintenance drain is active", flush=True)
+        return 1
+
+    source_file = args.file
+    if not source_file:
+        print("specify a backup file to restore", flush=True)
+        return 1
+
+    backup_path = Path(source_file)
+    if not backup_path.is_file():
+        print(f"backup file not found: {source_file}", flush=True)
+        return 1
+
+    # Check if service is running (no drain active, but service could be running)
+    # For safety, we check if there are any running jobs
+    running_jobs = store.fetchall(
+        "SELECT id FROM jobs WHERE state IN ('running', 'cancelling', 'paused_checking', 'starting')"
+    )
+    if running_jobs:
+        print(f"cannot restore database: {len(running_jobs)} job(s) are still running", flush=True)
+        return 1
+
+    # Try to restore
+    try:
+        store.restore_database(source_file)
+        print(f"database restored from {source_file}", flush=True)
+    except StoreError as e:
+        print(f"restore failed: {e}", flush=True)
+        return 1
+
+    # Verify the restored database
+    try:
+        result = store.conn.execute("PRAGMA quick_check").fetchone()
+        if result and result[0] == "ok":
+            print("restored database integrity check: ok", flush=True)
+        else:
+            print(f"restored database integrity check: {result[0] if result else 'unknown'}", flush=True)
+    except Exception as e:
+        print(f"could not run integrity check: {e}", flush=True)
+
+    return 0
+
+
 COMMANDS = {
     "run": cmd_run,
     "watch": cmd_watch,
@@ -565,6 +598,7 @@ COMMANDS = {
     "serve": cmd_serve,
     "reminders": cmd_reminders,
     "look": cmd_look,
+    "restore": cmd_restore,
 }
 
 

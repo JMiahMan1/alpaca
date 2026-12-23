@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 import pytest
+import requests
 
 # These tests are marked as 'live' because they start a real service process
 # as specified in the brief (point 34): "Tests must start REAL service as
@@ -91,6 +92,8 @@ def test_maintenance_drain_request_model_is_at_module_level():
 
 def test_maintenance_drain_request_validates_minutes():
     """Test that MaintenanceDrainRequest validates minutes field constraints."""
+    from pydantic import ValidationError
+
     from curator.server import MaintenanceDrainRequest
 
     # Valid range
@@ -101,16 +104,18 @@ def test_maintenance_drain_request_validates_minutes():
     assert req.minutes == 1440
 
     # Invalid: too low
-    with pytest.raises(Exception):  # ValidationError from pydantic
+    with pytest.raises(ValidationError):
         MaintenanceDrainRequest(minutes=0)
 
     # Invalid: too high
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         MaintenanceDrainRequest(minutes=1441)
 
 
 def test_maintenance_drain_request_validates_reason_length():
     """Test that MaintenanceDrainRequest validates reason field max length."""
+    from pydantic import ValidationError
+
     from curator.server import MaintenanceDrainRequest
 
     # Valid
@@ -119,7 +124,7 @@ def test_maintenance_drain_request_validates_reason_length():
 
     # Invalid: too long (> 200 chars)
     long_reason = "x" * 201
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         MaintenanceDrainRequest(reason=long_reason)
 
 

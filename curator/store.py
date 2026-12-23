@@ -9,6 +9,7 @@ micro-USD and every timestamp is UTC ISO 8601.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -1643,16 +1644,39 @@ class Store:
         """Restore the database from a backup using SQLite's backup API.
 
         This replaces the current database with the backup. The connection is
-        reopened after the restore.
+        reopened after the restore. Uses SQLite's backup API into a closed
+        database, then removes -wal and -shm files.
+
+        Key: The backup is first verified with PRAGMA quick_check, then restored
+        into a closed database using SQLite's backup API. The old -wal and -shm
+        files are removed to prevent corruption of the restored database.
         """
         source_path = Path(source)
         if not source_path.is_file():
             raise StoreError(f"backup file not found: {source_path}")
+
+        # Verify backup integrity first
+        with sqlite3.connect(str(source_path)) as src_conn:
+            result = src_conn.execute("PRAGMA quick_check").fetchone()
+            if result and result[0] != "ok":
+                raise StoreError(f"backup quick_check failed: {result[0]}")
+
         # Close current connection
         self.close()
-        # Restore by copying the backup over the current database
-        import shutil
-        shutil.copy2(str(source_path), str(self.path))
+
+        target_path = self.path
+        # Use SQLite's backup API to restore into a closed database
+        with sqlite3.connect(str(target_path)) as tgt_conn, sqlite3.connect(str(source_path)) as src_conn:
+            src_conn.backup(tgt_conn)
+
+        # Remove any WAL/SHM files from the target (already cleaned up by backup API)
+        # but explicitly remove them as a safety measure
+        for suffix in ["-wal", "-shm"]:
+            wal_path = target_path.with_suffix(target_path.suffix + suffix)
+            if wal_path.exists():
+                with contextlib.suppress(OSError):
+                    wal_path.unlink()
+
         # Reopen connection (will happen on next access)
 
 
