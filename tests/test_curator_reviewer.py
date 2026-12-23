@@ -1146,3 +1146,49 @@ def test_a_persons_verdict_beats_an_ai_review_that_is_still_running(tmp_path):
     # Sent back and worked on again: open for the next review.
     store.append_event(job_id, "ATTEMPT_STARTED", {"native_id": "lab/m"})
     assert api.person_decided(job_id) is False
+
+
+def test_an_accepted_job_is_done_at_once_so_nothing_starts_it_again(tmp_path):
+    store = make_store(tmp_path)
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path / "wt")))
+    job_id = add_job(store, privacy="dev", worktree=str(tmp_path / "wt"))
+    store.execute("UPDATE jobs SET state='needs_human' WHERE id=?", (job_id,))
+    api.record_review(job_id, "accepted_with_fixes", "merged")
+    assert api.job(job_id)["state"] == "done"
+
+
+def test_local_models_review_only_when_no_free_online_one_is_open(tmp_path, monkeypatch):
+    from curator import reviewer
+
+    store = make_store(tmp_path)
+    local = FakeRoute("qwen4--local", rating=9.0, privacy_class="local")
+    hosted = FakeRoute("lab/glm-5.3-flash", rating=5.0, privacy_class="hosted")
+    curator = FakeCurator(store, routes=[local, hosted])
+    job = {"id": add_job(store, privacy="dev"), "privacy": "dev"}
+
+    def ranked(routes, job):
+        monkeypatch.setattr(reviewer, "select", lambda *a, **k: FakeSelection(routes))
+        return [route.native_id for route in reviewer.rank_reviewer_routes(curator, job)]
+
+    assert ranked([local, hosted], job) == [hosted.native_id]
+    assert ranked([local], job) == [local.native_id]
+    assert ranked([local, hosted], {**job, "privacy": "private"}) == [local.native_id]
+
+
+def test_a_review_written_as_prose_is_restated_by_the_same_model(tmp_path, monkeypatch):
+    import curator.probes as probes
+
+    api = CuratorAPI(make_store(tmp_path), harness=FakeHarness(worktree=str(tmp_path)))
+    asked = []
+
+    def executor(harness, worktree):
+        def run(model, prompt, timeout, cwd):
+            asked.append((model, prompt))
+            return '{"verdict": "needs_fixes", "summary": "s", "issues": [{"severity": "high", "file": "a.py", "detail": "d"}]}'
+        return run
+
+    monkeypatch.setattr(probes, "harness_executor", executor)
+    route = {"id": "r", "native_id": "lab/m", "privacy_class": "hosted"}
+    verdict = api._review_as_json(route, "The loop in a.py never ends. This must be fixed.", str(tmp_path))
+    assert verdict["verdict"] == "needs_fixes" and verdict["issues"][0]["file"] == "a.py"
+    assert asked[0][0] == "lab/m" and "never ends" in asked[0][1]
