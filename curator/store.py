@@ -624,6 +624,24 @@ def _migration_016(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_017(conn: sqlite3.Connection) -> None:
+    # Free tier accounts (no billing, so a listed price is never charged), the
+    # largest request a route takes, direct provider checks, and the day a free
+    # tier route last asked for billing.
+    conn.executescript(
+        """
+        ALTER TABLE routes ADD COLUMN free_tier INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE routes ADD COLUMN max_request_tokens INTEGER;
+        ALTER TABLE routes ADD COLUMN direct_probe_at TEXT;
+        ALTER TABLE routes ADD COLUMN direct_probe_state TEXT;
+        ALTER TABLE routes ADD COLUMN direct_probe_error TEXT;
+        ALTER TABLE routes ADD COLUMN direct_probe_reset_at TEXT;
+        ALTER TABLE routes ADD COLUMN direct_probe_consecutive_failures INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE routes ADD COLUMN free_tier_paid_only_at TEXT;
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -641,6 +659,7 @@ _MIGRATIONS: Sequence = (
     _migration_014,
     _migration_015,
     _migration_016,
+    _migration_017,
 )
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API

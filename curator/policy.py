@@ -25,6 +25,7 @@ from .scoring import (
     Score,
     catalog_family_index,
     family_of_route,
+    is_free_route,
     job_track_record,
     rank_candidates,
     seed_observations,
@@ -62,7 +63,15 @@ EXCLUSION_REASONS = (
     "paid_not_approved",
     "unknown_health",
     "below_capability_floor",
+    "max_request_too_small",
 )
+
+# A route that can only take a small request is not fit for agent jobs: it
+# is usable for short structured calls (reviews, classification) only. Agent
+# jobs need a larger request surface, so a route with a small recorded limit
+# is excluded from them and stays available to chat/structured calls.
+MIN_AGENT_JOB_REQUEST_TOKENS = 8192
+
 
 # Families considered weak/small models that should not be used for substantive
 # backend/coding work unless explicitly allowed via small_fix or opt-in.
@@ -402,7 +411,7 @@ def over_budget(route: dict[str, Any], max_cost_microusd: int) -> bool:
     if cost is None:
         # A free route with no recorded price sits inside any ceiling. A paid
         # route with an unknown price cannot be guessed into a zero budget.
-        return not bool(route.get("free")) and max_cost_microusd <= 0
+        return not is_free_route(route) and max_cost_microusd <= 0
     return cost > max_cost_microusd
 
 
@@ -483,17 +492,30 @@ def eligible_free_routes(
                     Excluded(route_id, native, provider, "insufficient_context", f"{context} < {min_context}")
                 )
                 continue
-        if not route.get("free") and over_budget(route, constraints.max_cost_microusd):
+        if not is_free_route(route) and over_budget(route, constraints.max_cost_microusd):
             excluded.append(Excluded(route_id, native, provider, "over_budget", "above max cost"))
             continue
-        if not route.get("free") and constraints.free_only:
+        if not is_free_route(route) and constraints.free_only:
             excluded.append(Excluded(route_id, native, provider, "paid_not_approved", "free_only without approval"))
             continue
-        if not route.get("free") and is_paid_last_resort(native, provider) is None:
+        if not is_free_route(route) and is_paid_last_resort(native, provider) is None:
             excluded.append(
                 Excluded(route_id, native, provider, "paid_not_approved", "not an allowed paid last resort")
             )
             continue
+        if purpose == "agent_job":
+            max_tokens = route.get("max_request_tokens")
+            if max_tokens is not None and int(max_tokens) < MIN_AGENT_JOB_REQUEST_TOKENS:
+                excluded.append(
+                    Excluded(
+                        route_id,
+                        native,
+                        provider,
+                        "max_request_too_small",
+                        f"max_request_tokens={max_tokens}: short structured calls only, not agent jobs",
+                    )
+                )
+                continue
         state = health_of(probe_states, route_id)
         required_tier = "tool_call" if purpose == "agent_job" else "text"
         tier_state = state.tool_state if required_tier == "tool_call" else state.text_state

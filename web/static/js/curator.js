@@ -1169,6 +1169,42 @@ if (typeof document !== 'undefined') {
                 </details>`;
         }
 
+        function renderProviderOverview(providerOverview) {
+            const providers = (providerOverview && providerOverview.providers) || [];
+            if (!providers.length) {
+                return `<div class="curator-card"><div class="curator-card-title">Provider Overview (Direct Probes)</div><div class="curator-empty">No provider overview data yet. Run probes or wait for availability loop.</div></div>`;
+            }
+            const items = providers.map((provider) => {
+                const status = provider.direct_probe_status || 'unknown';
+                const statusClass = status === 'open_now' ? 'curator-ok' :
+                    (status === 'slow' ? 'curator-throttled' :
+                    (status === 'closed_until' ? 'curator-bad' : 'curator-unknown'));
+                const nextCheck = provider.next_check_time
+                    ? ` / next check: ${escapeHtml(new Date(provider.next_check_time * 1000).toLocaleTimeString())}`
+                    : '';
+                const lastCheck = provider.last_direct_check
+                    ? ` / last: ${escapeHtml(new Date(provider.last_direct_check * 1000).toLocaleTimeString())}`
+                    : '';
+                const lastAnswer = provider.last_direct_answer
+                    ? ` / answer: ${escapeHtml(provider.last_direct_answer)}`
+                    : '';
+                const closedUntil = provider.closed_until
+                    ? ` / closed until: ${escapeHtml(new Date(provider.closed_until * 1000).toLocaleTimeString())}`
+                    : '';
+                return `<div class="curator-provider-item">
+                        <div class="curator-provider-line1">
+                            <span class="curator-model">${escapeHtml(provider.label || provider.provider)}</span>
+                            <span class="curator-pill ${statusClass}">${escapeHtml(status)}</span>
+                            <span class="curator-muted">${provider.free_routes || 0} free, ${provider.free_tier_routes || 0} free-tier</span>
+                        </div>
+                        <div class="curator-provider-line2 curator-muted">
+                            ${provider.routes_count || 0} routes total${lastCheck}${lastAnswer}${nextCheck}${closedUntil}
+                        </div>
+                    </div>`;
+            }).join('');
+            return `<div class="curator-card"><div class="curator-card-title">Provider Overview (Direct Probes)</div><div class="curator-providers-grid">${items}</div></div>`;
+        }
+
         function renderPreviewResults(data, container) {
             if (!container) return;
             const ranked = (data && data.ranked) || [];
@@ -1526,6 +1562,7 @@ if (typeof document !== 'undefined') {
             const health = payload.health || {};
             const providerStatus = payload.providerStatus || {};
             const trackRecord = payload.trackRecord || {};
+            const providerOverview = payload.providerOverview || {};
             return renderBanner()
                 + renderKpiBar(jobs, health, costSummary, providerStatus)
                 + renderSubtabs(parts, providerStatus, trackRecord)
@@ -1539,6 +1576,7 @@ if (typeof document !== 'undefined') {
                 </div>
                 <div class="curator-panel ${activeSubtab === 'providers' ? '' : 'd-none'}" data-curator-panel="providers">
                     ${renderProviders(providerStatus)}
+                    ${renderProviderOverview(providerOverview)}
                     ${renderPreview()}
                     ${renderRoutes(health, routes, pricingSummary)}
                 </div>`;
@@ -2044,16 +2082,17 @@ if (typeof document !== 'undefined') {
             loading = true;
             if (manual) setStatus('Loading...');
             try {
-                const [health, routes, jobs, trackRecord, providerStatus, pricingSummary] = await Promise.all([
+                const [health, routes, jobs, trackRecord, providerStatus, pricingSummary, providerOverview] = await Promise.all([
                     getJson('health'),
                     getJson('route-health'),
                     getJson('jobs?limit=60'),
                     getJson('track-record'),
                     getJson('provider-status').catch(() => ({ count: 0, providers: [] })),
                     getJson('pricing').catch(() => ({ count: 0, models: [] })),
+                    getJson('provider-overview').catch(() => ({ providers: [] })),
                 ]);
                 errorMessage = '';
-                lastPayload = { health, routes, jobs, trackRecord, providerStatus, pricingSummary };
+                lastPayload = { health, routes, jobs, trackRecord, providerStatus, pricingSummary, providerOverview };
                 const details = root.querySelector('details.curator-details:not(.curator-preview)');
                 if (details) routesOpen = details.open;
                 const preview = root.querySelector('details.curator-preview');
