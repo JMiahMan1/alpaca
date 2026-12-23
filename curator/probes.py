@@ -318,6 +318,13 @@ class ProbeRunner:
         return outcome
 
     # ------------------------------------------------------------- direct probes
+    # Providers that expect the bare model name (without provider/ prefix) in the
+    # request body. OpenRouter and OrcaRouter expect the full "provider/model" format.
+    _STRIP_PROVIDER_PREFIX: frozenset[str] = frozenset({
+        "google", "groq", "cloudflare", "cohere", "huggingface",
+        "nvidia", "opencode_zen", "freepi", "duckai", "cline_pass",
+    })
+
     def _get_provider_endpoint_and_key(self, provider: str) -> tuple[str, str] | None:
         """Get the OpenAI-compatible base URL and API key for a provider from environment.
 
@@ -345,6 +352,21 @@ class ProbeRunner:
         if base_url and api_key:
             return base_url, api_key
         return None
+
+    def _model_for_provider(self, native_id: str, provider: str) -> str:
+        """Return the model identifier to send to the provider's API.
+
+        For providers in _STRIP_PROVIDER_PREFIX, strip the "provider/" prefix.
+        For OpenRouter and OrcaRouter, keep the full native_id.
+        """
+        provider_lower = provider.lower()
+        if provider_lower in self._STRIP_PROVIDER_PREFIX:
+            # native_id is "provider/model", return just "model"
+            prefix = f"{provider_lower}/"
+            if native_id.startswith(prefix):
+                return native_id[len(prefix):]
+        # OpenRouter, OrcaRouter, and unknown providers: use full native_id
+        return native_id
 
     def _direct_probe(
         self,
@@ -382,8 +404,9 @@ class ProbeRunner:
             "Content-Type": "application/json",
             "User-Agent": "Alpaca-Curator/0.1",
         }
+        model_for_api = self._model_for_provider(native_id, provider)
         body = json.dumps({
-            "model": native_id,
+            "model": model_for_api,
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": DIRECT_PROBE_MAX_TOKENS,
             "temperature": 0,

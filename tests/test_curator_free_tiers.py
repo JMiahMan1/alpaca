@@ -351,6 +351,63 @@ class TestAvailabilityPassUsesHarnessProbeWhenNoEndpoint:
             store.close()
 
 
+class TestModelNameStrippingForProvider:
+    """Model name sent to provider has provider prefix stripped where appropriate."""
+
+    def test_model_for_provider_strips_prefix_for_google(self):
+        from curator.probes import ProbeRunner
+        from curator.store import Store
+
+        store = Store(":memory:")
+        runner = ProbeRunner(store)
+        # google expects bare model name
+        assert runner._model_for_provider("google/gemini-1.5-flash", "google") == "gemini-1.5-flash"
+        assert runner._model_for_provider("google/gemini-pro", "google") == "gemini-pro"
+
+    def test_model_for_provider_strips_prefix_for_groq(self):
+        from curator.probes import ProbeRunner
+        from curator.store import Store
+
+        store = Store(":memory:")
+        runner = ProbeRunner(store)
+        assert runner._model_for_provider("groq/llama-3.1-70b", "groq") == "llama-3.1-70b"
+
+    def test_model_for_provider_strips_prefix_for_freepi(self):
+        from curator.probes import ProbeRunner
+        from curator.store import Store
+
+        store = Store(":memory:")
+        runner = ProbeRunner(store)
+        assert runner._model_for_provider("freepi/some-model", "freepi") == "some-model"
+
+    def test_model_for_provider_keeps_full_id_for_openrouter(self):
+        from curator.probes import ProbeRunner
+        from curator.store import Store
+
+        store = Store(":memory:")
+        runner = ProbeRunner(store)
+        # OpenRouter expects full "provider/model" format
+        assert runner._model_for_provider("openrouter/google/gemini-pro", "openrouter") == "openrouter/google/gemini-pro"
+        assert runner._model_for_provider("openrouter/meta-llama/llama-3.1-8b", "openrouter") == "openrouter/meta-llama/llama-3.1-8b"
+
+    def test_model_for_provider_keeps_full_id_for_orcarouter(self):
+        from curator.probes import ProbeRunner
+        from curator.store import Store
+
+        store = Store(":memory:")
+        runner = ProbeRunner(store)
+        assert runner._model_for_provider("orcarouter/some-model", "orcarouter") == "orcarouter/some-model"
+
+    def test_model_for_provider_unknown_provider_keeps_full_id(self):
+        from curator.probes import ProbeRunner
+        from curator.store import Store
+
+        store = Store(":memory:")
+        runner = ProbeRunner(store)
+        # Unknown provider: keep full native_id as fallback
+        assert runner._model_for_provider("unknown/model", "unknown") == "unknown/model"
+
+
 class TestCatalogFreeTierIntegration:
     """Integration tests for free_tier in catalog discovery."""
 
