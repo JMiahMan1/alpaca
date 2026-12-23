@@ -1,0 +1,14 @@
+# Checkpoint 1: power and modulo functions added
+power(base, exponent) -> base ** exponent
+modulo(dividend, divisor) -> dividend % divisor
+
+# Checkpoint 2: Logger class implemented
+Logger.log_operation(operation, result) -> stores operation result timestamp
+Logger.get_log() -> returns copy of log list
+Logger.clear() -> clears log
+
+# Checkpoint 3: Calculator uses logger
+All operations (add, subtract, multiply, divide, power, modulo) log via Logger
+
+# Checkpoint 4: Tests cover all functions and logging
+Tests pass for buggy version FAIL, reference version PASS
