@@ -624,12 +624,12 @@ def test_job_age_survives_requeue_and_restart(store):
     holder = leases.acquire("account:test", "holder-job")
     assert holder is not None
 
-    started = {"old-job": False, "new-job": False}
+    order: list[str] = []
     done = {"old-job": threading.Event(), "new-job": threading.Event()}
 
     def make_job(job_id: str):
         def run():
-            started[job_id] = True
+            order.append(job_id)
             done[job_id].set()
         return run
 
@@ -650,9 +650,10 @@ def test_job_age_survives_requeue_and_restart(store):
         leases.release(holder)
 
         # With age boost, old-job should go first (older created_at = higher effective priority)
-        assert done["old-job"].wait(2)
-        assert started["old-job"]
-        assert not started["new-job"]
+        # The new job may start the moment the old one ends, so only the order counts.
+        assert done["old-job"].wait(5)
+        assert done["new-job"].wait(5)
+        assert order == ["old-job", "new-job"]
 
     finally:
         dispatcher.shutdown(wait=True)

@@ -83,6 +83,17 @@ The curator runs as the `alpaca-curator` compose service (`Dockerfile.curator`, 
 | `GET /api/jobs`, `GET /api/jobs/{id}` | Jobs and one job. |
 | `POST /api/jobs/{id}/review` | Record a review verdict (`decision`, `note`); rounds and the `REVIEWED` event accumulate. |
 | `GET /api/jobs/{id}/events?after=<sequence>&limit=<n>&hide_heartbeats=<bool>` | Persisted job events, including `THROTTLE_ROTATE`. `hide_heartbeats` drops routine heartbeat and healthy stall-check ticks; the reply carries `next_after`, `total_events`, and `omitted_heartbeats`. |
+| `GET /api/reviews?state=waiting&limit=50` | List reviews needing human attention. State can be `waiting` (default) or `all`. |
+| `GET /api/jobs/{id}/diff?base=&head=&context=3` | Get diff between base and head with base/head SHAs, commits, file list, totals, and uncommitted flag. |
+| `GET /api/jobs/{id}/diff/file?path=<path>&base=&head=&context=3&from_hunk=0` | Get one changed file's diff with structured hunks; pages at 5000 lines with `too_large` and `next_hunk`. |
+| `GET /api/jobs/{id}/diff/lines?path=<path>&side=old|new&start=<n>&end=<m>` | Read lines from the old or new side of a changed file, at most 200 lines. |
+| `GET /api/jobs/{id}/comments?draft=<bool>&verdict_ref=<id>&limit=200` | Get comments (AI findings and human comments) for a job. |
+| `POST /api/jobs/{id}/comments` | Post a draft comment. Body: `author_kind`, `path` (empty for general), `side`, `line`, `start_line`, `end_line`, `body`, `author`, `severity`, `head_sha`, `suggestion`. |
+| `PATCH /api/comments/{id}` | Update a draft comment. Body: `body`, `resolved` (finalized comments accept only `resolved`). |
+| `DELETE /api/comments/{id}` | Delete a draft comment. |
+| `POST /api/jobs/{id}/verdict` | Submit verdict: `approve`, `send_back`, `disapprove`, `comment`. Body: `verdict`, `body`, `head_sha`, `author`, `idempotency_key`. |
+| `GET /api/jobs/{id}/file?path=<path>&ref=HEAD` | Get tracked UTF-8 text file content from the job's branch (1 MB limit). |
+| `POST /api/jobs/{id}/edits` | Commit multiple file edits as one commit. Body: `files` (`path`, `content`, `blob_sha`, `new_path`), `message`, `head_sha`, `author`, `idempotency_key`. |
 
 `POST /api/jobs` is the HTTP form of `python -m curator run`: OpenCode runs the brief with `--auto` in the given worktree, on free models only, and the supervisor rotates to another provider when one throttles, continuing the same session. The body takes `worktree` and exactly one of `brief` (the brief text, saved under `data/curator/briefs/`) or `brief_path` (a file inside the worktree), plus the optional `kind`, `lane`, `priority`, `privacy` (`private` means local models only; `dev` allows free hosted ones), `model`, `min_context`, `needs_vision`, `small_fix`, `owner_scope`, and `requested_by`. `free_only`, `allow_paid`, and `max_cost_microusd` are refused: a paid run stays a deliberate CLI call. A job's worktree must sit under one of the `CURATOR_WORKTREE_ROOTS` directories (`os.pathsep`-separated); with none set the endpoint answers 403. In the container the default root is `/app/data/curator/worktrees` (the host's `data/curator/worktrees`); mount another directory and add it to the variable to run jobs elsewhere. Jobs run in parallel when their capacity gates allow: one job per worktree, local (GPU) jobs one at a time, and online jobs bounded by their provider account's capacity. A submitted job waits in state `queued` (never a fake `running`) until a worker starts it, then flips to `running` atomically; `jobs_ahead` in the reply counts submissions still ahead of it. Cancelling a queued job removes it from the queue so it never starts; a job killed by a restart is resumed as `queued`. `alpaca-web` does not relay job submission, because its LAN clients need no login and a job runs an agent with `--auto`; call the service on the host loopback:
 
@@ -91,6 +102,89 @@ curl -s -X POST http://127.0.0.1:11436/api/jobs \
   -H "Authorization: Bearer $CURATOR_TOKEN" -H 'Content-Type: application/json' \
   -d '{"worktree": "/app/data/curator/worktrees/myrepo", "brief": "Fix the failing tests.", "privacy": "dev"}'
 curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/events?after=0" -H "Authorization: Bearer $CURATOR_TOKEN"
+```
+
+Review diffs compare a job head with `git merge-base <head> <upstream>` when the worktree's upstream branch is known, and fall back to the recorded job start commit when it is not. The same resolved base is used by the review list, diff, file diff, line reads, comment anchoring, and edit checks, and each response reports it as `base_kind` (`upstream` or `job_start`).
+
+Code review API examples:
+
+```bash
+# List reviews awaiting human attention
+# Returns: {"reviews": [...], "total": n}
+# waiting = jobs in needs_human or awaiting_review that have commits
+curl -s "http://127.0.0.1:11436/api/reviews?state=waiting&limit=50" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+
+# Get the diff for a job
+# Query params: base (hex SHA, default=merge base with main), head (hex SHA, default=branch head), context (default=3)
+# Returns: {"job_id","title","brief","base_sha","head_sha","commits":[{"sha","subject","author","at"}],"files":[{"path","old_path","status":"added|modified|deleted|renamed|binary","additions","deletions","generated":bool,"too_large":bool}],"totals":{"files","additions","deletions"},"uncommitted":bool}
+curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/diff?base=&head=&context=3" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+
+# Get diff for a single file
+# Query params: path (required, must be in diff), base, head, context, from_hunk (for paging)
+# Returns: {"path","old_path","status","hunks":[{"header","old_start","old_lines","new_start","new_lines","lines":[{"type":"context|add|del","old":int|null,"new":int|null,"text"}]}],"too_large":bool,"binary":bool,"next_hunk":int|null}
+curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/diff/file?path=src/main.py&base=&head=&context=3" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+
+# Expand context lines around a range
+# Query params: path (required), side=old|new (required), start (line number), end (line number)
+# Returns: {"lines":[{"n","text"}]} - at most 200 lines, changed files only
+curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/diff/lines?path=src/main.py&side=new&start=10&end=20" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+
+# Get comments for a job
+# Query params: draft (bool), verdict_ref, limit
+# Returns: {"comments":[{"id","path","side":"old|new","line","start_line","body","author","author_kind":"person|ai","severity":"high|medium|low|null","head_sha","outdated":bool,"resolved":bool,"created_at"}]}
+curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/comments?draft=true&limit=200" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+
+# Post a draft comment (path empty = general comment, line/start_line optional)
+# Body: {"author_kind":"person|ai","path":"","side":"new","line":10,"start_line":10,"end_line":15,"body":"...","author":"name","severity":"medium","head_sha":"...","suggestion":"..."}
+# Returns: 201 with comment including "draft": true
+curl -s -X POST "http://127.0.0.1:11436/api/jobs/<job_id>/comments" \
+  -H "Authorization: Bearer $CURATOR_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"author_kind": "person", "path": "src/main.py", "side": "new", "line": 10, "start_line": 10, "end_line": 15, "body": "Consider using a more efficient algorithm here", "author": "reviewer1", "severity": "medium", "head_sha": "abc123..."}'
+
+# Update a draft comment (or resolved on finalized)
+# Body: {"body"?, "side"?, "line"?, "start_line"?, "end_line"?, "author"?, "severity"?, "resolved"?, "suggestion"?, "draft"?}
+curl -s -X PATCH "http://127.0.0.1:11436/api/comments/<comment_id>" \
+  -H "Authorization: Bearer $CURATOR_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"body": "Updated comment text"}'
+
+# Delete a draft comment
+curl -s -X DELETE "http://127.0.0.1:11436/api/comments/<comment_id>" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+
+# Submit a verdict (approve, send_back, disapprove, comment)
+# Body: {"verdict":"approve|send_back|disapprove|comment","body":"...","head_sha":"...","author":"...","idempotency_key":"..."}
+# head_sha must equal current branch head, else 409 {"error":"stale","head_sha":<now>}
+# approve: decision=accepted, state=done
+# send_back: decision=accepted_with_fixes, state=queued (re-queues with fixup brief containing original brief + body + unresolved comments)
+# disapprove: decision=rejected, state=rejected (requires body)
+# comment: publishes drafts, changes no state (no reviews row, no state change)
+# Same idempotency_key returns first answer
+curl -s -X POST "http://127.0.0.1:11436/api/jobs/<job_id>/verdict" \
+  -H "Authorization: Bearer $CURATOR_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"verdict": "send_back", "body": "Please fix the error handling", "head_sha": "abc123...", "author": "reviewer1", "idempotency_key": "verdict-1"}'
+
+# Get file content from the job's branch
+# Query params: path (required), ref (commit SHA or HEAD, default=HEAD)
+# Returns: {"path","content","blob_sha","head_sha","eol","final_newline","size"}
+# 1 MB limit (413), UTF-8 only (415), tracked file only
+curl -s "http://127.0.0.1:11436/api/jobs/<job_id>/file?path=src/main.py&ref=HEAD" \
+  -H "Authorization: Bearer $CURATOR_TOKEN"
+
+# Commit multiple file edits as one commit
+# Body: {"files":[{"path":"src/main.py","content":"print(\"fixed\")\n"|null,"blob_sha":"...|null","new_path":"?"}],"message":"Fix error handling","head_sha":"...","author":"reviewer1","idempotency_key":"..."}
+# content=null deletes file; blob_sha=null creates new file
+# All files in ONE commit or none
+# 409 stale if head_sha or any blob_sha moved (returns current values)
+# 409 running if job is running; 409 uncommitted if job has uncommitted work in same file
+# Returns: {"head_sha","commit","files_changed":[{"path","action"|"new_path"}],"warnings":[{"path","line","text"}]}
+curl -s -X POST "http://127.0.0.1:11436/api/jobs/<job_id>/edits" \
+  -H "Authorization: Bearer $CURATOR_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"files": [{"path": "src/main.py", "content": "print(\"fixed\")\n", "blob_sha": "abc123..."}], "message": "Fix error handling", "head_sha": "abc123...", "author": "reviewer1", "idempotency_key": "edit-1"}'
 ```
 
 These modules replace seven hand-written scripts: `oc_free_run.sh`, `queue_run.sh`, `lane.sh`, `provider_status.py`, `stallwatch.sh`, `ocmon.sh`, and `watch_mission.sh`, plus the ad-hoc session cleanup. Section 14 maps each script and each operating lesson to the component that owns it and the test that proves it. The scripts are the acceptance specification, not an implementation shortcut: where they encode a behaviour that cost time or money, the curator must reproduce the fixed behaviour and its regression test.
@@ -204,6 +298,33 @@ Registry rules:
 The router acquires a persistent lease before dispatch. Leases exist for a provider account, a quota group, a worktree, and the single local GPU. NVIDIA's initial account lease count is two. A 429 can reduce the limit immediately; recovery uses conservative additive increases. A queued job has an explicit deadline and priority. Low-priority work pauses at a safe checkpoint when free capacity is scarce rather than exhausting every free tier or buying capacity.
 
 Initial per-provider caps are provisional and measured, not aspirational: NVIDIA NIM 2, the OpenCode shared allowance 2, OpenRouter 1, OrcaRouter 1, Google 1, and every other provider 1 until evidence supports more. That is about four strong concurrent jobs, which matches what the free tiers actually sustained. The first controlled comparison started at 2 concurrent jobs (one NVIDIA, one other provider) with everything else queued one at a time, after a baseline of 5 to 9 concurrent jobs on about 3 strong slots produced frequent 429s, constant model churn, and 1 to 2 hours to first commit. The scheduler records time to commit and model switches per concurrency setting and updates the default cap per provider and account group from that evidence.
+
+### 3.6 Free-tier accounts and the live availability loop
+
+`CURATOR_FREE_TIER_ACCOUNTS` is a comma-separated list of provider IDs (default
+empty) whose accounts have no billing, so their catalog-listed routes are
+eligible as free. They surface as `free_tier` (never `free`) in the API and
+survive catalog refreshes. All other paid routes stay refused. If such a route
+answers that billing is required, the model is marked `paid_only` and is not
+retried more than once a day. Setting it to
+`CURATOR_FREE_TIER_ACCOUNTS=google,groq,cloudflare,huggingface` matches the
+confirmed no-billing accounts.
+
+The service runs a daemon thread named `curator-availability` from the app
+lifespan when `CURATOR_AVAILABILITY_S` is above 0. The default is off: its
+checks are not yet limited by each account's daily allowance, so on small free
+accounts they would use up what jobs need. It keeps a live availability table for every free or
+free-tier model of every provider: direct checks of open models every 15
+minutes (5 while a job waits), closed ones at their known reset time, spread
+across providers so none gets a burst (at most 3 checks per provider per
+cycle, one check per account quota group), a full model-list refresh every 6
+hours, and `slow` marking after two failures in a row. Real job results update
+the table at once: success opens the route, a 429 closes it until reset. When
+a closed model opens, queued jobs waiting on it are re-eligible immediately.
+`GET /api/provider-overview` returns one line per configured provider: status
+(`open_now`, `closed_until`, `slow`, `paid_only`, `unknown`), last direct
+check, answer, next check time (all timestamps are Unix seconds), and route
+counts; `python -m curator probe --all` prints one line per model instead.
 
 ## 4. Storage and schemas
 

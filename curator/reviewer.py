@@ -87,6 +87,25 @@ def _author_model(curator: Any, job: dict[str, Any]) -> str:
     return model
 
 
+def author_models(curator: Any, job: dict[str, Any]) -> set[str]:
+    """Every model that worked on this job, read from its events.
+
+    The jobs table has no model column and several models may take turns on one
+    job, so the single name of :func:`_author_model` missed them (Dec 2026: a
+    model approved its own work).
+    """
+    models = {_author_model(curator, job)} - {""}
+    store = getattr(curator, "store", None)
+    if store is not None and job.get("id"):
+        rows = store.fetchall(
+            "SELECT DISTINCT json_extract(payload_json, '$.native_id') AS native_id FROM job_events"
+            " WHERE job_id=? AND type IN ('HEARTBEAT', 'DONE')",
+            (job["id"],),
+        )
+        models |= {str(row["native_id"]) for row in rows if row["native_id"]}
+    return models
+
+
 def rank_reviewer_routes(
     curator: Any, job: dict[str, Any], *, limit: int = MAX_REVIEWER_ATTEMPTS
 ) -> list[dict[str, Any]]:
@@ -104,7 +123,7 @@ def rank_reviewer_routes(
     (``tool_state == 'ok'`` or ``text_state == 'ok'``) are boosted ahead of
     unknown-probe routes while preserving policy ranking within each group.
     """
-    model = _author_model(curator, job)
+    authors = author_models(curator, job)
     privacy = str(job.get("privacy") or "private")
 
     constraints = Constraints(
@@ -178,7 +197,7 @@ def rank_reviewer_routes(
 
     # Exclude the author model when other candidates exist.
     result: list[dict[str, Any]] = []
-    others = [r for r in ordered if _native_id(r) != model]
+    others = [r for r in ordered if _native_id(r) not in authors]
     if others:
         result.extend(others)
     elif ordered:
@@ -225,9 +244,9 @@ def approval_counts(curator: Any, job: dict[str, Any], route: dict[str, Any]) ->
     """
     if is_strong_reviewer(route) or str(job.get("privacy") or "private") == "private":
         return True
-    author = _author_model(curator, job)
+    authors = author_models(curator, job)
     return not any(
-        bool(other.get("free")) and is_strong_reviewer(other) and _native_id(other) != author
+        bool(other.get("free")) and is_strong_reviewer(other) and _native_id(other) not in authors
         for other in curator.catalog.routes()
     )
 

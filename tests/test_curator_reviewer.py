@@ -1106,3 +1106,43 @@ def test_reconcile_pushed_jobs_unmerged_commit_on_top_of_main_stays_awaiting_rev
     assert result["reconciled"] == 0
     row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
     assert row["state"] == "awaiting_review"
+
+
+def test_no_model_that_worked_on_the_job_reviews_it(tmp_path, monkeypatch):
+    from curator import reviewer
+
+    store = make_store(tmp_path)
+    routes = [
+        FakeRoute(f"lab/nemotron-3-ultra-{n}", rating=9.0 - n, privacy_class="dev") for n in range(3)
+    ]
+    job = {"id": add_job(store, privacy="dev"), "privacy": "dev"}
+    store.append_event(job["id"], "HEARTBEAT", {"native_id": routes[0].native_id})
+    store.append_event(job["id"], "DONE", {"native_id": routes[1].native_id})
+    curator = FakeCurator(store, routes=routes)
+    monkeypatch.setattr(reviewer, "select", lambda *a, **k: FakeSelection(routes))
+    assert reviewer.author_models(curator, job) == {routes[0].native_id, routes[1].native_id}
+    ranked = reviewer.rank_reviewer_routes(curator, job)
+    assert [route.native_id for route in ranked] == [routes[2].native_id]
+
+
+def test_a_persons_verdict_beats_an_ai_review_that_is_still_running(tmp_path):
+    store = make_store(tmp_path)
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path / "wt")))
+    job_id = add_job(store, privacy="dev", worktree=str(tmp_path / "wt"))
+    store.append_event(job_id, "ATTEMPT_STARTED", {"native_id": "lab/m"})
+    assert api.person_decided(job_id) is False
+    api.record_review(job_id, "rejected", "shows no code")
+    queued = []
+    for verdict in (
+        {"verdict": "needs_fixes", "summary": "x", "issues": [{"severity": "high", "file": "a", "detail": "b"}]},
+        {"verdict": "approved", "summary": "fine", "issues": []},
+    ):
+        result = api._handle_reviewer_verdict(
+            api.job(job_id), job_id, "lab/r", {"id": "r"}, verdict, "abc", True, 2,
+            lambda *args: queued.append(args), str(tmp_path / "wt"),
+        )
+        assert result == {"status": "skipped_already_reviewed", "reviewer_model": None}
+    assert queued == [] and api.job(job_id)["state"] == "rejected"
+    # Sent back and worked on again: open for the next review.
+    store.append_event(job_id, "ATTEMPT_STARTED", {"native_id": "lab/m"})
+    assert api.person_decided(job_id) is False

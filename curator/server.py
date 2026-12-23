@@ -65,13 +65,16 @@ import itertools
 import json
 import logging
 import os
+import random
 import re
+import subprocess
 import threading
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, fields
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -111,7 +114,7 @@ from .harness import OpenCodeClient
 from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
-from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route
+from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route, write_fixup_brief
 from .scheduler import DISPATCH_RESCAN_S, JobDispatcher
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
 from .store import (
@@ -123,8 +126,10 @@ from .store import (
     REMINDER_HARNESSES,
     SUBSCRIPTION_DELIVERIES,
     Store,
+    StoreError,
     epoch_to_iso,
     iso_to_epoch,
+    new_id,
     utc_now_iso,
 )
 from .supervisor import TERMINAL_STATES
@@ -140,7 +145,6 @@ from .task_files import (
 
 def env_disabled(name: str) -> bool:
     return os.environ.get(name, "1").strip().lower() in {"0", "false", "no", "off"}
-
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11436
@@ -232,6 +236,60 @@ class ReviewRequest(BaseModel):
 
 class AIReviewRequest(BaseModel):
     auto_fixup: bool = True
+
+
+# Code review API models
+class CommentCreate(BaseModel):
+    author_kind: Literal["person", "ai"] = "person"
+    path: str = ""  # empty for general comments
+    side: Literal["old", "new"] = "new"
+    line: int | None = Field(default=None, ge=0)  # single line
+    start_line: int | None = Field(default=None, ge=0)  # range start
+    end_line: int | None = Field(default=None, ge=0)  # range end
+    body: str = Field(min_length=1, max_length=5000)
+    author: str = Field(min_length=1, max_length=256)
+    severity: Literal["high", "medium", "low"] | None = None
+    head_sha: str = ""
+    suggestion: str | None = Field(default=None, max_length=5000)
+
+
+class CommentUpdate(BaseModel):
+    body: str | None = Field(default=None, min_length=1, max_length=5000)
+    side: Literal["old", "new"] | None = None
+    line: int | None = Field(default=None, ge=0)
+    start_line: int | None = Field(default=None, ge=0)
+    end_line: int | None = Field(default=None, ge=0)
+    author: str | None = Field(default=None, min_length=1, max_length=256)
+    severity: Literal["high", "medium", "low"] | None = None
+    resolved: bool | None = None
+    suggestion: str | None = Field(default=None, max_length=5000)
+    draft: bool | None = None
+
+
+class VerdictRequest(BaseModel):
+    verdict: Literal["approve", "send_back", "disapprove", "comment"]
+    body: str = Field(default="", max_length=5000)
+    head_sha: str = Field(min_length=1)  # required for stale check
+    author: str = Field(min_length=1, max_length=256)
+    idempotency_key: str = Field(min_length=1, max_length=128)
+
+
+class EditFileRequest(BaseModel):
+    path: str
+    content: str | None = None  # null = delete
+    blob_sha: str | None = None  # null = create new
+    new_path: str | None = None  # optional rename target
+
+
+class EditsRequest(BaseModel):
+    files: list[EditFileRequest]
+    message: str = Field(min_length=1, max_length=200)
+    head_sha: str = Field(min_length=1)
+    author: str = Field(min_length=1, max_length=256)
+    idempotency_key: str = Field(min_length=1, max_length=128)
+
+
+_idempotency_lock = threading.Lock()
 
 
 def worktree_roots() -> list[Path]:
@@ -814,6 +872,15 @@ def create_app(
             threading.Thread(
                 target=watchdog_loop, args=(stop_sweep, watchdog_s), name="curator-watchdog", daemon=True
             ).start()
+        # Background availability loop (section 7 of brief): keeps live availability
+        # table for EVERY free or free-tier model of EVERY provider.
+        # Off unless set: its checks are not yet limited by an account's daily
+        # allowance, so on small free accounts they would use up what jobs need.
+        avail_s = int(os.environ.get("CURATOR_AVAILABILITY_S") or 0)
+        if avail_s > 0:
+            threading.Thread(
+                target=availability_loop, args=(stop_sweep, avail_s), name="curator-availability", daemon=True
+            ).start()
         if notifier is not None:
             notifier.start()
         tf_poll_s = int(os.environ.get("CURATOR_TASK_FILE_POLL_S", "30") or 0)
@@ -1139,7 +1206,10 @@ def create_app(
 
     def _pick_committed_and_pushed_job() -> str | None:
         """Pick at most one done job whose latest review is committed_and_pushed
-        and which has not yet been AI reviewed (ai_reviewed_committed / ai_issues_found)."""
+        and which has not yet been AI reviewed after the latest sent_back.
+
+        An AI review older than the newest sent_back must not count.
+        """
         rows = curator.store.fetchall(
             "SELECT id FROM jobs WHERE state='done' ORDER BY updated_at DESC LIMIT 25"
         )
@@ -1150,10 +1220,16 @@ def create_app(
             )
             if not latest or str(latest["decision"]) != "committed_and_pushed":
                 continue
+            # Find the round of the latest sent_back (if any)
+            sent_back_round = curator.store.fetchone(
+                "SELECT MAX(round) AS r FROM reviews WHERE job_id=? AND decision='sent_back'", (job_id,)
+            )
+            sent_back_round_val = int(sent_back_round["r"]) if sent_back_round and sent_back_round["r"] is not None else -1
+            # Check for AI review that is newer than the latest sent_back
             ai_reviewed = curator.store.fetchone(
                 "SELECT 1 FROM reviews WHERE job_id=? AND decision IN ('ai_reviewed_committed','ai_issues_found')"
-                " ORDER BY round DESC LIMIT 1",
-                (job_id,),
+                " AND round > ? ORDER BY round DESC LIMIT 1",
+                (job_id, sent_back_round_val),
             )
             if ai_reviewed:
                 continue
@@ -1367,6 +1443,190 @@ def create_app(
         return done
 
     app.state.self_recovery_once = self_recovery_once
+
+    def availability_pass(
+        route_next_check: dict[str, float],
+        last_catalog_refresh: float,
+        *,
+        now: float | None = None,
+    ) -> float:
+        """One pass of the availability loop. Returns the new catalog stamp.
+
+        Split out from ``availability_loop`` so a test can run exactly one pass
+        with injected route state and prove a waiting job is woken when a route
+        comes back. Never blocks the request path: it only probes providers and
+        touches the dispatcher's queue.
+        """
+        now = time.time() if now is None else now
+
+        # Every 6 hours: refresh provider model lists
+        if now - last_catalog_refresh >= 6 * 3600:
+            try:
+                curator.refresh_catalog()
+                last_catalog_refresh = now
+            except Exception:
+                log.exception("availability loop catalog refresh failed")
+
+        # Check if any jobs are waiting (affects check cadence)
+        waiting_jobs = curator.store.fetchone("SELECT 1 FROM jobs WHERE state='queued' LIMIT 1") is not None
+        check_cadence = 5 * 60 if waiting_jobs else 15 * 60  # 5 min if jobs waiting, else 15 min
+
+        # Get all free and free-tier routes (not local_proxy, not tombstoned)
+        routes = curator.catalog.routes()
+        free_routes = [
+            r for r in routes
+            if (r.get("free") or r.get("free_tier"))
+            and r.get("provider_id") != "local_proxy"
+            and not r.get("tombstoned")
+        ]
+
+        # Track how many checks we've done per provider this tick (max 3 to avoid burst)
+        provider_checks_this_tick: dict[str, int] = {}
+        # Track which quota_groups (accounts) we've checked this cycle
+        checked_quota_groups: set[str] = set()
+
+        # Group routes by quota_group and find the one checked longest ago (oldest next_check)
+        routes_by_quota: dict[str, list[dict[str, Any]]] = {}
+        for route in free_routes:
+            quota_group = route.get("quota_group") or f"quota:{route.get('provider_id') or ''}"
+            routes_by_quota.setdefault(quota_group, []).append(route)
+
+        # For each quota_group, pick the route with the oldest next_check time
+        routes_to_check: list[dict[str, Any]] = []
+        for group_routes in routes_by_quota.values():
+            # Filter to only routes that are due (now >= next_check)
+            due_routes = [
+                r for r in group_routes
+                if now >= route_next_check.get(str(r.get("id")), 0)
+            ]
+            if not due_routes:
+                continue
+            # Pick the one checked longest ago (smallest next_check)
+            oldest_route = min(due_routes, key=lambda r: route_next_check.get(str(r.get("id")), 0))
+            routes_to_check.append(oldest_route)
+
+        for route in routes_to_check:
+            # Check if it's time to check this route (redundant but safe)
+            route_id = str(route.get("id"))
+            next_check = route_next_check.get(route_id, 0)
+            if now < next_check:
+                continue
+
+            # Cap per-provider checks per tick to avoid burst
+            provider = str(route.get("provider_id") or "")
+            if provider_checks_this_tick.get(provider, 0) >= 3:
+                # Schedule this route for later in the cycle
+                route_next_check[route_id] = now + random.uniform(0, check_cadence)
+                continue
+
+            # One check per quota_group (account) per cycle
+            quota_group = route.get("quota_group") or f"quota:{provider}"
+            if quota_group in checked_quota_groups:
+                route_next_check[route_id] = now + check_cadence + random.uniform(0, 30)
+                continue
+
+            # Skip if free_tier_paid_only_at is fresh (within 24h)
+            paid_only_at = route.get("free_tier_paid_only_at")
+            if route.get("free_tier") and paid_only_at:
+                try:
+                    marked = datetime.fromisoformat(str(paid_only_at).replace("Z", "+00:00")).timestamp()
+                    if now - marked < 86400:
+                        route_next_check[route_id] = marked + 86400 + random.uniform(0, 60)
+                        continue
+                except ValueError:
+                    pass
+
+            # Run probe: direct if endpoint configured, else harness probe
+            try:
+                route_row = curator.store.fetchone("SELECT * FROM routes WHERE id=?", (route_id,))
+                if route_row:
+                    provider = str(route_row.get("provider_id") or "")
+                    has_endpoint = curator.probes._get_provider_endpoint_and_key(provider) is not None
+                    if has_endpoint:
+                        outcome = curator.probes.probe_direct_text(route_row)
+                    else:
+                        # No endpoint configured (e.g., freepi, duckai) - use harness probe
+                        outcome = curator.probes.probe_text(route_row)
+                    state = outcome.state
+
+                    # If closed model just opened, wake up waiting jobs that may use this route
+                    if state == "ok":
+                        # The route's capacity group(s)
+                        route_quota_group = route_row.get("quota_group") or f"quota:{route_row.get('provider_id')}"
+                        route_account_group = f"account:{route_row.get('provider_id')}" if route_row.get("provider_id") else ""
+                        route_groups = {g for g in (route_quota_group, route_account_group) if g}
+
+                        # Check all queued jobs, not just those with matching requested_model
+                        queued_jobs = curator.store.fetchall(
+                            "SELECT id FROM jobs WHERE state='queued'"
+                        )
+                        for job in queued_jobs:
+                            job_row = curator.store.fetchone("SELECT * FROM jobs WHERE id=?", (job["id"],))
+                            if not job_row:
+                                continue
+                            # Compute eligible groups for this job
+                            job_groups = set(eligible_groups(curator, request_from_row(job_row)))
+                            # If any of the route's groups is in the job's eligible groups, wake it
+                            if route_groups & job_groups:
+                                jobs_pool.update_groups(
+                                    job["id"],
+                                    list(job_groups)
+                                )
+
+                    # Schedule next check based on state
+                    if state in {"quota_exhausted", "capacity_limited", "rate_limited"} and outcome.reset_at:
+                        route_next_check[route_id] = outcome.reset_at + random.uniform(0, 60)
+                    else:
+                        route_next_check[route_id] = now + check_cadence + random.uniform(0, 30)
+
+                    # Track provider check count and quota_group
+                    provider_checks_this_tick[provider] = provider_checks_this_tick.get(provider, 0) + 1
+                    checked_quota_groups.add(quota_group)
+
+            except Exception:
+                log.exception("availability loop probe failed for route %s", route_id)
+                # On error, schedule retry with backoff
+                route_next_check[route_id] = now + 60
+
+        return last_catalog_refresh
+
+    def availability_loop(stop: threading.Event, interval: int) -> None:
+        """Background availability loop (section 7 of brief).
+
+        Keeps a live availability table for EVERY free or free-tier model of EVERY provider:
+        - Direct check of open models every 15 minutes, closed ones at reset time, else 15 min (5 min while job waits)
+        - Spread out so no provider gets a burst
+        - Use cheapest request, count checks against small daily quotas (one check per account, not per model, when account-wide limit)
+        - Real job results update at once: success = open, 429 = closed until reset
+        - Every 6 hours read each provider's model list: new models added and checked, removed ones tombstoned
+        - Two slow or missing answers in a row = "slow", ranked below models that answer, not removed
+        - Router picks only from this table. Record older than 30 min = unknown and checked before use.
+        - When a closed model opens, waiting jobs are started at once.
+
+        The loop wakes every 60 seconds (or the configured interval if smaller) and lets
+        the per-route due times in route_next_check decide which routes to probe. This
+        ensures the 5-minute cadence while jobs wait is respected regardless of the
+        configured CURATOR_AVAILABILITY_S.
+        """
+
+        # Initial staggered start: spread first checks over first 60 seconds
+        wake_interval = min(interval, 60)
+        if stop.wait(random.uniform(0, wake_interval)):
+            return
+
+        # Track per-route next check times
+        route_next_check: dict[str, float] = {}
+        last_catalog_refresh = 0.0
+
+        while not stop.wait(wake_interval):
+            try:
+                last_catalog_refresh = availability_pass(route_next_check, last_catalog_refresh)
+            except Exception:
+                log.exception("availability loop failed")
+
+    # The single pass is reachable for tests without any sleeping thread.
+    app.state.availability_pass = availability_pass
+
     app.state.sweep_once = sweep_once
     app.state.watchdog_tick = lambda: curator.supervisor.watchdog_tick()
 
@@ -1390,26 +1650,43 @@ def create_app(
         """Per-provider route and probe health, accounts, and vision caveats."""
         return curator.provider_status_summary()
 
+    @app.get("/api/provider-overview", dependencies=auth)
+    def provider_overview() -> dict[str, Any]:
+        """Provider overview with direct probe status for ALL configured providers.
+
+        Includes providers from harness config even if they have no routes yet.
+        """
+        return curator.provider_overview()
+
     @app.post("/api/routes/{route_id}/probe", dependencies=auth)
     async def probe_route_endpoint(route_id: str, request: Request) -> dict[str, Any]:
-        """Probe one route now and return its refreshed, redacted health row."""
+        """Probe one route now and return its refreshed, redacted health row.
+
+        Supports tiers: text, tool_call, direct_text, direct_tool_call
+        """
         body = await optional_json_body(request)
         tier = body.get("tier", "tool_call")
-        if tier not in PROBE_TIERS:
-            raise HTTPException(status_code=422, detail=f"tier must be one of: {', '.join(PROBE_TIERS)}")
+        all_tiers = (*PROBE_TIERS, "direct_text", "direct_tool_call")
+        if tier not in all_tiers:
+            raise HTTPException(status_code=422, detail=f"tier must be one of: {', '.join(all_tiers)}")
         if curator.store.fetchone("SELECT id FROM routes WHERE id=?", (route_id,)) is None:
             raise HTTPException(status_code=404, detail="no such route")
         if not curator.can_probe():
             raise HTTPException(status_code=503, detail="no probe runner or harness configured")
         try:
             # Off the event loop: a probe can take minutes and must not stop the API.
-            result = await run_in_threadpool(curator.probe_route, route_id, tier)
+            if tier == "direct_text":
+                result = await run_in_threadpool(curator.probes.probe_direct_text, curator.store.fetchone("SELECT * FROM routes WHERE id=?", (route_id,)))
+            elif tier == "direct_tool_call":
+                result = await run_in_threadpool(curator.probes.probe_direct_tool_call, curator.store.fetchone("SELECT * FROM routes WHERE id=?", (route_id,)))
+            else:
+                result = await run_in_threadpool(curator.probe_route, route_id, tier)
         except LocalProbeBusy as exc:
             # A local single-gpu probe is already running: refuse fast instead of
             # stacking a second 30 GB GGUF swap on llama-server.
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         row = curator.route_health(route_id) or {"route_id": route_id}
-        row["probe"] = {"tier": result.get("tier"), "state": result.get("state"), "error": result.get("error")}
+        row["probe"] = {"tier": tier, "state": result.get("state") if hasattr(result, "get") else result.state, "error": result.get("error") if hasattr(result, "get") else result.sanitized_error}
         return row
 
     @app.post("/api/probes/run", dependencies=auth)
@@ -1817,6 +2094,1308 @@ def create_app(
         from .worktree_cleanup import cleanup_merged_worktrees
 
         return await run_in_threadpool(cleanup_merged_worktrees, curator.store, roots, dry_run=dry_run)
+
+    # ------------------------------------------------------- code review
+    from . import code_review as cr
+
+    class _StaleConflict(Exception):
+        def __init__(self, current_head: str, **extra: Any) -> None:
+            super().__init__("stale")
+            self.current_head = current_head
+            self.extra = extra
+
+    class _UncommittedConflict(Exception):
+        def __init__(self, path: str) -> None:
+            super().__init__("uncommitted")
+            self.path = path
+
+    def _error_response(status_code: int, error: str, message: str, **extra: Any) -> JSONResponse:
+        detail: dict[str, Any] = {"error": error, "message": message, **extra}
+        content: dict[str, Any] = {"error": error, "detail": detail, **extra}
+        return JSONResponse(status_code=status_code, content=content)
+
+    def _stale_response(current_head: str, **extra: Any) -> JSONResponse:
+        detail: dict[str, Any] = {"error": "stale", "head_sha": current_head, **extra}
+        content: dict[str, Any] = {"error": "stale", "head_sha": current_head, "detail": detail, **extra}
+        return JSONResponse(status_code=409, content=content)
+
+    def _uncommitted_response(path: str) -> JSONResponse:
+        detail = {"error": "uncommitted", "path": path}
+        return JSONResponse(status_code=409, content={"error": "uncommitted", "path": path, "detail": detail})
+
+    def _job_repo_dir(job: dict[str, Any]) -> str | None:
+        wt = job.get("worktree") or ""
+        if wt and Path(wt).is_dir() and (Path(wt) / ".git").exists():
+            return None
+        base_sha = job.get("base_sha") or ""
+        if base_sha:
+            try:
+                found = curator._find_repo_dir_containing(base_sha)
+            except Exception:
+                found = None
+            if found:
+                return found
+        branch = job.get("branch") or ""
+        if branch:
+            try:
+                found = curator._find_repo_dir_containing(branch)
+            except Exception:
+                found = None
+            if found:
+                return found
+        return None
+
+    def _job_head(job: dict[str, Any]) -> tuple[str | None, str | None]:
+        repo_dir = _job_repo_dir(job)
+        wt = job.get("worktree") or ""
+        head = cr.get_commit_sha(wt or (repo_dir or ""), "HEAD", repo_dir=repo_dir)
+        if not head and job.get("branch"):
+            head = cr.get_commit_sha(wt or (repo_dir or ""), str(job["branch"]), repo_dir=repo_dir)
+        return head, repo_dir
+
+    def _job_brief(job: dict[str, Any]) -> str:
+        brief = job.get("brief")
+        if isinstance(brief, str) and brief:
+            return brief
+        brief_path = job.get("brief_path") or ""
+        if brief_path:
+            try:
+                return Path(brief_path).read_text(encoding="utf-8")
+            except OSError:
+                return ""
+        return ""
+
+    def _serialize_comment(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": row.get("id"),
+            "job_id": row.get("job_id"),
+            "path": row.get("file_path") or "",
+            "side": row.get("side") or "new",
+            "line": int(row.get("line") or 0),
+            "start_line": int(row.get("start_line") or 0),
+            "end_line": int(row.get("end_line") or 0),
+            "body": row.get("body") or "",
+            "author": row.get("author") or "",
+            "author_kind": row.get("author_kind") or "person",
+            "severity": row.get("severity"),
+            "head_sha": row.get("head_sha") or "",
+            "outdated": bool(row.get("outdated")),
+            "resolved": bool(row.get("resolved")),
+            "suggestion": row.get("suggestion"),
+            "draft": bool(row.get("draft")),
+            "verdict_ref": row.get("verdict_ref"),
+            "created_at": row.get("created_at"),
+        }
+
+    def _validate_relative_path(value: str, label: str = "path") -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise HTTPException(status_code=422, detail=f"{label} is required")
+        if "\x00" in value:
+            raise HTTPException(status_code=422, detail=f"{label} contains invalid characters")
+        if value.startswith("/") or value.startswith("\\") or Path(value).is_absolute():
+            raise HTTPException(status_code=422, detail=f"{label} must be relative")
+        parts = Path(value).parts
+        if not parts or ".." in parts:
+            raise HTTPException(status_code=422, detail=f"{label} must not contain '..'")
+        if any(part == ".git" for part in parts):
+            raise HTTPException(status_code=422, detail=f"{label} cannot touch .git")
+        return value
+
+    def _is_secret_path(path: str) -> bool:
+        lowered = path.lower()
+        parts = [part.lower() for part in Path(lowered).parts]
+        base = parts[-1] if parts else lowered
+        if base == ".env" or base.startswith(".env.") or base.endswith(".env"):
+            return True
+        if ".ssh" in parts or ".gnupg" in parts:
+            return True
+        if base in {"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".netrc", ".git-credentials"}:
+            return True
+        for suffix in (".key", ".pem", ".p12", ".pfx", ".p8", ".ppk", ".jks", ".keystore"):
+            if base.endswith(suffix):
+                return True
+        return "secret" in lowered or "credential" in lowered
+
+    def _resolve_inside_repo(worktree: str, path: str, label: str = "path") -> Path:
+        root = Path(worktree).resolve()
+        candidate = root / path
+        try:
+            resolved = candidate.resolve(strict=False)
+        except OSError as exc:
+            raise HTTPException(status_code=422, detail=f"{label} cannot be resolved: {exc}") from exc
+        try:
+            resolved.relative_to(root)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"{label} escapes the repository") from exc
+        return candidate
+
+    def _resolve_diff_range(
+        job: dict[str, Any], base: str | None, head: str | None
+    ) -> tuple[str, str | None, str, str, str, str]:
+        if base and not cr.HEX_SHA_RE.match(base):
+            raise HTTPException(status_code=422, detail="base must be a 40-character hex SHA")
+        if head and not cr.HEX_SHA_RE.match(head):
+            raise HTTPException(status_code=422, detail="head must be a 40-character hex SHA")
+        worktree = job.get("worktree") or ""
+        branch_head, repo_dir = _job_head(job)
+        if not worktree and not repo_dir:
+            raise HTTPException(status_code=400, detail="job has no worktree")
+        if not branch_head:
+            raise HTTPException(status_code=400, detail="cannot resolve branch head")
+        actual_head = head or branch_head
+        if cr.get_commit_sha(worktree or (repo_dir or ""), actual_head, repo_dir=repo_dir) is None:
+            raise HTTPException(status_code=422, detail="head is not a commit of this job branch")
+        if not cr.is_ancestor(worktree or (repo_dir or ""), actual_head, branch_head, repo_dir=repo_dir):
+            raise HTTPException(status_code=422, detail="head must be a commit of this job branch")
+        actual_base = base
+        base_kind = "explicit" if base else "job_start"
+        if not actual_base:
+            # One function decides the base for every review read: the merge-base
+            # with the job's upstream branch, else the commit the job started from.
+            job_base_sha = job.get("base_sha")
+            resolved, base_kind = cr.review_base(
+                worktree or (repo_dir or ""),
+                actual_head,
+                str(job_base_sha) if job_base_sha else None,
+                repo_dir=repo_dir,
+            )
+            actual_base = resolved
+            if not actual_base:
+                raise HTTPException(status_code=400, detail="cannot resolve a base commit for this job")
+        if not cr.HEX_SHA_RE.match(actual_base):
+            raise HTTPException(status_code=422, detail="base must be a 40-character hex SHA")
+        if cr.get_commit_sha(worktree or (repo_dir or ""), actual_base, repo_dir=repo_dir) is None:
+            raise HTTPException(status_code=422, detail="base is not a commit of this job branch")
+        if not cr.is_ancestor(worktree or (repo_dir or ""), actual_base, branch_head, repo_dir=repo_dir):
+            raise HTTPException(status_code=422, detail="base must be a commit of this job branch")
+        if not cr.is_ancestor(worktree or (repo_dir or ""), actual_base, actual_head, repo_dir=repo_dir):
+            raise HTTPException(status_code=422, detail="base must be an ancestor of head")
+        return worktree, repo_dir, actual_base, actual_head, branch_head, base_kind
+
+    def _git_cwd(worktree: str, repo_dir: str | None) -> str:
+        if worktree and Path(worktree).is_dir() and (Path(worktree) / ".git").exists():
+            return worktree
+        if repo_dir and Path(repo_dir).is_dir():
+            return repo_dir
+        return worktree or (repo_dir or "")
+
+    @app.get("/api/reviews", dependencies=auth)
+    def list_reviews(
+        state: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """List reviews needing human attention.
+
+        waiting = needs_human jobs, plus awaiting_review jobs that actually have
+        commits between their base and current HEAD. Awaiting_review jobs with
+        no commits are excluded. needs_human jobs always stay listed.
+        """
+        clamped = max(1, min(200, limit))
+        total_all = None
+        if state not in (None, "waiting", "all"):
+            raise HTTPException(status_code=422, detail="state must be 'waiting' or 'all'")
+        if state == "all":
+            rows = curator.store.fetchall(
+                "SELECT * FROM jobs ORDER BY updated_at DESC LIMIT ?", (clamped,)
+            )
+            # Each row costs several git calls, so only the shown ones are read.
+            total_all = curator.store.fetchone("SELECT COUNT(*) AS n FROM jobs")
+        else:
+            rows = curator.store.fetchall(
+                "SELECT * FROM jobs WHERE state IN ('needs_human', 'awaiting_review') ORDER BY updated_at DESC"
+            )
+
+        # For state='waiting', filter out awaiting_review jobs with no commits
+        # and compute diffs for all to get accurate counts, then apply limit.
+        reviews: list[dict[str, Any]] = []
+        for row in rows:
+            job_id = row["id"]
+            head_sha, repo_dir = _job_head(row)
+
+            # For awaiting_review jobs with no commits, skip them in 'waiting' state
+            if state != "all" and row.get("state") == "awaiting_review" and not head_sha:
+                continue
+
+            additions = deletions = files_changed = 0
+            binary_files = 0
+            actual_base = ""
+            actual_head = head_sha or ""
+            base_kind = "job_start"
+
+            if head_sha:
+                # One function decides the base for every review read.
+                try:
+                    worktree, repo_dir, actual_base, actual_head, _branch_head, base_kind = _resolve_diff_range(
+                        row, None, None
+                    )
+                    counts = cr.diff_counts(
+                        worktree, actual_base, actual_head, repo_dir=repo_dir
+                    )
+                    additions = counts["additions"]
+                    deletions = counts["deletions"]
+                    files_changed = counts["files_changed"]
+                    binary_files = counts["binary_files"]
+                except HTTPException:
+                    # If we can't resolve the diff range, fall back to zero counts
+                    additions = deletions = files_changed = 0
+                    binary_files = 0
+                    actual_base = ""
+                    base_kind = "job_start"
+
+            rounds_row = curator.store.fetchone(
+                "SELECT COUNT(*) AS n FROM reviews WHERE job_id=?", (job_id,)
+            )
+            verdict_row = curator.store.fetchone(
+                "SELECT decision FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1", (job_id,)
+            )
+            repo = row.get("repo_id") or ""
+            if isinstance(repo, str) and ("/" in repo or "\\" in repo):
+                repo = Path(repo).name
+            if row.get("state") == "needs_human":
+                why = "Job needs a human decision before it can continue."
+                question = "Should this job be approved, sent back for fixes, or disapproved?"
+            else:
+                why = "Job finished and has committed changes waiting for review."
+                question = "Should these changes be approved, sent back for fixes, or disapproved?"
+            reviews.append({
+                "job_id": job_id,
+                "title": row.get("title") or "",
+                "state": row.get("state") or "",
+                "kind": row.get("kind") or "",
+                "branch": row.get("branch") or "",
+                "repo": repo,
+                "why": why,
+                "question": question,
+                "files_changed": files_changed,
+                "additions": additions,
+                "deletions": deletions,
+                "binary_files": binary_files,
+                "head_sha": head_sha or "",
+                "base_sha": actual_base or "",
+                "base_kind": base_kind,
+                "updated_at": row.get("updated_at"),
+                "rounds": int(rounds_row["n"]) if rounds_row else 0,
+                "ai_verdict": verdict_row["decision"] if verdict_row else None,
+            })
+
+        # Apply limit after filtering
+        total = int(total_all["n"]) if state == "all" and total_all else len(reviews)
+        reviews = reviews[:clamped]
+        return {"reviews": reviews, "total": total}
+
+    @app.get("/api/jobs/{job_id}/diff", dependencies=auth)
+    def job_diff(
+        job_id: str,
+        base: str | None = None,
+        head: str | None = None,
+        context: int = 3,
+    ) -> dict[str, Any]:
+        """Diff between base and head for a job."""
+        job = curator.job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="no such job")
+        if context < 0:
+            raise HTTPException(status_code=422, detail="context must be >= 0")
+        worktree, repo_dir, actual_base, actual_head, _branch_head, base_kind = _resolve_diff_range(
+            job, base, head
+        )
+        diff = cr.get_diff(
+            worktree, actual_base, actual_head, repo_dir=repo_dir, context_lines=context
+        )
+
+        commits: list[dict[str, Any]] = []
+        cwd = _git_cwd(worktree, repo_dir)
+        rc, log_output, _err = cr.run_git_status(
+            cwd,
+            "log",
+            "--format=%H%x1f%s%x1f%an%x1f%at",
+            f"{actual_base}..{actual_head}",
+            "--",
+        )
+        if rc == 0:
+            for line in log_output.splitlines():
+                if not line.strip():
+                    continue
+                parts = line.split("\x1f")
+                if len(parts) < 4:
+                    continue
+                sha, subject, author, at_raw = parts[0], parts[1], parts[2], parts[3]
+                try:
+                    at = epoch_to_iso(int(at_raw))
+                except (TypeError, ValueError):
+                    at = ""
+                commits.append({
+                    "sha": sha,
+                    "subject": subject,
+                    "author": author,
+                    "at": at,
+                })
+
+        files = []
+        total_additions = total_deletions = 0
+        for f in diff.files:
+            file_additions = file_deletions = 0
+            for h in f.hunks:
+                for line in h.lines:
+                    if line.startswith("+"):
+                        file_additions += 1
+                    elif line.startswith("-"):
+                        file_deletions += 1
+            total_lines = sum(len(h.lines) for h in f.hunks)
+            files.append({
+                "path": f.path,
+                "old_path": f.old_path,
+                "status": f.status,
+                "additions": file_additions,
+                "deletions": file_deletions,
+                "generated": False,
+                "too_large": total_lines > 5000,
+            })
+            total_additions += file_additions
+            total_deletions += file_deletions
+
+        uncommitted = False
+        if worktree and Path(worktree).is_dir() and (Path(worktree) / ".git").exists():
+            rc_status, status_out, _err = cr.run_git_status(worktree, "status", "--porcelain")
+            uncommitted = rc_status == 0 and bool(status_out.strip())
+
+        return {
+            "job_id": job_id,
+            "title": job.get("title") or "",
+            "brief": _job_brief(job),
+            "base_sha": actual_base,
+            "base_kind": base_kind,
+            "head_sha": actual_head,
+            "commits": commits,
+            "files": files,
+            "totals": {
+                "files": len(files),
+                "additions": total_additions,
+                "deletions": total_deletions,
+            },
+            "uncommitted": uncommitted,
+        }
+
+    def _chunk_hunks(hunks: list[cr.Hunk], max_lines: int = 5000) -> list[dict[str, Any]]:
+        chunks: list[dict[str, Any]] = []
+        for h in hunks:
+            if len(h.lines) <= max_lines:
+                chunks.append({
+                    "header": f"@@ -{h.old_start},{h.old_count} +{h.new_start},{h.new_count} @@",
+                    "old_start": h.old_start,
+                    "old_lines": h.old_count,
+                    "new_start": h.new_start,
+                    "new_lines": h.new_count,
+                    "raw": h.lines,
+                })
+                continue
+            consumed_old = consumed_new = 0
+            for start in range(0, len(h.lines), max_lines):
+                part = h.lines[start:start + max_lines]
+                old_start = h.old_start + consumed_old
+                new_start = h.new_start + consumed_new
+                old_count = new_count = 0
+                for line in part:
+                    if line.startswith("\\"):
+                        continue
+                    if line.startswith("+"):
+                        new_count += 1
+                    elif line.startswith("-"):
+                        old_count += 1
+                    else:
+                        old_count += 1
+                        new_count += 1
+                consumed_old += old_count
+                consumed_new += new_count
+                chunks.append({
+                    "header": f"@@ -{old_start},{old_count} +{new_start},{new_count} @@",
+                    "old_start": old_start,
+                    "old_lines": old_count,
+                    "new_start": new_start,
+                    "new_lines": new_count,
+                    "raw": part,
+                })
+        return chunks
+
+    @app.get("/api/jobs/{job_id}/diff/file", dependencies=auth)
+    def job_file_diff(
+        job_id: str,
+        path: str,
+        base: str | None = None,
+        head: str | None = None,
+        context: int = 3,
+        from_hunk: int = 0,
+    ) -> dict[str, Any]:
+        """Diff for one changed file, paged to 5000 lines per answer."""
+        job = curator.job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="no such job")
+        if not path:
+            raise HTTPException(status_code=422, detail="path is required")
+        if context < 0:
+            raise HTTPException(status_code=422, detail="context must be >= 0")
+        if from_hunk < 0:
+            raise HTTPException(status_code=422, detail="from_hunk must be >= 0")
+        worktree, repo_dir, actual_base, actual_head, _branch_head, base_kind = _resolve_diff_range(
+            job, base, head
+        )
+        changed_files = cr.list_changed_files(worktree, actual_base, actual_head, repo_dir=repo_dir)
+        if path not in changed_files:
+            raise HTTPException(status_code=404, detail="path not found in diff")
+        file_diff = cr.get_file_diff(
+            worktree, actual_base, actual_head, path, repo_dir=repo_dir, context_lines=context
+        )
+        if file_diff is None:
+            raise HTTPException(status_code=404, detail="file not found in diff")
+
+        is_binary = bool(file_diff.binary or file_diff.status == "binary")
+        if is_binary:
+            return {
+                "path": file_diff.path,
+                "old_path": file_diff.old_path,
+                "status": "binary",
+                "hunks": [],
+                "too_large": False,
+                "binary": True,
+                "next_hunk": None,
+                "base_sha": actual_base,
+                "base_kind": base_kind,
+                "head_sha": actual_head,
+            }
+
+        chunks = _chunk_hunks(file_diff.hunks)
+        total_lines = sum(len(c["raw"]) for c in chunks)
+        too_large = total_lines > 5000
+        if from_hunk > len(chunks):
+            from_hunk = len(chunks)
+        selected: list[dict[str, Any]] = []
+        lines_count = 0
+        next_hunk: int | None = None
+        for idx in range(from_hunk, len(chunks)):
+            chunk = chunks[idx]
+            if selected and lines_count + len(chunk["raw"]) > 5000:
+                next_hunk = idx
+                break
+            selected.append(chunk)
+            lines_count += len(chunk["raw"])
+        if next_hunk is None and from_hunk + len(selected) < len(chunks):
+            next_hunk = from_hunk + len(selected)
+
+        hunks_out = []
+        for chunk in selected:
+            old_line = int(chunk["old_start"])
+            new_line = int(chunk["new_start"])
+            structured = []
+            for raw in chunk["raw"]:
+                if raw.startswith("\\"):
+                    continue
+                if raw.startswith("+"):
+                    structured.append({"type": "add", "old": None, "new": new_line, "text": raw[1:]})
+                    new_line += 1
+                elif raw.startswith("-"):
+                    structured.append({"type": "del", "old": old_line, "new": None, "text": raw[1:]})
+                    old_line += 1
+                elif raw.startswith(" "):
+                    structured.append({"type": "context", "old": old_line, "new": new_line, "text": raw[1:]})
+                    old_line += 1
+                    new_line += 1
+                elif raw == "":
+                    structured.append({"type": "context", "old": old_line, "new": new_line, "text": ""})
+                    old_line += 1
+                    new_line += 1
+            hunks_out.append({
+                "header": chunk["header"],
+                "old_start": chunk["old_start"],
+                "old_lines": chunk["old_lines"],
+                "new_start": chunk["new_start"],
+                "new_lines": chunk["new_lines"],
+                "lines": structured,
+            })
+
+        return {
+            "path": file_diff.path,
+            "old_path": file_diff.old_path,
+            "status": file_diff.status,
+            "hunks": hunks_out,
+            "too_large": too_large,
+            "binary": False,
+            "next_hunk": next_hunk,
+            "base_sha": actual_base,
+            "base_kind": base_kind,
+            "head_sha": actual_head,
+        }
+
+    @app.get("/api/jobs/{job_id}/diff/lines", dependencies=auth)
+    def job_diff_lines(
+        job_id: str,
+        path: str,
+        side: str,
+        start: int,
+        end: int,
+    ) -> dict[str, Any]:
+        """Read lines from the old or new side of a changed file, max 200."""
+        job = curator.job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="no such job")
+        if side not in ("old", "new"):
+            raise HTTPException(status_code=422, detail="side must be 'old' or 'new'")
+        if start < 1 or end < start:
+            raise HTTPException(status_code=422, detail="invalid line range")
+        if end - start + 1 > 200:
+            raise HTTPException(status_code=422, detail="range exceeds 200 lines")
+        worktree, repo_dir, actual_base, actual_head, _branch_head, base_kind = _resolve_diff_range(
+            job, None, None
+        )
+        changed_files = cr.list_changed_files(worktree, actual_base, actual_head, repo_dir=repo_dir)
+        if path not in changed_files:
+            raise HTTPException(status_code=404, detail="path not found in diff")
+        commit_sha = actual_base if side == "old" else actual_head
+        try:
+            raw = cr.get_file_bytes(worktree, commit_sha, path, repo_dir=repo_dir)
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=415, detail="file is not UTF-8 text") from exc
+        if raw is None:
+            raise HTTPException(status_code=404, detail="file not found at commit")
+        try:
+            content = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=415, detail="file is not UTF-8 text") from exc
+        lines = content.splitlines()
+        result_lines = []
+        for i in range(start - 1, min(end, len(lines))):
+            result_lines.append({"n": i + 1, "text": lines[i]})
+        return {
+            "lines": result_lines,
+            "base_sha": actual_base,
+            "base_kind": base_kind,
+            "head_sha": actual_head,
+        }
+
+    @app.get("/api/jobs/{job_id}/comments", dependencies=auth)
+    def job_comments(
+        job_id: str,
+        draft: bool | None = None,
+        verdict_ref: str | None = None,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        """Comments (AI findings and human comments) for a job."""
+        job = curator.job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="no such job")
+        clamped = max(1, min(500, limit))
+        comments = curator.store.list_review_comments(
+            job_id, draft=draft, verdict_ref=verdict_ref, limit=clamped
+        )
+        return {"comments": [_serialize_comment(c) for c in comments]}
+
+    @app.post("/api/jobs/{job_id}/comments", dependencies=auth, status_code=201)
+    def create_job_comment(job_id: str, body: CommentCreate) -> dict[str, Any]:
+        """Post a draft comment; empty path is a general comment."""
+        job = curator.job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="no such job")
+        path = body.path.strip() if body.path else ""
+        head_sha = body.head_sha
+        if path:
+            _validate_relative_path(path)
+            # Resolve the diff range first; if it fails, the HTTPException propagates.
+            worktree, repo_dir, actual_base, actual_head, _branch_head, _base_kind = _resolve_diff_range(
+                job, None, None
+            )
+            changed = cr.list_changed_files(worktree, actual_base, actual_head, repo_dir=repo_dir)
+            if path not in changed:
+                raise HTTPException(status_code=404, detail="path not found in diff")
+            if not head_sha:
+                head_sha = actual_head
+        elif not head_sha:
+            head_sha, _repo_dir = _job_head(job)
+            head_sha = head_sha or ""
+        try:
+            comment = curator.store.create_review_comment(
+                job_id=job_id,
+                author_kind=body.author_kind,
+                path=path,
+                side=body.side,
+                line=body.line,
+                start_line=body.start_line,
+                end_line=body.end_line,
+                body=body.body,
+                author=body.author,
+                severity=body.severity,
+                head_sha=head_sha,
+                suggestion=body.suggestion,
+                draft=True,
+            )
+        except StoreError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        result = _serialize_comment(comment)
+        result["draft"] = True
+        return result
+
+    @app.patch("/api/comments/{comment_id}", dependencies=auth)
+    def update_comment(comment_id: str, body: CommentUpdate) -> dict[str, Any]:
+        """Update a draft comment; finalized comments accept only resolved."""
+        if body.draft is False:
+            raise HTTPException(
+                status_code=422,
+                detail="use POST /api/jobs/{job_id}/verdict to finalize comments",
+            )
+        try:
+            comment = curator.store.update_review_comment(
+                comment_id,
+                body=body.body,
+                side=body.side,
+                line=body.line,
+                start_line=body.start_line,
+                end_line=body.end_line,
+                author=body.author,
+                severity=body.severity,
+                resolved=body.resolved,
+                suggestion=body.suggestion,
+                draft=body.draft,
+            )
+        except StoreError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if comment is None:
+            raise HTTPException(status_code=404, detail="no such comment")
+        return _serialize_comment(comment)
+
+    @app.delete("/api/comments/{comment_id}", dependencies=auth)
+    def delete_comment(comment_id: str) -> dict[str, Any]:
+        """Delete a draft comment."""
+        try:
+            ok = curator.store.delete_review_comment(comment_id)
+        except StoreError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not ok:
+            raise HTTPException(status_code=404, detail="no such comment")
+        return {"deleted": True}
+
+    def _comment_code_line(
+        worktree: str,
+        repo_dir: str | None,
+        base_sha: str,
+        head_sha: str,
+        row: dict[str, Any],
+    ) -> str:
+        file_path = row.get("file_path") or ""
+        line_no = int(row.get("line") or row.get("start_line") or 0)
+        if not file_path or line_no < 1:
+            return ""
+        commit = base_sha if row.get("side") == "old" else head_sha
+        if not commit:
+            return ""
+        try:
+            raw = cr.get_file_bytes(worktree, commit, file_path, repo_dir=repo_dir)
+        except Exception:
+            raw = None
+        if raw is None:
+            return ""
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return ""
+        lines = text.splitlines()
+        if 1 <= line_no <= len(lines):
+            return lines[line_no - 1]
+        return ""
+
+    @app.post("/api/jobs/{job_id}/verdict", dependencies=auth)
+    def job_verdict(job_id: str, body: VerdictRequest) -> Any:
+        """Approve, send back, disapprove, or publish comments only."""
+        job = curator.job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="no such job")
+
+        key = body.idempotency_key
+        stored = curator.store.get_idempotency_response("verdict", job_id, key)
+        if stored is not None:
+            return JSONResponse(status_code=stored.get("status_code", 200), content=stored.get("body", {}))
+
+        with _idempotency_lock:
+            stored = curator.store.get_idempotency_response("verdict", job_id, key)
+            if stored is not None:
+                return JSONResponse(status_code=stored.get("status_code", 200), content=stored.get("body", {}))
+            if not curator.store.claim_idempotency("verdict", job_id, key):
+                stored = curator.store.get_idempotency_response("verdict", job_id, key)
+                if stored is not None:
+                    return JSONResponse(status_code=stored.get("status_code", 200), content=stored.get("body", {}))
+                raise HTTPException(status_code=409, detail="an idempotent verdict request is in progress")
+            try:
+                result = _process_verdict(job, body)
+            except _StaleConflict as exc:
+                curator.store.release_idempotency("verdict", job_id, key)
+                return _stale_response(exc.current_head, **exc.extra)
+            except Exception:
+                curator.store.release_idempotency("verdict", job_id, key)
+                raise
+            curator.store.store_idempotency_response(
+                "verdict", job_id, key, {"status_code": 200, "body": result}
+            )
+            return result
+
+    def _process_verdict(job: dict[str, Any], body: VerdictRequest) -> dict[str, Any]:
+        job_id = str(job["id"])
+        state = job.get("state") or ""
+        if state == "running":
+            raise HTTPException(status_code=409, detail="job is running")
+        if state not in ("awaiting_review", "needs_human"):
+            raise HTTPException(
+                status_code=409,
+                detail=f"job is {state}, not awaiting_review or needs_human",
+            )
+
+        worktree = job.get("worktree") or ""
+        current_head, repo_dir = _job_head(job)
+        if not current_head:
+            raise HTTPException(status_code=400, detail="cannot resolve branch head")
+        if body.head_sha != current_head:
+            raise _StaleConflict(current_head)
+
+        # Validate all verdict requirements BEFORE finalizing any draft.
+        draft_comments = curator.store.list_review_comments(job_id, draft=True, limit=500)
+        existing_unresolved = [
+            c for c in curator.store.list_review_comments(job_id, draft=False, limit=500)
+            if not int(c.get("resolved") or 0)
+        ]
+        if body.verdict == "disapprove" and not body.body.strip():
+            raise HTTPException(status_code=422, detail="disapprove requires a reason (body)")
+        if body.verdict == "send_back":
+            has_comment = bool(draft_comments) or any(
+                (c.get("body") or "").strip() or (c.get("suggestion") or "").strip()
+                for c in existing_unresolved
+            )
+            if not body.body.strip() and not has_comment:
+                raise HTTPException(
+                    status_code=422,
+                    detail="send_back requires a body, a comment, or a suggestion",
+                )
+
+        verdict_ref = f"verdict_{new_id('v')}"
+        curator.store.finalize_review_comments(job_id, verdict_ref)
+
+        if body.verdict == "comment":
+            curator.store.append_event(
+                job_id,
+                "REVIEW_COMMENT",
+                {
+                    "job_id": job_id,
+                    "verdict": "comment",
+                    "body": body.body,
+                    "author": body.author,
+                    "head_sha": body.head_sha,
+                    "idempotency_key": body.idempotency_key,
+                    "verdict_ref": verdict_ref,
+                },
+                dedupe_key=f"review_comment_{job_id}_{body.idempotency_key}",
+            )
+            return {
+                "job_id": job_id,
+                "verdict": "comment",
+                "state": state,
+                "review": None,
+                "head_sha": current_head,
+            }
+
+        if body.verdict == "approve":
+            review = curator.record_review(job_id, "accepted", body.body)
+            curator.store.execute(
+                "UPDATE jobs SET state=?, updated_at=? WHERE id=?",
+                ("done", utc_now_iso(), job_id),
+            )
+            new_state = "done"
+        elif body.verdict == "disapprove":
+            review = curator.record_review(job_id, "rejected", body.body)
+            curator.store.execute(
+                "UPDATE jobs SET state=?, updated_at=? WHERE id=?",
+                ("rejected", utc_now_iso(), job_id),
+            )
+            new_state = "rejected"
+        else:
+            # send_back: reviews row first, then reuse the queue_fixup closure.
+            unresolved = [
+                c for c in curator.store.list_review_comments(job_id, draft=False, limit=500)
+                if not int(c.get("resolved") or 0)
+            ]
+            original_brief = _job_brief(job)
+            # Use _resolve_diff_range to get the correct base (handles rebased branches)
+            try:
+                _worktree, _repo_dir, base_sha, actual_head, _branch_head, _base_kind = _resolve_diff_range(
+                    job, None, None
+                )
+            except HTTPException:
+                base_sha = str(job.get("base_sha") or "")
+                actual_head = current_head
+            issues: list[dict[str, Any]] = []
+            for c in unresolved:
+                file_path = c.get("file_path") or ""
+                line_no = int(c.get("line") or c.get("start_line") or 0)
+                code_line = _comment_code_line(
+                    worktree, repo_dir, base_sha, actual_head, c
+                )
+                detail_parts = []
+                if line_no:
+                    detail_parts.append(f"line {line_no}")
+                if code_line:
+                    detail_parts.append(f"code: {code_line}")
+                detail = (c.get("body") or "").strip()
+                if detail_parts:
+                    detail = f"{detail} ({'; '.join(detail_parts)})"
+                if c.get("suggestion"):
+                    detail += f" Suggestion: {c.get('suggestion')}"
+                issues.append({
+                    "severity": c.get("severity") or "medium",
+                    "file": file_path or "(general)",
+                    "detail": detail,
+                })
+            verdict_payload = {
+                "verdict": "send_back",
+                "summary": body.body,
+                "issues": issues,
+            }
+            job_for_brief = dict(job)
+            job_for_brief["brief"] = original_brief
+            brief_path = briefs / f"fixup_{job_id}_{verdict_ref}.md"
+            written = write_fixup_brief(job_for_brief, body.author, verdict_payload, brief_path)
+            brief_path = Path(written)
+            try:
+                brief_content = brief_path.read_text(encoding="utf-8")
+            except OSError:
+                brief_content = ""
+            supplemental: list[str] = []
+            if original_brief and original_brief not in brief_content:
+                supplemental.extend(["", "## Full original brief", "", original_brief])
+            if body.body.strip() and body.body.strip() not in brief_content:
+                supplemental.extend(["", "## Human verdict body", "", body.body])
+            if unresolved:
+                supplemental.extend(["", "## Unresolved comments", ""])
+                for c in unresolved:
+                    file_path = c.get("file_path") or "(general)"
+                    line_no = int(c.get("line") or c.get("start_line") or 0)
+                    code_line = _comment_code_line(worktree, repo_dir, base_sha, actual_head, c)
+                    supplemental.append(
+                        f"- {file_path}:{line_no} ({c.get('severity') or 'medium'}) {c.get('body') or ''}"
+                    )
+                    if code_line:
+                        supplemental.append(f"  Code line: {code_line}")
+                    if c.get("suggestion"):
+                        supplemental.append(f"  Suggestion: {c.get('suggestion')}")
+            if supplemental:
+                with brief_path.open("a", encoding="utf-8") as fh:
+                    fh.write("\n".join(supplemental) + "\n")
+
+            round_row = curator.store.fetchone(
+                "SELECT COALESCE(MAX(round), 0) AS top_round FROM reviews WHERE job_id=?", (job_id,)
+            )
+            fixup_round = int(round_row["top_round"]) + 1 if round_row else 1
+            review = curator.record_review(job_id, "sent_back", body.body)
+            queue_fixup(job, str(brief_path), fixup_round)
+            new_state = "queued"
+
+        curator.store.append_event(
+            job_id,
+            "REVIEW_VERDICT",
+            {
+                "job_id": job_id,
+                "verdict": body.verdict,
+                "decision": review.get("decision") if isinstance(review, dict) else None,
+                "body": body.body,
+                "author": body.author,
+                "head_sha": body.head_sha,
+                "idempotency_key": body.idempotency_key,
+                "new_state": new_state,
+            },
+            dedupe_key=f"verdict_{job_id}_{body.idempotency_key}",
+        )
+        return {
+            "job_id": job_id,
+            "verdict": body.verdict,
+            "state": new_state,
+            "review": review,
+            "head_sha": current_head,
+        }
+
+    @app.get("/api/jobs/{job_id}/file", dependencies=auth)
+    def job_file_content(
+        job_id: str,
+        path: str,
+        ref: str = "HEAD",
+    ) -> dict[str, Any]:
+        """Read a tracked UTF-8 text file at HEAD or a commit SHA, max 1 MB."""
+        job = curator.job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="no such job")
+        _validate_relative_path(path, "path")
+        if ref != "HEAD" and not cr.HEX_SHA_RE.match(ref):
+            raise HTTPException(status_code=422, detail="ref must be a hex SHA or HEAD")
+        worktree = job.get("worktree") or ""
+        head_sha, repo_dir = _job_head(job)
+        cwd = _git_cwd(worktree, repo_dir)
+        if not cwd:
+            raise HTTPException(status_code=400, detail="job has no worktree")
+        actual_ref = head_sha if ref == "HEAD" else cr.get_commit_sha(cwd, ref, repo_dir=repo_dir)
+        if not actual_ref:
+            raise HTTPException(status_code=404, detail="ref not found")
+        listing = cr._run_git(cwd, "ls-tree", "-r", actual_ref, "--", path)
+        if not listing.strip():
+            raise HTTPException(status_code=404, detail="file not tracked at ref")
+        raw = cr.get_file_bytes(cwd, actual_ref, path, repo_dir=repo_dir)
+        if raw is None:
+            raise HTTPException(status_code=404, detail="file not found at commit")
+        size = len(raw)
+        if size > 1_000_000:
+            raise HTTPException(status_code=413, detail="file exceeds 1 MB limit")
+        if b"\x00" in raw:
+            raise HTTPException(status_code=415, detail="file is not UTF-8 text")
+        try:
+            content = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=415, detail="file is not UTF-8 text") from exc
+        blob_sha = cr._run_git(cwd, "rev-parse", f"{actual_ref}:{path}").strip()
+        eol = "lf"
+        if "\r\n" in content:
+            eol = "crlf"
+        elif "\r" in content and "\n" not in content.replace("\r\n", ""):
+            eol = "cr"
+        final_newline = content.endswith(("\n", "\r"))
+        return {
+            "path": path,
+            "content": content,
+            "blob_sha": blob_sha,
+            "head_sha": head_sha or "",
+            "eol": eol,
+            "final_newline": final_newline,
+            "size": size,
+        }
+
+    def _adapt_line_endings(content: str, existing: bytes | None) -> str:
+        if existing is None:
+            return content
+        try:
+            old_text = existing.decode("utf-8")
+        except UnicodeDecodeError:
+            return content
+        if "\r\n" in old_text:
+            if "\r\n" not in content and "\n" in content:
+                return content.replace("\r\n", "\n").replace("\n", "\r\n")
+            return content
+        if "\r" in old_text and "\n" not in old_text:
+            if "\r" not in content and "\n" in content:
+                return content.replace("\n", "\r")
+            return content
+        return content
+
+    def _edit_warnings(path: str, content: str | None) -> list[dict[str, Any]]:
+        warnings: list[dict[str, Any]] = []
+        if content is None:
+            return warnings
+        if path.endswith(".py"):
+            try:
+                compile(content, path, "exec")
+            except SyntaxError as exc:
+                warnings.append({
+                    "path": path,
+                    "line": exc.lineno or 1,
+                    "text": f"Python syntax error: {exc.msg}",
+                })
+        elif path.endswith(".json"):
+            try:
+                json.loads(content)
+            except json.JSONDecodeError as exc:
+                warnings.append({
+                    "path": path,
+                    "line": exc.lineno or 1,
+                    "text": f"JSON syntax error: {exc.msg}",
+                })
+        seen_conflict_start = False
+        for idx, line in enumerate(content.splitlines(), start=1):
+            if line.startswith("<<<<<<<"):
+                seen_conflict_start = True
+                warnings.append({
+                    "path": path,
+                    "line": idx,
+                    "text": f"Conflict marker: {line[:120]}",
+                })
+            elif line.startswith("======="):
+                if seen_conflict_start:
+                    warnings.append({
+                        "path": path,
+                        "line": idx,
+                        "text": f"Conflict marker: {line[:120]}",
+                    })
+            elif line.startswith(">>>>>>>"):
+                if seen_conflict_start:
+                    warnings.append({
+                        "path": path,
+                        "line": idx,
+                        "text": f"Conflict marker: {line[:120]}",
+                    })
+                seen_conflict_start = False
+        return warnings
+
+    def _git_path_status(worktree: str, path: str) -> str:
+        rc, out, _err = cr.run_git_status(worktree, "status", "--porcelain", "--", path)
+        if rc != 0:
+            return ""
+        return out
+
+    def _snapshot_paths(worktree: str, paths: list[str]) -> dict[str, bytes | None]:
+        snapshot: dict[str, bytes | None] = {}
+        root = Path(worktree)
+        for path in paths:
+            if path in snapshot:
+                continue
+            target = root / path
+            try:
+                if target.is_symlink() or target.is_file():
+                    snapshot[path] = target.read_bytes()
+                else:
+                    snapshot[path] = None
+            except OSError:
+                snapshot[path] = None
+        return snapshot
+
+    def _restore_snapshot(worktree: str, snapshot: dict[str, bytes | None]) -> None:
+        root = Path(worktree)
+        for path, data in snapshot.items():
+            target = root / path
+            try:
+                if data is None:
+                    if target.exists() or target.is_symlink():
+                        target.unlink()
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+            except OSError:
+                pass
+
+    @app.post("/api/jobs/{job_id}/edits", dependencies=auth, status_code=201)
+    def job_edits(job_id: str, body: EditsRequest) -> Any:
+        """Commit multiple file edits as one commit, or none."""
+        job = curator.job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="no such job")
+
+        key = body.idempotency_key
+        stored = curator.store.get_idempotency_response("edits", job_id, key)
+        if stored is not None:
+            return JSONResponse(status_code=stored.get("status_code", 201), content=stored.get("body", {}))
+
+        if not body.files:
+            raise HTTPException(status_code=422, detail="files must not be empty")
+        if not cr.HEX_SHA_RE.match(body.head_sha):
+            raise HTTPException(status_code=422, detail="head_sha must be a 40-character hex SHA")
+        worktree = job.get("worktree") or ""
+        if not worktree or not (Path(worktree) / ".git").exists():
+            raise HTTPException(status_code=400, detail="job has no worktree")
+        if job.get("state") == "running":
+            return _error_response(409, "running", "job is running")
+
+        with _idempotency_lock:
+            stored = curator.store.get_idempotency_response("edits", job_id, key)
+            if stored is not None:
+                return JSONResponse(status_code=stored.get("status_code", 201), content=stored.get("body", {}))
+            if not curator.store.claim_idempotency("edits", job_id, key):
+                stored = curator.store.get_idempotency_response("edits", job_id, key)
+                if stored is not None:
+                    return JSONResponse(status_code=stored.get("status_code", 201), content=stored.get("body", {}))
+                return _error_response(409, "running", "an idempotent edit request is in progress")
+            lease = curator.leases.acquire_worktree(
+                worktree, f"review-edit:{job_id}:{uuid.uuid4().hex[:12]}"
+            )
+            if lease is None:
+                curator.store.release_idempotency("edits", job_id, key)
+                return _error_response(409, "running", "job worktree is busy")
+            try:
+                try:
+                    response = _process_edits(job, worktree, body)
+                except _StaleConflict as exc:
+                    curator.store.release_idempotency("edits", job_id, key)
+                    return _stale_response(exc.current_head, **exc.extra)
+                except _UncommittedConflict as exc:
+                    curator.store.release_idempotency("edits", job_id, key)
+                    return _uncommitted_response(exc.path)
+                except Exception:
+                    curator.store.release_idempotency("edits", job_id, key)
+                    raise
+                curator.store.store_idempotency_response(
+                    "edits", job_id, key, {"status_code": 201, "body": response}
+                )
+                return JSONResponse(status_code=201, content=response)
+            finally:
+                curator.leases.release(lease)
+
+    def _process_edits(job: dict[str, Any], worktree: str, body: EditsRequest) -> dict[str, Any]:
+        job_id = str(job["id"])
+        current_head = cr.get_commit_sha(worktree, "HEAD") or ""
+        if body.head_sha != current_head:
+            raise _StaleConflict(current_head)
+
+        validated: list[dict[str, Any]] = []
+        paths_to_stage: list[str] = []
+        snapshot_paths: list[str] = []
+        warnings: list[dict[str, Any]] = []
+        files_changed: list[dict[str, Any]] = []
+
+        for edit in body.files:
+            path = _validate_relative_path(edit.path, "path")
+            new_path = edit.new_path
+            if new_path is not None:
+                new_path = _validate_relative_path(new_path, "new_path")
+                if new_path == path:
+                    new_path = None
+            if _is_secret_path(path) or (new_path and _is_secret_path(new_path)):
+                raise HTTPException(status_code=422, detail="cannot edit secrets files")
+            _resolve_inside_repo(worktree, path, "path")
+            if new_path:
+                _resolve_inside_repo(worktree, new_path, "new_path")
+
+            if _git_path_status(worktree, path).strip():
+                raise _UncommittedConflict(path)
+            if new_path and _git_path_status(worktree, new_path).strip():
+                raise _UncommittedConflict(new_path)
+
+            actual_blob = cr._run_git(worktree, "rev-parse", "--verify", f"HEAD:{path}").strip()
+            tracked = bool(actual_blob)
+            if edit.blob_sha is not None:
+                if not cr.HEX_SHA_RE.match(edit.blob_sha):
+                    raise HTTPException(status_code=422, detail="blob_sha must be a 40-character hex SHA")
+                if not tracked or actual_blob != edit.blob_sha:
+                    raise _StaleConflict(current_head, blob_sha=actual_blob, path=path)
+            elif edit.content is not None and tracked:
+                # blob_sha null means create; overwriting a tracked file needs its blob.
+                raise _StaleConflict(current_head, blob_sha=actual_blob, path=path)
+
+            if edit.content is None and not new_path and not tracked:
+                raise HTTPException(status_code=422, detail="cannot delete an untracked file")
+            if new_path:
+                existing_new_blob = cr._run_git(worktree, "rev-parse", "--verify", f"HEAD:{new_path}").strip()
+                if existing_new_blob or (Path(worktree) / new_path).exists():
+                    raise HTTPException(status_code=422, detail="new_path already exists")
+                rc_ign, _out, _err = cr.run_git_status(worktree, "check-ignore", "-q", "--", new_path)
+                if rc_ign == 0:
+                    raise HTTPException(status_code=422, detail="new_path is gitignored")
+            if edit.blob_sha is None and edit.content is not None:
+                rc_ign, _out, _err = cr.run_git_status(worktree, "check-ignore", "-q", "--", path)
+                if rc_ign == 0:
+                    raise HTTPException(status_code=422, detail="file is gitignored")
+
+            validated.append({
+                "path": path,
+                "new_path": new_path,
+                "content": edit.content,
+                "blob_sha": edit.blob_sha,
+                "tracked": tracked,
+                "actual_blob": actual_blob,
+            })
+            paths_to_stage.append(path)
+            snapshot_paths.append(path)
+            if new_path:
+                paths_to_stage.append(new_path)
+                snapshot_paths.append(new_path)
+
+            check_path = new_path or path
+            if edit.content is not None:
+                warnings.extend(_edit_warnings(check_path, edit.content))
+            if edit.content is None and not new_path:
+                files_changed.append({"path": path, "action": "deleted"})
+            elif new_path:
+                files_changed.append({"path": path, "action": "renamed", "new_path": new_path})
+            elif edit.blob_sha is None:
+                files_changed.append({"path": path, "action": "created"})
+            else:
+                files_changed.append({"path": path, "action": "modified"})
+
+        # Preserve unique paths in order.
+        paths_to_stage = list(dict.fromkeys(paths_to_stage))
+        snapshot = _snapshot_paths(worktree, snapshot_paths)
+        committed = False
+        try:
+            for item in validated:
+                path = item["path"]
+                new_path = item["new_path"]
+                content = item["content"]
+                target = Path(worktree) / path
+                existing_bytes = None
+                if item["tracked"] and target.exists():
+                    try:
+                        existing_bytes = target.read_bytes()
+                    except OSError:
+                        existing_bytes = None
+                if new_path:
+                    new_target = Path(worktree) / new_path
+                    new_target.parent.mkdir(parents=True, exist_ok=True)
+                    if content is None:
+                        data = existing_bytes if existing_bytes is not None else b""
+                        new_target.write_bytes(data)
+                    else:
+                        adapted = _adapt_line_endings(content, existing_bytes)
+                        new_target.write_bytes(adapted.encode("utf-8"))
+                    if target.exists() or target.is_symlink():
+                        target.unlink()
+                elif content is None:
+                    if target.exists() or target.is_symlink():
+                        target.unlink()
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    adapted = _adapt_line_endings(content, existing_bytes)
+                    target.write_bytes(adapted.encode("utf-8"))
+
+            add_rc, add_out, add_err = cr.run_git_status(
+                worktree, "add", "-A", "--", *paths_to_stage
+            )
+            if add_rc != 0:
+                raise HTTPException(status_code=500, detail=f"git add failed: {add_err or add_out}")
+            env = os.environ.copy()
+            env["GIT_AUTHOR_NAME"] = body.author
+            env["GIT_AUTHOR_EMAIL"] = f"{body.author}@curator"
+            env["GIT_COMMITTER_NAME"] = "Curator"
+            env["GIT_COMMITTER_EMAIL"] = "curator@alpaca"
+            try:
+                commit_proc = subprocess.run(
+                    ["git", "commit", "-m", body.message, "--", *paths_to_stage],
+                    cwd=worktree,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise HTTPException(status_code=500, detail=f"commit failed: {exc}") from exc
+            if commit_proc.returncode != 0:
+                combined = f"{commit_proc.stdout}\n{commit_proc.stderr}"
+                if "nothing to commit" in combined.lower() or "no changes added" in combined.lower():
+                    raise HTTPException(status_code=422, detail="no changes to commit")
+                raise HTTPException(status_code=500, detail=f"commit failed: {commit_proc.stderr.strip()}")
+            committed = True
+        except Exception:
+            if not committed:
+                _restore_snapshot(worktree, snapshot)
+                with suppress(Exception):
+                    cr.run_git_status(worktree, "reset", "-q", "HEAD", "--", *paths_to_stage)
+            raise
+
+        new_sha = cr.get_commit_sha(worktree, "HEAD") or ""
+        curator.store.append_event(
+            job_id,
+            "MANUAL_EDIT",
+            {
+                "job_id": job_id,
+                "commit_sha": new_sha,
+                "author": body.author,
+                "message": body.message,
+                "files_changed": files_changed,
+            },
+            dedupe_key=f"manual_edit_{job_id}_{body.idempotency_key}",
+        )
+        with suppress(Exception):
+            curator.store.mark_comments_outdated(job_id, new_sha)
+        return {
+            "head_sha": new_sha,
+            "commit": new_sha,
+            "files_changed": files_changed,
+            "warnings": warnings,
+        }
 
     # ------------------------------------------------------- notifications
     # Session reminders and job-event subscriptions (docs/MODEL_CURATOR.md
@@ -2233,7 +3812,8 @@ def create_app(
             updates.append("updated_at=?")
             params.append(utc_now_iso())
             params.append(task_file_id)
-            curator.store.execute(f"UPDATE task_files SET {','.join(updates)} WHERE id=?", tuple(params))
+            assignments = ",".join(updates)
+            curator.store.execute(f"UPDATE task_files SET {assignments} WHERE id=?", tuple(params))
         fresh = curator.store.fetchone("SELECT * FROM task_files WHERE id=?", (task_file_id,))
         return {"task_file": summarize_task_file(curator.store, dict(fresh))}
 
