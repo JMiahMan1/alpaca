@@ -218,3 +218,47 @@ def test_a_curator_timeout_is_a_clean_504(client):
         res = client.get("/api/curator/jobs")
     assert res.status_code == 504
     assert res.get_json()["error"] == "curator service timed out"
+
+
+def test_costs_endpoint_is_relayed(client, monkeypatch):
+    monkeypatch.setattr(web_app, "CURATOR_URL", "http://curator.test:11436")
+    monkeypatch.setattr(web_app, "CURATOR_TOKEN", "")
+    with patch("web.app.httpx.get", return_value=_Resp(body={"overall": {}, "rows": [], "series": [], "coverage": {}})) as get:
+        res = client.get("/api/curator/costs")
+    assert res.status_code == 200
+    assert get.call_args.args[0] == "http://curator.test:11436/api/costs"
+    assert get.call_args.kwargs["headers"] == {}
+
+
+def test_costs_endpoint_forwards_query_params(client, monkeypatch):
+    monkeypatch.setattr(web_app, "CURATOR_URL", "http://curator.test:11436")
+    with patch("web.app.httpx.get", return_value=_Resp()) as get:
+        client.get("/api/curator/costs?group=model&from=2025-01-01&to=2025-01-31&model=test-model")
+        assert get.call_args.args[0] == "http://curator.test:11436/api/costs"
+        assert get.call_args.kwargs["params"] == {"group": "model", "from": "2025-01-01", "to": "2025-01-31", "model": "test-model"}
+
+
+def test_costs_csv_endpoint_is_relayed(client, monkeypatch):
+    monkeypatch.setattr(web_app, "CURATOR_URL", "http://curator.test:11436")
+    monkeypatch.setattr(web_app, "CURATOR_TOKEN", "")
+    with patch("web.app.httpx.get", return_value=_Resp(body="group,paid_usd\noverall,0.0")) as get:
+        res = client.get("/api/curator/costs.csv")
+    assert res.status_code == 200
+    assert get.call_args.args[0] == "http://curator.test:11436/api/costs.csv"
+    assert get.call_args.kwargs["headers"] == {}
+
+
+def test_costs_csv_endpoint_forwards_query_params(client, monkeypatch):
+    monkeypatch.setattr(web_app, "CURATOR_URL", "http://curator.test:11436")
+    with patch("web.app.httpx.get", return_value=_Resp()) as get:
+        client.get("/api/curator/costs.csv?group=day&from=2025-01-01")
+        assert get.call_args.args[0] == "http://curator.test:11436/api/costs.csv"
+        assert get.call_args.kwargs["params"] == {"group": "day", "from": "2025-01-01"}
+
+
+def test_costs_endpoints_require_get_method(client):
+    with patch("web.app.httpx.get") as get, patch("web.app.httpx.post") as post:
+        assert client.post("/api/curator/costs").status_code == 404
+        assert client.post("/api/curator/costs.csv").status_code == 404
+    get.assert_not_called()
+    post.assert_not_called()

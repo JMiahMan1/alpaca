@@ -146,10 +146,14 @@ def no_network(request: pytest.FixtureRequest) -> None:
         yield
         return
 
+    # Tests that start their own service on this machine talk to it, and only to it.
+    own_service = request.node.get_closest_marker("own_service") is not None
     real_socket = socket.socket
 
     class _BlockedSocket(real_socket):  # type: ignore[misc, valid-type]
         def connect(self, *a, **k):
+            if own_service and a and isinstance(a[0], tuple) and a[0][0] == "127.0.0.1":
+                return super().connect(*a, **k)
             raise RuntimeError(
                 f"{request.node.nodeid} opened a network connection but is not marked `live`. "
                 "Use a mock transport, or mark the test @pytest.mark.live if it really "

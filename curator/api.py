@@ -17,12 +17,14 @@ import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .catalog import Catalog, RefreshReport
 from .events import event_line
@@ -39,6 +41,7 @@ from .policy import (
 )
 from .pricing import (
     calculate_cost_microusd,
+    calculate_incremental_costs,
     canonical_model_key,
     extract_session_tokens,
     family_model_key,
@@ -241,6 +244,79 @@ def _parse_iso(value: str) -> datetime:
     return stamp
 
 
+def _service_tz() -> ZoneInfo:
+    """Return the service's configured timezone from TZ env var, defaulting to UTC."""
+    tz_name = os.environ.get("TZ", "UTC").strip() or "UTC"
+    try:
+        return ZoneInfo(tz_name)
+    except Exception:
+        return UTC
+
+
+def _parse_date_in_service_tz(date_str: str) -> date:
+    """Parse a YYYY-MM-DD date string as a date in the service timezone."""
+    svc_tz = _service_tz()
+    # Parse as midnight in service timezone
+    dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=svc_tz)
+    return dt.date()
+
+
+# Cache for worktree -> project name resolution
+_project_cache: dict[str, str] = {}
+
+
+def _project_from_worktree(worktree: str) -> str:
+    """Get the repository/project name from a worktree path.
+
+    Uses git's common directory to find the shared repository root.
+    Returns 'unknown' if the project cannot be determined.
+    """
+    if not worktree:
+        return "unknown"
+
+    # Check cache first
+    if worktree in _project_cache:
+        return _project_cache[worktree]
+
+    project = "unknown"
+    try:
+        # Try to get the git common directory (shared by all worktrees of a repo)
+        result = subprocess.run(
+            ["git", "-C", worktree, "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            common_dir = result.stdout.strip()
+            if common_dir:
+                # The common dir is typically <repo_root>/.git; git may print it
+                # relative to the worktree, so resolve it first.
+                common_path = Path(common_dir)
+                if not common_path.is_absolute():
+                    common_path = (Path(worktree) / common_path).resolve()
+                project = common_path.parent.name if common_path.name == ".git" else common_path.name
+    except Exception:
+        pass
+
+    _project_cache[worktree] = project
+    return project
+
+
+def _project_of_removed_folder(worktree: str, known: Iterable[str]) -> str:
+    """The project of a job whose folder was cleaned up after its work was merged.
+
+    Folders are named after the repository they came from (``<project>-<task>``),
+    so only a project that another folder proves to exist can match. The longest
+    name wins. 'unknown' when none does, or when the folder is still there.
+    """
+    if not worktree or Path(worktree).exists():
+        return "unknown"
+    folder = Path(worktree).name.lower()
+    matches = [name for name in known if name != "unknown" and (folder + "-").startswith(name.lower() + "-")]
+    return max(matches, key=len, default="unknown")
+
+
 def _brief_heading_and_fallback(brief_path: str) -> tuple[str | None, str | None]:
     """Return (heading_title, fallback_title) from a brief file.
 
@@ -364,13 +440,17 @@ def default_probe_executor(harness: HarnessClient) -> Callable[[str, str, float,
     return harness_executor(harness, os.getcwd())
 
 
-def job_artifact_dir(job_id: str, root: str = "data/curator/jobs", *, create: bool = True) -> Path:
+def job_artifact_dir(job_id: str, root: str | None = None, *, create: bool = True) -> Path:
     """Brief-adjacent artifact directory: the worker report lives here.
 
     ``create=False`` resolves the path without touching the filesystem, for
     read-only callers (the monitoring overview) that must not create
-    directories as a side effect of a query.
+    directories as a side effect of a query. When ``root`` is not given the
+    ``CURATOR_JOBS_DIR`` environment variable selects the artifact root, so
+    test runs can keep artifacts out of the repository tree.
     """
+    if root is None:
+        root = os.environ.get("CURATOR_JOBS_DIR", "").strip() or "data/curator/jobs"
     path = Path(root) / job_id
     if create:
         path.mkdir(parents=True, exist_ok=True)
@@ -390,6 +470,7 @@ def make_harness_launcher(
         state.log_path = log_path
         Path(log_dir).mkdir(parents=True, exist_ok=True)
         carried = str(getattr(state, "continue_session_id", "") or "")
+
         # A throttled route's session continues on this model, so the work
         # already done in it is kept; otherwise a new session starts.
         handle = harness.run(entry.native_id, prompt, cwd=worktree, log_path=log_path, session_id=carried or None)
@@ -1189,26 +1270,24 @@ class CuratorAPI:
         job_ids = [row["id"] for row in rows]
         marks = ", ".join("?" for _ in job_ids)
         attempts = self.store.fetchall(
-            "SELECT id, job_id, route_id, attempt_number, cost_microusd, tokens_in, tokens_out, tokens_reasoning,"
+            "SELECT id, job_id, route_id, attempt_number, session_id, started_at, cost_microusd, tokens_in, tokens_out, tokens_reasoning,"
             " tokens_cache_read, tokens_cache_write, estimated_cost_microusd, estimated_cost_source, estimated_rate_kind"
             f" FROM attempts WHERE job_id IN ({marks}) ORDER BY job_id, attempt_number",
             job_ids,
         )
         by_job: dict[str, list[dict[str, Any]]] = {}
-        route_ids: set[str] = set()
         for attempt in attempts:
             by_job.setdefault(str(attempt["job_id"]), []).append(attempt)
-            if attempt.get("route_id"):
-                route_ids.add(str(attempt["route_id"]))
-        route_native: dict[str, str] = {}
-        if route_ids:
-            rmarks = ", ".join("?" for _ in route_ids)
-            for r in self.store.fetchall(f"SELECT id, native_id FROM routes WHERE id IN ({rmarks})", sorted(route_ids)):
-                route_native[str(r["id"])] = str(r["native_id"])
         pricing_routes = self._route_rows_for_pricing()
+        # One shared cache for the whole batch: resolve_commercial_rates runs
+        # once per canonical model per list, not once per row.
+        pricing_cache: dict[str, dict[str, Any]] = {}
 
         for row in rows:
             job_attempts = by_job.get(row["id"], [])
+            # Use the new incremental cost calculation
+            incremental_costs = calculate_incremental_costs(job_attempts, pricing_routes, pricing_cache)
+
             attempt_costs = []
             total_tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}
             actual_cost_microusd = 0
@@ -1216,24 +1295,35 @@ class CuratorAPI:
             would_have_any = False
             would_source = None
             would_kind = None
-            for attempt in job_attempts:
-                native = route_native.get(str(attempt.get("route_id") or ""))
-                cost_row = self._attempt_cost_row(attempt, native, pricing_routes)
-                attempt_costs.append(cost_row)
-                tok = cost_row.get("tokens")
-                if tok:
+            for cost_row in incremental_costs:
+                # Convert to the format expected by the frontend
+                tokens = cost_row.get("tokens")
+                if tokens:
                     for k in ("input", "output", "reasoning", "cache_read", "cache_write", "total"):
-                        total_tokens[k] += int(tok.get(k) or 0)
-                actual_cost_microusd += int(attempt.get("cost_microusd") or 0)
-                if cost_row.get("would_have_cost_usd") is not None:
+                        total_tokens[k] += int(tokens.get(k) or 0)
+                actual_cost_microusd += int(cost_row.get("actual_cost_microusd") or 0)
+                if cost_row.get("would_have_cost_microusd") is not None:
                     would_have_any = True
-                    # reconstruct microusd from usd for summation precision? use representative calculation
-                    # easier: sum via usd then round
-                    would_cost_microusd_total += round(float(cost_row["would_have_cost_usd"]) * 1_000_000)
+                    would_cost_microusd_total += int(cost_row["would_have_cost_microusd"])
                     would_source = would_source or cost_row.get("rate_source")
                     would_kind = would_kind or cost_row.get("rate_kind")
                 elif cost_row.get("rate_kind"):
                     would_kind = would_kind or cost_row.get("rate_kind")
+
+                # Build attempt_costs entry in the format the frontend expects
+                attempt_costs.append({
+                    "attempt_id": cost_row.get("attempt_id"),
+                    "attempt_number": cost_row.get("attempt_number"),
+                    "model": cost_row.get("model"),
+                    "provider": cost_row.get("provider"),
+                    "tokens": tokens,
+                    "actual_cost_usd": round(int(cost_row.get("actual_cost_microusd") or 0) / 1_000_000, 6),
+                    "would_have_cost_usd": round(int(cost_row["would_have_cost_microusd"]) / 1_000_000, 6) if cost_row.get("would_have_cost_microusd") is not None else None,
+                    "rate_source": cost_row.get("rate_source"),
+                    "rate_kind": cost_row.get("rate_kind"),
+                    "rate_per_1m": cost_row.get("rate_per_1m"),
+                })
+
             row["tokens"] = total_tokens
             row["actual_cost_usd"] = round(actual_cost_microusd / 1_000_000, 6)
             row["would_have_cost_usd"] = round(would_cost_microusd_total / 1_000_000, 6) if would_have_any else None
@@ -1287,6 +1377,8 @@ class CuratorAPI:
                 native_id = str(row.get("native_id") or "")
                 pricing = self._pricing_for_native(native_id, routes) if native_id else {"rate_kind": "unpriced", "representative": None}
                 representative = pricing.get("representative")
+                if not isinstance(representative, dict):
+                    representative = None
                 estimated_cost = calculate_cost_microusd(tokens, representative)
                 source = None
                 if representative:
@@ -1399,6 +1491,397 @@ class CuratorAPI:
                 "last_seen_at": last_seen_at,
             })
         return {"count": len(models), "models": models}
+
+    def costs(
+        self,
+        *,
+        group: str | None = None,
+        from_date: str | None = None,
+        to_date: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Aggregate cost data from attempts, grouped by the specified dimension.
+
+        Args:
+            group: Grouping dimension - day, week, month, model, provider, project, job, kind, or None for overall
+            from_date: Filter attempts from this date (inclusive, ISO date)
+            to_date: Filter attempts to this date (inclusive, ISO date)
+            model: Filter by model native_id
+            provider: Filter by provider_id
+            project: Filter by project (worktree repo name)
+
+        Returns:
+            Dict with overall totals, rows (per group), series (daily split by top 6 models), and coverage info.
+        """
+        # Validate group parameter
+        valid_groups = {None, "day", "week", "month", "model", "provider", "project", "job", "kind"}
+        if group not in valid_groups:
+            raise ValueError(f"group must be one of: {', '.join(sorted(g for g in valid_groups if g))}")
+
+        # Fetch all attempts with route and job info needed for grouping and filtering.
+        # We fetch ALL attempts (no filters in SQL) so that incremental token/cost
+        # computation is done over complete sessions. Filters are applied afterwards.
+        base_sql = """
+            SELECT
+                a.id,
+                a.job_id,
+                a.route_id,
+                a.attempt_number,
+                a.session_id,
+                a.started_at,
+                a.cost_microusd,
+                a.tokens_in,
+                a.tokens_out,
+                a.tokens_reasoning,
+                a.tokens_cache_read,
+                a.tokens_cache_write,
+                r.native_id,
+                r.provider_id,
+                j.worktree,
+                j.kind,
+                j.title
+            FROM attempts a
+            LEFT JOIN routes r ON r.id = a.route_id
+            LEFT JOIN jobs j ON j.id = a.job_id
+            ORDER BY a.started_at
+        """
+        all_attempts = self.store.fetchall(base_sql)
+
+        if not all_attempts:
+            return {
+                "overall": self._empty_overall(),
+                "rows": [],
+                "series": [],
+                "coverage": self._empty_coverage(),
+            }
+
+        # Calculate incremental costs for ALL attempts (complete sessions)
+        pricing_routes = self._route_rows_for_pricing()
+        incremental_costs = calculate_incremental_costs(all_attempts, pricing_routes)
+
+        # Every folder's project once, removed folders after the ones still there.
+        projects = {folder: _project_from_worktree(folder) for folder in {a.get("worktree") or "" for a in all_attempts}}
+        known = set(projects.values())
+        for folder, name in projects.items():
+            if name == "unknown":
+                projects[folder] = _project_of_removed_folder(folder, known)
+
+        # Build a map from attempt id to incremental cost result
+        cost_by_attempt_id = {str(c["attempt_id"]): c for c in incremental_costs}
+
+        # Now apply filters to the computed attempts
+        svc_tz = _service_tz()
+        filtered_attempts = []
+        any_date_attempts = []  # today and this week do not depend on the chosen dates
+        for attempt in all_attempts:
+            aid = str(attempt["id"])
+            cost = cost_by_attempt_id.get(aid)
+            if not cost:
+                continue
+
+            # Model filter
+            if model:
+                attempt_model = cost.get("model") or attempt.get("native_id")
+                if attempt_model != model:
+                    continue
+
+            # Provider filter
+            if provider:
+                attempt_provider = cost.get("provider") or attempt.get("provider_id")
+                if attempt_provider != provider:
+                    continue
+
+            # Project filter
+            if project:
+                worktree = attempt.get("worktree") or ""
+                attempt_project = projects[worktree]
+                if attempt_project != project:
+                    continue
+
+            any_date_attempts.append(attempt)
+
+            # Date filter (using service timezone)
+            if from_date or to_date:
+                started = attempt.get("started_at") or ""
+                try:
+                    dt = datetime.fromisoformat(started.replace("Z", "+00:00")).astimezone(svc_tz)
+                    attempt_date = dt.date()
+                except Exception:
+                    continue
+                if from_date:
+                    from_dt = _parse_date_in_service_tz(from_date)
+                    if attempt_date < from_dt:
+                        continue
+                if to_date:
+                    to_dt = _parse_date_in_service_tz(to_date)
+                    if attempt_date > to_dt:
+                        continue
+
+            filtered_attempts.append(attempt)
+
+        attempts = filtered_attempts
+
+        if not attempts:
+            return {
+                "overall": self._empty_overall(),
+                "rows": [],
+                "series": [],
+                "coverage": self._empty_coverage(),
+            }
+
+        # Determine grouping key for each attempt
+
+        svc_tz = _service_tz()
+
+        def group_key(attempt: dict[str, Any], cost: dict[str, Any]) -> str:
+            started = attempt.get("started_at") or ""
+            try:
+                dt = datetime.fromisoformat(started.replace("Z", "+00:00")).astimezone(svc_tz)
+            except Exception:
+                dt = datetime.now(svc_tz)
+
+            if group == "day":
+                return dt.date().isoformat()
+            elif group == "week":
+                # Week starting Monday
+                monday = dt - timedelta(days=dt.weekday())
+                return monday.date().isoformat()
+            elif group == "month":
+                return dt.strftime("%Y-%m")
+            elif group == "model":
+                return cost.get("model") or attempt.get("native_id") or "unknown"
+            elif group == "provider":
+                return cost.get("provider") or attempt.get("provider_id") or "unknown"
+            elif group == "project":
+                worktree = attempt.get("worktree") or ""
+                return projects[worktree]
+            elif group == "job":
+                return attempt.get("job_id") or "unknown"
+            elif group == "kind":
+                return attempt.get("kind") or "unknown"
+            else:
+                return "overall"
+
+        # Aggregate
+
+        aggregates: dict[str, dict[str, Any]] = defaultdict(lambda: {
+            "paid_microusd": 0,
+            "would_have_cost_microusd": 0,
+            "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0},
+            "attempts": 0,
+            "attempts_without_tokens": 0,
+            "attempts_without_price": 0,
+            "jobs": set(),
+            "models": defaultdict(int),  # for series
+        })
+
+        for attempt in attempts:
+            aid = str(attempt["id"])
+            cost = cost_by_attempt_id.get(aid)
+            if not cost:
+                continue
+            key = group_key(attempt, cost)
+
+            agg = aggregates[key]
+            agg["paid_microusd"] += cost.get("actual_cost_microusd") or 0
+            if cost.get("would_have_cost_microusd") is not None:
+                agg["would_have_cost_microusd"] += int(cost["would_have_cost_microusd"])
+            else:
+                agg["attempts_without_price"] += 1
+            tokens = cost.get("tokens")
+            if tokens:
+                for k in ("input", "output", "reasoning", "cache_read", "cache_write", "total"):
+                    agg["tokens"][k] += int(tokens.get(k) or 0)
+            else:
+                agg["attempts_without_tokens"] += 1
+            agg["attempts"] += 1
+            if attempt.get("job_id"):
+                agg["jobs"].add(attempt["job_id"])
+            model_name = cost.get("model") or attempt.get("native_id") or "unknown"
+            agg["models"][model_name] += int(tokens.get("total") or 0) if tokens else 0
+
+        # Build rows sorted appropriately
+        rows = []
+        for key, agg in sorted(aggregates.items(), key=lambda item: (
+            item[0] if group in ("day", "week", "month") else -item[1]["would_have_cost_microusd"]
+        )):
+            rows.append({
+                "group": key,
+                "paid_usd": round(agg["paid_microusd"] / 1_000_000, 6),
+                "would_have_cost_usd": round(agg["would_have_cost_microusd"] / 1_000_000, 6),
+                "tokens": agg["tokens"],
+                "attempts": agg["attempts"],
+                "jobs": len(agg["jobs"]),
+                "attempts_without_tokens": agg["attempts_without_tokens"],
+                "attempts_without_price": agg["attempts_without_price"],
+            })
+
+        if group == "job":
+            titles = {str(a["job_id"]): a.get("title") for a in attempts}
+            for row in rows:
+                row["label"] = titles.get(row["group"]) or None
+
+        # Sort rows
+        if group in ("day", "week", "month"):
+            rows.sort(key=lambda r: r["group"])
+        else:
+            rows.sort(key=lambda r: (-r["would_have_cost_usd"] or 0, r["group"]))
+
+        # Build series (daily split by top 6 models, dollars per model per day)
+        series = []
+        if attempts:
+            # Get daily aggregates per model
+            daily_usd: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+
+            for attempt in attempts:
+                aid = str(attempt["id"])
+                cost = cost_by_attempt_id.get(aid)
+                if not cost:
+                    continue
+                started = attempt.get("started_at") or ""
+                try:
+                    dt = datetime.fromisoformat(started.replace("Z", "+00:00")).astimezone(svc_tz)
+                except Exception:
+                    continue
+                day_key = dt.date().isoformat()
+                model_name = cost.get("model") or attempt.get("native_id") or "unknown"
+                would = cost.get("would_have_cost_microusd")
+                if would is not None:
+                    daily_usd[day_key][model_name] += float(would) / 1_000_000
+
+            # Find top 6 models overall
+            model_totals: dict[str, float] = defaultdict(float)
+            for day_models in daily_usd.values():
+                for model_name, total in day_models.items():
+                    model_totals[model_name] += total
+            top_models = sorted(model_totals, key=model_totals.get, reverse=True)[:6]
+            top_set = set(top_models)
+
+            for day in sorted(daily_usd.keys()):
+                entry = {"date": day}
+                other = 0.0
+                for model_name, total in daily_usd[day].items():
+                    if model_name in top_set:
+                        entry[model_name] = round(total, 6)
+                    else:
+                        other += total
+                if other:
+                    entry["Other"] = round(other, 6)
+                series.append(entry)
+
+        # Coverage info
+        total_attempts = len(attempts)
+        attempts_with_tokens = sum(1 for a in attempts if any(
+            a.get(k) is not None for k in ("tokens_in", "tokens_out", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write")
+        ))
+        attempts_priced = sum(
+            1 for a in attempts if cost_by_attempt_id[str(a["id"])].get("would_have_cost_microusd") is not None
+        )
+
+        # Earliest date with tokens
+        first_token_date = None
+        for attempt in attempts:
+            if any(attempt.get(k) is not None for k in ("tokens_in", "tokens_out", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write")):
+                started = attempt.get("started_at") or ""
+                try:
+                    dt = datetime.fromisoformat(started.replace("Z", "+00:00")).astimezone(svc_tz)
+                    first_token_date = dt.date().isoformat()
+                    break
+                except Exception:
+                    pass
+
+        coverage = {
+            "recorded_since": first_token_date,
+            "attempts_without_tokens": total_attempts - attempts_with_tokens,
+            "attempts_without_price": total_attempts - attempts_priced,
+        }
+
+        # Overall totals
+        overall_paid = sum(a["paid_microusd"] for a in aggregates.values())
+        overall_would = sum(a["would_have_cost_microusd"] for a in aggregates.values())
+        overall_tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}
+        for a in aggregates.values():
+            for k in overall_tokens:
+                overall_tokens[k] += a["tokens"][k]
+        overall_jobs = set()
+        for a in aggregates.values():
+            overall_jobs.update(a["jobs"])
+
+        # Today and this week so far, each against the same span one day or one week
+        # earlier: a morning is compared with yesterday's morning, not all of yesterday.
+        now = datetime.now(svc_tz)
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        monday = midnight - timedelta(days=now.weekday())
+        spans = {
+            "today": (midnight, now),
+            "yesterday": (midnight - timedelta(days=1), now - timedelta(days=1)),
+            "week": (monday, now),
+            "last_week": (monday - timedelta(days=7), now - timedelta(days=7)),
+        }
+        paid_in: dict[str, int] = dict.fromkeys(spans, 0)
+        would_in: dict[str, int] = dict.fromkeys(spans, 0)
+        for attempt in any_date_attempts:
+            try:
+                dt = datetime.fromisoformat(str(attempt.get("started_at") or "").replace("Z", "+00:00")).astimezone(svc_tz)
+            except ValueError:
+                continue
+            for span, (start, end) in spans.items():
+                if start <= dt <= end:
+                    paid_in[span] += int(attempt.get("cost_microusd") or 0)
+                    would_in[span] += int(cost_by_attempt_id[str(attempt["id"])].get("would_have_cost_microusd") or 0)
+
+        def pct_change(current: int, previous: int) -> float | None:
+            # Return None (no percentage) when the earlier period has no recorded tokens
+            if previous == 0:
+                return None
+            return round(((current - previous) / previous) * 100, 1)
+
+        overall = {
+            "paid_usd": round(overall_paid / 1_000_000, 6),
+            "would_have_cost_usd": round(overall_would / 1_000_000, 6),
+            "saved_usd": round((overall_would - overall_paid) / 1_000_000, 6),
+            "tokens": overall_tokens,
+            "attempts": total_attempts,
+            "jobs": len(overall_jobs),
+            "week": {
+                "paid_usd": round(paid_in["week"] / 1_000_000, 6),
+                "would_have_cost_usd": round(would_in["week"] / 1_000_000, 6),
+                "paid_change_pct": pct_change(paid_in["week"], paid_in["last_week"]),
+                "would_change_pct": pct_change(would_in["week"], would_in["last_week"]),
+            },
+            "today": {
+                "paid_usd": round(paid_in["today"] / 1_000_000, 6),
+                "would_have_cost_usd": round(would_in["today"] / 1_000_000, 6),
+                "paid_change_pct": pct_change(paid_in["today"], paid_in["yesterday"]),
+                "would_change_pct": pct_change(would_in["today"], would_in["yesterday"]),
+            },
+        }
+
+        return {
+            "overall": overall,
+            "rows": rows,
+            "series": series,
+            "coverage": coverage,
+        }
+
+    def _empty_overall(self) -> dict[str, Any]:
+        return {
+            "paid_usd": 0.0,
+            "would_have_cost_usd": 0.0,
+            "saved_usd": 0.0,
+            "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0},
+            "attempts": 0,
+            "jobs": 0,
+        }
+
+    def _empty_coverage(self) -> dict[str, Any]:
+        return {
+            "recorded_since": None,
+            "attempts_without_tokens": 0,
+            "attempts_without_price": 0,
+        }
 
     def model_detail(self, model_query: str) -> dict[str, Any] | None:
         """Model card + live usage + comparison for one model/canonical key."""
@@ -3269,7 +3752,9 @@ class CuratorAPI:
         if harness is None:
             return
         try:
-            result = cleanup_sweep(harness, job_dirs=[job["worktree"]], now=self.clock())
+            result = cleanup_sweep(
+                harness, job_dirs=[job["worktree"]], now=self.clock(), keep=self.store.sessions_in_use()
+            )
             record_sweep(self.store, result, job_id=job_id)
         except Exception:
             # Housekeeping must never cost a job event.

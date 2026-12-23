@@ -11,7 +11,7 @@ or repository roots are never touched.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -195,8 +195,13 @@ def cleanup_sweep(
     keep_newest_min: int = KEEP_NEWEST_MIN,
     delete: Callable[[str], bool] | None = None,
     cwd: str | None = None,
+    keep: Collection[str] = (),
 ) -> SweepResult:
-    """The session cleanup sweep over job worktrees and probe directories."""
+    """The session cleanup sweep over job worktrees and probe directories.
+
+    Sessions in ``keep`` stay however long they were idle: a job that waits
+    for a free model goes on in its session hours later.
+    """
     moment = now if now is not None else time.time()
     ours = list(job_dirs) + list(probe_dirs)
     sessions = list_sessions(client, cwd=cwd or (ours[0] if ours else "."))
@@ -213,7 +218,7 @@ def cleanup_sweep(
             age = session.age_s(moment)
             idle_minutes = (age or 0.0) / 60.0
             limit = keep_newest_min if index == 0 else idle_delete_min
-            if idle_minutes > limit:
+            if session.id not in keep and idle_minutes > limit:
                 if dry_run:
                     message = f"would delete {session.id} idle {idle_minutes:.0f}m in {directory}"
                     result.deleted.append(session.id)

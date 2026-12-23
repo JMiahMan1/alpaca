@@ -1446,3 +1446,95 @@ recorded session ids. OpenCode session behavior is unchanged.
   and waiting jobs may use the account immediately. A provider's stated reset is respected; OpenRouter's
   `free-models-per-day` limit resets at UTC midnight. Probes run on their own thread and never block the API,
   take a job slot, or use the local GPU.
+
+## 21. Maintenance: stop cleanly, go on afterwards
+
+Use this before you turn the machine off or update Curator.
+
+- `POST /api/maintenance/drain` (or `python -m curator maintenance drain`) with
+  `minutes` (1 to 1440, default 10), `reason` and `after_restart`. From that
+  moment no new job, AI review or probe starts. New submissions are accepted and
+  wait. Running jobs may finish until the time is up; then each one is stopped,
+  its work is saved in a commit on its branch, and it goes back to the queue.
+- `GET /api/maintenance` (or `maintenance status`) says how far it is.
+- `POST /api/maintenance/cancel` (or `maintenance cancel`) ends it. Jobs it had
+  already stopped are queued again.
+- `after_restart: resume` clears maintenance at the next start. `stay` keeps it
+  on through restarts until somebody cancels it.
+
+A plain stop of the service does the same in short: every running job is stopped,
+its work is committed, and it goes on at the next start.
+`CURATOR_DRAIN_TIMEOUT_S` (default 30) limits how long that may take, and must stay
+below the container's `stop_grace_period`.
+
+At a start, jobs that maintenance stopped go first, in the order they were
+created, before every job that was still waiting. After a power cut or a kill,
+interrupted jobs are queued again too. A job that finished before it could be
+stopped stays finished, and one job that cannot be read is marked failed without
+keeping the service from starting.
+
+## 22. One session per job, whatever model works in it
+
+A job keeps its session for its whole life. When a model runs out of free quota,
+turns paid, stops answering, fails its checks or loses its connection, the next
+model goes on in the same session, on OpenCode and on PI. The same holds after a
+stall, after waiting in the queue, after a restart, and for a sent-back or
+follow-up job in the same worktree. The AI reviewer keeps its own session.
+
+**The session has no size limit.** Models that hold the whole session are tried
+first. When only a smaller model is free, it works in a compacted copy, made by a
+model that can read all of it. The full session is never shortened, and the small
+model can read it as a file.
+
+**A new session** is started only when the old one no longer exists, two providers
+refused its content, three different models in a row could not work in it, or no
+model could make a copy small enough. A worker that has earlier sessions behind it
+finds them as text files in `.curator-reports/sessions/` (never committed, secrets
+removed), with an `INDEX.md`, and every prompt it gets reminds it to look there.
+
+Sessions of open jobs, and the newest one of each worktree, are kept by the
+cleanup sweep however long they are idle. The events `SESSION_CARRIED`,
+`SESSION_COMPACTED` and `SESSION_NEW` (with the reason) show what happened, and
+`GET /api/jobs/{id}` has `sessions_used`.
+
+## 23. Cost tracking
+
+The curator records token usage and commercial-equivalent costs for every attempt. Because a single session can span multiple attempts with cumulative token counts, the true per-attempt cost is computed by taking the incremental tokens for each attempt (current cumulative minus highest previous cumulative, floored at zero; if tokens drop the session was reset and the full value is counted). Each incremental token chunk is priced at the model that ran that attempt.
+
+### 23.1 API
+
+- `GET /api/costs` - Aggregate cost data with query parameters:
+  - `group`: `day`, `week`, `month`, `model`, `provider`, `project`, `job`, `kind`, or none (overall only)
+  - `from`: start date (YYYY-MM-DD, inclusive)
+  - `to`: end date (YYYY-MM-DD, inclusive)
+  - `model`: filter by model native_id
+  - `provider`: filter by provider_id
+  - `project`: filter by worktree repository name (basename)
+  - Returns `overall` (paid, would_have_cost, saved, tokens by type, attempts, jobs), `rows` (per group), `series` (daily tokens split by top 6 models + Other), and `coverage` (recorded_since, attempts_without_tokens, attempts_without_price).
+
+- `GET /api/costs.csv` - Same data as CSV for spreadsheet import. Cells starting with `=`, `+`, `-`, `@` are escaped with a leading apostrophe to prevent formula injection.
+
+Both endpoints require the normal token check when `CURATOR_TOKEN` is set. Weeks start on Monday; days and weeks follow the service's configured time zone (not UTC).
+
+### 23.2 Dashboard
+
+The Curator tab includes a "Costs" subtab showing:
+
+- **Overall KPIs**: Paid (real spend), Would Have Cost (commercial equivalent), Saved (difference), Tokens, Attempts, Jobs.
+- **Period selector**: Today, 7 days, 30 days, All time, Custom dates (kept in URL for deep linking).
+- **Breakdown selector**: Day, Week, Month, Model, Provider, Project, Job, Kind (sorted by date for time groupings, by cost for others).
+- **Stacked bar chart**: Daily/weekly tokens split by model (top 6 models with fixed colours, rest as "Other"), with legend, hover values, and keyboard-focusable tooltips.
+- **Table**: Per-group rows with name, would-have cost, paid, tokens, jobs, and share bar. Clickable rows drill down (e.g., a model shows its days and jobs).
+- **Filter chip**: Visible when drilled, click to clear.
+- **Coverage notice**: Plain statement of missing data (e.g., "Recorded since 21 Dec. 41 attempts have no price.").
+- **CSV export**: One-click download.
+- **Responsive**: Mobile (390px) uses 2-column KPI grid, card-style tables, no horizontal scroll. Tablet (820px) and desktop (1440px) use full width.
+- **Accessibility**: Screen-reader table with same data, 44px touch targets, tabular figures for numbers.
+
+### 23.3 Data integrity
+
+- Token totals use integer micro-USD; rounding only for display.
+- Sum over every breakdown equals the overall total exactly.
+- `cost_microusd` is 0 for free routes (actual spend); `would_have_cost_microusd` is the commercial equivalent.
+- For paid routes, `cost_microusd` records actual spend from provider billing; the schema supports this but current routes are all free.
+- Coverage fields (`recorded_since`, `attempts_without_tokens`, `attempts_without_price`) never show missing data as $0.
