@@ -18,6 +18,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .own_changes import comparison_point, own_commits
 from .policy import Constraints, bootstrap_scores, select
 from .probes import RouteProbeState
 from .scoring import STRENGTH_ORDER, family_of_route
@@ -336,8 +337,18 @@ def collect_review_context(
     log = ""
 
     if base_sha and base_sha != target and git_dir is not None:
-        diff = _run_git(git_dir, "diff", base_sha, target)
-        log = _run_git(git_dir, "log", "--oneline", f"{base_sha}..{target}")
+        folder = git_dir
+
+        def git(*args: str) -> str | None:
+            try:
+                result = subprocess.run(["git", *args], cwd=folder, capture_output=True, text=True, timeout=60.0)
+            except (OSError, subprocess.SubprocessError):
+                return None
+            return result.stdout if result.returncode == 0 else None
+
+        diff = _run_git(git_dir, "diff", comparison_point(git, base_sha, target), target)
+        own = own_commits(git, base_sha, target)
+        log = _run_git(git_dir, "log", "--oneline", "--no-walk", *own) if own else ""
 
     # Never send an empty diff with '..HEAD' to the LLM: fall back to the
     # committed patch when base_sha is empty or the diff came back empty.

@@ -1056,3 +1056,11 @@ def test_the_command_finds_an_image_by_its_name_in_the_job_folder(tmp_path):
     assert "not found" not in found.stderr.lower()
     outside = run("/etc/hostname", "what is this?")
     assert outside.returncode == 2 and "inside the job's worktree" in outside.stderr
+
+
+def test_ui_jobs_get_the_design_bar_and_others_do_not() -> None:
+    from curator.look import DESIGN_BAR, add_ui_job_instructions
+
+    assert DESIGN_BAR in (add_ui_job_instructions("frontend_ui", "Any brief") or "")
+    assert DESIGN_BAR in (add_ui_job_instructions("backend_agentic", "Change src/pages/Home.tsx") or "")
+    assert add_ui_job_instructions("backend_agentic", "Fix the scheduler") is None
