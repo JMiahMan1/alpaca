@@ -206,6 +206,7 @@
         const path = parts.slice(0, -2).join(':');
         const side = parts[parts.length - 2];
         const line = parseInt(parts[parts.length - 1], 10) || 0;
+        const label = createElement('label', null, '');
         label.setAttribute('for', `comment-${CSS.escape(lineKey)}`);
         const ta = createElement('textarea', 'curator-comment-input', '', {
             attributes: { id: `comment-${CSS.escape(lineKey)}`, placeholder: 'What should change here?', maxlength: '2000', rows: '3', 'aria-label': `Comment on ${path} line ${line}` },
@@ -408,6 +409,11 @@
             hunksBox.parentNode.insertBefore(collapseBtn, hunksBox);
         }
 
+        // Store context for lazy hunk loading.
+        wrapper.dataset.commentsByLocation = JSON.stringify(commentsByLocation);
+        wrapper.dataset.state = JSON.stringify(state);
+        wrapper.dataset.handlers = JSON.stringify(handlers);
+
         // Initialize the IntersectionObserver once (it's cheap) and register this file.
         initDiffObserver();
         diffObserver.observe(wrapper);
@@ -439,35 +445,19 @@
     }
 
     function loadFileHunks(fileEl) {
-        const file = diffFilesByPath.get(fileEl.dataset.file);
+        const file = diffFilesByPath[fileEl.dataset.file];
         if (!file) return;
         // Build and append the hunks; the file already has its data from the diff API.
         const hunksBox = fileEl.querySelector('.curator-diff-hunks');
         if (!hunksBox) return;
-        // If the file has too many changed lines, add a 'Show N lines' collapse.
-        const totalChanges = (file.additions || 0) + (file.deletions || 0);
-        if (totalChanges > 400) {
-            const collapseBtn = createElement('button', 'curator-diff-collapse btn btn-sm', null, {
-                attributes: { type: 'button', 'aria-label': `Show ${totalChanges - 20} fewer lines` },
-            });
-            collapseBtn.onclick = () => {
-                const visible = fileEl.classList.toggle('curator-diff-collapsed');
-                collapseBtn.textContent = visible
-                    ? `Show ${totalChanges} lines`
-                    : `Show 20 fewer lines`;
-                // Toggle visibility of hunks beyond the first 20 lines.
-                const hunks = fileEl.querySelectorAll('.curator-diff-hunk');
-                hunks.forEach((h, i) => {
-                    h.classList.toggle('d-none', i >= 20 && visible);
-                });
-            };
-            hunksBox.parentNode.insertBefore(collapseBtn, hunksBox);
-        }
         // Render all hunks (the API data is already parsed by loadReview).
-        renderHunks(file, hunksBox);
+        const commentsByLocation = JSON.parse(fileEl.dataset.commentsByLocation || '{}');
+        const state = JSON.parse(fileEl.dataset.state || '{}');
+        const handlers = JSON.parse(fileEl.dataset.handlers || '{}');
+        renderHunks(file, hunksBox, commentsByLocation, state, handlers);
     }
 
-    function renderHunks(file, container) {
+    function renderHunks(file, container, commentsByLocation, state, handlers) {
         const hunksBox = container;
         (file.hunks || []).forEach(hunk => {
             const hunkEl = createElement('div', 'curator-diff-hunk');
