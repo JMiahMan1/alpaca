@@ -189,3 +189,31 @@ def test_active_in_worktree_uses_the_window():
 def test_sweep_result_summary_matches_the_reference_script():
     result = SweepResult(deleted=["a"], kept=["b", "c"], skipped_user=5)
     assert result.summary() == "deleted 1, kept 2 (active or newest), left 5 user sessions untouched"
+
+
+def _client_answering(monkeypatch, answers):
+    from curator import harness
+
+    monkeypatch.setattr(harness, "SESSION_LIST_WAIT_S", 0.0)
+    client = harness.OpenCodeClient()
+    left = list(answers)
+    monkeypatch.setattr(client, "api_get", lambda _path, *, cwd: left.pop(0))
+    return client
+
+
+def test_an_empty_answer_is_asked_again(monkeypatch):
+    client = _client_answering(monkeypatch, [None, {"data": None}, {"data": [{"id": "ses_1"}]}])
+    assert client.list_sessions(cwd="/tmp") == [{"id": "ses_1"}]
+
+
+def test_no_list_at_all_is_an_error_and_never_no_writer(monkeypatch):
+    from curator.sessions import verify_no_writer
+
+    client = _client_answering(monkeypatch, [None, None, None])
+    with pytest.raises(RuntimeError, match="no session list"):
+        verify_no_writer(client, "/tmp/wt")
+
+
+def test_an_empty_list_is_a_real_answer(monkeypatch):
+    client = _client_answering(monkeypatch, [{"data": []}])
+    assert client.list_sessions(cwd="/tmp") == []

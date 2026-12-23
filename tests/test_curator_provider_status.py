@@ -139,9 +139,9 @@ def test_providers_without_a_quota_api_report_probe_only(tmp_path):
 
 
 def test_a_cloudflare_1010_is_a_user_agent_block_not_an_auth_failure():
-    state, code = classify_http_status(403, '{"errors": [{"code": 1010}]}', {})
+    state, code, _extra = classify_http_status(403, '{"errors": [{"code": 1010}]}', {})
     assert (state, code) == ("unavailable", "user_agent_blocked")
-    state, code = classify_http_status(401, '{"error": "api_key_expired"}', {})
+    state, code, _extra = classify_http_status(401, '{"error": "api_key_expired"}', {})
     assert (state, code) == ("unavailable", "auth_failed")
 
 
@@ -188,11 +188,11 @@ def test_a_graphics_caveat_is_recorded_once_per_provider_not_per_model():
 def test_a_429_that_names_its_rate_limit_is_rate_limited_not_spent_quota():
     # "rate limit" contains "limit": checked before the quota branch, or every
     # 429 that names its own limit reads as spent quota.
-    state, _code = classify_http_status(429, '{"error": "Rate limit reached for model X"}', {})
+    state, _code, _extra = classify_http_status(429, '{"error": "Rate limit reached for model X"}', {})
     assert state == "rate_limited"
-    state, _code = classify_http_status(429, "too many requests", {})
+    state, _code, _extra = classify_http_status(429, "too many requests", {})
     assert state == "rate_limited"
-    state, _code = classify_http_status(429, "quota exceeded for the day", {})
+    state, _code, _extra = classify_http_status(429, "quota exceeded for the day", {})
     assert state == "quota_exhausted"
 
 
