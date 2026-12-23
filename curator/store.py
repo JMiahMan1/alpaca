@@ -680,6 +680,55 @@ def _migration_019(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_020(conn: sqlite3.Connection) -> None:
+    # Lessons from reviews (curator/lessons.py). The first five were learned by hand; as part of
+    # the migration they are added once, and one that a person retires stays retired.
+    conn.executescript(
+        """
+        CREATE TABLE lessons (
+            id TEXT PRIMARY KEY,
+            problem TEXT NOT NULL,
+            advice TEXT NOT NULL,
+            project TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'proposed',
+            source TEXT NOT NULL,
+            times_seen INTEGER NOT NULL DEFAULT 1,
+            jobs_json TEXT NOT NULL DEFAULT '[]',
+            rewritten_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE lesson_shows (
+            lesson_id TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+            job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            shown_at TEXT NOT NULL,
+            came_back INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (lesson_id, job_id)
+        );
+        CREATE INDEX lesson_shows_job ON lesson_shows(job_id);
+        CREATE TABLE lesson_notes (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        """
+    )
+    now = utc_now_iso()
+    first = (
+        ("", "New code passed its tests, but nothing in the running program called it.",
+         "Add one test that starts the real program and reaches the new code the way a user does."),
+        ("", "A migration that is already on main was changed or renumbered, which breaks the live database.",
+         "Add a new migration at the end; never touch one that is on main."),
+        ("", "A button looked fine in the test but an invisible layer covered it.",
+         "In a browser test click the button itself, or check document.elementFromPoint at its centre."),
+        ("", "In Playwright a later page.route rule wins, so a broad pattern swallowed a specific address.",
+         "Register broad rules first and end address patterns with (\\?|$)."),
+        ("sharedllm", "New Tailwind colour classes showed the wrong colour, because the theme file remaps named colours.",
+         "After adding colour classes run scripts/gen-theme-css.mjs in services/ui and commit theme-remap.css."),
+    )
+    conn.executemany(
+        "INSERT INTO lessons (id, project, problem, advice, state, source, created_at, updated_at)"
+        " VALUES (?,?,?,?,'active','person',?,?)",
+        [(f"les_first{number}", *item, now, now) for number, item in enumerate(first, start=1)],
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -700,6 +749,7 @@ _MIGRATIONS: Sequence = (
     _migration_017,
     _migration_018,
     _migration_019,
+    _migration_020,
 )
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API
