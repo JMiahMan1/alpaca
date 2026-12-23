@@ -12345,10 +12345,6 @@ document.addEventListener('DOMContentLoaded', () => {
     const btnTestClineHarness = document.getElementById('btn-test-cline-harness');
     const testResultClineHarness = document.getElementById('test-result-cline-harness');
     const badgeStatusClineHarness = document.getElementById('badge-status-cline-harness');
-    const badgeStatusClaudeHarness = document.getElementById('badge-status-claude');
-    const badgeStatusCodexHarness = document.getElementById('badge-status-codex');
-    const badgeStatusDeepseekHarness = document.getElementById('badge-status-deepseek');
-    const badgeStatusPiHarness = document.getElementById('badge-status-pi');
 
     // Agent harness badges: fetch from API and render
     const harnessBadgesContainer = document.getElementById('harness-badges');
@@ -12376,12 +12372,11 @@ document.addEventListener('DOMContentLoaded', () => {
             for (const [name, info] of harnesses) {
                 const harness = harnessMap[name];
                 if (!harness) continue;
-                const details = info as any;
 
-                const installed = details.installed !== false;
-                const signedIn = details.signed_in;
-                const version = details.version || 'unknown';
-                const pricing = details.pricing || 'free';
+                const installed = info.installed !== false;
+                const signedIn = info.signed_in;
+                const version = info.version || 'unknown';
+                const pricing = info.pricing || 'free';
 
                 const badgeClass = installed ? 'badge badge-success' : 'badge badge-secondary';
                 const badgeText = installed
