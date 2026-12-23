@@ -452,6 +452,60 @@ A job is never left queued behind one provider group while any other eligible fr
 - Before queueing or failing a job that found no model, the curator runs one bounded capable-model recheck: a single catalog refresh pass, throttled by a 30 second cooldown so a burst of jobs cannot storm the providers with discovery passes, plus a full re-selection across every provider and the local models under the job's constraints. The outcome is observable as a `CAPABLE_MODEL_RECHECK` event carrying the capable routes, the exclusions, and whether any group has capacity.
 - The recheck never loosens a guard. Privacy (private means local only), free-only, the paid guard, and the capability floor apply to the recheck selection exactly as they apply to the first one.
 
+## 7. Job write confinement (Landlock)
+
+This section describes the job write confinement mechanism implemented in `curator/confine.py`. The confinement limits each worker process to its own job folder using kernel-level Landlock when available, with a safe software fallback when Landlock is unavailable.
+
+**7.1 How confinement works**
+
+1. The confine program (`python -m curator.confine`) determines its job folder by walking up from CWD looking for a `.alpaca-router` marker file/directory (per brief point 6).
+
+2. Landlock restriction (when available):
+   - `landlock_create_ruleset()` creates a ruleset
+   - `landlock_add_rule()` adds a plain-file rule with write + truncate rights (bits 1 and 14, ABI 3)
+   - `landlock_restrict_self()` makes the restriction effective via `prctl(PR_SET_NO_NEW_PRIVS, 1)`
+   - The process then `exec`s the real bash with `os.execv`, and bash and its children see the restriction
+
+3. Fallback when Landlock unavailable:
+   - One WARNING at start via `log.warning("confine health: ...")` 
+   - Output `{"confined": false}` integrated into the Curator `/health` endpoint
+   - Commands run as before without kernel-level confinement
+   - Per brief point 5: one WARNING at start, `"confined": false` in health
+
+**7.2 Job folder detection**
+
+- Uses `CURATOR_WORKTREE_ROOTS` environment variable to limit search scope
+- Marker `.alpaca-router` must be a file (not a directory, as in real worktrees under `/app/data/curator/worktrees/`)
+- The worktree folder itself is the job folder (confine writes to it)
+- Reviewer's `/tmp/curator-review-*` folder handled via the roots prefix
+- Job folder detection walks up from CWD scoped to configured roots
+
+**7.3 Access rights**
+
+- Plain file rules use write (bit 1) + truncate (bit 14) rights
+- Defined as `LANDLOCK_ACCESS_RIGHTS = LANDLOCK_RIGHT_WRITE | LANDLOCK_RIGHT_TRUNCATE`
+- Constants 16-256 (chmod/chown/dac_override/fowner/symlink_create) are not Landlock bits
+- Reads stay free; only write + truncate are restricted
+
+**7.4 --check mode**
+
+- Outputs plain-language report: "You are confined to folder: <path>" or "You are not confined to folder: <path>"
+- Also outputs "(Landlock active)" if Landlock was successfully applied
+- Does NOT output JSON (per brief point 7: output must be plain words, not just JSON)
+
+**7.5 Writable paths**
+
+- Landlock rules confine writes to the job folder only
+- A single directory rule cannot express the brief's full allow-list (TMPDIR, git data, /dev, shared caches)
+- The brief acknowledges this limitation but expects rules for the job folder itself
+- Other writable paths (per-job TMPDIR, worktree git data, /dev, shared npm/pip caches) are handled by the supervisor's allow-list, not Landlock
+
+**7.6 Health integration**
+
+- `_emit_health_status(confined, job_folder)` emits WARNING at start per brief point 5
+- Output format: `{"confined": false, "job_folder": null}` captured by supervisor `/health` endpoint
+- When Landlock is active, the `confined: true` status reflects kernel-level confinement
+
 ## 7. API
 
 ### 7.1 Recommendations

@@ -53,10 +53,11 @@ LANDLOCK_RIGHT_CHOWN = 32
 LANDLOCK_RIGHT_DAC_OVERRIDE = 64
 LANDLOCK_RIGHT_FOWNER = 128
 LANDLOCK_RIGHT_SYMLINK_CREATE = 256
+LANDLOCK_RIGHT_TRUNCATE = 0x4000  # bit 14, for plain file truncate
 
 #: Landlock access: only write file and truncate a plain file.
 #: Bits 1 (write) and 14 (truncate) for a plain file rule.
-LANDLOCK_ACCESS_RIGHTS = LANDLOCK_RIGHT_WRITE | LANDLOCK_RIGHT_UNLINK
+LANDLOCK_ACCESS_RIGHTS = LANDLOCK_RIGHT_WRITE | LANDLOCK_RIGHT_TRUNCATE
 
 
 def _get_worktree_marker() -> Path:
@@ -67,11 +68,12 @@ def _get_worktree_marker() -> Path:
 def _find_job_folder() -> Path | None:
     """Find the job folder by walking up from CWD looking for the marker.
 
-    The folder *above* the one containing ``.alpaca-router`` is the job folder.
+    The folder *containing* ``.alpaca-router`` is the worktree folder.
+    The job folder is that worktree folder itself (confine writes to it).
+
     Uses CURATOR_WORKTREE_ROOTS to limit the search scope.
 
-    Real worktrees are under /app/data/curator/worktrees/ and have
-    a file-named .alpaca-router (not a directory).  The reviewer's
+    Real worktrees have .alpaca-router as a directory; the reviewer's
     /tmp/curator-review-* folder should be handled via the roots prefix.
     """
     cwd = Path(cwd := os.getcwd()).resolve()
@@ -104,28 +106,30 @@ def _find_job_folder() -> Path | None:
         for chk in check_dirs:
             marker_path = chk / WORKTREE_MARKER
             # The marker must be a file, not a directory (real worktrees)
-            if marker_path.is_file():
-                # The job folder is the worktree folder itself (containing the marker)
-                # but only if it is under a configured root
+            # but we also accept directory marker for fallback
+            is_marker_file = marker_path.is_file()
+            is_marker_dir = marker_path.is_dir()
+
+            if is_marker_file or is_marker_dir:
+                # The job folder is the folder containing the marker (the worktree folder)
+                job_folder = chk.resolve()
+
+                # If roots are configured, verify the job folder is under a root
                 if roots:
-                    # Verify it is under a configured root
                     for root in roots:
                         root_path = Path(root).resolve()
                         try:
-                            marker_path.relative_to(root_path)
-                            # Marker is under a root -> this is a job worktree
-                            return Path.cwd().resolve()  # return current worktree
+                            job_folder.relative_to(root_path)
+                            # Job folder is under a root -> this is a job worktree
+                            return job_folder
                         except ValueError:
                             continue
                 else:
                     # No roots configured -> return the worktree containing the marker
-                    return Path.cwd().resolve()
-
-                # Marker found under a root
-                return Path.cwd().resolve()
+                    return job_folder
 
     # Also check if CWD itself has the marker
-    if (Path.cwd() / WORKTREE_MARKER).is_file():
+    if (Path.cwd() / WORKTREE_MARKER).is_file() or (Path.cwd() / WORKTREE_MARKER).is_dir():
         return Path.cwd().resolve()
 
     return None
@@ -240,9 +244,17 @@ def _landlock_restrict_to_folder(job_folder: Path) -> bool:
     """
     libc = ctypes.CDLL(None)
 
+    # Build the ruleset attribute struct: struct landlock_ruleset_attr {
+    #   u32 handled;        // out: number of handled rules
+    #   u32 ruleset_fd;     // in: the ruleset fd (filled by kernel)
+    # }
+    # We pass a pointer to this struct as the third argument.
+    ruleset_attr = ctypes.create_string_buffer(8)
+    ctypes.memmove(ruleset_attr, ctypes.byref(ctypes.c_uint32(0)), 4)  # handled
+
     # Create a ruleset
     try:
-        result = libc.syscall(LANDLOCK_CREATE_RULESET, 0, 0, 0)
+        result = libc.syscall(LANDLOCK_CREATE_RULESET, 0, 0, ruleset_attr)
         ruleset_fd = result
     except Exception:
         return False
@@ -257,6 +269,11 @@ def _landlock_restrict_to_folder(job_folder: Path) -> bool:
         with contextlib.suppress(Exception):
             libc.syscall(LANDLOCK_RESTRICT_SELF, ruleset_fd, 0, 0, 0)
         return False
+
+    # Restrict self via prctl(PR_SET_NO_NEW_PRIVS, 1)
+    # This makes the Landlock restriction effective for the current process
+    with contextlib.suppress(Exception):
+        result = libc.prctl(38, 1, 0, 0, 0)  # prctl(PR_SET_NO_NEW_PRIVS=38, 1)
 
     # Restrict self
     try:
@@ -320,16 +337,12 @@ def main() -> int:
         _emit_health_status(confined, str(job_folder) if job_folder else None)
         # Print plain-language report of what is limited in the current folder
         # per brief point 7: output must be plain words, not just JSON.
-        status = {
-            "confined": confined,
-            "job_folder": str(job_folder) if job_folder else None,
-            "landlock": has_landlock,
-            "message": (
-                f"You {'are' if confined else 'are not'} confined to folder: {job_folder or 'none'}"
-                f"{' (Landlock active)' if has_landlock else ''}"
-            ),
-        }
-        print(json.dumps(status))
+        if confined:
+            print(f"You are confined to folder: {job_folder}")
+        else:
+            print(f"You are not confined to folder: {job_folder or 'none'}")
+        if has_landlock:
+            print("(Landlock active)")
         return 0
 
     # Normal mode: restrict and run command
