@@ -415,37 +415,6 @@ class ModelRoster:
             with contextlib.suppress(json.JSONDecodeError):
                 card_data = json.loads(card_json)
 
-        # Detect stealth model: free route whose description says stealth/cloaked/code name,
-        # or whose name matches no known model family. Evidence text stored for API correction.
-        route_native_id = str(route.get("native_id") or "")
-        route_description = str(route.get("description") or "").lower()
-        is_stealth = False
-        stealth_evidence = ""
-        stealth_keywords = ["stealth", "cloaked", "code name", "pre-release", "anonymous", "not_a_chat_model"]
-        for kw in stealth_keywords:
-            if kw in route_description:
-                is_stealth = True
-                stealth_evidence = f"description contains '{kw}'"
-                break
-        # Also check if free model name matches no known family
-        if not is_stealth and route.get("free"):
-            # If native_id has a known provider prefix but no family, could be stealth
-            known_prefixes = ["opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/", "cohere/", "cline-pass/", "cloudflare-workers-ai/"]
-            has_known_prefix = any(route_native_id.startswith(p) for p in known_prefixes)
-            if has_known_prefix:
-                # Check if family was successfully extracted
-                family = str(route.get("family") or "")
-                if not family or family == native_id:
-                    is_stealth = True
-                    stealth_evidence = "free model with no family extraction; possible code name"
-        # Also check catalog-provided stealth flag
-        if str(route.get("stealth") or "").lower() == "true":
-            is_stealth = True
-            stealth_evidence = route.get("stealth_evidence", "catalog marked stealth") or "catalog marked stealth"
-
-        card.stealth = is_stealth
-        card.stealth_evidence = stealth_evidence
-
         # Use pre-fetched probe state (batched query)
         probe_state = None
         if probe_state_data:
@@ -473,6 +442,32 @@ class ModelRoster:
             except Exception:
                 pass
 
+        # Detect stealth model: free route whose description says stealth/cloaked/code name,
+        # or whose name matches no known model family. Evidence text stored for API correction.
+        route_native_id = str(route.get("native_id") or "")
+        route_description = str(route.get("description") or "").lower()
+        is_stealth = False
+        stealth_evidence = ""
+        stealth_keywords = ["stealth", "cloaked", "code name", "pre-release", "anonymous"]
+        for kw in stealth_keywords:
+            if kw in route_description:
+                is_stealth = True
+                stealth_evidence = f"description contains '{kw}'"
+                break
+        # Also check if free model name matches no known family
+        if not is_stealth and route.get("free"):
+            known_prefixes = ["opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/", "cohere/", "cline-pass/", "cloudflare-workers-ai/"]
+            has_known_prefix = any(route_native_id.startswith(p) for p in known_prefixes)
+            if has_known_prefix:
+                family = str(route.get("family") or "")
+                if not family or family == route_native_id:
+                    is_stealth = True
+                    stealth_evidence = "free model with no family extraction; possible code name"
+        # Also check catalog-provided stealth flag
+        if str(route.get("stealth") or "").lower() == "true":
+            is_stealth = True
+            stealth_evidence = route.get("stealth_evidence", "catalog marked stealth") or "catalog marked stealth"
+
         return ModelCard(
             model_id=model_id,
             route_id=str(route["id"]),
@@ -485,6 +480,8 @@ class ModelRoster:
             tool_support=bool(route.get("tool_support")),
             vision=bool(route.get("vision")),
             free=bool(route.get("free")),
+            stealth=is_stealth,
+            stealth_evidence=stealth_evidence,
             price_in_microusd=route.get("price_in_microusd"),
             price_out_microusd=route.get("price_out_microusd"),
             price_observed_at=route.get("price_observed_at"),
