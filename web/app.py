@@ -4097,28 +4097,35 @@ def curator_proxy_api(sub: str):
                             if val in ("old", "new"):
                                 params[key] = val
                         elif key == "path":
-                            # Path must be safe: no traversal, no absolute, no ..
-                            if val and not val.startswith("/") and ".." not in val and "//" not in val:
-                                params[key] = val
+                            # Path must be safe: no traversal, no absolute, no '..' as path part
+                            if val and not val.startswith("/") and "//" not in val:
+                                # Split on '/' and check no part is exactly '..'
+                                parts = val.split("/")
+                                if ".." not in parts:
+                                    params[key] = val
                         elif key in ("base", "head", "ref") and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", val):
                             # SHA or ref name: alphanumeric and dash/underscore only
                             params[key] = val
             resp = httpx.get(target, headers=headers, params=params or None, timeout=timeout)
         elif request.method == "POST":
-            body = request.get_json(silent=True) or {}
+            # Validate JSON body is an object (not array, string, number, null)
+            raw_body = request.get_json(silent=True)
+            if raw_body is not None and not isinstance(raw_body, dict):
+                return jsonify({"error": "Request body must be a JSON object"}), 400
+            body = raw_body or {}
             # Inject author from session (signed-in name) for comments and verdict.
             # The server decides the author, not the browser. Drop any author the browser sent.
             if sub.endswith("/comments") or sub.endswith("/verdict") or sub.endswith("/edits"):
                 # Use session username if available, else literal "dashboard"
                 author = session.get("username") or "dashboard"
                 body["author"] = author
-            # Ensure no browser-sent author leaks through
-            req_body = request.get_json(silent=True)
-            if isinstance(req_body, dict) and "author" in req_body:
-                pass  # already overwritten above for relevant endpoints
             resp = httpx.post(target, headers=headers, json=body, timeout=timeout)
         elif request.method == "PATCH":
-            body = request.get_json(silent=True) or {}
+            # Validate JSON body is an object
+            raw_body = request.get_json(silent=True)
+            if raw_body is not None and not isinstance(raw_body, dict):
+                return jsonify({"error": "Request body must be a JSON object"}), 400
+            body = raw_body or {}
             if sub.startswith("comments/"):
                 author = session.get("username") or "dashboard"
                 body["author"] = author

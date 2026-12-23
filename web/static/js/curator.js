@@ -1515,23 +1515,87 @@ if (typeof document !== 'undefined') {
         }
 
         // Render the "Needs your review" queue at the top of the Curator tab
-        function renderReviewQueue(jobs, health) {
-            const awaiting = (jobs || []).filter((job) => job.state === 'awaiting_review');
-            if (!awaiting.length) return '';
-            const items = awaiting.map((job) => {
-                const id = escapeHtml(job.id);
-                const title = escapeHtml((job.title || '').trim() || job.id);
-                const model = escapeHtml(job.model || '');
-                const age = job.updated_at ? relTime(job.updated_at) : '';
-                return `<button type="button" class="curator-review-queue-item" data-review-job="${id}" title="${model}">
-                    <span class="curator-review-queue-title">${title}</span>
-                    <span class="curator-review-queue-meta">${age}</span>
-                </button>`;
-            }).join('');
-            return `<div class="curator-review-queue" id="curator-review-queue">
-                <div class="curator-review-queue-header">Needs your review (${awaiting.length})</div>
-                <div class="curator-review-queue-list">${items}</div>
-            </div>`;
+        // Fetches from /api/curator/reviews?state=waiting, falls back to job list filter on 404
+        function createReviewQueueItemElement(review) {
+            const id = escapeHtml(review.job_id);
+            const title = escapeHtml((review.title || '').trim() || review.job_id);
+            const why = escapeHtml(review.why || '');
+            const question = escapeHtml(review.question || '');
+            const size = `+${review.additions || 0} -${review.deletions || 0}`;
+            const age = review.updated_at ? relTime(review.updated_at) : '';
+            
+            const btn = createElement('button', 'curator-review-queue-item', null, {
+                dataset: { reviewJob: id },
+                attributes: { type: 'button', title: why }
+            });
+            
+            const titleDiv = createElement('div', 'curator-review-queue-title', title);
+            const whyDiv = createElement('div', 'curator-review-queue-why', why);
+            const questionDiv = createElement('div', 'curator-review-queue-question', question);
+            const metaDiv = createElement('div', 'curator-review-queue-meta', `${size} • ${age}`);
+            
+            btn.append(titleDiv, whyDiv, questionDiv, metaDiv);
+            return btn;
+        }
+        
+        async function loadAndRenderReviewQueue() {
+            const container = document.getElementById('curator-review-queue');
+            if (!container) return;
+            
+            let reviews = [];
+            try {
+                const data = await getJson('reviews?state=waiting');
+                reviews = data.reviews || [];
+            } catch (err) {
+                // Fallback: filter jobs list for awaiting_review and needs_human
+                if (err.message && err.message.includes('404')) {
+                    const jobs = (lastPayload && lastPayload.jobs && lastPayload.jobs.jobs) || [];
+                    reviews = jobs
+                        .filter(job => job.state === 'awaiting_review' || job.state === 'needs_human')
+                        .map(job => ({
+                            job_id: job.id,
+                            title: job.title || job.id,
+                            why: '',
+                            question: '',
+                            additions: 0,
+                            deletions: 0,
+                            updated_at: job.updated_at,
+                            state: job.state,
+                        }));
+                } else {
+                    // Other error - leave container empty
+                    container.replaceChildren();
+                    container.classList.add('d-none');
+                    return;
+                }
+            }
+            
+            if (!reviews.length) {
+                container.replaceChildren();
+                container.classList.add('d-none');
+                return;
+            }
+            
+            container.classList.remove('d-none');
+            container.replaceChildren();
+            
+            const header = createElement('div', 'curator-review-queue-header', `Needs your review (${reviews.length})`);
+            const list = createElement('div', 'curator-review-queue-list');
+            reviews.forEach(review => {
+                list.appendChild(createReviewQueueItemElement(review));
+            });
+            
+            container.append(header, list);
+            
+            // Attach click handlers
+            container.querySelectorAll('[data-review-job]').forEach(btn => {
+                btn.onclick = () => {
+                    const jobId = btn.dataset.reviewJob;
+                    if (window.curatorReview && window.curatorReview.showReviewPage) {
+                        window.curatorReview.showReviewPage(jobId);
+                    }
+                };
+            });
         }
 
         function renderAll(payload) {
@@ -1544,8 +1608,9 @@ if (typeof document !== 'undefined') {
             const health = payload.health || {};
             const providerStatus = payload.providerStatus || {};
             const trackRecord = payload.trackRecord || {};
+            // Queue is rendered async via loadAndRenderReviewQueue; include a placeholder container
             return renderBanner()
-                + renderReviewQueue(jobs, health)
+                + `<div id="curator-review-queue" class="d-none"></div>`
                 + renderKpiBar(jobs, health, costSummary, providerStatus)
                 + renderSubtabs(parts, providerStatus, trackRecord)
                 + renderModelInspector()
@@ -2094,6 +2159,8 @@ if (typeof document !== 'undefined') {
                 updateReviewBadge(health);
                 setStatus(`Updated ${new Date().toLocaleTimeString()}`);
                 ensureTick();
+                // Load review queue asynchronously
+                loadAndRenderReviewQueue();
             } catch (err) {
                 // Never wipe an open panel on a transient error: keep the last
                 // rendered view and show a non-destructive banner instead.

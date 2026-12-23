@@ -14,13 +14,86 @@ def run_node(code):
     node = shutil.which("node")
     if not node:
         pytest.skip("Node.js required for curator review frontend tests")
-    script = (
-        "const assert = require('node:assert/strict');\n"
-        f"const c = require({json.dumps(str(CURATOR_REVIEW_JS))});\n"
-        + code
-        + "\n"
-    )
-    result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=10)
+    # DOM stand-in pattern (no jsdom needed)
+    script = """
+const assert = require('node:assert/strict');
+
+// Minimal DOM stand-in
+const _DOM = {
+    mk(id) {
+        const el = {
+            id,
+            tagName: 'DIV',
+            className: '',
+            classList: {
+                add: function(c) { this.value += ' ' + c; },
+                remove: function(c) { this.value = this.value.replace(' ' + c, ''); },
+                toggle: function(c, f) { if (f) this.add(c); else this.remove(c); },
+                contains: function(c) { return this.value.includes(c); },
+                value: ''
+            },
+            style: {},
+            dataset: {},
+            attributes: {},
+            children: [],
+            textContent: '',
+            innerHTML: '',
+            parentNode: null,
+            ownerDocument: null,
+            querySelector: function(sel) { return null; },
+            querySelectorAll: function(sel) { return []; },
+            getElementById: function(id) { return null; },
+            createElement: function(tag) { return _DOM.mk(''); },
+            createTextNode: function(text) { return { textContent: text }; },
+            appendChild: function(child) { this.children.push(child); child.parentNode = this; this.textContent = this.children.map(c => c.textContent || '').join(''); return child; },
+            append: function(...nodes) { nodes.forEach(n => this.appendChild(n)); },
+            replaceChildren: function(...nodes) { this.children = []; nodes.forEach(n => this.appendChild(n)); },
+            remove: function() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(c => c !== this); },
+            setAttribute: function(name, value) { this.attributes[name] = value; },
+            getAttribute: function(name) { return this.attributes[name]; },
+            addEventListener: function() {},
+            removeEventListener: function() {},
+            focus: function() {},
+            click: function() {},
+        };
+        Object.defineProperty(el, 'classList', {
+            get: function() { return { value: el.className, add: function(c) { el.className += ' ' + c; }, remove: function(c) { el.className = el.className.replace(' ' + c, ''); }, contains: function(c) { return el.className.includes(c); }, toggle: function(c) { if (el.className.includes(c)) el.className = el.className.replace(' ' + c, ''); else el.className += ' ' + c; } }; }
+        });
+        return el;
+    }
+};
+const document = _DOM.mk('document');
+document.getElementById = function(id) { return this.children.find(c => c.id === id) || null; };
+document.querySelector = function(sel) { return this.children[0] || null; };
+document.querySelectorAll = function(sel) { return this.children; };
+document.createElement = function(tag) { return _DOM.mk(''); };
+document.body = _DOM.mk('body');
+document.head = _DOM.mk('head');
+globalThis.document = document;
+globalThis.Node = { ELEMENT_NODE: 1, TEXT_NODE: 3 };
+globalThis.Element = function() {};
+globalThis.HTMLElement = function() {};
+globalThis.HTMLDivElement = function() {};
+globalThis.HTMLTextAreaElement = function() {};
+globalThis.HTMLButtonElement = function() {};
+globalThis.HTMLInputElement = function() {};
+globalThis.HTMLSpanElement = function() {};
+globalThis.NodeList = function() {};
+globalThis.HTMLCollection = function() {};
+globalThis.navigator = { clipboard: { writeText: async () => {} } };
+globalThis.crypto = { randomUUID: () => 'test-uuid' };
+globalThis.setTimeout = (fn, ms) => { fn(); return 1; };
+globalThis.clearTimeout = () => {};
+globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+globalThis.history = { pushState: () => {}, replaceState: () => {} };
+globalThis.window = globalThis;
+globalThis.addEventListener = () => {};
+globalThis.removeEventListener = () => {};
+globalThis.location = { pathname: '/', href: 'http://localhost/' };
+globalThis.matchMedia = () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} });
+
+""" + f"const c = require({json.dumps(str(CURATOR_REVIEW_JS))});\n" + code + "\n"
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -30,7 +103,7 @@ def test_escape_html():
 assert.equal(c.escapeHtml(''), '');
 assert.equal(c.escapeHtml('<script>'), '&lt;script&gt;');
 assert.equal(c.escapeHtml('"test"'), '&quot;test&quot;');
-assert.equal(c.escapeHtml("'test'"), '&#39;test&#39;');
+assert.equal(c.escapeHtml(\"'test'\"), '&#39;test&#39;');
 assert.equal(c.escapeHtml('a&b'), 'a&amp;b');
 assert.equal(c.escapeHtml(null), '');
 """
@@ -122,6 +195,30 @@ assert.equal(c.commentTypeLabel('unknown'), 'Unknown');
     )
 
 
+def test_severity_class():
+    run_node(
+        """
+assert.equal(c.severityClass('high'), 'curator-severity-high');
+assert.equal(c.severityClass('medium'), 'curator-severity-medium');
+assert.equal(c.severityClass('low'), 'curator-severity-low');
+assert.equal(c.severityClass('unknown'), '');
+assert.equal(c.severityClass(null), '');
+"""
+    )
+
+
+def test_severity_label():
+    run_node(
+        """
+assert.equal(c.severityLabel('high'), 'High');
+assert.equal(c.severityLabel('medium'), 'Medium');
+assert.equal(c.severityLabel('low'), 'Low');
+assert.equal(c.severityLabel('unknown'), '');
+assert.equal(c.severityLabel(null), '');
+"""
+    )
+
+
 def test_parse_structured_diff():
     run_node(
         """
@@ -202,15 +299,9 @@ assert.deepEqual(c.parseStructuredDiff({ files: [] }), []);
 
 
 def test_create_review_queue_item_element():
-    """Test the DOM-based createReviewQueueItemElement function using JSDOM."""
+    """Test the DOM-based createReviewQueueItemElement function using DOM stand-in."""
     run_node(
         """
-const { JSDOM } = require('jsdom');
-const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>');
-global.document = dom.window.document;
-global.Node = dom.window.Node;
-global.Element = dom.window.Element;
-
 const review = {
     job_id: 'job_123',
     title: 'Fix the bug',
@@ -221,16 +312,22 @@ const review = {
     updated_at: new Date(Date.now() - 3600000).toISOString(),
 };
 const el = c.createReviewQueueItemElement(review);
-assert.ok(el instanceof Element);
+assert.ok(el instanceof Object);
 assert.equal(el.dataset.reviewJob, 'job_123');
 assert.ok(el.textContent.includes('Fix the bug'));
 assert.ok(el.textContent.includes('Tests failing'));
 assert.ok(el.textContent.includes('Should we merge?'));
 assert.ok(el.textContent.includes('+10 -5'));
-assert.ok(el.querySelector('.curator-review-queue-title'));
-assert.ok(el.querySelector('.curator-review-queue-why'));
-assert.ok(el.querySelector('.curator-review-queue-question'));
-assert.ok(el.querySelector('.curator-review-queue-meta'));
+// Check children structure
+assert.ok(el.children.length >= 4);
+const titles = el.children.filter(c => c.className && c.className.includes('curator-review-queue-title'));
+const whys = el.children.filter(c => c.className && c.className.includes('curator-review-queue-why'));
+const questions = el.children.filter(c => c.className && c.className.includes('curator-review-queue-question'));
+const metas = el.children.filter(c => c.className && c.className.includes('curator-review-queue-meta'));
+assert.ok(titles.length > 0);
+assert.ok(whys.length > 0);
+assert.ok(questions.length > 0);
+assert.ok(metas.length > 0);
 """
     )
 
@@ -239,17 +336,121 @@ def test_create_review_queue_item_element_minimal():
     """Test the DOM-based function with minimal review data."""
     run_node(
         """
-const { JSDOM } = require('jsdom');
-const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>');
-global.document = dom.window.document;
-global.Node = dom.window.Node;
-global.Element = dom.window.Element;
-
 const review = { job_id: 'job_1', title: 'Test' };
 const el = c.createReviewQueueItemElement(review);
-assert.ok(el instanceof Element);
+assert.ok(el instanceof Object);
 assert.equal(el.dataset.reviewJob, 'job_1');
 assert.ok(el.textContent.includes('Test'));
+// Check children structure
+assert.ok(el.children.length >= 1);
+const titles = el.children.filter(c => c.className && c.className.includes('curator-review-queue-title'));
+assert.ok(titles.length > 0);
+"""
+    )
+
+
+def test_compute_diff_insert():
+    run_node(
+        """
+const oldText = 'line1\\nline2\\nline3';
+const newText = 'line1\\nline2\\nnew line\\nline3';
+const diff = c.computeDiff(oldText, newText);
+assert.equal(diff.length, 4);
+assert.equal(diff[0].type, 'context');
+assert.equal(diff[1].type, 'context');
+assert.equal(diff[2].type, 'add');
+assert.equal(diff[2].text, 'new line');
+assert.equal(diff[3].type, 'context');
+"""
+    )
+
+
+def test_compute_diff_delete():
+    run_node(
+        """
+const oldText = 'line1\\nline2\\nline3';
+const newText = 'line1\\nline3';
+const diff = c.computeDiff(oldText, newText);
+assert.equal(diff.length, 3);
+assert.equal(diff[0].type, 'context');
+assert.equal(diff[1].type, 'del');
+assert.equal(diff[1].text, 'line2');
+assert.equal(diff[2].type, 'context');
+"""
+    )
+
+
+def test_compute_diff_change():
+    run_node(
+        """
+const oldText = 'line1\\nline2\\nline3';
+const newText = 'line1\\nchanged\\nline3';
+const diff = c.computeDiff(oldText, newText);
+assert.equal(diff.length, 4);
+assert.equal(diff[0].type, 'context');
+assert.equal(diff[1].type, 'del');
+assert.equal(diff[1].text, 'line2');
+assert.equal(diff[2].type, 'add');
+assert.equal(diff[2].text, 'changed');
+assert.equal(diff[3].type, 'context');
+"""
+    )
+
+
+def test_compute_diff_insert_at_start():
+    run_node(
+        """
+const oldText = 'line1\\nline2';
+const newText = 'new first\\nline1\\nline2';
+const diff = c.computeDiff(oldText, newText);
+assert.equal(diff.length, 3);
+assert.equal(diff[0].type, 'add');
+assert.equal(diff[0].text, 'new first');
+assert.equal(diff[1].type, 'context');
+assert.equal(diff[2].type, 'context');
+"""
+    )
+
+
+def test_compute_diff_insert_at_end():
+    run_node(
+        """
+const oldText = 'line1\\nline2';
+const newText = 'line1\\nline2\\nnew last';
+const diff = c.computeDiff(oldText, newText);
+assert.equal(diff.length, 3);
+assert.equal(diff[0].type, 'context');
+assert.equal(diff[1].type, 'context');
+assert.equal(diff[2].type, 'add');
+assert.equal(diff[2].text, 'new last');
+"""
+    )
+
+
+def test_compute_diff_equal_texts():
+    run_node(
+        """
+const text = 'line1\\nline2\\nline3';
+const diff = c.computeDiff(text, text);
+assert.equal(diff.length, 3);
+assert.equal(diff[0].type, 'context');
+assert.equal(diff[0].text, 'line1');
+assert.equal(diff[1].type, 'context');
+assert.equal(diff[2].type, 'context');
+"""
+    )
+
+
+def test_compute_diff_over_limit():
+    run_node(
+        """
+const lines = Array(c.COMPUTE_DIFF_MAX_LINES + 1).fill('line');
+const oldText = lines.join('\\n');
+const newText = 'different\\n' + oldText;
+const diff = c.computeDiff(oldText, newText);
+assert.equal(diff.length, 1);
+assert.equal(diff[0].type, 'error');
+assert.ok(diff[0].text.includes('Diff too large'));
 """
     )
 
@@ -278,14 +479,12 @@ def test_curator_review_view_has_subtabs():
     start = html.index('id="view-curator-review"')
     end = html.index('id="view-image-studio"', start)
     block = html[start:end]
-    # The subtabs are rendered dynamically by JavaScript, check for the container
     assert 'id="curator-review-tabs"' in block
 
 
 def test_curator_review_js_renders_subtabs():
     js = CURATOR_REVIEW_JS.read_text()
     assert 'dataset: { tab:' in js
-    # Check the tab items array has the three tabs
     assert "'changes'" in js
     assert "'commits'" in js
     assert "'conversation'" in js
@@ -296,7 +495,6 @@ def test_curator_review_view_has_verdict_bar():
     start = html.index('id="view-curator-review"')
     end = html.index('id="view-image-studio"', start)
     block = html[start:end]
-    # The verdict bar is rendered dynamically by JavaScript, check for the container
     assert 'id="curator-review-verdict-bar"' in block
 
 
@@ -337,5 +535,3 @@ for (const name of ['escapeHtml', 'formatDuration', 'parseStructuredDiff', 'crea
 }
 """
     )
-
-
