@@ -638,9 +638,9 @@ class OpenCodeClient:
 
     def probe(self, model: str, prompt: str, *, cwd: str, timeout: float) -> CommandResult:
         return self.runner(
-            [self.binary, "run", "--auto", "-m", model, prompt],
+            [self.binary, "run", "--auto", "-m", model],
             cwd=cwd,
-            stdin_text="",
+            stdin_text=prompt,
             timeout=timeout,
         )
 
@@ -651,13 +651,12 @@ class OpenCodeClient:
         if session_id:
             # Continue an existing session on this model (throttle rotation).
             argv += ["-s", session_id]
-        argv.append(prompt)
         job_env = _job_env()
         with open(log_path, "ab") if log_path else contextlib.nullcontext(subprocess.DEVNULL) as handle:
             proc = subprocess.Popen(
                 argv,
                 cwd=cwd,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
                 stdout=handle,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -665,6 +664,11 @@ class OpenCodeClient:
                 env=job_env,
             )
             _nice_process(proc)  # below the API server
+            try:
+                proc.communicate(input=prompt, timeout=5.0)
+            except subprocess.TimeoutExpired:
+                # If stdin write times out, the process continues without the prompt.
+                pass
         return RunHandle(proc, log_path)
 
     def sessions_in_worktree(self, worktree: str, *, cwd: str | None = None) -> list[dict[str, Any]]:
