@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>Code Review - Alpaca Curator</title>
+    <link rel="stylesheet" href="/static/css/style.css">
+    <link rel="stylesheet" href="/static/css/curator-review.css">
+</head>
+<body>
+    <div class="curator-review-page">
+        <!-- Loading skeleton in the shape of the page -->
+        <div id="curator-review-loading" class="curator-review-loading" aria-label="Loading review">
+            <div class="curator-review-loading-header"></div>
+            <div class="curator-review-loading-brief"></div>
+            <div class="curator-review-loading-files"></div>
+            <div class="curator-review-loading-diff"></div>
+            <div class="curator-review-loading-verdict"></div>
+        </div>
+
+        <!-- Main content (hidden until loaded) -->
+        <div id="curator-review-content" class="d-none">
+            <!-- Header -->
+            <header class="curator-review-header">
+                <div class="curator-review-header-left">
+                    <a href="/curator" class="curator-review-back" aria-label="Back to Curator">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"></polyline></svg>
+                        <span>Curator</span>
+                    </a>
+                    <h1 class="curator-review-title" id="curator-review-title">Code Review</h1>
+                </div>
+                <div class="curator-review-header-right">
+                    <span class="curator-review-meta" id="curator-review-job-meta"></span>
+                </div>
+            </header>
+
+            <!-- Context cards: why, brief, AI summary, change size -->
+            <div id="curator-review-context" class="curator-review-context d-none">
+                <!-- Populated by JS -->
+            </div>
+
+            <!-- Brief (collapsible) -->
+            <div id="curator-review-job-brief" class="curator-review-brief d-none">
+                <div class="curator-review-brief-header">
+                    <span class="curator-review-brief-label">Original Brief</span>
+                    <button type="button" class="curator-review-brief-toggle" aria-expanded="true" aria-controls="curator-review-brief-text">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                    </button>
+                </div>
+                <div class="curator-review-brief-text" id="curator-review-brief-text"></div>
+            </div>
+
+            <!-- Main content area: files list + diff -->
+            <main class="curator-review-main">
+                <!-- Files sidebar (desktop) / button + sheet (mobile) -->
+                <aside id="curator-review-files" class="curator-review-files">
+                    <div class="curator-file-list-header">
+                        <span class="curator-file-list-title">Files</span>
+                        <span class="curator-file-list-count" id="curator-file-count">0</span>
+                    </div>
+                    <input type="search" class="curator-file-search" placeholder="Filter files..." aria-label="Filter files">
+                    <ul class="curator-file-list-items" id="curator-file-list" role="list"></ul>
+                </aside>
+
+                <!-- Mobile files sheet trigger -->
+                <button type="button" id="curator-files-sheet-trigger" class="curator-files-sheet-trigger d-none" aria-haspopup="dialog" aria-controls="curator-files-sheet" aria-label="Open files list">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
+                    <span id="curator-files-sheet-count">0 files</span>
+                </button>
+
+                <!-- Mobile files sheet (dialog) -->
+                <dialog id="curator-files-sheet" class="curator-files-sheet">
+                    <div class="curator-files-sheet-header">
+                        <h2>Files</h2>
+                        <button type="button" class="curator-files-sheet-close" aria-label="Close">
+                            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+                        </button>
+                    </div>
+                    <input type="search" class="curator-file-search" placeholder="Filter files..." aria-label="Filter files">
+                    <ul class="curator-file-list-items" id="curator-file-list-sheet" role="list"></ul>
+                </dialog>
+
+                <!-- Diff view -->
+                <section id="curator-review-diff" class="curator-review-diff" role="region" aria-label="Code changes">
+                    <!-- Diff content populated by JS -->
+                </section>
+            </main>
+
+            <!-- Verdict bar - always visible at bottom -->
+            <footer class="curator-review-verdict-bar" id="curator-review-verdict-bar" role="region" aria-label="Review actions">
+                <!-- Populated by JS -->
+            </footer>
+        </div>
+
+        <!-- Status message -->
+        <div id="curator-review-status" class="curator-review-status d-none"></div>
+    </div>
+
+    <!-- Verdict confirmation dialog template -->
+    <dialog id="curator-verdict-dialog" class="curator-verdict-dialog">
+        <form method="dialog">
+            <h3 id="curator-verdict-title"></h3>
+            <p class="curator-verdict-message"></p>
+            <div class="curator-verdict-input-wrapper d-none">
+                <label class="curator-verdict-input-label"></label>
+                <textarea class="curator-verdict-input" maxlength="2000" rows="3" aria-label=""></textarea>
+            </div>
+            <div class="curator-verdict-actions">
+                <button type="button" class="btn btn-secondary curator-verdict-cancel">Go back</button>
+                <button type="submit" class="btn btn-primary curator-verdict-confirm">Confirm</button>
+            </div>
+        </form>
+    </dialog>
+
+    <!-- Editor modal -->
+    <dialog id="curator-editor-modal" class="curator-editor-modal">
+        <div class="curator-editor-root">
+            <header class="curator-editor-header">
+                <h2>Edit Files</h2>
+                <div class="curator-editor-header-actions">
+                    <button id="curator-editor-close" class="btn btn-secondary" type="button">Cancel</button>
+                    <button id="curator-editor-save" class="btn btn-primary" type="button">Save Changes</button>
+                </div>
+            </header>
+            <div class="curator-editor-body">
+                <aside class="curator-editor-file-list">
+                    <div class="curator-editor-file-list-title">Files</div>
+                    <div id="curator-editor-files"></div>
+                </aside>
+                <div class="curator-editor-content">
+                    <div class="curator-editor-toolbar">
+                        <div id="curator-editor-current-file"></div>
+                        <div class="curator-editor-toolbar-right">
+                            <label class="curator-editor-show-diff-label">
+                                <input type="checkbox" id="curator-editor-show-diff" checked>
+                                <span>Show diff</span>
+                            </label>
+                        </div>
+                    </div>
+                    <div class="curator-editor-textarea-wrapper">
+                        <div id="curator-editor-line-numbers" class="curator-editor-line-numbers" aria-hidden="true"></div>
+                        <textarea id="curator-editor-textarea" spellcheck="false" aria-label="File content"></textarea>
+                    </div>
+                    <div id="curator-editor-diff" class="curator-editor-diff d-none">
+                        <div class="curator-editor-diff-title">Diff Preview</div>
+                        <div id="curator-editor-diff-content"></div>
+                    </div>
+                </div>
+            </div>
+            <div id="curator-editor-status" class="curator-editor-status"></div>
+        </div>
+    </dialog>
+
+    <!-- Scripts -->
+    <script src="/static/js/curator-review-api.js"></script>
+    <script src="/static/js/curator-review-diff.js"></script>
+    <script src="/static/js/curator-review-comments.js"></script>
+    <script src="/static/js/curator-review-editor.js"></script>
+    <script src="/static/js/curator-review-page.js"></script>
+</body>
+</html>

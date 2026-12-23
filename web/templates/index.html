@@ -1658,76 +1658,6 @@
                      <div id="curator-root"></div>
                  </div>
 
-                 <!-- VIEW: CURATOR CODE REVIEW -->
-                 <div id="view-curator-review" class="tab-view d-none">
-                     <style>
-                         @media (max-width: 1280px) {
-                             .curator-review-header { padding:0.5rem; }
-                         }
-                         @media (max-width: 640px) {
-                             .curator-review-header { padding:0.25rem; }
-                         }
-                         @media (max-width: 480px) {
-                             .curator-review-header { padding:0.1rem; }
-                         }
-                     </style>
-                     <div class="curator-review-header">
-                         <div>
-                             <div class="curator-review-title">🔍 Code Review</div>
-                             <div class="curator-review-meta" id="curator-review-job-meta"></div>
-                         </div>
-                         <div style="display:flex; gap:0.5rem;">
-                             <button id="curator-review-back" type="button" class="btn btn-secondary" style="min-height:36px; min-width:44px;">← Back</button>
-                         </div>
-                     </div>
-                     <div id="curator-review-job-brief" class="curator-review-brief d-none">
-                         <div class="curator-review-brief-label">Original Brief</div>
-                         <div class="curator-review-brief-text" id="curator-review-brief-text"></div>
-                     </div>
-                     <div id="curator-review-queue" class="curator-review-queue d-none"></div>
-                     <div class="curator-subtabs" id="curator-review-tabs"></div>
-                     <div id="curator-review-tab-content" class="curator-review-tab-content"></div>
-                     <div class="curator-review-verdict-bar" id="curator-review-verdict-bar"></div>
-                     <div class="curator-review-status d-none" id="curator-review-status"></div>
-                     <div class="curator-review-loading d-none" id="curator-review-loading" aria-label="Loading review"></div>
-                 </div>
-
-                 <!-- Curator Editor Modal -->
-                 <div id="curator-editor-modal" class="tab-view d-none">
-                     <div class="curator-editor-root" id="curator-editor-root">
-                         <div class="curator-editor-header">
-                             <h3 style="margin:0; color:#f8fafc; font-size:1.1rem;">Edit Files</h3>
-                             <div style="display:flex; gap:0.5rem;">
-                                 <button id="curator-editor-save" class="btn btn-primary" style="min-height:36px; min-width:100px;">Save Changes</button>
-                                 <button id="curator-editor-close" class="btn btn-secondary" style="min-height:36px; min-width:100px;">Cancel</button>
-                             </div>
-                         </div>
-                         <div class="curator-editor-body">
-                             <div class="curator-editor-file-list">
-                                 <div style="padding:0.75rem; font-size:0.75rem; color:#94a3b8; font-weight:600; text-transform:uppercase; letter-spacing:0.05em;">Files</div>
-                                 <div id="curator-editor-files"></div>
-                             </div>
-                             <div class="curator-editor-content">
-                                 <div class="curator-editor-toolbar">
-                                     <div id="curator-editor-current-file">
-                                     <div style="margin-left:auto; display:flex; gap:0.5rem; font-size:0.75rem; color:#94a3b8;">
-                                         <label style="display:flex; align-items:center; gap:0.25rem;"><input type="checkbox" id="curator-editor-show-diff" checked> Show diff</label>
-                                     </div>
-                                 </div>
-                                 <div class="curator-editor-textarea-wrapper">
-                                     <div id="curator-editor-line-numbers">
-                                     <textarea id="curator-editor-textarea" spellcheck="false" aria-label="File content"></textarea>
-                                 </div>
-                                 <div id="curator-editor-diff" class="d-none">
-                                     <div style="font-size:0.75rem; color:#94a3b8; font-weight:600; text-transform:uppercase; letter-spacing:0.05em; margin-bottom:0.5rem;">Diff Preview</div>
-                                     <div id="curator-editor-diff-content">
-                                 </div>
-                             </div>
-                         </div>
-                         <div id="curator-editor-status">
-                     </div>
-                 </div>
-
                  <!-- VIEW 4.5: IMAGE STUDIO (Stable Diffusion) -->
                  <div id="view-image-studio" class="tab-view d-none">
                     <!-- Glassmorphism Top Header & Mode Switcher -->
@@ -3981,7 +3911,6 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
     <script src="{{ url_for('static', filename='js/whats_new.js') }}"></script>
     {% endif %}
     <script src="{{ url_for('static', filename='js/curator.js', v='20261221e') }}"></script>
-    <script src="{{ url_for('static', filename='js/curator-review.js', v='20261223a') }}"></script>
     <script>
     // Responsive layout controller:
     // - Mobile & tablet (<=1024px): off-canvas slide-over controls drawer with quick shortcuts, backdrop, scroll lock & auto-close

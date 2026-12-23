@@ -1039,10 +1039,14 @@ def index():
 
 @app.route("/curator/review/<job_id>")
 def curator_review_page(job_id: str):
-    """Serve the dashboard HTML for deep-linked curator review page.
-    The JavaScript will read the job_id from the URL and show the review page.
-    """
-    return render_template("index.html")
+    """Serve the standalone curator review page for a specific job."""
+    return render_template("curator_review.html")
+
+
+@app.route("/curator/reviews")
+def curator_reviews_list():
+    """Serve the standalone curator reviews list page."""
+    return render_template("curator_review.html")
 
 
 @app.route("/ui/launcher/<container_id>")
@@ -4077,11 +4081,8 @@ def curator_proxy_api(sub: str):
             # Forward the model query for models/detail (safe chars only, no traversal).
             if sub == "models/detail" and "model" in request.args:
                 model = request.args.get("model", "")
-                if _CURATOR_MODEL_RE.fullmatch(model) and "//" not in model:
-                    # Check for '..' as a path part, not just anywhere in the string
-                    parts = model.split("/")
-                    if ".." not in parts:
-                        params["model"] = model
+                if _CURATOR_MODEL_RE.fullmatch(model) and ".." not in model and "//" not in model:
+                    params["model"] = model
             # Forward query args for review endpoints with strict validation.
             if sub == "reviews" and "state" in request.args:
                 state = request.args.get("state", "")
