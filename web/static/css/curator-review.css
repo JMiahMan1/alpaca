@@ -1449,6 +1449,212 @@
     }
 }
 
+/* Editor modal */
+#curator-editor-root {
+    position: fixed;
+    inset: 0;
+    z-index: 3000;
+    background: rgba(2, 6, 23, 0.9);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1rem;
+    overflow: auto;
+}
+
+#curator-editor-root.d-none {
+    display: none;
+}
+
+#curator-editor-root > div {
+    background: rgba(15, 23, 42, 0.98);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    border-radius: 14px;
+    max-width: 1100px;
+    width: 100%;
+    max-height: 95vh;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+}
+
+.curator-editor-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 1rem 1.5rem;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.15);
+    flex-shrink: 0;
+}
+
+.curator-editor-header h3 {
+    margin: 0;
+    color: #f8fafc;
+    font-size: 1.1rem;
+}
+
+.curator-editor-body {
+    flex: 1;
+    overflow: auto;
+    display: flex;
+    min-height: 0;
+}
+
+.curator-editor-file-list {
+    width: 280px;
+    flex-shrink: 0;
+    border-right: 1px solid rgba(148, 163, 184, 0.1);
+    overflow: auto;
+    background: rgba(2, 6, 23, 0.3);
+    padding: 0.75rem;
+    font-size: 0.75rem;
+    color: #94a3b8;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+}
+
+.curator-editor-file-list > div:first-child {
+    padding: 0.5rem;
+    font-size: 0.75rem;
+    color: #94a3b8;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+}
+
+#curator-editor-files {
+    padding: 0.5rem;
+}
+
+.curator-editor-file-item {
+    width: 100%;
+    text-align: left;
+    padding: 0.5rem 0.75rem;
+    border-radius: 6px;
+    background: none;
+    border: none;
+    color: #e2e8f0;
+    font-family: ui-monospace, monospace;
+    font-size: 0.8rem;
+    cursor: pointer;
+    display: block;
+    box-sizing: border-box;
+    margin-bottom: 0.25rem;
+    min-height: 44px;
+}
+
+.curator-editor-file-item:hover {
+    background: rgba(148, 163, 184, 0.1);
+}
+
+.curator-editor-file-item.active {
+    background: rgba(99, 102, 241, 0.2);
+    border: 1px solid rgba(99, 102, 241, 0.3);
+}
+
+.curator-editor-file-item.curator-error {
+    background: rgba(239, 68, 68, 0.2);
+    border: 1px solid rgba(239, 68, 68, 0.3);
+}
+
+.curator-editor-file-item.curator-dirty {
+    background: rgba(34, 197, 94, 0.1);
+    border: 1px solid rgba(34, 197, 94, 0.3);
+}
+
+.curator-editor-content {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.curator-editor-toolbar {
+    padding: 0.5rem 1rem;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+}
+
+#curator-editor-current-file {
+    font-family: ui-monospace, monospace;
+    font-size: 0.8rem;
+    color: #cbd5e1;
+}
+
+.curator-editor-textarea-wrapper {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+}
+
+#curator-editor-line-numbers {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 60px;
+    background: rgba(2, 6, 23, 0.5);
+    border-right: 1px solid rgba(148, 163, 184, 0.1);
+    padding: 0.5rem 0;
+    font-family: ui-monospace, monospace;
+    font-size: 0.8rem;
+    color: #64748b;
+    text-align: right;
+    overflow: hidden;
+    user-select: none;
+    pointer-events: none;
+}
+
+#curator-editor-textarea {
+    width: 100%;
+    height: 100%;
+    min-height: 400px;
+    background: transparent;
+    border: none;
+    color: #e2e8f0;
+    font-family: ui-monospace, monospace;
+    font-size: 0.8rem;
+    line-height: 1.6;
+    padding: 0.5rem 0.75rem 0.5rem 70px;
+    resize: none;
+    outline: none;
+    box-sizing: border-box;
+    spellcheck: false;
+    aria-label: "File content";
+}
+
+#curator-editor-textarea:focus {
+    outline: none;
+}
+
+#curator-editor-diff {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding: 1rem;
+    background: rgba(2, 6, 23, 0.3);
+}
+
+#curator-editor-diff-content {
+    font-family: ui-monospace, monospace;
+    font-size: 0.78rem;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+#curator-editor-status {
+    padding: 0.75rem 1.5rem;
+    border-top: 1px solid rgba(148, 163, 184, 0.1);
+    font-size: 0.8rem;
+    color: #94a3b8;
+}
+
 /* Syntax highlighting for diff */
 .curator-diff-line .keyword { color: #c792ea; }
 .curator-diff-line .string { color: #c3e88d; }
