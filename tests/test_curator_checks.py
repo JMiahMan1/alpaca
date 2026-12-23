@@ -1,0 +1,632 @@
+"""Tests for project-defined checks (.curator/checks.json)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+
+from curator.checks import (
+    CheckResult,
+    CheckSpec,
+    ChecksFile,
+    detect_test_failure_in_report,
+    fnmatch_to_regex,
+    match_checks,
+    read_checks_file,
+    run_check,
+    run_checks_concurrently,
+)
+from curator.supervisor import WorkerReport
+from tests.curator_fakes import Clock, FakeHarness, init_worktree, write_worker_report
+
+
+def test_fnmatch_to_regex():
+    # * matches any chars except / (single path segment)
+    assert fnmatch_to_regex("*.py") == "^[^/]*\\.py$"
+    # ** matches any number of path segments
+    assert fnmatch_to_regex("services/ui/**/*.ts") == "^services/ui/(?:.*/)?[^/]*\\.ts$"
+    assert fnmatch_to_regex("**/*.py") == "^(?:.*/)?[^/]*\\.py$"
+    assert fnmatch_to_regex("src/**/test.py") == "^src/(?:.*/)?test\\.py$"
+    # ? matches single char except /
+    assert fnmatch_to_regex("test_?.py") == "^test_[^/]\\.py$"
+    # Character class is preserved as a regex character class
+    assert fnmatch_to_regex("[abc].txt") == "^[abc]\\.txt$"
+    # Normal file
+    assert fnmatch_to_regex("normal_file.py") == "^normal_file\\.py$"
+
+
+def test_check_spec_from_dict():
+    spec = CheckSpec.from_dict({
+        "name": "browser tests",
+        "when_changed": ["src/**", "e2e/**"],
+        "run": ["npx", "playwright", "test", "{changed_specs}"],
+        "changed_specs": "e2e/**/*.spec.ts",
+        "cwd": "frontend",
+        "timeout_s": 600,
+    })
+    assert spec.name == "browser tests"
+    assert spec.when_changed == ["src/**", "e2e/**"]
+    assert spec.run == ["npx", "playwright", "test", "{changed_specs}"]
+    assert spec.changed_specs == "e2e/**/*.spec.ts"
+    assert spec.cwd == "frontend"
+    assert spec.timeout_s == 600
+
+
+def test_check_spec_defaults():
+    spec = CheckSpec.from_dict({"name": "simple", "run": ["echo", "hello"]})
+    assert spec.name == "simple"
+    assert spec.when_changed == []
+    assert spec.run == ["echo", "hello"]
+    assert spec.changed_specs == ""
+    assert spec.cwd == "."
+    assert spec.timeout_s == 900
+
+
+def test_check_spec_validation_errors():
+    with pytest.raises(ValueError, match="name must be a non-empty string"):
+        CheckSpec.from_dict({"name": "", "run": ["echo"]})
+    with pytest.raises(ValueError, match="run must be a list"):
+        CheckSpec.from_dict({"name": "x", "run": "echo"})
+    with pytest.raises(ValueError, match="timeout_s must be a positive integer"):
+        CheckSpec.from_dict({"name": "x", "run": ["echo"], "timeout_s": -1})
+
+
+def test_checks_file_from_dict():
+    checks = ChecksFile.from_dict({
+        "checks": [
+            {"name": "check1", "run": ["echo", "1"]},
+            {"name": "check2", "run": ["echo", "2"], "when_changed": ["src/**"]},
+        ]
+    })
+    assert len(checks.checks) == 2
+    assert checks.checks[0].name == "check1"
+    assert checks.checks[1].when_changed == ["src/**"]
+
+    with pytest.raises(ValueError, match="duplicate check name"):
+        ChecksFile.from_dict({"checks": [
+            {"name": "check1", "run": ["echo", "1"]},
+            {"name": "check1", "run": ["echo", "2"]},
+        ]})
+
+
+def test_check_spec_matches():
+    spec = CheckSpec.from_dict({
+        "name": "browser",
+        "when_changed": ["services/ui/**", "tests/**"],
+        "run": ["echo"],
+    })
+    assert spec.matches(["services/ui/src/app.tsx", "backend/main.py"])
+    assert spec.matches(["tests/e2e/test.spec.ts"])
+    assert not spec.matches(["docs/readme.md", "backend/main.py"])
+    # Empty when_changed matches everything
+    spec_always = CheckSpec.from_dict({"name": "always", "run": ["echo"]})
+    assert spec_always.matches([])
+    assert spec_always.matches(["any/path"])
+
+
+def test_check_spec_format_command():
+    spec = CheckSpec.from_dict({
+        "name": "test",
+        "run": ["npx", "playwright", "test", "{changed_specs}", "--reporter=line"],
+        "changed_specs": "e2e/**/*.spec.ts",
+    })
+    cmd = spec.format_command(["e2e/a.spec.ts", "e2e/b.spec.ts"])
+    # The {changed_specs} placeholder is replaced with the space-joined paths
+    # Implementation splits on {changed_specs} and inserts the paths
+    assert "npx" in cmd
+    assert "playwright" in cmd
+    assert "e2e/a.spec.ts" in cmd
+    assert "e2e/b.spec.ts" in cmd
+
+
+def test_read_checks_file_from_worktree(tmp_path):
+    worktree = init_worktree(tmp_path / "wt")
+    checks_dir = Path(worktree) / ".curator"
+    checks_dir.mkdir()
+    checks_file = checks_dir / "checks.json"
+    checks_file.write_text(json.dumps({
+        "checks": [{"name": "test", "run": ["echo", "hello"]}]
+    }))
+    result = read_checks_file(worktree, None)
+    assert result is not None
+    assert len(result.checks) == 1
+    assert result.checks[0].name == "test"
+
+
+def test_read_checks_file_from_base_sha(tmp_path):
+    worktree = init_worktree(tmp_path / "wt")
+    checks_dir = Path(worktree) / ".curator"
+    checks_dir.mkdir()
+    checks_file = checks_dir / "checks.json"
+    checks_file.write_text(json.dumps({
+        "checks": [{"name": "from_base", "run": ["echo", "base"]}]
+    }))
+    # Commit the file
+    subprocess.run(["git", "add", ".curator/checks.json"], cwd=worktree, check=True)
+    subprocess.run(["git", "commit", "-m", "add checks"], cwd=worktree, check=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=worktree, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    # Modify the file in worktree
+    checks_file.write_text(json.dumps({
+        "checks": [{"name": "modified", "run": ["echo", "modified"]}]
+    }))
+
+    # Read from base_sha should get the committed version
+    result = read_checks_file(worktree, base_sha)
+    assert result is not None
+    assert len(result.checks) == 1
+    assert result.checks[0].name == "from_base"
+
+
+def test_read_checks_file_missing(tmp_path):
+    worktree = init_worktree(tmp_path / "wt")
+    result = read_checks_file(worktree, None)
+    assert result is None
+
+
+def test_match_checks(tmp_path):
+    worktree = init_worktree(tmp_path / "wt")
+    checks = ChecksFile.from_dict({
+        "checks": [
+            {"name": "ui_tests", "when_changed": ["src/ui/**"], "run": ["echo"], "changed_specs": "e2e/ui/**/*.spec.ts"},
+            {"name": "api_tests", "when_changed": ["src/api/**"], "run": ["echo"], "changed_specs": "e2e/api/**/*.spec.ts"},
+            {"name": "always_run", "run": ["echo"]},
+        ]
+    })
+    changed = ["src/ui/component.tsx", "src/api/handler.py", "README.md"]
+    matched = match_checks(checks, changed, worktree)
+    assert len(matched) == 3
+    names = [c.name for c, _ in matched]
+    assert "ui_tests" in names
+    assert "api_tests" in names
+    assert "always_run" in names
+
+
+def test_run_check_success(tmp_path):
+    worktree = init_worktree(tmp_path / "wt")
+    spec = CheckSpec.from_dict({"name": "success", "run": ["echo", "hello"]})
+    result = run_check(spec, [], worktree)
+    assert result.passed is True
+    assert result.name == "success"
+    assert result.seconds > 0
+    assert result.error is None
+
+
+def test_run_check_failure(tmp_path):
+    worktree = init_worktree(tmp_path / "wt")
+    spec = CheckSpec.from_dict({"name": "fail", "run": ["false"]})
+    result = run_check(spec, [], worktree)
+    assert result.passed is False
+    assert result.name == "fail"
+
+
+def test_run_check_unavailable_command_not_found(tmp_path):
+    worktree = init_worktree(tmp_path / "wt")
+    spec = CheckSpec.from_dict({"name": "missing", "run": ["/nonexistent/command_xyz"]})
+    result = run_check(spec, [], worktree)
+    assert result.passed is None  # Unavailable
+    assert result.error is not None
+    assert "command not found" in result.error.lower()
+
+
+def test_run_check_timeout(tmp_path):
+    worktree = init_worktree(tmp_path / "wt")
+    spec = CheckSpec.from_dict({"name": "hang", "run": ["sleep", "10"], "timeout_s": 1})
+    result = run_check(spec, [], worktree, timeout_s=1)
+    assert result.passed is None  # Unavailable due to timeout
+    assert result.error is not None
+    assert "timeout" in result.error.lower()
+
+
+def test_run_check_screenshots_collected(tmp_path):
+    worktree = init_worktree(tmp_path / "wt")
+    # Create a fake screenshot
+    screenshot = Path(worktree) / "test.png"
+    screenshot.write_bytes(b"fake png data")
+    spec = CheckSpec.from_dict({"name": "screenshot_test", "run": ["echo", "done"]})
+    result = run_check(spec, [], worktree)
+    assert "test.png" in result.screenshots
+
+
+def test_run_checks_concurrently(tmp_path):
+    worktree = init_worktree(tmp_path / "wt")
+    spec1 = CheckSpec.from_dict({"name": "check1", "run": ["sleep", "0.1"]})
+    spec2 = CheckSpec.from_dict({"name": "check2", "run": ["sleep", "0.1"]})
+    spec3 = CheckSpec.from_dict({"name": "check3", "run": ["sleep", "0.1"]})
+    matched = [(spec1, []), (spec2, []), (spec3, [])]
+    start = time.time()
+    results = run_checks_concurrently(matched, worktree)
+    elapsed = time.time() - start
+    # With default concurrency of 2, 3 checks of 0.1s should take ~0.2s, not 0.3s
+    assert elapsed < 0.5
+    assert len(results) == 3
+    assert all(r.passed for r in results)
+    # Results should be in order
+    assert results[0].name == "check1"
+    assert results[1].name == "check2"
+    assert results[2].name == "check3"
+
+
+def test_detect_test_failure_in_report_no_flags():
+    report = WorkerReport(
+        test_counts={"pytest": 10},
+        checklist=[{"item": "fix", "status": "done"}],
+        ended_because="complete",
+    )
+    flags = detect_test_failure_in_report(report)
+    assert flags == []
+
+
+def test_detect_test_failure_in_report_zero_passed():
+    report = WorkerReport(
+        test_counts={"pytest": 0},
+        checklist=[{"item": "fix", "status": "done"}],
+        ended_because="complete",
+    )
+    flags = detect_test_failure_in_report(report)
+    assert any("0 passed" in f for f in flags)
+
+
+def test_detect_test_failure_in_report_not_executed():
+    report = WorkerReport(
+        test_counts={"pytest": 5},
+        checklist=[{"item": "fix", "status": "done"}],
+        remaining_issues=["Playwright layout spec was added but not executed"],
+        ended_because="complete",
+    )
+    flags = detect_test_failure_in_report(report)
+    assert any("not executed" in f for f in flags)
+
+
+def test_detect_test_failure_in_report_ended_because_not_complete():
+    report = WorkerReport(
+        test_counts={"pytest": 10},
+        checklist=[{"item": "fix", "status": "done"}],
+        ended_because="max_context",
+    )
+    flags = detect_test_failure_in_report(report)
+    assert any("ended_because: max_context" in f for f in flags)
+
+
+def test_verify_completion_runs_checks(tmp_path, monkeypatch):
+    from curator.supervisor import Supervisor, SupervisorConfig
+    from curator.store import Store
+    from tests.curator_fakes import FakeHarness, local_route_row, scripted_launcher
+
+    monkeypatch.chdir(tmp_path)
+    worktree = init_worktree(tmp_path / "wt")
+
+    # Create .curator/checks.json with a passing check
+    checks_dir = Path(worktree) / ".curator"
+    checks_dir.mkdir()
+    checks_file = checks_dir / "checks.json"
+    checks_file.write_text(json.dumps({
+        "checks": [
+            {"name": "passing_check", "run": ["echo", "success"], "when_changed": ["**/*.py"]}
+        ]
+    }))
+    subprocess.run(["git", "add", ".curator/checks.json"], cwd=worktree, check=True)
+    subprocess.run(["git", "commit", "-m", "add checks"], cwd=worktree, check=True)
+
+    clock = Clock()
+    store = Store(tmp_path / "curator.db")
+    harness = FakeHarness(worktree=worktree)
+
+    def launcher(entry, prompt, resume, state):
+        from tests.test_curator_supervisor import ScriptedHandle
+        def on_poll(polls):
+            if polls < 2:
+                return None
+            # Create a real file change so the check matches when_changed pattern
+            fix_file = Path(worktree) / "fix.py"
+            fix_file.write_text("print('fixed')\n")
+            subprocess.run(
+                ["git", "-C", worktree, "add", "fix.py"],
+                capture_output=True, text=True, check=True
+            )
+            sha = subprocess.run(
+                ["git", "-C", worktree, "commit", "-m", "Curator: fix"],
+                capture_output=True, text=True, check=True
+            )
+            sha = subprocess.run(
+                ["git", "-C", worktree, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            # Write report to the path the supervisor expects: worktree/.curator-reports/{job_id}.json
+            report_path = Path(worktree) / ".curator-reports" / f"{job_id}.json"
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            write_worker_report(report_path, commit_sha=sha)
+            return 0
+        return ScriptedHandle(on_poll)
+
+    supervisor = Supervisor(
+        store, harness, launcher,
+        clock=clock, sleep=lambda s: clock.advance(s),
+        config=SupervisorConfig(poll_s=1, stall_secs=300),
+    )
+    job_id = supervisor.create_job(worktree=worktree, brief_path=str(tmp_path / "brief.md"), kind="backend_agentic")
+    (tmp_path / "brief.md").write_text("fix the parser\n")
+
+    result = supervisor.run(job_id, type("S", (), {"ranked": [type("E", (), {"route": local_route_row("test-model")})()]})())
+    assert result["status"] == "awaiting_review"
+    # Check that CHECK_PASSED event was emitted
+    events = store.events(job_id)
+    check_events = [e for e in events if e["type"] == "CHECK_PASSED"]
+    assert len(check_events) == 1
+    assert check_events[0]["payload"]["check"]["name"] == "passing_check"
+
+
+def test_verify_completion_check_fails_verification(tmp_path, monkeypatch):
+    from curator.supervisor import Supervisor, SupervisorConfig
+    from curator.store import Store
+    from tests.curator_fakes import FakeHarness, local_route_row, scripted_launcher
+
+    monkeypatch.chdir(tmp_path)
+    worktree = init_worktree(tmp_path / "wt")
+
+    # Create .curator/checks.json with a failing check
+    checks_dir = Path(worktree) / ".curator"
+    checks_dir.mkdir()
+    checks_file = checks_dir / "checks.json"
+    checks_file.write_text(json.dumps({
+        "checks": [
+            {"name": "failing_check", "run": ["false"], "when_changed": ["**/*.py"]}
+        ]
+    }))
+    subprocess.run(["git", "add", ".curator/checks.json"], cwd=worktree, check=True)
+    subprocess.run(["git", "commit", "-m", "add checks"], cwd=worktree, check=True)
+
+    clock = Clock()
+    store = Store(tmp_path / "curator.db")
+    harness = FakeHarness(worktree=worktree)
+
+    def launcher(entry, prompt, resume, state):
+        from tests.test_curator_supervisor import ScriptedHandle
+        def on_poll(polls):
+            if polls < 2:
+                return None
+            # Create a real file change so the check matches when_changed pattern
+            fix_file = Path(worktree) / "fix.py"
+            fix_file.write_text("print('fixed')\n")
+            subprocess.run(
+                ["git", "-C", worktree, "add", "fix.py"],
+                capture_output=True, text=True, check=True
+            )
+            sha = subprocess.run(
+                ["git", "-C", worktree, "commit", "-m", "Curator: fix"],
+                capture_output=True, text=True, check=True
+            )
+            sha = subprocess.run(
+                ["git", "-C", worktree, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            # Write report to the path the supervisor expects: worktree/.curator-reports/{job_id}.json
+            report_path = Path(worktree) / ".curator-reports" / f"{job_id}.json"
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            write_worker_report(report_path, commit_sha=sha)
+            return 0
+        return ScriptedHandle(on_poll)
+
+    supervisor = Supervisor(
+        store, harness, launcher,
+        clock=clock, sleep=lambda s: clock.advance(s),
+        config=SupervisorConfig(poll_s=1, stall_secs=300),
+    )
+    job_id = supervisor.create_job(worktree=worktree, brief_path=str(tmp_path / "brief.md"), kind="backend_agentic")
+    (tmp_path / "brief.md").write_text("fix the parser\n")
+
+    result = supervisor.run(job_id, type("S", (), {"ranked": [type("E", (), {"route": local_route_row("test-model")})()]})())
+    # The check fails, so verification should fail and the job should be failed
+    assert result["status"] == "failed"
+    events = store.events(job_id)
+    check_failed = [e for e in events if e["type"] == "CHECK_FAILED"]
+    assert len(check_failed) == 1
+    assert check_failed[0]["payload"]["check"]["name"] == "failing_check"
+    verification_failed = [e for e in events if e["type"] == "VERIFICATION_FAILED"]
+    assert len(verification_failed) == 1
+
+
+def test_verify_completion_check_unavailable(tmp_path, monkeypatch):
+    from curator.supervisor import Supervisor, SupervisorConfig
+    from curator.store import Store
+    from tests.curator_fakes import FakeHarness, local_route_row
+
+    monkeypatch.chdir(tmp_path)
+    worktree = init_worktree(tmp_path / "wt")
+
+    # Create .curator/checks.json with an unavailable check (command not found)
+    checks_dir = Path(worktree) / ".curator"
+    checks_dir.mkdir()
+    checks_file = checks_dir / "checks.json"
+    checks_file.write_text(json.dumps({
+        "checks": [
+            {"name": "missing_tool", "run": ["/nonexistent/command_xyz"], "when_changed": ["**/*.py"]}
+        ]
+    }))
+    subprocess.run(["git", "add", ".curator/checks.json"], cwd=worktree, check=True)
+    subprocess.run(["git", "commit", "-m", "add checks"], cwd=worktree, check=True)
+
+    clock = Clock()
+    store = Store(tmp_path / "curator.db")
+    harness = FakeHarness(worktree=worktree)
+
+    def launcher(entry, prompt, resume, state):
+        from tests.test_curator_supervisor import ScriptedHandle
+        def on_poll(polls):
+            if polls < 2:
+                return None
+            # Create a real file change so the check matches when_changed pattern
+            fix_file = Path(worktree) / "fix.py"
+            fix_file.write_text("print('fixed')\n")
+            subprocess.run(
+                ["git", "-C", worktree, "add", "fix.py"],
+                capture_output=True, text=True, check=True
+            )
+            sha = subprocess.run(
+                ["git", "-C", worktree, "commit", "-m", "Curator: fix"],
+                capture_output=True, text=True, check=True
+            )
+            sha = subprocess.run(
+                ["git", "-C", worktree, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            # Write report to the path the supervisor expects: worktree/.curator-reports/{job_id}.json
+            report_path = Path(worktree) / ".curator-reports" / f"{job_id}.json"
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            write_worker_report(report_path, commit_sha=sha)
+            return 0
+        return ScriptedHandle(on_poll)
+
+    supervisor = Supervisor(
+        store, harness, launcher,
+        clock=clock, sleep=lambda s: clock.advance(s),
+        config=SupervisorConfig(poll_s=1, stall_secs=300),
+    )
+    job_id = supervisor.create_job(worktree=worktree, brief_path=str(tmp_path / "brief.md"), kind="backend_agentic")
+    (tmp_path / "brief.md").write_text("fix the parser\n")
+
+    result = supervisor.run(job_id, type("S", (), {"ranked": [type("E", (), {"route": local_route_row("test-model")})()]})())
+    # The check is unavailable, so it should NOT fail verification
+    assert result["status"] == "awaiting_review"
+    events = store.events(job_id)
+    check_unavailable = [e for e in events if e["type"] == "CHECK_UNAVAILABLE"]
+    assert len(check_unavailable) == 1
+    assert check_unavailable[0]["payload"]["check"]["name"] == "missing_tool"
+    # No VERIFICATION_FAILED for unavailable checks
+    verification_failed = [e for e in events if e["type"] == "VERIFICATION_FAILED"]
+    assert len(verification_failed) == 0
+
+
+def test_check_results_stored_in_job(tmp_path, monkeypatch):
+    from curator.supervisor import Supervisor, SupervisorConfig
+    from curator.store import Store
+    from tests.curator_fakes import FakeHarness, local_route_row
+
+    monkeypatch.chdir(tmp_path)
+    worktree = init_worktree(tmp_path / "wt")
+
+    checks_dir = Path(worktree) / ".curator"
+    checks_dir.mkdir()
+    checks_file = checks_dir / "checks.json"
+    checks_file.write_text(json.dumps({
+        "checks": [
+            {"name": "stored_check", "run": ["echo", "ok"], "when_changed": ["**/*.py"]}
+        ]
+    }))
+    subprocess.run(["git", "add", ".curator/checks.json"], cwd=worktree, check=True)
+    subprocess.run(["git", "commit", "-m", "add checks"], cwd=worktree, check=True)
+
+    clock = Clock()
+    store = Store(tmp_path / "curator.db")
+    harness = FakeHarness(worktree=worktree)
+
+    def launcher(entry, prompt, resume, state):
+        from tests.test_curator_supervisor import ScriptedHandle
+        def on_poll(polls):
+            if polls < 2:
+                return None
+            # Create a real file change so the check matches when_changed pattern
+            fix_file = Path(worktree) / "fix.py"
+            fix_file.write_text("print('fixed')\n")
+            subprocess.run(
+                ["git", "-C", worktree, "add", "fix.py"],
+                capture_output=True, text=True, check=True
+            )
+            sha = subprocess.run(
+                ["git", "-C", worktree, "commit", "-m", "Curator: fix"],
+                capture_output=True, text=True, check=True
+            )
+            sha = subprocess.run(
+                ["git", "-C", worktree, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            # Write report to the path the supervisor expects: worktree/.curator-reports/{job_id}.json
+            report_path = Path(worktree) / ".curator-reports" / f"{job_id}.json"
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            write_worker_report(report_path, commit_sha=sha)
+            return 0
+        return ScriptedHandle(on_poll)
+
+    supervisor = Supervisor(
+        store, harness, launcher,
+        clock=clock, sleep=lambda s: clock.advance(s),
+        config=SupervisorConfig(poll_s=1, stall_secs=300),
+    )
+    job_id = supervisor.create_job(worktree=worktree, brief_path=str(tmp_path / "brief.md"), kind="backend_agentic")
+    (tmp_path / "brief.md").write_text("fix the parser\n")
+
+    result = supervisor.run(job_id, type("S", (), {"ranked": [type("E", (), {"route": local_route_row("test-model")})()]})())
+    assert result["status"] == "awaiting_review"
+
+    # Check that check_results_json is stored on the job row
+    job = store.fetchone("SELECT check_results_json FROM jobs WHERE id=?", (job_id,))
+    assert job is not None
+    assert job["check_results_json"] is not None
+    checks = json.loads(job["check_results_json"])
+    assert len(checks) == 1
+    assert checks[0]["name"] == "stored_check"
+    assert checks[0]["passed"] is True
+
+
+def test_review_lock_acquire_release():
+    from curator.store import Store
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store = Store(Path(tmpdir) / "curator.db")
+        job_id = "test_job_123"
+
+        # Acquire lock
+        assert store.acquire_review_lock(job_id, "owner1") is True
+        locked, owner = store.is_review_locked(job_id)
+        assert locked is True
+        assert owner == "owner1"
+
+        # Second acquire should fail
+        assert store.acquire_review_lock(job_id, "owner2") is False
+        locked, owner = store.is_review_locked(job_id)
+        assert locked is True
+        assert owner == "owner1"
+
+        # Release by owner1
+        assert store.release_review_lock(job_id, "owner1") is True
+        locked, owner = store.is_review_locked(job_id)
+        assert locked is False
+        assert owner is None
+
+        # Now owner2 can acquire
+        assert store.acquire_review_lock(job_id, "owner2") is True
+        locked, owner = store.is_review_locked(job_id)
+        assert locked is True
+        assert owner == "owner2"
+
+
+def test_review_lock_expired():
+    from curator.store import Store
+    from curator.store import utc_now_iso, iso_to_epoch
+    import tempfile
+    import time
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store = Store(Path(tmpdir) / "curator.db")
+        job_id = "test_job_expired"
+
+        # Acquire lock with short TTL
+        assert store.acquire_review_lock(job_id, "owner1", ttl_s=1) is True
+        time.sleep(1.1)  # Wait for expiry
+
+        # Lock should be expired
+        locked, owner = store.is_review_locked(job_id)
+        assert locked is False
+        assert owner is None
+
+        # New owner can acquire
+        assert store.acquire_review_lock(job_id, "owner2") is True
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

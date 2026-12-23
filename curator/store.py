@@ -642,6 +642,29 @@ def _migration_017(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_018(conn: sqlite3.Connection) -> None:
+    # Project check results: store the JSON array of check results on the job
+    # row so the reviewer and GET /api/jobs/{id} can access them.
+    conn.executescript(
+        "ALTER TABLE jobs ADD COLUMN check_results_json TEXT;"
+    )
+
+
+def _migration_019(conn: sqlite3.Connection) -> None:
+    # Review locks: prevent concurrent reviews (AI, human, self-recovery) of the
+    # same job. The lock has a TTL so a crashed review does not block forever.
+    conn.executescript(
+        """
+        CREATE TABLE review_locks (
+            job_id TEXT PRIMARY KEY REFERENCES jobs(id),
+            owner TEXT NOT NULL,
+            acquired_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        );
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -660,6 +683,8 @@ _MIGRATIONS: Sequence = (
     _migration_015,
     _migration_016,
     _migration_017,
+    _migration_018,
+    _migration_019,
 )
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API
@@ -2043,3 +2068,70 @@ def get_cooling_routes(store: Store, now_epoch: float | None = None) -> list[str
         "SELECT route_id FROM route_health WHERE cooldown_until > ?", (now_iso,)
     )
     return [row["route_id"] for row in rows]
+
+
+# Review lock methods (point 6 of brief: prevent concurrent reviews of same job)
+def acquire_review_lock(store: Store, job_id: str, owner: str, ttl_s: int = 3600) -> bool:
+    """Try to acquire a review lock for a job.
+
+    Returns True if acquired, False if another owner holds a valid lock.
+    The lock expires after ttl_s seconds (default 1 hour).
+    """
+    now_iso = utc_now_iso()
+    expires_at = epoch_to_iso(iso_to_epoch(now_iso) + ttl_s)
+    try:
+        with store.transaction() as conn:
+            conn.execute(
+                """INSERT INTO review_locks (job_id, owner, acquired_at, expires_at)
+                   VALUES (?,?,?,?)""",
+                (job_id, owner, now_iso, expires_at),
+            )
+        return True
+    except sqlite3.IntegrityError:
+        # Lock exists - check if it's expired
+        row = store.fetchone(
+            "SELECT expires_at FROM review_locks WHERE job_id=?", (job_id,)
+        )
+        if row and row["expires_at"]:
+            try:
+                exp_epoch = iso_to_epoch(row["expires_at"])
+                if exp_epoch and iso_to_epoch(now_iso) > exp_epoch:
+                    # Expired - steal it
+                    store.execute(
+                        "UPDATE review_locks SET owner=?, acquired_at=?, expires_at=? WHERE job_id=?",
+                        (owner, now_iso, expires_at, job_id),
+                    )
+                    return True
+            except Exception:
+                pass
+        return False
+
+
+def release_review_lock(store: Store, job_id: str, owner: str) -> bool:
+    """Release a review lock if owned by the caller."""
+    cur = store.execute(
+        "DELETE FROM review_locks WHERE job_id=? AND owner=?", (job_id, owner)
+    )
+    return cur.rowcount > 0
+
+
+def is_review_locked(store: Store, job_id: str) -> tuple[bool, str | None]:
+    """Check if a job has an active review lock.
+
+    Returns (locked, owner). If locked is True, owner is the lock holder.
+    """
+    row = store.fetchone(
+        "SELECT owner, expires_at FROM review_locks WHERE job_id=?", (job_id,)
+    )
+    if not row:
+        return (False, None)
+    try:
+        exp_epoch = iso_to_epoch(row["expires_at"])
+        now = iso_to_epoch(utc_now_iso())
+        if exp_epoch and exp_epoch > now:
+            return (True, row["owner"])
+    except Exception:
+        pass
+    # Expired - clean up
+    store.execute("DELETE FROM review_locks WHERE job_id=?", (job_id,))
+    return (False, None)

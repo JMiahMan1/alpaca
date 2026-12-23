@@ -67,6 +67,14 @@ from .store import (
     record_route_success,
     utc_now_iso,
 )
+from .checks import (
+    CheckResult,
+    ChecksFile,
+    detect_test_failure_in_report,
+    match_checks,
+    read_checks_file,
+    run_checks_concurrently,
+)
 
 # Watchdog defaults from the reference runner: five minutes quiet is a check,
 # a running shell tool is exempt up to 45 minutes.
