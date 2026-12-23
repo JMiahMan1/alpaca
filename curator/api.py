@@ -3862,6 +3862,7 @@ class CuratorAPI:
                     "model": getattr(s, 'model', None),
                     "message_count": getattr(s, 'message_count', None),
                     "token_count": getattr(s, 'token_count', None),
+                    "directory": getattr(s, 'directory', None),
                 })
         return {
             "harness": harness,
