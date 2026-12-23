@@ -95,6 +95,9 @@ MAX_VERIFY_FIXUPS = 2
 #: this window is tried after every other route. Some free routes are silent
 #: on every job for days; each one costs a stall window per job.
 SILENT_MEMORY_S = 24 * 3600
+#: A model whose last jobs all failed the finish check this many times in a row,
+#: and that finishes fewer than half of what it starts, is tried last.
+UNFINISHED_STREAK = 3
 #: How often a running attempt's tool calls are checked for a loop.
 LOOP_CHECK_S = 120
 #: How many times one route is told it is looping before the job moves on.
@@ -1416,6 +1419,19 @@ class Supervisor:
                 actions.append(action)
         return actions
 
+    def _last_worker_activity(self, job_id: str, since: int) -> float | None:
+        """When the running worker was last active, from its newest heartbeat."""
+        row = self.store.fetchone(
+            "SELECT payload_json FROM job_events WHERE job_id=? AND type='HEARTBEAT' AND sequence>?"
+            " ORDER BY sequence DESC LIMIT 1",
+            (job_id, since),
+        )
+        try:
+            seen = json.loads((row or {}).get("payload_json") or "{}").get("last_activity_at")
+        except (TypeError, ValueError):
+            return None
+        return iso_to_epoch(seen) if seen else None
+
     def _watchdog_check_job(self, job: dict[str, Any], now: float, cfg: dict[str, int]) -> dict[str, Any] | None:
         job_id = str(job["id"])
         state = str(job["state"])
@@ -1468,6 +1484,10 @@ class Supervisor:
         )
         last_commit_at = iso_to_epoch(commit_row["created_at"]) if commit_row and commit_row.get("created_at") else None
         reference = progress_at or iso_to_epoch(job.get("updated_at")) or iso_to_epoch(job.get("created_at")) or now
+        if state == "running":
+            # A worker that reads, tests or thinks makes no event of its own.
+            # The heartbeat says when it was last seen doing something.
+            reference = max(reference, self._last_worker_activity(job_id, since) or 0.0)
         age_s = max(0.0, now - reference)
         # Runtime of the current run, not time since submission: a job that
         # queued for an hour was stopped one second after it started (Dec 2026).
@@ -2315,6 +2335,34 @@ class Supervisor:
                 silent.discard(str(native_id))
         return silent
 
+    def _rarely_finishing(self) -> set[str]:
+        """Models that keep ending a job without finished work.
+
+        One free model failed the finish check 94 times in eight hours and was
+        still tried first by the next job (Dec 2026). A model that finishes
+        most of its jobs is never listed for one bad stretch.
+        """
+        rows = self.store.fetchall(
+            "SELECT type, payload_json FROM job_events WHERE type IN ('ROUTE_FALLTHROUGH', 'DONE') "
+            "AND created_at>=? ORDER BY created_at, rowid",
+            (epoch_to_iso(time.time() - SILENT_MEMORY_S),),
+        )
+        history: dict[str, list[bool]] = {}
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            finished = row["type"] == "DONE"
+            if payload.get("native_id") and (finished or payload.get("classification") == "verification_failed"):
+                history.setdefault(str(payload["native_id"]), []).append(finished)
+        return {
+            native_id for native_id, ends in history.items()
+            if len(ends) >= UNFINISHED_STREAK
+            and not any(ends[-UNFINISHED_STREAK:])
+            and sum(ends) * 2 < len(ends)
+        }
+
     def _demote_silent_routes(self, job_id: str, plan: list[PlanEntry], keep: str | None = None) -> list[PlanEntry]:
         """The plan with recently silent routes moved last, order otherwise kept.
 
@@ -2323,15 +2371,16 @@ class Supervisor:
         instead (Dec 2026: a model silent once 19 hours earlier lost a job
         that then sat 30 minutes on a slow one).
         """
-        silent = self._recently_silent() - {keep}
-        if not silent:
-            return plan
-        late = [entry for entry in plan if entry.native_id in silent]
-        if not late:
-            return plan
-        self.emit(job_id, "ROUTES_DEMOTED", {"native_ids": [entry.native_id for entry in late],
-                                              "reason": "silent on a recent job"})
-        return [entry for entry in plan if entry.native_id not in silent] + late
+        for reason, models in (
+            ("rarely finishes a job", self._rarely_finishing() - {keep}),
+            ("silent on a recent job", self._recently_silent() - {keep}),
+        ):
+            late = [entry for entry in plan if entry.native_id in models]
+            if not late:
+                continue
+            self.emit(job_id, "ROUTES_DEMOTED", {"native_ids": [entry.native_id for entry in late], "reason": reason})
+            plan = [entry for entry in plan if entry.native_id not in models] + late
+        return plan
 
     # -------------------------------------------------------------- attempts
     def _was_resumed_after_restart(self, job_id: str) -> bool:
@@ -2603,6 +2652,7 @@ class Supervisor:
         last_commit_at: float | None = None
         last_worktree_edit_at: float | None = None
         last_log_at: float | None = None
+        last_tool_at = 0.0
         # Seed with the attempt's starting state so oscillation back to it
         # is recognized as not-new progress.
         def _excludes() -> set[str]:
@@ -2704,6 +2754,7 @@ class Supervisor:
                 if decision is WatchDecision.PROGRESS:
                     pass
                 elif decision is WatchDecision.EXEMPT_TOOL:
+                    last_tool_at = now
                     self._note_once(
                         job_id,
                         state.session_id,
@@ -2954,7 +3005,8 @@ class Supervisor:
                     job_id,
                     "HEARTBEAT",
                     {"job_id": job_id, "native_id": state.entry.native_id,
-                     "session_id": state.session_id, "worktree": worktree},
+                     "session_id": state.session_id, "worktree": worktree,
+                     "last_activity_at": epoch_to_iso(max(last_progress, last_tool_at, watchdog.last_change))},
                     dedupe=f"heartbeat:{job_id}:{int(now) // self.config.heartbeat_s}",
                 )
                 last_heartbeat = now
