@@ -888,6 +888,9 @@ def create_app(
         the dispatcher gate keeps it waiting while every eligible group is
         full, and starts it the moment any group has a free slot.
         """
+        # Fetch the job's original created_at so its age survives the requeue.
+        row = curator.store.fetchone("SELECT created_at FROM jobs WHERE id=?", (job_id,))
+        created_at = iso_to_epoch(row["created_at"]) if row and row.get("created_at") else time.time()
         is_local, group = classify_job(curator, request)
         groups = eligible_groups(curator, request)
         with pending_lock:
@@ -901,6 +904,7 @@ def create_app(
             is_local=is_local,
             group=group,
             groups=groups,
+            created_at=created_at,
         )
 
     def run_submitted(request: RunRequest, job_id: str) -> None:
@@ -1009,6 +1013,9 @@ def create_app(
         )
         is_local, group = classify_job(curator, fixup_run)
         groups = eligible_groups(curator, fixup_run)
+        # Use the job's original created_at so its age survives fixup rounds.
+        row = curator.store.fetchone("SELECT created_at FROM jobs WHERE id=?", (job_id,))
+        created_at = iso_to_epoch(row["created_at"]) if row and row.get("created_at") else time.time()
         with pending_lock:
             pending.add(job_id)
         jobs_pool.submit(
@@ -1020,6 +1027,7 @@ def create_app(
             is_local=is_local,
             group=group,
             groups=groups,
+            created_at=created_at,
         )
 
     def trigger_auto_ai_review(job_id: str) -> None:
@@ -1090,7 +1098,7 @@ def create_app(
             )
         rows = curator.store.fetchall(
             "SELECT id, worktree, brief_path, kind, lane, priority, privacy, requested_by, requested_model,"
-            " min_context, needs_vision, small_fix, owner_scope, harness FROM jobs"
+            " min_context, needs_vision, small_fix, owner_scope, harness, created_at FROM jobs"
             " WHERE state IN ('requested', 'queued', 'running') ORDER BY lane, priority, created_at"
         )
         resumed = []
@@ -1106,6 +1114,8 @@ def create_app(
             curator.store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
             is_local, group = classify_job(curator, run)
             groups = eligible_groups(curator, run)
+            # Use the job's original created_at so its age survives the restart.
+            created_at = iso_to_epoch(row["created_at"]) if row.get("created_at") else time.time()
             curator.supervisor.emit(job_id, "RESUMED", {"job_id": job_id, "reason": "curator restarted"})
             with pending_lock:
                 pending.add(job_id)
@@ -1118,6 +1128,7 @@ def create_app(
                 is_local=is_local,
                 group=group,
                 groups=groups,
+                created_at=created_at,
             )
             resumed.append(job_id)
         if resumed:
@@ -1570,6 +1581,8 @@ def create_app(
         curator.store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
         is_local, group = classify_job(curator, run)
         groups = eligible_groups(curator, run)
+        # New job: its created_at is now (the create_job call just happened).
+        created_at = time.time()
         with pending_lock:
             ahead = len(pending)
             pending.add(job_id)
@@ -1582,6 +1595,7 @@ def create_app(
             is_local=is_local,
             group=group,
             groups=groups,
+            created_at=created_at,
         )
         job = curator.job(job_id) or {}
         return {

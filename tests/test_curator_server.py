@@ -1855,3 +1855,40 @@ def test_a_job_parked_by_the_watchdog_runs_again_by_itself(api, tmp_path, worktr
     monkeypatch.setenv("CURATOR_SELF_RECOVERY", "0")
     monkeypatch.setattr(api, "clock", lambda: real() + 9000)
     assert app.state.self_recovery_once() == {"continued": [], "asked": [], "reviews": []}
+
+
+@pytest.mark.parametrize("retry_after_s", [30.0, 0.0])
+def test_a_requeued_job_waits_out_its_retry_time(api, tmp_path, worktree, monkeypatch, retry_after_s):
+    """Every route cooling down: running the job again at once would spin forever."""
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    timers: list[float] = []
+    runs: list[str] = []
+    ran_twice, timer_set = threading.Event(), threading.Event()
+
+    class FakeTimer:
+        daemon = False
+
+        def __init__(self, seconds, _fn, args=()):
+            timers.append(seconds)
+
+        def start(self):
+            timer_set.set()
+
+    def runner(_curator, _request, job_id):
+        runs.append(job_id)
+        if len(runs) > 1:
+            ran_twice.set()
+            return SimpleNamespace(status="done", result={})
+        return SimpleNamespace(status="requeued", result={"retry_after_s": retry_after_s})
+
+    monkeypatch.setattr("curator.server.threading.Timer", FakeTimer)
+    client = job_client(api, tmp_path, runner)
+    resp = client.post("/api/jobs", json={"title": "Test job", "worktree": str(worktree), "brief": "do it"})
+    assert resp.status_code == 202
+    if retry_after_s:
+        assert timer_set.wait(5)
+        assert not ran_twice.wait(0.3)
+        assert timers == [30.0]
+    else:
+        assert ran_twice.wait(10)
+        assert timers == []

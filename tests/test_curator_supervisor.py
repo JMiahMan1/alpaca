@@ -628,7 +628,7 @@ def test_a_second_writer_in_the_worktree_rejects_the_job(store, worktree, tmp_pa
     result = supervisor.run(job_id, selection(local_route_row(MODEL)))
 
     assert result["status"] == "failed"
-    assert result["reason"] == "a writer is still active in the worktree"
+    assert result["reason"] == "a writer is still active in the worktree after 30s wait"
     assert harness.interrupted == ["ses_duplicate"]
     assert supervisor.lines[-1].startswith("FAILED")
     assert store.fetchone("SELECT * FROM attempts WHERE job_id=?", (job_id,)) is None
@@ -1483,7 +1483,8 @@ def _planning_run(store: Any, worktree: str, tmp_path: Any, polls: int) -> list[
     harness = PlanningHarness(clock, worktree=worktree)
     behaviors: list[Any] = []
     launcher = scripted_launcher(behaviors)
-    supervisor = make_supervisor(store, harness, launcher, clock, no_progress_s=600)
+    # Use first_edit_grace_s=600 (10 min) to match old no_progress_s behavior for tests.
+    supervisor = make_supervisor(store, harness, launcher, clock, first_edit_grace_s=600)
     job_id = create_job(supervisor, worktree, write_brief(tmp_path))
     finish = finishing_worker(worktree, job_dir(tmp_path, job_id))
 
@@ -2117,7 +2118,7 @@ def test_active_file_and_log_activity_prevent_false_no_progress(store, worktree,
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     behaviors: list[Any] = []
-    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock, no_progress_s=60)
+    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock, first_edit_grace_s=60)
     job_id = create_job(supervisor, worktree, write_brief(tmp_path))
 
     def busy_without_committing(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
@@ -2316,7 +2317,7 @@ def test_novel_file_edits_prevent_premature_no_progress(store, worktree, harness
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     behaviors: list[Any] = []
-    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock, no_progress_s=60)
+    supervisor = make_supervisor(store, harness, scripted_launcher(behaviors), clock, first_edit_grace_s=60)
     job_id = create_job(supervisor, worktree, write_brief(tmp_path))
 
     def novel_edits(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
@@ -2348,7 +2349,7 @@ def test_novel_file_edits_prevent_premature_no_progress(store, worktree, harness
 def test_oscillating_edits_do_not_reset_no_progress(store, worktree, harness, tmp_path, monkeypatch):
     # An agent oscillating A -> B -> A -> B changes mtimes but not net state.
     # Once fingerprints repeat, last_progress must not advance and NO_PROGRESS
-    # must fire.
+    # must fire. The first write is novel (empty -> content), so subsequent_gap_s applies.
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     behaviors: list[Any] = []
@@ -2357,8 +2358,9 @@ def test_oscillating_edits_do_not_reset_no_progress(store, worktree, harness, tm
         harness,
         scripted_launcher(behaviors),
         clock,
-        no_progress_s=60,
-        stall_secs=300,
+        first_edit_grace_s=60,
+        subsequent_gap_s=60,  # Use 60s for subsequent gap too (test override)
+        stall_secs=3600,  # Large value so stall watchdog doesn't interfere
         max_stall_restarts=0,
         max_runtime_s=600,
     )
@@ -2381,6 +2383,8 @@ def test_oscillating_edits_do_not_reset_no_progress(store, worktree, harness, tm
         return ScriptedHandle(on_poll)
 
     # Enough behaviors for nudge restarts (MAX_NUDGES=2) plus initial attempt.
+    # Need enough polls for the nudge to trigger: first novel edit at poll 1,
+    # second novel at poll 2, then oscillating. Nudge triggers at 60s after last novel (poll 3).
     behaviors.extend([oscillating, oscillating, oscillating, oscillating])
     result = supervisor.run(job_id, selection(local_route_row(MODEL)))
 
@@ -2402,7 +2406,7 @@ def test_log_chatter_without_novel_edits_does_not_prevent_no_progress(
         harness,
         scripted_launcher(behaviors),
         clock,
-        no_progress_s=60,
+        first_edit_grace_s=60,
         stall_secs=300,
         max_stall_restarts=0,
         max_runtime_s=600,
