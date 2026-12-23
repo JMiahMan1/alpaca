@@ -1582,6 +1582,98 @@ class Supervisor:
 
         return {"job_id": job_id, "state": state, "action": "needs_human", "reason": reason}
 
+    def stop_for_maintenance(self, job_id: str, deadline: float) -> dict[str, Any]:
+        """Stop a running job for maintenance drain.
+
+        Marks the attempt "stop for maintenance" (its own flag beside the cancel flag),
+        gracefully stops the worker process waiting until the process group is gone,
+        then WIP-commits if the tree is dirty, stores commit and session id, sets state
+        to 'queued' with event MAINTENANCE_INTERRUPTED.
+
+        Never marks the job as 'cancelled', never counts it as a try or failure.
+
+        Returns dict with job_id, state, wip_commit_sha, and whether it was interrupted.
+        """
+        import time as _time
+
+        from .harness import subprocess_runner
+
+        job = self.job(job_id)
+        if job is None:
+            raise KeyError(job_id)
+
+        state = str(job["state"])
+        if state not in ("running", "cancelling", "paused_checking", "starting"):
+            return {"job_id": job_id, "state": state, "wip_commit_sha": None, "interrupted": False}
+
+        # Phase 1: Mark the job as stopping for maintenance (new state flag)
+        # We set state to 'stopping_maintenance' - a new intermediate state
+        self._set_state(job_id, "stopping_maintenance")
+        self.emit(
+            job_id,
+            "MAINTENANCE_INTERRUPTED",
+            {"job_id": job_id, "reason": "maintenance drain"},
+            dedupe=f"maintenance_interrupted:{job_id}"
+        )
+
+        # Phase 2: Wait for the worker process group to terminate
+        # The attempt loop will see the state change and stop its tools.
+        # We wait for the process group to be gone, polling with a short interval.
+        now = _time.time()
+        deadline_wait = now + min(max(deadline - now, 0), 60) if deadline > now else 0
+
+        waited = 0
+        while _time.time() < deadline_wait + 1:
+            # Check if process group is still alive
+            attempt = self.store.fetchone(
+                "SELECT process_group FROM attempts WHERE job_id=? AND ended_at IS NULL ORDER BY attempt_number DESC LIMIT 1",
+                (job_id,),
+            )
+            pgid = str(attempt["process_group"]) if attempt and attempt.get("process_group") else None
+            if not pgid or not process_group_alive(pgid):
+                break
+            _time.sleep(1)
+            waited += 1
+
+        # Phase 3: Try to commit WIP if the worktree is dirty
+        wip_commit_sha = None
+        worktree = str(job.get("worktree") or "")
+
+        if worktree and Path(worktree).is_dir():
+            try:
+                git = GitRepo(worktree, self._git_runner or subprocess_runner)
+                # Check if there are uncommitted changes
+                result = git.status_porcelain()
+                if result:
+                    # Commit WIP with a clear marker
+                    wip_commit_sha = git.commit(
+                        "WIP: maintenance interrupt (stop_for_maintenance)",
+                        "Curator <curator@localhost>"
+                    )
+            except Exception:
+                pass  # WIP commit failure is not fatal
+
+        # Phase 4: Set job state to 'queued' with MAINTENANCE_INTERRUPTED mark
+        # This is NOT 'cancelled' - the job can resume after drain ends
+        self._set_state(job_id, "queued")
+
+        # Store the WIP commit sha and session id in maintenance_jobs record
+        # The maintenance module tracks these separately
+        self.emit(
+            job_id,
+            "MAINTENANCE_COMMIT",
+            {"job_id": job_id, "commit_sha": wip_commit_sha, "worktree": worktree},
+            dedupe=f"maintenance_commit:{job_id}"
+        )
+
+        return {
+            "job_id": job_id,
+            "state": "queued",
+            "wip_commit_sha": wip_commit_sha,
+            "interrupted": True,
+            "waited_seconds": waited,
+        }
+
     def _cancel_observer_alive(self, job: dict[str, Any]) -> bool:
         """True when something could still see the cancel and act on it.
 

@@ -109,7 +109,7 @@ from .chat import (
     resolve_chat_target,
     sanitize_messages,
 )
-from .harness import OpenCodeClient
+from .harness import OpenCodeClient, subprocess_runner
 from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
@@ -877,13 +877,81 @@ def maintenance_startup(store: Store | None = None) -> dict[str, Any]:
     - Force-stop any still-running jobs with WIP commits
     - Clear the drain state so new jobs can start (respecting after_restart setting)
     """
-    from .maintenance import complete_drain_on_startup
+    from . import utc_now_iso
     from .store import Store
 
     if store is None:
         store = Store()
 
-    return complete_drain_on_startup(store)
+    drain_active = store.maintenance_get("drain_active")
+    if drain_active != "1":
+        return {"was_draining": False}
+
+    deadline_str = store.maintenance_get("drain_deadline")
+    deadline_epoch = iso_to_epoch(deadline_str) if deadline_str else 0
+    now = time.time()
+
+    # Check after_restart setting
+    after_restart = store.maintenance_get("drain_after_restart") or "resume"
+
+    # If deadline hasn't passed and after_restart is "stay", keep draining
+    if deadline_epoch and now < deadline_epoch and after_restart == "stay":
+        return {"was_draining": True, "deadline": deadline_str, "message": "Drain still in progress from previous run", "after_restart": "stay"}
+
+    # Deadline passed or after_restart is "resume": force-stop remaining jobs
+    stopped = []
+    for row in store.maintenance_job_list():
+        job_id = row["job_id"]
+        worktree = row["worktree"]
+        branch = row["branch"]
+        job = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+        current_state = str(job["state"]) if job else "unknown"
+        # Include stopping_maintenance state jobs
+        if current_state in ("running", "cancelling", "paused_checking", "starting", "stopping_maintenance"):
+            # Try to commit WIP
+            wip_sha = None
+            if worktree and Path(worktree).is_dir():
+                try:
+                    result = subprocess_runner(["git", "status", "--porcelain"], cwd=worktree, timeout=30)
+                    if result.returncode == 0 and result.stdout.strip():
+                        from .supervisor import GitRepo
+                        wip_sha = GitRepo(worktree, subprocess_runner).commit(
+                            "WIP: maintenance drain checkpoint (startup recovery)",
+                            "Curator <curator@localhost>"
+                        )
+                except Exception:
+                    pass
+            # Update maintenance job record
+            store.maintenance_job_add(
+                job_id=job_id,
+                worktree=worktree,
+                branch=branch,
+                state_at_drain=current_state,
+                wip_commit_sha=wip_sha,
+                session_id=row["session_id"],
+            )
+            # Mark job as queued with interrupted mark (not cancelled!)
+            store.execute(
+                "UPDATE jobs SET state='queued', updated_at=? WHERE id=? AND state IN ('running','cancelling','paused_checking','starting','stopping_maintenance')",
+                (utc_now_iso(), job_id)
+            )
+            # Add a mark that this was interrupted by maintenance
+            store.append_event(
+                job_id, "MAINTENANCE_INTERRUPTED",
+                {"job_id": job_id, "reason": "maintenance drain", "wip_commit_sha": wip_sha},
+                dedupe_key=f"maintenance_interrupted:{job_id}"
+            )
+            stopped.append({"job_id": job_id, "wip_commit_sha": wip_sha})
+
+    # Clear drain state only if after_restart is "resume" (SIGTERM is always "resume")
+    if after_restart == "resume":
+        store.maintenance_clear("drain_active")
+        store.maintenance_clear("drain_deadline")
+        store.maintenance_clear("drain_reason")
+        store.maintenance_clear("drain_started_at")
+        store.maintenance_clear("drain_after_restart")
+
+    return {"was_draining": True, "stopped": stopped, "message": "Completed drain from previous run", "after_restart": after_restart}
 
 
 def create_app(
@@ -1831,9 +1899,8 @@ def create_app(
 
     @app.post("/api/jobs", dependencies=auth, status_code=202)
     async def submit_job(request: Request) -> dict[str, Any]:
-        # Block job submissions during maintenance drain
-        if is_drain_active():
-            raise HTTPException(status_code=409, detail="cannot submit jobs during maintenance drain")
+        # Accept job submissions during maintenance drain; they will wait
+        # until the drain ends and interrupted jobs resume.
         try:
             body = await request.json()
         except ValueError as exc:
