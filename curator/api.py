@@ -8,6 +8,7 @@ same methods to the HTTP service on 127.0.0.1:11436.
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import json
 import logging
@@ -3338,7 +3339,12 @@ class CuratorAPI:
 
         return list(KINDS)
 
-    # ---------------------------------------------------------------- work tracking
+    # ---------------------------------------------------------------- work done
+    # The tally is computed from the source of truth (jobs, job_events,
+    # attempts, reviews) on every read. Nothing is materialised, so a job that
+    # changes state can never leave a stale aggregate behind, and a number
+    # that was never saved stays None: unknown, not zero.
+
     def get_work(
         self,
         *,
@@ -3348,57 +3354,63 @@ class CuratorAPI:
         project: str | None = None,
         tz: str = "UTC",
     ) -> dict[str, Any]:
-        """Get work tracking aggregates by hour/day/week."""
+        """The work-done tally: one row per hour, day, or week.
+
+        Periods follow the person's time zone: a day runs from local midnight
+        to the next local midnight, so a clock-change day is 23 or 25 hours
+        and stays right; weeks start on Monday. Empty periods are included as
+        zeros. Each row carries the change against the period before, and the
+        response the totals for the range and their change against the equal
+        window before it.
+        """
         if by not in ("hour", "day", "week"):
             raise ValueError("by must be hour, day, or week")
-        now = datetime.now(UTC)
-        if from_iso is None:
-            # Default to last 7 days for day, 24 hours for hour, 4 weeks for week
-            if by == "hour":
-                from_dt = now - timedelta(hours=24)
-            elif by == "day":
-                from_dt = now - timedelta(days=7)
-            else:
-                from_dt = now - timedelta(weeks=4)
-            from_iso = from_dt.isoformat(timespec="microseconds")
-        if to_iso is None:
-            to_iso = now.isoformat(timespec="microseconds")
-
-        # Get periods from store
-        periods = self.store.get_work_periods(by, from_iso, to_iso, project)
-
-        # Generate all periods in range (including empty ones)
-        all_periods = self._generate_periods(by, from_iso, to_iso, tz)
-
-        # Build a lookup for existing periods
-        period_lookup = {p["period_start"]: p for p in periods}
-
-        # Fill in missing periods with zeros
-        result_periods = []
-        for period_start in all_periods:
-            if period_start in period_lookup:
-                p = period_lookup[period_start]
-            else:
-                p = self._empty_period(by, period_start, project)
-            # Get previous period for change calculation
-            prev = self.store.get_work_period_before(by, period_start, project)
-            if prev:
-                p["change"] = self._period_change(p, prev)
-            else:
-                p["change"] = None
-            result_periods.append(p)
-
-        # Calculate totals
-        totals = self._calculate_totals(result_periods)
-
+        try:
+            tz_info = ZoneInfo(tz)
+        except Exception as exc:  # zoneinfo raises KeyError, ValueError, OSError
+            raise ValueError(f"unknown time zone: {tz}") from exc
+        now_dt = datetime.now(UTC)
+        to_dt = _parse_work_iso(to_iso) if to_iso else now_dt
+        from_dt = _parse_work_iso(from_iso) if from_iso else now_dt - timedelta(days=7)
+        if from_dt > to_dt:
+            raise ValueError("from must not be after to")
+        bounds = _work_period_bounds(by, from_dt, to_dt, tz_info)
+        if len(bounds) > WORK_MAX_PERIODS:
+            raise ValueError(f"range too wide for by={by}; narrow from and to")
+        span = to_dt - from_dt
+        if span <= timedelta(0):
+            span = timedelta(hours=1)
+        prev_bound = _previous_work_period_bound(by, bounds[0][0], tz_info)
+        ext_from = min(from_dt - span, prev_bound[0])
+        data = self._work_source_data(
+            ext_from.astimezone(UTC).isoformat(timespec="microseconds"),
+            to_dt.astimezone(UTC).isoformat(timespec="microseconds"),
+            now_dt,
+        )
+        rows = self._work_aggregate(bounds, data, project, tz_info, by)
+        prev_rows = self._work_aggregate([prev_bound], data, project, tz_info, by)
+        prev_window = self._work_aggregate([(from_dt - span, from_dt)], data, project, tz_info, by)
+        totals = _work_sum_periods(rows)
+        prev_totals = _work_sum_periods(prev_window)
+        for index, row in enumerate(rows):
+            previous = rows[index - 1] if index > 0 else (prev_rows[0] if prev_rows else None)
+            row["change"] = (
+                None
+                if previous is None
+                else {f: _work_delta(row[f], previous[f]) for f in _WORK_NUMERIC_FIELDS}
+            )
         return {
             "by": by,
-            "from": from_iso,
-            "to": to_iso,
+            "from": from_dt.astimezone(UTC).isoformat(timespec="microseconds"),
+            "to": to_dt.astimezone(UTC).isoformat(timespec="microseconds"),
             "project": project,
             "tz": tz,
-            "periods": result_periods,
+            "periods": rows,
             "totals": totals,
+            "totals_change": {f: _work_delta(totals[f], prev_totals[f]) for f in _WORK_NUMERIC_FIELDS},
+            "projects": sorted(
+                {p for p in (_project_of_worktree(wt) for wt in self.store.work_tree()) if p}
+            ),
         }
 
     def get_work_finished(
@@ -3408,121 +3420,491 @@ class CuratorAPI:
         project: str | None = None,
         limit: int = 100,
     ) -> dict[str, Any]:
-        """Get finished features list."""
-        finished = self.store.get_work_finished(from_iso, to_iso, project, limit)
-        return {"finished": finished}
+        """The finished features, newest first.
 
-    def _generate_periods(
-        self, by: str, from_iso: str, to_iso: str, tz: str
-    ) -> list[str]:
-        """Generate all period start timestamps in range."""
-        # Convert to timezone-aware datetimes
-        tz_obj = ZoneInfo(tz) if tz != "UTC" else UTC
-        from_dt = datetime.fromisoformat(from_iso.replace("Z", "+00:00")).astimezone(tz_obj)
-        to_dt = datetime.fromisoformat(to_iso.replace("Z", "+00:00")).astimezone(tz_obj)
-
-        periods = []
-        current = self._floor_period(from_dt, by)
-
-        while current <= to_dt:
-            periods.append(current.isoformat(timespec="microseconds"))
-            current = self._next_period(current, by)
-
-        return periods
-
-    def _floor_period(self, dt: datetime, by: str) -> datetime:
-        """Floor datetime to period boundary."""
-        if by == "hour":
-            return dt.replace(minute=0, second=0, microsecond=0)
-        elif by == "day":
-            return dt.replace(hour=0, minute=0, second=0, microsecond=0)
-        else:  # week
-            # Monday start
-            days_ahead = dt.weekday()
-            return (dt - timedelta(days=days_ahead)).replace(
-                hour=0, minute=0, second=0, microsecond=0
+        A feature is the rounds and continuations of one task: the jobs that
+        share a worktree. It counts as finished once, at its accepting verdict
+        or when its work was pushed, never at "the model says done". A pull
+        request link is taken from the verdict note or the reconcile step when
+        one names it; merged and deployed stay unknown until Curator knows.
+        """
+        limit = max(1, min(500, int(limit)))
+        now_dt = datetime.now(UTC)
+        to_dt = _parse_work_iso(to_iso) if to_iso else now_dt
+        from_dt = _parse_work_iso(from_iso) if from_iso else datetime.fromtimestamp(0, UTC)
+        if from_dt > to_dt:
+            raise ValueError("from must not be after to")
+        data = self._work_source_data(
+            from_dt.astimezone(UTC).isoformat(timespec="microseconds"),
+            to_dt.astimezone(UTC).isoformat(timespec="microseconds"),
+            now_dt,
+        )
+        settles_by_job, _, _, _ = self._work_classify(data, project)
+        group_jobs: dict[str, list[str]] = {}
+        for job_id in settles_by_job:
+            job = data["jobs"].get(job_id) or {}
+            key = str(job.get("worktree") or "") or f"job:{job_id}"
+            group_jobs.setdefault(key, []).append(job_id)
+        if not group_jobs:
+            return {"finished": [], "count": 0, "limit": limit}
+        # A feature is the rounds and continuations of one task: every job
+        # that ran in the feature's worktree counts, also the ones that were
+        # only sent back and never resubmitted.
+        sibling_rows = self.store.work_jobs_by_worktree(sorted(group_jobs))
+        sibling_jobs = {str(row["id"]): row for row in sibling_rows}
+        for key, job_ids in group_jobs.items():
+            for sibling in sibling_jobs.values():
+                if str(sibling.get("worktree") or "") == key and sibling["id"] not in job_ids:
+                    job_ids.append(str(sibling["id"]))
+        all_job_ids = sorted({jid for ids in group_jobs.values() for jid in ids})
+        # A feature's whole history can predate the range: pull the commits
+        # and pushes of its jobs over all time.
+        history = self.store.work_events_for_jobs(all_job_ids, ("COMMIT", "PUSHED_RECONCILED"))
+        commits_by_job: dict[str, list[str]] = {}
+        excluded_by_job: dict[str, set[str]] = {}
+        for job_id in all_job_ids:
+            raw = (sibling_jobs.get(job_id) or data["jobs"].get(job_id) or {}).get(
+                "work_excluded_shas_json"
             )
+            shas: set[str] = set()
+            if raw:
+                try:
+                    shas = {str(s) for s in json.loads(raw)}
+                except ValueError:
+                    shas = set()
+            excluded_by_job[job_id] = shas
+        merged_jobs: set[str] = set()
+        push_notes_by_job: dict[str, list[str]] = {}
+        for event in history:
+            job_id = str(event["job_id"])
+            try:
+                payload = json.loads(event["payload_json"] or "{}")
+            except ValueError:
+                payload = {}
+            if event["type"] == "COMMIT":
+                sha = str(payload.get("sha") or "")
+                if sha and sha not in excluded_by_job.get(job_id, set()):
+                    commits_by_job.setdefault(job_id, []).append(sha)
+            elif event["type"] == "PUSHED_RECONCILED":
+                if payload.get("base_ref"):
+                    merged_jobs.add(job_id)
+                note = str(payload.get("note") or "")
+                if note:
+                    push_notes_by_job.setdefault(job_id, []).append(note)
+        reviews_by_job: dict[str, list[dict[str, Any]]] = {}
+        for row in data["reviews"]:
+            reviews_by_job.setdefault(str(row["job_id"]), []).append(row)
+        rows: list[dict[str, Any]] = []
+        for key, job_ids in group_jobs.items():
+            settles = sorted(
+                (settles_by_job[jid][-1][0], settles_by_job[jid][-1][1], jid)
+                for jid in job_ids
+            )
+            last_epoch, last_decision, _last_job_id = settles[-1]
+            finished_at = datetime.fromtimestamp(last_epoch, UTC)
+            if not (from_dt <= finished_at <= to_dt):
+                continue
+            job_rows = [
+                sibling_jobs.get(jid) or data["jobs"].get(jid) or {} for jid in job_ids
+            ]
+            latest = max(job_rows, key=lambda j: str(j.get("created_at") or ""))
+            created = [str(j.get("created_at")) for j in job_rows if j.get("created_at")]
+            first_created = min(created) if created else None
+            title = str(latest.get("title") or "").strip()
+            if not title and latest.get("brief_path"):
+                title = _brief_heading_and_fallback(str(latest["brief_path"]))[0] or ""
+            rounds = sum(len(reviews_by_job.get(jid, [])) for jid in job_ids)
+            rounds = max(rounds, 1)
+            shas = {sha for jid in job_ids for sha in commits_by_job.get(jid, [])}
+            commits_value: int | None = len(shas) if shas else None
+            if commits_value is None and len(job_rows) == 1:
+                saved = job_rows[0].get("commits_on_finish")
+                commits_value = int(saved) if saved is not None else None
+            latest_review = max(
+                (r for jid in job_ids for r in reviews_by_job.get(jid, [])),
+                key=lambda r: (str(r.get("created_at") or ""), int(r.get("round") or 0)),
+                default=None,
+            )
+            verdict_note = None
+            if latest_review is not None:
+                try:
+                    evidence = json.loads(str(latest_review.get("ci_evidence_json") or "{}"))
+                except ValueError:
+                    evidence = {}
+                verdict_note = evidence.get("note") or None
+            note_texts = [str(verdict_note or "")]
+            for jid in job_ids:
+                note_texts.extend(push_notes_by_job.get(jid, []))
+                for r in reviews_by_job.get(jid, []):
+                    try:
+                        evidence = json.loads(str(r.get("ci_evidence_json") or "{}"))
+                    except ValueError:
+                        continue
+                    note_texts.append(str(evidence.get("note") or ""))
+            pr_url = None
+            for text in note_texts:
+                match = _PR_URL_RE.search(text)
+                if match:
+                    pr_url = match.group(0)
+                    break
+            rows.append(
+                {
+                    "feature": key,
+                    "job_ids": sorted(job_ids),
+                    "title": title,
+                    "project": _project_of_worktree(latest.get("worktree")),
+                    "finished_at": finished_at.isoformat(timespec="microseconds"),
+                    "duration_seconds": (
+                        int(last_epoch - _parse_work_iso(first_created).timestamp())
+                        if first_created
+                        else None
+                    ),
+                    "rounds": rounds,
+                    "commits": commits_value,
+                    "decision": last_decision,
+                    "verdict_note": verdict_note,
+                    "pr_url": pr_url,
+                    "merged": True if set(job_ids) & merged_jobs else None,
+                    "deployed": None,
+                    "plan_item": latest.get("plan_item"),
+                }
+            )
+        rows.sort(key=lambda r: str(r["finished_at"]), reverse=True)
+        rows = rows[:limit]
+        return {"finished": rows, "count": len(rows), "limit": limit}
 
-    def _next_period(self, dt: datetime, by: str) -> datetime:
-        """Get next period start."""
-        if by == "hour":
-            return dt + timedelta(hours=1)
-        elif by == "day":
-            return dt + timedelta(days=1)
-        else:  # week
-            return dt + timedelta(weeks=1)
-
-    def _empty_period(
-        self, by: str, period_start: str, project: str | None
-    ) -> dict[str, Any]:
-        """Create an empty period dict."""
+    def _work_source_data(self, from_s: str, to_s: str, now_dt: datetime) -> dict[str, Any]:
+        """Everything the tally needs for a UTC range, loaded in a few queries."""
+        events = self.store.work_events(from_s, to_s)
+        job_ids: set[str] = {str(event["job_id"]) for event in events}
+        attempts = self.store.work_attempts(from_s, to_s)
+        job_ids.update(str(attempt["job_id"]) for attempt in attempts)
+        jobs = {str(row["id"]): row for row in self.store.work_jobs(sorted(job_ids))}
+        route_ids = sorted({str(a["route_id"]) for a in attempts if a.get("route_id")})
+        excluded: dict[str, set[str]] = {}
+        for job in jobs.values():
+            raw = job.get("work_excluded_shas_json")
+            if not raw:
+                continue
+            try:
+                excluded[str(job["id"])] = {str(s) for s in json.loads(raw)}
+            except ValueError:
+                continue
+        # A reconcile that only confirms an older decision is not a new finish.
+        approved_cache: dict[tuple[str, str], bool] = {}
+        for event in events:
+            if event["type"] != "PUSHED_RECONCILED":
+                continue
+            try:
+                payload = json.loads(event["payload_json"] or "{}")
+            except ValueError:
+                continue
+            if str(payload.get("decision")) in ("already_reviewed", "kept_review"):
+                key = (str(event["job_id"]), str(event["created_at"]))
+                if key not in approved_cache:
+                    approved_cache[key] = self.store.job_approved_before(
+                        str(event["job_id"]), str(event["created_at"])
+                    )
         return {
-            "period_start": period_start,
-            "period_type": by,
-            "project": project,
-            "features_finished": 0,
-            "jobs_finished": 0,
-            "accepted": 0,
-            "accepted_with_fixes": 0,
-            "sent_back": 0,
-            "stopped": 0,
-            "commits": 0,
-            "lines_added": 0,
-            "lines_removed": 0,
-            "files_changed": 0,
-            "model_work_seconds": 0,
-            "top_model_1": None,
-            "top_model_2": None,
-            "top_model_3": None,
-            "change": None,
+            "events": events,
+            "jobs": jobs,
+            "attempts": attempts,
+            "models": self.store.work_route_models(route_ids),
+            "reviews": self.store.work_reviews(sorted(job_ids)),
+            "excluded": excluded,
+            "approved_cache": approved_cache,
+            "now": now_dt,
         }
 
-    def _period_change(
-        self, current: dict[str, Any], previous: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Calculate change between two periods."""
-        numeric_fields = [
-            "features_finished",
-            "jobs_finished",
-            "accepted",
-            "accepted_with_fixes",
-            "sent_back",
-            "stopped",
-            "commits",
-            "lines_added",
-            "lines_removed",
-            "files_changed",
-            "model_work_seconds",
-        ]
-        change = {}
-        for field in numeric_fields:
-            curr_val = current.get(field) or 0
-            prev_val = previous.get(field) or 0
-            if prev_val != 0:
-                change[field] = round((curr_val - prev_val) / prev_val * 100, 1)
-            elif curr_val != 0:
-                change[field] = 100.0
-            else:
-                change[field] = 0.0
-        return change
+    def _work_classify(
+        self, data: dict[str, Any], project: str | None
+    ) -> tuple[
+        dict[str, list[tuple[float, str]]], list[float], list[float], list[tuple[float, str, str]]
+    ]:
+        """Sort the loaded events into settles, sent-backs, stops, and commits.
 
-    def _calculate_totals(self, periods: list[dict[str, Any]]) -> dict[str, Any]:
-        """Calculate totals across all periods."""
-        numeric_fields = [
-            "features_finished",
-            "jobs_finished",
-            "accepted",
-            "accepted_with_fixes",
-            "sent_back",
-            "stopped",
-            "commits",
-            "lines_added",
-            "lines_removed",
-            "files_changed",
-            "model_work_seconds",
-        ]
-        totals = {field: 0 for field in numeric_fields}
-        for p in periods:
-            for field in numeric_fields:
-                totals[field] += p.get(field) or 0
-        return totals
+        Settles are (epoch, decision) pairs per job; a job's finish is its
+        earliest settle. Sent-backs and stops are the epochs of rejected
+        verdicts and cancellations. Commits are (epoch, job_id, sha).
+        """
+        settles: dict[str, list[tuple[float, str]]] = {}
+        sent_back: list[float] = []
+        stopped: list[float] = []
+        commits: list[tuple[float, str, str]] = []
+        approved_cache = data["approved_cache"]
+        for event in data["events"]:
+            job_id = str(event["job_id"])
+            job = data["jobs"].get(job_id)
+            if project and _project_of_worktree(job.get("worktree") if job else None) != project:
+                continue
+            event_type = str(event["type"])
+            epoch = _parse_work_iso(str(event["created_at"])).timestamp()
+            try:
+                payload = json.loads(event["payload_json"] or "{}")
+            except ValueError:
+                payload = {}
+            if event_type == "CANCELLED":
+                stopped.append(epoch)
+            elif event_type == "REVIEWED":
+                decision = str(payload.get("decision") or "")
+                if decision == "rejected":
+                    sent_back.append(epoch)
+                elif decision in ("accepted", "accepted_with_fixes"):
+                    settles.setdefault(job_id, []).append((epoch, decision))
+            elif event_type == "AI_REVIEW_APPROVED":
+                settles.setdefault(job_id, []).append((epoch, "accepted"))
+            elif event_type == "PUSHED_RECONCILED":
+                decision = str(payload.get("decision") or "")
+                if decision == "committed_and_pushed":
+                    settles.setdefault(job_id, []).append((epoch, "committed_and_pushed"))
+                elif decision in ("already_reviewed", "kept_review"):
+                    # Only a new finish when no earlier decision was accepted.
+                    if not approved_cache.get((job_id, str(event["created_at"]))):
+                        settles.setdefault(job_id, []).append((epoch, "committed_and_pushed"))
+            elif event_type == "COMMIT":
+                commits.append((epoch, job_id, str(payload.get("sha") or "")))
+        return settles, sent_back, stopped, commits
+
+    def _work_aggregate(
+        self,
+        bounds: list[tuple[datetime, datetime]],
+        data: dict[str, Any],
+        project: str | None,
+        tz_info: ZoneInfo,
+        by: str,
+    ) -> list[dict[str, Any]]:
+        """One metric row per (start, end) bound, from the loaded data."""
+        settles_by_job, sent_back, stopped, commits = self._work_classify(data, project)
+        starts = [b[0].timestamp() for b in bounds]
+        ends = [b[1].timestamp() for b in bounds]
+        count = len(bounds)
+
+        def period_index(epoch: float) -> int | None:
+            index = bisect.bisect_right(starts, epoch) - 1
+            if index < 0 or index >= count or epoch >= ends[index]:
+                return None
+            return index
+
+        rows: list[dict[str, Any]] = [_work_metrics_new() for _ in range(count)]
+        model_seconds: list[dict[str, int]] = [{} for _ in range(count)]
+        jobs = data["jobs"]
+        excluded = data["excluded"]
+
+        # Finishes: each job counts once, at its earliest settle. A feature is
+        # the worktree the job ran in, so the rounds of one task count once.
+        seen_features: set[tuple[int, str]] = set()
+        for job_id, entries in settles_by_job.items():
+            entries.sort()
+            epoch, decision = entries[0]
+            index = period_index(epoch)
+            if index is None:
+                continue
+            row = rows[index]
+            row["jobs_finished"] += 1
+            if decision == "accepted":
+                row["accepted"] += 1
+            elif decision == "accepted_with_fixes":
+                row["accepted_with_fixes"] += 1
+            else:
+                row["committed_and_pushed"] += 1
+            job = jobs.get(job_id) or {}
+            worktree = str(job.get("worktree") or "") or f"job:{job_id}"
+            if (index, worktree) not in seen_features:
+                seen_features.add((index, worktree))
+                row["features_finished"] += 1
+            # Lines and files come from the stats saved at finish; a job whose
+            # numbers were never saved makes the period unknown, not zero.
+            for field, column in (
+                ("lines_added", "lines_added_on_finish"),
+                ("lines_removed", "lines_removed_on_finish"),
+                ("files_changed", "files_changed_on_finish"),
+            ):
+                value = job.get(column)
+                if row[field] is None:
+                    continue
+                if value is None:
+                    row[field] = None
+                else:
+                    row[field] = int(row[field]) + int(value)
+        for epoch in sent_back:
+            index = period_index(epoch)
+            if index is not None:
+                rows[index]["sent_back"] += 1
+        for epoch in stopped:
+            index = period_index(epoch)
+            if index is not None:
+                rows[index]["stopped"] += 1
+        # Commits: once by sha, however many events carry it; merge commits
+        # and commits that came in from the main branch never count.
+        seen_shas: set[str] = set()
+        for epoch, job_id, sha in commits:
+            if sha:
+                if sha in excluded.get(job_id, ()):
+                    continue
+                if sha in seen_shas:
+                    continue
+                seen_shas.add(sha)
+            index = period_index(epoch)
+            if index is not None:
+                rows[index]["commits"] += 1
+        # Hours the models worked: attempt time clamped to each period.
+        now_dt = data["now"]
+        for attempt in data["attempts"]:
+            job = jobs.get(str(attempt["job_id"]))
+            if project and _project_of_worktree(job.get("worktree") if job else None) != project:
+                continue
+            start_epoch = _parse_work_iso(str(attempt["started_at"])).timestamp()
+            ended = attempt.get("ended_at")
+            end_epoch = _parse_work_iso(str(ended)).timestamp() if ended else now_dt.timestamp()
+            if end_epoch < start_epoch:
+                end_epoch = start_epoch
+            model = data["models"].get(str(attempt.get("route_id") or "")) or _WORK_UNKNOWN_MODEL
+            first = max(bisect.bisect_right(starts, start_epoch) - 1, 0)
+            for index in range(first, count):
+                if starts[index] >= end_epoch:
+                    break
+                if ends[index] <= start_epoch:
+                    continue
+                overlap = min(end_epoch, ends[index]) - max(start_epoch, starts[index])
+                if overlap <= 0:
+                    continue
+                seconds = int(overlap)
+                rows[index]["model_work_seconds"] += seconds
+                model_seconds[index][model] = model_seconds[index].get(model, 0) + seconds
+        for index, row in enumerate(rows):
+            top = sorted(model_seconds[index].items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+            row["top_models"] = [{"model": m, "seconds": s} for m, s in top if s > 0]
+            start, end = bounds[index]
+            row["period_start"] = start.astimezone(UTC).isoformat(timespec="microseconds")
+            row["period_end"] = end.astimezone(UTC).isoformat(timespec="microseconds")
+            local = start.astimezone(tz_info)
+            if by == "hour":
+                row["label"] = local.strftime("%Y-%m-%d %H:%M")
+            elif by == "day":
+                row["label"] = local.strftime("%Y-%m-%d")
+            else:
+                row["label"] = "week of " + local.strftime("%Y-%m-%d")
+        return rows
+
+
+# ---------------------------------------------------------------- work helpers
+
+#: The widest range one /api/work call may span, counted in periods.
+WORK_MAX_PERIODS = 1000
+#: The numeric fields a period row and the totals carry.
+_WORK_NUMERIC_FIELDS = (
+    "features_finished",
+    "jobs_finished",
+    "accepted",
+    "accepted_with_fixes",
+    "committed_and_pushed",
+    "sent_back",
+    "stopped",
+    "commits",
+    "lines_added",
+    "lines_removed",
+    "files_changed",
+    "model_work_seconds",
+)
+#: The model name shown for attempt time whose route is gone.
+_WORK_UNKNOWN_MODEL = "unknown"
+#: A pull request link named in a verdict note or the reconcile step.
+_PR_URL_RE = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+")
+
+
+def _parse_work_iso(value: str) -> datetime:
+    """Parse a persisted or supplied ISO timestamp; a naive value is UTC."""
+    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def _project_of_worktree(worktree: str | None) -> str | None:
+    """The project a job belongs to: the worktree's own directory name.
+
+    Derived from the stored string, so it survives deletion of the worktree.
+    """
+    cleaned = str(worktree or "").strip().rstrip("/")
+    if not cleaned:
+        return None
+    return Path(cleaned).name or None
+
+
+def _work_metrics_new() -> dict[str, Any]:
+    row: dict[str, Any] = {name: 0 for name in _WORK_NUMERIC_FIELDS}
+    row["top_models"] = []
+    return row
+
+
+def _work_delta(current: Any, previous: Any) -> int | None:
+    """The change of one metric; unknown on either side stays unknown."""
+    if current is None or previous is None:
+        return None
+    return int(current) - int(previous)
+
+
+def _work_sum_periods(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Totals across period rows; any unknown number makes the total unknown."""
+    totals: dict[str, Any] = {name: 0 for name in _WORK_NUMERIC_FIELDS}
+    for row in rows:
+        for name in _WORK_NUMERIC_FIELDS:
+            value = row.get(name)
+            if totals[name] is None:
+                continue
+            if value is None:
+                totals[name] = None
+            else:
+                totals[name] = int(totals[name]) + int(value)
+    return totals
+
+
+def _work_period_bounds(
+    by: str, from_dt: datetime, to_dt: datetime, tz_info: ZoneInfo
+) -> list[tuple[datetime, datetime]]:
+    """Every period window touching [from_dt, to_dt], in the person's zone.
+
+    Days run local midnight to local midnight, so a clock-change day is 23 or
+    25 hours and stays right; weeks start on Monday. Hours step in absolute
+    time, so a short day simply has fewer of them.
+    """
+    out: list[tuple[datetime, datetime]] = []
+    if by == "hour":
+        current = from_dt.astimezone(tz_info).replace(minute=0, second=0, microsecond=0)
+        while current < to_dt:
+            out.append((current, current + timedelta(hours=1)))
+            current = current + timedelta(hours=1)
+        return out
+    if by == "day":
+        day = from_dt.astimezone(tz_info).date()
+        last = to_dt.astimezone(tz_info).date()
+        while day < last:
+            start = datetime(day.year, day.month, day.day, tzinfo=tz_info)
+            following = day + timedelta(days=1)
+            end = datetime(following.year, following.month, following.day, tzinfo=tz_info)
+            out.append((start, end))
+            day = following
+        return out
+    monday = from_dt.astimezone(tz_info).date()
+    monday -= timedelta(days=monday.weekday())
+    while True:
+        start = datetime(monday.year, monday.month, monday.day, tzinfo=tz_info)
+        if start >= to_dt:
+            return out
+        following = monday + timedelta(days=7)
+        end = datetime(following.year, following.month, following.day, tzinfo=tz_info)
+        out.append((start, end))
+        monday = following
+
+
+def _previous_work_period_bound(
+    by: str, start: datetime, tz_info: ZoneInfo
+) -> tuple[datetime, datetime]:
+    """The period immediately before ``start``, for the first row's change."""
+    if by == "hour":
+        return (start - timedelta(hours=1), start)
+    if by == "day":
+        day = start.astimezone(tz_info).date() - timedelta(days=1)
+    else:
+        day = start.astimezone(tz_info).date() - timedelta(days=7)
+    return (datetime(day.year, day.month, day.day, tzinfo=tz_info), start)

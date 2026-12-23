@@ -40,10 +40,22 @@ def test_migrations_apply_in_order_and_record_version(tmp_path):
         "review_comments",
         "task_files",
         "task_file_items",
-        "work_periods",
-        "work_finished",
     ):
         assert required in tables
+    # Migration 019 adds the work-done tally columns; the tally itself is
+    # computed on read, so no aggregate table is stored.
+    job_columns = {row["name"] for row in store.fetchall("PRAGMA table_info(jobs)")}
+    for column in (
+        "commits_on_finish",
+        "lines_added_on_finish",
+        "lines_removed_on_finish",
+        "files_changed_on_finish",
+        "work_seconds_on_finish",
+        "work_excluded_shas_json",
+        "work_stats_backfilled",
+        "plan_item",
+    ):
+        assert column in job_columns
     store.close()
 
 

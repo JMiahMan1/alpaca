@@ -78,7 +78,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -1809,26 +1809,31 @@ def create_app(
     @app.get("/api/work", dependencies=auth)
     def work_endpoint(
         by: str = "day",
-        from_iso: str | None = None,
-        to_iso: str | None = None,
         project: str | None = None,
         tz: str = "UTC",
+        from_iso: str | None = Query(None, alias="from"),
+        to_iso: str | None = Query(None, alias="to"),
     ) -> dict[str, Any]:
-        """Get work aggregates by hour, day, or week."""
+        """The work-done tally: one row per hour, day, or week."""
         try:
             return curator.get_work(by=by, from_iso=from_iso, to_iso=to_iso, project=project, tz=tz)
-        except ValueError as e:
-            raise HTTPException(status_code=422, detail=str(e))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/work/finished", dependencies=auth)
     def work_finished_endpoint(
-        from_iso: str | None = None,
-        to_iso: str | None = None,
         project: str | None = None,
         limit: int = 100,
+        from_iso: str | None = Query(None, alias="from"),
+        to_iso: str | None = Query(None, alias="to"),
     ) -> dict[str, Any]:
-        """Get finished features list."""
-        return curator.get_work_finished(from_iso=from_iso, to_iso=to_iso, project=project, limit=limit)
+        """The finished features, newest first."""
+        try:
+            return curator.get_work_finished(
+                from_iso=from_iso, to_iso=to_iso, project=project, limit=limit
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/curate", dependencies=auth)
     async def curate(request: Request) -> dict[str, Any]:

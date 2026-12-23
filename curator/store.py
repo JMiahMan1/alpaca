@@ -642,10 +642,15 @@ def _migration_017(conn: sqlite3.Connection) -> None:
     )
 
 
-def _migration_018(conn: sqlite3.Connection) -> None:
-    # Work tracking: per-job commit and line stats saved at finish so they
-    # survive worktree deletion. Plus period aggregates for the /api/work
-    # endpoint and a finished-features view.
+def _migration_019(conn: sqlite3.Connection) -> None:
+    # Work done tally (docs/MODEL_CURATOR.md): commit and line stats saved on
+    # the job when it finishes, so the numbers survive deletion of the
+    # worktree; the shas that must not count (merges, commits that came in
+    # from the main branch); a plan-item heading given at submission; and the
+    # per-subscription switches for the daily and weekly work summaries.
+    # Numbered 019 because 018 belongs to the cost-tracking migration already
+    # on origin/main; the tally itself is computed from jobs, job_events,
+    # attempts and reviews on every read, so no aggregate table is stored.
     conn.executescript(
         """
         ALTER TABLE jobs ADD COLUMN commits_on_finish INTEGER;
@@ -653,50 +658,14 @@ def _migration_018(conn: sqlite3.Connection) -> None:
         ALTER TABLE jobs ADD COLUMN lines_removed_on_finish INTEGER;
         ALTER TABLE jobs ADD COLUMN files_changed_on_finish INTEGER;
         ALTER TABLE jobs ADD COLUMN work_seconds_on_finish INTEGER;
+        ALTER TABLE jobs ADD COLUMN work_excluded_shas_json TEXT;
+        ALTER TABLE jobs ADD COLUMN work_stats_backfilled INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE jobs ADD COLUMN plan_item TEXT;
-
-        CREATE TABLE work_periods (
-            id TEXT PRIMARY KEY,
-            period_start TEXT NOT NULL,
-            period_end TEXT NOT NULL,
-            period_type TEXT NOT NULL,  -- 'hour', 'day', 'week'
-            project TEXT,
-            features_finished INTEGER NOT NULL DEFAULT 0,
-            jobs_finished INTEGER NOT NULL DEFAULT 0,
-            accepted INTEGER NOT NULL DEFAULT 0,
-            accepted_with_fixes INTEGER NOT NULL DEFAULT 0,
-            sent_back INTEGER NOT NULL DEFAULT 0,
-            stopped INTEGER NOT NULL DEFAULT 0,
-            commits INTEGER NOT NULL DEFAULT 0,
-            lines_added INTEGER NOT NULL DEFAULT 0,
-            lines_removed INTEGER NOT NULL DEFAULT 0,
-            files_changed INTEGER NOT NULL DEFAULT 0,
-            model_work_seconds INTEGER NOT NULL DEFAULT 0,
-            top_model_1 TEXT,
-            top_model_2 TEXT,
-            top_model_3 TEXT,
-            created_at TEXT NOT NULL,
-            UNIQUE(period_start, period_type, project)
-        );
-        CREATE INDEX work_periods_start ON work_periods(period_start, period_type, project);
-
-        CREATE TABLE work_finished (
-            id TEXT PRIMARY KEY,
-            job_id TEXT NOT NULL,
-            title TEXT NOT NULL,
-            project TEXT,
-            finished_at TEXT NOT NULL,
-            duration_seconds INTEGER NOT NULL,
-            rounds INTEGER NOT NULL DEFAULT 0,
-            commits INTEGER NOT NULL DEFAULT 0,
-            verdict_note TEXT,
-            pr_url TEXT,
-            merged_deployed INTEGER NOT NULL DEFAULT 0,
-            plan_item TEXT,
-            created_at TEXT NOT NULL
-        );
-        CREATE INDEX work_finished_job ON work_finished(job_id);
-        CREATE INDEX work_finished_at ON work_finished(finished_at DESC);
+        ALTER TABLE job_subscriptions ADD COLUMN work_summaries INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE job_subscriptions ADD COLUMN last_work_summary_daily_at TEXT;
+        ALTER TABLE job_subscriptions ADD COLUMN last_work_summary_weekly_at TEXT;
+        CREATE INDEX job_events_type_created ON job_events(type, created_at);
+        CREATE INDEX attempts_started_at ON attempts(started_at);
         """
     )
 
@@ -719,7 +688,7 @@ _MIGRATIONS: Sequence = (
     _migration_015,
     _migration_016,
     _migration_017,
-    _migration_018,
+    _migration_019,
 )
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API
@@ -1933,178 +1902,188 @@ class Store:
         )
 
     # ------------------------------------------------------- work tracking
+    # The work-done tally reads jobs, job_events, attempts and reviews
+    # directly on every request, so nothing is materialised and a job that
+    # changes state can never leave a stale aggregate behind. The store only
+    # offers the pieces: finish stats saved on the job when it finishes (they
+    # survive deletion of the worktree), the event and attempt windows the API
+    # aggregates, and the plan-item heading. A number that was never saved
+    # stays NULL: unknown, never an invented zero.
     def save_job_finish_stats(
         self,
         job_id: str,
-        commits: int,
-        lines_added: int,
-        lines_removed: int,
-        files_changed: int,
-        work_seconds: int,
+        *,
+        commits: int | None,
+        lines_added: int | None,
+        lines_removed: int | None,
+        files_changed: int | None,
+        work_seconds: int | None,
+        excluded_shas: Sequence[str] | None = None,
     ) -> None:
-        """Save commit and line stats on job finish so they survive worktree deletion."""
+        """Save commit and line stats on the job when it finishes.
+
+        ``excluded_shas`` are the shas that must not count in the tally:
+        merge commits and commits that came in from the main branch.
+        """
         self.execute(
-            "UPDATE jobs SET commits_on_finish=?, lines_added_on_finish=?, lines_removed_on_finish=?, "
-            "files_changed_on_finish=?, work_seconds_on_finish=? WHERE id=?",
-            (commits, lines_added, lines_removed, files_changed, work_seconds, job_id),
+            "UPDATE jobs SET commits_on_finish=?, lines_added_on_finish=?, lines_removed_on_finish=?,"
+            " files_changed_on_finish=?, work_seconds_on_finish=?, work_excluded_shas_json=? WHERE id=?",
+            (
+                commits,
+                lines_added,
+                lines_removed,
+                files_changed,
+                work_seconds,
+                json.dumps(list(excluded_shas)) if excluded_shas is not None else None,
+                job_id,
+            ),
         )
 
     def get_job_finish_stats(self, job_id: str) -> dict[str, Any] | None:
-        """Get saved finish stats for a job."""
+        """The saved finish stats for a job, or None when the job is unknown."""
         return self.fetchone(
-            "SELECT commits_on_finish, lines_added_on_finish, lines_removed_on_finish, "
-            "files_changed_on_finish, work_seconds_on_finish FROM jobs WHERE id=?",
+            "SELECT commits_on_finish, lines_added_on_finish, lines_removed_on_finish,"
+            " files_changed_on_finish, work_seconds_on_finish, work_excluded_shas_json"
+            " FROM jobs WHERE id=?",
             (job_id,),
         )
 
-    def upsert_work_period(
-        self,
-        period_start: str,
-        period_end: str,
-        period_type: str,
-        project: str | None,
-        stats: dict[str, Any],
-        now_iso: str,
-    ) -> None:
-        """Upsert a work period aggregate."""
-        period_id = new_id("wp")
-        self.execute(
-            """INSERT INTO work_periods (id, period_start, period_end, period_type, project,
-                features_finished, jobs_finished, accepted, accepted_with_fixes, sent_back, stopped,
-                commits, lines_added, lines_removed, files_changed, model_work_seconds,
-                top_model_1, top_model_2, top_model_3, created_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(period_start, period_type, project) DO UPDATE SET
-                    period_end=excluded.period_end,
-                    features_finished=excluded.features_finished,
-                    jobs_finished=excluded.jobs_finished,
-                    accepted=excluded.accepted,
-                    accepted_with_fixes=excluded.accepted_with_fixes,
-                    sent_back=excluded.sent_back,
-                    stopped=excluded.stopped,
-                    commits=excluded.commits,
-                    lines_added=excluded.lines_added,
-                    lines_removed=excluded.lines_removed,
-                    files_changed=excluded.files_changed,
-                    model_work_seconds=excluded.model_work_seconds,
-                    top_model_1=excluded.top_model_1,
-                    top_model_2=excluded.top_model_2,
-                    top_model_3=excluded.top_model_3""",
-            (
-                period_id,
-                period_start,
-                period_end,
-                period_type,
-                project,
-                stats.get("features_finished", 0),
-                stats.get("jobs_finished", 0),
-                stats.get("accepted", 0),
-                stats.get("accepted_with_fixes", 0),
-                stats.get("sent_back", 0),
-                stats.get("stopped", 0),
-                stats.get("commits", 0),
-                stats.get("lines_added", 0),
-                stats.get("lines_removed", 0),
-                stats.get("files_changed", 0),
-                stats.get("model_work_seconds", 0),
-                stats.get("top_model_1"),
-                stats.get("top_model_2"),
-                stats.get("top_model_3"),
-                now_iso,
-            ),
+    def mark_work_stats_backfilled(self, job_id: str) -> None:
+        """Remember that a job's finish stats were filled in, or tried once."""
+        self.execute("UPDATE jobs SET work_stats_backfilled=1 WHERE id=?", (job_id,))
+
+    def jobs_needing_work_stats(self, limit: int) -> list[dict[str, Any]]:
+        """Done jobs whose finish stats were never saved or attempted."""
+        return self.fetchall(
+            "SELECT id, worktree, base_sha FROM jobs"
+            " WHERE work_stats_backfilled=0 AND state='done'"
+            " ORDER BY updated_at LIMIT ?",
+            (limit,),
         )
 
-    def get_work_periods(
-        self,
-        period_type: str,
-        from_iso: str,
-        to_iso: str,
-        project: str | None,
-    ) -> list[dict[str, Any]]:
-        """Get work periods for a range."""
-        sql = "SELECT * FROM work_periods WHERE period_type=? AND period_start >= ? AND period_start <= ?"
-        params = [period_type, from_iso, to_iso]
-        if project:
-            sql += " AND project=?"
-            params.append(project)
-        sql += " ORDER BY period_start"
-        return self.fetchall(sql, params)
-
-    def get_work_period_before(
-        self,
-        period_type: str,
-        before_iso: str,
-        project: str | None,
-    ) -> dict[str, Any] | None:
-        """Get the work period immediately before a given time."""
-        sql = "SELECT * FROM work_periods WHERE period_type=? AND period_start < ?"
-        params = [period_type, before_iso]
-        if project:
-            sql += " AND project=?"
-            params.append(project)
-        sql += " ORDER BY period_start DESC LIMIT 1"
-        return self.fetchone(sql, params)
-
-    def add_work_finished(
-        self,
-        job_id: str,
-        title: str,
-        project: str | None,
-        finished_at: str,
-        duration_seconds: int,
-        rounds: int,
-        commits: int,
-        verdict_note: str | None,
-        pr_url: str | None,
-        merged_deployed: int,
-        plan_item: str | None,
-        now_iso: str,
-    ) -> None:
-        """Record a finished feature."""
-        finished_id = new_id("wf")
+    def set_plan_item(self, job_id: str, plan_item: str) -> None:
+        """The heading in the project's plan file a finished job matches."""
         self.execute(
-            """INSERT INTO work_finished (id, job_id, title, project, finished_at, duration_seconds,
-                rounds, commits, verdict_note, pr_url, merged_deployed, plan_item, created_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                finished_id,
-                job_id,
-                title,
-                project,
-                finished_at,
-                duration_seconds,
-                rounds,
-                commits,
-                verdict_note,
-                pr_url,
-                merged_deployed,
-                plan_item,
-                now_iso,
-            ),
+            "UPDATE jobs SET plan_item=? WHERE id=?", (plan_item.strip()[:500] or None, job_id)
         )
 
-    def get_work_finished(
-        self,
-        from_iso: str | None = None,
-        to_iso: str | None = None,
-        project: str | None = None,
-        limit: int = 100,
-    ) -> list[dict[str, Any]]:
-        """Get finished features, newest first."""
-        sql = "SELECT * FROM work_finished WHERE 1=1"
-        params: list[Any] = []
-        if from_iso:
-            sql += " AND finished_at >= ?"
-            params.append(from_iso)
-        if to_iso:
-            sql += " AND finished_at <= ?"
-            params.append(to_iso)
-        if project:
-            sql += " AND project=?"
-            params.append(project)
-        sql += " ORDER BY finished_at DESC LIMIT ?"
-        params.append(limit)
-        return self.fetchall(sql, params)
+    def job_approved_before(self, job_id: str, before_iso: str) -> bool:
+        """Whether a person or the AI already accepted the job at or before a time.
+
+        A reconcile that only confirms an older decision must not count the
+        job as finished a second time, in a later period.
+        """
+        rows = self.fetchall(
+            "SELECT type, payload_json FROM job_events"
+            " WHERE job_id=? AND type IN ('REVIEWED', 'AI_REVIEW_APPROVED', 'PUSHED_RECONCILED')"
+            " AND created_at <= ?",
+            (job_id, before_iso),
+        )
+        for row in rows:
+            event_type = str(row["type"])
+            if event_type == "AI_REVIEW_APPROVED":
+                return True
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except ValueError:
+                continue
+            decision = str(payload.get("decision") or "")
+            if event_type == "REVIEWED" and decision in ("accepted", "accepted_with_fixes"):
+                return True
+            if event_type == "PUSHED_RECONCILED" and decision == "committed_and_pushed":
+                return True
+        return False
+
+    def work_events(self, from_iso: str, to_iso: str) -> list[dict[str, Any]]:
+        """The job events the work tally reads inside a UTC range, oldest first."""
+        return self.fetchall(
+            "SELECT job_id, type, payload_json, created_at FROM job_events"
+            " WHERE type IN ('COMMIT', 'REVIEWED', 'AI_REVIEW_APPROVED', 'PUSHED_RECONCILED', 'CANCELLED')"
+            " AND created_at >= ? AND created_at <= ?"
+            " ORDER BY created_at, job_id, sequence",
+            (from_iso, to_iso),
+        )
+
+    def work_events_for_jobs(self, job_ids: Sequence[str], types: Sequence[str]) -> list[dict[str, Any]]:
+        """Events of the given types for a set of jobs, over all time.
+
+        The finished-features list needs a feature's whole commit and push
+        history, which can predate the queried range.
+        """
+        if not job_ids or not types:
+            return []
+        job_marks = ", ".join("?" for _ in job_ids)
+        type_marks = ", ".join("?" for _ in types)
+        return self.fetchall(
+            "SELECT job_id, type, payload_json, created_at FROM job_events"
+            f" WHERE job_id IN ({job_marks}) AND type IN ({type_marks})"
+            " ORDER BY job_id, created_at, sequence",
+            [*job_ids, *types],
+        )
+
+    def work_jobs(self, job_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """The job rows the tally needs for a set of ids."""
+        if not job_ids:
+            return []
+        marks = ", ".join("?" for _ in job_ids)
+        return self.fetchall(
+            "SELECT id, worktree, title, brief_path, created_at, state, plan_item,"
+            " commits_on_finish, lines_added_on_finish, lines_removed_on_finish,"
+            " files_changed_on_finish, work_seconds_on_finish, work_excluded_shas_json"
+            f" FROM jobs WHERE id IN ({marks})",
+            list(job_ids),
+        )
+
+    def work_jobs_by_worktree(self, worktrees: Sequence[str]) -> list[dict[str, Any]]:
+        """Every job that ran in the given worktrees, the feature's rounds."""
+        if not worktrees:
+            return []
+        marks = ", ".join("?" for _ in worktrees)
+        return self.fetchall(
+            "SELECT id, worktree, title, brief_path, created_at, state, plan_item,"
+            " commits_on_finish, lines_added_on_finish, lines_removed_on_finish,"
+            " files_changed_on_finish, work_seconds_on_finish, work_excluded_shas_json"
+            f" FROM jobs WHERE worktree IN ({marks}) ORDER BY created_at, id",
+            list(worktrees),
+        )
+
+    def work_attempts(self, from_iso: str, to_iso: str) -> list[dict[str, Any]]:
+        """Attempts overlapping a UTC range, each with its job's worktree."""
+        return self.fetchall(
+            "SELECT a.job_id, a.route_id, a.started_at, a.ended_at, j.worktree"
+            " FROM attempts a JOIN jobs j ON j.id = a.job_id"
+            " WHERE a.started_at <= ? AND (a.ended_at IS NULL OR a.ended_at >= ?)"
+            " ORDER BY a.started_at",
+            (to_iso, from_iso),
+        )
+
+    def work_reviews(self, job_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """Review rows for a set of jobs, oldest round first per job."""
+        if not job_ids:
+            return []
+        marks = ", ".join("?" for _ in job_ids)
+        return self.fetchall(
+            "SELECT job_id, round, decision, ci_evidence_json, created_at FROM reviews"
+            f" WHERE job_id IN ({marks}) ORDER BY job_id, round",
+            list(job_ids),
+        )
+
+    def work_route_models(self, route_ids: Sequence[str]) -> dict[str, str]:
+        """Map route id to the model name the route serves."""
+        if not route_ids:
+            return {}
+        marks = ", ".join("?" for _ in route_ids)
+        rows = self.fetchall(
+            f"SELECT id, native_id FROM routes WHERE id IN ({marks})", list(route_ids)
+        )
+        return {str(r["id"]): str(r["native_id"] or r["id"]) for r in rows}
+
+    def work_tree(self) -> list[str]:
+        """Every distinct worktree string on record, for the project list."""
+        rows = self.fetchall(
+            "SELECT DISTINCT worktree FROM jobs WHERE worktree IS NOT NULL AND worktree <> ''"
+        )
+        return [str(r["worktree"]) for r in rows]
 
 
 def env_flag(name: str, default: bool = False) -> bool:

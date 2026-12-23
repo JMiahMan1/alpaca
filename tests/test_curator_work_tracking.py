@@ -1,73 +1,536 @@
-"""Tests for work tracking, /api/work, /api/work/finished, and aggregates."""
+"""Work done tally: /api/work, /api/work/finished, and honest counting.
+
+The tally is computed on read from jobs, job_events, attempts and reviews;
+these tests seed a real store with made-up jobs and check the periods, the
+clock-change days, the feature grouping, and the speed on a realistic
+history.
+"""
 
 from __future__ import annotations
 
+import json
+import time
 from datetime import UTC, datetime, timedelta
+
 import pytest
 
-from curator.store import Store
 from curator.api import CuratorAPI
+from curator.store import Store
+
+WT_ALPHA = "/repos/alpha"
+WT_BETA = "/repos/beta"
 
 
-def test_work_tracking_api_and_store(tmp_path):
-    store = Store(tmp_path / "curator.db")
-    api = CuratorAPI(store=store)
-
-    # 1. Add finished feature
-    now_iso = datetime.now(UTC).isoformat(timespec="microseconds")
-    store.add_work_finished(
-        job_id="job_123",
-        title="Fix important bug",
-        project="alpaca",
-        finished_at=now_iso,
-        duration_seconds=300,
-        rounds=1,
-        commits=2,
-        verdict_note="Looks great",
-        pr_url="https://github.com/org/repo/pull/1",
-        merged_deployed=1,
-        plan_item="Bug fixing",
-        now_iso=now_iso,
+def iso(year: int, month: int, day: int, hour: int = 0, minute: int = 0, second: int = 0) -> str:
+    """A stored UTC timestamp, the same shape utc_now_iso writes."""
+    return datetime(year, month, day, hour, minute, second, tzinfo=UTC).isoformat(
+        timespec="microseconds"
     )
 
-    finished_res = api.get_work_finished(project="alpaca")
-    assert len(finished_res["finished"]) == 1
-    feat = finished_res["finished"][0]
-    assert feat["title"] == "Fix important bug"
-    assert feat["project"] == "alpaca"
-    assert feat["rounds"] == 1
-    assert feat["commits"] == 2
-    assert feat["merged_deployed"] == 1
 
-    # 2. Test work periods aggregate
-    start_iso = (datetime.now(UTC) - timedelta(days=2)).isoformat(timespec="microseconds")
-    end_iso = (datetime.now(UTC) + timedelta(days=2)).isoformat(timespec="microseconds")
+@pytest.fixture
+def store(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    yield store
+    store.close()
 
-    # Insert a work period directly
+
+@pytest.fixture
+def api(store):
+    return CuratorAPI(store=store)
+
+
+def add_job(
+    store: Store,
+    job_id: str,
+    worktree: str,
+    created_at: str,
+    *,
+    state: str = "done",
+    title: str | None = None,
+    plan_item: str | None = None,
+    stats: dict[str, int | None] | None = None,
+    excluded: list[str] | None = None,
+) -> None:
     store.execute(
-        """INSERT INTO work_periods (id, period_start, period_end, period_type, project,
-            features_finished, jobs_finished, accepted, accepted_with_fixes, sent_back, stopped,
-            commits, lines_added, lines_removed, files_changed, model_work_seconds,
-            top_model_1, created_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        "INSERT INTO jobs (id, repo_id, worktree, state, created_at, updated_at, title,"
+        " plan_item, commits_on_finish, lines_added_on_finish, lines_removed_on_finish,"
+        " files_changed_on_finish, work_seconds_on_finish, work_excluded_shas_json)"
+        " VALUES (?, 'local', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
-            "wp_1",
-            now_iso[:10] + "T00:00:00.000000",
-            now_iso[:10] + "T23:59:59.000000",
-            "day",
-            "alpaca",
-            1, 1, 1, 0, 0, 0,
-            2, 50, 10, 3, 300,
-            "qwen",
-            now_iso,
+            job_id,
+            worktree,
+            state,
+            created_at,
+            created_at,
+            title,
+            plan_item,
+            None if stats is None else stats.get("commits"),
+            None if stats is None else stats.get("lines_added"),
+            None if stats is None else stats.get("lines_removed"),
+            None if stats is None else stats.get("files_changed"),
+            None if stats is None else stats.get("work_seconds"),
+            json.dumps(excluded) if excluded else None,
         ),
     )
 
-    work_res = api.get_work(by="day", from_iso=start_iso, to_iso=end_iso, project="alpaca")
-    assert len(work_res["periods"]) >= 1
-    totals = work_res["totals"]
-    assert totals["features_finished"] == 1
-    assert totals["commits"] == 2
-    assert totals["lines_added"] == 50
 
-    store.close()
+def add_event(
+    store: Store, job_id: str, sequence: int, event_type: str, payload: dict, created_at: str
+) -> None:
+    store.execute(
+        "INSERT INTO job_events (job_id, sequence, type, payload_json, created_at)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (job_id, sequence, event_type, json.dumps(payload), created_at),
+    )
+
+
+def add_review(
+    store: Store,
+    job_id: str,
+    round_: int,
+    decision: str,
+    created_at: str,
+    note: str | None = None,
+) -> None:
+    evidence = json.dumps({"note": note}) if note else None
+    store.execute(
+        "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (job_id, round_, decision, evidence, created_at),
+    )
+
+
+def seed_model(store: Store, route_id: str, native_id: str) -> None:
+    store.execute(
+        "INSERT INTO providers (id, adapter, created_at) VALUES (?, 'test', ?)",
+        (f"prov_{route_id}", iso(2026, 1, 1)),
+    )
+    store.execute(
+        "INSERT INTO models (id, created_at) VALUES (?, ?)", (f"mod_{route_id}", iso(2026, 1, 1))
+    )
+    store.execute(
+        "INSERT INTO routes (id, provider_id, model_id, native_id, first_seen_at, last_seen_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (route_id, f"prov_{route_id}", f"mod_{route_id}", native_id, iso(2026, 1, 1),
+         iso(2026, 1, 1)),
+    )
+
+
+def add_attempt(
+    store: Store,
+    attempt_id: str,
+    job_id: str,
+    route_id: str,
+    started_at: str,
+    ended_at: str | None,
+) -> None:
+    store.execute(
+        "INSERT INTO attempts (id, job_id, route_id, attempt_number, started_at, ended_at)"
+        " VALUES (?, ?, ?, 1, ?, ?)",
+        (attempt_id, job_id, route_id, started_at, ended_at),
+    )
+
+
+def settle_accepted(store: Store, job_id: str, when: str, *, sequence: int = 0) -> None:
+    add_event(store, job_id, sequence, "REVIEWED", {"decision": "accepted"}, when)
+    add_review(store, job_id, 1, "accepted", when)
+
+
+# ---------------------------------------------------------------- period shape
+
+
+def test_empty_range_returns_zero_periods_with_labels(api):
+    result = api.get_work(
+        by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 13)
+    )
+    assert len(result["periods"]) == 3
+    labels = [row["label"] for row in result["periods"]]
+    assert labels == ["2026-06-10", "2026-06-11", "2026-06-12"]
+    for row in result["periods"]:
+        for field in ("features_finished", "jobs_finished", "commits", "sent_back", "stopped"):
+            assert row[field] == 0
+    assert result["totals"]["jobs_finished"] == 0
+    assert result["totals"]["model_work_seconds"] == 0
+
+
+def test_hour_periods_carry_hour_labels(api):
+    result = api.get_work(by="hour", from_iso=iso(2026, 6, 10, 5), to_iso=iso(2026, 6, 10, 8))
+    assert [row["label"] for row in result["periods"]] == [
+        "2026-06-10 05:00",
+        "2026-06-10 06:00",
+        "2026-06-10 07:00",
+    ]
+
+
+def test_week_starts_on_monday(api):
+    # 2026-06-10 is a Wednesday; its week starts Monday 2026-06-08.
+    result = api.get_work(by="week", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 17))
+    assert result["periods"][0]["label"] == "week of 2026-06-08"
+
+
+def test_new_year_week_label(api):
+    # 2026-01-01 is a Thursday; its week starts Monday 2025-12-29.
+    result = api.get_work(by="week", from_iso=iso(2026, 1, 1), to_iso=iso(2026, 1, 8))
+    assert result["periods"][0]["label"] == "week of 2025-12-29"
+
+
+def test_spring_forward_day_is_23_hours(api):
+    # Local 2026-03-08 midnight EST is 05:00 UTC; the next local midnight,
+    # after the spring-forward jump, is 04:00 UTC: a 23 hour day.
+    result = api.get_work(
+        by="day",
+        from_iso=iso(2026, 3, 8, 5),
+        to_iso=iso(2026, 3, 9, 4),
+        tz="America/New_York",
+    )
+    assert len(result["periods"]) == 1
+    first = result["periods"][0]
+    assert first["label"] == "2026-03-08"
+    assert first["period_start"] == iso(2026, 3, 8, 5)
+    assert first["period_end"] == iso(2026, 3, 9, 4)
+
+
+def test_fall_back_day_is_25_hours(api):
+    # Local 2026-11-01 midnight EDT is 04:00 UTC; the next local midnight,
+    # after the fall-back repeat, is 05:00 UTC: a 25 hour day.
+    result = api.get_work(
+        by="day",
+        from_iso=iso(2026, 11, 1, 4),
+        to_iso=iso(2026, 11, 2, 5),
+        tz="America/New_York",
+    )
+    assert len(result["periods"]) == 1
+    first = result["periods"][0]
+    assert first["label"] == "2026-11-01"
+    assert first["period_start"] == iso(2026, 11, 1, 4)
+    assert first["period_end"] == iso(2026, 11, 2, 5)
+
+
+def test_local_midnight_moves_events_between_days(store, api):
+    # 01:00 UTC on June 11 is 21:00 on June 10 in New York: the day row for
+    # June 10 must carry it, not a June 11 row.
+    add_job(store, "j1", WT_ALPHA, iso(2026, 6, 10, 12))
+    settle_accepted(store, "j1", iso(2026, 6, 11, 1))
+    result = api.get_work(by="day", from_iso=iso(2026, 6, 10, 4), to_iso=iso(2026, 6, 12, 4),
+                          tz="America/New_York")
+    by_label = {row["label"]: row for row in result["periods"]}
+    assert by_label["2026-06-10"]["jobs_finished"] == 1
+    assert by_label["2026-06-11"]["jobs_finished"] == 0
+
+
+# ------------------------------------------------------------- honest counting
+
+
+def test_three_round_task_counts_once(store, api):
+    # One task, one worktree: sent back twice, then accepted. The rounds are
+    # one feature, finished once.
+    add_job(store, "j1", WT_ALPHA, iso(2026, 6, 10, 9))
+    add_job(store, "j2", WT_ALPHA, iso(2026, 6, 10, 15))
+    add_event(store, "j1", 0, "REVIEWED", {"decision": "rejected"}, iso(2026, 6, 10, 10))
+    add_review(store, "j1", 1, "rejected", iso(2026, 6, 10, 10))
+    add_event(store, "j2", 0, "REVIEWED", {"decision": "rejected"}, iso(2026, 6, 10, 16))
+    add_review(store, "j2", 1, "rejected", iso(2026, 6, 10, 16))
+    add_event(store, "j2", 1, "REVIEWED", {"decision": "accepted"}, iso(2026, 6, 10, 18))
+    add_review(store, "j2", 2, "accepted", iso(2026, 6, 10, 18))
+    result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11))
+    row = result["periods"][0]
+    assert row["features_finished"] == 1
+    assert row["jobs_finished"] == 1
+    assert row["accepted"] == 1
+    assert row["sent_back"] == 2
+    finished = api.get_work_finished(from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11))
+    assert len(finished["finished"]) == 1
+    assert finished["finished"][0]["rounds"] == 3
+
+
+def test_done_event_never_finishes_a_job(store, api):
+    add_job(store, "j1", WT_ALPHA, iso(2026, 6, 10, 9))
+    add_event(store, "j1", 0, "DONE", {}, iso(2026, 6, 10, 10))
+    result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11))
+    assert result["totals"]["jobs_finished"] == 0
+    finished = api.get_work_finished(from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11))
+    assert finished["finished"] == []
+
+
+def test_commits_count_once_and_skip_excluded_shas(store, api):
+    add_job(
+        store,
+        "j1",
+        WT_ALPHA,
+        iso(2026, 6, 10, 9),
+        excluded=["sha-excluded"],
+    )
+    # The same sha carried by two events counts once; the sha in
+    # work_excluded_shas_json (a merge or a commit from main) never counts.
+    add_event(store, "j1", 0, "COMMIT", {"sha": "sha-one"}, iso(2026, 6, 10, 10))
+    add_event(store, "j1", 1, "COMMIT", {"sha": "sha-one"}, iso(2026, 6, 10, 11))
+    add_event(store, "j1", 2, "COMMIT", {"sha": "sha-excluded"}, iso(2026, 6, 10, 12))
+    settle_accepted(store, "j1", iso(2026, 6, 10, 13), sequence=3)
+    result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11))
+    assert result["totals"]["commits"] == 1
+    assert result["totals"]["jobs_finished"] == 1
+
+
+def test_reconfirm_push_after_ai_approval_counts_once(store, api):
+    # The reviewer approved, then reconcile found the work already pushed:
+    # that second event confirms the finish, it is not a second one.
+    add_job(store, "j1", WT_ALPHA, iso(2026, 6, 10, 9))
+    add_event(store, "j1", 0, "AI_REVIEW_APPROVED", {}, iso(2026, 6, 10, 10))
+    add_event(
+        store,
+        "j1",
+        1,
+        "PUSHED_RECONCILED",
+        {"decision": "already_reviewed", "commit": "sha-a"},
+        iso(2026, 6, 10, 12),
+    )
+    result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11))
+    assert result["totals"]["jobs_finished"] == 1
+    assert result["totals"]["accepted"] == 1
+    assert result["totals"]["committed_and_pushed"] == 0
+
+
+# ------------------------------------------------------- surviving deletions
+
+
+def test_saved_finish_stats_survive_gone_worktree(store, api):
+    add_job(
+        store,
+        "j1",
+        "/repos/deleted-feature",
+        iso(2026, 6, 10, 9),
+        stats={"commits": 2, "lines_added": 40, "lines_removed": 5, "files_changed": 3},
+    )
+    settle_accepted(store, "j1", iso(2026, 6, 10, 11))
+    result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11))
+    row = result["periods"][0]
+    assert row["lines_added"] == 40
+    assert row["lines_removed"] == 5
+    assert row["files_changed"] == 3
+
+
+def test_job_without_saved_stats_is_unknown_not_zero(store, api):
+    # An older job whose stats were never backfilled: unknown stays unknown.
+    add_job(store, "j1", WT_ALPHA, iso(2026, 6, 10, 9))
+    settle_accepted(store, "j1", iso(2026, 6, 10, 11))
+    result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11))
+    assert result["totals"]["lines_added"] is None
+    assert result["totals"]["files_changed"] is None
+
+
+def test_commits_by_period_come_from_stored_commit_events(store, api):
+    # Past commits are counted from the stored COMMIT events, so they survive
+    # even when the saved finish stats are missing.
+    add_job(store, "j1", WT_ALPHA, iso(2026, 6, 10, 9))
+    add_event(store, "j1", 0, "COMMIT", {"sha": "sha-a"}, iso(2026, 6, 10, 10))
+    add_event(store, "j1", 1, "COMMIT", {"sha": "sha-b"}, iso(2026, 6, 10, 10, 30))
+    settle_accepted(store, "j1", iso(2026, 6, 10, 11), sequence=2)
+    result = api.get_work(by="hour", from_iso=iso(2026, 6, 10, 10), to_iso=iso(2026, 6, 10, 12))
+    commits_by_hour = {row["label"]: row["commits"] for row in result["periods"]}
+    assert commits_by_hour["2026-06-10 10:00"] == 2
+
+
+# ------------------------------------------------------------ finished list
+
+
+def test_finished_list_fields_and_order(store, api):
+    add_job(
+        store,
+        "j-older",
+        WT_BETA,
+        iso(2026, 6, 9, 8),
+        title="Add the summary tab",
+        plan_item="Dashboard",
+        stats={"commits": 2, "lines_added": 30, "lines_removed": 4, "files_changed": 2},
+    )
+    settle_accepted(store, "j-older", iso(2026, 6, 9, 10))
+    add_job(
+        store,
+        "j-newer",
+        WT_ALPHA,
+        iso(2026, 6, 10, 8),
+        title="Fix the flicker",
+        plan_item="Bug fixes",
+    )
+    add_event(store, "j-newer", 0, "COMMIT", {"sha": "sha-1"}, iso(2026, 6, 10, 9))
+    add_event(store, "j-newer", 1, "COMMIT", {"sha": "sha-2"}, iso(2026, 6, 10, 9, 30))
+    add_review(
+        store,
+        "j-newer",
+        1,
+        "accepted",
+        iso(2026, 6, 10, 10),
+        note="Looks right. PR: https://github.com/acme/alpha/pull/7",
+    )
+    add_event(
+        store,
+        "j-newer",
+        2,
+        "REVIEWED",
+        {"decision": "accepted", "note": "Looks right."},
+        iso(2026, 6, 10, 10),
+    )
+    add_event(
+        store,
+        "j-newer",
+        3,
+        "PUSHED_RECONCILED",
+        {"decision": "committed_and_pushed", "commit": "sha-2", "base_ref": "origin/main"},
+        iso(2026, 6, 10, 11),
+    )
+    finished = api.get_work_finished(from_iso=iso(2026, 6, 9), to_iso=iso(2026, 6, 12))
+    assert finished["count"] == 2
+    top, second = finished["finished"]
+    assert top["finished_at"] > second["finished_at"]
+    assert top["title"] == "Fix the flicker"
+    assert top["project"] == "alpha"
+    assert top["duration_seconds"] == 3600 * 3
+    assert top["rounds"] == 1
+    assert top["commits"] == 2
+    assert top["decision"] == "committed_and_pushed"
+    assert top["pr_url"] == "https://github.com/acme/alpha/pull/7"
+    assert top["merged"] is True
+    assert top["deployed"] is None
+    assert top["plan_item"] == "Bug fixes"
+    assert second["title"] == "Add the summary tab"
+    assert second["merged"] is None
+    assert second["commits"] == 2
+
+
+def test_finished_list_project_filter(store, api):
+    add_job(store, "j1", WT_ALPHA, iso(2026, 6, 10, 9), title="Alpha work")
+    settle_accepted(store, "j1", iso(2026, 6, 10, 10))
+    add_job(store, "j2", WT_BETA, iso(2026, 6, 10, 9), title="Beta work")
+    settle_accepted(store, "j2", iso(2026, 6, 10, 10))
+    finished = api.get_work_finished(from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11),
+                                     project="alpha")
+    assert [row["title"] for row in finished["finished"]] == ["Alpha work"]
+
+
+# -------------------------------------------------------------- model hours
+
+
+def test_model_hours_and_top_models(store, api):
+    seed_model(store, "route-a", "local-model-a")
+    seed_model(store, "route-b", "local-model-b")
+    add_job(store, "j1", WT_ALPHA, iso(2026, 6, 10, 1))
+    add_attempt(store, "att-1", "j1", "route-a", iso(2026, 6, 10, 2), iso(2026, 6, 10, 4))
+    add_attempt(store, "att-2", "j1", "route-b", iso(2026, 6, 10, 3), iso(2026, 6, 10, 3, 30))
+    result = api.get_work(by="hour", from_iso=iso(2026, 6, 10, 2), to_iso=iso(2026, 6, 10, 5))
+    assert result["totals"]["model_work_seconds"] == 2 * 3600 + 1800
+    row = result["periods"][0]
+    assert row["top_models"] == [{"model": "local-model-a", "seconds": 3600}]
+
+
+def test_attempt_clamped_across_periods(store, api):
+    seed_model(store, "route-a", "local-model-a")
+    add_job(store, "j1", WT_ALPHA, iso(2026, 6, 10, 1))
+    # Two hours split by the hour boundary: each hour row holds its share.
+    add_attempt(store, "att-1", "j1", "route-a", iso(2026, 6, 10, 2, 30), iso(2026, 6, 10, 4, 30))
+    result = api.get_work(by="hour", from_iso=iso(2026, 6, 10, 2), to_iso=iso(2026, 6, 10, 5))
+    seconds = {row["label"]: row["model_work_seconds"] for row in result["periods"]}
+    assert seconds["2026-06-10 02:00"] == 1800
+    assert seconds["2026-06-10 03:00"] == 3600
+    assert seconds["2026-06-10 04:00"] == 1800
+
+
+# ------------------------------------------------------------------- changes
+
+
+def test_totals_change_against_previous_window(store, api):
+    # Two features in the equal window before, one inside: the change is -1.
+    add_job(store, "j-before-1", WT_ALPHA, iso(2026, 6, 8, 9))
+    settle_accepted(store, "j-before-1", iso(2026, 6, 8, 12))
+    add_job(store, "j-before-2", WT_ALPHA, iso(2026, 6, 9, 9))
+    settle_accepted(store, "j-before-2", iso(2026, 6, 9, 12))
+    add_job(store, "j-in", WT_ALPHA, iso(2026, 6, 11, 9))
+    settle_accepted(store, "j-in", iso(2026, 6, 11, 12))
+    result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 12))
+    assert result["totals"]["features_finished"] == 1
+    assert result["totals_change"]["features_finished"] == -1
+
+
+def test_period_change_against_previous_period(store, api):
+    add_job(store, "j1", WT_ALPHA, iso(2026, 6, 10, 9))
+    settle_accepted(store, "j1", iso(2026, 6, 10, 12))
+    add_job(store, "j2", WT_ALPHA, iso(2026, 6, 11, 9))
+    settle_accepted(store, "j2", iso(2026, 6, 11, 12))
+    result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 12))
+    first, second, third = result["periods"]
+    assert first["change"]["jobs_finished"] == 1
+    assert second["change"]["jobs_finished"] == 0
+    assert third["change"]["jobs_finished"] == -1
+
+
+# -------------------------------------------------------------- validation
+
+
+def test_validation_errors(api):
+    with pytest.raises(ValueError):
+        api.get_work(by="month", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11))
+    with pytest.raises(ValueError):
+        api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11),
+                     tz="Mars/Olympus")
+    with pytest.raises(ValueError):
+        api.get_work(by="day", from_iso=iso(2026, 6, 11), to_iso=iso(2026, 6, 10))
+    with pytest.raises(ValueError):
+        api.get_work(by="hour", from_iso=iso(2025, 1, 1), to_iso=iso(2026, 1, 1))
+
+
+def test_projects_listing(api):
+    result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11))
+    assert result["projects"] == []
+
+
+# ------------------------------------------------------------------- speed
+
+
+def test_5000_jobs_100k_events_answered_under_a_second(store, api):
+    job_rows = []
+    event_rows = []
+    base = datetime(2026, 6, 10, tzinfo=UTC)
+    for index in range(5000):
+        job_id = f"perf-{index:05d}"
+        created = base.isoformat(timespec="microseconds")
+        job_rows.append(
+            (job_id, "local", f"/repos/perf-{index % 7}", "done", created, created,
+             f"Perf job {index}", None, None, None, None, None, None, None)
+        )
+        for commit_index in range(19):
+            moment = base + timedelta(minutes=commit_index * 3)
+            event_rows.append(
+                (job_id, commit_index, "COMMIT", json.dumps({"sha": f"sha-{index}-{commit_index}"}),
+                 moment.isoformat(timespec="microseconds"))
+            )
+        settle_moment = base + timedelta_min(60)
+        event_rows.append(
+            (job_id, 19, "REVIEWED", json.dumps({"decision": "accepted"}),
+             settle_moment.isoformat(timespec="microseconds"))
+        )
+        job_rows[-1] = job_rows[-1]
+    with store.transaction() as conn:
+        conn.executemany(
+            "INSERT INTO jobs (id, repo_id, worktree, state, created_at, updated_at, title,"
+            " plan_item, commits_on_finish, lines_added_on_finish, lines_removed_on_finish,"
+            " files_changed_on_finish, work_seconds_on_finish, work_excluded_shas_json)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            job_rows,
+        )
+        conn.executemany(
+            "INSERT INTO job_events (job_id, sequence, type, payload_json, created_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            event_rows,
+        )
+    start = time.perf_counter()
+    result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 12))
+    elapsed = time.perf_counter() - start
+    assert result["totals"]["jobs_finished"] == 5000
+    assert result["totals"]["commits"] == 5000 * 19
+    assert elapsed < 1.0, f"get_work took {elapsed:.3f}s"
+
+
+def timedelta_min(minutes: int):
+    from datetime import timedelta
+
+    return timedelta(minutes=minutes)
