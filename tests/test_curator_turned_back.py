@@ -256,3 +256,125 @@ def test_diagnosis_fixup_queues_with_stronger_model(tmp_path, monkeypatch):
     assert model == "reviewer-1--q4_k_m", (
         f"Fixup should prefer the strong free non-author model, got {model!r}"
     )
+
+
+def test_diagnosis_first_raises_second_answers(tmp_path, monkeypatch):
+    """First diagnosis candidate raises, second answers with valid diagnosis."""
+    store = make_store(tmp_path)
+    wt = init_worktree(tmp_path / "wt")
+    base = git_head(wt)
+
+    job_id = "job_diag_fail"
+    _insert_job(store, job_id, wt, base)
+
+    import curator.api as api_mod
+    from curator.api import CuratorAPI
+
+    call_count = [0]
+
+    def mock_rank_routes(curator, job, *, limit=5):
+        # Return two candidates
+        return [
+            route_row("reviewer-1--q4_k_m", family="qwen3-30b", free=True, privacy_class="hosted"),
+            route_row("reviewer-2--q4_k_m", family="qwen3-30b", free=True, privacy_class="hosted"),
+        ]
+
+    monkeypatch.setattr(api_mod, "rank_reviewer_routes", mock_rank_routes)
+
+    def mock_review_executor(route, worktree, brief_path):
+        call_count[0] += 1
+        if "diagnosis-round-" in str(brief_path):
+            # First call (for first candidate) raises
+            if call_count[0] == 1:
+                raise RuntimeError("Model is throttled")
+            # Second call (for second candidate) succeeds
+            return json.dumps({
+                "came_back": [{"finding": "memory leak", "why": "not freed"}],
+                "next_work": ["optimize loop"],
+                "summary": "Found memory leak"
+            })
+        return json.dumps({
+            "verdict": "needs_fixes",
+            "summary": "issue",
+            "issues": [{"severity": "high", "file": "a.py", "detail": "fix it"}],
+        })
+
+    curator = CuratorAPI(store, harness=FakeHarness(worktree=wt))
+    curator.review_executor = mock_review_executor
+
+    queued = []
+
+    def on_queue_fixup(job, brief_path, fixup_round, model=None):
+        queued.append((brief_path, fixup_round, model))
+
+    result = curator.ai_review_job(job_id, auto_fixup=False, on_queue_fixup=on_queue_fixup)
+
+    assert result.get("diagnosis") is True, f"Third review should be a diagnosis, got {result}"
+    assert queued, "The diagnosis should queue the fixup after trying second candidate"
+    assert call_count[0] == 2, f"Should have tried 2 candidates, got {call_count[0]} calls"
+    diag_content = queued[0][0].read_text(encoding="utf-8") if queued else ""
+    assert "memory leak" in diag_content or "came_back" in diag_content.lower()
+
+
+def test_diagnosis_all_fail_uses_original_issues(tmp_path, monkeypatch):
+    """All diagnosis candidates fail, normal fixup gets the original issues."""
+    store = make_store(tmp_path)
+    wt = init_worktree(tmp_path / "wt")
+    base = git_head(wt)
+
+    job_id = "job_diag_all_fail"
+    _insert_job(store, job_id, wt, base)
+
+    import curator.api as api_mod
+    from curator.api import CuratorAPI
+
+    def mock_rank_routes(curator, job, *, limit=5):
+        # Return two candidates
+        return [
+            route_row("reviewer-1--q4_k_m", family="qwen3-30b", free=True, privacy_class="hosted"),
+            route_row("reviewer-2--q4_k_m", family="qwen3-30b", free=True, privacy_class="hosted"),
+        ]
+
+    monkeypatch.setattr(api_mod, "rank_reviewer_routes", mock_rank_routes)
+
+    call_count = [0]
+
+    def mock_review_executor(route, worktree, brief_path):
+        call_count[0] += 1
+        if "diagnosis-round-" in str(brief_path):
+            # Both candidates return empty came_back and next_work
+            return json.dumps({
+                "came_back": [],
+                "next_work": [],
+                "summary": "Could not diagnose"
+            })
+        return json.dumps({
+            "verdict": "needs_fixes",
+            "summary": "issue summary",
+            "issues": [{"severity": "high", "file": "a.py", "detail": "fix it"}],
+        })
+
+    curator = CuratorAPI(store, harness=FakeHarness(worktree=wt))
+    curator.review_executor = mock_review_executor
+
+    queued = []
+
+    def on_queue_fixup(job, brief_path, fixup_round, model=None):
+        queued.append((brief_path, fixup_round, model))
+
+    # With auto_fixup=True, when diagnosis fails, normal fixup should be queued
+    # with the original issues, not an empty diagnosis brief
+    result = curator.ai_review_job(job_id, auto_fixup=True, on_queue_fixup=on_queue_fixup)
+
+    # Should have queued a fixup (not a diagnosis brief)
+    assert queued, "Should have queued a fixup when diagnosis fails"
+    # The brief should be a fixup-round, not a diagnosis-round
+    brief_path = queued[0][0]
+    assert "fixup-round-" in str(brief_path), f"Expected fixup-round brief, got {brief_path}"
+    # The brief should contain the original issues
+    brief_content = Path(brief_path).read_text(encoding="utf-8")
+    assert "a.py" in brief_content, f"Original issue file should be in brief: {brief_content[:500]}"
+    assert "fix it" in brief_content, f"Original issue detail should be in brief: {brief_content[:500]}"
+    # No diagnosis brief should have been written
+    diag_path = __import__("pathlib").Path(wt) / ".curator-reports" / "diagnosis-round-3.md"
+    assert not diag_path.exists(), "Diagnosis brief should NOT be written when all candidates fail"
