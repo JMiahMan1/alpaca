@@ -203,8 +203,10 @@ def test_only_the_face_is_drawn_and_all_else_stays_the_photo():
     after = pixels(face_swap.put_back(swap, red.getvalue()))
     assert after.shape == before.shape
     x, y, side = swap.box
-    share = np.zeros(before.shape[:2])
-    share[y:y + side, x:x + side] = swap.share
+    # The square may reach past the photo.
+    room = np.pad(np.zeros(before.shape[:2]), side)
+    room[y + side:y + 2 * side, x + side:x + 2 * side] = swap.share
+    share = room[side:-side, side:-side]
     assert np.array_equal(after[share < 0.001], before[share < 0.001])
     assert (after[share > 0.999] == (255, 0, 0)).all() and (share > 0.999).any()
     # The hair at the very top of the head is not touched.
@@ -284,3 +286,22 @@ def test_the_page_gets_a_drawn_face_when_the_add_on_is_there(monkeypatch, tmp_pa
     refused = ask("", face="no_face")
     assert refused.status_code == 400 and "second photo" in refused.json()["detail"]
     assert len(sent) == 2
+
+
+def test_a_head_that_fills_the_photo_is_not_cut_off():
+    """A portrait taken close up: forehead and chin came back cut off in a straight line."""
+    whole = Image.open(BytesIO(photo("park"))).convert("RGB")
+    left, right, _mouth = face_swap.find_face(whole)
+    between, middle = abs(right - left), (left + right) / 2
+    near = whole.crop((round(middle.real - 1.3 * between), round(middle.imag - 1.6 * between),
+                       round(middle.real + 1.3 * between), round(middle.imag + 2.6 * between)))
+    data = BytesIO()
+    near.save(data, "PNG")
+    swap = face_swap.prepare_swap(data.getvalue(), photo("office"))
+    assert swap.box[2] > near.width
+    mask = pixels(swap.mask) > 0
+    assert not mask[0].any() and not mask[:, 0].any() and not mask[:, -1].any()
+    # Put back as it was, nothing in the photo moves.
+    same = pixels(face_swap.put_back(swap, swap.target))
+    assert same.shape == np.asarray(near).shape
+    assert np.abs(same - np.asarray(near).astype(np.float32)).mean() < 1.5

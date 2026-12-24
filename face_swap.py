@@ -233,7 +233,7 @@ def finish_face(retouched: bytes, face: bytes, photo: bytes) -> bytes:
 #: Side of that square as the engine draws it.
 SWAP_SIDE = 896
 # How large the square is, in distances between the eyes.
-_AROUND = 6.2
+_AROUND = 4.9
 _PLAIN = 128
 # How much the old face is blurred for the model, in distances between the eyes.
 _BLUR = 0.16
@@ -263,7 +263,8 @@ def _png(picture: Image.Image) -> bytes:
 def _cut(picture: Image.Image, x: float, y: float, side: float) -> Image.Image:
     """The square at x, y as the engine draws it; beyond the photo its edge goes on."""
     size = SWAP_SIDE / side
-    turn = np.array([[size, 0, -x * size], [0, size, -y * size]], np.float32)
+    half = (size - 1) / 2  # Pixels are matched by their middle, as put_back() does.
+    turn = np.array([[size, 0, half - x * size], [0, size, half - y * size]], np.float32)
     how = cv2.INTER_AREA if side > SWAP_SIDE else cv2.INTER_CUBIC
     return Image.fromarray(cv2.warpAffine(
         np.asarray(picture), turn, (SWAP_SIDE, SWAP_SIDE), flags=how, borderMode=cv2.BORDER_REPLICATE))
@@ -328,10 +329,15 @@ def prepare_swap(photo: bytes, face: bytes) -> FaceSwap:
     if there is None:
         raise NoFaceError("No face was found in the second photo. Use one where the face is seen from the front.")
     middle, between = (here[0] + here[1]) / 2, abs(here[1] - here[0])
-    side = round(min(_AROUND * max(between, 0.9 * abs(here[2] - middle)), min(base.size)))
+    # In a close-up the square is larger than the photo and reaches past it: a head without room around it
+    # was cut off straight at the forehead and the chin.
+    side = round(_AROUND * max(between, 0.9 * abs(here[2] - middle)))
     centre = middle + 0.45 * (here[2] - middle)
-    x = round(min(max(centre.real - side / 2, 0), base.width - side))
-    y = round(min(max(centre.imag - side / 2, 0), base.height - side))
+
+    def start(wanted: float, length: int) -> int:
+        return round(min(max(wanted, min(0, length - side)), max(0, length - side)))
+
+    x, y = start(centre.real - side / 2, base.width), start(centre.imag - side / 2, base.height)
     target, size = _cut(base, x, y, side), SWAP_SIDE / side
     here = tuple((mark - complex(x, y)) * size for mark in here)
 
@@ -357,8 +363,11 @@ def put_back(swap: FaceSwap, drawn: bytes, kind: str = "PNG") -> bytes:
     x, y, side = swap.box
     piece = np.asarray(_open(drawn).resize((side, side), Image.Resampling.LANCZOS)).astype(np.float32)
     whole, share = np.asarray(swap.photo).copy(), swap.share[..., None]
-    part = whole[y:y + side, x:x + side]
-    whole[y:y + side, x:x + side] = np.rint(piece * share + part * (1 - share)).astype(np.uint8)
+    # Only what lies within the photo: the square may reach past it.
+    left, top = max(x, 0), max(y, 0)
+    part = whole[top:y + side, left:x + side]
+    inside = np.s_[top - y:top - y + part.shape[0], left - x:left - x + part.shape[1]]
+    part[:] = np.rint(piece[inside] * share[inside] + part * (1 - share[inside])).astype(np.uint8)
     out = BytesIO()
     Image.fromarray(whole).save(out, kind, **({} if kind == "PNG" else {"quality": 95}))
     return out.getvalue()
