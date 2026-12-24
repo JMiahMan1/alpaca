@@ -107,7 +107,9 @@ short question. Three things keep the voice assistant quick:
 2. The proxy lets background work (priority low: coding agents, benchmarks) take
    a lane only while another one stays free.
 3. A voice question cancels background work only when every lane is taken.
-4. Background work always runs in the last lane. The voice assistant's system
+4. Voice goes first, then Bible, devotional and study questions, then other
+   chats, then background work.
+5. Background work always runs in the last lane. The voice assistant's system
    prompt is about 12,000 tokens, and reading it again takes 30 seconds, so its
    lane must keep it. The prompt keeper refreshes it beside background work.
    `cache-idle-slots = false` keeps the engine from emptying a lane that is idle.

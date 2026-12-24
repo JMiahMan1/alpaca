@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -1563,6 +1564,7 @@ PRIORITY_KEEPER = -10     # Prompt-keeper warmups (yields immediately to all rea
 PRIORITY_LOW = 0          # Background Raven missions, trainer, benchmarks, coding agents
 PRIORITY_NORMAL = 50      # Standard interactive chat, librarian queries
 PRIORITY_HIGH = 100       # Voice commands, home automation, quick control
+PRIORITY_VOICE = 110      # Somebody is talking to the house: ahead of everything but an emergency
 PRIORITY_CRITICAL = 200   # Emergency (SOS, security alerts)
 
 PRIORITY_NAMES = {
@@ -1578,6 +1580,8 @@ HIGH_PRIORITY_QUEUE_RESERVE = max(1, int(os.getenv("PROXY_HIGH_PRIORITY_QUEUE_RE
 
 _CRITICAL_PRIORITY_SOURCES = ("emergency", "/sos", "shared-llm/critical", "security-alert")
 _HIGH_PRIORITY_SOURCES = ("voice/", "shared-llm/voice", "homehub/voice", "alexa", "echo")
+# Readers of the Bible, a devotional or a study: behind the voice assistant, ahead of the rest.
+_BIBLE_PRIORITY_SOURCES = ("shared-llm/bible", "shared-llm/devotional", "shared-llm/beloved")
 _LOW_PRIORITY_SOURCES = (
     "shared-llm/raven",
     "shared-llm/trainer",
@@ -1596,6 +1600,7 @@ _LOW_PRIORITY_SOURCES = (
 
 _slot_waiter_seq = itertools.count()
 # Per-task request priority inherited by ensure_model / swap drain without changing call signatures.
+_CURRENT_INFLIGHT: contextvars.ContextVar[Any] = contextvars.ContextVar("alpaca_inflight", default=None)
 _CURRENT_REQUEST_PRIORITY: contextvars.ContextVar[int] = contextvars.ContextVar(
     "_CURRENT_REQUEST_PRIORITY", default=PRIORITY_NORMAL
 )
@@ -1838,6 +1843,7 @@ def register_inflight_request(
     )
     with _inflight_lock:
         _inflight_by_backend.setdefault(backend_model, {})[request_id] = entry
+    _CURRENT_INFLIGHT.set(entry)
     return entry
 
 
@@ -1921,19 +1927,31 @@ def keeps_last_lane_free(total: int, free: int, priority: int, is_prompt_keeper:
     return free <= 1
 
 
-def background_lane(backend_model: str | None) -> int | None:
-    """The lane background work uses on a model with two of them: always the last one.
+def _is_bible_source(source: str) -> bool:
+    return any(tok in source.lower() for tok in _BIBLE_PRIORITY_SOURCES)
 
-    Left to itself the engine gives a new task the lane that was idle longest, which is the one that
-    remembers the voice assistant's long system prompt. Reading that again takes half a minute.
+
+def lane_for_request(backend_model: str | None) -> int | None:
+    """The lane this request asks for on a model with two of them; None leaves it to the engine.
+
+    Left to itself the engine gives a new task the lane that was idle longest, which can be the one that
+    remembers the voice assistant's long system prompt. Reading that again takes half a minute. So
+    background work always has the last lane, and everyone else the first one while it is free.
     """
-    if _CURRENT_REQUEST_PRIORITY.get() != PRIORITY_LOW or _slot_capacity_cache.get(backend_model or "") != 2:
+    if _slot_capacity_cache.get(backend_model or "") != 2:
         return None
-    return 1
+    if _CURRENT_REQUEST_PRIORITY.get() == PRIORITY_LOW:
+        return 1
+    own = _CURRENT_INFLIGHT.get()
+    with _inflight_lock:
+        others = [e for e in _inflight_by_backend.get(backend_model, {}).values() if e is not own]
+    if not others and _is_bible_source(_CURRENT_REQUEST_SOURCE.get()):
+        return 1  # its own long prompt, so the voice assistant's stays where it is
+    return None if any(e.priority != PRIORITY_LOW for e in others) else 0
 
 
-def use_background_lane(payload: dict, backend_model: str | None) -> dict:
-    lane = background_lane(backend_model)
+def use_own_lane(payload: dict, backend_model: str | None) -> dict:
+    lane = lane_for_request(backend_model)
     if lane is not None:
         payload["id_slot"] = lane
     return payload
@@ -2009,10 +2027,12 @@ def resolve_request_priority(request: Request | None, body: dict | None = None) 
     if not explicit_resolved:
         if any(tok in source for tok in _CRITICAL_PRIORITY_SOURCES):
             resolved = PRIORITY_CRITICAL
-        elif any(tok in source for tok in _HIGH_PRIORITY_SOURCES):
+        elif any(tok in source for tok in _HIGH_PRIORITY_SOURCES + _BIBLE_PRIORITY_SOURCES):
             resolved = PRIORITY_HIGH
         elif any(tok in source for tok in _LOW_PRIORITY_SOURCES):
             resolved = PRIORITY_LOW
+    if resolved == PRIORITY_HIGH and any(tok in source for tok in _HIGH_PRIORITY_SOURCES):
+        resolved = PRIORITY_VOICE
     if _is_benchmark_source(source):
         _touch_benchmark_activity()
         if _benchmark_exclusive_active():
@@ -3711,7 +3731,7 @@ def build_generate_chat_payload(body, backend_model):
     if body.get("enable_thinking") is not None:
         payload["thinking"] = body["enable_thinking"]
     apply_thinking_override(payload, body)
-    return use_background_lane(payload, backend_model)
+    return use_own_lane(payload, backend_model)
 
 
 def build_chat_payload(body, backend_model):
@@ -3732,7 +3752,7 @@ def build_chat_payload(body, backend_model):
     if body.get("enable_thinking") is not None:
         payload["thinking"] = body["enable_thinking"]
     apply_thinking_override(payload, body)
-    return use_background_lane(payload, backend_model)
+    return use_own_lane(payload, backend_model)
 
 
 def build_generate_payload(body, backend_model):
@@ -3757,7 +3777,7 @@ def build_generate_payload(body, backend_model):
     if isinstance(body.get("context"), list) and body["context"]:
         payload["prompt"] = [*list(body["context"]), payload["prompt"]]
     apply_thinking_override(payload, body)
-    return use_background_lane(payload, backend_model)
+    return use_own_lane(payload, backend_model)
 
 
 async def fetch_router_models(reload=False, engine: str = ENGINE_MAIN):
@@ -5132,7 +5152,7 @@ async def openai_chat_completions(request: Request):
                             queued_backend = None
                         admitted = True
                         body["model"] = backend_model
-                        use_background_lane(body, backend_model)
+                        use_own_lane(body, backend_model)
                         inflight_entry = register_inflight_request(
                             backend_model,
                             request_id,
@@ -5656,7 +5676,7 @@ async def openai_completions(request: Request):
                             queued_backend = None
                         admitted = True
                         body["model"] = backend_model
-                        use_background_lane(body, backend_model)
+                        use_own_lane(body, backend_model)
                         inflight_entry = register_inflight_request(
                             backend_model,
                             request_id,
@@ -10228,17 +10248,22 @@ _kept_prompts: "OrderedDict[str, dict]" = OrderedDict()
 _last_shared_lane_at = 0.0
 
 
-async def _get_loaded_model_ctx(engine: str = ENGINE_MAIN) -> int | None:
+async def _get_loaded_model_ctx(engine: str = ENGINE_MAIN, backend_model: str | None = None) -> int | None:
     """The context size the engine reports for the model it has loaded right now.
 
     Same read as /admin/context: top-level n_ctx, else default_generation_settings.
     The keeper only asks this for a model the router reports resident, and one GPU
-    holds one model, so the props describe that model. None when unreadable.
+    holds one model, so the props describe that model. None when unreadable. An engine that
+    manages several models answers 0 for itself, which is "unknown" and not a size, so the
+    model is named in the question.
     """
     if client_httpx is None:
         return None
     try:
-        resp = await client_httpx.get(f"{engine_url_for_engine(engine)}/props", timeout=httpx.Timeout(3.0))
+        url = f"{engine_url_for_engine(engine)}/props"
+        if backend_model:
+            url += f"?model={quote(backend_model, safe='')}&autoload=false"
+        resp = await client_httpx.get(url, timeout=httpx.Timeout(3.0))
         if resp.status_code != 200:
             return None
         props = resp.json() or {}
@@ -10248,12 +10273,12 @@ async def _get_loaded_model_ctx(engine: str = ENGINE_MAIN) -> int | None:
     if n_ctx is None:
         n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
     try:
-        return int(n_ctx) if n_ctx is not None else None
+        return int(n_ctx) or None if n_ctx is not None else None
     except (TypeError, ValueError):
         return None
 
 
-async def _prompt_fits_in_context(entry: dict, engine: str) -> bool:
+async def _prompt_fits_in_context(entry: dict, engine: str, backend_model: str | None = None) -> bool:
     """Whether the entry's prompt could fit the context the model is loaded with now.
 
     A rough token estimate (chars over 4 plus template overhead per message): when it
@@ -10261,7 +10286,7 @@ async def _prompt_fits_in_context(entry: dict, engine: str) -> bool:
     estimate leans to "fits" rather than silently dropping a prompt that would work.
     Unreadable context means "fits": the replay itself is the check.
     """
-    current_ctx = await _get_loaded_model_ctx(engine)
+    current_ctx = await _get_loaded_model_ctx(engine, backend_model)
     if current_ctx is None:
         return True
     messages = entry["body"].get("messages") or []
@@ -10300,6 +10325,8 @@ def note_long_system_prompt(path: str, body: dict, request) -> None:
     """Remember a chat request's long system prompt (as sent, after the proxy's own changes)."""
     if not PROMPT_KEEPER or is_prompt_keeper_request(request) or _ran_in_background_lane(request):
         return
+    if _is_bible_source(str(getattr(request.state, "request_source", "") or "")):
+        return  # one prompt is kept per model, and that is the voice assistant's
     messages = body.get("messages") or []
     first = messages[0] if messages and isinstance(messages[0], dict) else {}
     text = first.get("content") if first.get("role") == "system" else None
@@ -10377,8 +10404,12 @@ async def prompt_keeper_once(now: float | None = None) -> str:
         # A prompt that cannot fit the context loaded right now would only be refused again, so
         # it is not replayed. The entry is kept: if a clean load widens the context (see safe
         # settings) a later pass warms it. Silent, because skipping is not a change to the entry.
-        if not await _prompt_fits_in_context(entry, engine):
+        if not await _prompt_fits_in_context(entry, engine, backend):
+            if not entry.get("too_long"):
+                entry["too_long"] = True
+                logger.warning(f"[prompt-keeper] the {entry['chars']}-character prompt does not fit {entry['model']}")
             continue
+        entry["too_long"] = False
         headers = {PROMPT_KEEPER_HEADER: "1"}
         if entry["source"]:
             headers["x-request-source"] = entry["source"]

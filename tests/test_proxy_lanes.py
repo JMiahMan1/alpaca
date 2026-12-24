@@ -109,7 +109,7 @@ def priority():
 
 @pytest.mark.parametrize(
     ("total", "who", "lane"),
-    [(2, LOW, 1), (2, NORMAL, None), (2, HIGH, None), (2, alpaca_proxy.PRIORITY_KEEPER, None), (1, LOW, None)],
+    [(2, LOW, 1), (2, NORMAL, 0), (2, HIGH, 0), (2, alpaca_proxy.PRIORITY_KEEPER, 0), (1, LOW, None), (1, HIGH, None)],
 )
 def test_background_work_stays_out_of_the_voice_assistants_lane(lanes, priority, total, who, lane):
     lanes(total, [])
@@ -162,3 +162,61 @@ def test_a_coding_agents_prompt_never_replaces_the_kept_one(lanes, monkeypatch, 
     request = SimpleNamespace(headers={}, state=SimpleNamespace(request_priority=who, request_source="x"))
     alpaca_proxy.note_long_system_prompt("/api/chat", body, request)
     assert len(alpaca_proxy._kept_prompts) == kept
+
+
+@pytest.mark.parametrize(("busy", "lane"), [([LOW], 0), ([NORMAL], None)])
+def test_a_person_gets_the_first_lane_while_no_other_person_has_it(lanes, priority, busy, lane):
+    lanes(2, busy)
+    alpaca_proxy.register_inflight_request("m", "own", HIGH, "voice/assistant")
+    priority(HIGH)
+    assert alpaca_proxy.lane_for_request("m") == lane
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("size", "known"), [(262144, 262144), (0, None)])
+async def test_a_context_size_of_zero_means_unknown(monkeypatch, size, known):
+    asked = []
+
+    class Client:
+        async def get(self, url, timeout=None):
+            asked.append(url)
+            return SimpleNamespace(status_code=200, json=lambda: {"default_generation_settings": {"n_ctx": size}})
+
+    monkeypatch.setattr(alpaca_proxy, "client_httpx", Client())
+    assert await alpaca_proxy._get_loaded_model_ctx(backend_model="m--latest") == known
+    assert asked[0].endswith("/props?model=m--latest&autoload=false")
+
+
+VOICE = alpaca_proxy.PRIORITY_VOICE
+
+
+@pytest.mark.parametrize(
+    ("source", "header", "expected"),
+    [
+        ("voice/assistant", "100", VOICE),
+        ("voice/assistant", None, VOICE),
+        ("shared-llm/bible", "100", HIGH),
+        ("shared-llm/bible", None, HIGH),
+        ("shared-llm/beloved", None, HIGH),
+        ("shared-llm/bible-import", "low", LOW),
+        ("shared-llm/app", None, NORMAL),
+        ("opencode", None, LOW),
+    ],
+)
+def test_voice_first_then_the_bible_then_the_rest(source, header, expected):
+    headers = {"x-priority": header} if header else {}
+    request = SimpleNamespace(headers=headers, state=SimpleNamespace(request_source=source))
+    assert alpaca_proxy.resolve_request_priority(request, {}) == expected
+    assert NORMAL < HIGH < VOICE < alpaca_proxy.PRIORITY_CRITICAL
+
+
+@pytest.mark.parametrize(("busy", "lane"), [([], 1), ([LOW], 0), ([HIGH], None)])
+def test_a_bible_question_leaves_the_voice_assistants_lane_alone_when_it_can(lanes, priority, busy, lane):
+    lanes(2, busy)
+    alpaca_proxy.register_inflight_request("m", "own", HIGH, "shared-llm/bible")
+    priority(HIGH)
+    token = alpaca_proxy._CURRENT_REQUEST_SOURCE.set("shared-llm/bible")
+    try:
+        assert alpaca_proxy.lane_for_request("m") == lane
+    finally:
+        alpaca_proxy._CURRENT_REQUEST_SOURCE.reset(token)
