@@ -1023,7 +1023,7 @@ def files_half_copied(files: dict[str, tuple[str | None, str | None]]) -> list[s
             except SyntaxError:
                 broken.append(path)
             continue
-        if _bracket_balance(_code_lines(new)) != _bracket_balance(_code_lines(old or "")):
+        if all(_bracket_balance(read(new)) != _bracket_balance(read(old or "")) for read in _READINGS):
             broken.append(path)
     return broken
 
@@ -1040,6 +1040,18 @@ _STRING_OR_COMMENT = re.compile(
 def _code_lines(text: str) -> list[str]:
     """Lines with quoted strings and // comments blanked, so only code brackets count."""
     return [_STRING_OR_COMMENT.sub("", line) for line in text.splitlines()]
+
+
+_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+
+#: A line reader without a grammar is misled now and then: an apostrophe in a comment ("the user's")
+#: looks like the start of a string, a file pattern in a string like a comment. A block that really
+#: was half copied adds up in none of these readings, so a file is broken only when all agree.
+_READINGS: tuple[Callable[[str], list[str]], ...] = (
+    _code_lines,
+    str.splitlines,
+    lambda text: _code_lines(_BLOCK_COMMENT.sub(" ", text)),
+)
 
 
 def detect_weak_model_artifacts(diff_text: str, report: WorkerReport | None = None,
