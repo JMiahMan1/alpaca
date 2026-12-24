@@ -1,5 +1,6 @@
 """Two cards: models on different cards leave each other alone; a shared or unknown card swaps."""
 
+import asyncio
 import json
 import re
 import subprocess
@@ -107,6 +108,40 @@ async def test_a_model_that_came_back_is_unloaded_again_before_the_picture(two_c
     await proxy._evict_models_sharing_sd_card()
 
     assert unload.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_song_and_the_chats_queued_behind_it_do_not_wait_for_each_other(monkeypatch):
+    """24 December 2026: the song waited for every queued chat, and those waited for the song."""
+    unload = AsyncMock()
+    monkeypatch.setattr(proxy, "PROXY_CO_RESIDENT_SD", False)
+    monkeypatch.setattr(proxy, "active_llama_model", "chat")
+    monkeypatch.setattr(proxy, "queued_requests", {"another-model": 2})
+    monkeypatch.setattr(proxy, "engine_cards", AsyncMock(return_value=None))  # cards unreadable at that moment
+    monkeypatch.setattr(proxy, "_gpu_engine_residents", AsyncMock(side_effect=[[resident_entry("chat", "main")], []]))
+    monkeypatch.setattr(proxy, "post_router_model_action", unload)
+    monkeypatch.setattr(proxy, "record_model_unloaded_by_backend_id", AsyncMock())
+    monkeypatch.setattr(proxy, "_wait_release_for_engine", AsyncMock(return_value=True))
+
+    await asyncio.wait_for(proxy._clear_the_cards_of_language_models(), timeout=5)
+
+    unload.assert_awaited_once_with("unload", "chat", engine="main")
+
+
+@pytest.mark.asyncio
+async def test_an_engine_that_keeps_its_model_is_restarted_before_the_picture(two_cards, monkeypatch):
+    restart = AsyncMock()
+    eye = [resident_entry("eye", "vision")]
+    monkeypatch.setattr(proxy, "_gpu_engine_residents", AsyncMock(return_value=eye))
+    monkeypatch.setattr(proxy, "post_router_model_action", AsyncMock())
+    monkeypatch.setattr(proxy, "record_model_unloaded_by_backend_id", AsyncMock())
+    monkeypatch.setattr(proxy, "_wait_for_requests_to_finish", AsyncMock())
+    monkeypatch.setattr(proxy, "_wait_release_for_engine", AsyncMock(return_value=True))
+    monkeypatch.setattr(proxy, "_evict_llama_vram", restart)
+
+    await proxy._evict_models_sharing_sd_card()
+
+    restart.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
@@ -273,7 +308,7 @@ class _MusicServer:
 def music(monkeypatch):
     done = []
 
-    async def clear(_active):
+    async def clear():
         done.append("language models")
 
     async def unload():

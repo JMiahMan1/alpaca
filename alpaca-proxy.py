@@ -7502,6 +7502,10 @@ async def _evict_models_sharing_sd_card() -> None:
                 logger.warning(f"Could not unload {backend_model} before loading the image model: {exc}")
         if not found:
             return
+    left = [entry.get("_engine") or ENGINE_MAIN for entry in await _gpu_engine_residents()]
+    if any([await engines_share_a_card(engine, SD_ENGINE) for engine in left]):
+        logger.warning("A language model does not leave the cards when told to; its engine is restarted.")
+        await _evict_llama_vram()
 
 
 async def _unload_sd_now() -> bool:
@@ -7590,41 +7594,14 @@ def _maybe_return_image_file(result_data, response_format):
     )
 
 
-async def _clear_the_cards_of_language_models(llama_active: str | None) -> None:
-    """Make room for a picture or a song. The caller holds ``backend_swap_lock``."""
-    sd_cards_known = await engine_cards(SD_ENGINE) is not None
-    if sd_cards_known and not PROXY_CO_RESIDENT_SD:
+async def _clear_the_cards_of_language_models() -> None:
+    """Make room for a picture or a song. The caller holds ``backend_swap_lock``.
+
+    There is one way only. An older one waited for every queued chat, also for those that were
+    waiting for this very picture, and then nothing moved any more.
+    """
+    if not PROXY_CO_RESIDENT_SD:
         await _evict_models_sharing_sd_card()
-    elif llama_active is not None and not PROXY_CO_RESIDENT_SD:
-        # Wait until there are no active OR queued LLM requests. Queued
-        # requests have been admitted (and may be mid-load / mid-queue) but
-        # are not yet in-flight; evicting their model now would force a
-        # thrash reload when they proceed.
-        async with active_requests_lock:
-            while any(count > 0 for count in active_requests.values()) or any(
-                count > 0 for count in queued_requests.values()
-            ):
-                logger.info("Active or queued LLM requests in progress, waiting before clearing LLM VRAM...")
-                await active_requests_lock.wait()
-
-        # Recheck active LLM model after wait to ensure it hasn't self-evicted
-        async with vram_monitoring_lock:
-            llama_active_now = active_llama_model
-
-        if llama_active_now is not None:
-            logger.info(f"Evicting LLM model '{llama_active_now}' from VRAM before loading Stable Diffusion model.")
-            try:
-                await _evict_llama_vram()
-                # Wait for VRAM to be freed by verifying loaded count is 0
-                for _ in range(30):
-                    router_models = await fetch_router_models(reload=True)
-                    loaded = [m for m in router_models if router_entry_status(m) == "loaded"]
-                    if not loaded:
-                        logger.info("llama-server VRAM successfully cleared.")
-                        break
-                    await asyncio.sleep(0.5)
-            except Exception as e:
-                logger.error(f"Error clearing llama-server VRAM: {e}")
 
 
 async def ensure_sd_model_loaded(requested_model: str) -> str:
@@ -7658,10 +7635,6 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
     gpu_layers = profile.get("n-gpu-layers") or profile.get("n_gpu_layers") or profile.get("gpu_layers")
     threads = profile.get("n-cpu-moe") or profile.get("n_cpu_moe") or profile.get("threads")
 
-    # Observe active LLM model state
-    async with vram_monitoring_lock:
-        llama_active = active_llama_model
-
     # A language model that is loading right now is not listed as loaded yet, so nobody would ask it to
     # leave. Let it finish; the next one sees this picture's claim and steps aside.
     if not PROXY_CO_RESIDENT_SD:
@@ -7670,7 +7643,7 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
 
     # Use backend_swap_lock to atomicize model swaps and prevent concurrent swaps/evictions
     async with backend_swap_lock:
-        await _clear_the_cards_of_language_models(llama_active)
+        await _clear_the_cards_of_language_models()
 
         # Check SD health dynamically after potential LLM eviction delay
         sd_healthy = await check_sd_server_health()
@@ -8266,12 +8239,12 @@ async def make_music(request: Request) -> Response:
             # Asked first: nobody's model is put aside for a server that is not there.
             (await client.get(f"{music_url}/health")).raise_for_status()
             async with vram_monitoring_lock:
-                llama_active, picture_model = active_llama_model, active_sd_model
+                picture_model = active_sd_model
             if not PROXY_CO_RESIDENT_SD:
                 async with router_model_lock:
                     pass  # A model that is loading right now finishes first, see ensure_sd_model_loaded.
             async with backend_swap_lock:
-                await _clear_the_cards_of_language_models(llama_active)
+                await _clear_the_cards_of_language_models()
                 if picture_model is not None:
                     await _unload_sd_now()
             answer = await client.post(f"{music_url}/song", content=body, headers={"Content-Type": "application/json"})
