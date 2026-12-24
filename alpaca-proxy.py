@@ -1624,7 +1624,23 @@ _last_slot_admit_ts: dict[str, float] = {}
 # Count of requests blocked waiting to acquire router_model_lock, keyed by backend_model.
 # Subtracted from queued_requests in _ensure_model_impl's swap drain wait so a request
 # waiting for router_model_lock cannot deadlock the holder waiting for queued_requests == 0.
+# A request waiting for a picture to finish is counted here too: the picture waits for the
+# model's own requests first, so counting it as queued would make the two wait for each other.
 _waiting_for_router_lock: dict[str, int] = {}
+
+
+@asynccontextmanager
+async def _not_blocking_a_swap(backend_model: str | None):
+    """While inside, this queued request does not hold up a swap of ``backend_model``."""
+    if not backend_model:
+        yield
+        return
+    _waiting_for_router_lock[backend_model] = _waiting_for_router_lock.get(backend_model, 0) + 1
+    try:
+        await _notify_active_lock_safe()
+        yield
+    finally:
+        _waiting_for_router_lock[backend_model] = max(0, _waiting_for_router_lock.get(backend_model, 0) - 1)
 
 # Pre-emption: when a HIGH/CRITICAL request needs a slot, abort in-flight LOW requests on
 # the same backend so voice/automation traffic is not stuck behind background work.
@@ -8741,7 +8757,7 @@ async def admin_context(request: Request):
         if client_httpx is not None:
             resp = await client_httpx.get(
                 f"{engine_url_for_engine(engine)}/props",
-                params={"model": backend_model},
+                params=ask_without_loading(backend_model),
                 timeout=httpx.Timeout(3.0),
             )
             if resp.status_code == 200:
@@ -9178,14 +9194,14 @@ async def admin_slots(fail_on_no_slot: int = 0):
                 if engine == ENGINE_MAIN:
                     resp = await client_httpx.get(
                         f"{url}/slots",
-                        params={"model": backend_model},
+                        params=ask_without_loading(backend_model),
                         timeout=httpx.Timeout(5.0),
                     )
                 else:
                     resp = await asyncio.wait_for(
                         client_httpx.get(
                             f"{url}/slots",
-                            params={"model": backend_model},
+                            params=ask_without_loading(backend_model),
                             timeout=httpx.Timeout(3.0),
                         ),
                         timeout=4.0,
@@ -10957,7 +10973,7 @@ async def is_child_model_healthy(backend_model: str, engine: str | None = None) 
                             async with httpx.AsyncClient(timeout=5.0, transport=router_transport()) as probe:
                                 health_resp = await probe.get(
                                     f"{base_url.rstrip('/')}/health",
-                                    params={"model": backend_model},
+                                    params=ask_without_loading(backend_model),
                                 )
                             if health_resp.status_code in (200, 503):
                                 try:
@@ -11625,8 +11641,11 @@ async def _ensure_model_skip_swap(model_name: str):
     await ensure_model(model_name, skip_swap=True)
 
 
-async def ensure_sd_unloaded(engine: str | None = None):
+async def ensure_sd_unloaded(engine: str | None = None, waiting_for: str | None = None):
     """Unloads the Stable Diffusion model to free up VRAM for LLM usage.
+
+    ``waiting_for`` is the model the caller is queued for. A picture about to unload
+    that model must not wait for this caller, which is itself waiting for the picture.
 
     Waits for in-flight image jobs *before* taking ``backend_swap_lock`` so an
     active generation (which claimed ``active_sd_requests`` then awaits that
@@ -11639,10 +11658,11 @@ async def ensure_sd_unloaded(engine: str | None = None):
     if engine is not None and not await engines_share_a_card(engine, SD_ENGINE):
         return  # The picture model lives on another card and takes nothing from this one.
     while True:
-        async with active_sd_requests_lock:
-            while active_sd_requests > 0:
-                logger.info("Active Stable Diffusion requests in progress, waiting before LLM load...")
-                await active_sd_requests_lock.wait()
+        if active_sd_requests > 0:
+            async with _not_blocking_a_swap(waiting_for), active_sd_requests_lock:
+                while active_sd_requests > 0:
+                    logger.info("Active Stable Diffusion requests in progress, waiting before LLM load...")
+                    await active_sd_requests_lock.wait()
 
         async with backend_swap_lock:
             async with active_sd_requests_lock:
@@ -11732,6 +11752,7 @@ async def ensure_model(
 
     # Lock-free check for loaded/healthy or loading models to prevent lock starvation
     engine: str | None = None
+    backend_model: str | None = None
     try:
         resolved = await resolve_router_model(model_name, reload=True)
         backend_model = resolved["backend_model"]
@@ -11742,7 +11763,7 @@ async def ensure_model(
         if status == "loaded" and await _is_healthy_for_engine(backend_model, engine):
             # A picture model on the same card must go first: the two do not fit
             # together (its decode step runs out of memory beside a loaded LLM).
-            await ensure_sd_unloaded(engine)
+            await ensure_sd_unloaded(engine, waiting_for=backend_model)
             mark_model_loaded(model_name)
             await record_model_loaded(model_name)
             return {
@@ -11775,7 +11796,7 @@ async def ensure_model(
     except Exception as e:
         logger.warning(f"Lock-free status check failed: {e}")
 
-    await ensure_sd_unloaded(engine)
+    await ensure_sd_unloaded(engine, waiting_for=backend_model)
     # Track that this request is waiting to acquire router_model_lock so a peer
     # currently holding router_model_lock for a model swap does not deadlock
     # waiting for our own queued_requests count to drop to zero.
@@ -13492,7 +13513,7 @@ async def find_idle_slot(backend_model: str) -> int:
         async with httpx.AsyncClient(timeout=3.0, transport=router_transport()) as client:
             resp = await client.get(
                 f"{engine_url_for_backend_model(backend_model)}/slots",
-                params={"model": backend_model},
+                params=ask_without_loading(backend_model),
                 timeout=3.0,
             )
             if resp.status_code == 200:
@@ -13539,7 +13560,7 @@ async def find_slot_for_request(backend_model: str, messages: list) -> int:
         async with httpx.AsyncClient(timeout=3.0, transport=router_transport()) as client:
             resp = await client.get(
                 f"{engine_url_for_backend_model(backend_model)}/slots",
-                params={"model": backend_model},
+                params=ask_without_loading(backend_model),
                 timeout=3.0,
             )
             if resp.status_code == 200:
@@ -13952,7 +13973,7 @@ async def chat(request: Request):
                             async with httpx.AsyncClient(timeout=5.0, transport=router_transport()) as probe:
                                 health = await probe.get(
                                     f"{engine_url_for_backend_model(resolved_backend)}/health",
-                                    params={"model": resolved_backend},
+                                    params=ask_without_loading(resolved_backend),
                                 )
                                 if health.status_code == 200:
                                     h = health.json()
@@ -14682,6 +14703,15 @@ async def loaded_models_from_router():
     return loaded
 
 
+def ask_without_loading(backend_model: str) -> dict[str, str]:
+    """Query for a question about a model that must never start it.
+
+    The engine loads whichever model a question names unless told not to, even one that
+    is just being unloaded to make room (it is still listed as loaded for a moment).
+    """
+    return {"model": backend_model, "autoload": "false"}
+
+
 async def _fetch_model_slots(model_id: str, engine: str | None = None) -> list:
     """Return a normalized list of slot dicts for a single loaded model id.
 
@@ -14698,7 +14728,7 @@ async def _fetch_model_slots(model_id: str, engine: str | None = None) -> list:
     url = engine_url_for_engine(engine)
     try:
         async with httpx.AsyncClient(timeout=3.0, transport=router_transport()) as client:
-            resp = await client.get(f"{url}/slots", params={"model": model_id}, timeout=3.0)
+            resp = await client.get(f"{url}/slots", params=ask_without_loading(model_id), timeout=3.0)
         if resp.status_code != 200:
             return []
         slots_data = resp.json()

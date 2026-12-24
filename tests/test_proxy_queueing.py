@@ -681,3 +681,38 @@ async def test_slot_lease_background_task_is_idempotent_and_prevents_handoff_lea
     alpaca_proxy.active_requests[backend] = 1  # Another peer took the slot
     await lease.release()
     assert alpaca_proxy.active_requests[backend] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_picture_and_a_question_do_not_wait_for_each_other(monkeypatch):
+    """A question queued behind a picture must not hold up the picture it is waiting for."""
+    monkeypatch.setattr(alpaca_proxy, "PROXY_CO_RESIDENT_SD", False)
+    monkeypatch.setattr(alpaca_proxy, "active_sd_model", None)
+    monkeypatch.setattr(alpaca_proxy, "active_sd_requests", 1)
+    alpaca_proxy.queued_requests["brain"] = 1
+
+    question = asyncio.create_task(alpaca_proxy.ensure_sd_unloaded(waiting_for="brain"))
+    await asyncio.wait_for(alpaca_proxy._wait_for_requests_to_finish("brain", alpaca_proxy.PRIORITY_NORMAL), 1)
+    assert not question.done()  # The question still waits until the picture is finished.
+
+    async with alpaca_proxy.active_sd_requests_lock:
+        alpaca_proxy.active_sd_requests = 0
+        alpaca_proxy.active_sd_requests_lock.notify_all()
+    await asyncio.wait_for(question, 1)
+    # From here on it counts as queued again.
+    assert alpaca_proxy._queued_blocking_swap("brain", alpaca_proxy.PRIORITY_NORMAL) == 1
+
+
+@pytest.mark.asyncio
+async def test_looking_at_a_model_never_starts_it(monkeypatch):
+    """The page that shows the lanes asked about a model being unloaded for a picture, and so loaded it again."""
+    asked = []
+
+    def answer(request):
+        asked.append(dict(request.url.params))
+        return httpx.Response(200, json=[{"id": 0, "is_processing": False}])
+
+    monkeypatch.setattr(alpaca_proxy, "router_transport", lambda *a, **k: httpx.MockTransport(answer))
+    await alpaca_proxy._fetch_model_slots("brain")
+    await alpaca_proxy.find_idle_slot("brain")
+    assert asked == [{"model": "brain", "autoload": "false"}] * 2
