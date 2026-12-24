@@ -2791,32 +2791,35 @@ class CuratorAPI:
             # Settled now, not at the next reconcile: until then an AI review or
             # the self-recovery could start the decided work again.
             now = utc_now_iso()
-            # Only write rejection columns when actually settling to 'rejected'.
-            # When accepting a previously rejected job, clear all rejection data.
-            if settled == "rejected":
-                self.store.execute(
-                    "UPDATE jobs SET rejection_reason=?, rejection_by=?, rejection_at=?,"
-                    " work_kept_json=?, follow_up_job_id=NULL WHERE id=?",
-                    (
-                        (note or "").strip(),
-                        "person",
-                        now,
-                        self._work_snapshot_json(job_id),
-                        job_id,
-                    ),
-                )
-            elif settled in ("done",) and decision in ("accepted", "accepted_with_fixes"):
-                # Clear rejection data when accepting a job that was previously rejected.
-                self.store.execute(
-                    "UPDATE jobs SET rejection_reason=NULL, rejection_by=NULL, rejection_at=NULL,"
-                    " work_kept_json=NULL, follow_up_job_id=NULL WHERE id=?",
-                    (job_id,),
-                )
-            self.store.execute(
+            # The guarded UPDATE decides whether this row settles. The rejection
+            # columns are written only when the same row really changes, so a
+            # review of a running or done job never stamps rejection facts on it.
+            # A job rejected earlier and accepted now goes to done and all its
+            # stored rejection facts are cleared, so no stale reason can surface.
+            cur = self.store.execute(
                 "UPDATE jobs SET state=?, updated_at=?"
-                " WHERE id=? AND state IN ('awaiting_review', 'needs_human', 'failed')",
+                " WHERE id=? AND state IN ('awaiting_review', 'needs_human', 'failed', 'rejected')",
                 (settled, now, job_id),
             )
+            if cur.rowcount:
+                if settled == "rejected":
+                    self.store.execute(
+                        "UPDATE jobs SET rejection_reason=?, rejection_by=?, rejection_at=?,"
+                        " work_kept_json=?, follow_up_job_id=NULL WHERE id=?",
+                        (
+                            (note or "").strip(),
+                            "person",
+                            now,
+                            self._work_snapshot_json(job_id),
+                            job_id,
+                        ),
+                    )
+                else:
+                    self.store.execute(
+                        "UPDATE jobs SET rejection_reason=NULL, rejection_by=NULL, rejection_at=NULL,"
+                        " work_kept_json=NULL, follow_up_job_id=NULL WHERE id=?",
+                        (job_id,),
+                    )
         return {"job_id": job_id, "round": round_number, "decision": decision}
 
     def person_decided(self, job_id: str) -> bool:
