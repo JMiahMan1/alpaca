@@ -582,6 +582,10 @@ services:
     # times in a day.
     mem_limit: 24g
     memswap_limit: 24g
+    # All jobs together share this many processor cores (0 = no limit), and give way to the other services
+    # when the machine is busy. It is not a limit on the number of jobs.
+    cpus: "${CURATOR_CPUS:-0}"
+    cpu_shares: 256
     ports:
       - "${CURATOR_BIND_HOST:-127.0.0.1}:11436:11436"
     volumes:
