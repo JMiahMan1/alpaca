@@ -85,7 +85,8 @@ Measured by `settings_scan.py` (decode tok/s on the long probe; peak VRAM incl. 
 | qwen3.8-27b (dense, hybrid attention) | unchanged: 32K f16, ngl 24, MTP (scan failed under the old KV over-estimate) | - | - | cut from the benchmark (too slow) |
 | qwen2.5-vl-7b (vision) | unchanged | - | - | vision 7/8 |
 
-- **The MoE layout that wins on this card:** every layer on the GPU, the experts of most layers in RAM (`n-cpu-moe`), and the spare VRAM as an expert cache. It took kat-coder from 13 to 32 tok/s.
+- **Outdated since two cards (Dec 2026):** the numbers above are from one 8 GB card. Mixture-of-experts models are now fitted by the engine; kat-coder writes 72 tok/s that way (22 with the numbers above).
+- **The MoE layout that won on the single card:** every layer on the GPU, the experts of most layers in RAM (`n-cpu-moe`), and the spare VRAM as an expert cache. It took kat-coder from 13 to 32 tok/s.
 - **Still to re-scan** with the fixed scanner (array parsing, hybrid KV estimate, every-layer-on-GPU candidate for configs that already offload experts): gemma-4, lfm2.5, qwen3.6, ornith-35b, qwen3.8-27b, ornith-9b.
 - **SharedLLM roles (2026-11-09):** assistant, coding, librarian and default = kat-coder (best thinking-off score, fastest, 35B-class, and one model for every text role means no swaps - `max_loaded_models` is 1); vision OCR stays qwen2.5-vl (Gemma 4 ties it at 7/8). Set through the identity settings API the SharedLLM UI uses, mirrored in its `.env`. Previous: assistant/coding qwen3-6-35b-a3b-ud-iq4-nl-mtp, librarian ornith-1-5-9b-q4-k-m, DEFAULT_MODEL ornith:9b-q4_K_M.
 
