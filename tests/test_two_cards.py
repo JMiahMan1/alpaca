@@ -188,43 +188,40 @@ def test_no_client_skips_the_router_transport():
 OLD_BIG = "  Device 0: Big card, compute capability 6.0, VMM: yes, VRAM: 1000 MiB"
 NEW_SMALL = "  Device 1: Small card, compute capability 8.9, VMM: yes, VRAM: 500 MiB"
 BOTH = f"{OLD_BIG}\\n{NEW_SMALL}\\nCUDA0\\tBig card\\nCUDA1\\tSmall card\\nCPU\\tProcessor"
-DRAWN_ON_THE_NEW_CARD = "--backend diffusion=CUDA1,te=CUDA0,vae=CUDA0"
 
 
-@pytest.mark.parametrize("devices, model_mib, text_mib, expected", [
-    # Fits on the drawing card.
-    (BOTH, 200, 300, f"{DRAWN_ON_THE_NEW_CARD} --params-backend diffusion=CUDA1,te=CUDA0,vae=CUDA0"),
-    # Too big for the drawing card: the big card holds it, with the text reader when that fits as well.
-    (BOTH, 400, 300, f"{DRAWN_ON_THE_NEW_CARD} --params-backend diffusion=CUDA0,te=CUDA0,vae=CUDA0"),
-    (BOTH, 800, 300, f"{DRAWN_ON_THE_NEW_CARD} --params-backend diffusion=CUDA0,te=cpu,vae=CUDA0"),
-    # Too big for either card, or no size known: the engine decides where the model waits.
-    (BOTH, 950, 300, DRAWN_ON_THE_NEW_CARD),
-    (BOTH, 0, 0, DRAWN_ON_THE_NEW_CARD),
-    ("CUDA0\\tBig card\\nCUDA1\\tSmall card\\nCPU\\tProcessor", 200, 100,
-     "--backend diffusion=CUDA0,te=CUDA1,vae=CUDA1"),
-    ("CUDA0\\tOnly card\\nCPU\\tProcessor", 200, 100, ""),
-    ("", 200, 100, ""),
-])
-def test_the_image_server_uses_every_card(tmp_path, devices, model_mib, text_mib, expected):
+def _from_the_start_script(name, *arguments):
     script = (Path(proxy.__file__).parent / "sd-entrypoint.sh").read_text()
-    function = script[script.index("all_cards_backend() {"):]
+    function = script[script.index(f"{name}() {{") :]
     function = function[: function.index("\n}\n") + 3]
+    return subprocess.run(
+        ["bash", "-c", f'{function}\n{name} "$@"', "test", *arguments],
+        capture_output=True, text=True, timeout=10, check=True,
+    ).stdout.strip()
+
+
+@pytest.mark.parametrize("devices, expected", [
+    (BOTH, "--backend diffusion=CUDA1&CUDA0,te=CUDA1&CUDA0,vae=CUDA0 --params-backend te=cpu"),
+    ("CUDA0\\tBig card\\nCUDA1\\tSmall card\\nCUDA2\\tThird\\nCPU\\tProcessor",
+     "--backend diffusion=CUDA0&CUDA1&CUDA2,te=CUDA0&CUDA1&CUDA2,vae=CUDA0 --params-backend te=cpu"),
+    ("CUDA0\\tOnly card\\nCPU\\tProcessor", ""),
+    ("", ""),
+])
+def test_every_picture_is_drawn_on_every_card_at_once(tmp_path, devices, expected):
     server = tmp_path / "sd-server"
     server.write_text(f"#!/bin/sh\nprintf '{devices}\\n'\n")
     server.chmod(0o755)
-    files = []
-    for name, size in (("model", model_mib), ("text", text_mib)):
-        files.append(tmp_path / name)
-        if size:
-            with files[-1].open("wb") as file:
-                file.truncate(size * 1024 * 1024)  # Takes no room on the disk.
+    assert _from_the_start_script("all_cards_backend", str(server)) == expected
 
-    result = subprocess.run(
-        ["bash", "-c", f'{function}\nall_cards_backend "$@"', "test", str(server), *map(str, files)],
-        capture_output=True, text=True, timeout=10, check=True,
-    )
 
-    assert result.stdout.strip() == expected
+@pytest.mark.parametrize("asked, kept", [
+    ("--vae-tiling --backend diffusion=CUDA1 --steps 8", "--vae-tiling --steps 8"),
+    ("--params-backend=diffusion=CUDA0 --offload-to-cpu --cfg-scale 1", "--cfg-scale 1"),
+    ("--split-mode row --main-gpu 0", ""),
+    ("--llm_vision /a.gguf --model-args qwen_image_zero_cond_t=true", "--llm_vision /a.gguf --model-args qwen_image_zero_cond_t=true"),
+])
+def test_a_model_cannot_ask_for_fewer_cards(asked, kept):
+    assert _from_the_start_script("without_card_options", asked) == kept
 
 
 @pytest.mark.parametrize("work", ["idle 10", "sleep 60 & SD_PID=$!; wait $SD_PID"])

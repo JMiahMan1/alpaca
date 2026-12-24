@@ -440,14 +440,14 @@ if [ -n "$OFFLOAD_ARGS" ]; then
     CMD+=($OFFLOAD_ARGS)
 fi
 
-# Use every card the container was given, unless the model's own extra arguments already say where it
-# goes. The card with the newest design does all the drawing: it is faster, and an older design can
-# calculate a large model wrongly and return a blank picture. The other card with the most memory reads
-# the text, makes the final image, and holds the model when it is too big for the drawing card, which
-# then fetches each piece from there instead of from slow system memory.
-# With one card nothing is added. Sizes come from the cards and the files, never from a fixed number.
+# Every picture is made on all cards at once: the model that draws and the one that reads the text both
+# run on every card, sized by the engine to the memory each card has. The newest card comes first, it
+# takes the parts that do not belong to a layer. The last step, turning the result into an image, can
+# only run on one card in this engine; it gets the one with the most memory. The text reader waits in
+# system memory while the picture is drawn, so its room is free for the drawing.
+# With one card nothing is added. Nothing here is a fixed card or a fixed size.
 all_cards_backend() {
-    local cards draw store draw_mib store_mib model_mib rest_mib
+    local cards all largest
     # "<design> <memory in MiB> <name>" for every card, newest design first.
     cards=$("$1" --list-devices 2>&1 | awk -F'\t' '
         match($0, /Device [0-9]+:.*compute capability [0-9.]+/) {
@@ -458,38 +458,32 @@ all_cards_backend() {
         NF == 2 && tolower($1) !~ /^(cpu|blas|rpc)/ { n = $1; gsub(/[^0-9]/, "", n); print cap[n] + 0, mem[n] + 0, $1 }
     ' | sort -s -k1,1rn)
     [ "$(printf '%s\n' "$cards" | grep -c .)" -gt 1 ] || return 0
-    read -r _ draw_mib draw <<<"$(printf '%s\n' "$cards" | head -n 1)"
-    read -r _ store_mib store <<<"$(printf '%s\n' "$cards" | tail -n +2 | sort -s -k2,2rn | head -n 1)"
-    local place="--backend diffusion=$draw,te=$store,vae=$store"
-    # The engine sorts it out by itself when a size is not known.
-    model_mib=$(( $(stat -Lc %s "$2" 2>/dev/null || echo 0) / 1048576 ))
-    if [ "$model_mib" -eq 0 ] || [ "$draw_mib" -eq 0 ] || [ "$store_mib" -eq 0 ]; then echo "$place"; return 0; fi
-    rest_mib=0
-    local file
-    for file in "${@:3}"; do rest_mib=$(( rest_mib + $(stat -Lc %s "$file" 2>/dev/null || echo 0) / 1048576 )); done
-    # Room to calculate in: two fifths of the drawing card, a fifth of the other one.
-    if [ "$model_mib" -le $(( draw_mib * 3 / 5 )) ]; then
-        [ "$rest_mib" -le $(( store_mib * 4 / 5 )) ] && echo "$place --params-backend diffusion=$draw,te=$store,vae=$store" && return 0
-        echo "$place --params-backend diffusion=$draw,te=cpu,vae=$store"
-    elif [ $(( model_mib + rest_mib )) -le $(( store_mib * 4 / 5 )) ]; then
-        echo "$place --params-backend diffusion=$store,te=$store,vae=$store"
-    elif [ "$model_mib" -le $(( store_mib * 9 / 10 )) ]; then
-        echo "$place --params-backend diffusion=$store,te=cpu,vae=$store"
-    else
-        echo "$place"
-    fi
+    all=$(printf '%s\n' "$cards" | awk '{ printf "%s%s", (NR > 1 ? "&" : ""), $3 }')
+    largest=$(printf '%s\n' "$cards" | sort -s -k2,2rn | awk 'NR == 1 { print $3 }')
+    echo "--backend diffusion=$all,te=$all,vae=$largest --params-backend te=cpu"
 }
-case " $EXTRA_ARGS " in
-    *" --backend"*) echo "[sd-entrypoint] Card placement comes from the model's own settings." ;;
-    *)
-        ALL_CARDS=$(all_cards_backend "$BINARY_PATH" "$MODEL_PATH" "$LLM_PATH" "$LLM_VISION_PATH" "$T5XXL_PATH" "$CLIP_L_PATH" "$VAE_PATH")
-        if [ -n "$ALL_CARDS" ]; then
-            echo "[sd-entrypoint] Using every card: $ALL_CARDS"
-            # shellcheck disable=SC2206
-            CMD+=($ALL_CARDS)
-        fi
-        ;;
-esac
+
+# A model's own settings may not put it on fewer cards: those options are taken out.
+without_card_options() {
+    local skip="" word
+    for word in $1; do
+        if [ -n "$skip" ]; then skip=""; continue; fi
+        case "$word" in
+            --backend|--params-backend|--split-mode|--main-gpu) skip=1 ;;
+            --backend=*|--params-backend=*|--split-mode=*|--main-gpu=*|--clip-on-cpu|--vae-on-cpu|--offload-to-cpu) ;;
+            *) printf '%s ' "$word" ;;
+        esac
+    done
+}
+ALL_CARDS=$(all_cards_backend "$BINARY_PATH")
+if [ -n "$ALL_CARDS" ]; then
+    echo "[sd-entrypoint] Using every card at once: $ALL_CARDS"
+    # shellcheck disable=SC2206
+    CMD+=($ALL_CARDS)
+    KEPT_ARGS=$(without_card_options "$EXTRA_ARGS")
+    [ "$(echo $KEPT_ARGS)" = "$(echo $EXTRA_ARGS)" ] || echo "[sd-entrypoint] Left out this model's own card settings: every picture uses every card."
+    EXTRA_ARGS=$KEPT_ARGS
+fi
 
 if [ -n "$EXTRA_ARGS" ]; then
     echo "[sd-entrypoint] Appending extra arguments: $EXTRA_ARGS"
