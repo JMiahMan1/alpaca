@@ -26,6 +26,43 @@ fills. Deep in a 20,000 token conversation it writes code at 73 and text at 65.
 All files answered 16 of 16 short test questions correctly. That is a check for
 damage, not a full quality benchmark.
 
+## Long benchmark, 24 December 2026
+
+The 67 tests of Alpaca's own suite, new file (ISTA) against the file used
+before (UD-Q4_K_XL), both through the proxy with Jarvis reachable. One try per
+test.
+
+| Group | Tests | Score before | Score now | Tokens/s before | Tokens/s now |
+|---|---|---|---|---|---|
+| Instructions, home, life, logic, math | 22 | 95.5 | 100 | 34 | 65 |
+| Creative | 4 | 99.5 | 80 | 35 | 63 |
+| Code, database, shell | 5 | 96.4 | 96.4 | 35 | 65 |
+| Diagnostics and tools | 12 | 97.2 | 97.3 | 37 | 70 |
+| Games | 24 | 52.6 | 65.6 | 39 | 70 |
+| **All** | **67** | **80.7** | **85.7** | **36** | **67** |
+
+What the numbers hide:
+
+- **One try says little.** Second tries: a jump and run 20, then 98; a road
+  crossing game 45, then 98; a shooter 45, then 98; an illuminated page 20,
+  then 98 and 45; Space Invaders 56, then 0.
+- **The game scores are too kind and too strict.** Played for 16 seconds with
+  random keys, 12 of the 19 Python games of the old file ran without a crash,
+  and all 19 of the new one. Two of the old crashing games had 98 and 89 points.
+  A new game that scored 73 lost all lives in the first four seconds.
+- **Weak spots of the new file:** long programs in Go and C++ did not compile.
+  The Rust result does not count, it was checked with the wrong compiler.
+
+## The same coding job here and hosted
+
+One real job (9 hidden tests, all passed by all three, no lint errors):
+
+| Model | Time | Attempts |
+|---|---|---|
+| Qwen4 on these two cards | 30 min | 1 |
+| Hosted, iceman-free | 37 min | 2 |
+| Hosted, GLM 5.3 flash | 65 min | 6, because of rate limits |
+
 ## What made the difference
 
 1. **The file was not really Q4.** The one called `UD-Q4_K_XL` keeps its
