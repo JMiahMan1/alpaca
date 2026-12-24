@@ -501,8 +501,12 @@ commands.
 
 - The job folder itself.
 - The worktree's git dir (`git rev-parse --git-dir`) and the common git dir's
-  writable subdirectories (`objects`, `refs`, `logs`) when present.
-- A per-job temporary directory (set via `CURATOR_CONFINE_TMPDIR` / `TMPDIR`).
+  writable subdirectories (`objects`, `refs`, `logs`) when present.  Git prints
+  a relative git dir (`.git`) relative to the job folder, so confine joins it
+  with the job folder before resolving; resolving against confine's own working
+  directory would pick the wrong path.
+- `/tmp` (shared temp space: files a command writes there are visible to the
+  next command; there is no per-job or per-command temp directory).
 - `/dev`.
 - Shared download caches when present: npm (`NPM_CONFIG_CACHE` / `~/.npm`),
   pip (`PIP_CACHE_DIR` / `~/.cache/pip`), gradle (`GRADLE_USER_HOME`),
@@ -517,9 +521,12 @@ Read and execute rights are not handled, so they remain free.
 - `curator/opencode_setup.py` installs a wrapper script at the configured
   `CURATOR_CONFINE_SHELL` path (required; fails loudly when unset).  The
   wrapper runs `python -m curator.confine "$@"`.  `opencode_setup.prepare()`
-  sets `SHELL` to that wrapper for the process it starts.
-- `curator/harness.py` routes subprocess commands through the configured
-  wrapper when `CURATOR_CONFINE_SHELL` points to an executable file.
+  sets `SHELL` to that wrapper for the process it starts, so the shell
+  commands the agent runs are confined.
+- `curator/harness.py` `subprocess_runner` does NOT route commands through the
+  wrapper: it starts the agent program itself (OpenCode, PI), and a confined
+  agent could not save its session under `~/.local/share/opencode` or `~/.pi`.
+  Only the agent's own shell commands are confined, through `SHELL`.
 - `curator/opencode_setup.py` also sets `permission.external_directory` to deny
   writes outside the project by default (keeping `/tmp` allowed) in the copied
   OpenCode config.
