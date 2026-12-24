@@ -4160,6 +4160,11 @@ def curator_proxy_api(sub: str):
                 for key in ("group", "from", "to", "model", "provider", "project"):
                     if key in request.args:
                         params[key] = request.args[key]
+            # Forward the work tally's query parameters.
+            if sub in ("work", "work/finished"):
+                for key in ("by", "from", "to", "project", "tz", "limit"):
+                    if key in request.args:
+                        params[key] = request.args[key]
             resp = httpx.get(target, headers=headers, params=params or None, timeout=timeout)
         else:
             resp = httpx.post(target, headers=headers, json=request.get_json(silent=True) or {}, timeout=timeout)
