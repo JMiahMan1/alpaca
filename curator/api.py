@@ -31,7 +31,11 @@ from .catalog import Catalog, RefreshReport
 from .compact import recheck_event_payload, selection_event_payload
 from .events import event_line
 from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
-from .harnesses import HARNESS_NAMES, HARNESS_REGISTRY, subscription_harness_allowed  # noqa: F401 (HARNESS_NAMES re-exported for server.py)
+from .harnesses import (  # noqa: F401 (HARNESS_NAMES re-exported for server.py)
+    HARNESS_NAMES,
+    HARNESS_REGISTRY,
+    subscription_harness_allowed,
+)
 from .history_reader import list_harness_sessions, read_harness_messages
 from .lessons import LessonBook
 from .own_changes import comparison_point, own_commits

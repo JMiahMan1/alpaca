@@ -35,6 +35,7 @@ from . import __version__
 from .api import HARNESS_NAMES, HARNESS_REGISTRY, CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
 from .events import event_line, event_payload
 from .harness import OpenCodeClient
+from .harnesses import REMINDER_HARNESSES
 from .pi_client import PiClient
 from .store import Store
 from .supervisor import TERMINAL_STATES
@@ -124,12 +125,12 @@ def build_parser() -> argparse.ArgumentParser:
     reminders_sub = reminders.add_subparsers(dest="reminders_command", required=True)
     reminders_list = reminders_sub.add_parser("list", help="list reminders, newest first")
     reminders_list.add_argument("--status", default=None)
-    reminders_list.add_argument("--harness", default=None, choices=list(HARNESS_NAMES))
+    reminders_list.add_argument("--harness", default=None, choices=list(REMINDER_HARNESSES))
     reminders_list.add_argument("--session-id", default=None)
     reminders_list.add_argument("--job-id", default=None)
     reminders_list.add_argument("--limit", type=int, default=50)
     reminders_create = reminders_sub.add_parser("create", help="schedule one reminder")
-    reminders_create.add_argument("--harness", required=True, choices=list(HARNESS_NAMES))
+    reminders_create.add_argument("--harness", required=True, choices=list(REMINDER_HARNESSES))
     reminders_create.add_argument("--session-id", required=True)
     reminders_create.add_argument("--text", required=True)
     reminders_create.add_argument(

@@ -118,6 +118,7 @@ from .chat import (
     sanitize_messages,
 )
 from .harness import OpenCodeClient
+from .history_reader import IMPORTED_HARNESSES, find_harness_session
 from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
@@ -4357,6 +4358,8 @@ def create_app(
         Session text is redacted for chat safety.
         Returns session summaries and a total count.
         """
+        if harness not in HARNESS_NAMES:
+            raise HTTPException(status_code=422, detail=f"harness must be one of: {', '.join(HARNESS_NAMES)}")
         roots = history_roots()
         result = curator.harness_sessions(harness, cwd=cwd)
         sessions = result.get("sessions", [])
@@ -4364,7 +4367,7 @@ def create_app(
         filtered: list[dict[str, Any]] = []
         for s in sessions:
             sw = s.get("directory") or s.get("worktree") or ""
-            if sw and _inside(Path(sw), roots):
+            if harness in IMPORTED_HARNESSES or (sw and _inside(Path(sw), roots)):
                 # Redact sensitive text
                 s = {k: (_redact_line(v) if isinstance(v, str) else v) for k, v in s.items()}
                 filtered.append(s)
@@ -4413,7 +4416,6 @@ def create_app(
         """
         roots = history_roots()
         # Resolve the session by id without listing all sessions.
-        from .history_reader import find_harness_session
         session = find_harness_session(harness, session_id, cwd=cwd)
         session_dir = ""
         if session is not None:
@@ -4425,7 +4427,8 @@ def create_app(
                 raise HTTPException(status_code=404, detail="session not found or access denied")
             session_dir = str(job.get("worktree") or "")
         # Check access against the session's own working directory.
-        if not session_dir or not _inside(Path(session_dir), roots):
+        # An imported session was chosen by a person, and its folder is a path on another machine or outside the container.
+        if harness not in IMPORTED_HARNESSES and (not session_dir or not _inside(Path(session_dir), roots)):
             raise HTTPException(status_code=403, detail="session outside allowed worktree roots")
         result = curator.harness_session_messages(harness, session_id, cwd=cwd, limit=limit)
         # Redact any sensitive text in returned messages (recursive).

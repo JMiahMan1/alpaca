@@ -201,6 +201,9 @@ def pi_list_sessions(sessions_dir: Path) -> list[SessionSummary]:
 
 HISTORY_ROOT = Path("data/curator/history")
 
+# Their sessions are read only from copies a person imported (history_import.py).
+IMPORTED_HARNESSES = ("claude_code", "codex")
+
 # Small in-memory summary cache: (path, mtime_ns, size) -> SessionSummary
 _SUMMARY_CACHE: dict[tuple[str, int, int], SessionSummary] = {}
 
@@ -444,7 +447,7 @@ def list_harness_sessions(harness: str, cwd: str | Path | None = None) -> list[S
         agent_dir = default_agent_dir()
         sessions_dir = default_sessions_dir(agent_dir)
         return fn(sessions_dir)
-    if harness in ("claude_code", "codex"):
+    if harness in IMPORTED_HARNESSES:
         return fn()
     if harness == "opencode":
         cwd_path = str(cwd) if cwd else str(Path.cwd())
@@ -454,7 +457,7 @@ def list_harness_sessions(harness: str, cwd: str | Path | None = None) -> list[S
 
 def find_harness_session(harness: str, session_id: str, cwd: str | Path | None = None) -> SessionSummary | None:
     """Look up one session by id without listing others where possible."""
-    if harness in ("claude_code", "codex"):
+    if harness in IMPORTED_HARNESSES:
         path = HISTORY_ROOT / harness / f"{session_id}.jsonl"
         if path.is_file():
             if harness == "claude_code":

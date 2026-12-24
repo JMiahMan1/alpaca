@@ -12369,6 +12369,7 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     async function renderHarnessBadges() {
+        if (!harnessBadgesContainer) return;
         harnessBadgesContainer.innerHTML = '';
         let registry = {};
         try {

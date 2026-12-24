@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from curator import history_reader
+from curator import history_import, history_reader
 from curator.api import CuratorAPI
 from curator.harnesses import (
     HARNESS_NAMES,
@@ -400,18 +400,18 @@ def test_harness_sessions_endpoint_filters_to_roots_and_opt_in_folders(
     elsewhere = str((tmp_path / "private").resolve())
     monkeypatch.setattr(
         history_reader, "TRANSPORT_FNS",
-        {**REAL_TRANSPORTS, "claude_code": lambda: [
+        {**REAL_TRANSPORTS, "pi": lambda _dir: [
             summary("in-root", inside),
             summary("outside", elsewhere),
         ]},
     )
-    resp = client.get("/api/harness-sessions", params={"harness": "claude_code"})
+    resp = client.get("/api/harness-sessions", params={"harness": "pi"})
     assert resp.status_code == 200
     assert [s["id"] for s in resp.json()["sessions"]] == ["in-root"]
 
     # The operator may add folders outside the worktree roots.
     monkeypatch.setenv("CURATOR_HISTORY_FOLDERS", elsewhere)
-    resp = client.get("/api/harness-sessions", params={"harness": "claude_code"})
+    resp = client.get("/api/harness-sessions", params={"harness": "pi"})
     assert resp.status_code == 200
     assert {s["id"] for s in resp.json()["sessions"]} == {"in-root", "outside"}
 
@@ -462,9 +462,9 @@ def test_harness_session_messages_endpoint_refuses_outside_worktree(api, client,
     outside = str((tmp_path / "private").resolve())
     monkeypatch.setattr(
         history_reader, "TRANSPORT_FNS",
-        {**REAL_TRANSPORTS, "claude_code": lambda: [summary("s1", outside)]},
+        {**REAL_TRANSPORTS, "pi": lambda _dir: [summary("s1", outside)]},
     )
-    resp = client.get("/api/harness-sessions/claude_code/s1/messages")
+    resp = client.get("/api/harness-sessions/pi/s1/messages")
     assert resp.status_code == 403
 
 
@@ -625,3 +625,73 @@ def test_web_relay_forwards_limit_and_after_for_harness_sessions():
         del params["hide_heartbeats"]
     assert params["after"] == "10"
     assert params["limit"] == "25"
+
+
+# --- importing private sessions (curator/history_import.py) -----------------
+
+
+def write_rows(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+@pytest.fixture
+def private_home(tmp_path, monkeypatch):
+    home, project = tmp_path / "home", tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+
+    def claude(name, *folders):
+        write_rows(home / ".claude" / "projects" / "p" / f"{name}.jsonl", [
+            {"type": "user", "cwd": str(cwd), "sessionId": name, "timestamp": "2026-12-24T08:00:00Z",
+             "message": {"role": "user", "content": f"hello {name}"},
+             "toolUseResult": {"api_key": "plain-words", "nested": [{"password": ["hunter two"]}], "max_tokens": 5}}
+            for cwd in folders])
+
+    def codex(name, session_id, *folders):
+        write_rows(home / ".codex" / "sessions" / "2026" / f"rollout-{name}.jsonl", [
+            {"type": "session_meta", "payload": {"id": session_id, "cwd": str(folders[0])}},
+            *[{"type": "turn_context", "payload": {"cwd": str(cwd), "model": "m"}} for cwd in folders[1:]],
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}}])
+    return project, claude, codex
+
+
+def test_an_import_takes_only_sessions_that_never_left_the_folder(private_home, tmp_path):
+    project, claude, codex = private_home
+    claude("inside", project, project / "sub")
+    claude("wandered", project, tmp_path / "diary")
+    claude("elsewhere", tmp_path / "diary")
+    claude("neighbour", tmp_path / "project-two")
+    claude("no-folder")
+    codex("a", "codex-in", project)
+    codex("b", "codex-wandered", project, tmp_path / "diary")
+    root = tmp_path / "history"
+    assert history_import.import_sessions(project, root) == {"taken": 2, "left_out": 5}
+    assert sorted(p.relative_to(root).as_posix() for p in root.rglob("*.jsonl")) == ["claude_code/inside.jsonl", "codex/codex-in.jsonl"]
+
+
+def test_an_import_hides_secrets_by_their_name_too(private_home, tmp_path):
+    project, claude, _ = private_home
+    claude("inside", project)
+    history_import.import_sessions(project, tmp_path / "history")
+    text = (tmp_path / "history" / "claude_code" / "inside.jsonl").read_text(encoding="utf-8")
+    assert "plain-words" not in text and "hunter two" not in text
+    assert "hello inside" in text and '"max_tokens": 5' in text
+
+
+def test_an_import_never_writes_outside_its_folder(private_home, tmp_path):
+    project, _, codex = private_home
+    codex("a", "../../escaped", project)
+    history_import.import_sessions(project, tmp_path / "history")
+    assert [p.name for p in tmp_path.rglob("*.jsonl") if "home" not in p.parts] == ["rollout-a.jsonl"]
+
+
+def test_imported_sessions_are_listed_and_read(api, client, private_home, tmp_path, monkeypatch):
+    project, claude, _ = private_home
+    claude("inside", project)
+    history_import.import_sessions(project, tmp_path / "history")
+    monkeypatch.setattr(history_reader, "HISTORY_ROOT", tmp_path / "history")
+    assert [s["id"] for s in client.get("/api/harness-sessions", params={"harness": "claude_code"}).json()["sessions"]] == ["inside"]
+    messages = client.get("/api/harness-sessions/claude_code/inside/messages").json()["messages"]
+    assert messages[0]["text"] == "hello inside"
+    assert client.get("/api/harness-sessions", params={"harness": "nobody"}).status_code == 422

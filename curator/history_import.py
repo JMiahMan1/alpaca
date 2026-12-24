@@ -4,19 +4,21 @@ Run on the host by a person (not inside the container job sandbox):
 
     python3 -m curator.history_import --folder <project folder>
 
-It copies only sessions whose recorded working directory is inside the given
-folder, redacted line by line, to:
+It copies only sessions that never worked outside the given folder, redacted
+value by value, to:
 
     data/curator/history/<harness>/<session_id>.jsonl
 
 The readers read only there. This keeps private conversations of other tools
-out of the job container (confine limits writes only, not reads).
+out of the job container (confine limits writes only, not reads). What is
+copied can be read by every job, also by one on an outside model.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Iterable
 from pathlib import Path
@@ -25,6 +27,9 @@ from typing import Any
 from .api import _redact_line
 
 HISTORY_ROOT = Path("data/curator/history")
+
+_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+_SECRET_NAME = re.compile(r"(?i)(api[_-]?key|secret|passw(or)?d|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|cookie|private[_-]?key)")
 
 
 def _safe_json_loads(text: str) -> Any | None:
@@ -42,68 +47,46 @@ def _inside(path: Path, root: Path) -> bool:
         return False
 
 
-def _iter_claude_sessions() -> Iterable[tuple[Path, str, str]]:
-    """Yield (path, session_id, cwd) for Claude Code sessions."""
-    projects_dir = Path.home() / ".claude" / "projects"
-    if not projects_dir.is_dir():
-        return []
-    out = []
-    for project_entry in projects_dir.iterdir():
-        if not project_entry.is_dir():
+def _claude_session(path: Path) -> tuple[str, set[str]]:
+    """(session id, every folder the session worked in)."""
+    folders = {row["cwd"] for row in _rows(path) if isinstance(row.get("cwd"), str) and row["cwd"]}
+    return path.stem, folders
+
+
+def _codex_session(path: Path) -> tuple[str, set[str]]:
+    """(session id, every folder the session worked in); a later turn may name another one."""
+    session_id, folders = path.stem, set()
+    for row in _rows(path):
+        payload = row.get("payload")
+        if row.get("type") not in ("session_meta", "turn_context") or not isinstance(payload, dict):
             continue
-        for session_file in project_entry.glob("*.jsonl"):
-            cwd = ""
+        if row["type"] == "session_meta" and isinstance(payload.get("id"), str) and _SESSION_ID.fullmatch(payload["id"]):
+            session_id = payload["id"]
+        if isinstance(payload.get("cwd"), str) and payload["cwd"]:
+            folders.add(payload["cwd"])
+    return session_id, folders
+
+
+def _rows(path: Path) -> Iterable[dict[str, Any]]:
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            row = _safe_json_loads(line)
+            if isinstance(row, dict):
+                yield row
+
+
+def _sources() -> Iterable[tuple[str, Path, str, set[str]]]:
+    home = Path.home()
+    for harness, root, pattern, read in (
+        ("claude_code", home / ".claude" / "projects", "*/*.jsonl", _claude_session),
+        ("codex", home / ".codex" / "sessions", "**/rollout-*.jsonl", _codex_session),
+    ):
+        for path in sorted(root.glob(pattern)) if root.is_dir() else ():
             try:
-                with session_file.open("r", encoding="utf-8", errors="replace") as fh:
-                    for line in fh:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        row = _safe_json_loads(line)
-                        if not isinstance(row, dict):
-                            continue
-                        row_cwd = row.get("cwd")
-                        if isinstance(row_cwd, str) and row_cwd:
-                            cwd = row_cwd
-                            break
-            except Exception:
-                continue
-            out.append((session_file, session_file.stem, cwd))
-    return out
-
-
-def _iter_codex_sessions() -> Iterable[tuple[Path, str, str]]:
-    """Yield (path, session_id, cwd) for Codex sessions."""
-    sessions_dir = Path.home() / ".codex" / "sessions"
-    if not sessions_dir.is_dir():
-        return []
-    out = []
-    for path in sessions_dir.glob("**/rollout-*.jsonl"):
-        session_id = path.stem
-        cwd = ""
-        try:
-            with path.open("r", encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    row = _safe_json_loads(line)
-                    if not isinstance(row, dict):
-                        continue
-                    if str(row.get("type") or "") == "session_meta":
-                        meta = row.get("payload")
-                        if isinstance(meta, dict):
-                            sid = meta.get("id")
-                            if isinstance(sid, str) and sid:
-                                session_id = sid
-                            meta_cwd = meta.get("cwd")
-                            if isinstance(meta_cwd, str) and meta_cwd:
-                                cwd = meta_cwd
-                        break
-        except Exception:
-            continue
-        out.append((path, session_id, cwd))
-    return out
+                session_id, folders = read(path)
+            except OSError:
+                session_id, folders = path.stem, set()
+            yield harness, path, session_id, folders
 
 
 def _redact_json_line(line: str) -> str:
@@ -114,50 +97,42 @@ def _redact_json_line(line: str) -> str:
     return json.dumps(_redact_value(row), ensure_ascii=False)
 
 
-def _redact_value(value: Any) -> Any:
+def _redact_value(value: Any, secret: bool = False) -> Any:
     if isinstance(value, str):
-        return _redact_line(value)
+        return "[redacted]" if secret and value else _redact_line(value)
     if isinstance(value, list):
-        return [_redact_value(v) for v in value]
+        return [_redact_value(v, secret) for v in value]
     if isinstance(value, dict):
-        return {k: _redact_value(v) for k, v in value.items()}
+        # {"api_key": "abc"}: the value alone does not look like a secret, its name says it.
+        return {k: _redact_value(v, secret or bool(_SECRET_NAME.search(str(k)))) for k, v in value.items()}
     return value
 
 
 def import_sessions(folder: Path, history_root: Path = HISTORY_ROOT) -> dict[str, int]:
-    """Copy sessions whose cwd is inside folder into history_root.
+    """Copy the sessions that only ever worked inside ``folder``.
 
-    Returns counts: taken, left_out.
+    A session that also worked elsewhere is left out whole: it holds text of
+    another project, and jobs on outside models can read the copy.
     """
     folder = folder.resolve()
-    taken = 0
-    left_out = 0
-    sources: list[tuple[str, Iterable[tuple[Path, str, str]]]] = [
-        ("claude_code", _iter_claude_sessions()),
-        ("codex", _iter_codex_sessions()),
-    ]
-    for harness, sessions in sources:
-        dest_dir = history_root / harness
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        for src_path, session_id, cwd in sessions:
-            if not cwd or not _inside(Path(cwd).resolve(), folder):
-                left_out += 1
-                continue
-            dest = dest_dir / f"{session_id}.jsonl"
-            try:
-                with src_path.open("r", encoding="utf-8", errors="replace") as inp, dest.open(
-                    "w", encoding="utf-8"
-                ) as out:
-                    for line in inp:
-                        line = line.rstrip("\n")
-                        if not line:
-                            continue
-                        out.write(_redact_json_line(line))
-                        out.write("\n")
-                taken += 1
-            except Exception:
-                left_out += 1
-    return {"taken": taken, "left_out": left_out}
+    counts = {"taken": 0, "left_out": 0}
+    for harness, source, session_id, folders in _sources():
+        if not folders or not all(_inside(Path(cwd).resolve(), folder) for cwd in folders):
+            counts["left_out"] += 1
+            continue
+        target = history_root / harness / f"{session_id}.jsonl"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with source.open("r", encoding="utf-8", errors="replace") as inp, target.open("w", encoding="utf-8") as out:
+                for line in inp:
+                    if line.strip():
+                        out.write(_redact_json_line(line.rstrip("\n")) + "\n")
+            counts["taken"] += 1
+        except OSError as error:
+            target.unlink(missing_ok=True)
+            print(f"could not copy one {harness} session: {error.strerror}", file=sys.stderr)
+            counts["left_out"] += 1
+    return counts
 
 
 def main(argv: list[str] | None = None) -> int:
