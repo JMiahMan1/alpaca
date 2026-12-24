@@ -57,8 +57,8 @@ class FakeHarness:
     def session_detail(self, session_id, cwd=None):
         return None
 
-    def last_message(self, session_id, cwd=None):
-        return None
+    def all_messages(self, session_id, cwd=None):
+        return []
 
 
 class NoOpHarness(FakeHarness):
@@ -148,3 +148,15 @@ def test_the_folder_stays_when_asked_for():
         assert (folder / "work" / "math_utils.py").is_file()
     finally:
         shutil.rmtree(folder)
+
+
+def test_the_last_words_of_the_worker_count_not_the_idle_marker_after_them():
+    class Talker(FakeHarness):
+        def sessions_in_worktree(self, worktree, cwd=None):
+            return [{"id": "ses_1", "time": {"created": 1}}]
+
+        def all_messages(self, session_id, cwd=None):
+            return [{"type": "assistant", "content": [{"type": "text", "text": "Fixed, all tests pass."}]},
+                    {"type": "idle", "outcome": "succeeded"}]
+
+    assert run_task(Talker("fix_bug_off_by_one"), "fix_bug_off_by_one", "free/model", 5)["claimed_success"] is True

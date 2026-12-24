@@ -41,6 +41,7 @@ from curator.harness import (
     session_id,
 )
 from curator.pricing import extract_session_tokens
+from curator.supervisor import AUTONOMY_NOTE
 
 TASKS_DIR = Path(__file__).resolve().parents[1] / "harness_bench" / "tasks"
 
@@ -89,6 +90,7 @@ def _prompt_for(brief: str) -> str:
         "You are a coding worker. Work in this folder.\n\n"
         "The task below is self-contained. Do exactly what it says.\n\n"
         + brief
+        + AUTONOMY_NOTE  # what every real worker is told; without it some models stop to ask
     )
 
 
@@ -277,8 +279,9 @@ def run_task(
             sessions = harness.sessions_in_worktree(str(worker))
             sess = newest_session(sessions)
             if sess:
-                msg = harness.last_message(session_id(sess), cwd=str(worker))
-                record["claimed_success"] = _claims_success(_message_text(msg))
+                # Not the newest message: OpenCode ends a session with an "idle" marker without text.
+                said = [_message_text(m) for m in harness.all_messages(session_id(sess), cwd=str(worker))]
+                record["claimed_success"] = _claims_success(next((t for t in reversed(said) if t), ""))
         except Exception:
             record["claimed_success"] = False
 
