@@ -7,12 +7,12 @@ import time
 import pytest
 
 from curator import store as store_mod
-from curator.store import Store
+from curator.store import _MIGRATIONS, Store
 
 
 def test_migrations_apply_in_order_and_record_version(tmp_path):
     store = Store(tmp_path / "curator.db")
-    assert store.schema_version == 23
+    assert store.schema_version == len(_MIGRATIONS)
     tables = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='table'")}
     for required in (
         "providers",
@@ -69,7 +69,7 @@ def test_migrations_are_idempotent_on_reopen(tmp_path):
     )
     first.close()
     second = Store(path)
-    assert second.schema_version == 23
+    assert second.schema_version == len(_MIGRATIONS)
     # Migration 007: the harness column, defaulted for every pre-existing row.
     assert second.job("job_1")["worktree"] == "/w"
     assert second.job("job_1")["harness"] == "opencode"

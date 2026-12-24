@@ -111,9 +111,9 @@ def test_migration_chain_upgrades_a_database_at_version_8(tmp_path):
     store.close()
 
 
-def test_migrations_tuple_registers_021_last():
-    assert len(store_mod._MIGRATIONS) == 23
-    assert store_mod._MIGRATIONS[-1] is store_mod._migration_023
+def test_migrations_are_registered_in_the_order_of_their_numbers():
+    numbers = [int(step.__name__.rpartition("_")[2]) for step in store_mod._MIGRATIONS]
+    assert numbers == list(range(1, len(numbers) + 1))
     # Migration 009 is preserved untouched; 010+ are appended after it.
     assert store_mod._MIGRATIONS[8] is store_mod._migration_009
     # The first eight are untouched by phase two.
