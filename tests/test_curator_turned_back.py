@@ -86,7 +86,7 @@ def test_turned_back_resets_after_accepted_review(tmp_path):
             )
 
 
-def test_third_turned_back_leads_to_diagnosis(tmp_path):
+def test_third_turned_back_leads_to_diagnosis(tmp_path, monkeypatch):
     """Third turned-back leads to diagnosis run."""
     store = make_store(tmp_path)
     wt = init_worktree(tmp_path / "wt")
@@ -101,7 +101,7 @@ def test_third_turned_back_leads_to_diagnosis(tmp_path):
     def mock_rank_routes(curator, job, *, limit=5):
         return [route_row("reviewer-1--q4_k_m", family="qwen3-30b", free=True, privacy_class="hosted")]
 
-    api_mod.rank_reviewer_routes = mock_rank_routes
+    monkeypatch.setattr(api_mod, "rank_reviewer_routes", mock_rank_routes)
 
     def mock_review_executor(route, worktree, brief_path):
         # Diagnosis prompt is detected by file name.
@@ -135,7 +135,7 @@ def test_third_turned_back_leads_to_diagnosis(tmp_path):
     assert "optimize loop" in diag_content or "next_work" in diag_content.lower()
 
 
-def test_sixth_turned_back_leads_to_needs_human(tmp_path):
+def test_sixth_turned_back_leads_to_needs_human(tmp_path, monkeypatch):
     """Sixth turned-back leads to needs_human state."""
     store = make_store(tmp_path)
     wt = init_worktree(tmp_path / "wt")
@@ -150,7 +150,7 @@ def test_sixth_turned_back_leads_to_needs_human(tmp_path):
     def mock_rank_routes(curator, job, *, limit=5):
         return [route_row("reviewer-1--q4_k_m", family="qwen3-30b", free=True, privacy_class="hosted")]
 
-    api_mod.rank_reviewer_routes = mock_rank_routes
+    monkeypatch.setattr(api_mod, "rank_reviewer_routes", mock_rank_routes)
 
     def mock_review_executor(route, worktree, brief_path):
         if "diagnosis-round-" in str(brief_path):
