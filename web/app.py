@@ -2533,10 +2533,8 @@ def podcast_status():
 
     proxy = _find_proxy_url()
     out["proxy"] = {"online": proxy is not None, "url": proxy}
-    # Which model would write the script. The panel needs this because a draft
-    # with nothing loaded is refused rather than quietly run on some other
-    # model, so the user has to be able to see that state before they click.
-    out["draft_model"] = _get_currently_loaded_model() if proxy else None
+    # Which model would write the script, so the panel can name it before the click.
+    out["draft_model"] = _model_for_writing() if proxy else None
     return jsonify(out)
 
 
@@ -2609,7 +2607,7 @@ def podcast_draft():
     it, and it is the same path every benchmark uses, so drafting exercises
     the routing the user has already configured.
 
-    The model is whichever one is loaded, unless the caller names one. See the
+    The model is whichever one is loaded, or was last, unless the caller names one. See the
     comment at the resolution for why the literal string "default" is not an
     option.
     """
@@ -2636,11 +2634,11 @@ def podcast_draft():
         # and the panel reports an opaque failure. Ask for the one that is
         # actually loaded, and when nothing is loaded say exactly that - quietly
         # picking some other model would pull gigabytes onto the card that the
-        # user never asked to load.
-        model = _get_currently_loaded_model() or ""
+        # user never asked to load. The one used last is fine; see _model_for_writing.
+        model = _model_for_writing() or ""
         if not model:
             return jsonify({
-                "error": "no model is loaded, so there is nothing to draft with. "
+                "error": "no model is loaded or was used lately, so there is nothing to draft with. "
                 "Load one from the sidebar, or send a 'model' with this request.",
             }), 409
 
@@ -3901,10 +3899,13 @@ def get_text_models():
     return jsonify({"models": combined})
 
 
+VISION_MODEL_WORDS = ("vl", "vision", "llava", "mmproj", "moondream", "cogvlm", "minicpm-v")
+
+
 @app.route("/api/models/vision")
 def get_vision_models():
     """Return only multimodal Vision-Language (VL) models capable of image analysis."""
-    vl_keywords = ("vl", "vision", "llava", "mmproj", "moondream", "cogvlm", "minicpm-v")
+    vl_keywords = VISION_MODEL_WORDS
 
     # Get all text/VL models
     all_models_resp = get_text_models()
@@ -4754,7 +4755,7 @@ def vision_synthesize_edit_prompt_api():
                 ),
                 503,
             )
-        model = t_models[0]
+        model = _model_for_writing() or t_models[0]
 
     proxy_model = model.replace("--", ":") if ("--" in model and ":" not in model) else model
 
@@ -8367,6 +8368,35 @@ def _get_currently_loaded_model():
     except Exception:
         pass
     return None
+
+
+def _model_for_writing() -> str | None:
+    """The language model to write with when nobody named one: the loaded one, else the one used last.
+
+    Straight after a picture none is loaded, because both need the cards. The one used last is the one this
+    machine is set up around, so asking for it loads nothing that would not have come back anyway.
+    """
+    import httpx
+
+    loaded = _get_currently_loaded_model()
+    if loaded and not _reads_pictures(loaded):
+        return loaded
+    proxy_url = _find_proxy_url()
+    if not proxy_url:
+        return None
+    try:
+        with httpx.Client(timeout=3.0) as client:
+            stats = client.get(f"{proxy_url}/admin/usage").json().get("model_stats") or {}
+        known = {_canonical_model_name(m) for m in get_text_models().get_json().get("models", [])}
+    except Exception:
+        return None
+    used = [(seen.get("last_loaded") or 0, name) for name, seen in stats.items()
+            if _canonical_model_name(name) in known and not _reads_pictures(name)]
+    return max(used)[1] if used else None
+
+
+def _reads_pictures(model: str) -> bool:
+    return any(word in model.lower() for word in VISION_MODEL_WORDS)
 
 
 @app.route("/api/routing/matrix", methods=["GET", "POST"])
