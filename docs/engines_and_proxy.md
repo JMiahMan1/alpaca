@@ -18,6 +18,8 @@ This document covers per-model engine routing, proxy internals, llama.cpp preset
 
 - The card holds one model, so a vision job (Guardian's image check) or a benchmark swaps the household's chat model out and the next question waits out a reload (24 s on 2026-11-15). With `PROXY_HOME_MODEL` set (in `.env`; empty = off), `home_model_return_loop` loads it back once the server has been quiet for `PROXY_HOME_MODEL_RETURN_S` (60) - or 30 min after benchmark traffic (`X-Request-Source` containing "benchmark"), so a run is not made to swap back and forth. It never loads into an empty card (unless a picture or song emptied it), over requests in flight, during an image generation or a settings scan.
 
+- Background work may use that model but not replace it: containers in `PROXY_HOME_MODEL_ONLY_CLIENTS` (`alpaca-curator`) get a 403 when they ask for another language model. Vision has its own engine and is not affected.
+
 ## Model swaps wait for the old model's VRAM (`PROXY_SWAP_RELEASE_TIMEOUT_S`)
 
 - **Why:** the router's `unload` returns before the outgoing instance has exited and CUDA has its memory back. Loading the next model at once OOM'd it on the 8 GB card, the proxy called that a crash of the *new* model (restart, VRAM step-down, safe settings), and every swap cost about a minute. By 2026-11-22 qwen2.5-vl--7b had 73 step-downs, most of them from swaps, and always loaded on degraded settings.

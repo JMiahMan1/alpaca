@@ -1614,6 +1614,8 @@ _CURRENT_REQUEST_SOURCE: contextvars.ContextVar[str] = contextvars.ContextVar(
 _CURRENT_REQUEST_IS_INFERENCE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_CURRENT_REQUEST_IS_INFERENCE", default=False
 )
+#: The container a request comes from ("alpaca-curator"), when it is one of ours.
+_CURRENT_CLIENT_HOST: contextvars.ContextVar[str] = contextvars.ContextVar("_CURRENT_CLIENT_HOST", default="")
 # Per-backend min-heap of [-priority, seq, cancelled_flag, is_prompt_keeper, asyncio.Event, meta].
 # Negating priority matches SharedLLM's ZSET score (-priority * 1e9 + ts): higher priority first, FIFO ties.
 # ``meta`` is the one place the Request Monitor learns who is waiting and for how long; the heap
@@ -2009,6 +2011,7 @@ def resolve_request_priority(request: Request | None, body: dict | None = None) 
     """Resolve scheduling priority (higher = more urgent, matching SharedLLM's messaging.py)."""
     _CURRENT_REQUEST_IS_INFERENCE.set(True)
     _CURRENT_REQUEST_SOURCE.set(str(getattr(getattr(request, "state", None), "request_source", "") or ""))
+    _CURRENT_CLIENT_HOST.set(str(getattr(getattr(request, "state", None), "client_host", "") or ""))
     resolved = PRIORITY_NORMAL
     if request is not None and is_prompt_keeper_request(request):
         resolved = PRIORITY_KEEPER
@@ -10501,6 +10504,10 @@ async def restore_models_on_recovery():
 HOME_MODEL = os.getenv("PROXY_HOME_MODEL", "").strip()
 HOME_MODEL_RETURN_S = float(os.getenv("PROXY_HOME_MODEL_RETURN_S", "60"))
 HOME_MODEL_POLL_S = 15.0
+#: Containers whose requests may not load another language model in its place.
+HOME_MODEL_ONLY_CLIENTS = frozenset(
+    name.strip() for name in os.getenv("PROXY_HOME_MODEL_ONLY_CLIENTS", "alpaca-curator").split(",") if name.strip()
+)
 #: A benchmark pauses for minutes between calls (grading, sandbox runs); the home model waits
 #: this long after benchmark traffic, so a run is not made to swap models back and forth.
 HOME_MODEL_AFTER_BENCHMARK_S = float(os.getenv("PROXY_HOME_MODEL_AFTER_BENCHMARK_S", "1800"))
@@ -12280,6 +12287,29 @@ def _online_model_rejection(model_name: str) -> JSONResponse | None:
     )
 
 
+class HomeModelOnly(HTTPException):
+    """This client may not load another language model than the household's."""
+
+
+def _refuse_to_displace_the_home_model(model_name: str, engine: str) -> None:
+    """Background clients may use the household's model, never push it off the cards.
+
+    Curator's own rules said so six times over, and each time something it had left behind (a session its
+    agent service resumed after a restart) still asked for another model. While that one was loaded, every
+    voice assistant waited. The rule holds here whoever asks and why. Vision has an engine of its own.
+    """
+    if not HOME_MODEL or engine == ENGINE_VISION or _CURRENT_CLIENT_HOST.get() not in HOME_MODEL_ONLY_CLIENTS:
+        return
+    if with_default_tag(model_name) != with_default_tag(HOME_MODEL):
+        raise HomeModelOnly(
+            status_code=403,
+            detail=(
+                f"'{model_name}' would push the household's model off the graphics cards. Background work may use "
+                f"'{HOME_MODEL}' (PROXY_HOME_MODEL_ONLY_CLIENTS)."
+            ),
+        )
+
+
 async def ensure_model(
     model_name: str,
     options: dict | None = None,
@@ -12317,6 +12347,7 @@ async def ensure_model(
         engine = resolved.get("engine", ENGINE_MAIN)
         entry = resolved["entry"]
         status = router_entry_status(entry)
+        _refuse_to_displace_the_home_model(model_name, engine)
 
         if status == "loaded" and await _is_healthy_for_engine(backend_model, engine):
             # A picture model on the same card must go first: the two do not fit
@@ -12351,6 +12382,8 @@ async def ensure_model(
                         }
                 except Exception as poll_exc:
                     logger.warning(f"Error polling model loading status: {poll_exc}")
+    except HomeModelOnly:
+        raise
     except Exception as e:
         logger.warning(f"Lock-free status check failed: {e}")
 
