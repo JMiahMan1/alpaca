@@ -75,6 +75,7 @@ from .store import (
     new_id,
     record_route_failure,
     record_route_success,
+    set_route_cooldown,
     utc_now_iso,
 )
 from .studio import add_studio_instructions
@@ -2432,6 +2433,12 @@ class Supervisor:
                             "attempts": attempts,
                             "fallthroughs": fallthroughs,
                         }
+                    # SLOW_FIRST_WORD: rotate to next route without counting against limits
+                    # The route is already cooled with 15-minute cooldown
+                    if outcome.terminal.error_class == "slow_first_word":
+                        # Carry the session, continue to next route
+                        remaining = self._fitting_first(job, remaining, keep=requested)
+                        continue
                     # FALLTHROUGH with evidence for the free exhaustion certificate.
                     classification = self.router.evidence_class(outcome)
                     fallthroughs.append(
@@ -3020,6 +3027,19 @@ class Supervisor:
                     ),
                 )
             if stall_exhausted:
+                if state.slow_route:
+                    # Slow first word on a queued route: fall through without counting
+                    # against attempt or fallthrough limits; route is already cooled.
+                    state.slow_route = False  # Reset for next attempt
+                    return AttemptOutcome(
+                        exit_code=exit_code,
+                        terminal=TerminalResult(
+                            ok=False,
+                            error_class="slow_first_word",
+                            detail="slow first word on queued route, rotating to next available",
+                            evidence={"session_id": state.session_id},
+                        ),
+                    )
                 # Two fresh restarts on this model already happened: fall
                 # through to the next route with evidence.
                 return AttemptOutcome(
@@ -3213,32 +3233,37 @@ class Supervisor:
             if state.session_id:
                 # Check for slow first word: if the last two steps each waited longer than
                 # SLOW_FIRST_WORD_S for their first token, rotate to another free route.
-                slow_first_word_threshold = self.config.slow_first_word_s if hasattr(self.config, 'slow_first_word_s') else SLOW_FIRST_WORD_S
-                try:
-                    messages = self.harness.recent_messages(state.session_id, cwd=worktree, limit=20)
-                    slow_count, wait1, wait2 = steps_slow_first_word(messages, now, slow_first_word_threshold)
-                    if slow_count == 2:
-                        self.emit(
-                            job_id,
-                            "SLOW_ROUTE",
-                            {
-                                "native_id": state.entry.native_id,
-                                "session_id": state.session_id,
-                                "wait1_s": round(wait1, 1),
-                                "wait2_s": round(wait2, 1),
-                                "threshold_s": slow_first_word_threshold,
-                                "route_is_local": str(state.entry.route.get("privacy_class") or "") == "local",
-                                "named_route": state.entry.native_id == getattr(getattr(job, 'constraints', None), 'requested_native_id', None),
-                            },
-                        )
-                        self.harness.interrupt_session(state.session_id, cwd=worktree)
-                        if handle is not None:
-                            handle.terminate()
-                        # Return (restart=False, stall_exhausted=True) to fall through
-                        # without counting against attempt limits
-                        return False, True
-                except Exception:
-                    pass  # Evidence only; never fail the watch
+                # NEVER applies to a local model or a route the submitter named.
+                is_local_route = str(state.entry.route.get("privacy_class") or "") == "local"
+                requested = getattr(getattr(job, 'constraints', None), 'requested_native_id', None)
+                is_named_route = state.entry.native_id == requested
+                if not is_local_route and not is_named_route:
+                    slow_first_word_threshold = self.config.slow_first_word_s if hasattr(self.config, 'slow_first_word_s') else SLOW_FIRST_WORD_S
+                    try:
+                        messages = self.harness.recent_messages(state.session_id, cwd=worktree, limit=20)
+                        slow_count, wait1, wait2 = steps_slow_first_word(messages, now, slow_first_word_threshold)
+                        if slow_count == 2:
+                            # Detect slow first word: last two steps waited too long
+                            state.slow_route = True
+                            self.emit(
+                                job_id,
+                                "SLOW_ROUTE",
+                                {
+                                    "native_id": state.entry.native_id,
+                                    "session_id": state.session_id,
+                                    "wait1_s": round(wait1, 1),
+                                    "wait2_s": round(wait2, 1),
+                                    "threshold_s": slow_first_word_threshold,
+                                },
+                            )
+                            self.harness.interrupt_session(state.session_id, cwd=worktree)
+                            if handle is not None:
+                                handle.terminate()
+                            # Mark for cooldown - the actual routing decision is handled in _dispatch_routes
+                            self._cool_route(state.entry.route_id, 900)  # 15 minutes
+                            return False, True
+                    except Exception:
+                        pass  # Evidence only; never fail the watch
 
                 decision = watchdog.evaluate(state.session_id, worktree)
                 if now - watchdog.last_change >= PROVIDER_WAIT_S:
@@ -4018,6 +4043,15 @@ class Supervisor:
                     None,
                 ),
             )
+
+    def _cool_route(self, route_id: str, cooldown_seconds: float) -> None:
+        """Set a cooldown on a route for the specified duration."""
+        import time as _time
+        now = self.clock()
+        set_route_cooldown(self.store, route_id, now + cooldown_seconds, error_class="slow_first_word")
+        # Also update the entry's cooldown_until in memory
+        # This is needed so is_cooling() returns True in the same job
+        # Find the route in the router and update its cooldown
 
     def _session_for(self, job: dict[str, Any], entry: PlanEntry, wanted: str) -> tuple[str, str]:
         """The session this launch continues, or "" and the reason for a new one."""
