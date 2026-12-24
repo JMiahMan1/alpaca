@@ -572,6 +572,19 @@ document.addEventListener('DOMContentLoaded', () => {
             sel.innerHTML = imageModels.map(m => `<option value="${m.name}">${m.name}</option>`).join('');
 
             // Attach change listener to update UI options dynamically for Qwen vs Diffusion models
+            // An empty field means: what suits the model. The hint shows what that is.
+            const showModelDefaults = () => {
+                const own = (imageModels.find(m => m.name === sel.value) || {}).defaults || {};
+                const hint = (id, value) => {
+                    const field = document.getElementById(id);
+                    if (field && value) field.placeholder = `Best: ${value}`;
+                };
+                hint('sd-gen-steps', own.steps);
+                hint('sd-edit-steps', own.steps);
+                hint('sd-gen-guidance', own.cfg_scale);
+            };
+            sel.addEventListener('change', showModelDefaults);
+            showModelDefaults();
             sel.addEventListener('change', () => updateSDUIForModel(sel.value));
             if (sel.value) updateSDUIForModel(sel.value);
 
@@ -1436,8 +1449,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 size,
                 n: 1,
                 negative_prompt: negative,
-                steps: 25,
-                guidance: 8.0,
                 seed: flyerSeed,
                 ...collectSdAdvancedSettings(),
             };
@@ -2189,7 +2200,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     + ' needs two people: the photo you are editing, and a photo of the face you are copying from.';
                 return;
             }
-            const size = document.getElementById('sd-recipe-size').value.trim() || '640x768';
+            const size = document.getElementById('sd-recipe-size').value.trim() || 'auto';
             const instruction = document.getElementById('sd-recipe-prompt').value.trim();
             const seed = resolveSdSeed(document.getElementById('sd-recipe-seed').value);
             const entries = recipeEntries();

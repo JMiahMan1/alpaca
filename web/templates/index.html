@@ -1812,11 +1812,11 @@
                                         </div>
                                         <div style="flex:1; min-width:110px;">
                                             <label class="control-label" style="display:block; margin-bottom:0.2rem; font-size:0.72rem; color:#94a3b8;">Steps</label>
-                                            <input type="number" id="sd-gen-steps" value="25" min="1" max="150" style="width:100%; background:#0f172a; color:white; border:1px solid var(--border-color); padding:0.35rem 0.5rem; border-radius:6px; font-size:0.78rem;">
+                                            <input type="number" id="sd-gen-steps" value="" placeholder="Best for model" min="1" max="150" style="width:100%; background:#0f172a; color:white; border:1px solid var(--border-color); padding:0.35rem 0.5rem; border-radius:6px; font-size:0.78rem;">
                                         </div>
                                         <div style="flex:1; min-width:110px;">
                                             <label class="control-label" style="display:block; margin-bottom:0.2rem; font-size:0.72rem; color:#94a3b8;">CFG Scale</label>
-                                            <input type="number" id="sd-gen-guidance" value="7.5" step="0.5" min="1" max="30" style="width:100%; background:#0f172a; color:white; border:1px solid var(--border-color); padding:0.35rem 0.5rem; border-radius:6px; font-size:0.78rem;">
+                                            <input type="number" id="sd-gen-guidance" value="" placeholder="Best for model" step="0.5" min="1" max="30" style="width:100%; background:#0f172a; color:white; border:1px solid var(--border-color); padding:0.35rem 0.5rem; border-radius:6px; font-size:0.78rem;">
                                         </div>
                                         <div style="flex:1; min-width:100px;">
                                             <label class="control-label" style="display:block; margin-bottom:0.2rem; font-size:0.72rem; color:#94a3b8;">Seed</label>
@@ -2065,7 +2065,7 @@
                                             </label>
                                             <label style="display:flex; flex-direction:column; gap:0.3rem; font-size:0.72rem; color:#e2e8f0; font-weight:600;">
                                                 Size
-                                                <input id="sd-recipe-size" value="640x768" style="width:100%; background:#0f172a; color:white; border:1px solid var(--border-color); padding:0.4rem; border-radius:6px; font-size:0.78rem;">
+                                                <input id="sd-recipe-size" value="auto" title="auto keeps the shape of your photo" style="width:100%; background:#0f172a; color:white; border:1px solid var(--border-color); padding:0.4rem; border-radius:6px; font-size:0.78rem;">
                                             </label>
                                             <label style="display:flex; flex-direction:column; gap:0.3rem; font-size:0.72rem; color:#e2e8f0; font-weight:600;">
                                                 Seed
@@ -2104,7 +2104,7 @@
                                         </div>
                                         <div>
                                             <label class="control-label" style="display:block; margin-bottom:0.25rem; font-size:0.78rem; font-weight:600; color:#e2e8f0;">Dimensions (WxH)</label>
-                                            <input type="text" id="sd-edit-size" value="512x512" style="width:100%; background:#090d16; color:white; border:1px solid var(--border-color); padding:0.45rem 0.65rem; border-radius:8px; font-size:0.8rem;">
+                                            <input type="text" id="sd-edit-size" value="auto" title="auto keeps the shape of your photo" style="width:100%; background:#090d16; color:white; border:1px solid var(--border-color); padding:0.45rem 0.65rem; border-radius:8px; font-size:0.8rem;">
                                         </div>
                                     </div>
 
@@ -2138,7 +2138,7 @@
                                     <div class="form-grid-3">
                                         <div>
                                             <label class="control-label" style="display:block; margin-bottom:0.2rem; font-size:0.72rem; color:#94a3b8;">Steps</label>
-                                            <input type="number" id="sd-edit-steps" value="20" min="1" max="50" style="width:100%; background:#090d16; color:white; border:1px solid var(--border-color); padding:0.35rem 0.5rem; border-radius:6px; font-size:0.78rem;" title="Lower = faster multi-image edits on 8GB VRAM">
+                                            <input type="number" id="sd-edit-steps" value="" placeholder="Best for model" min="1" max="50" style="width:100%; background:#090d16; color:white; border:1px solid var(--border-color); padding:0.35rem 0.5rem; border-radius:6px; font-size:0.78rem;" title="Leave empty for the number that suits the model">
                                         </div>
                                         <div>
                                             <label class="control-label" style="display:block; margin-bottom:0.2rem; font-size:0.72rem; color:#94a3b8;"># Images</label>

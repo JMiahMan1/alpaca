@@ -424,31 +424,52 @@ if [ -n "$OFFLOAD_ARGS" ]; then
 fi
 
 # Use every card the container was given, unless the model's own extra arguments already say where it
-# goes. The engine fills the cards in the order given, so the order decides who works: drawing starts on
-# the card with the newest design (it is many times faster there), the text encoder and the final image
-# start on the other end. A part that does not fit on its first card runs on into the next one.
-# With one card nothing is added.
+# goes. The card with the newest design does all the drawing: it is faster, and an older design can
+# calculate a large model wrongly and return a blank picture. The other card with the most memory reads
+# the text, makes the final image, and holds the model when it is too big for the drawing card, which
+# then fetches each piece from there instead of from slow system memory.
+# With one card nothing is added. Sizes come from the cards and the files, never from a fixed number.
 all_cards_backend() {
-    local names
-    names=$("$1" --list-devices 2>&1 | awk -F'\t' '
+    local cards draw store draw_mib store_mib model_mib rest_mib
+    # "<design> <memory in MiB> <name>" for every card, newest design first.
+    cards=$("$1" --list-devices 2>&1 | awk -F'\t' '
         match($0, /Device [0-9]+:.*compute capability [0-9.]+/) {
-            split($0, w, /Device |:/); n = w[2]; sub(/.*compute capability /, ""); sub(/[^0-9.].*/, ""); cap[n] = $0
+            split($0, w, /Device |:/); n = w[2]
+            v = $0; if (sub(/.*VRAM: */, "", v)) mem[n] = v + 0
+            sub(/.*compute capability /, ""); sub(/[^0-9.].*/, ""); cap[n] = $0
         }
-        NF == 2 && tolower($1) !~ /^(cpu|blas|rpc)/ { n = $1; gsub(/[^0-9]/, "", n); print cap[n] + 0 "\t" $1 }
-    ' | sort -s -t "$(printf '\t')" -k1,1rn | cut -f2)
-    [ "$(printf '%s\n' "$names" | grep -c .)" -gt 1 ] || return 0
-    local draw text
-    draw=$(printf '%s\n' "$names" | paste -sd '&' -)
-    text=$(printf '%s\n' "$names" | tac | paste -sd '&' -)
-    echo "diffusion=$draw,te=$text,vae=${text%%&*}"
+        NF == 2 && tolower($1) !~ /^(cpu|blas|rpc)/ { n = $1; gsub(/[^0-9]/, "", n); print cap[n] + 0, mem[n] + 0, $1 }
+    ' | sort -s -k1,1rn)
+    [ "$(printf '%s\n' "$cards" | grep -c .)" -gt 1 ] || return 0
+    read -r _ draw_mib draw <<<"$(printf '%s\n' "$cards" | head -n 1)"
+    read -r _ store_mib store <<<"$(printf '%s\n' "$cards" | tail -n +2 | sort -s -k2,2rn | head -n 1)"
+    local place="--backend diffusion=$draw,te=$store,vae=$store"
+    # The engine sorts it out by itself when a size is not known.
+    model_mib=$(( $(stat -Lc %s "$2" 2>/dev/null || echo 0) / 1048576 ))
+    if [ "$model_mib" -eq 0 ] || [ "$draw_mib" -eq 0 ] || [ "$store_mib" -eq 0 ]; then echo "$place"; return 0; fi
+    rest_mib=0
+    local file
+    for file in "${@:3}"; do rest_mib=$(( rest_mib + $(stat -Lc %s "$file" 2>/dev/null || echo 0) / 1048576 )); done
+    # Room to calculate in: two fifths of the drawing card, a fifth of the other one.
+    if [ "$model_mib" -le $(( draw_mib * 3 / 5 )) ]; then
+        [ "$rest_mib" -le $(( store_mib * 4 / 5 )) ] && echo "$place --params-backend diffusion=$draw,te=$store,vae=$store" && return 0
+        echo "$place --params-backend diffusion=$draw,te=cpu,vae=$store"
+    elif [ $(( model_mib + rest_mib )) -le $(( store_mib * 4 / 5 )) ]; then
+        echo "$place --params-backend diffusion=$store,te=$store,vae=$store"
+    elif [ "$model_mib" -le $(( store_mib * 9 / 10 )) ]; then
+        echo "$place --params-backend diffusion=$store,te=cpu,vae=$store"
+    else
+        echo "$place"
+    fi
 }
 case " $EXTRA_ARGS " in
     *" --backend"*) echo "[sd-entrypoint] Card placement comes from the model's own settings." ;;
     *)
-        ALL_CARDS=$(all_cards_backend "$BINARY_PATH")
+        ALL_CARDS=$(all_cards_backend "$BINARY_PATH" "$MODEL_PATH" "$LLM_PATH" "$LLM_VISION_PATH" "$T5XXL_PATH" "$CLIP_L_PATH" "$VAE_PATH")
         if [ -n "$ALL_CARDS" ]; then
             echo "[sd-entrypoint] Using every card: $ALL_CARDS"
-            CMD+=(--backend "$ALL_CARDS")
+            # shellcheck disable=SC2206
+            CMD+=($ALL_CARDS)
         fi
         ;;
 esac

@@ -6394,6 +6394,69 @@ def validate_sd_parameters(payload: dict[str, Any]) -> tuple[bool, str | None]:
     return True, None
 
 
+# Models trained to finish in a few steps, without the second calculation that guidance costs.
+_FEW_STEP_MODEL = re.compile(r"rapid|turbo|lightning|distill|schnell|hyper", re.IGNORECASE)
+
+
+def image_model_defaults(model_name: str) -> dict[str, Any]:
+    """The step count and guidance that suit this model, for whatever a caller leaves open.
+
+    A model's own profile (``image_defaults``) comes first. Otherwise the name tells whether it
+    needs a few steps or many: the engine's own answer (20 steps with strong guidance) takes a
+    few-step model several times longer and spoils its picture.
+    """
+    defaults: dict[str, Any] = (
+        {"steps": 6, "cfg_scale": 1.0} if _FEW_STEP_MODEL.search(model_name or "") else {"steps": 20, "cfg_scale": 2.5}
+    )
+    path = find_local_model_file(model_name)
+    own = get_model_profile(path).get("image_defaults") if path else None
+    if isinstance(own, dict):
+        defaults.update({key: value for key, value in own.items() if key in _SD_NATIVE_PARAM_PATHS})
+    return defaults
+
+
+def fill_image_defaults(data: dict[str, Any], model_name: str, as_text: bool = False) -> None:
+    """Fill in what the caller left open. Two names for the same setting count as one."""
+    given = {_SD_NATIVE_PARAM_PATHS[k] for k, v in data.items() if k in _SD_NATIVE_PARAM_PATHS and v not in (None, "")}
+    if "<sd_cpp_extra_args>" in str(data.get("prompt") or ""):
+        return  # The caller speaks the engine's own language and has said it all.
+    for key, value in image_model_defaults(model_name).items():
+        if _SD_NATIVE_PARAM_PATHS[key] not in given:
+            data[key] = str(value) if as_text else value
+
+
+def picture_dimensions(content: bytes) -> tuple[int, int] | None:
+    """Width and height from the first bytes of a PNG, JPEG or WebP file."""
+    if content[:8] == b"\x89PNG\r\n\x1a\n" and len(content) >= 24:
+        return int.from_bytes(content[16:20], "big"), int.from_bytes(content[20:24], "big")
+    if content[:4] == b"RIFF" and content[8:12] == b"WEBP" and len(content) >= 30:
+        kind = content[12:16]
+        if kind == b"VP8X":
+            return int.from_bytes(content[24:27], "little") + 1, int.from_bytes(content[27:30], "little") + 1
+        if kind == b"VP8L":
+            bits = int.from_bytes(content[21:25], "little")
+            return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+        return int.from_bytes(content[26:28], "little") & 0x3FFF, int.from_bytes(content[28:30], "little") & 0x3FFF
+    if content[:2] == b"\xff\xd8":
+        at = 2
+        while at + 9 < len(content) and content[at] == 0xFF:
+            marker = content[at + 1]
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                height, width = (int.from_bytes(content[at + i : at + i + 2], "big") for i in (5, 7))
+                return width, height
+            at += 2 + int.from_bytes(content[at + 2 : at + 4], "big")
+    return None
+
+
+def size_like_the_photo(content: bytes, pixels: int = 1024 * 1024) -> str:
+    """The result keeps the shape of the photo, so nobody comes out squeezed, at about one megapixel."""
+    width, height = picture_dimensions(content) or (1, 1)
+    if not width or not height:
+        width = height = 1
+    shape = min(4.0, max(0.25, width / height))
+    return "x".join(str(max(256, round(side / 32) * 32)) for side in ((pixels * shape) ** 0.5, (pixels / shape) ** 0.5))
+
+
 # sd-server prefers `image[]` for multi-image edits and still accepts legacy
 # `image` for a single file (examples/server/api.md).
 _MAX_EDIT_IMAGES = 4
@@ -6669,22 +6732,13 @@ _EDIT_RECIPES: dict[str, dict[str, Any]] = {
 }
 
 _EDIT_RECIPE_DEFAULTS = {
-    # 640x768, measured on 192.168.2.43 with both reference models:
-    #   qwen-image-edit-rapid-aio:q4_k  640x768 -> 200, 708s, 832k chars
-    #   qwen-image-edit-rapid-aio:q4_k  768x768 -> 502 (transformer will not fit)
-    #   qwen-image-edit-2511:q3_k_s    640x768 -> 200, 820s, 477k chars
-    #   qwen-image-edit-2511:q3_k_s    768x768 -> 502
-    # 1024x1024 is worse still: the wan_vae encode of a 1024x1024 init image
-    # needs ~8315 MB, more than the 8188 MiB the card physically has.
-    # 640x768 is also the size the original Qwen identity preset shipped with,
-    # which is why that preset worked before this panel existed.
-    "size": "640x768",
+    # The size follows the photo, and the steps and guidance follow the model (see
+    # image_model_defaults), so the same recipe is right for every model.
+    "size": "auto",
     "n": "1",
     "strength": "0.85",
-    "steps": "32",
     "sampler": "euler",
     "scheduler": "simple",
-    "cfg_scale": "1",
     "negative_prompt": "",
 }
 
@@ -7582,6 +7636,7 @@ async def list_sd_models() -> JSONResponse:
                     "name": name,
                     "family": family,
                     "object": "model",
+                    "defaults": image_model_defaults(name),
                 }
             )
     except Exception as e:
@@ -7832,6 +7887,10 @@ async def edit_images(request: Request) -> Response:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     files = normalize_edit_image_parts(files, reference_roles)
+    if str(data.get("size") or "auto").strip().lower() == "auto":
+        photo = next((part[1] for key, part in files if key in ("image", "image[]")), b"")
+        data["size"] = size_like_the_photo(photo)
+    fill_image_defaults(data, requested_model, as_text=True)
 
     try:
         n_val = int(str(data.get("n", "1")))
@@ -7975,6 +8034,7 @@ async def generate_images(request: Request) -> JSONResponse:
         raise HTTPException(status_code=400, detail=err_msg)
 
     requested_model = payload.get("model", "")
+    fill_image_defaults(payload, requested_model)
 
     # Claim the SD slot BEFORE ensure/load so unload_sd_model() cannot restart
     # sd-server under us while shared-llm auto-load races the same VRAM.
