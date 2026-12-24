@@ -29,7 +29,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from PIL import Image
 
-from web.app import PROXY_URL, app, benchmark, multistep_benchmark
+from web.app import _VISION_WAIT, PROXY_URL, app, benchmark, multistep_benchmark
 
 PROXY = "http://proxy.test:11434"
 
@@ -279,6 +279,12 @@ def test_vision_models_filters_and_sorts_largest_first(client, name, expected_fi
 def test_vision_models_orders_70b_before_7b(client):
     with patch("web.app._get_router_text_models", return_value=["x-vl-7b", "y-vl-70b", "z-llava-3b"]):
         assert client.get("/api/models/vision").get_json()["models"] == ["y-vl-70b", "x-vl-7b", "z-llava-3b"]
+
+
+def test_the_picture_reading_model_in_memory_is_offered_first(client):
+    listed = _upstream({"data": [{"id": "z-vl-70b", "loaded": False}, {"id": "chat-9b", "loaded": True}]})
+    with _patched(listed), patch("web.app._get_router_text_models", return_value=["z-vl-70b", "chat-9b", "plain-8b"]):
+        assert client.get("/api/models/vision").get_json()["models"] == ["chat-9b", "z-vl-70b"]
 
 
 def test_vision_models_empty_is_not_an_error(client):
@@ -1243,6 +1249,28 @@ def _png_bytes(color=(255, 0, 0), size=(64, 64)):
     return buf.getvalue()
 
 
+def test_ocr_reads_every_page_of_a_pdf(client):
+    """Only the first page used to be read, and nothing said so."""
+    fitz = pytest.importorskip("fitz")
+    doc = fitz.open()
+    for _ in range(3):
+        doc.new_page()
+    texts = [{"full_text": f"page {n}", "headline": "" if n == 1 else f"title {n}", "subtext": "", "badge": ""}
+             for n in (1, 2, 3)]
+    from web.app import _ocr_fields
+
+    assert _ocr_fields("Here you go: " + json.dumps(texts[1]))["headline"] == "title 2"
+    assert _ocr_fields("{broken")["full_text"] == "{broken"
+    answers = [Mock(status_code=200, json=Mock(return_value={"choices": [{"message": {"content": json.dumps(t)}}]}))
+               for t in texts]
+    http = Mock(post=Mock(side_effect=answers))
+    with patch("httpx.Client", return_value=Mock(__enter__=Mock(return_value=http), __exit__=Mock(return_value=False))):
+        res = client.post("/api/vision/ocr", data=_ocr_upload(doc.tobytes(), "a.pdf", {"model": "eye"}))
+    body = res.get_json()
+    assert (body["pages"], body["ocr_result"]["full_text"]) == (3, "page 1\n\npage 2\n\npage 3")
+    assert body["ocr_result"]["headline"] == "title 2"
+
+
 def _ocr_upload(data, name="page.png", extra=None):
     payload = {"file": (io.BytesIO(data), name)}
     if extra:
@@ -1274,12 +1302,12 @@ def test_ocr_posts_the_image_as_a_jpeg_data_url(client):
         )
     assert res.get_json()["ocr_result"]["full_text"] == "FLYER"
     assert http.post.call_args.args[0] == f"{PROXY_URL}/v1/chat/completions"
-    assert http.post.call_args.kwargs["json"]["max_tokens"] == 1000
+    assert http.post.call_args.kwargs["json"]["max_tokens"] == 4000
     assert http.post.call_args.kwargs["json"]["temperature"] == 0.1
     image_url = http.post.call_args.kwargs["json"]["messages"][0]["content"][1]["image_url"]["url"]
     assert image_url.startswith("data:image/jpeg;base64,")
     assert http.post.call_args.kwargs["headers"]["X-API-Key"] == "k"
-    assert rec.timeout == 300.0
+    assert rec.timeout == _VISION_WAIT
 
 
 def test_ocr_translates_a_router_model_id(client):

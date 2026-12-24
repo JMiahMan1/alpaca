@@ -6,7 +6,9 @@ and most of it is exercisable with numpy + a fake pipeline. What is left needs a
 fake ``torch`` / ``kokoro`` injected into sys.modules.
 """
 
+import asyncio
 import sys
+import time
 import types
 import wave
 from io import BytesIO
@@ -50,7 +52,9 @@ def _clean_state():
 
 
 @pytest.fixture
-def client():
+def client(monkeypatch):
+    # Trying base voices for a clone renders real speech; tests of that search replace it themselves.
+    monkeypatch.setattr(audio.voice_clone, "converted_voice_f0", lambda *a, **k: {})
     # Deliberately NOT a context manager: entering would fire the startup hook and
     # spawn the real idle-unloader task.
     return TestClient(audio.app)
@@ -671,6 +675,35 @@ def test_a_clone_with_no_requested_voice_is_paired_to_the_closest_one(client):
     assert {c["voice"] for c in pipe.calls} == {"af_nicole"}
 
 
+def test_other_speech_gets_a_turn_while_base_voices_are_tried(monkeypatch):
+    """The search held the lock for over three minutes, and the assistant could not say a word."""
+    order = []
+
+    async def someone_else():
+        for _ in range(3):
+            async with audio._lock:
+                order.append("speech")
+            await asyncio.sleep(0)
+
+    async def both():
+        monkeypatch.setattr(audio, "_lock", asyncio.Lock())
+        search = asyncio.create_task(audio._measure_base_voices("v", 0.3))
+        await asyncio.sleep(0.01)
+        await asyncio.gather(search, someone_else())
+
+    def try_voice(pid, voice, render, tau):
+        time.sleep(0.005)
+        order.append(voice)
+
+    monkeypatch.setattr(audio, "KOKORO_VOICES", ["a", "b", "c", "d", "e", "f"])
+    monkeypatch.setattr(audio, "_ensure_model", AsyncMock(return_value=_pipe(seconds=0.1)))
+    monkeypatch.setattr(audio.voice_clone, "get_profile", lambda pid: {"id": pid})
+    monkeypatch.setattr(audio.voice_clone, "converted_voice_f0", try_voice)
+    asyncio.run(both())
+    assert [v for v in order if v != "speech"] == ["a", "b", "c", "d", "e", "f"]
+    assert order.index("speech") < order.index("f")
+
+
 def test_a_requested_voice_is_never_overridden_by_the_pairing(client):
     """The pairing is a default, not a policy: a caller that knows what it wants
     keeps it. Asking is also the cheap path, since it skips the probe entirely."""
@@ -1142,3 +1175,45 @@ async def test_kokoro_unloads_after_its_own_idle_limit(monkeypatch):
     monkeypatch.setattr(audio.voice_clone, "loaded", lambda: False)
     await audio._idle_unload_once()
     assert unloaded == ["tts"]
+
+
+class _Kokoro:
+    """A speech pipeline whose card is full until the model is moved off it."""
+
+    def __init__(self):
+        self.model = self
+        self.device = types.SimpleNamespace(type="cuda")
+        self.tries = []
+
+    def to(self, where):
+        self.device = types.SimpleNamespace(type=where)
+
+    def __call__(self, text, **_):
+        self.tries.append(self.device.type)
+        if self.device.type == "cuda" and self.full:
+            raise RuntimeError("CUDA out of memory. Tried to allocate 20.00 MiB")
+        yield types.SimpleNamespace(audio=[0.1, 0.2])
+
+
+def test_speech_goes_on_when_the_card_is_full_and_returns_there_later(monkeypatch):
+    """Jarvis fell silent whenever the language model had taken the last of the card."""
+    pipe = _Kokoro()
+    pipe.full = True
+    free = [100]
+    monkeypatch.setattr(audio, "_device", lambda: "cuda")
+    monkeypatch.setattr(audio, "_free_vram_mb", lambda: (free[0], 16000))
+    assert len(audio._speak(pipe, "Hello")) == 1
+    assert pipe.tries == ["cuda", "cuda", "cpu"]
+    audio._speak(pipe, "Still no room")
+    assert pipe.tries[-1] == "cpu"
+    pipe.full, free[0] = False, 6000
+    audio._speak(pipe, "Room again")
+    assert pipe.tries[-1] == "cuda"
+
+
+def test_another_fault_of_the_speech_model_is_not_hidden():
+    def broken(text, **_):
+        raise RuntimeError("bad voice")
+
+    with pytest.raises(RuntimeError, match="bad voice"):
+        audio._speak(broken, "Hello")

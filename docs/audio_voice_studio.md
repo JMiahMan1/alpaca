@@ -83,3 +83,12 @@ This document covers Podcast Studio, Piper voices, OpenVoice cloning, speaker id
 | A cloned voice sounds buzzy, "singing" or like it has an echo | A base voice far from the profile's `median_f0_hz` forces `correct_pitch` to phase-vocoder the whole render | Omit `voice` so the server pairs one within `PAIRING_MAX_SEMITONES`, or pin it on the profile |
 | A narration changes voice from sentence to sentence | `voice_conversion` is called per sentence and samples its latent, so each sentence got a different draw | `convert` now seeds and forks the generator; `clone_seed: null` to opt out |
 | `clone_seed: 1.5` is accepted and behaves like `1` | `int()` truncates | Reject non-integral values; a seed the caller did not mean is worse than no seed |
+
+## Cloning while the assistant speaks
+
+After a voice is recorded, the server tries every base voice in the background to find the one that needs the
+least correction. It lets go of the speech model after each one, so other speech is heard in between. The
+delivery of each base voice is measured once per machine and kept, which makes every later clone much faster.
+
+The image is built from fixed versions (`Dockerfile.audio`) and the build stops if the speech libraries do not
+load together. The programs themselves are mounted, so a change to them needs a restart, not a build.

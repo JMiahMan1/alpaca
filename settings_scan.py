@@ -1271,7 +1271,17 @@ def _scan(args):
     # candidate (incumbent_candidate) so a scan cannot regress a tuned profile.
     originals = {m: dict(c[m]) for m in models if c.has_section(m)}
 
-    vram_total = vram_total_mb() or 8188
+    # Never guess a size: with no readable card every estimate below would be
+    # fiction. Stop here, before isolation evicts anything and before any model
+    # is changed or tested.
+    vram_total = vram_total_mb()
+    if vram_total <= 0:
+        print(
+            "[scan] ERROR: nvidia-smi reports no readable GPU VRAM (total 0 MB). "
+            "Refusing to guess a VRAM size; fix the driver/nvidia-smi on this host "
+            "and rerun. No model was changed or tested."
+        )
+        raise SystemExit(1)
     print(f"[scan] VRAM total: {vram_total} MB, RAM available: {ram_available_mb()} MB")
 
     if not args.no_isolate:

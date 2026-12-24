@@ -1564,3 +1564,33 @@ The Curator tab includes a "Costs" subtab showing:
 - `cost_microusd` is 0 for free routes (actual spend); `would_have_cost_microusd` is the commercial equivalent.
 - For paid routes, `cost_microusd` records actual spend from provider billing; the schema supports this but current routes are all free.
 - Coverage fields (`recorded_since`, `attempts_without_tokens`, `attempts_without_price`) never show missing data as $0.
+
+## Limits a model waits on, and stuck reviewers
+
+OpenCode keeps a provider refusal (for example "20 requests per day, retry in 8h21m") on the message and
+waits by itself. After one quiet minute the supervisor reads it, ends the attempt, records the limit with the
+time the provider gave (`PROVIDER_LIMIT_SEEN`) and lets the next model go on in the same session. A wait that
+ends within a minute is left alone. An offer to upgrade behind a timed free limit does not make a model paid.
+
+A reviewer gets three times what it usually needs, from its own finished reviews (5 to 15 minutes; 15 until five
+reviews are known). One that failed at least four times in a day, and more often than it answered, is asked last.
+
+## Studios for jobs
+
+A job whose task mentions pictures, sound, music, podcasts, animations or text in pictures is told about
+`curator/curator-studio.sh`:
+
+```text
+picture PROMPT out.png [--size 1216x832]
+edit photo.png PROMPT out.png [--with second.png]
+speak TEXT out.wav [--voice af_heart]        (TEXT can be @file)
+music PROMPT out.wav [--seconds 20]
+podcast TOPIC-or-@script out.wav [--words 400]
+animate a.png [b.png ...] out.webp
+read document.pdf
+describe picture.png
+```
+
+It uses the same routes as the dashboard (`ALPACA_WEB_URL`, default `http://alpaca-web:5000`), reads and writes
+only inside the job's folder, and asks for everything as background work: people and the voice assistant go
+first.

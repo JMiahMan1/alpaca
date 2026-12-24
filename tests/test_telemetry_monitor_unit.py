@@ -277,7 +277,7 @@ async def test_slots_are_requested_with_the_backend_model_id_underscores_intact(
     await tm.get_llama_server_metrics(client)
     slots_call = next(kw for url, kw in client.calls if "/slots" in url)
     # The double dash is the router separator, not a typo to be stripped.
-    assert slots_call["params"] == {"model": "qwen3.6-35b-a3b--q4_k_m"}
+    assert slots_call["params"] == {"model": "qwen3.6-35b-a3b--q4_k_m", "autoload": "false"}
 
 
 @pytest.mark.asyncio

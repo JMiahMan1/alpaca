@@ -1812,11 +1812,11 @@
                                         </div>
                                         <div style="flex:1; min-width:110px;">
                                             <label class="control-label" style="display:block; margin-bottom:0.2rem; font-size:0.72rem; color:#94a3b8;">Steps</label>
-                                            <input type="number" id="sd-gen-steps" value="25" min="1" max="150" style="width:100%; background:#0f172a; color:white; border:1px solid var(--border-color); padding:0.35rem 0.5rem; border-radius:6px; font-size:0.78rem;">
+                                            <input type="number" id="sd-gen-steps" value="" placeholder="Best for model" min="1" max="150" style="width:100%; background:#0f172a; color:white; border:1px solid var(--border-color); padding:0.35rem 0.5rem; border-radius:6px; font-size:0.78rem;">
                                         </div>
                                         <div style="flex:1; min-width:110px;">
                                             <label class="control-label" style="display:block; margin-bottom:0.2rem; font-size:0.72rem; color:#94a3b8;">CFG Scale</label>
-                                            <input type="number" id="sd-gen-guidance" value="7.5" step="0.5" min="1" max="30" style="width:100%; background:#0f172a; color:white; border:1px solid var(--border-color); padding:0.35rem 0.5rem; border-radius:6px; font-size:0.78rem;">
+                                            <input type="number" id="sd-gen-guidance" value="" placeholder="Best for model" step="0.5" min="1" max="30" style="width:100%; background:#0f172a; color:white; border:1px solid var(--border-color); padding:0.35rem 0.5rem; border-radius:6px; font-size:0.78rem;">
                                         </div>
                                         <div style="flex:1; min-width:100px;">
                                             <label class="control-label" style="display:block; margin-bottom:0.2rem; font-size:0.72rem; color:#94a3b8;">Seed</label>
@@ -1968,6 +1968,8 @@
                                             <div>
                                                 <label class="control-label" style="font-size:0.7rem; color:#e2e8f0; display:block; margin-bottom:0.2rem;">Badge Position</label>
                                                 <select id="sd-flyer-qr-position" style="width:100%; background:#1e293b; color:white; border:1px solid var(--border-color); padding:0.35rem 0.5rem; border-radius:6px; font-size:0.78rem;">
+                                                    <option value="auto">Automatic (never over text)</option>
+                                                    <option value="below">Strip below the flyer</option>
                                                     <option value="bottom_right">Bottom Right</option>
                                                     <option value="bottom_left">Bottom Left</option>
                                                     <option value="bottom_center">Bottom Center</option>
@@ -2065,7 +2067,7 @@
                                             </label>
                                             <label style="display:flex; flex-direction:column; gap:0.3rem; font-size:0.72rem; color:#e2e8f0; font-weight:600;">
                                                 Size
-                                                <input id="sd-recipe-size" value="640x768" style="width:100%; background:#0f172a; color:white; border:1px solid var(--border-color); padding:0.4rem; border-radius:6px; font-size:0.78rem;">
+                                                <input id="sd-recipe-size" value="auto" title="auto keeps the shape of your photo" style="width:100%; background:#0f172a; color:white; border:1px solid var(--border-color); padding:0.4rem; border-radius:6px; font-size:0.78rem;">
                                             </label>
                                             <label style="display:flex; flex-direction:column; gap:0.3rem; font-size:0.72rem; color:#e2e8f0; font-weight:600;">
                                                 Seed
@@ -2104,7 +2106,7 @@
                                         </div>
                                         <div>
                                             <label class="control-label" style="display:block; margin-bottom:0.25rem; font-size:0.78rem; font-weight:600; color:#e2e8f0;">Dimensions (WxH)</label>
-                                            <input type="text" id="sd-edit-size" value="512x512" style="width:100%; background:#090d16; color:white; border:1px solid var(--border-color); padding:0.45rem 0.65rem; border-radius:8px; font-size:0.8rem;">
+                                            <input type="text" id="sd-edit-size" value="auto" title="auto keeps the shape of your photo" style="width:100%; background:#090d16; color:white; border:1px solid var(--border-color); padding:0.45rem 0.65rem; border-radius:8px; font-size:0.8rem;">
                                         </div>
                                     </div>
 
@@ -2116,29 +2118,24 @@
                                     <!-- Intuitive Denoising Control Box -->
                                     <div style="background:#090d16; padding:0.75rem; border-radius:8px; border:1px solid rgba(255,255,255,0.08);">
                                         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.35rem;">
-                                            <label class="control-label" style="font-size:0.78rem; font-weight:600; color:#e2e8f0; margin:0;">
-                                                Denoising Strength: <span id="sd-strength-val" style="color:#38bdf8; font-weight:700;">0.45</span>
+                                            <label class="control-label" for="sd-edit-strength" style="font-size:0.78rem; font-weight:600; color:#e2e8f0; margin:0;">
+                                                How much may change: <span id="sd-strength-val" style="color:#38bdf8; font-weight:700;">Automatic</span>
                                             </label>
-                                            <span id="sd-strength-guide" style="font-size:0.72rem; color:#94a3b8;">Balanced Edit (Enhance skin & lighting)</span>
+                                            <span id="sd-strength-guide" style="font-size:0.72rem; color:#94a3b8;">Does what you ask and keeps the rest</span>
                                         </div>
-                                        <input type="range" id="sd-edit-strength" value="0.45" step="0.05" min="0.10" max="0.95" style="width:100%; margin-bottom:0.5rem; accent-color:#38bdf8;">
-                                        
-                                        <div class="sd-strength-preset-row" style="margin-bottom:0.35rem;">
-                                            <button type="button" class="btn btn-secondary sd-strength-preset" data-strength="0.20">Face-Safe 0.20</button>
-                                            <button type="button" class="btn btn-secondary sd-strength-preset" data-strength="0.30">Retouch 0.30</button>
-                                            <button type="button" class="btn btn-secondary sd-strength-preset active" data-strength="0.45">Balanced 0.45</button>
-                                        </div>
+                                        <input type="range" id="sd-edit-strength" value="1" step="0.05" min="0.10" max="1" style="width:100%; margin-bottom:0.5rem; accent-color:#38bdf8;">
+
                                         <div class="sd-strength-preset-row">
-                                            <button type="button" class="btn btn-secondary sd-strength-preset" data-strength="0.55">Outfit 0.55</button>
-                                            <button type="button" class="btn btn-secondary sd-strength-preset" data-strength="0.65">Scene 0.65</button>
-                                            <button type="button" class="btn btn-secondary sd-strength-preset" data-strength="0.80">Heavy 0.80</button>
+                                            <button type="button" class="btn btn-secondary sd-strength-preset active" data-strength="auto">Automatic</button>
+                                            <button type="button" class="btn btn-secondary sd-strength-preset" data-strength="0.30">Light retouch</button>
+                                            <button type="button" class="btn btn-secondary sd-strength-preset" data-strength="0.55">Stay close to the photo</button>
                                         </div>
                                     </div>
 
                                     <div class="form-grid-3">
                                         <div>
                                             <label class="control-label" style="display:block; margin-bottom:0.2rem; font-size:0.72rem; color:#94a3b8;">Steps</label>
-                                            <input type="number" id="sd-edit-steps" value="20" min="1" max="50" style="width:100%; background:#090d16; color:white; border:1px solid var(--border-color); padding:0.35rem 0.5rem; border-radius:6px; font-size:0.78rem;" title="Lower = faster multi-image edits on 8GB VRAM">
+                                            <input type="number" id="sd-edit-steps" value="" placeholder="Best for model" min="1" max="50" style="width:100%; background:#090d16; color:white; border:1px solid var(--border-color); padding:0.35rem 0.5rem; border-radius:6px; font-size:0.78rem;" title="Leave empty for the number that suits the model">
                                         </div>
                                         <div>
                                             <label class="control-label" style="display:block; margin-bottom:0.2rem; font-size:0.72rem; color:#94a3b8;"># Images</label>
@@ -2168,7 +2165,7 @@
                                 <div class="studio-split">
                                     <!-- Canvas Viewport -->
                                     <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; background:#090d16; border:2px dashed rgba(255,255,255,0.1); border-radius:10px; padding:1rem; min-height:400px; position:relative;">
-                                        <canvas id="sd-text-canvas" style="max-width:100%; max-height:540px; border-radius:8px; box-shadow: 0 12px 30px rgba(0,0,0,0.6);"></canvas>
+                                        <canvas id="sd-text-canvas" style="display:none; max-width:100%; max-height:540px; border-radius:8px; box-shadow: 0 12px 30px rgba(0,0,0,0.6);"></canvas>
                                         <div id="sd-canvas-empty-hint" style="text-align:center; color:#94a3b8; font-size:0.85rem;">
                                             🖼️ No image loaded in canvas.<br><span style="font-size:0.75rem; color:#64748b;">Generate an image above and click "✏️ Text Canvas", or load a local file below:</span>
                                             <div style="margin-top:0.75rem;">
@@ -2272,7 +2269,7 @@
                                         <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; background:#090d16; border:2px dashed rgba(255,255,255,0.1); border-radius:10px; padding:1rem; min-height:300px;">
                                             <div id="sd-anim-result-empty" style="text-align:center; color:#94a3b8; font-size:0.85rem;">
                                                 🎞️ No animation yet.<br>
-                                                <span style="font-size:0.75rem; color:#64748b;">Pick a motion type on the right, then press Render.</span>
+                                                <span style="font-size:0.75rem; color:#64748b;">Add a picture, pick a motion type, then press Render.</span>
                                             </div>
                                             <img id="sd-anim-result-img" class="d-none" style="max-width:100%; max-height:460px; border-radius:8px; box-shadow:0 12px 30px rgba(0,0,0,0.6);">
                                         </div>
@@ -2319,21 +2316,21 @@
                                         <div style="display:flex; gap:0.6rem; align-items:center;">
                                             <div style="flex:1;">
                                                 <label style="font-size:0.78rem; color:#94a3b8; display:block; margin-bottom:0.3rem;">
-                                                    Frame time: <span id="sd-anim-dur-val">80</span> ms
+                                                    Frame time: <span id="sd-anim-dur-val">40</span> ms
                                                 </label>
-                                                <input type="range" id="sd-anim-duration" min="20" max="400" step="10" value="80" style="width:100%;">
+                                                <input type="range" id="sd-anim-duration" min="20" max="400" step="10" value="40" style="width:100%;">
                                             </div>
                                             <div style="flex:1;">
                                                 <label style="font-size:0.78rem; color:#94a3b8; display:block; margin-bottom:0.3rem;">
-                                                    Frames: <span id="sd-anim-frames-val">24</span>
+                                                    Frames: <span id="sd-anim-frames-val">96</span>
                                                 </label>
-                                                <input type="range" id="sd-anim-frames" min="4" max="120" step="1" value="24" style="width:100%;">
+                                                <input type="range" id="sd-anim-frames" min="4" max="240" step="1" value="96" style="width:100%;">
                                             </div>
                                         </div>
 
                                         <div>
                                             <label style="font-size:0.78rem; color:#94a3b8; display:block; margin-bottom:0.3rem;">Output size</label>
-                                            <input type="text" id="sd-anim-size" value="768x768" placeholder="768x768"
+                                            <input type="text" id="sd-anim-size" value="auto" placeholder="auto, or 768x768"
                                                    style="width:100%; background:#0b1220; color:#e2e8f0; border:1px solid rgba(255,255,255,0.1); border-radius:6px; padding:0.4rem 0.5rem; font-size:0.8rem;">
                                         </div>
 

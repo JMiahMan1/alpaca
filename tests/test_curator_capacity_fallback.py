@@ -954,3 +954,35 @@ def test_waiting_jobs_are_sorted_again_as_they_age(store, monkeypatch):
         assert order[0] == "old"
     finally:
         dispatcher.shutdown(wait=True)
+
+
+# ------------------------------------------------- 9. a local model asked for by name
+@pytest.mark.parametrize(("asked", "runs_on"), [(CAPABLE_LOCAL, CAPABLE_LOCAL), (None, FALLBACK)])
+def test_a_local_model_asked_for_by_name_runs_before_free_remote_ones(store, tmp_path, monkeypatch, asked, runs_on):
+    # "Local models last" is for jobs that leave the choice to Curator. A job that named the local
+    # model was put behind every free remote one, and ran on another model without saying so.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Catalog, "refresh", lambda self, **kw: RefreshReport(inserted=0, updated=0, tombstoned=0, routes=0))
+    for row in (route_row(FALLBACK), local_route_row(CAPABLE_LOCAL, concurrency_group="local:single-gpu")):
+        seed_route(store, str(row["id"]), provider_id=str(row["provider_id"]), native_id=str(row["native_id"]),
+                   model_id=str(row["model_id"]), concurrency_group=str(row["concurrency_group"]),
+                   privacy_class=str(row["privacy_class"]), access_type=str(row["access_type"]), free=1,
+                   tool_support=1, context_tokens=131072, enabled=1, tombstoned=0)
+        seed_probe_ok(store, str(row["id"]))
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path)))
+    brief = tmp_path / "brief.md"
+    brief.write_text("fix the parser\n", encoding="utf-8")
+    worktree = init_worktree(tmp_path / "wt")
+    job_id = api.supervisor.create_job(
+        worktree=worktree, brief_path=str(brief), kind="backend_agentic", requested_model=asked
+    )
+    api.supervisor.set_job_launcher(
+        job_id, scripted_launcher([finishing_worker(worktree, tmp_path / "data" / "curator" / "jobs" / job_id)])
+    )
+    api.run_job(
+        RunRequest(brief_path=str(brief), worktree=str(worktree), kind="backend_agentic", privacy="dev",
+                   harness="opencode", model=asked),
+        job_id=job_id,
+    )
+    started = [e["payload"]["native_id"] for e in store.events(job_id) if e["type"] == "ATTEMPT_STARTED"]
+    assert started[0] == runs_on

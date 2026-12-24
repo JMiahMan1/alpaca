@@ -1,0 +1,239 @@
+"""Two cards: models on different cards leave each other alone; a shared or unknown card swaps."""
+
+import json
+import re
+import subprocess
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from tests.test_cpu_vision_engine import proxy, proxy_env, resident_entry  # noqa: F401
+
+BIG, SMALL = "GPU-big", "GPU-small"
+
+
+@pytest.fixture
+def two_cards(proxy_env, monkeypatch):  # noqa: F811
+    cards = {
+        "main": f"{BIG}", "prism": f"{BIG},{SMALL}", "vision": f"{SMALL}", "sd": f"{SMALL}",
+    }
+    names = {proxy.container_for_engine(e): cards[e] for e in ("main", "prism", "vision")}
+    names[proxy._SD_CONTAINER] = cards["sd"]
+
+    async def environ(container):
+        value = names.get(container)
+        return None if value is None else f"A=1\0CUDA_VISIBLE_DEVICES={value}\0B=2"
+
+    monkeypatch.setattr(proxy, "_read_container_environ", environ)
+    monkeypatch.setattr(proxy, "_container_cards_cache", {})
+    return names
+
+
+def test_card_list_is_read_from_the_environment():
+    assert proxy.parse_visible_cards("X=1\0CUDA_VISIBLE_DEVICES=GPU-a,GPU-b\0") == {"GPU-a", "GPU-b"}
+    assert proxy.parse_visible_cards("CUDA_VISIBLE_DEVICES=") == frozenset()
+    assert proxy.parse_visible_cards("CUDA_VISIBLE_DEVICES=0,1") is None  # indexes differ per container
+    assert proxy.parse_visible_cards("X=1") is None
+
+
+def test_memory_is_summed_only_for_the_engines_cards():
+    output = f"{BIG}, 700\n{SMALL}, 7600\n"
+    assert proxy._sum_for_cards(output, frozenset({SMALL})) == 7600
+    assert proxy._sum_for_cards(output, frozenset({BIG, SMALL})) == 8300
+    assert proxy._sum_for_cards(output, None) == 8300
+    assert proxy._sum_for_cards("", None) is None
+
+
+@pytest.mark.asyncio
+async def test_who_shares_a_card(two_cards):
+    share = proxy.engines_share_a_card
+    assert not await share("main", "vision")
+    assert not await share("main", proxy.SD_ENGINE)
+    assert await share("prism", "main") and await share("prism", "vision")
+    assert await share("vision", proxy.SD_ENGINE)
+    two_cards[proxy.container_for_engine("vision")] = None
+    proxy._container_cards_cache.clear()
+    assert await share("main", "vision")  # unknown keeps the one-card rule
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy_engine, expected", [("main", "gpu"), ("prism", "cpu")])
+async def test_vision_uses_its_own_card_beside_a_loaded_model(two_cards, monkeypatch, busy_engine, expected):
+    monkeypatch.setenv("VISION_GPU_MODE", "auto")
+    free = AsyncMock(return_value=7600)
+    monkeypatch.setattr(proxy, "_gpu_engine_residents", AsyncMock(return_value=[resident_entry("busy", busy_engine)]))
+    monkeypatch.setattr(proxy, "_get_available_vram_mib", free)
+    monkeypatch.setattr(proxy, "_vision_model_file_mib", lambda *a, **k: 4000)
+    monkeypatch.setattr(proxy, "cpu_is_busy", lambda now=None: False)
+
+    variant, _ = await proxy._choose_vision_variant("eye", proxy.ENGINE_VISION, {})
+
+    assert variant == expected
+    if expected == "gpu":
+        free.assert_awaited_once_with(proxy.ENGINE_VISION)
+
+
+@pytest.mark.asyncio
+async def test_a_picture_evicts_only_models_on_its_card(two_cards, monkeypatch):
+    unload = AsyncMock()
+    monkeypatch.setattr(proxy, "_gpu_engine_residents", AsyncMock(return_value=[
+        resident_entry("big-model", "main"), resident_entry("eye", "vision"),
+    ]))
+    monkeypatch.setattr(proxy, "post_router_model_action", unload)
+    monkeypatch.setattr(proxy, "record_model_unloaded_by_backend_id", AsyncMock())
+    monkeypatch.setattr(proxy, "_wait_for_requests_to_finish", AsyncMock())
+    monkeypatch.setattr(proxy, "_wait_release_for_engine", AsyncMock(return_value=True))
+
+    await proxy._evict_models_sharing_sd_card()
+
+    unload.assert_awaited_once_with("unload", "eye", engine="vision")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine, unloads", [("main", 0), ("vision", 1), (None, 1)])
+async def test_a_language_model_keeps_a_picture_model_on_another_card(two_cards, monkeypatch, engine, unloads):
+    unload = AsyncMock()
+    monkeypatch.setattr(proxy, "PROXY_CO_RESIDENT_SD", False)
+    monkeypatch.setattr(proxy, "active_sd_model", "picture")
+    monkeypatch.setattr(proxy, "active_sd_requests", 0)
+    monkeypatch.setattr(proxy, "_unload_sd_now", unload)
+
+    await proxy.ensure_sd_unloaded(engine)
+
+    assert unload.await_count == unloads
+
+
+@pytest.fixture
+def vision_router(proxy_env, monkeypatch):  # noqa: F811
+    """A real client over a fake router that lists the processor copy and its ``@gpu`` twin."""
+    seen, state = [], {"eye": "unloaded", "eye@gpu": "unloaded"}
+
+    async def answer(request):
+        seen.append((request.method, str(request.url), request.content.decode()))
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": k, "status": {"value": v}} for k, v in state.items()]})
+        return httpx.Response(200, json={"success": True})
+
+    monkeypatch.setattr(proxy, "_vision_gpu_residents", set())
+    monkeypatch.setattr(proxy, "_vision_gpu_sections", {})
+    monkeypatch.setattr(proxy, "_vision_choice_made", True)
+    client = httpx.AsyncClient(transport=proxy.VisionVariantTransport(httpx.MockTransport(answer)))
+    return client, seen, state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_card, sent", [(True, "eye@gpu"), (False, "eye")])
+async def test_the_router_is_asked_for_the_copy_in_use(vision_router, on_card, sent):
+    client, seen, _ = vision_router
+    if on_card:
+        proxy._vision_gpu_residents.add("eye")
+    base = proxy.VISION_LLAMA_SERVER_URL
+
+    await client.post(f"{base}/models/load", json={"model": "eye", "n_ctx": 5})
+    await client.post(f"{base}/slots/0", params={"action": "save", "model": "eye"})
+    await client.post("http://other-router:1/v1/chat/completions", json={"model": "eye"})
+
+    assert json.loads(seen[0][2]) == {"model": sent, "n_ctx": 5}
+    assert httpx.URL(seen[1][1]).params["model"] == sent
+    assert json.loads(seen[2][2]) == {"model": "eye"}
+
+
+@pytest.mark.asyncio
+async def test_the_list_shows_one_model_with_the_state_of_the_copy_in_use(vision_router):
+    client, _, state = vision_router
+    state["eye@gpu"] = "loaded"
+    url = f"{proxy.VISION_LLAMA_SERVER_URL}/v1/models"
+
+    assert (await client.get(url)).json()["data"] == [{"id": "eye", "status": {"value": "unloaded"}}]
+    proxy._vision_gpu_residents.add("eye")
+    assert (await client.get(url)).json()["data"] == [{"id": "eye", "status": {"value": "loaded"}}]
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_proxy_finds_the_copy_on_the_card(vision_router, monkeypatch):
+    client, _, state = vision_router
+    monkeypatch.setattr(proxy, "_vision_choice_made", False)
+    state["eye@gpu"] = "loaded"
+
+    entries = (await client.get(f"{proxy.VISION_LLAMA_SERVER_URL}/v1/models")).json()["data"]
+
+    assert entries[0]["status"]["value"] == "loaded"
+    assert proxy.vision_variant_for("eye") == "gpu"
+
+
+@pytest.mark.asyncio
+async def test_free_slots_are_read_from_the_copy_in_use(vision_router, monkeypatch):
+    asked = []
+
+    async def answer(request):
+        asked.append(request.url.params["model"])
+        return httpx.Response(200, json=[{"id": 0, "is_processing": False}])
+
+    monkeypatch.setattr(proxy, "router_transport", lambda **_: proxy.VisionVariantTransport(httpx.MockTransport(answer)))
+    proxy._vision_gpu_residents.add("eye")
+
+    assert await proxy._fetch_model_slots("eye", proxy.ENGINE_VISION) == [{"id": 0, "is_processing": False}]
+    assert asked == ["eye@gpu"]
+
+
+def test_no_client_skips_the_router_transport():
+    """A client of its own would ask the vision router for the copy that is not loaded."""
+    calls = re.findall(r"httpx\.AsyncClient\((.*)", Path(proxy.__file__).read_text())
+    single_line = [call for call in calls if call.strip()]
+    assert single_line and all("transport=" in call for call in single_line)
+
+
+OLD_BIG = "  Device 0: Big card, compute capability 6.0, VMM: yes, VRAM: 1000 MiB"
+NEW_SMALL = "  Device 1: Small card, compute capability 8.9, VMM: yes, VRAM: 500 MiB"
+BOTH = f"{OLD_BIG}\\n{NEW_SMALL}\\nCUDA0\\tBig card\\nCUDA1\\tSmall card\\nCPU\\tProcessor"
+DRAWN_ON_THE_NEW_CARD = "--backend diffusion=CUDA1,te=CUDA0,vae=CUDA0"
+
+
+@pytest.mark.parametrize("devices, model_mib, text_mib, expected", [
+    # Fits on the drawing card.
+    (BOTH, 200, 300, f"{DRAWN_ON_THE_NEW_CARD} --params-backend diffusion=CUDA1,te=CUDA0,vae=CUDA0"),
+    # Too big for the drawing card: the big card holds it, with the text reader when that fits as well.
+    (BOTH, 400, 300, f"{DRAWN_ON_THE_NEW_CARD} --params-backend diffusion=CUDA0,te=CUDA0,vae=CUDA0"),
+    (BOTH, 800, 300, f"{DRAWN_ON_THE_NEW_CARD} --params-backend diffusion=CUDA0,te=cpu,vae=CUDA0"),
+    # Too big for either card, or no size known: the engine decides where the model waits.
+    (BOTH, 950, 300, DRAWN_ON_THE_NEW_CARD),
+    (BOTH, 0, 0, DRAWN_ON_THE_NEW_CARD),
+    ("CUDA0\\tBig card\\nCUDA1\\tSmall card\\nCPU\\tProcessor", 200, 100,
+     "--backend diffusion=CUDA0,te=CUDA1,vae=CUDA1"),
+    ("CUDA0\\tOnly card\\nCPU\\tProcessor", 200, 100, ""),
+    ("", 200, 100, ""),
+])
+def test_the_image_server_uses_every_card(tmp_path, devices, model_mib, text_mib, expected):
+    script = (Path(proxy.__file__).parent / "sd-entrypoint.sh").read_text()
+    function = script[script.index("all_cards_backend() {"):]
+    function = function[: function.index("\n}\n") + 3]
+    server = tmp_path / "sd-server"
+    server.write_text(f"#!/bin/sh\nprintf '{devices}\\n'\n")
+    server.chmod(0o755)
+    files = []
+    for name, size in (("model", model_mib), ("text", text_mib)):
+        files.append(tmp_path / name)
+        if size:
+            with files[-1].open("wb") as file:
+                file.truncate(size * 1024 * 1024)  # Takes no room on the disk.
+
+    result = subprocess.run(
+        ["bash", "-c", f'{function}\nall_cards_backend "$@"', "test", str(server), *map(str, files)],
+        capture_output=True, text=True, timeout=10, check=True,
+    )
+
+    assert result.stdout.strip() == expected
+
+
+@pytest.mark.parametrize("work", ["idle 10", "sleep 60 & SD_PID=$!; wait $SD_PID"])
+def test_the_image_server_stops_at_once(work):
+    """It ignored the stop signal, so every change of model took thirty seconds longer."""
+    script = (Path(proxy.__file__).parent / "sd-entrypoint.sh").read_text()
+    start = script.index('SD_PID=""\nstop_now() {')
+    part = script[start : script.index("\n", script.index("\nidle() {") + 1)]
+    process = subprocess.Popen(["bash", "-c", f"set -e\n{part}\necho ready\n{work}"], stdout=subprocess.PIPE)
+    assert process.stdout.readline() == b"ready\n"
+    process.terminate()
+    assert process.wait(timeout=5) == 0

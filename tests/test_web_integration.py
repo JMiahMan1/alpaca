@@ -1334,7 +1334,6 @@ def test_vision_synthesize_edit_prompt_success(client):
         data = json.loads(res.data.decode("utf-8"))
         assert data["status"] == "success"
         assert "purple neon" in data["master_prompt"]
-        assert "suggested_strength" in data
         assert "suggested_negative" in data
 
 

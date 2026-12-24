@@ -124,7 +124,8 @@ def test_status_defaults_match_what_an_unadorned_request_produces(client):
     resp = client.post("/api/image/animate", data={"image": _upload(_png_bytes(), "a.png")})
     assert resp.status_code == 200, resp.get_data(as_text=True)
     got = resp.get_json()
-    assert got["size"] == body["defaults"]["size"]
+    assert body["defaults"]["size"] == "auto"
+    assert got["size"] == list(Image.open(io.BytesIO(_png_bytes())).size), "the picture's own shape"
     assert got["frames"] == body["defaults"]["frames"]
     assert got["duration_ms"] == body["defaults"]["duration_ms"]
     assert got["format"] == body["default_format"]
@@ -505,3 +506,13 @@ def test_the_body_still_wins_over_the_query_string(client, tmp_path, monkeypatch
     )
     assert res.status_code == 200, res.get_data(as_text=True)[:300]
     assert res.get_json()["frames"] == 6
+
+
+def test_several_pictures_may_come_as_a_list_in_one_json_request(client):
+    """A workspace sends the pictures it already holds, without a form upload."""
+    resp = client.post(
+        "/api/image/animate",
+        json={"kind": "crossfade", "artifact_b64": [_data_uri(_png_bytes()), _data_uri(_png_bytes())], "frames": 6},
+    )
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()["data_uri"].startswith("data:image/webp")

@@ -44,7 +44,7 @@ from .lessons import job_lessons
 from .look import add_ui_job_instructions
 from .own_changes import comparison_point, own_commits
 from .pricing import calculate_cost_microusd, extract_session_tokens, resolve_commercial_rates
-from .probes import ProbeRunner, classify_output
+from .probes import ProbeRunner, classify_output, parse_reset, sanitize_error
 from .router import (
     THROTTLE_COOLDOWN_S,
     THROTTLE_SCOPE_STATES,
@@ -71,6 +71,7 @@ from .store import (
     record_route_success,
     utc_now_iso,
 )
+from .studio import add_studio_instructions
 
 log = logging.getLogger(__name__)
 
@@ -512,6 +513,38 @@ class Diagnosis:
             "running_task_age": self.running_task_age,
             "evidence": self.evidence,
         }
+
+
+#: A model may wait this long for its provider before the message it waits on is read.
+PROVIDER_WAIT_S = 60.0
+#: Limits that end an attempt while the harness would go on waiting.
+PROVIDER_WAIT_STATES = frozenset({
+    "rate_limited", "quota_exhausted", "capacity_limited", "credit_error", "auth_error", "paid_only", "unavailable",
+    "too_large",
+})
+
+
+def provider_wait(message: dict[str, Any] | None, now: float) -> str:
+    """The provider's refusal a session is silently waiting on, or ''.
+
+    OpenCode keeps the refusal on the message as ``retry`` and tries again by
+    itself, for hours if need be. That looked like a silent model: five models
+    with a spent daily limit cost a job 35 minutes (Dec 2026). A wait that ends
+    within ``PROVIDER_WAIT_S`` is left alone.
+    """
+    retry = (message or {}).get("retry")
+    if not isinstance(retry, dict):
+        return ""
+    error = retry.get("error")
+    text = str((error.get("message") if isinstance(error, dict) else error) or "").strip()
+    outcome = classify_output(text, 1) if text else None
+    if outcome is None or outcome.state not in PROVIDER_WAIT_STATES:
+        return ""
+    try:
+        until = float(retry.get("at") or 0) / 1000.0
+    except (TypeError, ValueError):
+        until = 0.0
+    return text if max(until, parse_reset(text, now) or 0.0) - now > PROVIDER_WAIT_S else ""
 
 
 class StallWatchdog:
@@ -1132,6 +1165,8 @@ class AttemptState:
     nudge_note: str = ""
     #: Set when the watch loop terminates the attempt for no progress (no file change and no commit).
     no_progress_terminated: bool = False
+    #: The provider's refusal this attempt was silently waiting on.
+    limit_text: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -2224,8 +2259,10 @@ class Supervisor:
                     continue
             # LOCAL_LAST: a local model runs only when every remote route is
             # spent. One that is merely busy is waited for, one not tried yet
-            # goes first. Exception: a vision question for the local vision model.
-            if is_local_route and not (job.get("needs_vision") and entry.route.get("vision")):
+            # goes first. Exceptions: a vision question for the local vision model,
+            # and the model the job asks for by name.
+            named = entry.native_id == requested
+            if is_local_route and not named and not (job.get("needs_vision") and entry.route.get("vision")):
                 total_busy = busy_skips + busy_fallthroughs
                 if any(str(e.route.get("privacy_class") or "") != "local" for e in remaining):
                     self.router.release(entry)
@@ -2891,6 +2928,17 @@ class Supervisor:
                     fixup_reasons = reasons
                 watchdog.reset()
                 continue
+            if stall_exhausted and state.limit_text:
+                limit = classify_output(state.limit_text, 1)
+                return AttemptOutcome(
+                    exit_code=exit_code,
+                    terminal=TerminalResult(
+                        ok=False,
+                        error_class=limit.state,
+                        detail=limit.sanitized_error,
+                        evidence={"session_id": state.session_id},
+                    ),
+                )
             if stall_exhausted:
                 # Two fresh restarts on this model already happened: fall
                 # through to the next route with evidence.
@@ -3084,6 +3132,19 @@ class Supervisor:
                     )
             if state.session_id:
                 decision = watchdog.evaluate(state.session_id, worktree)
+                if now - watchdog.last_change >= PROVIDER_WAIT_S:
+                    waiting = provider_wait(self._last_message(job_id, state), now)
+                    if waiting:
+                        state.limit_text = waiting
+                        self.emit(
+                            job_id,
+                            "PROVIDER_LIMIT_SEEN",
+                            {"native_id": state.entry.native_id, "session_id": state.session_id,
+                             "quiet_s": now - watchdog.last_change, "message": sanitize_error(waiting)},
+                        )
+                        if not self._halt_attempt(job, state, handle):
+                            raise WriterSurvived(job_id)
+                        return False, True
                 if decision is WatchDecision.PROGRESS:
                     pass
                 elif decision is WatchDecision.EXEMPT_TOOL:
@@ -3399,7 +3460,7 @@ class Supervisor:
             if brief_path:
                 with contextlib.suppress(OSError):
                     brief_text = Path(brief_path).read_text(encoding="utf-8", errors="replace")
-            vision_helper = add_ui_job_instructions(kind, brief_text) or ""
+            vision_helper = (add_ui_job_instructions(kind, brief_text) or "") + add_studio_instructions(brief_text)
 
         if nudge:
             return nudge_prompt(brief_path, nudge) + report + vision_helper

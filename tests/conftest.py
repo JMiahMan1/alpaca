@@ -28,6 +28,16 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
+# The suite also runs inside containers that carry the addresses of the live services. The
+# guard below ends with each test, but a background thread may send its request a moment
+# later: that way a test put the live proxy into benchmark mode and nobody got an answer.
+# Nothing listens on port 9. Live tests use ALPACA_PROXY_URL and ALPACA_BASE_URL instead.
+for _name in ("PROXY_URL", "LLAMA_SERVER_URL", "PRISM_SERVER_URL", "SD_SERVER_URL", "ALPACA_WEB_URL",
+              "ALPACA_AUDIO_URL", "AUDIO_SERVER_URL"):
+    if os.environ.get(_name):
+        os.environ[_name] = "http://127.0.0.1:9"
+os.environ["PROXY_URL"] = "http://127.0.0.1:9"
+
 # Facilities a test file can be skipped on, reported in the header so a skipped
 # count is never mistaken for coverage.
 OPTIONAL_FACILITIES: dict[str, tuple[str, str]] = {

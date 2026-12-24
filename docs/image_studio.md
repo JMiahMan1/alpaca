@@ -8,3 +8,43 @@ This document covers the Image Studio and sd-server integration. See [AGENTS.md]
 - The proxy translates the OpenAI-shaped fields into that block: `extract_sd_native_params()` maps them to the native schema (`sample_params.sample_steps`, `sample_params.guidance.txt_cfg`, `hires.*`, ...) and `apply_sd_native_params()` merges them into the prompt. A block the caller already embedded wins on conflicts. `_flatten_sd_native_params()` is the fallback for an sd-server too old to parse the block, chosen by probing `GET /sdcpp/v1/capabilities` (`get_sd_capabilities()`, cached 60s).
 - `GET /v1/images/capabilities` (proxy) / `/api/sd/capabilities` (web) expose the engine's samplers, schedulers, upscalers, LoRAs and defaults. The Image Studio's advanced drawer is filled from it, so it only offers options the running build has.
 - The studio rolls a concrete seed when the field is `-1` (the engine never reports which random seed it used), shows it on each result card with **Reuse**, keeps previous renders in the gallery instead of wiping it, and offers **Refine** to send a result straight back into the Photo Editor.
+
+### How pictures are drawn on two cards
+
+- The card with the newest design computes. Its neighbour holds the model's layers, the text encoder and the
+  final step. An older card (Pascal) must not compute the picture itself: the result is blank.
+- The server always gets `--diffusion-fa` (flash attention). Without it one step of an edit needs almost all
+  of an 8 GB card and every edit fails.
+- A finished picture model stays loaded for 60 seconds, so the next picture starts at once. After that, waiting
+  language requests get the cards back. A picture that arrives while a language model is loading waits for the
+  load instead of failing.
+
+### Settings per model
+
+A model's `.profile.json` next to `models.ini` holds its own `extra_args` and `image_defaults`:
+
+| Model | `extra_args` | `image_defaults` |
+|---|---|---|
+| Qwen-Image-Edit Rapid AIO | `--llm_vision <mmproj>` | 6 steps, cfg 1 |
+| Qwen-Image-Edit 2511 | `--llm_vision <mmproj> --model-args qwen_image_zero_cond_t=true` | 20 steps, cfg 2.5 |
+
+`qwen_image_zero_cond_t` belongs to 2511 only. On the Rapid model it draws dark outlines around everything and
+instructions about light are ignored.
+
+An edit with the size `auto` keeps the shape and the framing of the photo.
+
+### Animations and text
+
+`POST /api/image/animate` takes form files or JSON with `artifact_b64` (one picture or a list).
+`POST /api/images/text_compose` writes text into a band of a picture (`band` is `y0:y1` in pixels). The text is
+as large as the band allows and is broken into lines when needed; `erase=0` keeps the picture behind it.
+- An edit with an instruction model (`-edit-` in its name) starts from an empty picture and
+  only reads the photo. The engine itself starts from the photo at strength 0.75, which kept
+  the old light and faces whatever was asked. A `strength` in the request is respected and
+  suits light retouching; the page sends one only when "Automatic" is switched off.
+- Prompts may say `<image1>`, "image 1" or "photo 1"; the model gets "Picture 1", the name
+  it was trained with.
+- A picture keeps its turn from the model check to the finished file, so a request for
+  another model waits instead of restarting the server under it.
+- A QR code goes to an empty corner of the flyer (`qr_position: auto`, the default). When
+  every corner holds something the flyer gets a strip underneath in its own colour.
