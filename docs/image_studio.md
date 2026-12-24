@@ -60,6 +60,22 @@ as large as the band allows and is broken into lines when needed; `erase=0` keep
 - A QR code goes to an empty corner of the flyer (`qr_position: auto`, the default). When
   every corner holds something the flyer gets a strip underneath in its own colour.
 
+## LoRAs (`image_loras.py`)
+
+A LoRA is a small file that teaches a picture model one more thing. They lie in
+`.alpaca-router/companions/lora/` as `<name>.safetensors`; `<name>.json` beside it says what people
+and programs need to know: `label`, `about`, `models` (parts of the names of the models it fits),
+`strength`, `words` (what the prompt must begin with) and `image_defaults` (such as `steps`).
+
+- In the Image Studio: "Add-ons (LoRA)" in the create, change-one-thing and edit panels. Only those
+  that fit the chosen model are shown. "Add one from Hugging Face" downloads another.
+- `GET /v1/images/loras?model=...` lists them, `POST /v1/images/loras` with `link` downloads one
+  (web: `/api/sd/loras`). The file is checked before it is kept.
+- Requests to `/v1/images/generations` and `/v1/images/edits` take `lora`: `"name:0.8, other"` or
+  `[{"name": "...", "strength": 0.8}]`, at most four. `"none"` switches a model's own ones off.
+- `image_loras` in a model's profile lists the ones it always draws with.
+- The picture engine wants the full path as its container sees it; a bare name is refused.
+
 ## Example
 
 A real flyer drawn by the studio, saved as [screenshots/studio-flyer-example.jpg](screenshots/studio-flyer-example.jpg):

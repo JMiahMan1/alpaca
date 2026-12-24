@@ -234,18 +234,34 @@ Install on the host:
 sudo scripts/gpu/install.sh
 ```
 
-## Pictures and music on both cards at once
+## Pictures, music and speech on both cards at once
 
-Every picture is drawn by both cards together, and so is the reading of its
-text. Drawing on both used to crash the P100 ("an illegal memory access was
-encountered"). The fault was neither the card nor the driver: the picture
-engine gave steps that belong to both halves of a model to the second card
-after the first had them, so one card read memory of the other. It is fixed in
-stable-diffusion.cpp since November 2026 (its change 2262, report 2225); do not
-build an older commit. `tests/test_two_cards.py` keeps the placement.
+Every task uses all cards; the others wait, the more important one goes next. No setting changes that.
 
-Songs work the same way with `patches/acestep-every-card.patch`: whole layers,
-with their part of the working memory, go to each card.
+**Pictures.** The engine gives each card its layers of the drawing model. The cards take turns within
+a step: one calculates its layers and hands the result to the other. What went wrong on the way:
+
+1. Drawing on two cards crashed the P100 with an illegal memory access and left it stuck. This was a
+   fault in stable-diffusion.cpp (report 2225): a calculation was given to the second card after the
+   first had it. It is fixed since change 2262, so `SD_CPP_COMMIT` must not go back behind that.
+2. Then every picture came out white. The P100 has no fast whole-number products, so the engine
+   multiplied in half precision, and the numbers in a picture model are too large for that. Scaling
+   them down (`--linear-scale`, `--attn-scale`) did not help. `sd-entrypoint.sh` now sets
+   `GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32` when a card older than 2017 is fitted.
+3. The engine shares a model by memory, which left half of the faster RTX 4060 empty. Our patch
+   (`patches/sdcpp-fill-the-fast-card.patch`, `SD_FIRST_CARD_FILL`) fills it first: 8.1 instead of 9.0
+   seconds a step at 1216x832.
+4. A swap with two photos and two LoRAs then ran out of memory, because the engine always keeps 2 GB
+   free. The patch keeps free what the job really needs, measured from its own calculation.
+
+**Queue.** A queued chat could get onto the language model at the moment it was being unloaded for a
+picture, and the engine loaded it again on top. Now nobody gets in once a model is told to leave.
+
+**Music.** `patches/acestep-every-card.patch` puts whole layers of every step on each card.
+
+**Speech** is a small model. A text of several sentences is spoken by all cards that have room, each
+taking the next sentence. Beside Qwen4 only the P100 has that room (a voice needs about 0.8 GB; the
+RTX 4060 has 0.5 GB left), so an answer of the voice assistant is spoken by one card.
 
 ## Sources
 
