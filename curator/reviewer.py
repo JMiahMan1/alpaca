@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .checks import detect_test_failure_in_report
 from .own_changes import comparison_point, own_commits
 from .pi_client import iso_to_epoch
 from .policy import Constraints, bootstrap_scores, select
@@ -710,6 +711,7 @@ def collect_review_context(
     *,
     commit_sha: str | None = None,
     repo_dir: str | None = None,
+    checks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Read the brief, the committed diff, recent commits, and the worker report.
 
@@ -753,9 +755,14 @@ def collect_review_context(
     report: dict[str, Any] = {}
     if report_path:
         try:
-            report = json.loads(Path(report_path).read_text(encoding="utf-8"))
+            loaded = json.loads(Path(report_path).read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                report = loaded
         except (OSError, ValueError):
             report = {}
+
+    # Lines that say tests failed or did not run: they belong in the prompt.
+    test_failure_flags = detect_test_failure_in_report(report)
 
     return {
         "brief": brief,
@@ -764,11 +771,26 @@ def collect_review_context(
         "report": report,
         "base_sha": base_sha,
         "commit_sha": commit_sha or "",
+        "test_failure_flags": test_failure_flags,
+        "checks": checks or [],
     }
 
 
 def build_review_prompt(ctx: dict[str, Any]) -> str:
     """Ask the reviewer for strict JSON only: verdict, summary, issues."""
+    test_failure_flags = ctx.get("test_failure_flags") or []
+    flags_block = "\n".join(f"- {flag}" for flag in test_failure_flags) if test_failure_flags else "none flagged"
+    checks = ctx.get("checks") or []
+    checks_block = ""
+    if checks:
+        checks_block = "## Project checks\n"
+        for check in checks:
+            name = check.get("name", "unnamed")
+            passed = check.get("passed")
+            seconds = check.get("seconds", 0)
+            result_status = "passed" if passed is True else ("failed" if passed is False else "unavailable")
+            checks_block += f"- **{name}**: {result_status} ({seconds}s)\n"
+        checks_block += "\n"
     prompt = (
         "You are an independent reviewer. Review the committed diff against the brief below.\n"
         "Reply with STRICT JSON only and nothing else:\n"
@@ -780,6 +802,8 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
         f"## Brief (truncated to {BRIEF_MAX_CHARS} chars)\n{ctx.get('brief', '')}\n\n"
         f"## Git diff {ctx.get('base_sha', '')}..{ctx.get('commit_sha', 'HEAD')}\n{ctx.get('diff', '')}\n\n"
         f"## Git log\n{ctx.get('log', '')}\n\n"
+        f"## Test-failure signals from the worker report\n{flags_block}\n\n"
+        f"{checks_block}"
         f"## Worker report\n{json.dumps(ctx.get('report', {}), sort_keys=True)}\n"
     )
     # Before the brief: a long diff cuts the end of the prompt off.
