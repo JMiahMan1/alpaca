@@ -1411,6 +1411,7 @@ class Supervisor:
         owner_scope: str = "",
         harness: str = "opencode",
         title: str | None = None,
+        continues_job_id: str | None = None,
     ) -> str:
         """Create a durable job row with its brief hash and supervisor identity.
 
@@ -1418,8 +1419,46 @@ class Supervisor:
         after a restart must ask for the same context, vision, scope, and fix
         size, not fall back to the defaults. The harness is persisted too: a
         resumed run runs on the harness the interrupted one did.
+        ``continues_job_id`` links a follow-up job to the rejected job whose
+        worktree and session it goes on in.
         """
         brief = Path(brief_path)
+        # A rejected job in this worktree carries a reason the next worker must
+        # read. Only when the newest earlier job of that folder is the rejected
+        # one (not an older rejected job behind a newer non-rejected one) and
+        # this job is not already an explicit continue of that job: write the
+        # combined text to a new file in the briefs folder and point brief_path
+        # at it, so the caller's own brief file is never mutated.
+        if brief.is_file() and not continues_job_id:
+            try:
+                wt = canonical(worktree)
+                latest = self.store.fetchone(
+                    "SELECT state, rejection_reason FROM jobs WHERE worktree=?"
+                    " ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1",
+                    (wt,),
+                )
+                if latest and str(latest.get("state") or "") == "rejected":
+                    reason = ((latest or {}).get("rejection_reason") or "").strip()
+                    if reason:
+                        text = brief.read_text(encoding="utf-8", errors="replace")
+                        needle = " ".join(reason.lower().split())
+                        if needle and needle not in " ".join(text.lower().split()):
+                            carried = (
+                                "## Rejection reason carried forward\n\n"
+                                f"{reason}\n\n"
+                                "Fix this before the rest of the brief.\n\n"
+                            )
+                            # In the job's own report folder: the caller's folder is not Curator's.
+                            briefs_dir = Path(worktree) / REPORT_DIR
+                            briefs_dir.mkdir(parents=True, exist_ok=True)
+                            new_brief = briefs_dir / (
+                                f"{brief.stem}.carried-{new_id('brief')[:8]}{brief.suffix or '.md'}"
+                            )
+                            new_brief.write_text(carried + text, encoding="utf-8")
+                            brief = new_brief
+                            brief_path = str(new_brief)
+            except Exception:
+                log.exception("the reason of the rejected job in %s was not carried into the new brief", worktree)
         brief_sha = hashlib.sha256(brief.read_bytes()).hexdigest() if brief.is_file() else ""
         job_id = new_id("job")
         now = utc_now_iso()
@@ -1430,8 +1469,8 @@ class Supervisor:
             "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
             " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
             " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
-            " owner_scope, harness, title, project)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " owner_scope, harness, title, continues_job_id, project)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 job_id,
                 "local",
@@ -1459,6 +1498,7 @@ class Supervisor:
                 owner_scope or None,
                 harness or "opencode",
                 (title or "").strip()[:120] or None,
+                continues_job_id or None,
                 project,
             ),
         )

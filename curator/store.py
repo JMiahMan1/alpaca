@@ -775,6 +775,7 @@ def _migration_023(conn: sqlite3.Connection) -> None:
             "(job_id TEXT PRIMARY KEY REFERENCES jobs(id), owner TEXT NOT NULL, acquired_at TEXT NOT NULL, expires_at TEXT NOT NULL)"
         )
 
+
 def _migration_024(conn: sqlite3.Connection) -> None:
     # Waiting notes: persist per-job wait state for provider-group slot contention.
     # lane: the job's lane priority (lower = more urgent)
@@ -794,6 +795,26 @@ def _migration_024(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX waiting_notes_job ON waiting_notes(job_id);
         CREATE INDEX waiting_notes_group_expired ON waiting_notes(group_id, expired, lane, priority);
+        """
+    )
+
+
+def _migration_025(conn: sqlite3.Connection) -> None:
+    # Rejection tracking and job continuation linkage.
+    # rejection_reason: the human-readable reason for rejection (never empty for new rejections)
+    # rejection_by: 'person' or 'ai'
+    # rejection_at: ISO timestamp when rejected
+    # follow_up_job_id: the job that continued from this rejected job
+    # continues_job_id: the rejected job this job continues from
+    # work_kept_json: JSON with worktree, branch, head_sha, commits, uncommitted files
+    conn.executescript(
+        """
+        ALTER TABLE jobs ADD COLUMN rejection_reason TEXT;
+        ALTER TABLE jobs ADD COLUMN rejection_by TEXT;
+        ALTER TABLE jobs ADD COLUMN rejection_at TEXT;
+        ALTER TABLE jobs ADD COLUMN follow_up_job_id TEXT REFERENCES jobs(id);
+        ALTER TABLE jobs ADD COLUMN continues_job_id TEXT REFERENCES jobs(id);
+        ALTER TABLE jobs ADD COLUMN work_kept_json TEXT;
         """
     )
 
@@ -823,6 +844,7 @@ _MIGRATIONS: Sequence = (
     _migration_022,
     _migration_023,
     _migration_024,
+    _migration_025,
 )
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API
