@@ -73,7 +73,8 @@
         });
     }
 
-    function svgIcon(d, size) {
+    // One shared icon builder: pass a single path string or an array of them.
+    function svgIcon(paths, size) {
         const ns = 'http://www.w3.org/2000/svg';
         const s = document.createElementNS(ns, 'svg');
         s.setAttribute('viewBox', '0 0 24 24');
@@ -85,9 +86,12 @@
         s.setAttribute('stroke-linecap', 'round');
         s.setAttribute('stroke-linejoin', 'round');
         s.setAttribute('aria-hidden', 'true');
-        const p = document.createElementNS(ns, 'path');
-        p.setAttribute('d', d);
-        s.appendChild(p);
+        const list = Array.isArray(paths) ? paths : [paths];
+        list.forEach(d => {
+            const p = document.createElementNS(ns, 'path');
+            p.setAttribute('d', d);
+            s.appendChild(p);
+        });
         return s;
     }
 
@@ -546,5 +550,6 @@
         createFileDiffElement,
         computeInlineDiff,
         parseRawHunks,
+        svgIcon,
     };
 })();

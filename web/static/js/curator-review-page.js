@@ -25,25 +25,8 @@
     const el = D.createElement;
     const text = D.createText;
 
-    function svg(paths, size) {
-        const ns = 'http://www.w3.org/2000/svg';
-        const s = document.createElementNS(ns, 'svg');
-        s.setAttribute('viewBox', '0 0 24 24');
-        s.setAttribute('width', size || 16);
-        s.setAttribute('height', size || 16);
-        s.setAttribute('fill', 'none');
-        s.setAttribute('stroke', 'currentColor');
-        s.setAttribute('stroke-width', '2');
-        s.setAttribute('stroke-linecap', 'round');
-        s.setAttribute('stroke-linejoin', 'round');
-        s.setAttribute('aria-hidden', 'true');
-        paths.forEach(d => {
-            const p = document.createElementNS(ns, 'path');
-            p.setAttribute('d', d);
-            s.appendChild(p);
-        });
-        return s;
-    }
+    // One shared icon builder: pass a single path string or an array of them.
+    const svg = D.svgIcon;
     const ICON = {
         chat: ['M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'],
         cols: ['M12 3v18', 'M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'],
