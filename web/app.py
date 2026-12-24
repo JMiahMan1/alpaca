@@ -3773,8 +3773,8 @@ def _anim_named_artifacts(source: Mapping[str, Any]) -> list[Any]:
     names = [n for n in (source.get("artifact"), *(source.get("artifacts") or [])) if n]
     for name in names:
         out.append(_PILImage.open(_anim_artifact_path(str(name))))
-    blob = source.get("artifact_b64")
-    if blob:
+    blobs = source.get("artifact_b64") or []
+    for blob in blobs if isinstance(blobs, list) else [blobs]:
         raw = str(blob)
         if raw.startswith("data:"):
             _, _, raw = raw.partition(",")
