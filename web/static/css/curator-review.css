@@ -824,10 +824,12 @@ code, pre, .curator-diff-line-text, #curator-editor-textarea {
     .curator-review-main { padding-top: 0.05rem; gap: 0.15rem; display: block; }
     /* On phones the file list lives behind the sheet trigger, not inline. */
     .curator-review-files { display: none; }
-    .curator-files-sheet-trigger { display: inline-flex; min-height: 28px; padding: 0.05rem 0.45rem; margin: 0 0 0.05rem 0; font-size: 0.72rem; }
+    .curator-files-sheet-trigger { display: none; }
     .curator-review-diff { display: block; }
     /* Keep verdict bar off the code on small screens so lines are readable. */
-    .curator-review-verdict-bar { position: static; box-shadow: none; border-top: 1px solid var(--cr-line); padding: 0.4rem 0.75rem; }
+    .curator-review-verdict-bar { position: static; box-shadow: none; border-top: 1px solid var(--cr-line); padding: 0.2rem 0.6rem; }
+    .curator-review-verdict-actions { gap: 0.25rem; }
+    .curator-review-verdict-actions .btn { padding: 0.3rem 0.45rem; font-size: 0.7rem; }
 }
 
 .curator-verdict-waiting {
