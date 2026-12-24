@@ -12540,6 +12540,17 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
 
+            // DeepSeek is a benchmark CLI provider, not a Curator registry
+            // harness, so its badge is not one of the registry-rendered ones.
+            if (providers.deepseek) {
+                const badgeStatusDeepseekHarness = document.getElementById('badge-status-deepseek');
+                if (badgeStatusDeepseekHarness) {
+                    const deepseekReady = Boolean(providers.deepseek.configured);
+                    badgeStatusDeepseekHarness.className = deepseekReady ? 'badge badge-success' : 'badge badge-secondary';
+                    badgeStatusDeepseekHarness.textContent = `DeepSeek: ${deepseekReady ? 'Ready' : 'Not installed'}`;
+                }
+            }
+
         } catch (err) {
             console.error('Error loading provider credentials:', err);
         }
