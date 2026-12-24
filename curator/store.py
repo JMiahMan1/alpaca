@@ -20,6 +20,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .harnesses import REMINDER_HARNESSES
+
 DEFAULT_DB_PATH = Path("data/curator/curator.db")
 
 # Retention from section 4 of docs/MODEL_CURATOR.md. Capability observations
@@ -846,10 +848,6 @@ _MIGRATIONS: Sequence = (
     _migration_024,
     _migration_025,
 )
-# The harnesses a reminder or subscription may target. Mirrors
-# ``curator.api.HARNESS_NAMES``; the store validates without importing the API
-# layer, which imports this module.
-REMINDER_HARNESSES = ("opencode", "pi")
 
 # Reminder bounds enforced by the store; the HTTP layer validates first so a
 # violation surfaces as a 422 instead of a 500.

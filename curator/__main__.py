@@ -32,7 +32,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from . import __version__
-from .api import HARNESS_NAMES, CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
+from .api import HARNESS_NAMES, HARNESS_REGISTRY, CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
 from .events import event_line, event_payload
 from .harness import OpenCodeClient
 from .pi_client import PiClient
@@ -77,7 +77,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--harness",
         default="opencode",
-        choices=list(HARNESS_NAMES),
+        choices=[n for n in HARNESS_NAMES if HARNESS_REGISTRY[n].can_run_job],
         help="harness the job runs on (default: opencode)",
     )
 

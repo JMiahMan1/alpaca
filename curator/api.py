@@ -31,6 +31,8 @@ from .catalog import Catalog, RefreshReport
 from .compact import recheck_event_payload, selection_event_payload
 from .events import event_line
 from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
+from .harnesses import HARNESS_NAMES, HARNESS_REGISTRY, subscription_harness_allowed  # noqa: F401 (HARNESS_NAMES re-exported for server.py)
+from .history_reader import list_harness_sessions, read_harness_messages
 from .lessons import LessonBook
 from .own_changes import comparison_point, own_commits
 from .policy import (
@@ -412,12 +414,6 @@ class RunOutcome:
     selection: Selection | None = None
     result: dict[str, Any] = field(default_factory=dict)
     report_path: str = ""
-
-
-#: The harnesses a job can run on. OpenCode is the default; PI is the second
-#: first-class harness (:mod:`curator.pi_client`). Every validation point
-#: (CLI, HTTP, store) checks against this tuple.
-HARNESS_NAMES = ("opencode", "pi")
 
 
 def default_harness() -> HarnessClient:
@@ -4330,6 +4326,81 @@ class CuratorAPI(WorkTallyMixin):
         from .scoring import KINDS
 
         return list(KINDS)
+
+    # ---------------------------------------------------------------
+    # Harness registry API
+    # ---------------------------------------------------------------
+
+    def harness_registry(self) -> dict[str, Any]:
+        """Return the full harness registry state.
+
+        Each harness entry contains: display name, truthful install status,
+        version, sign-in status, capability flags, pricing tier, and an
+        ``allowed`` flag. Subscription harnesses are always reported
+        truthfully; ``allowed`` is false unless the harness is free or is
+        named in CURATOR_SUBSCRIPTION_HARNESSES. Job submission rejects a
+        disallowed harness with 422.
+        """
+        result: dict[str, Any] = {}
+        for name, info in HARNESS_REGISTRY.items():
+            entry = info.as_dict()
+            # Report truthful install/sign-in data; mark subscription harnesses
+            # as not allowed unless named in CURATOR_SUBSCRIPTION_HARNESSES.
+            if not subscription_harness_allowed(name) and info.pricing != "free":
+                entry["allowed"] = False
+            else:
+                entry["allowed"] = True
+            result[name] = entry
+        return result
+
+    def harness_sessions(self, harness: str, cwd: str | None = None) -> dict[str, Any]:
+        """List sessions for a given harness.
+
+        Returns a dict with a "sessions" key containing summaries and
+        a "count" of total sessions found.
+        """
+        sessions = list_harness_sessions(harness, cwd=cwd)
+        sessions_out = []
+        for s in sessions:
+            if hasattr(s, 'as_dict'):
+                sessions_out.append(s.as_dict())
+            else:
+                sessions_out.append({
+                    "id": s.id,
+                    "title": getattr(s, 'title', None),
+                    "started": getattr(s, 'started', None),
+                    "last_used": getattr(s, 'last_used', None),
+                    "model": getattr(s, 'model', None),
+                    "message_count": getattr(s, 'message_count', None),
+                    "token_count": getattr(s, 'token_count', None),
+                    "directory": getattr(s, 'directory', None),
+                })
+        return {
+            "harness": harness,
+            "sessions": sessions_out,
+            "count": len(sessions),
+        }
+
+    def harness_session_messages(self, harness: str, session_id: str, cwd: str | None = None, limit: int = 40) -> dict[str, Any]:
+        """Read messages from a harness session.
+
+        Returns the newest messages (up to ``limit``) in the shape that
+        ``session_notes.message_text`` already understands. Unknown records
+        are skipped; big files are read in parts.
+        """
+        registry = HARNESS_REGISTRY.get(harness)
+        if registry is None:
+            raise ValueError(f"unknown harness: {harness!r}")
+
+        messages = read_harness_messages(harness, session_id, cwd=cwd)
+        # Apply limit: return the newest messages
+        if limit and len(messages) > limit:
+            messages = messages[-limit:]
+        return {
+            "harness": harness,
+            "session_id": session_id,
+            "messages": messages,
+        }
 
     # ---------------------------------------------------------------- work done
     # The tally is computed from the source of truth (jobs, job_events,

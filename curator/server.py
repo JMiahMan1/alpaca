@@ -89,6 +89,7 @@ from pydantic import BaseModel, Field
 from . import __version__, leftovers, self_recovery
 from .api import (
     HARNESS_NAMES,
+    HARNESS_REGISTRY,
     LOG_TAIL_DEFAULT,
     OVERVIEW_DEFAULT_LIMIT,
     PROBE_TIERS,
@@ -97,9 +98,11 @@ from .api import (
     LocalProbeBusy,
     RejectionReasonRequired,
     RunRequest,
+    _redact_line,
     default_probe_executor,
     job_artifact_dir,
     make_harness_launcher,
+    subscription_harness_allowed,
 )
 from .catalog import LOCAL_OPENCODE_PROVIDER, LOCAL_PRIVACY_CLASS, _strip_local_prefix
 from .chat import (
@@ -326,6 +329,19 @@ def worktree_roots() -> list[Path]:
     return [Path(part).expanduser().resolve() for part in raw.split(os.pathsep) if part.strip()]
 
 
+def history_roots() -> list[Path]:
+    """Directories whose harness sessions may be listed and read.
+
+    Worktree roots always qualify; the operator may add extra folders
+    (for example a shared project checkout) with CURATOR_HISTORY_FOLDERS,
+    a pathsep-separated list. Both come from the environment only.
+    """
+    roots = worktree_roots()
+    raw = os.environ.get("CURATOR_HISTORY_FOLDERS", "")
+    roots.extend(Path(part).expanduser().resolve() for part in raw.split(os.pathsep) if part.strip())
+    return roots
+
+
 def _inside(path: Path, roots: list[Path]) -> bool:
     return any(path == root or root in path.parents for root in roots)
 
@@ -384,6 +400,27 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
     if not isinstance(harness, str) or harness not in HARNESS_NAMES:
         raise HTTPException(
             status_code=422, detail=f"harness must be one of: {', '.join(HARNESS_NAMES)}"
+        )
+    # Free models first: a subscription or paid harness is never chosen unless
+    # the operator named it in CURATOR_SUBSCRIPTION_HARNESSES. Refuse at the
+    # gate so a job can never be queued onto a paid harness by accident.
+    if not subscription_harness_allowed(harness):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"harness {harness!r} uses a subscription or paid key; set "
+                "CURATOR_SUBSCRIPTION_HARNESSES to allow it"
+            ),
+        )
+    # Only harnesses with a job client can run jobs.
+    info = HARNESS_REGISTRY.get(harness)
+    if info is not None and not info.can_run_job:
+        allowed = ", ".join(n for n, i in HARNESS_REGISTRY.items() if i.can_run_job)
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"harness {harness!r} cannot run jobs; only {allowed} are job-capable"
+            ),
         )
 
     raw_title = body.get("title")
@@ -4287,6 +4324,114 @@ def create_app(
             "count": len(messages),
             "messages": messages,
         }
+
+    # ---------------------------------------------------------------
+    # Harness registry and session API endpoints
+    # ---------------------------------------------------------------
+
+    @app.get("/api/harnesses", dependencies=auth)
+    def harness_registry() -> dict[str, Any]:
+        """Return the full harness registry state.
+
+        Each harness entry contains: display name, truthful install status,
+        version, sign-in status, capability flags, pricing tier, and an
+        ``allowed`` flag. Subscription harnesses are always reported truthfully
+        but ``allowed`` is false unless named in CURATOR_SUBSCRIPTION_HARNESSES;
+        job submission rejects a disallowed harness with 422.
+        """
+        return curator.harness_registry()
+
+    @app.get("/api/harness-sessions", dependencies=auth)
+    def harness_sessions(
+        harness: str = Query(...),
+        cwd: str | None = Query(default=None),
+        limit: int = Query(default=50),
+        after: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """List sessions for a given harness.
+
+        ``harness`` must be one of the registered harness names.
+        Sessions are limited to worktree roots (``CURATOR_WORKTREE_ROOTS``)
+        plus any operator opt-in folders in ``CURATOR_HISTORY_FOLDERS``.
+        Results are paged with ``after`` cursor (session id).
+        Session text is redacted for chat safety.
+        Returns session summaries and a total count.
+        """
+        roots = history_roots()
+        result = curator.harness_sessions(harness, cwd=cwd)
+        sessions = result.get("sessions", [])
+        # Filter to the roots a harness session may live in
+        filtered: list[dict[str, Any]] = []
+        for s in sessions:
+            sw = s.get("directory") or s.get("worktree") or ""
+            if sw and _inside(Path(sw), roots):
+                # Redact sensitive text
+                s = {k: (_redact_line(v) if isinstance(v, str) else v) for k, v in s.items()}
+                filtered.append(s)
+        total = len(filtered)
+        # Simple paging: return all if limit not set, otherwise slice.
+        # The cursor is exclusive: the page after "s2" starts at the session
+        # following it, never at the cursor itself.
+        if limit > 0:
+            start_idx = 0
+            if after:
+                idx = next((i for i, s in enumerate(filtered) if s.get("id") == after), None)
+                start_idx = 0 if idx is None else idx + 1
+            filtered = filtered[start_idx:start_idx + limit]
+        return {
+            "harness": harness,
+            "sessions": filtered,
+            "count": total,
+        }
+
+    def _redact_value(value: Any) -> Any:
+        if isinstance(value, str):
+            return _redact_line(value)
+        if isinstance(value, list):
+            return [_redact_value(v) for v in value]
+        if isinstance(value, dict):
+            return {k: _redact_value(v) for k, v in value.items()}
+        return value
+
+    @app.get("/api/harness-sessions/{harness}/{session_id}/messages", dependencies=auth)
+    def harness_session_messages(
+        harness: str,
+        session_id: str,
+        limit: int = Query(default=40),
+        cwd: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """Read messages from a harness session.
+
+        Returns the newest messages (up to ``limit``) in the shape that
+        ``session_notes.message_text`` already understands, sanitised for
+        chat. Unknown records are skipped; big files are read in parts.
+
+        The ``cwd`` parameter is informational: the harness client resolves
+        a stable runtime directory at send time. Only sessions whose working
+        directory is inside a worktree root or an operator opt-in folder in
+        ``CURATOR_HISTORY_FOLDERS`` are accessible.
+        """
+        roots = history_roots()
+        # Resolve the session by id without listing all sessions.
+        from .history_reader import find_harness_session
+        session = find_harness_session(harness, session_id, cwd=cwd)
+        session_dir = ""
+        if session is not None:
+            session_dir = session.directory or ""
+        if session is None:
+            # Fall back to job lookup for backwards compatibility
+            job = curator.job(session_id)  # type: ignore[attr-defined]
+            if job is None or not _inside(Path(job.get("worktree", "")), roots):
+                raise HTTPException(status_code=404, detail="session not found or access denied")
+            session_dir = str(job.get("worktree") or "")
+        # Check access against the session's own working directory.
+        if not session_dir or not _inside(Path(session_dir), roots):
+            raise HTTPException(status_code=403, detail="session outside allowed worktree roots")
+        result = curator.harness_session_messages(harness, session_id, cwd=cwd, limit=limit)
+        # Redact any sensitive text in returned messages (recursive).
+        messages = result.get("messages", [])
+        redacted = [_redact_value(m) for m in messages]
+        return {"harness": harness, "session_id": session_id, "messages": redacted, "note": result.get("note", "")}
 
     # Fields a chat message may set. ``harness`` disambiguates a session id
     # that matches several harnesses; it is a selector, not a reminder field.
