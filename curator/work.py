@@ -44,14 +44,27 @@ def _project_from_worktree(worktree: str) -> str:
     return project
 
 
+def _known_projects(rows: Iterable[dict[str, Any]]) -> set[str]:
+    """The repositories that jobs name, and those of the folders that still exist."""
+    known: set[str] = set()
+    for row in rows:
+        saved = str(row.get("project") or "").strip()
+        worktree = str(row.get("worktree") or "").strip()
+        if saved:
+            known.add(saved)
+        elif worktree and Path(worktree).exists():
+            known.add(_project_from_worktree(worktree))
+    return known - {"unknown"}
+
+
 def _project_of_removed_folder(worktree: str, known: Iterable[str]) -> str:
     """The project of a job whose folder was cleaned up after its work was merged.
 
     Folders are named after the repository they came from (``<project>-<task>``),
     so only a project that another folder proves to exist can match. The longest
-    name wins. 'unknown' when none does, or when the folder is still there.
+    name wins. 'unknown' when none does.
     """
-    if not worktree or Path(worktree).exists():
+    if not worktree:
         return "unknown"
     folder = Path(worktree).name.lower()
     matches = [name for name in known if name != "unknown" and (folder + "-").startswith(name.lower() + "-")]
@@ -142,11 +155,7 @@ class WorkTallyMixin:
             "SELECT DISTINCT worktree, project FROM jobs"
             " WHERE worktree IS NOT NULL AND worktree <> ''"
         )
-        known = {
-            str(row["project"])
-            for row in rows
-            if str(row.get("project") or "").strip()
-        }
+        known = _known_projects(rows)
         resolved = {
             p
             for p in (
@@ -365,9 +374,9 @@ class WorkTallyMixin:
                 last_event_epoch[job_id] = moment
         # The saved repositories of the loaded jobs, so a job whose folder was
         # cleaned up can still be matched to the project it belongs to.
-        known_projects = {
-            str(job["project"]) for job in jobs.values() if str(job.get("project") or "").strip()
-        }
+        known_projects = _known_projects(
+            self.store.fetchall("SELECT DISTINCT worktree, project FROM jobs WHERE worktree IS NOT NULL")
+        )
         return {
             "events": events,
             "jobs": jobs,
@@ -662,10 +671,10 @@ def _project_for_job(job: dict[str, Any] | None, known: Iterable[str] = ()) -> s
         live = _project_from_worktree(worktree)
         if live and live != "unknown":
             return live
-    else:
-        removed = _project_of_removed_folder(worktree, known)
-        if removed and removed != "unknown":
-            return removed
+    # Gone, or only an empty leftover of the folder.
+    removed = _project_of_removed_folder(worktree, known)
+    if removed != "unknown":
+        return removed
     return _project_of_worktree(worktree)
 
 

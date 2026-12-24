@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from curator import work
 from curator.api import CuratorAPI
 from curator.store import Store
 
@@ -792,3 +793,15 @@ def test_set_plan_item_strips_and_clears(store):
     assert store.fetchone("SELECT plan_item FROM jobs WHERE id='j1'")["plan_item"] == "Bug fixes"
     store.set_plan_item("j1", "   ")
     assert store.fetchone("SELECT plan_item FROM jobs WHERE id='j1'")["plan_item"] is None
+
+
+def test_a_removed_folder_belongs_to_the_project_of_one_that_still_exists(tmp_path):
+    main = tmp_path / "House"
+    main.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=main, check=True)
+    rows = [{"worktree": str(main), "project": None}, {"worktree": str(tmp_path / "house-mail"), "project": None}]
+
+    known = work._known_projects(rows)
+
+    assert known == {"House"}
+    assert [work._project_for_job(row, known) for row in rows] == ["House", "House"]

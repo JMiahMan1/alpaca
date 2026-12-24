@@ -2274,3 +2274,28 @@ def test_the_sweep_shrinks_old_choices_and_health_tells_the_size(api, monkeypatc
     with TestClient(app) as client:
         assert client.get("/health").json()["database"]["size_bytes"] > 0
         assert client.get("/api/database").json()["largest_tables"]
+
+
+def test_a_restart_closes_the_attempts_whose_process_died(api, store, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    brief = tmp_path / "brief.md"
+    brief.write_text("do the thing", encoding="utf-8")
+    job_id = _seed_detached_cancelling(api, store, worktree, brief)
+    store.execute("UPDATE jobs SET state='done' WHERE id=?", (job_id,))
+    store.execute("DELETE FROM job_events WHERE job_id=?", (job_id,))
+    for number, start in ((1, "10:00"), (2, "12:00")):
+        store.execute(
+            "INSERT INTO attempts (id, job_id, attempt_number, result_class, started_at) VALUES (?,?,?,'running',?)",
+            (f"att_{number}", job_id, number, f"2026-12-20T{start}:00+00:00"),
+        )
+    for number, moment in enumerate(("10:01", "10:40", "12:05"), start=1):
+        store.execute(
+            "INSERT INTO job_events (job_id, sequence, type, payload_json, created_at) VALUES (?,?,'COMMIT','{}',?)",
+            (job_id, number, f"2026-12-20T{moment}:00+00:00"),
+        )
+
+    job_client(api, tmp_path, lambda *_a: None).app.state.resume_interrupted()
+
+    rows = store.fetchall("SELECT ended_at, result_class FROM attempts WHERE job_id=? ORDER BY attempt_number", (job_id,))
+    assert [row["ended_at"][11:16] for row in rows] == ["10:40", "12:05"]
+    assert {row["result_class"] for row in rows} == {"maintenance_stop"}

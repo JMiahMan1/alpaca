@@ -1377,6 +1377,15 @@ def create_app(
             curator.supervisor.emit(
                 job_id, "CANCELLED", {"job_id": job_id, "was": "cancelling", "reason": "the server restarted"}
             )
+        # Every other open attempt lost its process too. It ended with the last thing its job recorded before
+        # the next attempt began; left open, it would count as work until today.
+        curator.store.execute(
+            "UPDATE attempts SET exit_code=-1, error_class='maintenance_stop', result_class='maintenance_stop',"
+            " ended_at=MAX(started_at, COALESCE((SELECT MAX(e.created_at) FROM job_events e"
+            " WHERE e.job_id=attempts.job_id AND e.created_at < COALESCE((SELECT MIN(b.started_at) FROM attempts b"
+            " WHERE b.job_id=attempts.job_id AND b.started_at > attempts.started_at), '9')), started_at))"
+            " WHERE ended_at IS NULL"
+        )
         rows = curator.store.fetchall(
             f"SELECT {resume_columns}, m.job_id IS NOT NULL AS drained FROM jobs j"
             " LEFT JOIN maintenance_jobs m ON m.job_id=j.id"
