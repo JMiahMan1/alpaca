@@ -80,6 +80,7 @@ def run(
     }
     last: bytes | None = None
     start_time = time.monotonic()
+    current_frame_id = -1  # Guard: one frame increment per distinct frame identity
 
     def _finish_now(exit_code: int = 0) -> None:
         _emit_json(info)
@@ -180,7 +181,12 @@ def run(
         return pygame.image.tobytes(small, "RGB")
 
     def step(*_args: Any) -> None:
-        nonlocal n, last
+        nonlocal n, last, current_frame_id
+        # Guard: one frame increment per distinct frame identity.
+        # flip/update/event wrappers may call step() multiple times per frame.
+        if n == current_frame_id:
+            return
+        current_frame_id = n
         if max_wall_s > 0 and (time.monotonic() - start_time) >= max_wall_s:
             info["timed_out"] = True
             info["error"] = f"wall clock deadline exceeded ({max_wall_s:g}s)"
