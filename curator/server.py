@@ -313,6 +313,19 @@ def worktree_roots() -> list[Path]:
     return [Path(part).expanduser().resolve() for part in raw.split(os.pathsep) if part.strip()]
 
 
+def history_roots() -> list[Path]:
+    """Directories whose harness sessions may be listed and read.
+
+    Worktree roots always qualify; the operator may add extra folders
+    (for example a shared project checkout) with CURATOR_HISTORY_FOLDERS,
+    a pathsep-separated list. Both come from the environment only.
+    """
+    roots = worktree_roots()
+    raw = os.environ.get("CURATOR_HISTORY_FOLDERS", "")
+    roots.extend(Path(part).expanduser().resolve() for part in raw.split(os.pathsep) if part.strip())
+    return roots
+
+
 def _inside(path: Path, roots: list[Path]) -> bool:
     return any(path == root or root in path.parents for root in roots)
 
@@ -3886,10 +3899,11 @@ def create_app(
     def harness_registry() -> dict[str, Any]:
         """Return the full harness registry state.
 
-        Each harness entry contains: display name, install status, version,
-        sign-in status, capability flags, and pricing tier. Free vs
-        subscription pricing is enforced: paid harnesses only appear when
-        named in CURATOR_SUBSCRIPTION_HARNESSES.
+        Each harness entry contains: display name, truthful install status,
+        version, sign-in status, capability flags, pricing tier, and an
+        ``allowed`` flag. Subscription harnesses are always reported truthfully
+        but ``allowed`` is false unless named in CURATOR_SUBSCRIPTION_HARNESSES;
+        job submission rejects a disallowed harness with 422.
         """
         return curator.harness_registry()
 
@@ -3903,19 +3917,20 @@ def create_app(
         """List sessions for a given harness.
 
         ``harness`` must be one of the registered harness names.
-        ``cwd`` is filtered to worktrees inside ``CURATOR_WORKTREE_ROOTS``.
+        Sessions are limited to worktree roots (``CURATOR_WORKTREE_ROOTS``)
+        plus any operator opt-in folders in ``CURATOR_HISTORY_FOLDERS``.
         Results are paged with ``after`` cursor (session id).
         Session text is redacted for chat safety.
         Returns session summaries and a total count.
         """
-        roots = worktree_roots()
+        roots = history_roots()
         result = curator.harness_sessions(harness, cwd=cwd)
         sessions = result.get("sessions", [])
-        # Filter to worktree roots
+        # Filter to the roots a harness session may live in
         filtered: list[dict[str, Any]] = []
         for s in sessions:
-            sw = s.get("worktree") or s.get("directory") or ""
-            if any(sw == root or root in Path(sw).parents for root in roots):
+            sw = s.get("directory") or s.get("worktree") or ""
+            if sw and _inside(Path(sw), roots):
                 # Redact sensitive text
                 s = {k: (_redact_line(v) if isinstance(v, str) else v) for k, v in s.items()}
                 filtered.append(s)
@@ -3946,9 +3961,10 @@ def create_app(
 
         The ``cwd`` parameter is informational: the harness client resolves
         a stable runtime directory at send time. Only sessions whose working
-        directory is inside the configured worktree roots are accessible.
+        directory is inside a worktree root or an operator opt-in folder in
+        ``CURATOR_HISTORY_FOLDERS`` are accessible.
         """
-        roots = worktree_roots()
+        roots = history_roots()
         # Resolve the session via the harness transport; fall back to job lookup
         # if the session cannot be found through the transport.
         session = None
@@ -3959,11 +3975,13 @@ def create_app(
         if session is None:
             # Fall back to job lookup for backwards compatibility
             job = curator.job(session_id)  # type: ignore[attr-defined]
-            if job is None or not _inside(Path(job.get("worktree", "")), [Path(r) for r in roots]):
+            if job is None or not _inside(Path(job.get("worktree", "")), roots):
                 raise HTTPException(status_code=404, detail="session not found or access denied")
             session = {"id": session_id, "worktree": job.get("worktree", ""), "directory": job.get("worktree", "")}
-        # Check worktree access
-        if not any(session.get("worktree", "") == root or root in Path(session.get("worktree", "")).parents for root in roots):
+        # Check access against the session's own working directory; harness
+        # sessions carry "directory", curator jobs carry "worktree".
+        session_dir = session.get("directory") or session.get("worktree") or ""
+        if not session_dir or not _inside(Path(session_dir), roots):
             raise HTTPException(status_code=403, detail="session outside allowed worktree roots")
         result = curator.harness_session_messages(harness, session_id, cwd=cwd, limit=limit)
         # Redact any sensitive text in returned messages

@@ -38,7 +38,7 @@ class SessionSummary:
     started: str | None  # ISO epoch or human-readable
     last_used: str | None  # ISO epoch or human-readable
     model: str | None
-    message_count: int
+    message_count: int | None  # None when the transport stores no count
     token_count: int | None  # total tokens, or None when unknown
     directory: str | None = None  # working directory of the session, for filtering
 
@@ -111,7 +111,10 @@ def opencode_list_sessions(cwd: str) -> list[SessionSummary]:
                 started=_iso_from_epoch(_epoch_from_iso(str(created) if created else None)),
                 last_used=_iso_from_epoch(_epoch_from_iso(str(updated) if updated else None)),
                 model=model or None,
-                message_count=0,
+                # OpenCode session rows carry no message count; counting would
+                # mean paging the whole message history per session, so report
+                # None (unknown) instead of a wrong zero.
+                message_count=None,
                 token_count=None,
                 directory=str(row.get("directory") or cwd),
             ))
@@ -215,6 +218,7 @@ def claude_code_list_sessions(projects_dir: Path | None = None) -> list[SessionS
         for session_file in project_entry.glob("*.jsonl"):
             entry_count = 0
             model = None
+            cwd = ""
             first_ts: float | None = None
             last_ts: float | None = None
             try:
@@ -226,6 +230,12 @@ def claude_code_list_sessions(projects_dir: Path | None = None) -> list[SessionS
                     row = _safe_json_loads(line)
                     if row is None or not isinstance(row, dict):
                         continue
+                    # Message records carry the session's working directory;
+                    # used for worktree-root filtering (format not verified).
+                    if not cwd:
+                        row_cwd = row.get("cwd")
+                        if isinstance(row_cwd, str) and row_cwd:
+                            cwd = row_cwd
                     rtype = str(row.get("type") or "")
                     if rtype not in _CLAUDE_MESSAGE_TYPES:
                         continue
@@ -250,7 +260,9 @@ def claude_code_list_sessions(projects_dir: Path | None = None) -> list[SessionS
                 model=model,
                 message_count=entry_count,
                 token_count=None,
-                directory=str(project_entry.name),
+                # Fall back to the project folder name when no record carries
+                # a cwd, so the worktree filter simply fails closed.
+                directory=cwd or str(project_entry.name),
             ))
     return summaries
 
@@ -280,6 +292,7 @@ def codex_list_sessions(sessions_dir: Path | None = None) -> list[SessionSummary
     for path in sessions_dir.glob("**/rollout-*.jsonl"):
         entry_count = 0
         model = None
+        cwd = ""
         first_ts: float | None = None
         last_ts: float | None = None
         try:
@@ -292,6 +305,16 @@ def codex_list_sessions(sessions_dir: Path | None = None) -> list[SessionSummary
                 if row is None or not isinstance(row, dict):
                     continue
                 rtype = str(row.get("type") or "")
+                # The first record is a session_meta entry whose payload
+                # carries the starting directory; used for worktree-root
+                # filtering (format not verified).
+                if rtype == "session_meta":
+                    meta = row.get("payload")
+                    if isinstance(meta, dict):
+                        meta_cwd = meta.get("cwd")
+                        if isinstance(meta_cwd, str) and meta_cwd:
+                            cwd = meta_cwd
+                    continue
                 if rtype not in _CODEX_MESSAGE_TYPES:
                     continue
                 entry_count += 1
@@ -315,7 +338,7 @@ def codex_list_sessions(sessions_dir: Path | None = None) -> list[SessionSummary
             model=model,
             message_count=entry_count,
             token_count=None,
-            directory="",
+            directory=cwd,
         ))
     return summaries
 

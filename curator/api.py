@@ -3825,10 +3825,12 @@ class CuratorAPI:
     def harness_registry(self) -> dict[str, Any]:
         """Return the full harness registry state.
 
-        Each harness entry contains: display name, install status, version,
-        sign-in status, and capability flags. Free vs subscription pricing
-        is honoured: paid harnesses only appear if named in
-        CURATOR_SUBSCRIPTION_HARNESSES.
+        Each harness entry contains: display name, truthful install status,
+        version, sign-in status, capability flags, pricing tier, and an
+        ``allowed`` flag. Subscription harnesses are always reported
+        truthfully; ``allowed`` is false unless the harness is free or is
+        named in CURATOR_SUBSCRIPTION_HARNESSES. Job submission rejects a
+        disallowed harness with 422.
         """
         result: dict[str, Any] = {}
         for name, info in HARNESS_REGISTRY.items():
