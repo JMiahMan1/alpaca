@@ -121,7 +121,7 @@ from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_cavea
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route, write_fixup_brief
 from .scheduler import DISPATCH_RESCAN_S, JobDispatcher, urgency
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
-from .shrink import shrink_pass
+from .shrink import reclaim_at_start, shrink_pass
 from .store import (
     MAX_REMINDER_METADATA_BYTES,
     MAX_REMINDER_TEXT_CHARS,
@@ -983,6 +983,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if shrunk := reclaim_at_start(curator.store):
+            log.info("curator start shrank the database: %s", shrunk)
         # Handle maintenance drain on startup: if a drain was active, complete it
         maintenance_startup(curator.store)
 

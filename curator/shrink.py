@@ -12,7 +12,7 @@ Safety properties, from the brief:
 
 - Small batches with pauses: a job's write waits a fraction of a second; a crash loses at most
   the current batch, because each batch is one transaction.
-- The ``VACUUM`` alone waits until no job is running.
+- The ``VACUUM`` alone waits until no job is running, or for the next start.
 - Safe to stop and start again: every rewritten row is marked ``shrunk_at``
   (migration 019) and the pending queries skip marked rows, so a restart
   simply continues. Rows of open jobs sort last.
@@ -281,6 +281,26 @@ def reclaim_space(store: Store, *, min_reclaim_bytes: int = VACUUM_MIN_RECLAIM_B
         )
     after = store.path.stat().st_size if store.path.exists() else 0
     return {"before_bytes": before, "after_bytes": after, "reclaimed_bytes": before - after}
+
+
+def reclaim_at_start(store: Store) -> dict[str, int] | None:
+    """Give the space back before any job is started again.
+
+    A busy Curator never has a moment without a running job, so the pass never
+    reached its ``VACUUM``: 2.8 of 3.1 GB stayed empty for a day (Dec 2026).
+    At start nothing works yet, whatever the job rows still say. Only when most
+    of the file is empty, so that starting stays quick.
+    """
+    pages = int((store.fetchone("PRAGMA page_count") or {"page_count": 0})["page_count"])
+    empty = int((store.fetchone("PRAGMA freelist_count") or {"freelist_count": 0})["freelist_count"])
+    page_size = int((store.fetchone("PRAGMA page_size") or {"page_size": 4096})["page_size"])
+    if empty * 2 < pages or _free_bytes(store) < _min_free_bytes() + (pages - empty) * page_size:
+        return None
+    try:
+        return reclaim_space(store)
+    except sqlite3.Error as exc:
+        log.warning("curator database was not shrunk at start: %s", exc)
+        return None
 
 
 # ---------------------------------------------------------------------- pass
