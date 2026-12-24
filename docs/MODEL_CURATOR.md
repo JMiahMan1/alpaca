@@ -187,6 +187,20 @@ curl -s -X POST "http://127.0.0.1:11436/api/jobs/<job_id>/edits" \
   -d '{"files": [{"path": "src/main.py", "content": "print(\"fixed\")\n", "blob_sha": "abc123..."}], "message": "Fix error handling", "head_sha": "abc123...", "author": "reviewer1", "idempotency_key": "edit-1"}'
 ```
 
+### 2.2 Work done
+
+`GET /api/work?by=hour|day|week&from=&to=&tz=&project=` answers with one row for each hour, day or week, the totals and the
+change against the period before. `GET /api/work/finished` lists the finished features, newest first.
+
+- A feature counts once, in the period of its last accepting verdict, however many jobs and rounds it took.
+- Lines, files and commits are saved when a job is accepted, before its folder is cleaned up. Older jobs are filled in
+  step by step; where that is no longer possible the number is unknown, never 0. Commits that came from the main
+  branch do not count.
+- Model hours are the time the attempts really ran. A restart ends the attempts it cut off at the last thing their job
+  recorded.
+- The project is the repository, not the folder of the job. `POST /api/jobs` takes `plan_item`, the heading of the plan
+  the job belongs to.
+
 These modules replace seven hand-written scripts: `oc_free_run.sh`, `queue_run.sh`, `lane.sh`, `provider_status.py`, `stallwatch.sh`, `ocmon.sh`, and `watch_mission.sh`, plus the ad-hoc session cleanup. Section 14 maps each script and each operating lesson to the component that owns it and the test that proves it. The scripts are the acceptance specification, not an implementation shortcut: where they encode a behaviour that cost time or money, the curator must reproduce the fixed behaviour and its regression test.
 
 There are two routing planes because an agent CLI is not necessarily an OpenAI chat endpoint:
