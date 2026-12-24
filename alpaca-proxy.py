@@ -1960,6 +1960,8 @@ def lane_for_request(backend_model: str | None) -> int | None:
         return None
     if _CURRENT_REQUEST_PRIORITY.get() == PRIORITY_LOW:
         return 1
+    if _CURRENT_REQUEST_PRIORITY.get() == PRIORITY_KEEPER:
+        return 0  # where the next question finds what was read for it, and where it is saved from
     own = _CURRENT_INFLIGHT.get()
     with _inflight_lock:
         others = [e for e in _inflight_by_backend.get(backend_model, {}).values() if e is not own]
@@ -4000,6 +4002,7 @@ async def post_router_model_action(action, payload, engine: str | None = None):
         return {"status": "ok", "protocol": "openai", "action": action}
     url = f"{router_models_url_for_engine(engine)}/{action}"
     if action == "load":
+        _beginnings_read.pop(str(payload.get("model") if isinstance(payload, dict) else payload), None)
         _leaving_the_cards.pop(str(payload.get("model") if isinstance(payload, dict) else payload), None)
 
     # If payload is just a string, wrap it. If it's a dict, use it as is.
@@ -5181,6 +5184,7 @@ async def openai_chat_completions(request: Request):
                             endpoint_format="openai",
                             is_prompt_keeper=is_keeper,
                         )
+                        await put_beginning_back(backend_model, body, request)
                     except HTTPException as e:
                         # Client errors (like 404 Not Found) should fail immediately
                         _release_queued_sync(queued_backend)
@@ -10800,6 +10804,7 @@ async def prompt_keeper_once(now: float | None = None) -> str:
             entry["stale"] = False
             entry["failures"] = 0
             entry["next_retry"] = 0.0
+            await save_beginning(backend)
             logger.info(
                 f"[prompt-keeper] kept a {entry['chars']}-character system prompt warm for {entry['model']} "
                 f"({time.time() - started:.1f}s)"
@@ -14071,6 +14076,92 @@ async def restore_slot_cache(backend_model: str, prefix_hash: str) -> bool:
     return False
 
 
+# The long fixed beginning of a request (system prompt and tools) takes half a minute to read. The
+# prompt keeper reads it while the server is quiet and it is saved here, so after a picture, a song
+# or another model the first question goes on from the file: 0.6 s instead of 28 s (Dec 2026).
+
+#: Which beginning the shared lane of a model holds. Empty text: some other conversation.
+_beginnings_read: dict[str, str] = {}
+BEGINNINGS_KEPT = 3
+BEGINNINGS_MIN_FREE_BYTES = 1024**3
+
+
+def beginning_name(backend_model: str, body: dict) -> str:
+    """The name of a request's long beginning; empty when it has none worth keeping."""
+    messages = body.get("messages") or []
+    first = messages[0] if messages and isinstance(messages[0], dict) else {}
+    text = first.get("content") if first.get("role") == "system" else None
+    if not isinstance(text, str) or len(text) < PROMPT_KEEPER_MIN_CHARS:
+        return ""
+    import hashlib
+
+    parts = [backend_model, text, *(body.get(key) for key in ("tools", "think", "chat_template_kwargs"))]
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:16]
+
+
+async def _beginning_action(action: str, backend_model: str, name: str) -> bool:
+    engine = engine_for_backend_model(backend_model)
+    try:
+        async with httpx.AsyncClient(timeout=10.0, transport=router_transport()) as client:
+            resp = await client.post(
+                f"{engine_url_for_engine(engine)}/slots/0",
+                params={"action": action},
+                json={"filename": f"kept_{name}.bin", "model": backend_model},
+            )
+        if resp.status_code == 200:
+            return True
+        logger.warning(f"[beginning] {action} failed: HTTP {resp.status_code} {resp.text[:200]}")
+    except Exception as exc:
+        logger.warning(f"[beginning] {action} failed: {exc}")
+    return False
+
+
+async def put_beginning_back(backend_model: str, body: dict, request) -> bool:
+    """Before a request runs: load its long beginning when the lane holds something else."""
+    if not PROMPT_KEEPER or _ran_in_background_lane(request):
+        return False
+    if _is_bible_source(str(getattr(request.state, "request_source", "") or "")):
+        return False  # reads in the other lane
+    own = _CURRENT_INFLIGHT.get()
+    with _inflight_lock:
+        others = [e for e in _inflight_by_backend.get(backend_model, {}).values() if e is not own]
+    if any(e.priority != PRIORITY_LOW for e in others):
+        return False  # somebody is being answered in that lane
+    name = beginning_name(backend_model, body)
+    held = _beginnings_read.get(backend_model)
+    _beginnings_read[backend_model] = name
+    path = os.path.join(slots_cache_dir_for_engine(engine_for_backend_model(backend_model)), f"kept_{name}.bin")
+    if not name or held == name or not os.path.exists(path):
+        return False
+    if not await _beginning_action("restore", backend_model, name):
+        return False
+    with suppress(OSError):
+        os.utime(path)
+    logger.info(f"[beginning] {backend_model} goes on from {name}, read earlier")
+    return True
+
+
+async def save_beginning(backend_model: str) -> bool:
+    """After the prompt keeper has read one: keep it for when the model comes back to the cards."""
+    name = _beginnings_read.get(backend_model)
+    folder = slots_cache_dir_for_engine(engine_for_backend_model(backend_model))
+    if not name or _slot_capacity_cache.get(backend_model, 1) > 2 or os.path.exists(f"{folder}/kept_{name}.bin"):
+        return False
+    try:
+        if shutil.disk_usage(folder).free < BEGINNINGS_MIN_FREE_BYTES:
+            return False
+    except OSError:
+        return False
+    if not await _beginning_action("save", backend_model, name):
+        return False
+    files = sorted(Path(folder).glob("kept_*.bin"), key=lambda file: file.stat().st_mtime, reverse=True)
+    for old in files[BEGINNINGS_KEPT:]:
+        with suppress(OSError):
+            old.unlink()
+    logger.info(f"[beginning] kept {name} of {backend_model}")
+    return True
+
+
 async def find_slot_for_request(backend_model: str, messages: list) -> int:
     try:
         async with httpx.AsyncClient(timeout=3.0, transport=router_transport()) as client:
@@ -14319,6 +14410,7 @@ async def chat(request: Request):
             is_prompt_keeper=is_keeper,
         )
 
+        await put_beginning_back(resolved_backend, body, request)
         # Restore slot cache AFTER acquiring an idle slot so we never clobber
         # another in-flight request's slot.
         if len(messages) > 1:
