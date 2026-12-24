@@ -35,9 +35,9 @@ Model `freepi/deepseek-v4.1-flash`, five runs each:
 | Add a function to a calculator | 4 of 5, 4 to 15 s | 4 of 5, 6 to 10 s |
 | Together | 10 of 15 | 12 of 15 |
 
-Fifteen runs are too few to name a winner. Two findings were certain, though:
+Fifteen runs are too few to name a winner. The runs did show two other things:
 
 - PI could not start at all. A small extension that reads OpenCode's model list expected a name inside each entry,
   where OpenCode uses the key of the list. Every PI job failed in the first second until this was fixed.
-- Without the note that nobody can answer, some runs stopped with "A, B or C?" after finding the fault. The bug
-  fix task passed 5 of 10 times without the note and 8 of 10 with it.
+- Without the note that nobody can answer, some runs found the fault and then stopped with "A, B or C?". The bug fix
+  task passed 12 of 19 times without the note and 8 of 10 times with it.
