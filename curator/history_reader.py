@@ -14,7 +14,8 @@ Known formats:
 - Codex: imported JSONL copies under data/curator/history/codex/
   (real format verified: session_meta payload.id/cwd, turn_context model,
   response_item payload.type==message user/assistant only)
-- Cline / Antigravity: no readable history (can_read_history=False)
+- Antigravity: imported copies of transcript_full.jsonl under data/curator/history/antigravity/
+- Cline: not installed here, so its format is not checked yet (can_read_history=False)
 
 An unknown record is skipped and counted, never a crash.
 Big files are read in parts so no model's context limit applies.
@@ -23,6 +24,7 @@ Big files are read in parts so no model's context limit applies.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -202,10 +204,27 @@ def pi_list_sessions(sessions_dir: Path) -> list[SessionSummary]:
 HISTORY_ROOT = Path("data/curator/history")
 
 # Their sessions are read only from copies a person imported (history_import.py).
-IMPORTED_HARNESSES = ("claude_code", "codex")
+IMPORTED_HARNESSES = ("claude_code", "codex", "antigravity")
 
 # Small in-memory summary cache: (path, mtime_ns, size) -> SessionSummary
 _SUMMARY_CACHE: dict[tuple[str, int, int], SessionSummary] = {}
+
+
+def _title_from(messages: Iterable[dict[str, Any]]) -> str | None:
+    """The first line a person typed: these tools store no title of their own.
+
+    Lines and messages in angle brackets are context the tool added, not typed text.
+    """
+    for message in messages:
+        if message["type"] != "user":
+            continue
+        text = message["text"] or "\n".join(part["text"] for part in message["parts"])
+        if re.match(r"\s*<(?!USER_REQUEST)", text):
+            continue
+        for line in text.splitlines():
+            if line.strip() and not line.lstrip().startswith("<"):
+                return line.strip()[:100]
+    return None
 
 
 def _cache_key(path: Path) -> tuple[str, int, int] | None:
@@ -278,7 +297,7 @@ def _claude_session_summary(path: Path) -> SessionSummary | None:
         return None
     summary = SessionSummary(
         id=session_id,
-        title=None,
+        title=_title_from(_claude_code_messages(path)),
         started=_iso_from_epoch(first_ts),
         last_used=_iso_from_epoch(last_ts),
         model=model,
@@ -372,7 +391,7 @@ def _codex_session_summary(path: Path) -> SessionSummary | None:
         return None
     summary = SessionSummary(
         id=session_id,
-        title=None,
+        title=_title_from(_codex_messages(path)),
         started=_iso_from_epoch(first_ts),
         last_used=_iso_from_epoch(last_ts),
         model=model,
@@ -408,7 +427,7 @@ def codex_list_sessions(sessions_dir: Path | None = None) -> list[SessionSummary
 
 
 # ---------------------------------------------------------------------------
-# Cline / Antigravity: no verified readable history in this environment.
+# Antigravity (format checked against real transcripts) and Cline.
 # ---------------------------------------------------------------------------
 
 def cline_list_sessions(tasks_dir: Path | None = None) -> list[SessionSummary]:
@@ -416,9 +435,63 @@ def cline_list_sessions(tasks_dir: Path | None = None) -> list[SessionSummary]:
     return []
 
 
-def antigravity_list_sessions(config_dir: Path | None = None) -> list[SessionSummary]:
-    """Antigravity history reading is not implemented (no verified format)."""
-    return []
+def _antigravity_message(row: dict[str, Any]) -> dict[str, Any] | None:
+    """What the person typed or the model answered; tool output and system rows are not messages."""
+    role = {"USER_INPUT": "user", "PLANNER_RESPONSE": "assistant"}.get(str(row.get("type") or ""))
+    text = row.get("content")
+    if role is None or not isinstance(text, str) or not text.strip():
+        return None
+    return {"type": role, "text": text, "parts": []}
+
+
+def _antigravity_session_summary(path: Path) -> SessionSummary | None:
+    key = _cache_key(path)
+    if key is not None and key in _SUMMARY_CACHE:
+        return _SUMMARY_CACHE[key]
+    header: dict[str, Any] = {}
+    times: list[float] = []
+    count = 0
+    try:
+        for row in _iter_jsonl_lines(path):
+            if row.get("type") == "session_meta":
+                header = row
+                continue
+            count += _antigravity_message(row) is not None
+            moment = _epoch_from_iso(str(row.get("created_at") or ""))
+            if moment is not None:
+                times.append(moment)
+    except OSError:
+        return None
+    summary = SessionSummary(
+        id=path.stem,
+        title=str(header.get("title") or "")[:100] or _title_from(_antigravity_messages(path)),
+        started=_iso_from_epoch(min(times, default=None)),
+        last_used=_iso_from_epoch(max(times, default=None)),
+        model=None,
+        message_count=count,
+        token_count=None,
+        directory=str(header.get("cwd") or "") or None,
+    )
+    if key is not None:
+        _SUMMARY_CACHE[key] = summary
+    return summary
+
+
+def antigravity_list_sessions(root: Path | None = None) -> list[SessionSummary]:
+    """List Antigravity sessions from imported history (its transcript_full.jsonl)."""
+    root = root if root is not None else HISTORY_ROOT / "antigravity"
+    return [s for path in sorted(root.glob("*.jsonl")) if (s := _antigravity_session_summary(path)) is not None]
+
+
+def _antigravity_read_messages(session_id: str) -> list[dict[str, Any]]:
+    path = HISTORY_ROOT / "antigravity" / f"{session_id}.jsonl"
+    if not path.is_file():
+        return []
+    return list(_antigravity_messages(path))
+
+
+def _antigravity_messages(path: Path) -> Iterable[dict[str, Any]]:
+    return (message for row in _iter_jsonl_lines(path) if (message := _antigravity_message(row)) is not None)
 
 
 # ---------------------------------------------------------------------------
@@ -430,6 +503,7 @@ TRANSPORT_FNS: dict[str, Callable[..., list[SessionSummary]]] = {
     "pi": pi_list_sessions,
     "claude_code": claude_code_list_sessions,
     "codex": codex_list_sessions,
+    "antigravity": antigravity_list_sessions,
 }
 
 
@@ -462,7 +536,7 @@ def find_harness_session(harness: str, session_id: str, cwd: str | Path | None =
         if path.is_file():
             if harness == "claude_code":
                 return _claude_session_summary(path)
-            return _codex_session_summary(path)
+            return (_codex_session_summary if harness == "codex" else _antigravity_session_summary)(path)
         # fallback: scan (but still uses cache)
         for s in list_harness_sessions(harness, cwd=cwd):
             if s.id == session_id:
@@ -500,6 +574,8 @@ def read_harness_messages(
         return _claude_code_read_messages(session_id)
     if harness == "codex":
         return _codex_read_messages(session_id)
+    if harness == "antigravity":
+        return _antigravity_read_messages(session_id)
     return []
 
 
@@ -603,22 +679,21 @@ def _claude_code_read_messages(session_id: str) -> list[dict[str, Any]]:
                     break
         if not path.is_file():
             return []
-    result: list[dict[str, Any]] = []
-    try:
-        for row in _iter_jsonl_lines(path):
-            rtype = str(row.get("type") or "")
-            if rtype in _CLAUDE_SKIP_TYPES or row.get("isSidechain") is True:
-                continue
-            if rtype not in _CLAUDE_MESSAGE_TYPES:
-                continue
-            msg = row.get("message")
-            if not isinstance(msg, dict):
-                continue
-            text, parts = _text_and_parts(msg.get("content"))
-            result.append({"type": str(msg.get("role") or rtype), "text": text, "parts": parts})
-    except Exception:
-        return result
-    return result
+    return list(_claude_code_messages(path))
+
+
+def _claude_code_messages(path: Path) -> Iterable[dict[str, Any]]:
+    for row in _iter_jsonl_lines(path):
+        rtype = str(row.get("type") or "")
+        if rtype in _CLAUDE_SKIP_TYPES or row.get("isSidechain") is True:
+            continue
+        if rtype not in _CLAUDE_MESSAGE_TYPES:
+            continue
+        msg = row.get("message")
+        if not isinstance(msg, dict):
+            continue
+        text, parts = _text_and_parts(msg.get("content"))
+        yield {"type": str(msg.get("role") or rtype), "text": text, "parts": parts}
 
 
 def _codex_read_messages(session_id: str) -> list[dict[str, Any]]:
@@ -635,23 +710,22 @@ def _codex_read_messages(session_id: str) -> list[dict[str, Any]]:
                     break
         if not path.is_file():
             return []
-    result: list[dict[str, Any]] = []
-    try:
-        for row in _iter_jsonl_lines(path):
-            rtype = str(row.get("type") or "")
-            if rtype != "response_item":
-                continue
-            payload = row.get("payload")
-            if not isinstance(payload, dict) or str(payload.get("type") or "") != "message":
-                continue
-            role = str(payload.get("role") or "")
-            if role in ("developer", "system") or role not in ("user", "assistant"):
-                continue
-            text, parts = _text_and_parts(payload.get("content"))
-            result.append({"type": role, "text": text, "parts": parts})
-    except Exception:
-        return result
-    return result
+    return list(_codex_messages(path))
+
+
+def _codex_messages(path: Path) -> Iterable[dict[str, Any]]:
+    for row in _iter_jsonl_lines(path):
+        rtype = str(row.get("type") or "")
+        if rtype != "response_item":
+            continue
+        payload = row.get("payload")
+        if not isinstance(payload, dict) or str(payload.get("type") or "") != "message":
+            continue
+        role = str(payload.get("role") or "")
+        if role in ("developer", "system") or role not in ("user", "assistant"):
+            continue
+        text, parts = _text_and_parts(payload.get("content"))
+        yield {"type": role, "text": text, "parts": parts}
 
 
 # ---------------------------------------------------------------------------
