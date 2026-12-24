@@ -81,7 +81,10 @@ function renderDiff(diffLines) {
 function openEditor(reviewState) {
     const editorModal = document.getElementById('curator-editor-modal');
     if (!editorModal) return;
+    // A closed dialog is display:none by default; showModal sets [open] so the
+    // editor really covers the page. d-none removal keeps the CSS contract.
     editorModal.classList.remove('d-none');
+    if (!editorModal.open) editorModal.showModal();
     // Initialize editor state
     reviewState.editorFiles = [];
     reviewState.editorCurrentFile = null;
