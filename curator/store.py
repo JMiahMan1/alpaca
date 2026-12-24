@@ -2154,21 +2154,31 @@ class Store:
         return False
 
     def work_events(self, from_iso: str, to_iso: str) -> list[dict[str, Any]]:
-        """The job events the work tally reads inside a UTC range, oldest first.
-
-        Nearly all of them are commits, of which only the sha counts: SQLite
-        takes it out, much faster than reading each payload here.
-        """
+        """The job events the work tally reads inside a UTC range, oldest first, without the commits."""
         return self.fetchall(
-            "SELECT job_id, type, created_at,"
-            " CASE WHEN type='COMMIT' THEN NULL ELSE payload_json END AS payload_json,"
-            " CASE WHEN type='COMMIT' AND json_valid(payload_json)"
-            " THEN json_extract(payload_json, '$.sha') END AS sha FROM job_events"
-            " WHERE type IN ('COMMIT', 'REVIEWED', 'AI_REVIEW_APPROVED', 'PUSHED_RECONCILED', 'CANCELLED')"
+            "SELECT job_id, type, payload_json, created_at FROM job_events"
+            " WHERE type IN ('REVIEWED', 'AI_REVIEW_APPROVED', 'PUSHED_RECONCILED', 'CANCELLED')"
             " AND created_at >= ? AND created_at <= ?"
             " ORDER BY created_at, job_id, sequence",
             (from_iso, to_iso),
         )
+
+    def work_commits(self, from_iso: str, to_iso: str) -> list[tuple[str, str, str | None]]:
+        """(created_at, job_id, sha) of the commits inside a UTC range, oldest first.
+
+        They are nearly all the events, so they come as plain values and SQLite
+        reads the sha out of the payload.
+        """
+        return [
+            tuple(row)
+            for row in self.conn.execute(
+                "SELECT created_at, job_id,"
+                " CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.sha') END"
+                " FROM job_events WHERE type='COMMIT' AND created_at >= ? AND created_at <= ?"
+                " ORDER BY created_at",
+                (from_iso, to_iso),
+            )
+        ]
 
     def work_events_for_jobs(self, job_ids: Sequence[str], types: Sequence[str]) -> list[dict[str, Any]]:
         """Events of the given types for a set of jobs, over all time.
