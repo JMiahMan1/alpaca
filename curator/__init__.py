@@ -22,4 +22,4 @@ __version__ = "0.1.0"
 SCHEMA_VERSION = 4
 
 # Public API surface used by the CLI and later phases.
-__all__ = ["SCHEMA_VERSION", "__version__", "roster"]
+__all__ = ["SCHEMA_VERSION", "__version__"]

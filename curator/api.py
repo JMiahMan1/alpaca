@@ -65,12 +65,12 @@ from .reviewer import (
     rank_reviewer_routes,
     write_fixup_brief,
 )
+from .roster import ModelRoster, create_roster
 from .router import Router
 from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
 from .store import Store, env_flag, epoch_to_iso, iso_to_epoch, utc_now_iso
 from .supervisor import Supervisor, SupervisorConfig, worker_report_path
-from .roster import create_roster, ModelRoster
 
 log = logging.getLogger("curator.api")
 

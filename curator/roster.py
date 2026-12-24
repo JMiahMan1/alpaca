@@ -457,8 +457,7 @@ class ModelRoster:
                 break
         # Also check if free model name matches no known family
         if not is_stealth and route.get("free"):
-            known_prefixes = ["opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/", "cohere/", "cline-pass/", "cloudflare-workers-ai/"]
-            has_known_prefix = any(route_native_id.startswith(p) for p in known_prefixes)
+            has_known_prefix = any(route_native_id.startswith(p) for p in _PROVIDER_PREFIXES)
             if has_known_prefix:
                 family = str(route.get("family") or "")
                 if not family or family == route_native_id:
@@ -590,18 +589,6 @@ class ModelRoster:
             """
         )
 
-        # Get models that worked on each job from HEARTBEAT and DONE events
-        work_models = self.store.fetchall(
-            """
-            SELECT DISTINCT job_id, json_extract(payload_json, '$.native_id') AS native_id
-            FROM job_events
-            WHERE type IN ('HEARTBEAT', 'DONE') AND json_extract(payload_json, '$.native_id') IS NOT NULL
-            """
-        )
-        job_work_models: dict[str, list[str]] = defaultdict(list)
-        for row in work_models:
-            job_work_models[str(row["job_id"])].append(str(row["native_id"]))
-
         # Build review lookup by job_id -> list of (decision, worker_native_id)
         review_by_job: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for rr in review_rows:
@@ -668,9 +655,6 @@ class ModelRoster:
             # Get attempts for this job, ordered by ended_at (most recent first)
             job_attempts = [r for r in rows if str(r["job_id"]) == job_id]
             job_attempts.sort(key=lambda r: str(r.get("ended_at") or ""), reverse=True)
-
-            # Get work models for this job from HEARTBEAT/DONE events
-            job_work_native_ids = job_work_models.get(job_id, [])
 
             # For each review, find the model that wrote the last commits before that review
             for rev in reviews:
@@ -896,10 +880,7 @@ class ModelRoster:
         order = STRENGTH_ORDER.get(kind_for_rank, ())
         order_len = max(1, len(order) + 1)
         # If family not in strength order, use DEFAULT_PRIOR; otherwise compute from rank
-        if rank >= len(order):
-            family_prior_score = DEFAULT_PRIOR.get("review", 50)
-        else:
-            family_prior_score = 100 - rank * 100 // order_len
+        family_prior_score = DEFAULT_PRIOR.get("review", 50) if rank >= len(order) else 100 - rank * 100 // order_len
         # Clamp family prior between 30 and 70
         family_prior_score = max(FAMILY_PRIOR_MIN, min(FAMILY_PRIOR_MAX, family_prior_score))
 
