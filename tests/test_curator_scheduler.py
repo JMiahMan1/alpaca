@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-import json
+import os
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -13,6 +16,7 @@ from curator.scheduler import (
     LANE_NAMES,
     PROVIDER_CAPS,
     RECHECK_S,
+    WAIT_NOTE_STALE_S,
     JobDispatcher,
     JobView,
     LaneScheduler,
@@ -37,6 +41,23 @@ def job(job_id: str, worktree: str, lane: int = 3, priority: int = 3, state: str
         generation: int = 1, kind: str = "backend_agentic") -> JobView:
     return JobView(id=job_id, worktree=worktree, branch=job_id, branch_generation=generation,
                    lane=lane, priority=priority, kind=kind, state=state)
+
+
+class FakeClock:
+    """Injectable wall clock: tests move time forward deterministically.
+
+    Passed as ``clock`` to LeaseManager and as ``now_fn`` to JobDispatcher so
+    ageing, lease expiry, and note staleness are exact, with no sleeping.
+    """
+
+    def __init__(self, start: float = 1_700_000_000.0):
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
 
 
 def test_lanes_are_ordered_by_priority_and_run_one_job_at_a_time():
@@ -212,136 +233,327 @@ def test_jobs_load_as_scheduler_views(store):
 
 
 def test_urgent_waiter_wins_against_running_job(store):
-    """When a high-priority job waits, it should get a slot before a lower-priority running job."""
-    from curator.scheduler import JobDispatcher
-    leases = LeaseManager(store)
+    """The incident scenario: a running job that changes models must not take
+    the freed slot while a more urgent job waits for it.
+
+    Lower lane / lower priority number = more urgent. The running job (lane 4,
+    priority 5) holds the only slot; the urgent job (lane 1, priority 1) has a
+    waiting note. When the slot frees, the running job's next attempt is
+    refused and the urgent waiter is promoted.
+    """
+    clock = FakeClock()
+    leases = LeaseManager(store, clock=clock)
     leases.set_capacity("account:testgroup", 1)
-    # A running job holds the only slot
+    # The running job holds the only slot of the group.
     holder = leases.acquire("account:testgroup", "running-job")
     assert holder is not None
-    # A high-priority waiting job should get the slot when the running job releases
-    dispatcher = JobDispatcher(leases=leases, rescan_s=0.1)
-    try:
-        dispatcher.submit(lambda: None, job_id="urgent-waiter", priority=1, lane=1,
-                          worktree="/w/urgent", group="account:testgroup",
-                          groups=["account:testgroup"])
-        # Wait for the rescan to pick up the waiting job
-        time.sleep(0.3)
-        # The dispatcher should have started the urgent waiter
-        # (the running job's lease is still held but the dispatcher may have started the waiter
-        #  if it can acquire a slot - in this test we just verify no error and entries exist)
-        assert dispatcher.pending_count() >= 0  # just verify no crash
-    finally:
-        dispatcher.shutdown(wait=True)
-    leases.release(holder)
+    # The urgent job waits for a slot of this group: its note is recorded.
+    assert leases.note_wait("urgent-job", "account:testgroup", 1, 1)
+    # While the running job holds the slot, even the urgent waiter is not
+    # granted: a slot a job already holds is never taken away.
+    assert leases.acquire("account:testgroup", "urgent-job",
+                          requester_lane=1, requester_priority=1) is None
+    # The running job ends its attempt and changes models: it releases...
+    assert leases.release(holder)
+    # ...then asks for a slot for its next attempt. A less urgent requester
+    # is refused while the more urgent waiter waits, and the refusal takes
+    # nothing: the slot stays free.
+    assert leases.acquire("account:testgroup", "running-job",
+                          requester_lane=4, requester_priority=5) is None
+    assert leases.holders("account:testgroup") == []
+    # The urgent waiter wins the freed slot; its note is cleared (promotion).
+    clock.advance(1.0)
+    lease = leases.acquire("account:testgroup", "urgent-job",
+                           requester_lane=1, requester_priority=1)
+    assert lease is not None
+    assert leases.holders("account:testgroup") == ["urgent-job"]
+    note = store.fetchone(
+        "SELECT expired FROM waiting_notes WHERE job_id='urgent-job' AND group_id='account:testgroup'")
+    assert note is not None and note["expired"] == 1
 
 
 def test_different_groups_do_not_affect_each_other(store):
-    """Jobs in different provider groups should not block each other."""
-    leases = LeaseManager(store)
+    """A waiting note protects only its own group; other groups stay open."""
+    clock = FakeClock()
+    leases = LeaseManager(store, clock=clock)
     leases.set_capacity("account:groupA", 1)
     leases.set_capacity("account:groupB", 1)
-    # Fill group A
-    holder_a = leases.acquire("account:groupA", "job-a")
-    assert holder_a is not None
-    # Group B should still have room
-    holder_b = leases.acquire("account:groupB", "job-b")
-    assert holder_b is not None
-    # Both holders should be valid
+    holder_a = leases.acquire("account:groupA", "job-a", requester_lane=4, requester_priority=5)
+    holder_b = leases.acquire("account:groupB", "job-b", requester_lane=4, requester_priority=5)
+    assert holder_a is not None and holder_b is not None
     assert leases.holders("account:groupA") == ["job-a"]
     assert leases.holders("account:groupB") == ["job-b"]
-    # Releasing group A's holder
-    leases.release(holder_a)
-    leases.release(holder_b)
+    # An urgent job waits for a slot of group A only.
+    assert leases.note_wait("urgent-job", "account:groupA", 1, 1)
+    # Both attempts end and the slots free.
+    assert leases.release(holder_a)
+    assert leases.release(holder_b)
+    # The less urgent group-A holder is refused its next attempt: the urgent
+    # waiter for group A comes first, and the refusal takes no slot.
+    assert leases.acquire("account:groupA", "job-a", requester_lane=4, requester_priority=5) is None
+    assert leases.holders("account:groupA") == []
+    # Group B has no urgent waiter: the less urgent job is granted there.
+    lease_b = leases.acquire("account:groupB", "job-b", requester_lane=4, requester_priority=5)
+    assert lease_b is not None
+    assert leases.holders("account:groupB") == ["job-b"]
+    # The urgent waiter takes group A's freed slot; its note is cleared.
+    lease_a = leases.acquire("account:groupA", "urgent-job", requester_lane=1, requester_priority=1)
+    assert lease_a is not None
+    assert leases.holders("account:groupA") == ["urgent-job"]
+    note = store.fetchone(
+        "SELECT expired FROM waiting_notes WHERE job_id='urgent-job' AND group_id='account:groupA'")
+    assert note is not None and note["expired"] == 1
 
 
 def test_ageing_priority_boost(store):
-    """Older queued jobs should get lower effective priority (better) via age boost."""
-    from curator.scheduler import JobDispatcher
-    leases = LeaseManager(store)
+    """Ageing raises a waiting job above fresh, less urgent arrivals.
+
+    Effective priority is priority - age/AGE_BOOST_S (lower = more urgent).
+    The test compares the effective priorities of two queued entries
+    directly, then shows the order flip with an injected fake clock: a job
+    that has waited one boost period sorts before a fresh arrival one
+    priority level worse than its own.
+    """
+    clock = FakeClock()
+    leases = LeaseManager(store, clock=clock)
     leases.set_capacity("account:agegroup", 1)
-    dispatcher = JobDispatcher(leases=leases, rescan_s=0.1)
+    # An external holder keeps the group full so both jobs stay queued.
+    holder = leases.acquire("account:agegroup", "external-holder")
+    assert holder is not None
+    dispatcher = JobDispatcher(leases=leases, rescan_s=0, now_fn=clock)
     try:
-        # Submit a job queued first with low priority
-        dispatcher.submit(lambda: None, job_id="old-low-prio", priority=5, lane=3,
-                          worktree="/w/old", group="account:agegroup",
-                          groups=["account:agegroup"])
-        # Submit a job queued later with high priority
-        dispatcher.submit(lambda: None, job_id="new-high-prio", priority=1, lane=3,
-                          worktree="/w/new", group="account:agegroup",
-                          groups=["account:agegroup"])
-        # Wait for rescan to process
-        time.sleep(0.3)
-        # With capacity=1, the first job should have started and the second should be pending
-        # pending_count should be 1 (second job waiting for the slot)
-        assert dispatcher.pending_count() >= 0
-        # Verify the queue has entries
-        assert dispatcher.pending_count() + dispatcher.active_count() <= 2
+        old = dispatcher.submit(lambda: None, job_id="old-waiter", lane=3, priority=5,
+                                worktree="/w/old", group="account:agegroup",
+                                groups=["account:agegroup"], created_at=clock.now)
+        fresh = dispatcher.submit(lambda: None, job_id="fresh-better", lane=3, priority=4,
+                                  worktree="/w/new", group="account:agegroup",
+                                  groups=["account:agegroup"], created_at=clock.now)
+        assert old is not None and fresh is not None
+        # At submission the better priority number sorts first, and the
+        # effective priorities are the raw ones (no age yet).
+        assert dispatcher.queued_ids() == ["fresh-better", "old-waiter"]
+        eff_old_now = dispatcher._effective_priority(old, clock.now)
+        eff_fresh_now = dispatcher._effective_priority(fresh, clock.now)
+        assert eff_old_now == 5.0 and eff_fresh_now == 4.0
+        assert eff_old_now > eff_fresh_now
+        # One boost period later the old waiter's effective priority has
+        # improved by one level...
+        clock.advance(JobDispatcher.AGE_BOOST_S + 1.0)
+        eff_old_later = dispatcher._effective_priority(old, clock.now)
+        assert eff_old_later < eff_old_now
+        assert eff_old_later == pytest.approx(
+            5.0 - (JobDispatcher.AGE_BOOST_S + 1.0) / JobDispatcher.AGE_BOOST_S)
+        # ...so it now sorts before a fresh arrival one level better than it:
+        # ageing lets the old waiter leapfrog fresh arrivals.
+        arrival = dispatcher.submit(lambda: None, job_id="fresh-arrival", lane=3, priority=4,
+                                    worktree="/w/arrive", group="account:agegroup",
+                                    groups=["account:agegroup"], created_at=clock.now)
+        assert arrival is not None
+        eff_arrival = dispatcher._effective_priority(arrival, clock.now)
+        assert eff_arrival == 4.0
+        assert eff_old_later < eff_arrival
+        assert dispatcher.queued_ids() == ["fresh-better", "old-waiter", "fresh-arrival"]
     finally:
         dispatcher.shutdown(wait=True)
 
 
-def test_expired_note_survives_requeue(store):
-    """A waiting note (lease) should survive expiry and be reacquirable."""
-    import time
-    leases = LeaseManager(store, clock=lambda: time.time())
-    leases.set_capacity("account:expgroup", 1)
-    # Acquire a lease with short TTL
-    holder = leases.acquire("account:expgroup", "job-holding", ttl_s=1.0)
+def test_waiting_note_expires_when_the_job_ends(store):
+    """A note stops protecting the slot when the job it belongs to ends.
+
+    Expiring the job's notes is what the supervisor does on every terminal
+    state (done, failed, cancelled, ...), so the slot no longer waits for a
+    job that will never come.
+    """
+    clock = FakeClock()
+    leases = LeaseManager(store, clock=clock)
+    leases.set_capacity("account:endgroup", 1)
+    # The urgent job waits for the free slot; its note protects it.
+    assert leases.note_wait("waiting-job", "account:endgroup", 1, 1)
+    # A less urgent job is refused while the note stands.
+    assert leases.acquire("account:endgroup", "low-job",
+                          requester_lane=4, requester_priority=5) is None
+    # The waiting job ends: its notes are expired.
+    assert leases.expire_job_notes("waiting-job") == 1
+    # Now the less urgent job gets the slot.
+    lease = leases.acquire("account:endgroup", "low-job",
+                           requester_lane=4, requester_priority=5)
+    assert lease is not None
+    assert leases.holders("account:endgroup") == ["low-job"]
+    # Expiring again is a no-op.
+    assert leases.expire_job_notes("waiting-job") == 0
+
+
+def test_waiting_note_expires_when_the_job_is_cancelled(store):
+    """Cancelling a queued job expires its waiting note: it will never run."""
+    clock = FakeClock()
+    leases = LeaseManager(store, clock=clock)
+    leases.set_capacity("account:capgroup", 1)
+    holder = leases.acquire("account:capgroup", "external-holder")
     assert holder is not None
-    # Simulate expiry by advancing clock past TTL
-    # The lease TTL is 1 second; advance clock by 2 seconds
-    now = time.time()
-    leases.clock = lambda: now + 2.0
-    # Discharge old holder
-    leases.release(holder)
-    # Try acquiring again - should work since lease expired
-    new_holder = leases.acquire("account:expgroup", "job-new")
-    assert new_holder is not None
+    dispatcher = JobDispatcher(leases=leases, rescan_s=0, now_fn=clock)
+    try:
+        # The job is blocked by capacity: the rescan notes its wait.
+        dispatcher.submit(lambda: None, job_id="doomed-job", lane=2, priority=2,
+                          worktree="/w/doomed", group="account:capgroup",
+                          groups=["account:capgroup"], created_at=clock.now)
+        assert dispatcher.pending_count() == 1
+        note = store.fetchone(
+            "SELECT expired FROM waiting_notes WHERE job_id='doomed-job'"
+            " AND group_id='account:capgroup'")
+        assert note is not None and note["expired"] == 0
+        # Free the slot without the release callback: the dispatcher would
+        # otherwise start the queued job and conflate the two paths.
+        store.execute("DELETE FROM leases WHERE owner_id='external-holder'")
+        # While the note stands it protects the now-free slot.
+        assert leases.acquire("account:capgroup", "low-job",
+                              requester_lane=4, requester_priority=5) is None
+        # Cancelling the queued job expires its note.
+        assert dispatcher.cancel("doomed-job")
+        note = store.fetchone("SELECT expired FROM waiting_notes WHERE job_id='doomed-job'")
+        assert note is not None and note["expired"] == 1
+        # The group is no longer protected: the less urgent job takes it.
+        lease = leases.acquire("account:capgroup", "low-job",
+                               requester_lane=4, requester_priority=5)
+        assert lease is not None
+        assert leases.holders("account:capgroup") == ["low-job"]
+    finally:
+        dispatcher.shutdown(wait=True)
 
 
-def test_two_processes_concurrent_access(store):
-    """Two processes should be able to access the store concurrently without corruption."""
-    import threading
-    import time
-    results = []
-    errors = []
+def test_waiting_note_expires_after_two_minutes_without_renewal(store):
+    """A note not renewed for WAIT_NOTE_STALE_S (2 min) stops protecting."""
+    clock = FakeClock()
+    leases = LeaseManager(store, clock=clock)
+    leases.set_capacity("account:stalegroup", 1)
+    assert leases.note_wait("waiting-job", "account:stalegroup", 1, 1)
+    # Just under the stale horizon the note still protects the free slot.
+    clock.advance(WAIT_NOTE_STALE_S - 1.0)
+    assert leases.acquire("account:stalegroup", "low-job",
+                          requester_lane=4, requester_priority=5) is None
+    # Past the horizon the note is stale: expired in the transaction, no
+    # longer protecting, and the less urgent job is granted.
+    clock.advance(2.0)
+    lease = leases.acquire("account:stalegroup", "low-job",
+                           requester_lane=4, requester_priority=5)
+    assert lease is not None
+    note = store.fetchone(
+        "SELECT expired FROM waiting_notes WHERE job_id='waiting-job'"
+        " AND group_id='account:stalegroup'")
+    assert note is not None and note["expired"] == 1
+    # A renewed note keeps protecting past the original horizon.
+    assert leases.release(lease)
+    clock.advance(1000.0)
+    assert leases.note_wait("waiting-job", "account:stalegroup", 1, 1)
+    clock.advance(100.0)
+    assert leases.note_wait("waiting-job", "account:stalegroup", 1, 1)  # renewal
+    clock.advance(WAIT_NOTE_STALE_S - 1.0)  # 119s after the renewal
+    assert leases.acquire("account:stalegroup", "low2-job",
+                          requester_lane=4, requester_priority=5) is None
+    clock.advance(2.0)  # 121s after the renewal: stale again
+    lease2 = leases.acquire("account:stalegroup", "low2-job",
+                            requester_lane=4, requester_priority=5)
+    assert lease2 is not None
 
-    def writer():
-        try:
-            for i in range(10):
-                with store.transaction() as conn:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO jobs (id, worktree, branch, branch_generation, lane, priority, kind, state, created_at, updated_at) VALUES (?, '/w', 'branch', 1, 3, 3, 'backend_agentic', 'queued', 't', 't')",
-                        (f"concurrent-job-{i}",),
-                    )
-                    conn.execute(
-                        "INSERT INTO job_events (job_id, sequence, type, payload_json, created_at) VALUES (?, ?, 'test', ?, 't')",
-                        (f"concurrent-job-{i}", i, json.dumps({"step": i})),
-                    )
-                results.append(i)
-        except Exception as e:
-            errors.append(str(e))
 
-    def reader():
-        try:
-            time.sleep(0.01)
-            for i in range(10):
-                rows = store.fetchall(
-                    "SELECT * FROM job_events WHERE job_id LIKE ?",
-                    (f"concurrent-job-{i}%",),
-                )
-                assert rows is not None
-            results.append("reader-completed")
-        except Exception as e:
-            errors.append(str(e))
+def test_wait_survives_requeue_and_keeps_queue_position(store):
+    """A requeued job keeps its first-waited time and its place in line.
 
-    t1 = threading.Thread(target=writer)
-    t2 = threading.Thread(target=reader)
-    t1.start()
-    t2.start()
-    t1.join()
-    t2.join()
+    The note records when the job first waited and renewal preserves it; the
+    dispatcher entry keeps the job's original created_at, so the requeued job
+    starts before a fresh arrival instead of at the back of the queue.
+    """
+    clock = FakeClock()
+    leases = LeaseManager(store, clock=clock)
+    leases.set_capacity("account:requeuegroup", 1)
+    holder = leases.acquire("account:requeuegroup", "external-holder")
+    assert holder is not None
+    dispatcher = JobDispatcher(leases=leases, rescan_s=0, now_fn=clock)
+    j1_done = threading.Event()
+    j1_leases: list = []
+    try:
+        # j1 waited before this requeue; the note records when it first waited.
+        first_wait = clock.now - 900.0
+        assert leases.note_wait("j1", "account:requeuegroup", 1, 1, now_epoch=first_wait)
+        waited_before = store.fetchone(
+            "SELECT waited_at FROM waiting_notes WHERE job_id='j1'")["waited_at"]
 
-    assert len(errors) == 0, f"Concurrent access errors: {errors}"
-    assert len(results) > 0
+        def run_j1():
+            # Hold the group so j2 cannot start on the same rescan pass.
+            j1_leases.append(leases.acquire("account:requeuegroup", "j1"))
+            j1_done.set()
+
+        # j2 is submitted FIRST: if the requeue lost j1's age, j2 would win.
+        dispatcher.submit(lambda: None, job_id="j2", lane=1, priority=1,
+                          worktree="/w/j2", group="account:requeuegroup",
+                          groups=["account:requeuegroup"], created_at=clock.now)
+        # j1 is requeued with its original created_at.
+        dispatcher.submit(run_j1, job_id="j1", lane=1, priority=1,
+                          worktree="/w/j1", group="account:requeuegroup",
+                          groups=["account:requeuegroup"], created_at=clock.now - 1000.0)
+        # j1 keeps its place: its older age wins over j2's fresh submission.
+        assert dispatcher.queued_ids() == ["j1", "j2"]
+        # The wait survived the requeue: the note still holds the first-waited
+        # time (the rescan renewed it without resetting waited_at).
+        waited_after = store.fetchone(
+            "SELECT waited_at, expired FROM waiting_notes WHERE job_id='j1'")
+        assert waited_after["waited_at"] == waited_before
+        assert waited_after["expired"] == 0
+        # The holder's lease is released: j1 (the older wait) starts first and
+        # its note is expired on start; j2 stays queued.
+        assert leases.release(holder)
+        assert j1_done.wait(5), "the older wait must start first"
+        assert j1_leases and j1_leases[0] is not None, "j1 must take the freed slot"
+        assert dispatcher.queued_ids() == ["j2"]
+        note = store.fetchone("SELECT expired FROM waiting_notes WHERE job_id='j1'")
+        assert note is not None and note["expired"] == 1
+    finally:
+        dispatcher.shutdown(wait=True)
+
+
+def test_two_processes_concurrent_access(store, tmp_path):
+    """Two OS processes racing for the last free slot: exactly one wins.
+
+    The read of the live slots and the write of the new lease happen in one
+    BEGIN IMMEDIATE transaction, so two processes cannot both take the last
+    free slot of a group. Each round: the parent holds one slot of a
+    capacity-2 group, then two child processes race for the free one.
+    """
+    repo_root = Path(__file__).resolve().parents[1]
+    child = tmp_path / "race_child.py"
+    child.write_text(
+        "import sys\n"
+        "from curator.scheduler import LeaseManager\n"
+        "from curator.store import Store\n"
+        "\n"
+        "store = Store(sys.argv[1])\n"
+        "lease = LeaseManager(store).acquire(sys.argv[2], sys.argv[3])\n"
+        "outcome = 'WIN' if lease is not None else 'LOSE'\n"
+        "print(sys.argv[3] + ':' + outcome)\n"
+        "store.close()\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(repo_root)}
+    group = "account:racegroup"
+    for round_no in range(3):
+        # One slot of the group is already taken; exactly one slot is free.
+        store.execute("DELETE FROM leases WHERE resource_id LIKE 'slot:account:racegroup:%'")
+        leases = LeaseManager(store)
+        leases.set_capacity(group, 2)
+        held = leases.acquire(group, "parent-holder")
+        assert held is not None
+        procs = [
+            subprocess.Popen(
+                [sys.executable, str(child), str(store.path), group, owner],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            for owner in ("proc-a", "proc-b")
+        ]
+        outcomes = []
+        for proc in procs:
+            out, err = proc.communicate(timeout=60)
+            assert proc.returncode == 0, f"race child failed: {err}"
+            outcomes.append(out.strip())
+        winners = [o for o in outcomes if o.endswith(":WIN")]
+        losers = [o for o in outcomes if o.endswith(":LOSE")]
+        assert len(winners) == 1, f"round {round_no}: expected exactly one winner, got {outcomes}"
+        assert len(losers) == 1, f"round {round_no}: expected exactly one loser, got {outcomes}"
+        assert sorted(leases.holders(group)) == sorted(["parent-holder", winners[0].split(":")[0]])

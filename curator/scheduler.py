@@ -351,6 +351,7 @@ class LeaseManager:
                 "WHERE group_id=? AND expired=0",
                 (group,),
             ).fetchall()
+            own_note = None
             if waiting_rows:
                 # Most urgent waiter: lowest lane, then lowest priority.
                 waiting_rows.sort(key=lambda r: (r["lane"], r["priority"]))
@@ -379,32 +380,38 @@ class LeaseManager:
                     if strictly_more_urgent:
                         # A more urgent job waits for this group: do not take its slot.
                         return None
-                if own_note is not None:
-                    # Promotion: the waiter that waited gets the slot; clear its note.
-                    conn.execute(
-                        "UPDATE waiting_notes SET expired=1, updated_at=? WHERE id=?",
-                        (_iso_from_epoch(now), own_note["id"]),
-                    )
-                # No strictly more urgent waiter (or requester is more urgent): grant.
+            # Find the first free slot BEFORE clearing the note: a grant that
+            # fails (group full) must leave the waiter's note intact so it keeps
+            # protecting the group for the waiter.
             taken = {row["resource_id"] for row in live}
+            free_slot = None
             for slot in range(1, limit + 1):
-                resource_id = f"slot:{group}:{slot}"
-                if resource_id in taken:
-                    continue
-                token = new_id("fence")
-                expires_at = _iso_from_epoch(now + ttl_s)
-                heartbeat_at = utc_now_iso()
+                if f"slot:{group}:{slot}" not in taken:
+                    free_slot = slot
+                    break
+            if free_slot is None:
+                return None
+            if own_note is not None:
+                # Promotion: the waiter that waited gets the slot; clear its note.
                 conn.execute(
-                    "INSERT OR REPLACE INTO leases (resource_id, owner_id, fencing_token, expires_at, heartbeat_at)"
-                    " VALUES (?,?,?,?,?)",
-                    (resource_id, owner_id, token, expires_at, heartbeat_at),
+                    "UPDATE waiting_notes SET expired=1, updated_at=? WHERE id=?",
+                    (_iso_from_epoch(now), own_note["id"]),
                 )
-                # Record success for capacity recovery tracking (provider groups only, not worktree)
-                # at_full_capacity is true when this acquisition filled the last free slot
-                if not group.startswith("worktree:"):
-                    at_full_capacity = (len(live) + 1) >= limit
-                    self.record_success(group, at_full_capacity=at_full_capacity)
-                return Lease(resource_id, owner_id, token, expires_at, heartbeat_at)
+            resource_id = f"slot:{group}:{free_slot}"
+            token = new_id("fence")
+            expires_at = _iso_from_epoch(now + ttl_s)
+            heartbeat_at = utc_now_iso()
+            conn.execute(
+                "INSERT OR REPLACE INTO leases (resource_id, owner_id, fencing_token, expires_at, heartbeat_at)"
+                " VALUES (?,?,?,?,?)",
+                (resource_id, owner_id, token, expires_at, heartbeat_at),
+            )
+            # Record success for capacity recovery tracking (provider groups only, not worktree)
+            # at_full_capacity is true when this acquisition filled the last free slot
+            if not group.startswith("worktree:"):
+                at_full_capacity = (len(live) + 1) >= limit
+                self.record_success(group, at_full_capacity=at_full_capacity)
+            return Lease(resource_id, owner_id, token, expires_at, heartbeat_at)
         return None
 
     def note_wait(self, job_id: str, group: str, lane: int, priority: int,
