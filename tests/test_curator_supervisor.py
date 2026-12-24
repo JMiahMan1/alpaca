@@ -1708,6 +1708,15 @@ def test_a_script_file_whose_braces_no_longer_balance_is_flagged():
     assert files_half_copied({"gone.ts": (old, None)}) == []
 
 
+def test_an_apostrophe_in_a_comment_is_no_open_string():
+    """Two balanced files stopped a finished job for a person (Dec 2026)."""
+    new = """/** The sender's display name (for 'them' messages in groups). */
+export const name = (user: { name: string }) => user.name
+"""
+    assert files_half_copied({"a.tsx": (None, new)}) == []
+    assert files_half_copied({"a.tsx": (None, new.partition("name: string")[0])}) == ["a.tsx"]
+
+
 def test_git_gives_each_changed_file_before_and_after(worktree):
     base = git_head(worktree)
     commit_file(worktree, "fix.py", "print('fixed')\n", "add fix")
