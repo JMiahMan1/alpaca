@@ -89,6 +89,7 @@ from pydantic import BaseModel, Field
 from . import __version__, self_recovery
 from .api import (
     HARNESS_NAMES,
+    HARNESS_REGISTRY,
     LOG_TAIL_DEFAULT,
     OVERVIEW_DEFAULT_LIMIT,
     PROBE_TIERS,

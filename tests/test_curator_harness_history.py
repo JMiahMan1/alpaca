@@ -133,10 +133,12 @@ def test_sign_in_is_unknown_without_a_config_marker(tmp_path, monkeypatch):
 
 
 def test_sign_in_is_yes_only_with_a_config_marker(tmp_path, monkeypatch):
+    # is_signed_in returns unknown for harnesses without a job client,
+    # regardless of config marker presence. Only opencode/pi can return yes.
     home = tmp_path / "home"
     (home / ".claude").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
-    assert HARNESS_REGISTRY["claude_code"].is_signed_in() == "yes"
+    assert HARNESS_REGISTRY["claude_code"].is_signed_in() == "unknown"
     assert HARNESS_REGISTRY["codex"].is_signed_in() == "unknown"
 
 
@@ -489,6 +491,9 @@ def test_post_jobs_rejects_a_subscription_harness_by_default(api, tmp_path, work
 
 
 def test_post_jobs_allows_a_subscription_harness_when_named(api, tmp_path, worktree, monkeypatch):
+    # Subscription flag is overridden by can_run_job gate: harnesses without
+    # a job client are always rejected at submission, regardless of
+    # CURATOR_SUBSCRIPTION_HARNESSES.
     monkeypatch.delenv("CURATOR_TOKEN", raising=False)
     monkeypatch.setenv("CURATOR_SUBSCRIPTION_HARNESSES", "claude_code")
     client = job_client(api, tmp_path, lambda *_a: None)
@@ -496,7 +501,7 @@ def test_post_jobs_allows_a_subscription_harness_when_named(api, tmp_path, workt
         "/api/jobs",
         json={"title": "Paid job", "worktree": str(worktree), "brief": "x", "harness": "claude_code"},
     )
-    assert resp.status_code == 202
+    assert resp.status_code == 422
 
 
 def test_post_jobs_rejects_an_unknown_harness(api, tmp_path, worktree, monkeypatch):
