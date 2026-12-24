@@ -2741,7 +2741,10 @@ class CuratorAPI:
         )
 
         jobs = self.store.fetchall(
-            "SELECT id, worktree, base_sha, privacy FROM jobs WHERE state IN ('awaiting_review','needs_human') ORDER BY created_at"
+            # A failed job whose latest verdict is a person's yes was finished by hand; its folder is often gone.
+            "SELECT id, worktree, base_sha, privacy FROM jobs WHERE state IN ('awaiting_review','needs_human')"
+            " OR (state='failed' AND (SELECT decision FROM reviews WHERE job_id=jobs.id ORDER BY round DESC LIMIT 1)"
+            " IN ('accepted','accepted_with_fixes')) ORDER BY created_at"
         )
 
         # --- discover candidate git repo directories ---------------------
