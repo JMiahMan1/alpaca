@@ -10,14 +10,17 @@ or repository roots are never touched.
 
 from __future__ import annotations
 
+import tempfile
 import time
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .harness import (
     HarnessClient,
     canonical,
+    session_created,
     session_directory,
     session_id,
     session_updated,
@@ -30,6 +33,7 @@ WORKTREE_MARKER = "/.worktrees/"
 IDLE_DELETE_MIN = 45
 KEEP_NEWEST_MIN = 180
 ACTIVE_WINDOW_S = 900  # sessions active in the last 15 minutes
+LEFTOVER_WINDOW_S = 24 * 3600
 
 
 @dataclass
@@ -118,6 +122,29 @@ def interrupt_active_in_worktree(
     if not interrupted:
         _log(log, f"no active sessions to interrupt in {worktree}")
     return interrupted
+
+
+def interrupt_leftovers(
+    client: HarnessClient, *, begun: float, keep: Collection[str], cwd: str, window_s: int = LEFTOVER_WINDOW_S
+) -> list[str]:
+    """End what an earlier Curator left running, once, right after a start.
+
+    The OpenCode service goes on with unfinished sessions when it starts again, also with those
+    nobody waits for any more. ``begun`` is when this Curator started: whatever began later is its
+    own. Reviews, probes and lessons run in temporary folders, and only those are looked at: a job's
+    session is ended or continued by the job itself, and the owner's folders are never touched.
+    """
+    ended = []
+    temporary = Path(canonical(tempfile.gettempdir()))
+    for session in list_sessions(client, cwd=cwd):
+        created, age = session_created(session.raw), session.age_s(begun)
+        if session.id in keep or temporary not in Path(session.directory).parents:
+            continue
+        if created is None or created >= begun or age is None or age > window_s:
+            continue
+        if client.interrupt_session(session.id, cwd=cwd):
+            ended.append(session.id)
+    return ended
 
 
 def verify_no_writer(

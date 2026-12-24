@@ -735,12 +735,29 @@ class OpenCodeClient:
     def probe(
         self, model: str, prompt: str, *, cwd: str, timeout: float, session_id: str | None = None
     ) -> CommandResult:
-        return self.runner(
-            [self.binary, "run", "--auto", "-m", model, *(["-s", session_id] if session_id else [])],
-            cwd=cwd,
-            stdin_text=prompt,
-            timeout=timeout,
-        )
+        begun = time.time()
+        try:
+            return self.runner(
+                [self.binary, "run", "--auto", "-m", model, *(["-s", session_id] if session_id else [])],
+                cwd=cwd,
+                stdin_text=prompt,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            # Only the client is gone. The service works on, asks its model again every few minutes
+            # and even goes on after a restart: five given-up reviews kept loading other local
+            # models in front of the household for hours (Dec 2026).
+            self._end_what_began(begun, session_id, cwd)
+            raise
+
+    def _end_what_began(self, begun: float, session_id: str | None, cwd: str) -> None:
+        with contextlib.suppress(Exception):
+            ended = [session_id] if session_id else [
+                str(row["id"]) for row in self.sessions_in_worktree(cwd)
+                if row.get("id") and (session_created(row) or 0.0) >= begun - 1.0
+            ]
+            for one in ended:
+                self.interrupt_session(one, cwd=cwd)
 
     def run(
         self, model: str, prompt: str, *, cwd: str, log_path: str | None = None, session_id: str | None = None
@@ -810,6 +827,15 @@ def session_updated(raw: dict[str, Any]) -> float | None:
     moment = raw.get("time") or {}
     updated = moment.get("updated") or moment.get("created") or 0
     return float(updated) / 1000.0 if updated else None
+
+
+def session_created(raw: dict[str, Any]) -> float | None:
+    """When a harness session was created, in epoch seconds, if it says."""
+    created = (raw.get("time") or {}).get("created")
+    try:
+        return float(created) / 1000.0 if created else None
+    except (TypeError, ValueError):
+        return None
 
 
 def session_id(raw: dict[str, Any]) -> str:

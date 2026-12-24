@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import subprocess
+import tempfile
 import time
+from pathlib import Path
 
 import pytest
 
+from curator.harness import OpenCodeClient, canonical
 from curator.sessions import (
     IDLE_DELETE_MIN,
     KEEP_NEWEST_MIN,
@@ -13,6 +17,7 @@ from curator.sessions import (
     active_in_worktree,
     cleanup_sweep,
     interrupt_active_in_worktree,
+    interrupt_leftovers,
     is_job_dir,
     list_sessions,
     normalize_session,
@@ -217,3 +222,39 @@ def test_no_list_at_all_is_an_error_and_never_no_writer(monkeypatch):
 def test_an_empty_list_is_a_real_answer(monkeypatch):
     client = _client_answering(monkeypatch, [{"data": []}])
     assert client.list_sessions(cwd="/tmp") == []
+
+
+def test_a_review_that_ran_out_of_time_does_not_go_on_in_the_service():
+    """Only the client was stopped; the service asked a local model again every five minutes for hours."""
+    client, interrupted = OpenCodeClient(), []
+
+    def out_of_time(argv, **_kwargs):
+        raise subprocess.TimeoutExpired(argv, 1)
+
+    client.runner = out_of_time
+    client.interrupt_session = lambda session, *, cwd: interrupted.append(session) or True
+    now = time.time()
+    client.sessions_in_worktree = lambda _cwd: [
+        {"id": "ses_mine", "time": {"created": now * 1000 + 50}},
+        {"id": "ses_earlier", "time": {"created": (now - 600) * 1000}},
+    ]
+    with pytest.raises(subprocess.TimeoutExpired):
+        client.probe("m", "review this", cwd=WORKTREE, timeout=1)
+    assert interrupted == ["ses_mine"]
+    with pytest.raises(subprocess.TimeoutExpired):
+        client.probe("m", "go on", cwd=WORKTREE, timeout=1, session_id="ses_taken")
+    assert interrupted == ["ses_mine", "ses_taken"]
+
+
+def test_a_start_ends_what_the_last_curator_left_running(harness):
+    now = time.time()
+    review = canonical(str(Path(tempfile.gettempdir()) / "curator-review-job_1"))
+    rows = {
+        "ses_review": (review, now - 3600), "ses_new": (review, now + 5), "ses_kept": (review, now - 3600),
+        "ses_job": (WORKTREE, now - 3600), "ses_owner": (HOME, now - 3600), "ses_old": (review, now - 90000),
+    }
+    for name, (folder, created) in rows.items():
+        harness.add_session(name, folder, updated_epoch=created)
+    for row in harness.list_sessions(cwd=HOME):
+        row["time"]["created"] = rows[row["id"]][1] * 1000
+    assert interrupt_leftovers(harness, begun=now, keep={"ses_kept"}, cwd=HOME) == ["ses_review"]
