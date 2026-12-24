@@ -1,0 +1,7 @@
+[Unit]
+Description=Check the P100 every minute
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=60
+[Install]
+WantedBy=timers.target
