@@ -24,7 +24,7 @@ from typing import Any
 from .store import Store, iso_to_epoch
 
 #: Events after which the watchdog's counters start again.
-RESTART_EVENTS = ("JOB_RECOVERED", "AI_FIXUP_QUEUED")
+RESTART_EVENTS = ("JOB_RECOVERED", "AI_FIXUP_QUEUED", "REVIEW_VERDICT")
 STOPPED_STATES = ("needs_human", "failed")
 #: Marks where the original brief ends, so briefs never nest.
 CONTINUE_MARK = "<!-- curator:continue -->"
