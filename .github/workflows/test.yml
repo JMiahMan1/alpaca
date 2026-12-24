@@ -22,7 +22,7 @@ jobs:
           pip install -r requirements-dev.txt
           pip install mypy
       - name: Install Playwright and Chromium
-        run: playwright install --with-deps chromium
+        run: pip install playwright && playwright install --with-deps chromium
       - name: Run lint
         run: ruff check .
       - name: Check for em/en dashes
