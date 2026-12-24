@@ -1502,6 +1502,8 @@ def create_app(
             ended = interrupt_leftovers(
                 curator.harness, begun=started, keep=curator.store.sessions_in_use(), cwd=str(Path.home())
             )
+        except FileNotFoundError:  # no OpenCode on this machine, so nothing it could have left
+            return []
         except Exception:
             log.warning("curator start: could not look for abandoned sessions", exc_info=True)
             return []

@@ -258,3 +258,12 @@ def test_a_start_ends_what_the_last_curator_left_running(harness):
     for row in harness.list_sessions(cwd=HOME):
         row["time"]["created"] = rows[row["id"]][1] * 1000
     assert interrupt_leftovers(harness, begun=now, keep={"ses_kept"}, cwd=HOME) == ["ses_review"]
+
+
+def test_a_machine_without_opencode_has_nothing_left_over(tmp_path, caplog):
+    from curator.api import CuratorAPI
+    from curator.server import create_app
+
+    client = OpenCodeClient(binary=str(tmp_path / "no-opencode"))
+    app = create_app(CuratorAPI(Store(tmp_path / "curator.db"), harness=client), brief_dir=tmp_path)
+    assert app.state.end_leftover_sessions() == [] and "abandoned" not in caplog.text
