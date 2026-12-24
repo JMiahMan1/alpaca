@@ -23,7 +23,6 @@ import json
 import logging
 import os
 import re
-import shlex
 import signal
 import subprocess
 import tempfile
@@ -266,23 +265,6 @@ def _nice_process(proc: subprocess.Popen[Any]) -> None:
         os.setpriority(os.PRIO_PGRP, proc.pid, 10)
 
 
-def _confine_argv(argv: list[str]) -> list[str]:
-    """Route a command through the confine shell wrapper when configured.
-
-    The wrapper is installed by opencode_setup at CURATOR_CONFINE_SHELL.  It
-    confines the process (Landlock) and then execs the real bash with the
-    arguments unchanged.  When the wrapper is not configured or not present,
-    the command runs as-is.
-    """
-    confine = os.environ.get("CURATOR_CONFINE_SHELL", "").strip()
-    if not confine:
-        return list(argv)
-    confine_path = Path(confine)
-    if not confine_path.is_file() or not os.access(confine_path, os.X_OK):
-        return list(argv)
-    return [str(confine_path), "-c", shlex.join(argv)]
-
-
 def subprocess_runner(
     argv: list[str],
     *,
@@ -303,10 +285,12 @@ def subprocess_runner(
     SIGKILL) instead of leaving orphaned children holding a llama-server slot.
     Job subprocesses run at nice 10 (below API) with daemons disabled.
 
-    When CURATOR_CONFINE_SHELL points to an installed wrapper, commands are
-    routed through it so Landlock confinement applies.
+    Note: subprocess_runner starts the agent program itself (OpenCode, PI).
+    It must NOT route commands through the confine wrapper: a confined agent
+    could not save its session under ~/.local/share/opencode or ~/.pi and
+    every job would stop.  Only the shell commands the agent runs are
+    confined, through SHELL (see opencode_setup.install_confine_shell).
     """
-    argv = _confine_argv(argv)
     job_env = _job_env(env)
     if to_file:
         with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as handle:

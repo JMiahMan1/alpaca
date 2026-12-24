@@ -362,8 +362,14 @@ def test_marked_folder_outside_configured_roots_is_still_confined(tmp_path: Path
     assert outside.read_text() == "keep"
 
 
-def test_subprocess_runner_routes_through_confine_end_to_end(tmp_path: Path, outside_root: Path, monkeypatch) -> None:
-    """End-to-end: harness subprocess_runner uses the confine wrapper when configured."""
+def test_subprocess_runner_does_not_route_through_confine(tmp_path: Path, outside_root: Path, monkeypatch) -> None:
+    """subprocess_runner starts the agent program itself (OpenCode, PI).
+
+    A confined agent could not save its session under ~/.local/share/opencode
+    or ~/.pi, so subprocess_runner must run commands directly even when the
+    confine wrapper is configured.  Only the agent's own shell commands are
+    confined, through SHELL.
+    """
     from curator.harness import subprocess_runner
     from curator.opencode_setup import install_confine_shell
 
@@ -373,25 +379,25 @@ def test_subprocess_runner_routes_through_confine_end_to_end(tmp_path: Path, out
 
     job = _make_job(tmp_path, "job")
     outside = outside_root / "outside.txt"
-    outside.write_text("keep")
 
-    # Inside write succeeds through the real subprocess_runner.
-    ok = subprocess_runner(
-        [sys.executable, "-c", f"open({str(job / 'ok.txt')!r}, 'w').write('ok')"],
+    # The command runs directly: a write outside the job folder succeeds
+    # (through the wrapper it would be denied), and the argv the child saw
+    # is exactly what was passed (no wrapper prefix, no shlex re-join).
+    script = (
+        "import json,sys;"
+        "open(sys.argv[1], 'w').write('ok');"
+        "print(json.dumps(sys.argv[1:]))"
+    )
+    result = subprocess_runner(
+        [sys.executable, "-c", script, str(outside), "two words"],
         cwd=str(job),
         timeout=30,
     )
-    assert ok.returncode == 0, ok.stderr
-    assert (job / "ok.txt").read_text() == "ok"
+    assert result.returncode == 0, result.stderr
+    assert outside.read_text() == "ok"
+    import json as _json
 
-    # Outside write is denied through the real subprocess_runner.
-    bad = subprocess_runner(
-        [sys.executable, "-c", f"open({str(outside)!r}, 'w').write('pwned')"],
-        cwd=str(job),
-        timeout=30,
-    )
-    assert bad.returncode != 0
-    assert outside.read_text() == "keep"
+    assert _json.loads(result.stdout.strip()) == [str(outside), "two words"]
 
 
 def test_opencode_prepare_installs_wrapper_and_denies_external_directory(tmp_path: Path, monkeypatch) -> None:
