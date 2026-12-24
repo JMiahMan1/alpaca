@@ -2021,6 +2021,150 @@ def _http_capture_shell(port: int, timeout: int) -> str:
     )
 
 
+_PLAY_PYGAME_PATH = os.path.join(os.path.dirname(__file__), "tools", "play_pygame.py")
+
+
+def _is_pygame_code(ext: str, code: str) -> bool:
+    """Return True when ``code`` is a Python pygame program."""
+    if ext not in ("py", "python"):
+        return False
+    return any(tok in code for tok in ("import pygame", "from pygame", "pygame."))
+
+
+def _parse_play_pygame_result(output: str) -> dict[str, Any] | None:
+    """Extract the trailing JSON report printed by ``tools/play_pygame.py``."""
+    for line in reversed((output or "").splitlines()):
+        stripped = line.strip()
+        if not (stripped.startswith("{") and stripped.endswith("}")):
+            continue
+        try:
+            data = json.loads(stripped)
+        except Exception:
+            continue
+        if isinstance(data, dict) and {"frames", "moving", "error"} <= data.keys():
+            return data
+    return None
+
+
+def _run_pygame_ui(
+    container,
+    code: str,
+    timeout: int,
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    """Run a Python pygame game via ``tools/play_pygame.py`` headless."""
+    if not _PLAY_PYGAME_PATH.exists():
+        result["ran"] = False
+        result["ui_rendered"] = False
+        result["error"] = f"missing pygame player script: {_PLAY_PYGAME_PATH}"
+        return result
+
+    needs_gl = "OPENGL" in code
+    play_wall_s = min(55.0, max(5.0, float(timeout) - 5.0))
+    if needs_gl:
+        display_setup = (
+            "Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 &\n"
+            "XVFB_PID=$!\n"
+            f"{_XVFB_WAIT}"
+            "export DISPLAY=:99\n"
+        )
+        display_teardown = "kill -9 $XVFB_PID 2>/dev/null || true\n"
+    else:
+        display_setup = "export SDL_VIDEODRIVER=dummy\n"
+        display_teardown = ""
+
+    wrapper = (
+        "#!/bin/bash\n"
+        "export SDL_AUDIODRIVER=dummy\n"
+        f"{display_setup}"
+        f"{_AUDIO_GRADE_SETUP}"
+        f"python3 /tmp/play_pygame.py /tmp/code.py /tmp/out --max-wall-s {play_wall_s:.1f} >/tmp/ui_stdout.txt 2>&1\n"
+        "PLAY_EC=$?\n"
+        "echo $PLAY_EC > /tmp/app_exit_code\n"
+        "for SHOT in /tmp/out-900.png /tmp/out-500.png /tmp/out-240.png /tmp/out-30.png; do\n"
+        '  if [ -f "$SHOT" ]; then cp "$SHOT" /tmp/out.png; break; fi\n'
+        "done\n"
+        "kill $PAREC_PID 2>/dev/null || true\n"
+        f"{display_teardown}"
+        "exit $PLAY_EC\n"
+    )
+
+    _put_file(container, "/tmp/play_pygame.py", _PLAY_PYGAME_PATH.read_bytes())
+    _put_file(container, "/tmp/code.py", code.encode("utf-8"))
+    _put_file(container, "/tmp/run_ui.sh", wrapper.encode("utf-8"))
+
+    holder: dict[str, Any] = {}
+
+    def _exec() -> None:
+        try:
+            ec, out = container.exec_run(
+                ["timeout", "--kill-after=2", str(timeout), "bash", "/tmp/run_ui.sh"],
+                stdout=True,
+                stderr=True,
+                tty=False,
+                demux=False,
+            )
+            holder["exit_code"] = ec
+            holder["output"] = out.decode("utf-8", "replace") if isinstance(out, (bytes, bytearray)) else str(out)
+        except Exception as e:  # pragma: no cover - runtime dependent
+            holder["error"] = str(e)
+
+    t = threading.Thread(target=_exec, daemon=True)
+    t.start()
+    t.join(timeout + 5)
+
+    raw_out = _read_file(container, "/tmp/ui_stdout.txt") or b""
+    result["output"] = raw_out.decode("utf-8", "replace") if isinstance(raw_out, (bytes, bytearray)) else str(raw_out)
+    png = _read_file(container, "/tmp/out.png")
+    if png:
+        result["screenshot"] = base64.b64encode(png).decode("ascii")
+    result["exit_code"] = holder.get("exit_code")
+    result["error"] = holder.get("error", "")
+
+    play_info = _parse_play_pygame_result(result["output"])
+    if play_info is not None:
+        result["frames"] = play_info.get("frames", 0)
+        result["moving"] = play_info.get("moving", 0)
+        result["ended"] = bool(play_info.get("ended", False))
+        play_err = str(play_info.get("error") or "").strip()
+        if play_info.get("timed_out"):
+            result["timed_out"] = True
+    else:
+        play_err = ""
+
+    if png is not None:
+        try:
+            rendered = _screenshot_has_content(png)
+        except Exception:  # pragma: no cover - guard against image decode surprises
+            rendered = True
+        result["ui_rendered"] = rendered
+        result["ran"] = rendered
+    else:
+        result["ui_rendered"] = False
+        result["ran"] = result["exit_code"] == 0 and not play_err and play_info is not None
+
+    if play_err:
+        result["ran"] = False
+        result["gameplay_crash"] = True
+        result["error"] = "Crashed during interactive gameplay smoke test:\n" + play_err[-2000:]
+    elif result.get("exit_code") not in (0, None) and not result.get("error"):
+        tail = (result["output"] or "").strip()[-2000:]
+        result["ran"] = False
+        result["gameplay_crash"] = True
+        result["error"] = "Crashed during interactive gameplay smoke test:\n" + tail
+
+    audio_state = ((_read_file(container, "/tmp/audio_state") or b"").decode("utf-8", "replace")).strip()
+    if audio_state == "ok":
+        result["audio_rms"] = _audio_rms(_read_file(container, "/tmp/audio.raw") or b"")
+        result["audio_present"] = result["audio_rms"] >= _AUDIO_PRESENT_RMS
+        result["audio_error"] = ""
+    else:
+        result["audio_rms"] = 0.0
+        result["audio_present"] = False
+        result["audio_error"] = audio_state or "audio capture unavailable"
+    return result
+
+
 def _run_ui(
     container,
     code: str,
@@ -2039,6 +2183,8 @@ def _run_ui(
     its log tail lands in the run output, and ``test -x`` keeps a failed
     build from exec'ing a stale binary.
     """
+    if _is_pygame_code(ext, code):
+        return _run_pygame_ui(container, code, timeout, result)
     capture_delay = max(2, min(timeout - 3, 8))
     # Compiled languages must be built AND run; the bare toolchain command
     # never starts the program (no window opens, blank frame, false fail).
@@ -2806,6 +2952,9 @@ def grade_code(
     if ui and lang in ("rust", "go", "cpp", "c"):
         # Cold offline builds (cargo/go modules) and the LVGL link need minutes.
         timeout = max(timeout, 300)
+    elif ui and lang in ("python", "py") and _is_pygame_code("py", code):
+        # Play pygame games longer while keeping the wall-clock cap at 60 s.
+        timeout = max(timeout, 60)
     fixture_args = {"test_id": test_id} if test_id in CLI_FIXTURE_TEST_IDS else {}
     # The checkers playability probe needs the test id; forward it for UI runs
     # without disturbing the CLI fixture/stdin mapping for other tests.
@@ -2845,6 +2994,9 @@ def grade_code(
         result["gameplay_crash"] = True
     if run.get("js_errors"):
         result["js_errors"] = run.get("js_errors")
+    for key in ("frames", "moving", "ended", "timed_out"):
+        if key in run:
+            result[key] = run[key]
     if ran:
         score = 100
         if ui:
