@@ -3991,7 +3991,7 @@ _CURATOR_GET = re.compile(
 _CURATOR_MODEL_RE = re.compile(r"^[A-Za-z0-9/_.:\-@~+]{1,200}$")
 _CURATOR_POST = re.compile(
     r"^(curate|catalog/refresh|probes/run|worktrees/cleanup|jobs/[A-Za-z0-9_-]+/cancel|jobs/[A-Za-z0-9_-]+/review"
-    r"|jobs/[A-Za-z0-9_-]+/ai-review|jobs/reconcile-pushed)$"
+    r"|jobs/[A-Za-z0-9_-]+/ai-review|jobs/[A-Za-z0-9_-]+/continue|jobs/reconcile-pushed)$"
 )
 #: A single-route probe. The id is one safe path segment (route ids are
 #: ``route_<hex>``), so a dot or a slash can never ride along as a traversal.
