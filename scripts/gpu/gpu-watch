@@ -4,4 +4,6 @@ P100=$(lspci -D | awk '/P100/{print $1; exit}'); [ -n "$P100" ] || exit 0
 F=/run/gpu-watch.last; [ -f $F ] && [ $(( $(date +%s) - $(stat -c %Y $F) )) -lt 900 ] && exit 0
 for i in 1 2 3; do v=$(timeout 10 nvidia-smi -i "$P100" --query-gpu=clocks.sm,power.draw --format=csv,noheader 2>/dev/null); [[ "$v" == *MHz*W* ]] && exit 0; sleep 5; done
 docker inspect wide-test >/dev/null 2>&1 && { echo "fault seen during a benchmark, waiting"; exit 0; }
-echo "the P100 gives no clock and power reading ($v): reloading the driver"; touch $F; exec /usr/local/sbin/gpu-recover
+echo "the P100 gives no clock and power reading ($v): reloading the driver"; touch $F
+# A repair that failed interrupts everything for nothing: try again after two hours, not every quarter of an hour.
+/usr/local/sbin/gpu-recover || { touch -d '+2 hours' $F; exit 1; }
