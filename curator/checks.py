@@ -236,24 +236,26 @@ def read_checks_file(worktree: str, base_sha: str | None) -> ChecksFile | None:
 def match_checks(
     checks: ChecksFile, changed_paths: list[str], worktree: str
 ) -> list[tuple[CheckSpec, list[str]]]:
-    """Return matching checks with their resolved {changed_specs} paths."""
-    matched = []
+    """Return matching checks with their resolved {changed_specs} paths.
+
+    Only spec files that are in changed_paths and match changed_specs are
+    included. When a check asks for changed specs and none changed, the check
+    is left out.
+    """
+    matched: list[tuple[CheckSpec, list[str]]] = []
     for check in checks.checks:
-        if check.matches(changed_paths):
-            specs_paths = []
-            if check.changed_specs:
-                # Find spec files matching the pattern in the worktree
-                specs_glob = Path(worktree) / check.changed_specs
-                try:
-                    for path in specs_glob.parent.glob(specs_glob.name):
-                        try:
-                            rel = path.relative_to(worktree).as_posix()
-                            specs_paths.append(rel)
-                        except ValueError:
-                            specs_paths.append(str(path))
-                except OSError:
-                    pass
-            matched.append((check, specs_paths))
+        if not check.matches(changed_paths):
+            continue
+        specs_paths: list[str] = []
+        if check.changed_specs:
+            pattern_re = fnmatch_to_regex(check.changed_specs)
+            for changed in changed_paths:
+                if re.search(pattern_re, changed):
+                    specs_paths.append(changed)
+            # When a check asks for changed specs and none changed, leave the check out
+            if not specs_paths:
+                continue
+        matched.append((check, specs_paths))
     return matched
 
 

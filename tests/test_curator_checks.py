@@ -123,6 +123,56 @@ def test_check_spec_format_command():
     assert "e2e/b.spec.ts" in cmd
 
 
+
+
+def test_match_checks_only_changed_specs(tmp_path):
+    worktree = init_worktree(tmp_path / "wt")
+    e2e = Path(worktree) / "e2e"
+    e2e.mkdir()
+    (e2e / "a.spec.ts").write_text("test a")
+    (e2e / "b.spec.ts").write_text("test b")
+    (e2e / "c.spec.ts").write_text("test c")
+
+    checks = ChecksFile.from_dict({
+        "checks": [
+            {
+                "name": "ui",
+                "when_changed": ["src/ui/**"],
+                "run": ["npx", "playwright", "test", "{changed_specs}"],
+                "changed_specs": "e2e/**/*.spec.ts",
+            }
+        ]
+    })
+    # Only a.spec.ts was changed (plus a src file that triggers the check)
+    changed = ["src/ui/app.tsx", "e2e/a.spec.ts"]
+    matched = match_checks(checks, changed, worktree)
+    assert len(matched) == 1
+    spec, specs_paths = matched[0]
+    # Only the changed spec should be included, not all specs in folder
+    assert specs_paths == ["e2e/a.spec.ts"]
+
+
+def test_match_checks_skips_when_no_changed_specs_match(tmp_path):
+    worktree = init_worktree(tmp_path / "wt")
+    e2e = Path(worktree) / "e2e"
+    e2e.mkdir()
+    (e2e / "a.spec.ts").write_text("test a")
+
+    checks = ChecksFile.from_dict({
+        "checks": [
+            {
+                "name": "ui",
+                "when_changed": ["src/ui/**"],
+                "run": ["npx", "playwright", "test", "{changed_specs}"],
+                "changed_specs": "e2e/**/*.spec.ts",
+            }
+        ]
+    })
+    # src/ui changed but no spec file changed
+    changed = ["src/ui/app.tsx"]
+    matched = match_checks(checks, changed, worktree)
+    # When a check asks for changed specs and none changed, leave the check out
+    assert matched == []
 def test_read_checks_file_from_worktree(tmp_path):
     worktree = init_worktree(tmp_path / "wt")
     checks_dir = Path(worktree) / ".curator"
@@ -179,13 +229,25 @@ def test_match_checks(tmp_path):
             {"name": "always_run", "run": ["echo"]},
         ]
     })
-    changed = ["src/ui/component.tsx", "src/api/handler.py", "README.md"]
+    # Include changed spec files so checks that ask for changed_specs are selected
+    changed = [
+        "src/ui/component.tsx",
+        "e2e/ui/button.spec.ts",
+        "src/api/handler.py",
+        "e2e/api/users.spec.ts",
+        "README.md",
+    ]
     matched = match_checks(checks, changed, worktree)
     assert len(matched) == 3
     names = [c.name for c, _ in matched]
     assert "ui_tests" in names
     assert "api_tests" in names
     assert "always_run" in names
+    # Specs are filtered to changed spec files only (not every spec in the folder)
+    ui_specs = [s for c, s in matched if c.name == "ui_tests"][0]
+    assert ui_specs == ["e2e/ui/button.spec.ts"]
+    api_specs = [s for c, s in matched if c.name == "api_tests"][0]
+    assert api_specs == ["e2e/api/users.spec.ts"]
 
 
 def test_run_check_success(tmp_path):
