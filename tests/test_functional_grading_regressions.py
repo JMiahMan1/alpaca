@@ -722,3 +722,48 @@ def test_canvas_lab_accepts_arc_drawing_and_onclick(benchmark):
     )
     assert benchmark._verify_functional_response("frontier_canvas_signal_lab", page)
     assert not benchmark._verify_functional_response("frontier_canvas_signal_lab", page.replace("SIGNAL LAB", "LAB"))
+
+
+# --- LaTeX answers and option-letter rules -----------------------------------
+#
+# Real answers were marked wrong. A model presented the arrival time inside
+# LaTeX (`\boxed{...}`, `\text{...}` and `{:}` separators), and another opened
+# its multiple-choice answer with the choice while denying a later option
+# ("option D is incorrect"). Both are right answers and must grade as such.
+
+
+_MATH_LATEX_RESPONSE = (
+    "$$\\boxed{\\text{They meet at about } 1{:}08{:}34 \\text{PM}}$$"
+)
+
+
+@pytest.mark.parametrize(
+    ("test_id", "response", "correct"),
+    [
+        ("math_problem", _MATH_LATEX_RESPONSE, True),
+        ("math_problem", "They meet at about 1:08:34 PM", True),
+        ("math_problem", "They meet at about 1:30 PM", False),
+    ],
+)
+def test_math_problem_accepts_latex_and_plain_answers(benchmark, test_id, response, correct):
+    assert benchmark._verify_functional_response(test_id, response) is correct
+
+
+@pytest.mark.parametrize(
+    ("expected", "response", "correct"),
+    [
+        # The letter the answer opens with is the choice; the option it calls
+        # incorrect is not.
+        ("A", "A) Decrease the steric hindrance around the electrophilic carbon, so option D is incorrect", True),
+        # An answer that opens with a wrong letter still fails.
+        ("A", "B) Increase the steric hindrance, so option D is incorrect", False),
+        ("B", "A) Decrease the steric hindrance, so option D is incorrect", False),
+        # A letter said to be wrong is never the choice.
+        ("B", "The answer is B, not A", True),
+        ("A", "The answer is B, not A", False),
+        ("D", "The answer is B, not A", False),
+    ],
+)
+def test_choice_letters_follow_the_answer_and_never_a_denied_letter(benchmark, expected, response, correct):
+    test = {"id": "gpqa_sn2_steric", "expected": expected}
+    assert benchmark._verify_functional_response(test, response) is correct
