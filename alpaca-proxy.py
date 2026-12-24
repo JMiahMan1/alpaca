@@ -652,6 +652,79 @@ def gpu_engines() -> tuple[str, ...]:
     return tuple(e for e in VALID_ENGINES if engine_uses_gpu(e))
 
 
+# --------------------------------------------------------------------------- which card an engine uses
+# With two cards, "one resident model" is a rule per card, not per machine. Each container is told
+# its cards through CUDA_VISIBLE_DEVICES when it starts, so that is where the answer is read; nothing
+# here names a card or a size. An unreadable answer means "shares with everyone": the old, safe rule.
+SD_ENGINE = "sd"
+CARDS_CACHE_TTL_S = float(os.getenv("PROXY_CARDS_CACHE_TTL_S", "60"))
+_container_cards_cache: dict[str, tuple[float, frozenset[str] | None]] = {}
+# Driver installs that keep nvidia-smi outside the usual path are found as well.
+_NVIDIA_SMI = 'PATH="$PATH:$(echo /opt/nvidia*/bin | tr " " ":")"; exec nvidia-smi "$@"'
+
+
+def nvidia_smi_command(container: str, *args: str) -> list[str]:
+    """The command that runs nvidia-smi inside a container."""
+    return ["docker", "exec", container, "sh", "-c", _NVIDIA_SMI, "nvidia-smi", *args]
+
+
+def parse_visible_cards(environ: str) -> frozenset[str] | None:
+    """Card ids from a process environment; None when they cannot be compared safely."""
+    for item in environ.split("\0"):
+        name, _, value = item.partition("=")
+        if name == "CUDA_VISIBLE_DEVICES":
+            cards = [card.strip() for card in value.split(",") if card.strip()]
+            if all(card.startswith("GPU-") for card in cards):
+                return frozenset(cards)
+            return None
+    return None
+
+
+async def _read_container_environ(container: str) -> str | None:
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "docker", "exec", container, "cat", "/proc/1/environ",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        return stdout.decode(errors="replace") if proc.returncode == 0 else None
+    except Exception as exc:
+        logger.debug(f"Cards of {container} unreadable: {exc}")
+        return None
+
+
+async def engine_cards(engine: str) -> frozenset[str] | None:
+    """The cards an engine (or the image server) uses, or None when unknown."""
+    container = _SD_CONTAINER if engine == SD_ENGINE else container_for_engine(engine)
+    cached = _container_cards_cache.get(container)
+    now = time.monotonic()
+    if cached and now - cached[0] < CARDS_CACHE_TTL_S:
+        return cached[1]
+    environ = await _read_container_environ(container)
+    cards = parse_visible_cards(environ) if environ is not None else None
+    if cards is None:
+        _container_cards_cache.pop(container, None)
+        return None
+    _container_cards_cache[container] = (now, cards)
+    return cards
+
+
+async def engines_share_a_card(first: str, second: str) -> bool:
+    """Whether two engines can compete for the same graphics memory."""
+    one, two = await engine_cards(first), await engine_cards(second)
+    return one is None or two is None or bool(one & two)
+
+
+def _sum_for_cards(output: str, cards: frozenset[str] | None) -> int | None:
+    """Sum the values of ``uuid, MiB`` lines for these cards (all of them when unknown)."""
+    rows = [[part.strip() for part in line.split(",")] for line in output.splitlines() if line.strip()]
+    values = [int(row[1]) for row in rows if len(row) == 2 and (cards is None or row[0] in cards)]
+    return sum(values) if values else None
+
+
 # --------------------------------------------------------------------------- shared CPU sampling
 # /admin/system and the auto-mode vision decision must see the SAME CPU reading.
 # psutil.cpu_percent(interval=None) measures since its previous call, so a lone
@@ -809,9 +882,13 @@ async def _choose_vision_variant(backend_model: str, engine: str, entry: dict | 
     if backend_model in _vision_gpu_residents:
         return "gpu", "already loaded on GPU"
 
-    residents = await _gpu_engine_residents()
+    residents = [
+        entry
+        for entry in await _gpu_engine_residents()
+        if await engines_share_a_card(engine, entry.get("_engine") or ENGINE_MAIN)
+    ]
     if not residents:
-        free_mib = await _get_available_vram_mib()
+        free_mib = await _get_available_vram_mib(engine)
         needed_mib = _vision_model_file_mib(backend_model, engine, entry)
         free_budget = int(free_mib * 0.90) if free_mib is not None else None
         if free_budget is not None and needed_mib + _VRAM_OVERHEAD_MIB <= free_budget:
@@ -6960,6 +7037,23 @@ async def _evict_llama_vram() -> None:
             logger.warning(f"{engine_label(engine)} restart during SD eviction failed: {exc}")
 
 
+async def _evict_models_sharing_sd_card() -> None:
+    """Unload only the models whose engine uses the image server's card."""
+    for entry in await _gpu_engine_residents():
+        engine, backend_model = entry.get("_engine") or ENGINE_MAIN, entry.get("id")
+        if not backend_model or not await engines_share_a_card(engine, SD_ENGINE):
+            continue
+        await _wait_for_requests_to_finish(backend_model, PRIORITY_NORMAL)
+        before = await _get_gpu_vram_used_mib(engine=engine)
+        logger.info(f"Evicting {backend_model} from the {engine} engine: it shares a card with the image server.")
+        try:
+            await post_router_model_action("unload", backend_model, engine=engine)
+            await record_model_unloaded_by_backend_id(backend_model)
+            await _wait_release_for_engine(engine, [backend_model], before)
+        except Exception as exc:
+            logger.warning(f"Could not unload {backend_model} before loading the image model: {exc}")
+
+
 async def _unload_sd_now() -> bool:
     """Tear down sd-server with an empty config. Caller must hold no wait on active_sd."""
     logger.info("Evicting Stable Diffusion model from VRAM to make room for LLM...")
@@ -7094,7 +7188,10 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
 
     # Use backend_swap_lock to atomicize model swaps and prevent concurrent swaps/evictions
     async with backend_swap_lock:
-        if llama_active is not None and not PROXY_CO_RESIDENT_SD:
+        sd_cards_known = await engine_cards(SD_ENGINE) is not None
+        if sd_cards_known and not PROXY_CO_RESIDENT_SD:
+            await _evict_models_sharing_sd_card()
+        elif llama_active is not None and not PROXY_CO_RESIDENT_SD:
             # Wait until there are no active OR queued LLM requests. Queued
             # requests have been admitted (and may be mid-load / mid-queue) but
             # are not yet in-flight; evicting their model now would force a
@@ -7762,12 +7859,11 @@ async def _get_gpu_temp_c() -> int | None:
     """GPU temperature via nvidia-smi inside the llama-server container."""
     try:
         proc = await asyncio.create_subprocess_exec(
-            "docker",
-            "exec",
-            "llama-server",
-            "nvidia-smi",
-            "--query-gpu=temperature.gpu",
-            "--format=csv,noheader,nounits",
+            *nvidia_smi_command(
+                "llama-server",
+                "--query-gpu=temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -7792,12 +7888,11 @@ async def _get_gpu_vram_telemetry() -> tuple[int, int, int]:
     """Queries aggregated GPU VRAM metrics across visible GPUs from llama-server."""
     try:
         proc = await asyncio.create_subprocess_exec(
-            "docker",
-            "exec",
-            "llama-server",
-            "nvidia-smi",
-            "--query-gpu=memory.total,memory.used,memory.free",
-            "--format=csv,noheader,nounits",
+            *nvidia_smi_command(
+                "llama-server",
+                "--query-gpu=memory.total,memory.used,memory.free",
+                "--format=csv,noheader,nounits",
+            ),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -8058,12 +8153,11 @@ async def admin_system():
     # The proxy has no GPU device access itself - it uses the Docker socket it already mounts.
     try:
         proc = await asyncio.create_subprocess_exec(
-            "docker",
-            "exec",
-            "llama-server",
-            "nvidia-smi",
-            "--query-gpu=gpu_name,memory.total,memory.used,memory.free",
-            "--format=csv,noheader,nounits",
+            *nvidia_smi_command(
+                "llama-server",
+                "--query-gpu=gpu_name,memory.total,memory.used,memory.free",
+                "--format=csv,noheader,nounits",
+            ),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -10471,7 +10565,7 @@ _idle_vram_used_mib: int | None = None
 
 
 async def _get_gpu_vram_used_mib(engine: str = ENGINE_MAIN) -> int | None:
-    """GPU memory used (MiB, summed over GPUs) from nvidia-smi in an engine container, or None.
+    """GPU memory used (MiB, summed over the engine's own cards) from nvidia-smi, or None.
 
     Unlike ``_get_gpu_vram_telemetry`` this never invents a fallback: a swap must not take a
     made-up 0 MiB as proof that the card is free.
@@ -10480,20 +10574,15 @@ async def _get_gpu_vram_used_mib(engine: str = ENGINE_MAIN) -> int | None:
         return None
     try:
         proc = await asyncio.create_subprocess_exec(
-            "docker",
-            "exec",
-            container_for_engine(engine),
-            "nvidia-smi",
-            "--query-gpu=memory.used",
-            "--format=csv,noheader,nounits",
+            *nvidia_smi_command(
+                container_for_engine(engine), "--query-gpu=uuid,memory.used", "--format=csv,noheader,nounits"
+            ),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
         if proc.returncode == 0:
-            values = [int(line.strip()) for line in stdout.decode().splitlines() if line.strip()]
-            if values:
-                return sum(values)
+            return _sum_for_cards(stdout.decode(), await engine_cards(engine))
     except Exception as e:
         logger.debug(f"nvidia-smi memory.used failed: {e}")
     return None
@@ -10790,26 +10879,24 @@ def _get_model_arch_meta(meta: dict) -> tuple:
     return arch, n_layers, n_embd
 
 
-async def _get_available_vram_mib() -> int | None:
-    """Query free GPU VRAM in MiB via nvidia-smi in the llama-server container."""
+async def _get_available_vram_mib(engine: str = ENGINE_MAIN) -> int | None:
+    """Free memory (MiB) on the cards this engine uses, or None when it cannot be read."""
     if os.getenv("PYTEST_CURRENT_TEST"):
         return None
     try:
         proc = await asyncio.create_subprocess_exec(
-            "docker",
-            "exec",
-            "llama-server",
-            "nvidia-smi",
-            "--query-gpu=memory.free",
-            "--format=csv,noheader,nounits",
+            *nvidia_smi_command(
+                container_for_engine(ENGINE_MAIN), "--query-gpu=uuid,memory.free", "--format=csv,noheader,nounits"
+            ),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         stdout, _ = await proc.communicate()
         if proc.returncode == 0:
-            lines = stdout.decode().strip().split("\n")
-            if lines:
-                return int(lines[0].strip())
+            lines = stdout.decode().strip().splitlines()
+            cards = await engine_cards(engine)
+            # Unknown cards: count only the first one, never memory the engine may not reach.
+            return _sum_for_cards("\n".join(lines if cards is not None else lines[:1]), cards)
     except Exception as e:
         logger.debug(f"nvidia-smi failed: {e}")
     return None
@@ -11276,7 +11363,7 @@ async def _ensure_model_skip_swap(model_name: str):
     await ensure_model(model_name, skip_swap=True)
 
 
-async def ensure_sd_unloaded():
+async def ensure_sd_unloaded(engine: str | None = None):
     """Unloads the Stable Diffusion model to free up VRAM for LLM usage.
 
     Waits for in-flight image jobs *before* taking ``backend_swap_lock`` so an
@@ -11287,6 +11374,8 @@ async def ensure_sd_unloaded():
     """
     if PROXY_CO_RESIDENT_SD:
         return
+    if engine is not None and not await engines_share_a_card(engine, SD_ENGINE):
+        return  # The picture model lives on another card and takes nothing from this one.
     while True:
         async with active_sd_requests_lock:
             while active_sd_requests > 0:
@@ -11380,6 +11469,7 @@ async def ensure_model(
         await _benchmark_gate()
 
     # Lock-free check for loaded/healthy or loading models to prevent lock starvation
+    engine: str | None = None
     try:
         resolved = await resolve_router_model(model_name, reload=True)
         backend_model = resolved["backend_model"]
@@ -11388,9 +11478,9 @@ async def ensure_model(
         status = router_entry_status(entry)
 
         if status == "loaded" and await _is_healthy_for_engine(backend_model, engine):
-            # Free SD VRAM first - on the 8 GB 4060 LLM and diffusion models
-            # cannot be co-resident (VAE decode OOMs if the LLM stays loaded).
-            await ensure_sd_unloaded()
+            # A picture model on the same card must go first: the two do not fit
+            # together (its decode step runs out of memory beside a loaded LLM).
+            await ensure_sd_unloaded(engine)
             mark_model_loaded(model_name)
             await record_model_loaded(model_name)
             return {
@@ -11423,7 +11513,7 @@ async def ensure_model(
     except Exception as e:
         logger.warning(f"Lock-free status check failed: {e}")
 
-    await ensure_sd_unloaded()
+    await ensure_sd_unloaded(engine)
     # Track that this request is waiting to acquire router_model_lock so a peer
     # currently holding router_model_lock for a model swap does not deadlock
     # waiting for our own queued_requests count to drop to zero.
@@ -11581,7 +11671,7 @@ async def _other_engine_loaded_models(engine: str) -> list:
     """
     if not engine_uses_gpu(engine) or client_httpx is None:
         return []
-    peers = tuple(e for e in gpu_engines() if e != engine)
+    peers = [e for e in gpu_engines() if e != engine and await engines_share_a_card(engine, e)]
     if not peers:
         return []
     result: list = []
@@ -12023,7 +12113,7 @@ async def _ensure_model_impl(
                 f"Skipping VRAM budgeting for {backend_model}: benchmark-verified settings present in models.ini."
             )
         else:
-            available_vram = await _get_available_vram_mib()
+            available_vram = await _get_available_vram_mib(engine)
             if available_vram is not None:
                 eff_ctx = int(
                     load_payload.get("n_ctx")
@@ -12439,7 +12529,7 @@ async def _ensure_model_impl(
                         f"Skipping VRAM budgeting for {backend_model}: benchmark-verified settings present in models.ini."
                     )
                 else:
-                    available_vram = await _get_available_vram_mib()
+                    available_vram = await _get_available_vram_mib(engine)
                     if available_vram is not None:
                         eff_ctx = int(_read_ini_model_setting(backend_model, "ctx-size", "32768", engine=engine))
                         eff_cache = _read_ini_model_setting(backend_model, "cache-type-k", "f16", engine=engine)

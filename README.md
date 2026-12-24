@@ -482,3 +482,15 @@ The CI coverage is focused on:
 - compatibility is focused on the implemented Ollama endpoints above, not the full Ollama management API such as create/copy/push/pull/delete
 - prompt templating for `/api/generate` is still an approximation, especially for complex Ollama templates
 - `MAX_LOADED_MODELS=1` is the safest default for limited VRAM, but it means model switches still incur load latency
+
+## Two graphics cards
+
+The proxy keeps one resident model per card, not per machine. It reads which cards each engine
+uses from the container (`CUDA_VISIBLE_DEVICES`), so nothing has to be configured:
+
+- Engines on different cards run at the same time. A vision or image request does not unload the
+  language model on the other card, and the reverse.
+- Engines that share a card take turns, as before. An engine that spans both cards takes turns
+  with every other engine.
+- Free memory is counted only on the cards the engine uses.
+- If the cards of an engine cannot be read, it is treated as sharing with every other engine.

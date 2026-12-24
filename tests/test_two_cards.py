@@ -1,0 +1,100 @@
+"""Two cards: models on different cards leave each other alone; a shared or unknown card swaps."""
+
+from unittest.mock import AsyncMock
+
+import pytest
+
+from tests.test_cpu_vision_engine import proxy, proxy_env, resident_entry  # noqa: F401
+
+BIG, SMALL = "GPU-big", "GPU-small"
+
+
+@pytest.fixture
+def two_cards(proxy_env, monkeypatch):  # noqa: F811
+    cards = {
+        "main": f"{BIG}", "prism": f"{BIG},{SMALL}", "vision": f"{SMALL}", "sd": f"{SMALL}",
+    }
+    names = {proxy.container_for_engine(e): cards[e] for e in ("main", "prism", "vision")}
+    names[proxy._SD_CONTAINER] = cards["sd"]
+
+    async def environ(container):
+        value = names.get(container)
+        return None if value is None else f"A=1\0CUDA_VISIBLE_DEVICES={value}\0B=2"
+
+    monkeypatch.setattr(proxy, "_read_container_environ", environ)
+    monkeypatch.setattr(proxy, "_container_cards_cache", {})
+    return names
+
+
+def test_card_list_is_read_from_the_environment():
+    assert proxy.parse_visible_cards("X=1\0CUDA_VISIBLE_DEVICES=GPU-a,GPU-b\0") == {"GPU-a", "GPU-b"}
+    assert proxy.parse_visible_cards("CUDA_VISIBLE_DEVICES=") == frozenset()
+    assert proxy.parse_visible_cards("CUDA_VISIBLE_DEVICES=0,1") is None  # indexes differ per container
+    assert proxy.parse_visible_cards("X=1") is None
+
+
+def test_memory_is_summed_only_for_the_engines_cards():
+    output = f"{BIG}, 700\n{SMALL}, 7600\n"
+    assert proxy._sum_for_cards(output, frozenset({SMALL})) == 7600
+    assert proxy._sum_for_cards(output, frozenset({BIG, SMALL})) == 8300
+    assert proxy._sum_for_cards(output, None) == 8300
+    assert proxy._sum_for_cards("", None) is None
+
+
+@pytest.mark.asyncio
+async def test_who_shares_a_card(two_cards):
+    share = proxy.engines_share_a_card
+    assert not await share("main", "vision")
+    assert not await share("main", proxy.SD_ENGINE)
+    assert await share("prism", "main") and await share("prism", "vision")
+    assert await share("vision", proxy.SD_ENGINE)
+    two_cards[proxy.container_for_engine("vision")] = None
+    proxy._container_cards_cache.clear()
+    assert await share("main", "vision")  # unknown keeps the one-card rule
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy_engine, expected", [("main", "gpu"), ("prism", "cpu")])
+async def test_vision_uses_its_own_card_beside_a_loaded_model(two_cards, monkeypatch, busy_engine, expected):
+    monkeypatch.setenv("VISION_GPU_MODE", "auto")
+    free = AsyncMock(return_value=7600)
+    monkeypatch.setattr(proxy, "_gpu_engine_residents", AsyncMock(return_value=[resident_entry("busy", busy_engine)]))
+    monkeypatch.setattr(proxy, "_get_available_vram_mib", free)
+    monkeypatch.setattr(proxy, "_vision_model_file_mib", lambda *a, **k: 4000)
+    monkeypatch.setattr(proxy, "cpu_is_busy", lambda now=None: False)
+
+    variant, _ = await proxy._choose_vision_variant("eye", proxy.ENGINE_VISION, {})
+
+    assert variant == expected
+    if expected == "gpu":
+        free.assert_awaited_once_with(proxy.ENGINE_VISION)
+
+
+@pytest.mark.asyncio
+async def test_a_picture_evicts_only_models_on_its_card(two_cards, monkeypatch):
+    unload = AsyncMock()
+    monkeypatch.setattr(proxy, "_gpu_engine_residents", AsyncMock(return_value=[
+        resident_entry("big-model", "main"), resident_entry("eye", "vision"),
+    ]))
+    monkeypatch.setattr(proxy, "post_router_model_action", unload)
+    monkeypatch.setattr(proxy, "record_model_unloaded_by_backend_id", AsyncMock())
+    monkeypatch.setattr(proxy, "_wait_for_requests_to_finish", AsyncMock())
+    monkeypatch.setattr(proxy, "_wait_release_for_engine", AsyncMock(return_value=True))
+
+    await proxy._evict_models_sharing_sd_card()
+
+    unload.assert_awaited_once_with("unload", "eye", engine="vision")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine, unloads", [("main", 0), ("vision", 1), (None, 1)])
+async def test_a_language_model_keeps_a_picture_model_on_another_card(two_cards, monkeypatch, engine, unloads):
+    unload = AsyncMock()
+    monkeypatch.setattr(proxy, "PROXY_CO_RESIDENT_SD", False)
+    monkeypatch.setattr(proxy, "active_sd_model", "picture")
+    monkeypatch.setattr(proxy, "active_sd_requests", 0)
+    monkeypatch.setattr(proxy, "_unload_sd_now", unload)
+
+    await proxy.ensure_sd_unloaded(engine)
+
+    assert unload.await_count == unloads
