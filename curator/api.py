@@ -3384,9 +3384,7 @@ class CuratorAPI:
             if candidates:
                 # Pick the highest-rated healthy independent route
                 candidates.sort(key=lambda r: not is_strong_reviewer(r), reverse=False)
-                top_candidate = candidates[0]
-                # Build a focused prompt asking for: which findings came back, why,
-                # and ONE next piece of work (max 3 points)
+                
                 import json as _json
 
                 # Gather all earlier AI_REVIEW_FINDINGS events for this worktree's jobs
@@ -3399,8 +3397,6 @@ class CuratorAPI:
                 )
                 earlier_findings = [json.loads(ev["payload_json"]) for ev in earlier_findings_events if ev["payload_json"]]
 
-                # Construct the diagnosis prompt
-                diag_brief_path = str(Path(worktree) / ".curator-reports" / f"diagnosis-round-{turned_back}.md")
                 brief_text = ""
                 brief_path = job.get("brief_path") or ""
                 if brief_path and Path(brief_path).is_file():
@@ -3419,78 +3415,89 @@ class CuratorAPI:
                     "Identify which specific findings from earlier reviews came back, why they persist, "
                     "and propose ONE smallest work item (max 3 points) to address them."
                 )
-                # Write the diagnosis prompt as the brief the reviewer reads.
+
+                diag_brief_path = str(Path(worktree) / ".curator-reports" / f"diagnosis-round-{turned_back}.md")
                 Path(diag_brief_path).parent.mkdir(parents=True, exist_ok=True)
                 Path(diag_brief_path).write_text(prompt, encoding="utf-8")
-                # Run the reviewer through the probe executor
-                diag_reviewer_model = self._reviewer_route_model(top_candidate)
-                try:
-                    raw = self._run_reviewer(
-                        top_candidate,
-                        worktree,
-                        diag_brief_path,
-                        None,
-                        str(job.get("base_sha") or ""),
-                        commit_sha=commit_sha,
+
+                success = False
+                diag_reviewer_model = ""
+                came_back = []
+                next_work = []
+                top_candidate = None
+
+                for candidate in candidates[:3]:
+                    top_candidate = candidate
+                    diag_reviewer_model = self._reviewer_route_model(top_candidate)
+                    try:
+                        raw = self._run_reviewer(
+                            top_candidate,
+                            worktree,
+                            diag_brief_path,
+                            None,
+                            str(job.get("base_sha") or ""),
+                            commit_sha=commit_sha,
+                        )
+                    except Exception as exc:
+                        raw = f"Diagnosis reviewer failed: {type(exc).__name__}: {str(exc)[:200]}"
+
+                    verdict_dict = parse_review_verdict(raw)
+                    came_back = verdict_dict.get("came_back", [])
+                    next_work = verdict_dict.get("next_work", [])
+                    if came_back and next_work:
+                        success = True
+                        break
+
+                if success:
+                    diag_summary = verdict_dict.get("summary", "")
+                    # Normalize came_back items into issue-shaped dicts for the brief.
+                    normalized_issues = []
+                    for item in came_back:
+                        if isinstance(item, dict):
+                            finding = item.get("finding") or item.get("detail") or str(item)
+                            why = item.get("why") or ""
+                            detail = finding if not why else f"{finding} (why: {why})"
+                            normalized_issues.append({
+                                "severity": item.get("severity", "high"),
+                                "file": item.get("file", "(diagnosis)"),
+                                "detail": detail,
+                            })
+                        else:
+                            normalized_issues.append({"severity": "high", "file": "(diagnosis)", "detail": str(item)})
+                    # Write the diagnosis brief
+                    write_fixup_brief(job, diag_reviewer_model, {
+                        "verdict": "needs_fixes",
+                        "summary": diag_summary,
+                        "issues": normalized_issues,
+                        "lessons_broken": [],
+                        "next_work": next_work if isinstance(next_work, list) else [],
+                    }, diag_brief_path)
+                    # Queue a fixup with the diagnosis brief
+                    fixup_round = 1
+                    self.store.append_event(
+                        job_id,
+                        "AI_FIXUP_QUEUED",
+                        {
+                            "reviewer_model": diag_reviewer_model,
+                            "fixup_round": fixup_round,
+                            "issues": came_back,
+                            "brief": diag_brief_path,
+                            "turned_back": turned_back,
+                            "diagnosis": True,
+                        },
                     )
-                except Exception as exc:
-                    raw = f"Diagnosis reviewer failed: {type(exc).__name__}: {str(exc)[:200]}"
-                # Parse the verdict JSON
-                verdict_dict = parse_review_verdict(raw)
-                came_back = verdict_dict.get("came_back", [])
-                next_work = verdict_dict.get("next_work", [])
-                diag_summary = verdict_dict.get("summary", "")
-                # Normalize came_back items into issue-shaped dicts for the brief.
-                normalized_issues = []
-                for item in came_back:
-                    if isinstance(item, dict):
-                        finding = item.get("finding") or item.get("detail") or str(item)
-                        why = item.get("why") or ""
-                        detail = finding if not why else f"{finding} (why: {why})"
-                        normalized_issues.append({
-                            "severity": item.get("severity", "high"),
-                            "file": item.get("file", "(diagnosis)"),
-                            "detail": detail,
-                        })
-                    else:
-                        normalized_issues.append({"severity": "high", "file": "(diagnosis)", "detail": str(item)})
-                # Write the diagnosis brief
-                write_fixup_brief(job, diag_reviewer_model, {
-                    "verdict": "needs_fixes",
-                    "summary": diag_summary,
-                    "issues": normalized_issues,
-                    "lessons_broken": [],
-                    "next_work": next_work if isinstance(next_work, list) else [],
-                }, diag_brief_path)
-                # Queue a fixup with the diagnosis brief
-                fixup_round = 1
-                self.store.append_event(
-                    job_id,
-                    "AI_FIXUP_QUEUED",
-                    {
-                        "reviewer_model": diag_reviewer_model,
-                        "fixup_round": fixup_round,
+                    fixup_model = str(top_candidate.get("native_id") or "") if top_candidate else ""
+                    if on_queue_fixup is not None:
+                        on_queue_fixup(job, diag_brief_path, fixup_round, model=fixup_model)
+                    return {
+                        "status": "fixup_queued" if on_queue_fixup is not None else "diagnosis",
+                        "round": fixup_round,
                         "issues": came_back,
-                        "brief": diag_brief_path,
+                        "reviewer_model": diag_reviewer_model,
                         "turned_back": turned_back,
                         "diagnosis": True,
-                    },
-                )
-                fixup_model = str(top_candidate.get("native_id") or "")
-                if on_queue_fixup is not None:
-                    # The next piece of work goes on with the strong non-author
-                    # model the diagnosis picked, not the weak model that was
-                    # rejected.
-                    on_queue_fixup(job, diag_brief_path, fixup_round, model=fixup_model)
-                return {
-                    "status": "fixup_queued" if on_queue_fixup is not None else "diagnosis",
-                    "round": fixup_round,
-                    "issues": came_back,
-                    "reviewer_model": diag_reviewer_model,
-                    "turned_back": turned_back,
-                    "diagnosis": True,
-                }
-            # If no candidates found, fall through to issues_noted below
+                    }
+                # If all candidates fail, fall through to normal fixup below
 
         # At the needs_human threshold, the job becomes needs_human with that explanation.
         if turned_back >= needs_human_threshold:
