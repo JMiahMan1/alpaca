@@ -163,7 +163,21 @@ reports no clock and no power and answers drop to about 19 tokens a second. A
 restart of the machine is not needed: `scripts/gpu/gpu-recover` stops the card's
 services, releases both cards, loads the driver again and starts the services,
 in under a minute. `gpu-watch` checks every minute and does this by itself, at
-most once every 15 minutes. Why the clock control stops is not known yet.
+most once every 15 minutes, and after a failed repair again after two hours.
+
+Why it happens: the driver keeps the power limit by moving the clock up and down
+one point at a time. When a step up does not arrive and the step back does not
+settle either, the driver ends its clock plan for good (kernel log: note
+`4c4703d9` with outcome 1, then `4c4703ca` with reason 4). On 24 December 2026
+that came after 10.2 hours at full clock. A lasting fix would be in the driver:
+try the next lower point instead of giving up.
+
+The proxy is frozen during the repair. Otherwise it sees the language model
+disappear, starts it again within three seconds and the driver cannot be
+released. Requests wait meanwhile instead of failing. First repair of a real
+fault: 24 December 2026, 40 seconds, from 29 back to about 70 tokens a second.
+The first answer after a reload is slower, because part of the model is read
+from disk again.
 
 The driver's display parts are switched off, because the desktop runs on the
 Ryzen graphics. With them loaded the driver could not be released.
