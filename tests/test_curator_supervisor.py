@@ -639,7 +639,7 @@ def test_a_second_writer_in_the_worktree_rejects_the_job(store, worktree, tmp_pa
     result = supervisor.run(job_id, selection(local_route_row(MODEL)))
 
     assert result["status"] == "failed"
-    assert result["reason"] == "a writer is still active in the worktree after 30s wait"
+    assert result["reason"] == "a writer is still active in the worktree after 300s wait"
     assert harness.interrupted == ["ses_duplicate"]
     assert supervisor.lines[-1].startswith("FAILED")
     assert store.fetchone("SELECT * FROM attempts WHERE job_id=?", (job_id,)) is None

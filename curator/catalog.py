@@ -732,6 +732,11 @@ def discover_local(
         model_name = str(item.get("id") or "").strip()
         if not model_name:
             continue
+        # A picture model answers no text: it was asked to review code (Dec 2026).
+        # One that does not say what it can do is taken as a text model.
+        abilities = (item.get("alpaca") or {}).get("capabilities") or []
+        if abilities and "completion" not in abilities:
+            continue
         live_ctx = per_model_ctx.get(model_name)
         provenance = "measured" if live_ctx is not None else "unknown"
         if live_ctx is None:
