@@ -1630,6 +1630,13 @@ recorded session ids. OpenCode session behavior is unchanged.
   that job to the item first.
 - `PATCH /api/task-files/{id}/items/{item_id}` with `status` and/or `job_id` corrects an item after work was
   integrated by hand. Such an item is not changed again by the feeder.
+- **Landing** (`curator/landing.py`): approved work merges itself. `CURATOR_LANDING="owner/name:base, ..."` in `.env`
+  switches it on per repository; empty means a person merges. It uses the SSH key Curator already pushes with, no token.
+  The reviewed commit is merged with the newest base in a folder of its own, pushed to `land/<job id>`, and CI checks
+  that exact commit. Green: it is pushed to the base, never by force. The base moved meanwhile: merged and checked again.
+  Red: one more run, then the same job gets the failing checks back. A conflict goes back to the same job too.
+  Changes to `.github/workflows` always wait for a person. One job at a time per repository. Work approved before landing
+  was switched on is left alone, and so is work a person finished (`accepted_with_fixes`). Deploying is not part of it.
 - **AI review** runs once per finished job, skips reviewers that are cooling down, and records
   `AI_REVIEW_EXHAUSTED` when no reviewer gave a usable verdict. It runs in a temporary detached
   checkout of the job's commit, never inside the job's own worktree, so a review is not a writer

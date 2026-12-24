@@ -656,6 +656,9 @@ services:
       PROXY_URL: "http://host.docker.internal:11434"
       # Auto AI review of finished jobs: on in live compose, off unless set in tests.
       CURATOR_AUTO_AI_REVIEW: "1"
+      # Approved work merges itself once its checks are green: "owner/name:base, owner/name:base".
+      # Empty: a person merges (docs/MODEL_CURATOR.md, "Landing").
+      CURATOR_LANDING: "${CURATOR_LANDING:-}"
       LLAMA_SERVER_URL: "http://llama-server:8080"
       PRISM_LLAMA_SERVER_URL: "http://llama-server-prism:8082"
       VISION_LLAMA_SERVER_URL: "http://llama-server-vision:8084"

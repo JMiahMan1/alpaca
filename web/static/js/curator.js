@@ -110,6 +110,22 @@ function turnedBackBadge(job) {
     return `<span class="curator-pill curator-bad" title="same work sent back this many times since the last accepted review">turned back ${count} times</span>`;
 }
 
+// Where approved work is on its way into the main branch (curator/landing.py).
+function landingBadge(job) {
+    const landing = job && job.landing;
+    if (!landing || !landing.state || landing.state === 'not here') return '';
+    const words = {
+        waiting: ['Waiting to merge', 'curator-queued'],
+        checks: ['Merging: checks run', 'curator-queued'],
+        merged: ['Merged', 'curator-ok'],
+        'sent back': ['Did not merge, sent back', 'curator-bad'],
+        'reviewed again': ['Reviewed again before merging', 'curator-queued'],
+        'needs a person': ['Merge needs you', 'curator-bad'],
+    }[landing.state];
+    if (!words) return '';
+    return `<span class="curator-pill ${words[1]}" title="${escapeHtml(landing.detail || '')}">${words[0]}</span>`;
+}
+
 // Splits the Now card's jobs into running vs queued so the header count never
 // counts a queued job as running.
 function nowCounts(jobs) {
@@ -521,6 +537,7 @@ function renderNowItem(job, options) {
         worktree ? `<span class="curator-muted curator-worktree" title="${escapeHtml(String(job.worktree || ''))}">${escapeHtml(worktree)}</span>` : '',
         queuedPill,
         turnedBackBadge(job),
+        landingBadge(job),
         `<span class="curator-muted">elapsed <span class="curator-elapsed" data-started-at="${escapeHtml(started)}">${elapsed}</span></span>`,
         `<span class="curator-muted">attempts ${attempts}</span>`,
         commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : '',
@@ -545,6 +562,7 @@ function renderNowItem(job, options) {
                 lanePriority ? `<span class="curator-muted">${escapeHtml(lanePriority)}</span>` : '',
                 worktree ? `<span class="curator-muted curator-worktree" title="${escapeHtml(String(job.worktree || ''))}">${escapeHtml(worktree)}</span>` : '',
                 turnedBackBadge(job),
+                landingBadge(job),
                 `<span class="curator-muted">elapsed <span class="curator-elapsed" data-started-at="${escapeHtml(started)}">${elapsed}</span></span>`,
                 `<span class="curator-muted">attempts ${attempts}</span>`,
                 costPill,
@@ -626,6 +644,7 @@ function renderRecentItem(job) {
         `<span class="curator-muted">attempts ${attempts}</span>`,
         costPill,
         turnedBackBadge(job),
+        landingBadge(job),
         continuesBadge(job),
     ].filter(Boolean).join('<span class="curator-dot">·</span>');
     return `<div role="button" tabindex="0" class="curator-job" data-job="${id}" title="${escapeHtml(fullModel)}">
@@ -804,6 +823,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {
     splitJobs,
     nextPollDelay,
     turnedBackBadge,
+    landingBadge,
     escapeHtml,
     reviewPillClass,
     renderAiIssues,
