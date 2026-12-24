@@ -6394,6 +6394,110 @@ def validate_sd_parameters(payload: dict[str, Any]) -> tuple[bool, str | None]:
     return True, None
 
 
+# Models trained to finish in a few steps, without the second calculation that guidance costs.
+_FEW_STEP_MODEL = re.compile(r"rapid|turbo|lightning|distill|schnell|hyper", re.IGNORECASE)
+
+
+def image_model_defaults(model_name: str) -> dict[str, Any]:
+    """The step count and guidance that suit this model, for whatever a caller leaves open.
+
+    A model's own profile (``image_defaults``) comes first. Otherwise the name tells whether it
+    needs a few steps or many: the engine's own answer (20 steps with strong guidance) takes a
+    few-step model several times longer and spoils its picture.
+    """
+    defaults: dict[str, Any] = (
+        {"steps": 6, "cfg_scale": 1.0} if _FEW_STEP_MODEL.search(model_name or "") else {"steps": 20, "cfg_scale": 2.5}
+    )
+    path = find_local_model_file(model_name)
+    own = get_model_profile(path).get("image_defaults") if path else None
+    if isinstance(own, dict):
+        defaults.update({key: value for key, value in own.items() if key in _SD_NATIVE_PARAM_PATHS})
+    return defaults
+
+
+def fill_image_defaults(data: dict[str, Any], model_name: str, as_text: bool = False) -> None:
+    """Fill in what the caller left open. Two names for the same setting count as one."""
+    given = {_SD_NATIVE_PARAM_PATHS[k] for k, v in data.items() if k in _SD_NATIVE_PARAM_PATHS and v not in (None, "")}
+    if "<sd_cpp_extra_args>" in str(data.get("prompt") or ""):
+        return  # The caller speaks the engine's own language and has said it all.
+    for key, value in image_model_defaults(model_name).items():
+        if _SD_NATIVE_PARAM_PATHS[key] not in given:
+            data[key] = str(value) if as_text else value
+
+
+def start_edit_from_scratch(data: dict[str, Any], model_name: str) -> None:
+    """Let an instruction model draw the edit new instead of painting over the photo.
+
+    The engine always uses the first photo as the starting picture and leaves a
+    quarter of it standing unless told otherwise. A model that reads the photo as a
+    reference does not need that, and it kept the old light, faces and shapes in
+    place: "make it night" stayed day. A strength the caller chose is respected.
+    """
+    if not _is_reference_model(model_name) or "<sd_cpp_extra_args>" in str(data.get("prompt") or ""):
+        return
+    if data.get("strength") in (None, ""):
+        data["strength"] = "1.0"
+
+
+_PICTURE_NAME_RE = re.compile(r"<image ?([1-9])>|\b(?:image|photo) ([1-9])\b", re.IGNORECASE)
+
+
+def name_pictures_like_the_model(prompt: str, model_name: str, count: int) -> str:
+    """Call the photos what the model was taught to call them: "Picture 1", "Picture 2"."""
+    if _model_family(model_name) != "qwen-image" or not _is_reference_model(model_name):
+        return prompt
+
+    def named(match: re.Match[str]) -> str:
+        number = int(match.group(1) or match.group(2))
+        return f"Picture {number}" if number <= count else match.group(0)
+
+    return _PICTURE_NAME_RE.sub(named, prompt)
+
+
+def picture_dimensions(content: bytes) -> tuple[int, int] | None:
+    """Width and height from the first bytes of a PNG, JPEG or WebP file."""
+    if content[:8] == b"\x89PNG\r\n\x1a\n" and len(content) >= 24:
+        return int.from_bytes(content[16:20], "big"), int.from_bytes(content[20:24], "big")
+    if content[:4] == b"RIFF" and content[8:12] == b"WEBP" and len(content) >= 30:
+        kind = content[12:16]
+        if kind == b"VP8X":
+            return int.from_bytes(content[24:27], "little") + 1, int.from_bytes(content[27:30], "little") + 1
+        if kind == b"VP8L":
+            bits = int.from_bytes(content[21:25], "little")
+            return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+        return int.from_bytes(content[26:28], "little") & 0x3FFF, int.from_bytes(content[28:30], "little") & 0x3FFF
+    if content[:2] == b"\xff\xd8":
+        at = 2
+        while at + 9 < len(content) and content[at] == 0xFF:
+            marker = content[at + 1]
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                height, width = (int.from_bytes(content[at + i : at + i + 2], "big") for i in (5, 7))
+                return width, height
+            at += 2 + int.from_bytes(content[at + 2 : at + 4], "big")
+    return None
+
+
+def size_like_the_photo(data: bytes) -> str:
+    """About one megapixel in the photo's own shape; both sides multiples of 32.
+
+    The shape has to match closely: the engine crops and enlarges the photo to the size asked for, so
+    a small difference already moves everything in the picture, and the model then redraws it.
+    """
+    width, height = picture_dimensions(data) or (1024, 1024)
+    shape = min(4.0, max(0.25, width / height))
+    target = 1024 * 1024
+    best = (1024, 1024)
+    best_score = float("inf")
+    for w in range(512, 2049, 32):
+        for h in {int(w / shape // 32) * 32, int(w / shape // 32 + 1) * 32}:
+            if h <= 0 or not 0.8 * target <= w * h <= 1.15 * target:
+                continue
+            score = abs(math.log(w / h / shape)) + 0.02 * abs(math.log(w * h / target))
+            if score < best_score:
+                best, best_score = (w, h), score
+    return f"{best[0]}x{best[1]}"
+
+
 # sd-server prefers `image[]` for multi-image edits and still accepts legacy
 # `image` for a single file (examples/server/api.md).
 _MAX_EDIT_IMAGES = 4
@@ -6669,22 +6773,12 @@ _EDIT_RECIPES: dict[str, dict[str, Any]] = {
 }
 
 _EDIT_RECIPE_DEFAULTS = {
-    # 640x768, measured on 192.168.2.43 with both reference models:
-    #   qwen-image-edit-rapid-aio:q4_k  640x768 -> 200, 708s, 832k chars
-    #   qwen-image-edit-rapid-aio:q4_k  768x768 -> 502 (transformer will not fit)
-    #   qwen-image-edit-2511:q3_k_s    640x768 -> 200, 820s, 477k chars
-    #   qwen-image-edit-2511:q3_k_s    768x768 -> 502
-    # 1024x1024 is worse still: the wan_vae encode of a 1024x1024 init image
-    # needs ~8315 MB, more than the 8188 MiB the card physically has.
-    # 640x768 is also the size the original Qwen identity preset shipped with,
-    # which is why that preset worked before this panel existed.
-    "size": "640x768",
+    # The size follows the photo, and the steps and guidance follow the model (see
+    # image_model_defaults), so the same recipe is right for every model.
+    "size": "auto",
     "n": "1",
-    "strength": "0.85",
-    "steps": "32",
     "sampler": "euler",
     "scheduler": "simple",
-    "cfg_scale": "1",
     "negative_prompt": "",
 }
 
@@ -7340,17 +7434,6 @@ async def _unload_sd_now() -> bool:
             logger.error("Failed to (re)start sd-server container.")
             return False
         logger.info("sd-server container restarted with idle (empty) config.")
-        for _ in range(30):
-            sd_url = os.getenv("SD_SERVER_URL", "http://localhost:8081")
-            try:
-                if client_sd_httpx:
-                    resp = await client_sd_httpx.get(f"{sd_url}/v1/models", timeout=1.0)
-                    if resp.status_code == 200 and not resp.json().get("data"):
-                        logger.info("SD model unload verified.")
-                        break
-            except Exception:
-                pass
-            await asyncio.sleep(0.5)
         return True
     except Exception as e:
         logger.error(f"Error restarting sd-server: {e}")
@@ -7436,6 +7519,12 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
     # Observe active LLM model state
     async with vram_monitoring_lock:
         llama_active = active_llama_model
+
+    # A language model that is loading right now is not listed as loaded yet, so nobody would ask it to
+    # leave. Let it finish; the next one sees this picture's claim and steps aside.
+    if not PROXY_CO_RESIDENT_SD:
+        async with router_model_lock:
+            pass
 
     # Use backend_swap_lock to atomicize model swaps and prevent concurrent swaps/evictions
     async with backend_swap_lock:
@@ -7582,6 +7671,7 @@ async def list_sd_models() -> JSONResponse:
                     "name": name,
                     "family": family,
                     "object": "model",
+                    "defaults": image_model_defaults(name),
                 }
             )
     except Exception as e:
@@ -7616,7 +7706,8 @@ async def load_sd_model_endpoint(request: Request) -> JSONResponse:
         )
 
     try:
-        target_path = await ensure_sd_model_loaded(requested_model)
+        async with sd_execution_lock:
+            target_path = await ensure_sd_model_loaded(requested_model)
     except HTTPException:
         raise
     except Exception as e:
@@ -7776,7 +7867,7 @@ async def get_image_edit_recipes(model: str = "") -> JSONResponse:
 async def edit_images(request: Request) -> Response:
     """OpenAI-compatible image edits endpoint. Auto-loads the requested SD model,
     then forwards the multipart request to the stable-diffusion.cpp server."""
-    global active_sd_requests
+    global active_sd_requests, _last_picture_at
     try:
         form = await request.form()
     except Exception:
@@ -7832,6 +7923,12 @@ async def edit_images(request: Request) -> Response:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     files = normalize_edit_image_parts(files, reference_roles)
+    if str(data.get("size") or "auto").strip().lower() == "auto":
+        photo = next((part[1] for key, part in files if key in ("image", "image[]")), b"")
+        data["size"] = size_like_the_photo(photo)
+    fill_image_defaults(data, requested_model, as_text=True)
+    start_edit_from_scratch(data, requested_model)
+    data["prompt"] = name_pictures_like_the_model(str(data.get("prompt") or ""), requested_model, image_count)
 
     try:
         n_val = int(str(data.get("n", "1")))
@@ -7857,7 +7954,11 @@ async def edit_images(request: Request) -> Response:
 
     result_data = None
     request_id = ""
+    my_turn = False
     try:
+        # The turn starts before the model is checked: a request for another model restarts
+        # the picture server, which killed the picture somebody else was waiting for.
+        my_turn = await sd_execution_lock.acquire()
         await ensure_sd_model_loaded(requested_model)
         request_id = str(uuid.uuid4())[:8]
         register_active_request(
@@ -7891,14 +7992,13 @@ async def edit_images(request: Request) -> Response:
 
         if client_sd_httpx:
             try:
-                async with sd_execution_lock:
-                    resp = await client_sd_httpx.post(
-                        f"{sd_url}/v1/images/edits",
-                        data=data,
-                        files=files,
-                        headers=headers,
-                        timeout=httpx.Timeout(1800.0, connect=30.0),
-                    )
+                resp = await client_sd_httpx.post(
+                    f"{sd_url}/v1/images/edits",
+                    data=data,
+                    files=files,
+                    headers=headers,
+                    timeout=httpx.Timeout(1800.0, connect=30.0),
+                )
                 if resp.status_code >= 400:
                     logger.error(f"sd-server edit error {resp.status_code}: {resp.text}")
                     raise HTTPException(status_code=502, detail=f"sd-server error: {resp.text}")
@@ -7926,6 +8026,9 @@ async def edit_images(request: Request) -> Response:
         else:
             raise HTTPException(status_code=503, detail="SD HTTP client is not initialized.")
     finally:
+        if my_turn:
+            sd_execution_lock.release()
+        _last_picture_at = time.monotonic()
         async with active_sd_requests_lock:
             active_sd_requests = max(0, active_sd_requests - 1)
             active_sd_requests_lock.notify_all()
@@ -7963,7 +8066,7 @@ async def edit_images(request: Request) -> Response:
 @app.post("/v1/images/generations")
 async def generate_images(request: Request) -> JSONResponse:
     """OpenAI-compatible image generations endpoint. Fully protected by O.O.D.A loop and queue."""
-    global active_sd_requests
+    global active_sd_requests, _last_picture_at
     try:
         payload = await request.json()
     except Exception:
@@ -7975,6 +8078,7 @@ async def generate_images(request: Request) -> JSONResponse:
         raise HTTPException(status_code=400, detail=err_msg)
 
     requested_model = payload.get("model", "")
+    fill_image_defaults(payload, requested_model)
 
     # Claim the SD slot BEFORE ensure/load so unload_sd_model() cannot restart
     # sd-server under us while shared-llm auto-load races the same VRAM.
@@ -7983,7 +8087,11 @@ async def generate_images(request: Request) -> JSONResponse:
 
     result_data = None
     request_id = ""
+    my_turn = False
     try:
+        # The turn starts before the model is checked: a request for another model restarts
+        # the picture server, which killed the picture somebody else was waiting for.
+        my_turn = await sd_execution_lock.acquire()
         await ensure_sd_model_loaded(requested_model)
 
         # Translate the OpenAI-shaped quality fields into the native block sd-server
@@ -8016,14 +8124,13 @@ async def generate_images(request: Request) -> JSONResponse:
 
         if client_sd_httpx:
             try:
-                async with sd_execution_lock:
-                    resp = await client_sd_httpx.post(
-                        f"{sd_url}/v1/images/generations",
-                        json=payload,
-                        headers=headers,
-                        # Qwen on the 4060 can take 10+ min under VRAM pressure.
-                        timeout=httpx.Timeout(1800.0, connect=30.0),
-                    )
+                resp = await client_sd_httpx.post(
+                    f"{sd_url}/v1/images/generations",
+                    json=payload,
+                    headers=headers,
+                    # Qwen on the 4060 can take 10+ min under VRAM pressure.
+                    timeout=httpx.Timeout(1800.0, connect=30.0),
+                )
                 if resp.status_code >= 400:
                     logger.error(f"sd-server error {resp.status_code}: {resp.text}")
                     raise HTTPException(status_code=502, detail=f"sd-server error: {resp.text}")
@@ -8040,6 +8147,9 @@ async def generate_images(request: Request) -> JSONResponse:
         else:
             raise HTTPException(status_code=503, detail="SD HTTP client is not initialized.")
     finally:
+        if my_turn:
+            sd_execution_lock.release()
+        _last_picture_at = time.monotonic()
         async with active_sd_requests_lock:
             active_sd_requests = max(0, active_sd_requests - 1)
             active_sd_requests_lock.notify_all()
@@ -9041,6 +9151,15 @@ async def admin_set_benchmark_active(request: Request):
     except Exception:
         data = {}
     active = bool(data.get("active"))
+    model = str(data.get("model") or "")
+    if active and model and not _is_online_model(model):
+        # Exclusive mode turns everybody else away. A name that no engine knows cannot be measured.
+        try:
+            await resolve_router_model(model, reload=False)
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                logger.warning(f"[benchmark] exclusive mode refused: no model {model!r}")
+                raise
     state = set_benchmark_state(
         active,
         model=data.get("model"),
@@ -9572,7 +9691,8 @@ async def admin_model_switch(request: Request):
     # them directly (they have no Ollama manifest to satisfy the LLM checks below).
     if find_local_model_file(model):
         try:
-            await ensure_sd_model_loaded(model)
+            async with sd_execution_lock:
+                await ensure_sd_model_loaded(model)
         except HTTPException:
             raise
         except Exception as e:
@@ -11641,6 +11761,19 @@ async def _ensure_model_skip_swap(model_name: str):
     await ensure_model(model_name, skip_swap=True)
 
 
+# People make pictures in a row: look, change a word, try again. Background work leaves the picture
+# model in place this long after the last one, because loading it again costs half a minute each time.
+PICTURE_KEEP_S = float(os.getenv("PROXY_PICTURE_KEEP_S", "60") or 0)
+_last_picture_at = 0.0
+
+
+def _picture_break_left() -> float:
+    """Seconds this request should still leave the picture model alone; 0 for anyone a person waits for."""
+    if active_sd_model is None or _CURRENT_REQUEST_PRIORITY.get() > PRIORITY_LOW:
+        return 0.0
+    return max(0.0, _last_picture_at + PICTURE_KEEP_S - time.monotonic())
+
+
 async def ensure_sd_unloaded(engine: str | None = None, waiting_for: str | None = None):
     """Unloads the Stable Diffusion model to free up VRAM for LLM usage.
 
@@ -11658,11 +11791,15 @@ async def ensure_sd_unloaded(engine: str | None = None, waiting_for: str | None 
     if engine is not None and not await engines_share_a_card(engine, SD_ENGINE):
         return  # The picture model lives on another card and takes nothing from this one.
     while True:
+        while active_sd_requests == 0 and _picture_break_left() > 0:
+            async with _not_blocking_a_swap(waiting_for):
+                await asyncio.sleep(min(1.0, _picture_break_left()))
         if active_sd_requests > 0:
             async with _not_blocking_a_swap(waiting_for), active_sd_requests_lock:
                 while active_sd_requests > 0:
                     logger.info("Active Stable Diffusion requests in progress, waiting before LLM load...")
                     await active_sd_requests_lock.wait()
+            continue  # The picture that just ended may have another one coming; look at the break again.
 
         async with backend_swap_lock:
             async with active_sd_requests_lock:
@@ -11796,7 +11933,20 @@ async def ensure_model(
     except Exception as e:
         logger.warning(f"Lock-free status check failed: {e}")
 
-    await ensure_sd_unloaded(engine, waiting_for=backend_model)
+    while True:
+        await ensure_sd_unloaded(engine, waiting_for=backend_model)
+        try:
+            return await _load_in_turn(model_name, options, skip_swap, effective_priority, engine)
+        except _PictureCameFirst:
+            logger.info(f"A picture was asked for just before {model_name} could load; the picture goes first.")
+
+
+class _PictureCameFirst(Exception):
+    """A picture claimed the cards between the check and the load."""
+
+
+async def _load_in_turn(model_name, options, skip_swap, effective_priority, engine):
+    """Load a model, one at a time, unless a picture claimed the cards in the meantime."""
     # Track that this request is waiting to acquire router_model_lock so a peer
     # currently holding router_model_lock for a model swap does not deadlock
     # waiting for our own queued_requests count to drop to zero.
@@ -11814,6 +11964,9 @@ async def ensure_model(
             if _wait_backend:
                 _waiting_for_router_lock[_wait_backend] = max(0, _waiting_for_router_lock.get(_wait_backend, 0) - 1)
                 _wait_backend = None
+            in_the_way = active_sd_requests > 0 and not PROXY_CO_RESIDENT_SD
+            if in_the_way and (engine is None or await engines_share_a_card(engine, SD_ENGINE)):
+                raise _PictureCameFirst
             mark_model_loading(model_name)
             resolved = await resolve_router_model(model_name, reload=True)
             backend_model = resolved["backend_model"]
@@ -14654,6 +14807,33 @@ async def tags():
             entry["capabilities"] = ["image_generation"]
         models.append(entry)
     return {"models": models}
+
+
+@app.get("/v1/vision/models")
+async def list_vision_models() -> JSONResponse:
+    """Models that can look at a picture, those already in memory first.
+
+    Two kinds: the models of the vision engine, and chat models that were given their picture encoder
+    (``mmproj``). While a chat model holds the cards the vision engine works on the processor and needs
+    minutes for a page, so a loaded chat model that can see is by far the quicker one to ask.
+    """
+    loaded: dict[str, bool] = {}
+    for engine in (ENGINE_MAIN, ENGINE_VISION):
+        try:
+            entries = await _fetch_router_models_best_effort(engine)
+        except Exception as exc:
+            logger.debug(f"No picture-reading models known from {engine}: {exc}")
+            continue
+        for entry in entries:
+            backend = str(entry.get("id") or "").partition("@")[0]
+            if engine == ENGINE_MAIN and not _read_ini_model_setting(backend, "mmproj", "", engine=engine):
+                continue
+            name = public_model_name(backend)
+            if name:
+                loaded[name] = loaded.get(name, False) or router_entry_status(entry) == "loaded"
+    names = sorted(loaded, key=lambda name: not loaded[name])
+    return JSONResponse(content={"object": "list", "data": [
+        {"id": name, "object": "model", "loaded": loaded[name]} for name in names]})
 
 
 async def loaded_models_from_router():

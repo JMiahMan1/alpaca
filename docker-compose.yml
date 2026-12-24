@@ -780,6 +780,12 @@ services:
       - audio-models:/cache/huggingface
       # Lexicon edits (or a git pull) apply on the next request, no rebuild.
       - ./audio:/app/audio:ro
+      # The program itself, so a change needs a restart and not a new image.
+      - ./audio_server.py:/app/audio_server.py:ro
+      - ./audio_loops.py:/app/audio_loops.py:ro
+      - ./music_song.py:/app/music_song.py:ro
+      - ./tts_text.py:/app/tts_text.py:ro
+      - ./voice_clone.py:/app/voice_clone.py:ro
       # Custom voice profiles (recordings + speaker embeddings).
       - audio-voices:/data/voices
       # Piper voice models, dropped in on the host (PIPER_VOICES_HOST_DIR in .env

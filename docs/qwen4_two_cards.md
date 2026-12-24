@@ -41,7 +41,7 @@ damage, not a full quality benchmark.
    card. Now it covers the layers whose experts are in main memory and that run
    on the first card, and leaves the layers on the second card alone
    (`engine/p100/70-moe-cache-with-a-second-card.patch`).
-4. **Settings.** `n-cpu-moe 20`, `tensor-split 31,11`, batch 1024, two drafted
+4. **Settings.** `n-cpu-moe 21`, `tensor-split 31,11`, batch 1024, two drafted
    tokens, `q4_0` for the context, 150 cache places in each layer. Fewer expert
    layers in main memory with a smaller cache beat the other way round, and
    answers on a new subject start faster (50 instead of 43 a second).
@@ -84,7 +84,8 @@ flash-attn = on
 spec-type = draft-mtp
 spec-draft-n-max = 2
 spec-draft-n-ubatch = 64
-n-cpu-moe = 20
+n-cpu-moe = 21
+mmproj = /router-models/companions/mmproj-Qwen4-35B-A3B-BF16.gguf
 tensor-split = 31,11
 batch-size = 1024
 ubatch-size = 1024
@@ -182,3 +183,18 @@ crashed the P100 and only a restart of the machine helped.
 - <https://github.com/ggml-org/llama.cpp>
 - <https://github.com/natkal-coder/p100-moe-llamacpp>
 - <https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF>
+
+## Letting Qwen4 see
+
+The model reads pictures itself once its picture encoder is next to it (`mmproj`, 0.9 GB, from the page the
+model came from). Before, a page went to the separate vision model, which has to work on the processor while
+Qwen4 holds the cards.
+
+| Same picture | Separate model on the processor | Qwen4 with its encoder |
+| --- | --- | --- |
+| Two-page PDF | gave up after 300 s | 21 s, every checked word right |
+| Poster | gave up after 300 s | 6 s |
+
+The encoder leaves the P100 almost full, so one more expert layer moved to normal memory (`n-cpu-moe` 20 to
+21). Measured with nothing else running, writing speed stayed the same: 58 tokens a second for code and 80
+on the repeat, with and without the encoder.

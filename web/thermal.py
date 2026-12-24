@@ -119,6 +119,11 @@ def save_config(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def _gpu_temp_c() -> int | None:
+    """Temperature of the HOTTEST card; None when no card gives a number.
+
+    nvidia-smi prints one line per card; a line that is not a number (such
+    as "[N/A]") is skipped, so a second card can no longer overheat unseen.
+    """
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
@@ -127,9 +132,20 @@ def _gpu_temp_c() -> int | None:
             timeout=5,
             check=False,
         )
-        return int(out.stdout.strip().splitlines()[0])
     except Exception:
         return None
+    hottest: int | None = None
+    for line in out.stdout.splitlines():
+        tok = line.strip().split()
+        if not tok:
+            continue
+        try:
+            temp = int(tok[0])
+        except ValueError:
+            continue  # not a number (e.g. "[N/A]"): this card says nothing
+        if hottest is None or temp > hottest:
+            hottest = temp
+    return hottest
 
 
 def _cpu_tctl_c() -> float | None:

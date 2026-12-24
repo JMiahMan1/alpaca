@@ -54,6 +54,8 @@ def _clean_proxy_state(tmp_path, monkeypatch):
     with alpaca_proxy.active_request_details_lock:
         alpaca_proxy.active_request_details.clear()
         alpaca_proxy.completed_requests.clear()
+    # A lock belongs to the event loop that first waited on it, and every test has its own loop.
+    monkeypatch.setattr(alpaca_proxy, "active_sd_requests_lock", asyncio.Condition())
     monkeypatch.setattr(alpaca_proxy, "_COMPLETED_REQUESTS_PATH", str(tmp_path / "completed.json"))
     monkeypatch.setattr(alpaca_proxy, "MODEL_ERRORS_FILE", str(tmp_path / "errors.jsonl"))
     monkeypatch.setattr(alpaca_proxy, "restart_llama_server", AsyncMock(return_value=True))
@@ -716,3 +718,122 @@ async def test_looking_at_a_model_never_starts_it(monkeypatch):
     await alpaca_proxy._fetch_model_slots("brain")
     await alpaca_proxy.find_idle_slot("brain")
     assert asked == [{"model": "brain", "autoload": "false"}] * 2
+
+
+@pytest.mark.asyncio
+async def test_background_work_leaves_the_picture_model_in_place_for_a_moment(monkeypatch):
+    """Every picture started cold because background checks pushed the model out in between."""
+    unload = AsyncMock()
+    monkeypatch.setattr(alpaca_proxy, "PROXY_CO_RESIDENT_SD", False)
+    monkeypatch.setattr(alpaca_proxy, "PICTURE_KEEP_S", 0.3)
+    monkeypatch.setattr(alpaca_proxy, "active_sd_model", "picture")
+    monkeypatch.setattr(alpaca_proxy, "active_sd_requests", 0)
+    monkeypatch.setattr(alpaca_proxy, "_unload_sd_now", unload)
+    monkeypatch.setattr(alpaca_proxy, "_last_picture_at", alpaca_proxy.time.monotonic())
+
+    async def ask(priority):
+        alpaca_proxy._CURRENT_REQUEST_PRIORITY.set(priority)
+        await alpaca_proxy.ensure_sd_unloaded()
+
+    background = asyncio.create_task(ask(alpaca_proxy.PRIORITY_LOW))
+    await asyncio.sleep(0.05)
+    unload.assert_not_awaited()
+    await asyncio.wait_for(asyncio.create_task(ask(alpaca_proxy.PRIORITY_NORMAL)), 0.2)  # A person does not wait.
+    unload.assert_awaited_once()
+    await asyncio.wait_for(background, 2)
+
+
+@pytest.mark.asyncio
+async def test_a_model_does_not_load_beside_a_picture_that_was_asked_for_meanwhile(monkeypatch):
+    """Both loaded at the same moment, and the picture ran out of card memory."""
+    monkeypatch.setattr(alpaca_proxy, "PROXY_CO_RESIDENT_SD", False)
+    monkeypatch.setattr(alpaca_proxy, "active_sd_model", None)
+    monkeypatch.setattr(alpaca_proxy, "active_sd_requests", 0)
+    resolved = {"backend_model": "brain", "manifest_path": "", "manifest": {}, "entry": {}, "engine": "main"}
+    monkeypatch.setattr(alpaca_proxy, "resolve_router_model", AsyncMock(return_value=resolved))
+    monkeypatch.setattr(alpaca_proxy, "engines_share_a_card", AsyncMock(return_value=True))
+    load = AsyncMock(return_value={"backend_model": "brain"})
+    monkeypatch.setattr(alpaca_proxy, "_ensure_model_impl", load)
+
+    async with alpaca_proxy.router_model_lock:  # Something else is loading; the question waits its turn.
+        question = asyncio.create_task(alpaca_proxy.ensure_model("brain"))
+        await asyncio.sleep(0.05)
+        alpaca_proxy.active_sd_requests = 1
+    await asyncio.sleep(0.05)
+    load.assert_not_awaited()
+
+    async with alpaca_proxy.active_sd_requests_lock:
+        alpaca_proxy.active_sd_requests = 0
+        alpaca_proxy.active_sd_requests_lock.notify_all()
+    await asyncio.wait_for(question, 2)
+    load.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_background_work_that_waited_for_a_picture_still_leaves_the_break(monkeypatch):
+    """A camera check that waited for a picture threw the picture model out before the next one."""
+    monkeypatch.setattr(alpaca_proxy, "PROXY_CO_RESIDENT_SD", False)
+    monkeypatch.setattr(alpaca_proxy, "PICTURE_KEEP_S", 0.4)
+    monkeypatch.setattr(alpaca_proxy, "active_sd_model", "painter")
+    monkeypatch.setattr(alpaca_proxy, "active_sd_requests", 1)
+    unload = AsyncMock(return_value=True)
+    monkeypatch.setattr(alpaca_proxy, "_unload_sd_now", unload)
+    alpaca_proxy._CURRENT_REQUEST_PRIORITY.set(alpaca_proxy.PRIORITY_LOW)
+
+    camera_check = asyncio.create_task(alpaca_proxy.ensure_sd_unloaded())
+    await asyncio.sleep(0.05)
+    async with alpaca_proxy.active_sd_requests_lock:
+        alpaca_proxy.active_sd_requests = 0
+        alpaca_proxy._last_picture_at = alpaca_proxy.time.monotonic()
+        alpaca_proxy.active_sd_requests_lock.notify_all()
+    await asyncio.sleep(0.1)
+    unload.assert_not_awaited()
+    await asyncio.wait_for(camera_check, 3)
+    unload.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_unloading_the_picture_model_does_not_wait_for_an_answer_from_an_idle_server(monkeypatch, tmp_path):
+    """An idle picture server listens on nothing, and asking it thirty times took fifteen seconds."""
+    monkeypatch.setattr(alpaca_proxy, "ROUTER_MODELS_DIR", str(tmp_path))
+    monkeypatch.setattr(alpaca_proxy, "_stop_container_gracefully", AsyncMock(return_value=True))
+    monkeypatch.setattr(alpaca_proxy, "_start_container", AsyncMock(return_value=True))
+    assert await asyncio.wait_for(alpaca_proxy._unload_sd_now(), 1) is True
+
+
+@pytest.mark.asyncio
+async def test_another_picture_model_waits_until_the_running_picture_is_done(monkeypatch):
+    """Loading a second model restarted the picture server and killed the first picture."""
+    happened = []
+    drawing = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def load(model):
+        happened.append(f"load {model}")
+
+    async def draw(url, json=None, **_kwargs):
+        happened.append(f"draw {json['model']}")
+        if json["model"] == "first":
+            drawing.set()
+            await finish.wait()
+        happened.append(f"done {json['model']}")
+        return httpx.Response(200, json={"data": []})
+
+    monkeypatch.setattr(alpaca_proxy, "sd_execution_lock", asyncio.Lock())
+    monkeypatch.setattr(alpaca_proxy, "ensure_sd_model_loaded", load)
+    monkeypatch.setattr(alpaca_proxy, "get_sd_capabilities", AsyncMock(return_value=None))
+    monkeypatch.setattr(alpaca_proxy, "client_sd_httpx", MagicMock(post=draw))
+
+    def ask(model):
+        request = MagicMock(json=AsyncMock(return_value={"model": model, "prompt": "p", "size": "512x512"}))
+        return asyncio.create_task(alpaca_proxy.generate_images(request))
+
+    first = ask("first")
+    await asyncio.wait_for(drawing.wait(), 2)
+    second = ask("second")
+    await asyncio.sleep(0.05)
+    assert happened == ["load first", "draw first"]
+    finish.set()
+    await asyncio.wait_for(asyncio.gather(first, second), 2)
+    assert happened == ["load first", "draw first", "done first", "load second", "draw second", "done second"]
+    assert not alpaca_proxy.sd_execution_lock.locked()

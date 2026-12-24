@@ -851,3 +851,13 @@ def test_capability_floor_no_substring_false_positives_for_strong_models(tmp_pat
     excluded_reasons = {item.native_id: item.reason for item in selection.excluded}
     assert excluded_reasons.get("opencode/qwen3.5-9b-free") == "below_capability_floor"
     store.close()
+
+
+def test_a_model_its_provider_took_down_rests_instead_of_being_asked_again_and_again():
+    from curator.probes import classify_output
+    from curator.router import MODEL_AWAY_COOLDOWN_S, cooldown_seconds
+
+    answer = "> build\nError: Function '0000-1111': Not found for account 'abc'"
+    outcome = classify_output(answer, 1)
+    assert outcome.state == "unavailable"
+    assert cooldown_seconds(outcome.state, answer) == MODEL_AWAY_COOLDOWN_S

@@ -771,6 +771,7 @@ def test_a_draft_with_nothing_loaded_is_refused_with_advice_not_a_wrong_model(cl
         _patched(http),
         patch("web.app._find_proxy_url", return_value=PROXY_URL),
         patch("web.app._get_currently_loaded_model", return_value=None),
+        patch("web.app._model_for_writing", return_value=None),
     ):
         resp = client.post("/api/podcast/draft", json={"topic": "caching"})
     assert resp.status_code == 409
@@ -778,6 +779,24 @@ def test_a_draft_with_nothing_loaded_is_refused_with_advice_not_a_wrong_model(cl
     assert "no model is loaded" in body["error"]
     assert "Load one" in body["error"]
     assert http.post.call_count == 0, "nothing may be sent to the proxy"
+
+
+@pytest.mark.parametrize("loaded", [None, "eye-vl:7b"])
+def test_after_a_picture_the_script_is_written_by_the_model_used_last(client, loaded):
+    """A picture takes the cards, and the podcast panel then refused to write anything."""
+    from web.app import _model_for_writing
+
+    stats = {"writer": {"last_loaded": 20.0}, "older": {"last_loaded": 10.0}, "eye-vl:7b": {"last_loaded": 30.0},
+             "deleted": {"last_loaded": 40.0}}
+    http = Mock(get=Mock(return_value=Mock(json=Mock(return_value={"model_stats": stats}))))
+    names = Mock(get_json=Mock(return_value={"models": ["older", "writer", "eye-vl:7b"]}))
+    with (
+        _patched(http),
+        patch("web.app._find_proxy_url", return_value=PROXY_URL),
+        patch("web.app._get_currently_loaded_model", return_value=loaded),
+        patch("web.app.get_text_models", return_value=names),
+    ):
+        assert _model_for_writing() == "writer"
 
 
 def test_the_model_name_is_routing_not_prompt(client):

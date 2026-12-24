@@ -71,6 +71,7 @@ from .store import (
     record_route_success,
     utc_now_iso,
 )
+from .studio import add_studio_instructions
 
 log = logging.getLogger(__name__)
 
@@ -3459,7 +3460,7 @@ class Supervisor:
             if brief_path:
                 with contextlib.suppress(OSError):
                     brief_text = Path(brief_path).read_text(encoding="utf-8", errors="replace")
-            vision_helper = add_ui_job_instructions(kind, brief_text) or ""
+            vision_helper = (add_ui_job_instructions(kind, brief_text) or "") + add_studio_instructions(brief_text)
 
         if nudge:
             return nudge_prompt(brief_path, nudge) + report + vision_helper

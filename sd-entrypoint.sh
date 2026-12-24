@@ -297,6 +297,18 @@ if [ "$INTENTIONAL_IDLE" = false ] && [ -z "$MODEL_PATH" ]; then
     fi
 fi
 
+# Stop at once when asked to. A shell that is the container's first process ignores the stop signal
+# unless it says otherwise, and every change of model then waited thirty seconds to be killed.
+SD_PID=""
+stop_now() {
+    [ -n "$SD_PID" ] && kill -TERM "$SD_PID" 2>/dev/null && { sleep 3 & wait -n "$SD_PID" $! 2>/dev/null || true; }
+    [ -n "$SD_PID" ] && kill -KILL "$SD_PID" 2>/dev/null
+    exit 0
+}
+trap stop_now TERM INT
+# Waiting in the background lets the signal through while there is nothing to do.
+idle() { while true; do sleep "$1" & wait $! || true; done; }
+
 # If still no model (or intentional idle), wait in an idle loop
 if [ "$INTENTIONAL_IDLE" = true ] || [ -z "$MODEL_PATH" ] || [ ! -e "$MODEL_PATH" ]; then
     if [ "$INTENTIONAL_IDLE" = true ]; then
@@ -304,9 +316,7 @@ if [ "$INTENTIONAL_IDLE" = true ] || [ -z "$MODEL_PATH" ] || [ ! -e "$MODEL_PATH
     else
         echo "[sd-entrypoint] WARNING: No stable-diffusion image model file found. Entering idle loop. Please pull a model to start."
     fi
-    while true; do
-        sleep 10
-    done
+    idle 10
 fi
 
 # ── Config check (diagnostics ONLY - never changes launch behaviour) ────────
@@ -411,6 +421,13 @@ fi
 echo "[sd-entrypoint] Using $THREADS CPU threads for sd-server (of $(nproc) available)."
 CMD+=(--threads "$THREADS")
 
+# Without it the working memory grows with the square of the picture plus the photo being edited: one
+# step of an edit asked for 7.9 GB, more than a whole 8 GB card, and every edit failed.
+case " $EXTRA_ARGS " in
+    *" --fa "*|*" --diffusion-fa "*) ;;
+    *) CMD+=(--diffusion-fa) ;;
+esac
+
 if [ -n "$OFFLOAD_ARGS" ]; then
     # Log whether we are using GPU layers or a CPU-offload fallback so it is
     # immediately obvious in `docker logs` which path was chosen.
@@ -424,31 +441,52 @@ if [ -n "$OFFLOAD_ARGS" ]; then
 fi
 
 # Use every card the container was given, unless the model's own extra arguments already say where it
-# goes. The engine fills the cards in the order given, so the order decides who works: drawing starts on
-# the card with the newest design (it is many times faster there), the text encoder and the final image
-# start on the other end. A part that does not fit on its first card runs on into the next one.
-# With one card nothing is added.
+# goes. The card with the newest design does all the drawing: it is faster, and an older design can
+# calculate a large model wrongly and return a blank picture. The other card with the most memory reads
+# the text, makes the final image, and holds the model when it is too big for the drawing card, which
+# then fetches each piece from there instead of from slow system memory.
+# With one card nothing is added. Sizes come from the cards and the files, never from a fixed number.
 all_cards_backend() {
-    local names
-    names=$("$1" --list-devices 2>&1 | awk -F'\t' '
+    local cards draw store draw_mib store_mib model_mib rest_mib
+    # "<design> <memory in MiB> <name>" for every card, newest design first.
+    cards=$("$1" --list-devices 2>&1 | awk -F'\t' '
         match($0, /Device [0-9]+:.*compute capability [0-9.]+/) {
-            split($0, w, /Device |:/); n = w[2]; sub(/.*compute capability /, ""); sub(/[^0-9.].*/, ""); cap[n] = $0
+            split($0, w, /Device |:/); n = w[2]
+            v = $0; if (sub(/.*VRAM: */, "", v)) mem[n] = v + 0
+            sub(/.*compute capability /, ""); sub(/[^0-9.].*/, ""); cap[n] = $0
         }
-        NF == 2 && tolower($1) !~ /^(cpu|blas|rpc)/ { n = $1; gsub(/[^0-9]/, "", n); print cap[n] + 0 "\t" $1 }
-    ' | sort -s -t "$(printf '\t')" -k1,1rn | cut -f2)
-    [ "$(printf '%s\n' "$names" | grep -c .)" -gt 1 ] || return 0
-    local draw text
-    draw=$(printf '%s\n' "$names" | paste -sd '&' -)
-    text=$(printf '%s\n' "$names" | tac | paste -sd '&' -)
-    echo "diffusion=$draw,te=$text,vae=${text%%&*}"
+        NF == 2 && tolower($1) !~ /^(cpu|blas|rpc)/ { n = $1; gsub(/[^0-9]/, "", n); print cap[n] + 0, mem[n] + 0, $1 }
+    ' | sort -s -k1,1rn)
+    [ "$(printf '%s\n' "$cards" | grep -c .)" -gt 1 ] || return 0
+    read -r _ draw_mib draw <<<"$(printf '%s\n' "$cards" | head -n 1)"
+    read -r _ store_mib store <<<"$(printf '%s\n' "$cards" | tail -n +2 | sort -s -k2,2rn | head -n 1)"
+    local place="--backend diffusion=$draw,te=$store,vae=$store"
+    # The engine sorts it out by itself when a size is not known.
+    model_mib=$(( $(stat -Lc %s "$2" 2>/dev/null || echo 0) / 1048576 ))
+    if [ "$model_mib" -eq 0 ] || [ "$draw_mib" -eq 0 ] || [ "$store_mib" -eq 0 ]; then echo "$place"; return 0; fi
+    rest_mib=0
+    local file
+    for file in "${@:3}"; do rest_mib=$(( rest_mib + $(stat -Lc %s "$file" 2>/dev/null || echo 0) / 1048576 )); done
+    # Room to calculate in: two fifths of the drawing card, a fifth of the other one.
+    if [ "$model_mib" -le $(( draw_mib * 3 / 5 )) ]; then
+        [ "$rest_mib" -le $(( store_mib * 4 / 5 )) ] && echo "$place --params-backend diffusion=$draw,te=$store,vae=$store" && return 0
+        echo "$place --params-backend diffusion=$draw,te=cpu,vae=$store"
+    elif [ $(( model_mib + rest_mib )) -le $(( store_mib * 4 / 5 )) ]; then
+        echo "$place --params-backend diffusion=$store,te=$store,vae=$store"
+    elif [ "$model_mib" -le $(( store_mib * 9 / 10 )) ]; then
+        echo "$place --params-backend diffusion=$store,te=cpu,vae=$store"
+    else
+        echo "$place"
+    fi
 }
 case " $EXTRA_ARGS " in
     *" --backend"*) echo "[sd-entrypoint] Card placement comes from the model's own settings." ;;
     *)
-        ALL_CARDS=$(all_cards_backend "$BINARY_PATH")
+        ALL_CARDS=$(all_cards_backend "$BINARY_PATH" "$MODEL_PATH" "$LLM_PATH" "$LLM_VISION_PATH" "$T5XXL_PATH" "$CLIP_L_PATH" "$VAE_PATH")
         if [ -n "$ALL_CARDS" ]; then
             echo "[sd-entrypoint] Using every card: $ALL_CARDS"
-            CMD+=(--backend "$ALL_CARDS")
+            # shellcheck disable=SC2206
+            CMD+=($ALL_CARDS)
         fi
         ;;
 esac
@@ -477,7 +515,5 @@ SD_RC=$?
 set -e
 if [ "$SD_RC" -ne 0 ]; then
     echo "[sd-entrypoint] sd-server exited with code $SD_RC. Entering idle loop (model may be incompatible or missing)."
-    while true; do
-        sleep 30
-    done
+    idle 30
 fi

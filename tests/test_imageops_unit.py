@@ -298,10 +298,16 @@ def test_draw_text_does_not_mutate_its_input():
     assert np.array_equal(_rows(img), before)
 
 
-def test_long_text_still_renders_and_can_overflow_without_raising():
-    img = Image.new("RGB", (100, 40), (0, 0, 0))
-    out = imageops.draw_text(img, "A VERY LONG HEADLINE THAT EXCEEDS THE WIDTH", (0, 40))
-    assert out.size == (100, 40)
+def test_long_text_is_broken_into_lines_and_stays_inside_the_picture():
+    img = Image.new("RGB", (400, 200), (0, 0, 0))
+    out = _rows(imageops.draw_text(img, "A VERY LONG HEADLINE THAT IS WIDER THAN THE PICTURE", (40, 160)))
+    marked = np.argwhere(out.max(axis=2) > 40)
+    (top, left), (bottom, right) = marked.min(axis=0), marked.max(axis=0)
+    assert left >= 8 and right < 392, "the text ran off the side"
+    assert top >= 36 and bottom < 164, "the text left its band"
+    rows_with_ink = (out.max(axis=2) > 40).any(axis=1)
+    lines = int(np.count_nonzero(np.diff(rows_with_ink.astype(int)) == 1))
+    assert lines >= 2, "one tiny line where two larger ones fit"
 
 
 def test_empty_text_is_a_no_op():

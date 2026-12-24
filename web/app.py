@@ -24,7 +24,18 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from flask import Flask, Response, jsonify, redirect, render_template, request, send_file, session, url_for
+from flask import (
+    Flask,
+    Response,
+    has_request_context,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    send_file,
+    session,
+    url_for,
+)
 from flask_cors import CORS
 from flask_socketio import SocketIO
 
@@ -304,6 +315,9 @@ def enforce_auth_middleware():
 
 def get_proxy_headers(extra_headers: dict[str, str] | None = None) -> dict[str, str]:
     headers = dict(extra_headers or {})
+    # A job or tool that says it can wait is also background work for the model behind this page.
+    if has_request_context() and request.headers.get("X-Priority"):
+        headers.setdefault("X-Priority", request.headers["X-Priority"])
     key = os.environ.get("ALPACA_API_KEY", "").strip()
     if key:
         headers.setdefault("Authorization", f"Bearer {key}")
@@ -2533,10 +2547,8 @@ def podcast_status():
 
     proxy = _find_proxy_url()
     out["proxy"] = {"online": proxy is not None, "url": proxy}
-    # Which model would write the script. The panel needs this because a draft
-    # with nothing loaded is refused rather than quietly run on some other
-    # model, so the user has to be able to see that state before they click.
-    out["draft_model"] = _get_currently_loaded_model() if proxy else None
+    # Which model would write the script, so the panel can name it before the click.
+    out["draft_model"] = _model_for_writing() if proxy else None
     return jsonify(out)
 
 
@@ -2609,7 +2621,7 @@ def podcast_draft():
     it, and it is the same path every benchmark uses, so drafting exercises
     the routing the user has already configured.
 
-    The model is whichever one is loaded, unless the caller names one. See the
+    The model is whichever one is loaded, or was last, unless the caller names one. See the
     comment at the resolution for why the literal string "default" is not an
     option.
     """
@@ -2636,11 +2648,11 @@ def podcast_draft():
         # and the panel reports an opaque failure. Ask for the one that is
         # actually loaded, and when nothing is loaded say exactly that - quietly
         # picking some other model would pull gigabytes onto the card that the
-        # user never asked to load.
-        model = _get_currently_loaded_model() or ""
+        # user never asked to load. The one used last is fine; see _model_for_writing.
+        model = _model_for_writing() or ""
         if not model:
             return jsonify({
-                "error": "no model is loaded, so there is nothing to draft with. "
+                "error": "no model is loaded or was used lately, so there is nothing to draft with. "
                 "Load one from the sidebar, or send a 'model' with this request.",
             }), 409
 
@@ -3091,83 +3103,130 @@ def sd_load_api():
         return jsonify({"error": str(e)}), 500
 
 
-def embed_qr_code_onto_image(
-    b64_image_str: str, qr_text: str, position: str = "bottom_right", label: str = "SCAN ME"
-) -> str:
-    """Generates a scannable QR Code and merges it onto the base64 flyer image."""
+def _detail(picture, box: tuple[int, int, int, int]) -> float:
+    """The share of a part of the picture that is edges: writing and objects score high, sky and walls low."""
+    from PIL import ImageFilter
+
+    # The outermost pixels are left out: the filter copies them unchanged, which would count as edges.
+    edges = picture.crop(box).convert("L").filter(ImageFilter.FIND_EDGES)
+    edges = edges.crop((1, 1, edges.width - 1, edges.height - 1))
+    return sum(edges.histogram()[40:]) / max(1, edges.width * edges.height)
+
+
+def _on_a_strip_below(picture, code, label: str):
+    """The picture with a strip in its own colour underneath that holds the code and large words beside it."""
+    from PIL import Image, ImageDraw, ImageFont, ImageStat
+
+    width, height = picture.size
+    foot = picture.crop((0, height - max(1, height // 40), width, height))
+    colour = tuple(round(c) for c in ImageStat.Stat(foot).median)
+    ink = "white" if sum(c * w for c, w in zip(colour, (0.299, 0.587, 0.114), strict=True)) < 140 else (15, 23, 42)
+    gap = round(min(width, height) * 0.03)
+    out = Image.new("RGB", (width, height + code.height + 2 * gap), colour)
+    out.paste(picture, (0, 0))
+    room = width - code.width - 3 * gap
+    size = max(14, code.height // 3)
+    font = ImageFont.load_default(size=size)
+    while label and size > 12 and font.getlength(label) > room:
+        size -= 1
+        font = ImageFont.load_default(size=size)
+    words = round(font.getlength(label)) if label else 0
+    x = (width - code.width - (words + gap if label else 0)) // 2
+    if label:
+        ImageDraw.Draw(out).text((x, height + gap + code.height // 2), label, fill=ink, anchor="lm", font=font)
+        x += words + gap
+    corners = Image.new("L", code.size, 0)
+    ImageDraw.Draw(corners).rounded_rectangle((0, 0, code.width - 1, code.height - 1), radius=code.width // 20, fill=255)
+    out.paste(code, (x, height + gap), corners)
+    return out
+
+
+# Above this share of edges a corner holds something that must not be covered.
+_BUSY_CORNER = 0.03
+
+
+def embed_qr_code_onto_image(b64_image_str: str, qr_text: str, position: str = "auto", label: str = "SCAN ME") -> str:
+    """Put a scannable QR code on the picture; raises ValueError when that is not possible.
+
+    ``auto`` takes the emptiest corner, and when every corner holds something the picture
+    gets a strip underneath: a code over the date or the address spoils the flyer.
+    """
     import base64
     from io import BytesIO
 
+    import qrcode
     from PIL import Image, ImageDraw, ImageFont
 
-    try:
-        import qrcode
-    except ImportError:
-        return b64_image_str
+    base_img = Image.open(BytesIO(base64.b64decode(b64_image_str))).convert("RGB")
+    bw, bh = base_img.size
 
+    qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=1, border=4)
+    qr.add_data(qr_text)
     try:
-        img_bytes = base64.b64decode(b64_image_str)
-        base_img = Image.open(BytesIO(img_bytes)).convert("RGBA")
-        bw, bh = base_img.size
-
-        # Generate QR Code image
-        qr = qrcode.QRCode(version=1, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=6, border=2)
-        qr.add_data(qr_text)
         qr.make(fit=True)
-        qr_img = qr.make_image(fill_color="black", back_color="white").convert("RGBA")
+    except Exception as exc:  # DataOverflowError, and ValueError in some versions of the library
+        raise ValueError("the text is too long for a QR code") from exc
+    # Every module is a whole number of pixels and at least 4 wide. A code squeezed to a fixed width has
+    # blurred modules, and a long address became too fine for a phone to read.
+    side = qr.modules_count + 2 * qr.border
+    module = max(4, round(min(bw, bh) * 0.22 / side))
+    if side * module > min(bw, bh) * 0.6:
+        raise ValueError("the text is too long for a QR code on a picture of this size")
+    qr_img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+    code = qr_img.resize((side * module, side * module), Image.Resampling.NEAREST)
 
-        # Size QR badge proportionally (approx 18% of flyer width)
-        qr_target_w = int(bw * 0.18)
-        qr_target_w = max(120, min(240, qr_target_w))
-        qr_img = qr_img.resize((qr_target_w, qr_target_w), Image.Resampling.LANCZOS)
+    label = (label or "").strip()
+    size = max(14, round(code.width * 0.13))
+    font = ImageFont.load_default(size=size)
+    while label and size > 9 and font.getlength(label) > code.width - 2 * module:
+        size -= 1
+        font = ImageFont.load_default(size=size)
+    text_h = round(size * 1.5) if label else 0
+    card = Image.new("RGB", (code.width, code.height + text_h), "white")
+    card.paste(code, (0, 0))
+    if label:
+        # The code's own white border already leaves room above the text.
+        ImageDraw.Draw(card).text((card.width // 2, code.height - module + text_h // 2 - size // 4), label,
+                                  fill=(15, 23, 42), anchor="mm", font=font)
+    corners = Image.new("L", card.size, 0)
+    ImageDraw.Draw(corners).rounded_rectangle((0, 0, card.width - 1, card.height - 1), radius=2 * module, fill=255)
 
-        # Create padded white card container with border and label
-        padding = 12
-        card_w = qr_target_w + (padding * 2)
-        card_h = qr_target_w + (padding * 2) + 20
+    margin = round(min(bw, bh) * 0.035)
 
-        card = Image.new("RGBA", (card_w, card_h), (255, 255, 255, 245))
-        draw = ImageDraw.Draw(card)
+    def corner(name: str) -> tuple[int, int]:
+        x = {"left": margin, "center": (bw - card.width) // 2}.get(name.rpartition("_")[2], bw - card.width - margin)
+        return x, margin if name.startswith("top") else bh - card.height - margin
 
-        # Draw dark border around card
-        draw.rectangle([(0, 0), (card_w - 1, card_h - 1)], outline=(30, 41, 59, 255), width=2)
+    if position == "auto":
+        detail = {}
+        for name in ("bottom_right", "bottom_left", "top_right", "top_left"):
+            x, y = corner(name)
+            detail[name] = _detail(base_img, (x, y, x + card.width, y + card.height))
+        position = min(detail, key=detail.__getitem__)
+        if detail[position] > _BUSY_CORNER:
+            position = "below"
+    if position == "below":
+        base_img = _on_a_strip_below(base_img, code, label)
+    else:
+        base_img.paste(card, corner(position), corners)
 
-        # Paste QR code onto card
-        card.paste(qr_img, (padding, padding), qr_img)
+    buf = BytesIO()
+    base_img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
 
-        # Draw label text below QR code
-        if label:
+
+def _with_qr_codes(answer: dict, qr_text: str, position: str, label: str) -> dict:
+    """The finished pictures with the code on them. A failure keeps the picture and says so in ``qr_error``."""
+    for item in answer.get("data") or []:
+        if "b64_json" in item:
             try:
-                font = ImageFont.load_default()
-            except Exception:
-                font = None
-            draw.text((card_w // 2, card_h - 12), label, fill=(15, 23, 42, 255), anchor="mm", font=font)
-
-        # Determine placement coordinates on base image
-        margin = 35
-        if position == "bottom_left":
-            pos_x = margin
-            pos_y = bh - card_h - margin
-        elif position == "bottom_center":
-            pos_x = (bw - card_w) // 2
-            pos_y = bh - card_h - margin
-        elif position == "top_right":
-            pos_x = bw - card_w - margin
-            pos_y = margin
-        else:  # default bottom_right
-            pos_x = bw - card_w - margin
-            pos_y = bh - card_h - margin
-
-        # Paste card onto base image
-        base_img.paste(card, (pos_x, pos_y), card)
-
-        # Convert back to RGB JPEG base64
-        buf = BytesIO()
-        base_img.convert("RGB").save(buf, format="JPEG", quality=95)
-        return base64.b64encode(buf.getvalue()).decode("utf-8")
-    except Exception as e:
-        print(f"Warning: QR embedding failed: {e}")
-        return b64_image_str
+                item["b64_json"] = embed_qr_code_onto_image(
+                    item["b64_json"], qr_text, position=position, label=label
+                )
+            except Exception as exc:
+                app.logger.warning("QR code not added: %s", exc)
+                answer["qr_error"] = f"The QR code could not be added: {exc}"
+    return answer
 
 
 @app.route("/api/sd/generate", methods=["POST"])
@@ -3177,7 +3236,7 @@ def sd_generate_api():
 
     data = request.get_json() or {}
     qr_text = data.pop("qr_text", None) or data.pop("qr_url", None)
-    qr_position = data.pop("qr_position", "bottom_right")
+    qr_position = data.pop("qr_position", "") or "auto"
     qr_label = data.pop("qr_label", "SCAN ME")
 
     try:
@@ -3185,14 +3244,7 @@ def sd_generate_api():
         with httpx.Client(timeout=httpx.Timeout(1800.0, connect=30.0)) as client:
             resp = client.post(f"{PROXY_URL}/v1/images/generations", json=data, headers=get_proxy_headers())
             if resp.status_code == 200 and qr_text:
-                resp_json = resp.json()
-                if "data" in resp_json and len(resp_json["data"]) > 0:
-                    for item in resp_json["data"]:
-                        if "b64_json" in item:
-                            item["b64_json"] = embed_qr_code_onto_image(
-                                item["b64_json"], qr_text, position=qr_position, label=qr_label
-                            )
-                return jsonify(resp_json), 200
+                return jsonify(_with_qr_codes(resp.json(), qr_text, qr_position, qr_label)), 200
             return jsonify(resp.json()), resp.status_code
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -3249,35 +3301,51 @@ def sd_edit_api():
         files = file_parts if file_parts else {}
 
         qr_text = data.pop("qr_text", None) or data.pop("qr_url", None)
-        qr_position = data.pop("qr_position", "bottom_right")
+        qr_position = data.pop("qr_position", "") or "auto"
         qr_label = data.pop("qr_label", "SCAN ME")
 
         # Multi-image Qwen edits can run 15+ minutes on the 4060.
         with httpx.Client(timeout=httpx.Timeout(1800.0, connect=30.0)) as client:
             resp = client.post(f"{PROXY_URL}/v1/images/edits", data=data, files=files, headers=get_proxy_headers())
             if resp.status_code == 200 and qr_text:
-                resp_json = resp.json()
-                if "data" in resp_json and len(resp_json["data"]) > 0:
-                    for item in resp_json["data"]:
-                        if "b64_json" in item:
-                            item["b64_json"] = embed_qr_code_onto_image(
-                                item["b64_json"], qr_text, position=qr_position, label=qr_label
-                            )
-                return jsonify(resp_json), 200
+                return jsonify(_with_qr_codes(resp.json(), qr_text, qr_position, qr_label)), 200
             return jsonify(resp.json()), resp.status_code
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+
+OCR_MAX_PAGES = int(os.getenv("OCR_MAX_PAGES", "20") or 20)
+_OCR_SCHEMA = {
+    "type": "object",
+    "properties": {key: {"type": "string"} for key in ("full_text", "headline", "subtext", "badge")},
+    "required": ["full_text", "headline", "subtext", "badge"],
+}
+
+
+def _ocr_fields(raw_text: str) -> dict[str, str]:
+    """The four fields from a model's answer; an answer in any other form counts as the full text."""
+    match = re.search(r"\{.*\}", raw_text, re.DOTALL)
+    try:
+        parsed = json.loads(match.group(0)) if match else None
+    except ValueError:
+        parsed = None
+    if not isinstance(parsed, dict):
+        parsed = {"full_text": raw_text}
+    return {key: str(parsed.get(key) or "").strip() for key in ("full_text", "headline", "subtext", "badge")}
+
+
+#: A reader may first have to wait for a picture that is being drawn on the same cards.
+_VISION_WAIT = 900.0
 
 
 @app.route("/api/vision/ocr", methods=["POST"])
 def vision_ocr_api():
     """Extract text and document structure (headlines, subtext, badges) using Qwen2.5-VL vision model."""
     import base64
-    import json
     from io import BytesIO
 
     import httpx
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     try:
         if "file" not in request.files and "image" not in request.files:
@@ -3287,95 +3355,94 @@ def vision_ocr_api():
         filename = file_obj.filename.lower()
         file_bytes = file_obj.read()
 
-        b64_image = None
+        def for_the_model(img):
+            # Small print is lost below this size; the model reads up to it without shrinking again.
+            img = img.convert("RGB")
+            img.thumbnail((1600, 1600))
+            buf = BytesIO()
+            img.save(buf, format="JPEG", quality=92)
+            return base64.b64encode(buf.getvalue()).decode("utf-8")
 
+        pages_left_out = 0
         if filename.endswith(".pdf"):
             try:
                 import fitz  # PyMuPDF
 
                 doc = fitz.open(stream=file_bytes, filetype="pdf")
-                page = doc.load_page(0)
-                pix = page.get_pixmap(dpi=150)
-                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                img.thumbnail((1024, 1024))
-                buf = BytesIO()
-                img.save(buf, format="JPEG", quality=85)
-                b64_image = base64.b64encode(buf.getvalue()).decode("utf-8")
+                pages = []
+                for number in range(min(len(doc), OCR_MAX_PAGES)):
+                    pix = doc.load_page(number).get_pixmap(dpi=150)
+                    pages.append(for_the_model(Image.frombytes("RGB", (pix.width, pix.height), pix.samples)))
+                pages_left_out = max(0, len(doc) - OCR_MAX_PAGES)
             except Exception as pdf_err:
                 return jsonify({"error": f"PDF processing error: {pdf_err}"}), 400
         else:
-            img = Image.open(BytesIO(file_bytes)).convert("RGB")
-            img.thumbnail((1024, 1024))
-            buf = BytesIO()
-            img.save(buf, format="JPEG", quality=85)
-            b64_image = base64.b64encode(buf.getvalue()).decode("utf-8")
+            pages = [for_the_model(ImageOps.exif_transpose(Image.open(BytesIO(file_bytes))))]
 
         prompt = (
             "You are an expert Document AI and OCR vision assistant.\n"
             "Analyze the uploaded image or document and perform text extraction and layout parsing.\n\n"
             "Respond ONLY with a valid JSON object with the following structure:\n"
             "{\n"
-            '  "full_text": "Complete extracted text from top to bottom...",\n'
+            '  "full_text": "Every word from top to bottom, exactly as written, with its line breaks",\n'
             '  "headline": "Main title or headline text found in the image",\n'
             '  "subtext": "Subtitle, body text, or event details",\n'
             '  "badge": "Badge, price tag, or call-to-action text (e.g. 50% OFF, GET TICKETS)"\n'
             "}"
         )
 
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_image}"}},
-                ],
-            }
-        ]
-
         model = (request.form.get("model") or request.args.get("model", "")).strip()
         if not model:
             return jsonify({"error": "'model' parameter is required"}), 400
 
         proxy_model = model.replace("--", ":") if ("--" in model and ":" not in model) else model
-        with httpx.Client(timeout=300.0) as client:
-            error_details = ""
-            raw_text = ""
-            try:
-                resp = client.post(
-                    f"{PROXY_URL}/v1/chat/completions",
-                    json={"model": proxy_model, "messages": messages, "max_tokens": 1000, "temperature": 0.1},
-                    headers=get_proxy_headers(),
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    raw_text = data["choices"][0]["message"]["content"]
-                else:
-                    error_details = f"Vision proxy returned HTTP {resp.status_code}: {resp.text[:200]}"
-            except Exception as exc:
-                error_details = str(exc)
+        with httpx.Client(timeout=_VISION_WAIT) as client:
+            read: list[dict] = []
+            raw_texts: list[str] = []
+            for number, page in enumerate(pages, 1):
+                raw_text, error_details = "", ""
+                content = [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{page}"}},
+                ]
+                try:
+                    resp = client.post(
+                        f"{PROXY_URL}/v1/chat/completions",
+                        json={
+                            "model": proxy_model,
+                            "messages": [{"role": "user", "content": content}],
+                            "max_tokens": 4000,
+                            "temperature": 0.1,
+                            # Copying words needs no thinking first, and thinking would use up the room.
+                            "chat_template_kwargs": {"enable_thinking": False},
+                            # The engine then writes nothing but these fields, properly quoted.
+                            "response_format": {"type": "json_schema", "json_schema": {
+                                "name": "page", "strict": True, "schema": _OCR_SCHEMA}},
+                        },
+                        headers=get_proxy_headers(),
+                    )
+                    if resp.status_code == 200:
+                        raw_text = resp.json()["choices"][0]["message"]["content"] or ""
+                    else:
+                        error_details = f"Vision proxy returned HTTP {resp.status_code}: {resp.text[:200]}"
+                except Exception as exc:
+                    error_details = str(exc)
 
-            if not raw_text or "not supported" in raw_text.lower():
-                return (
-                    jsonify(
-                        {
-                            "error": "Vision OCR extraction failed",
-                            "details": error_details or "Model produced empty or unsupported response.",
-                        }
-                    ),
-                    502,
-                )
+                refused = "{" not in raw_text and "not supported" in raw_text.lower()
+                if not raw_text or refused:
+                    return jsonify({
+                        "error": "Vision OCR extraction failed" + (f" on page {number}" if len(pages) > 1 else ""),
+                        "details": error_details or "Model produced empty or unsupported response.",
+                    }), 502
+                raw_texts.append(raw_text)
+                read.append(_ocr_fields(raw_text))
 
-            try:
-                clean_json = raw_text.strip()
-                if "```json" in clean_json:
-                    clean_json = clean_json.split("```json")[1].split("```")[0].strip()
-                elif "```" in clean_json:
-                    clean_json = clean_json.split("```")[1].split("```")[0].strip()
-                parsed = json.loads(clean_json)
-            except Exception:
-                parsed = {"full_text": raw_text, "headline": "", "subtext": "", "badge": ""}
-
-            return jsonify({"status": "success", "ocr_result": parsed, "raw_response": raw_text})
+        result = {key: next((r[key] for r in read if r[key]), "") for key in ("headline", "subtext", "badge")}
+        result["full_text"] = "\n\n".join(r["full_text"] for r in read if r["full_text"])
+        answer = {"status": "success", "ocr_result": result, "raw_response": "\n\n".join(raw_texts), "pages": len(pages)}
+        if pages_left_out:
+            answer["warning"] = f"Only the first {OCR_MAX_PAGES} pages were read; {pages_left_out} more were left out."
+        return jsonify(answer)
 
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -3387,13 +3454,15 @@ def text_compose_api():
     draw replacement text. Pure PIL/numpy - no diffusion model, pixel-exact.
 
     Form params: image (file), band ('y0:y1' inclusive), gap_above, gap_below,
-    text (omit for erase-only), font, font_size, color ('r,g,b'),
+    text (omit for erase-only), font, font_size (default: as large as fits),
+    color ('r,g,b' or '#rrggbb'), erase (0 keeps the picture behind the text),
     post (none|vintage), output_format (png|jpeg).
     """
     import base64
     from io import BytesIO
 
     from PIL import Image as PILImage
+    from PIL import ImageColor
 
     try:
         if "image" not in request.files:
@@ -3417,12 +3486,14 @@ def text_compose_api():
         gap_above = int(gap_above) if gap_above else y0 - 1
         gap_below = int(gap_below) if gap_below else y1 + 1
 
-        result = fill_band_deterministic(image, y0, y1 + 1, gap_above, gap_below)
+        keep_picture = (request.form.get("erase") or "1").strip().lower() in ("0", "false", "no")
+        result = image if keep_picture else fill_band_deterministic(image, y0, y1 + 1, gap_above, gap_below)
         text = request.form.get("text", "")
         if text:
             color_str = request.form.get("color", "255,255,255")
-            color = tuple(int(v) for v in color_str.split(","))
-            result = draw_text(result, text, (y0, y1 + 1), request.form.get("font"), None, color)
+            color = ImageColor.getrgb(color_str if color_str.startswith("#") else f"rgb({color_str})")[:3]
+            font_size = int(request.form.get("font_size") or 0) or None
+            result = draw_text(result, text, (y0, y1 + 1), request.form.get("font"), font_size, color)
 
         post = (request.form.get("post") or "none").strip()
         if post == "vintage":
@@ -3535,6 +3606,8 @@ def _anim_size(source: Mapping[str, Any]) -> tuple[int, int]:
 @app.route("/api/image/animate", methods=["GET"])
 def image_animate_status():
     """What this endpoint will accept, so the panel offers only what it can do."""
+    import imageanim
+
     return jsonify(
         {
             "kinds": [
@@ -3547,7 +3620,7 @@ def image_animate_status():
                 {
                     "id": "parallax",
                     "label": "Parallax drift",
-                    "note": "One still. Two depth planes from a cheap blur estimate.",
+                    "note": "One still. The camera glides sideways; near things move further than far ones.",
                     "needs_images": 1,
                 },
                 {
@@ -3570,9 +3643,9 @@ def image_animate_status():
                 "and it stays sharp where GIF is limited to 256 colours."
             ),
             "defaults": {
-                "size": [768, 768],
-                "frames": 48,
-                "duration_ms": 80,
+                "size": "auto",
+                "frames": 96,
+                "duration_ms": imageanim.DEFAULT_DURATION_MS,
                 "zoom_from": 1.0,
                 "zoom_to": 1.18,
                 "pan_x": 0.0,
@@ -3601,6 +3674,7 @@ def image_animate_render():
     Everything is validated before the first frame is rendered, so a rejected
     request costs nothing.
     """
+    import base64
     import time as _time
     from io import BytesIO
 
@@ -3627,34 +3701,11 @@ def image_animate_render():
         if fmt not in imageanim.ANIMATION_FORMATS:
             return jsonify({"error": f"format must be one of {', '.join(imageanim.ANIMATION_FORMATS)}"}), 400
 
-        width, height = _anim_size(source)
-        frames = _anim_int(source, "frames", 48)
+        frames = _anim_int(source, "frames", 96)
         duration_ms = _anim_int(source, "duration_ms", imageanim.DEFAULT_DURATION_MS)
         sprite_cols = _anim_int(source, "sprite_cols", 0)
         sprite_rows = _anim_int(source, "sprite_rows", 0)
 
-        if width < 16 or height < 16:
-            return jsonify({"error": "size must be at least 16x16"}), 400
-        if width > _ANIM_MAX_DIM or height > _ANIM_MAX_DIM:
-            return jsonify(
-                {"error": f"size must not exceed {_ANIM_MAX_DIM}x{_ANIM_MAX_DIM} per axis (asked {width}x{height})"}
-            ), 400
-        if frames < 2:
-            return jsonify({"error": "frames must be at least 2, or there is nothing to animate"}), 400
-        if frames > _ANIM_MAX_FRAMES:
-            return jsonify({"error": f"frames must not exceed {_ANIM_MAX_FRAMES} (asked {frames})"}), 400
-
-        total_pixels = width * height * frames
-        if total_pixels > _ANIM_MAX_TOTAL_PIXELS:
-            return jsonify(
-                {
-                    "error": (
-                        f"{frames} frames at {width}x{height} is {total_pixels / 1e6:.0f} megapixels, "
-                        f"over the {_ANIM_MAX_TOTAL_PIXELS / 1e6:.0f} megapixel budget. "
-                        "Fewer frames, or a smaller size."
-                    )
-                }
-            ), 400
         if kind == "sprite" and (sprite_cols < 1 or sprite_rows < 1):
             return jsonify({"error": "the sprite kind needs sprite_cols and sprite_rows"}), 400
 
@@ -3681,6 +3732,38 @@ def image_animate_render():
         if kind == "sprite" and len(images) > 1:
             return jsonify({"error": f"the sprite kind takes exactly 1 sheet, got {len(images)}"}), 400
 
+        # The picture's own shape unless the caller names a size; a fixed square cut the sides off.
+        asked_size = source.get("size") or source.get("width") or source.get("height")
+        if not asked_size or str(asked_size).strip().lower() == "auto":
+            one = images[0]
+            if kind == "sprite":
+                one = one.crop((0, 0, max(1, one.width // sprite_cols), max(1, one.height // sprite_rows)))
+            width, height = imageanim.size_like(one)
+        else:
+            width, height = _anim_size(source)
+
+        if width < 16 or height < 16:
+            return jsonify({"error": "size must be at least 16x16"}), 400
+        if width > _ANIM_MAX_DIM or height > _ANIM_MAX_DIM:
+            return jsonify(
+                {"error": f"size must not exceed {_ANIM_MAX_DIM}x{_ANIM_MAX_DIM} per axis (asked {width}x{height})"}
+            ), 400
+        if frames < 2:
+            return jsonify({"error": "frames must be at least 2, or there is nothing to animate"}), 400
+        if frames > _ANIM_MAX_FRAMES:
+            return jsonify({"error": f"frames must not exceed {_ANIM_MAX_FRAMES} (asked {frames})"}), 400
+
+        total_pixels = width * height * frames
+        if total_pixels > _ANIM_MAX_TOTAL_PIXELS:
+            return jsonify(
+                {
+                    "error": (
+                        f"{frames} frames at {width}x{height} is {total_pixels / 1e6:.0f} megapixels, "
+                        f"over the {_ANIM_MAX_TOTAL_PIXELS / 1e6:.0f} megapixel budget. "
+                        "Fewer frames, or a smaller size."
+                    )
+                }
+            ), 400
         spec = imageanim.AnimationSpec(
             kind=kind,
             size=(width, height),
@@ -3702,6 +3785,7 @@ def image_animate_render():
         started = _time.time()
         out = imageanim.build_animation(images, spec)
         blob = imageanim.encode_animation(out, spec)
+        data_uri = f"data:image/{fmt};base64,{base64.b64encode(blob).decode('ascii')}"
         elapsed = _time.time() - started
 
         stamp = _time.strftime("%Y%m%d-%H%M%S")
@@ -3713,7 +3797,7 @@ def image_animate_render():
             download_url = f"/api/artifacts/{name}"
         except OSError as e:
             # A disk problem must not discard the render the user just asked for.
-            return jsonify({"error": f"rendered, but could not save it: {e}", "data_uri": imageanim.animation_to_data_uri(out, spec)}), 500
+            return jsonify({"error": f"rendered, but could not save it: {e}", "data_uri": data_uri}), 500
 
         return jsonify(
             {
@@ -3728,7 +3812,7 @@ def image_animate_render():
                 "total_ms": len(out) * spec.duration_ms,
                 "bytes": len(blob),
                 "seconds": round(elapsed, 2),
-                "data_uri": imageanim.animation_to_data_uri(out, spec),
+                "data_uri": data_uri,
             }
         )
     except _BadNumber as e:
@@ -3759,8 +3843,8 @@ def _anim_named_artifacts(source: Mapping[str, Any]) -> list[Any]:
     names = [n for n in (source.get("artifact"), *(source.get("artifacts") or [])) if n]
     for name in names:
         out.append(_PILImage.open(_anim_artifact_path(str(name))))
-    blob = source.get("artifact_b64")
-    if blob:
+    blobs = source.get("artifact_b64") or []
+    for blob in blobs if isinstance(blobs, list) else [blobs]:
         raw = str(blob)
         if raw.startswith("data:"):
             _, _, raw = raw.partition(",")
@@ -3899,10 +3983,13 @@ def get_text_models():
     return jsonify({"models": combined})
 
 
+VISION_MODEL_WORDS = ("vl", "vision", "llava", "mmproj", "moondream", "cogvlm", "minicpm-v")
+
+
 @app.route("/api/models/vision")
 def get_vision_models():
     """Return only multimodal Vision-Language (VL) models capable of image analysis."""
-    vl_keywords = ("vl", "vision", "llava", "mmproj", "moondream", "cogvlm", "minicpm-v")
+    vl_keywords = VISION_MODEL_WORDS
 
     # Get all text/VL models
     all_models_resp = get_text_models()
@@ -3911,7 +3998,23 @@ def get_vision_models():
     # Filter strictly for Vision/VL models
     vision_models = [m for m in all_models if any(k in m.lower() for k in vl_keywords)]
 
-    # Sort vision models by parameter count descending (7b > 3b)
+    # The proxy knows which models have a picture encoder and which one is in memory; names do not tell.
+    in_memory: set[str] = set()
+    try:
+        import httpx
+
+        with httpx.Client(timeout=5.0) as client:
+            listed = client.get(f"{PROXY_URL}/v1/vision/models", headers=get_proxy_headers())
+        for entry in listed.json().get("data", []) if listed.status_code == 200 else []:
+            name = _canonical_model_name(entry["id"])
+            if name not in vision_models:
+                vision_models.append(name)
+            if entry.get("loaded"):
+                in_memory.add(name)
+    except Exception as e:
+        print(f"Warning: vision model list unavailable: {e}")
+
+    # The one in memory answers in seconds; after that by parameter count, largest first.
     def _sort_key(name: str) -> int:
         name_lower = name.lower()
         if "70b" in name_lower:
@@ -3928,7 +4031,7 @@ def get_vision_models():
             return 2
         return 1
 
-    vision_models.sort(key=_sort_key, reverse=True)
+    vision_models.sort(key=lambda name: (name in in_memory, _sort_key(name)), reverse=True)
     return jsonify({"models": vision_models})
 
 
@@ -4663,14 +4766,14 @@ def vision_describe_api():
         description = ""
         error_detail = None
 
-        with httpx.Client(timeout=300.0) as client:
+        with httpx.Client(timeout=_VISION_WAIT) as client:
             # Pre-warm / ensure model is loaded in proxy first
             with contextlib.suppress(Exception):
                 client.post(
                     f"{PROXY_URL}/admin/models/switch",
                     json={"model": proxy_model},
                     headers=get_proxy_headers(),
-                    timeout=300.0,
+                    timeout=_VISION_WAIT,
                 )
 
             try:
@@ -4681,6 +4784,7 @@ def vision_describe_api():
                         "messages": messages,
                         "max_tokens": 400,
                         "temperature": 0.2,
+                        "chat_template_kwargs": {"enable_thinking": False},
                     },
                     headers=get_proxy_headers(),
                 )
@@ -4739,7 +4843,7 @@ def vision_synthesize_edit_prompt_api():
                 ),
                 503,
             )
-        model = t_models[0]
+        model = _model_for_writing() or t_models[0]
 
     proxy_model = model.replace("--", ":") if ("--" in model and ":" not in model) else model
 
@@ -4747,20 +4851,6 @@ def vision_synthesize_edit_prompt_api():
     preserve_face = data.get("preserve_face", True)
     if "redesign" in style_preset.lower() or "change face" in style_preset.lower():
         preserve_face = False
-
-    # Style-to-strength mapping: face/identity edits need low strength; outfit changes medium; full transformations higher
-    _style_lower = style_preset.lower()
-    if any(k in _style_lower for k in ("retouch", "restore", "polish", "tone", "color grade")):
-        strength = 0.25
-    elif any(k in _style_lower for k in ("outfit", "style transform", "hair", "makeup", "accessory")):
-        strength = 0.40
-    elif any(k in _style_lower for k in ("background", "scene", "environment", "lighting")):
-        strength = 0.50
-    else:
-        strength = 0.55
-
-    if not preserve_face:
-        strength = max(strength, 0.65)
 
     negative = (
         "painting, illustration, cartoon, digital art, anime, drawing, sketch, watercolor, "
@@ -4855,7 +4945,6 @@ def vision_synthesize_edit_prompt_api():
                 {
                     "status": "success",
                     "master_prompt": master_prompt,
-                    "suggested_strength": strength,
                     "suggested_negative": negative,
                 }
             )
@@ -4869,7 +4958,6 @@ def vision_synthesize_edit_prompt_api():
             {
                 "status": "success",
                 "master_prompt": master_prompt,
-                "suggested_strength": strength,
                 "suggested_negative": negative,
             }
         )
@@ -8352,6 +8440,35 @@ def _get_currently_loaded_model():
     except Exception:
         pass
     return None
+
+
+def _model_for_writing() -> str | None:
+    """The language model to write with when nobody named one: the loaded one, else the one used last.
+
+    Straight after a picture none is loaded, because both need the cards. The one used last is the one this
+    machine is set up around, so asking for it loads nothing that would not have come back anyway.
+    """
+    import httpx
+
+    loaded = _get_currently_loaded_model()
+    if loaded and not _reads_pictures(loaded):
+        return loaded
+    proxy_url = _find_proxy_url()
+    if not proxy_url:
+        return None
+    try:
+        with httpx.Client(timeout=3.0) as client:
+            stats = client.get(f"{proxy_url}/admin/usage").json().get("model_stats") or {}
+        known = {_canonical_model_name(m) for m in get_text_models().get_json().get("models", [])}
+    except Exception:
+        return None
+    used = [(seen.get("last_loaded") or 0, name) for name, seen in stats.items()
+            if _canonical_model_name(name) in known and not _reads_pictures(name)]
+    return max(used)[1] if used else None
+
+
+def _reads_pictures(model: str) -> bool:
+    return any(word in model.lower() for word in VISION_MODEL_WORDS)
 
 
 @app.route("/api/routing/matrix", methods=["GET", "POST"])
