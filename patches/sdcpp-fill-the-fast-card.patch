@@ -1,0 +1,24 @@
+diff --git a/src/core/layer_split_partition.cpp b/src/core/layer_split_partition.cpp
+index 6429c66..cc9b20c 100644
+--- a/src/core/layer_split_partition.cpp
++++ b/src/core/layer_split_partition.cpp
+@@ -110,6 +110,19 @@ namespace sd {
+         if (!capacities_known || !graph_cut_layer_split_fits(segment_bytes, capacities, 1.0)) {
+             return capacities;
+         }
++        // SD_FIRST_CARD_FILL=0.9: the first card is the fastest one, so it is filled to that part of its
++        // capacity and only the rest goes to the slower cards. Without it, or when the model does not fit
++        // that way, every card gets the same fraction.
++        if (const char* wish = std::getenv("SD_FIRST_CARD_FILL")) {
++            const double part = std::atof(wish);
++            if (part > 0.0 && part <= 1.0) {
++                std::vector<int64_t> limits = capacities;
++                limits[0]                   = (int64_t)((double)capacities[0] * part);
++                if (graph_cut_layer_split_fits(segment_bytes, limits, 1.0)) {
++                    return limits;
++                }
++            }
++        }
+         double low  = 0.0;
+         double high = 1.0;
+         for (int i = 0; i < 32; i++) {

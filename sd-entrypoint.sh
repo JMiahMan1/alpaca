@@ -443,6 +443,9 @@ if [ -n "$ALL_CARDS" ]; then
     echo "[sd-entrypoint] Using every card at once: $ALL_CARDS"
     # shellcheck disable=SC2206
     CMD+=($ALL_CARDS)
+    # The newest card is the fastest: fill it, and give the others the rest of the model. A tenth of its
+    # room stays free on top of what the engine keeps for calculating.
+    export SD_FIRST_CARD_FILL="${SD_FIRST_CARD_FILL:-0.9}"
     KEPT_ARGS=$(without_card_options "$EXTRA_ARGS")
     [ "$(echo $KEPT_ARGS)" = "$(echo $EXTRA_ARGS)" ] || echo "[sd-entrypoint] Left out this model's own card settings: every picture uses every card."
     EXTRA_ARGS=$KEPT_ARGS
