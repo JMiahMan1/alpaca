@@ -296,12 +296,20 @@ class Router:
             entries.append(PlanEntry(route=route, provider=str(route.get("provider_id") or route.get("provider") or "")))
         return entries
 
-    def acquire(self, entry: PlanEntry, leases: LeaseManager | None, owner_id: str) -> bool:
-        """Per-provider concurrency lease. A route at its limit is skipped."""
+    def acquire(self, entry: PlanEntry, leases: LeaseManager | None, owner_id: str,
+                requester_lane: int | None = None, requester_priority: int | None = None) -> bool:
+        """Per-provider concurrency lease. A route at its limit is skipped.
+
+        ``requester_lane``/``requester_priority`` describe the requesting job so
+        the lease manager can refuse a less urgent job while a more urgent one
+        waits for this group (see ``LeaseManager.acquire``). Callers without job
+        context pass nothing and keep the plain grant behaviour.
+        """
         if leases is None:
             entry.status = "leased"
             return True
-        lease = leases.acquire(entry.concurrency_group, owner_id or f"job:{entry.route_id}")
+        lease = leases.acquire(entry.concurrency_group, owner_id or f"job:{entry.route_id}",
+                               requester_lane=requester_lane, requester_priority=requester_priority)
         if lease is None:
             entry.status = "skipped_capacity"
             return False

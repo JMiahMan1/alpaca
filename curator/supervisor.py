@@ -1415,6 +1415,37 @@ class Supervisor:
         self.store.execute(
             "UPDATE jobs SET state=?, updated_at=? WHERE id=?", (state, utc_now_iso(), job_id)
         )
+        # A job that reached a terminal state will never run again: its waiting
+        # notes must not keep protecting a provider slot.
+        if state in TERMINAL_STATES and self.leases is not None:
+            try:
+                self.leases.expire_job_notes(job_id)
+            except Exception:
+                log.exception("expiring waiting notes for terminal job %s failed", job_id)
+
+    def _note_wait(self, job_id: str, group: str, lane: int, priority: int,
+                   now_epoch: float | None = None) -> None:
+        """Record/renew this job's waiting note for ``group``; never fatal.
+
+        A strong-route wait is a job waiting for a slot of a provider group, so
+        it is noted with its lane, priority, and first-waited time. A failure to
+        write the note must not interrupt the wait or the attempt.
+        """
+        if self.leases is None or not job_id or not group:
+            return
+        try:
+            self.leases.note_wait(job_id, group, lane, priority, now_epoch=now_epoch)
+        except Exception:
+            log.exception("noting strong-route wait for job %s group %s failed", job_id, group)
+
+    def _clear_wait_note(self, job_id: str, group: str) -> None:
+        """Expire this job's waiting note for ``group``; never fatal."""
+        if self.leases is None or not job_id or not group:
+            return
+        try:
+            self.leases.expire_job_notes(job_id)
+        except Exception:
+            log.exception("clearing waiting note for job %s group %s failed", job_id, group)
 
     def close_superseded_needs_human(self, job_id: str) -> int:
         """Close ``needs_human`` jobs on the same worktree superseded by a completed job.
@@ -2166,7 +2197,10 @@ class Supervisor:
                      "cooldown_s": THROTTLE_COOLDOWN_S},
                 )
                 self.sleep(THROTTLE_COOLDOWN_S)
-            if not self.router.acquire(entry, self.leases, job_id):
+            job_lane = int(job.get("lane", 4) or 4)
+            job_priority = int(job.get("priority", 3) or 3)
+            if not self.router.acquire(entry, self.leases, job_id,
+                                       requester_lane=job_lane, requester_priority=job_priority):
                 # Capacity limit is BUSY (temporary)
                 busy_skips += 1
                 self.emit(
@@ -2193,19 +2227,30 @@ class Supervisor:
                     wait_deadline = wait_start + strong_route_wait_s
                     poll_interval_s = 2.0
                     acquired = False
-                    while self.clock() < wait_deadline:
-                        self._raise_if_stopped(job_id)
-                        self.sleep(poll_interval_s)
-                        # Try to acquire the strong route again
-                        if self.router.acquire(strong_route, self.leases, job_id):
-                            self.emit(
-                                job_id,
-                                "STRONG_ROUTE_ACQUIRED",
-                                {"native_id": strong_route.native_id, "waited_s": round(self.clock() - wait_start, 1)},
-                            )
-                            entry = strong_route
-                            acquired = True
-                            break
+                    # Note the wait so acquire protects the strong route's group for
+                    # this job; renewed on every poll and cleared when the wait ends.
+                    strong_group = strong_route.concurrency_group
+                    self._note_wait(job_id, strong_group, job_lane, job_priority, wait_start)
+                    try:
+                        while self.clock() < wait_deadline:
+                            self._raise_if_stopped(job_id)
+                            self.sleep(poll_interval_s)
+                            # Renew the note while still waiting, then try again.
+                            self._note_wait(job_id, strong_group, job_lane, job_priority, self.clock())
+                            if self.router.acquire(strong_route, self.leases, job_id,
+                                                   requester_lane=job_lane, requester_priority=job_priority):
+                                self.emit(
+                                    job_id,
+                                    "STRONG_ROUTE_ACQUIRED",
+                                    {"native_id": strong_route.native_id, "waited_s": round(self.clock() - wait_start, 1)},
+                                )
+                                entry = strong_route
+                                acquired = True
+                                break
+                    finally:
+                        # The wait is over (acquired, expired, or cancelled): the job
+                        # is no longer waiting for this group, so its note goes.
+                        self._clear_wait_note(job_id, strong_group)
                     if acquired:
                         strong_route_waited = True
                         # Fall through to attempt logic below

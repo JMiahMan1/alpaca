@@ -35,6 +35,12 @@ LOCAL_GPU_CAP = 1
 RECHECK_S = 180
 LEASE_TTL_S = 900
 
+# A waiting job's note is renewed while the job keeps waiting. A note that
+# has not been renewed for this long is stale (its job is gone, stuck, or the
+# wait ended without the note being cleared): acquire expires it and no
+# longer protects the slot for it.
+WAIT_NOTE_STALE_S = 120.0
+
 # How often the dispatcher re-evaluates the gates of queued entries. Leases
 # release and capacity changes happen outside the dispatcher (another process,
 # an expired lease, a recovery raise); without this tick a waiting job would
@@ -307,12 +313,19 @@ class LeaseManager:
         BEGIN IMMEDIATE transaction: two processes reading free slots at the
         same instant must not both take them.
 
-        Additionally, checking and writing waiting notes in the same transaction:
-        - A slot is never granted to a new owner when a more urgent waiter (lower
-          lane, or same lane but lower priority) is already waiting for this group,
-          unless the new requester is strictly more urgent than the existing waiter.
-        - A waiting note (lane, priority, waited_at) is persisted per job per group.
-        - A slot a job already holds is never taken away, and no attempt is interrupted.
+        Waiting notes are checked and cleared in the same transaction:
+        - A waiting note is recorded per job per group while the job waits for a
+          slot of this group (lane, priority, time since it first waited).
+        - A slot is never granted to a requester when a strictly more urgent job
+          that can use this group is waiting (lower lane, or same lane but lower
+          priority). The most urgent waiter wins the freed slot; the comparison
+          uses the requester's own lane/priority when provided.
+        - When the requester IS the waiter (it holds a note for this group) and no
+          strictly more urgent job waits, the slot is granted to it and its note is
+          cleared (promotion). A slot a job already holds is never taken away, and
+          no attempt is interrupted.
+        - A note that has not been renewed for ``WAIT_NOTE_STALE_S`` (2 minutes) is
+          stale: it is expired here and no longer protects the slot.
         """
         now = now_epoch if now_epoch is not None else self.clock()
         limit = self.capacity(group)
@@ -330,36 +343,49 @@ class LeaseManager:
                 if row["owner_id"] == owner_id:
                     return Lease(row["resource_id"], row["owner_id"], row["fencing_token"],
                                  row["expires_at"], row["heartbeat_at"])
-            if len(live) >= limit:
-                # Capacity full: check waiting notes before returning None.
-                # If a more urgent waiter is waiting, this new request must wait
-                # unless the new requester is strictly more urgent.
-                waiting_rows = conn.execute(
-                    "SELECT lane, priority, waited_at FROM waiting_notes WHERE group_id=? AND expired=0",
-                    (group,),
-                ).fetchall()
-                if waiting_rows and requester_lane is not None:
-                    # Determine the most urgent waiting job: lowest lane, then lowest priority.
-                    waiting_rows.sort(key=lambda r: (r[0], r[1]))  # lane ASC, priority ASC
-                    most_urgent_lane, most_urgent_priority, _ = waiting_rows[0]
-                    # Compare requester against the most urgent waiter.
-                    # Requester is more urgent if: lower lane, or same lane and higher priority.
-                    # Requester is less urgent if: higher lane, or same lane and lower priority.
-                    requester_more_urgent = (
-                        (requester_lane < most_urgent_lane) or
-                        (requester_lane == most_urgent_lane and
-                         requester_priority < most_urgent_priority)
+            # Expire stale notes (not renewed within the TTL) before comparing:
+            # a stale note no longer protects the slot.
+            self._expire_stale_notes_locked(conn, group, now)
+            waiting_rows = conn.execute(
+                "SELECT id, job_id, lane, priority, waited_at FROM waiting_notes "
+                "WHERE group_id=? AND expired=0",
+                (group,),
+            ).fetchall()
+            if waiting_rows:
+                # Most urgent waiter: lowest lane, then lowest priority.
+                waiting_rows.sort(key=lambda r: (r["lane"], r["priority"]))
+                most_urgent = waiting_rows[0]
+                # The requester is the waiter itself when it holds a note here.
+                own_note = next((r for r in waiting_rows if r["job_id"] == owner_id), None)
+                # Urgency to compare against the most urgent waiter: the waiter's
+                # own note when the requester is the waiter, else the requester's
+                # declared lane/priority. Without either there is nothing to
+                # compare (callers that pass no lane/priority keep the old
+                # grant behaviour rather than being refused blindly).
+                if own_note is not None:
+                    cmp_lane, cmp_priority = int(own_note["lane"]), int(own_note["priority"])
+                elif requester_lane is not None and requester_priority is not None:
+                    cmp_lane, cmp_priority = int(requester_lane), int(requester_priority)
+                else:
+                    cmp_lane = cmp_priority = None
+                if cmp_lane is not None:
+                    # Refuse only when a strictly more urgent waiter exists.
+                    # A tie (equal lane+priority) is not strictly more urgent.
+                    strictly_more_urgent = (
+                        cmp_lane > most_urgent["lane"]
+                        or (cmp_lane == most_urgent["lane"]
+                            and cmp_priority > most_urgent["priority"])
                     )
-                    # If the requester is less urgent than the waiter, refuse the new request.
-                    if not requester_more_urgent:
-                        # If the requester is the note's own job (same owner), promote it instead.
+                    if strictly_more_urgent:
+                        # A more urgent job waits for this group: do not take its slot.
                         return None
-                    # Requester is more urgent than the waiter: clear the waiter's note and grant the slot.
+                if own_note is not None:
+                    # Promotion: the waiter that waited gets the slot; clear its note.
                     conn.execute(
-                        "UPDATE waiting_notes SET expired=1 WHERE group_id=? AND lane=? AND priority=? AND expired=0",
-                        (group, most_urgent_lane, most_urgent_priority),
+                        "UPDATE waiting_notes SET expired=1, updated_at=? WHERE id=?",
+                        (_iso_from_epoch(now), own_note["id"]),
                     )
-                # No eligible waiter (or all expired, or requester_lane not provided); fall through.
+                # No strictly more urgent waiter (or requester is more urgent): grant.
             taken = {row["resource_id"] for row in live}
             for slot in range(1, limit + 1):
                 resource_id = f"slot:{group}:{slot}"
@@ -380,6 +406,59 @@ class LeaseManager:
                     self.record_success(group, at_full_capacity=at_full_capacity)
                 return Lease(resource_id, owner_id, token, expires_at, heartbeat_at)
         return None
+
+    def note_wait(self, job_id: str, group: str, lane: int, priority: int,
+                  now_epoch: float | None = None) -> bool:
+        """Record (or renew) the waiting note for ``job_id`` waiting on ``group``.
+
+        Creates the note when absent, refreshing its lane/priority/updated_at when
+        present so a long wait keeps its first-waited time. Returns True when a
+        note was written. Notes are only meaningful for a real job with a group;
+        an empty job_id or group is a no-op (the caller's job is simply not noted).
+        """
+        job_id = str(job_id or "")
+        group = str(group or "")
+        if not job_id or not group:
+            return False
+        now = now_epoch if now_epoch is not None else self.clock()
+        now_iso = _iso_from_epoch(now)
+        existing = self.store.fetchone(
+            "SELECT id FROM waiting_notes WHERE job_id=? AND group_id=?", (job_id, group)
+        )
+        if existing:
+            self.store.execute(
+                "UPDATE waiting_notes SET lane=?, priority=?, updated_at=?, expired=0 WHERE id=?",
+                (int(lane), int(priority), now_iso, existing["id"]),
+            )
+            return True
+        self.store.execute(
+            "INSERT INTO waiting_notes (id, job_id, group_id, lane, priority, waited_at, expired, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,0,?,?)",
+            (new_id("wait"), job_id, group, int(lane), int(priority), now_iso, now_iso, now_iso),
+        )
+        return True
+
+    def expire_job_notes(self, job_id: str) -> int:
+        """Expire every waiting note of ``job_id`` (job ended or was cancelled).
+
+        Returns the number of notes expired. Idempotent.
+        """
+        job_id = str(job_id or "")
+        if not job_id:
+            return 0
+        cursor = self.store.execute(
+            "UPDATE waiting_notes SET expired=1, updated_at=? WHERE job_id=? AND expired=0",
+            (utc_now_iso(), job_id),
+        )
+        return cursor.rowcount
+
+    def _expire_stale_notes_locked(self, conn, group: str, now: float) -> None:
+        """Expire this group's notes not renewed within ``WAIT_NOTE_STALE_S``."""
+        cutoff = _iso_from_epoch(now - WAIT_NOTE_STALE_S)
+        conn.execute(
+            "UPDATE waiting_notes SET expired=1 WHERE group_id=? AND expired=0 AND updated_at<?",
+            (group, cutoff),
+        )
 
     def acquire_worktree(self, worktree: str, owner_id: str, ttl_s: float = LEASE_TTL_S) -> Lease | None:
         """One job per worktree is a hard limit separate from provider caps."""
@@ -560,8 +639,13 @@ class JobDispatcher:
         thread_name_prefix: str = "curator-job",
         rescan_s: float = DISPATCH_RESCAN_S,
         max_active: int = 0,
+        now_fn: Callable[[], float] | None = None,
     ) -> None:
         self._leases = leases
+        # Clock for queue ordering and age-based priority. Tests inject a fake
+        # clock so ageing and note expiry are deterministic; production uses
+        # the wall clock.
+        self._now_fn = now_fn if now_fn is not None else time.time
         self._local_cap = max(1, int(local_cap))
         self._max_active = max(0, int(max_active))
         self._thread_name_prefix = thread_name_prefix
@@ -636,9 +720,9 @@ class JobDispatcher:
             for candidate in (str(group or ""), *(str(g or "") for g in groups)):
                 if candidate and candidate not in ordered_groups:
                     ordered_groups.append(candidate)
-            # Use wall-clock time for age; created_at is epoch seconds.
-            # If not provided, use current time.
-            queued_at = created_at if created_at > 0 else time.time()
+            # Use the dispatcher clock for age; created_at is epoch seconds.
+            # If not provided, use the current time.
+            queued_at = created_at if created_at > 0 else self._now_fn()
             entry = QueueEntry(
                 job_id=str(job_id or ""),
                 fn=fn,
@@ -666,12 +750,17 @@ class JobDispatcher:
 
         Only queued entries can be removed; a running job is cancelled through
         the supervisor, which interrupts its session and reconciles the state.
+        A cancelled job's waiting notes are expired: it will never run, so it
+        must not keep protecting a slot.
         """
         job_id = str(job_id or "")
         with self._lock:
             before = len(self._queued)
             self._queued = [e for e in self._queued if e.job_id != job_id]
-            return len(self._queued) < before
+            removed = len(self._queued) < before
+        if removed and self._leases is not None:
+            self._leases.expire_job_notes(job_id)
+        return removed
 
     def queued_ids(self) -> list[str]:
         with self._lock:
@@ -717,7 +806,7 @@ class JobDispatcher:
 
     def _sort_queued_locked(self) -> None:
         """Resumed jobs first, in the order they were created, then by (lane, effective_priority, queued_at)."""
-        now = time.time()
+        now = self._now_fn()
         self._queued.sort(key=lambda e: (0, 0, 0.0, e.queued_at) if e.resumed
                           else (1, e.lane, self._effective_priority(e, now), e.queued_at))
 
@@ -794,22 +883,10 @@ class JobDispatcher:
                 groups = entry.groups or ((entry.group,) if entry.group else ())
                 if groups and full.issuperset(groups):
                     return True
-                # Create waiting note if this job has been blocked and doesn't have one yet.
-                if entry.group and entry.lane is not None and entry.priority is not None:
-                    wait_key = f"wait:{entry.group}:{entry.job_id}"
-                    # Check if a waiting note already exists for this job+group.
-                    existing = self._leases.store.fetchone(
-                        "SELECT id FROM waiting_notes WHERE job_id=? AND group_id=?",
-                        (entry.job_id, entry.group),
-                    )
-                    if not existing:
-                        now_iso = utc_now_iso()
-                        self._leases.store.execute(
-                            "INSERT INTO waiting_notes (id, job_id, group_id, lane, priority, waited_at, expired, created_at, updated_at)"
-                            " VALUES (?,?,?,?,?,?,0,?,?)",
-                            (wait_key, entry.job_id, entry.group, entry.lane, entry.priority,
-                             now_iso, now_iso, now_iso),
-                        )
+                # The job is starting: its wait is over. Expire any waiting note
+                # it left behind so a running job never protects a slot it is no
+                # longer waiting for.
+                self._expire_job_notes(entry.job_id)
                 self._queued.remove(entry)
                 self._active[entry.seq] = entry
                 thread = threading.Thread(
@@ -821,43 +898,34 @@ class JobDispatcher:
                 entry.thread = thread
                 thread.start()
             elif code == "provider_capacity":
-                # Job is blocked by capacity; ensure a waiting note exists.
-                if entry.group and entry.lane is not None and entry.priority is not None:
-                    wait_key = f"wait:{entry.group}:{entry.job_id}"
-                    existing = self._leases.store.fetchone(
-                        "SELECT id FROM waiting_notes WHERE job_id=? AND group_id=?",
-                        (entry.job_id, entry.group),
-                    )
-                    if not existing:
-                        now_iso = utc_now_iso()
-                        self._leases.store.execute(
-                            "INSERT INTO waiting_notes (id, job_id, group_id, lane, priority, waited_at, expired, created_at, updated_at)"
-                            " VALUES (?,?,?,?,?,?,0,?,?)",
-                            (wait_key, entry.job_id, entry.group, entry.lane, entry.priority,
-                             now_iso, now_iso, now_iso),
+                # The job waits for a slot of a provider group: note the wait so
+                # acquire protects the group for it. Renewed on every pass while
+                # it keeps waiting (the note's first-waited time is preserved).
+                if self._leases is not None and entry.group and entry.job_id:
+                    try:
+                        self._leases.note_wait(
+                            entry.job_id, entry.group, entry.lane, entry.priority,
+                            now_epoch=self._now_fn(),
                         )
+                    except Exception:
+                        log.exception("waiting note for job %s group %s failed", entry.job_id, entry.group)
                 # Stay queued: do not remove or start this entry.
                 continue
             else:
-                # Some other block (worktree, max_active, etc.); make sure a waiting note exists
-                # only for provider-group contentions so as not to spam the table.
-                if entry.group and entry.lane is not None and entry.priority is not None:
-                    wait_key = f"wait:{entry.group}:{entry.job_id}"
-                    existing = self._leases.store.fetchone(
-                        "SELECT id FROM waiting_notes WHERE job_id=? AND group_id=?",
-                        (entry.job_id, entry.group),
-                    )
-                    if not existing:
-                        now_iso = utc_now_iso()
-                        self._leases.store.execute(
-                            "INSERT INTO waiting_notes (id, job_id, group_id, lane, priority, waited_at, expired, created_at, updated_at)"
-                            " VALUES (?,?,?,?,?,?,0,?,?)",
-                            (wait_key, entry.job_id, entry.group, entry.lane, entry.priority,
-                             now_iso, now_iso, now_iso),
-                        )
-                # Stay queued for this block type too.
+                # Some other block (worktree, max_active, local GPU, ...): the job
+                # is not waiting for a provider slot, so it gets no waiting note.
+                # Stay queued for this block type.
                 continue
         return False
+
+    def _expire_job_notes(self, job_id: str) -> None:
+        """Expire the waiting notes of ``job_id``; never fatal to dispatching."""
+        if self._leases is None or not job_id:
+            return
+        try:
+            self._leases.expire_job_notes(job_id)
+        except Exception:
+            log.exception("expiring waiting notes for job %s failed", job_id)
 
     def _maintenance_drain_active(self) -> bool:
         """Check if maintenance drain is active."""
