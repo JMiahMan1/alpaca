@@ -528,3 +528,38 @@ def test_the_default_size_is_the_same_everywhere_it_is_written():
     line = next((s for s in js.splitlines() if "getElementById('sd-recipe-size')" in s), None)
     assert line is not None, "the recipe submit handler no longer reads sd-recipe-size"
     assert f"'{size}'" in line, f"the JS fallback disagrees with the proxy default {size}: {line.strip()}"
+
+
+EDIT_MODEL = "qwen-image-edit-rapid-aio:q4_k"
+
+
+def test_an_instruction_model_draws_the_edit_new():
+    """Starting from the photo kept its daylight and its faces, whatever was asked."""
+    data = {"prompt": "make it night"}
+    proxy.start_edit_from_scratch(data, EDIT_MODEL)
+    assert data["strength"] == "1.0"
+    recipe, _ = proxy._apply_edit_preset({"preset": "edit.background", "prompt": "a beach"}, 1, EDIT_MODEL)
+    assert "strength" not in recipe
+
+
+def test_a_chosen_strength_is_respected_and_other_models_keep_the_photo():
+    chosen = {"prompt": "softer skin", "strength": "0.3"}
+    proxy.start_edit_from_scratch(chosen, EDIT_MODEL)
+    assert chosen["strength"] == "0.3"
+    other = {"prompt": "make it night"}
+    proxy.start_edit_from_scratch(other, "sdxl-base")
+    assert "strength" not in other
+
+
+def test_the_photos_get_the_names_the_model_knows():
+    name = proxy.name_pictures_like_the_model
+    assert name("Edit <image1> using <image2>.", EDIT_MODEL, 2) == "Edit Picture 1 using Picture 2."
+    assert name("the man from image 2 in photo 1", EDIT_MODEL, 2) == "the man from Picture 2 in Picture 1"
+    assert name("an image 2 metres wide", EDIT_MODEL, 1) == "an image 2 metres wide"
+    assert name("Edit <image1>.", "sdxl-base", 1) == "Edit <image1>."
+
+
+def test_the_page_leaves_the_strength_to_the_server():
+    js = _repo_file("web", "static", "js", "dashboard.js").read_text()
+    assert "!strength.dataset.auto" in js
+    assert 'data-strength="auto"' in _repo_file("web", "templates", "index.html").read_text()

@@ -1968,6 +1968,8 @@
                                             <div>
                                                 <label class="control-label" style="font-size:0.7rem; color:#e2e8f0; display:block; margin-bottom:0.2rem;">Badge Position</label>
                                                 <select id="sd-flyer-qr-position" style="width:100%; background:#1e293b; color:white; border:1px solid var(--border-color); padding:0.35rem 0.5rem; border-radius:6px; font-size:0.78rem;">
+                                                    <option value="auto">Automatic (never over text)</option>
+                                                    <option value="below">Strip below the flyer</option>
                                                     <option value="bottom_right">Bottom Right</option>
                                                     <option value="bottom_left">Bottom Left</option>
                                                     <option value="bottom_center">Bottom Center</option>
@@ -2116,22 +2118,17 @@
                                     <!-- Intuitive Denoising Control Box -->
                                     <div style="background:#090d16; padding:0.75rem; border-radius:8px; border:1px solid rgba(255,255,255,0.08);">
                                         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.35rem;">
-                                            <label class="control-label" style="font-size:0.78rem; font-weight:600; color:#e2e8f0; margin:0;">
-                                                Denoising Strength: <span id="sd-strength-val" style="color:#38bdf8; font-weight:700;">0.45</span>
+                                            <label class="control-label" for="sd-edit-strength" style="font-size:0.78rem; font-weight:600; color:#e2e8f0; margin:0;">
+                                                How much may change: <span id="sd-strength-val" style="color:#38bdf8; font-weight:700;">Automatic</span>
                                             </label>
-                                            <span id="sd-strength-guide" style="font-size:0.72rem; color:#94a3b8;">Balanced Edit (Enhance skin & lighting)</span>
+                                            <span id="sd-strength-guide" style="font-size:0.72rem; color:#94a3b8;">Does what you ask and keeps the rest</span>
                                         </div>
-                                        <input type="range" id="sd-edit-strength" value="0.45" step="0.05" min="0.10" max="0.95" style="width:100%; margin-bottom:0.5rem; accent-color:#38bdf8;">
-                                        
-                                        <div class="sd-strength-preset-row" style="margin-bottom:0.35rem;">
-                                            <button type="button" class="btn btn-secondary sd-strength-preset" data-strength="0.20">Face-Safe 0.20</button>
-                                            <button type="button" class="btn btn-secondary sd-strength-preset" data-strength="0.30">Retouch 0.30</button>
-                                            <button type="button" class="btn btn-secondary sd-strength-preset active" data-strength="0.45">Balanced 0.45</button>
-                                        </div>
+                                        <input type="range" id="sd-edit-strength" value="1" step="0.05" min="0.10" max="1" style="width:100%; margin-bottom:0.5rem; accent-color:#38bdf8;">
+
                                         <div class="sd-strength-preset-row">
-                                            <button type="button" class="btn btn-secondary sd-strength-preset" data-strength="0.55">Outfit 0.55</button>
-                                            <button type="button" class="btn btn-secondary sd-strength-preset" data-strength="0.65">Scene 0.65</button>
-                                            <button type="button" class="btn btn-secondary sd-strength-preset" data-strength="0.80">Heavy 0.80</button>
+                                            <button type="button" class="btn btn-secondary sd-strength-preset active" data-strength="auto">Automatic</button>
+                                            <button type="button" class="btn btn-secondary sd-strength-preset" data-strength="0.30">Light retouch</button>
+                                            <button type="button" class="btn btn-secondary sd-strength-preset" data-strength="0.55">Stay close to the photo</button>
                                         </div>
                                     </div>
 

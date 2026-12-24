@@ -6425,6 +6425,35 @@ def fill_image_defaults(data: dict[str, Any], model_name: str, as_text: bool = F
             data[key] = str(value) if as_text else value
 
 
+def start_edit_from_scratch(data: dict[str, Any], model_name: str) -> None:
+    """Let an instruction model draw the edit new instead of painting over the photo.
+
+    The engine always uses the first photo as the starting picture and leaves a
+    quarter of it standing unless told otherwise. A model that reads the photo as a
+    reference does not need that, and it kept the old light, faces and shapes in
+    place: "make it night" stayed day. A strength the caller chose is respected.
+    """
+    if not _is_reference_model(model_name) or "<sd_cpp_extra_args>" in str(data.get("prompt") or ""):
+        return
+    if data.get("strength") in (None, ""):
+        data["strength"] = "1.0"
+
+
+_PICTURE_NAME_RE = re.compile(r"<image ?([1-9])>|\b(?:image|photo) ([1-9])\b", re.IGNORECASE)
+
+
+def name_pictures_like_the_model(prompt: str, model_name: str, count: int) -> str:
+    """Call the photos what the model was taught to call them: "Picture 1", "Picture 2"."""
+    if _model_family(model_name) != "qwen-image" or not _is_reference_model(model_name):
+        return prompt
+
+    def named(match: re.Match[str]) -> str:
+        number = int(match.group(1) or match.group(2))
+        return f"Picture {number}" if number <= count else match.group(0)
+
+    return _PICTURE_NAME_RE.sub(named, prompt)
+
+
 def picture_dimensions(content: bytes) -> tuple[int, int] | None:
     """Width and height from the first bytes of a PNG, JPEG or WebP file."""
     if content[:8] == b"\x89PNG\r\n\x1a\n" and len(content) >= 24:
@@ -6748,7 +6777,6 @@ _EDIT_RECIPE_DEFAULTS = {
     # image_model_defaults), so the same recipe is right for every model.
     "size": "auto",
     "n": "1",
-    "strength": "0.85",
     "sampler": "euler",
     "scheduler": "simple",
     "negative_prompt": "",
@@ -7898,6 +7926,8 @@ async def edit_images(request: Request) -> Response:
         photo = next((part[1] for key, part in files if key in ("image", "image[]")), b"")
         data["size"] = size_like_the_photo(photo)
     fill_image_defaults(data, requested_model, as_text=True)
+    start_edit_from_scratch(data, requested_model)
+    data["prompt"] = name_pictures_like_the_model(str(data.get("prompt") or ""), requested_model, image_count)
 
     try:
         n_val = int(str(data.get("n", "1")))

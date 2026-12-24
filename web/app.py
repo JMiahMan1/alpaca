@@ -3103,10 +3103,54 @@ def sd_load_api():
         return jsonify({"error": str(e)}), 500
 
 
-def embed_qr_code_onto_image(
-    b64_image_str: str, qr_text: str, position: str = "bottom_right", label: str = "SCAN ME"
-) -> str:
-    """Put a scannable QR code on a white card on the picture; raises ValueError when that is not possible."""
+def _detail(picture, box: tuple[int, int, int, int]) -> float:
+    """The share of a part of the picture that is edges: writing and objects score high, sky and walls low."""
+    from PIL import ImageFilter
+
+    # The outermost pixels are left out: the filter copies them unchanged, which would count as edges.
+    edges = picture.crop(box).convert("L").filter(ImageFilter.FIND_EDGES)
+    edges = edges.crop((1, 1, edges.width - 1, edges.height - 1))
+    return sum(edges.histogram()[40:]) / max(1, edges.width * edges.height)
+
+
+def _on_a_strip_below(picture, code, label: str):
+    """The picture with a strip in its own colour underneath that holds the code and large words beside it."""
+    from PIL import Image, ImageDraw, ImageFont, ImageStat
+
+    width, height = picture.size
+    foot = picture.crop((0, height - max(1, height // 40), width, height))
+    colour = tuple(round(c) for c in ImageStat.Stat(foot).median)
+    ink = "white" if sum(c * w for c, w in zip(colour, (0.299, 0.587, 0.114), strict=True)) < 140 else (15, 23, 42)
+    gap = round(min(width, height) * 0.03)
+    out = Image.new("RGB", (width, height + code.height + 2 * gap), colour)
+    out.paste(picture, (0, 0))
+    room = width - code.width - 3 * gap
+    size = max(14, code.height // 3)
+    font = ImageFont.load_default(size=size)
+    while label and size > 12 and font.getlength(label) > room:
+        size -= 1
+        font = ImageFont.load_default(size=size)
+    words = round(font.getlength(label)) if label else 0
+    x = (width - code.width - (words + gap if label else 0)) // 2
+    if label:
+        ImageDraw.Draw(out).text((x, height + gap + code.height // 2), label, fill=ink, anchor="lm", font=font)
+        x += words + gap
+    corners = Image.new("L", code.size, 0)
+    ImageDraw.Draw(corners).rounded_rectangle((0, 0, code.width - 1, code.height - 1), radius=code.width // 20, fill=255)
+    out.paste(code, (x, height + gap), corners)
+    return out
+
+
+# Above this share of edges a corner holds something that must not be covered.
+_BUSY_CORNER = 0.03
+
+
+def embed_qr_code_onto_image(b64_image_str: str, qr_text: str, position: str = "auto", label: str = "SCAN ME") -> str:
+    """Put a scannable QR code on the picture; raises ValueError when that is not possible.
+
+    ``auto`` takes the emptiest corner, and when every corner holds something the picture
+    gets a strip underneath: a code over the date or the address spoils the flyer.
+    """
     import base64
     from io import BytesIO
 
@@ -3148,9 +3192,23 @@ def embed_qr_code_onto_image(
     ImageDraw.Draw(corners).rounded_rectangle((0, 0, card.width - 1, card.height - 1), radius=2 * module, fill=255)
 
     margin = round(min(bw, bh) * 0.035)
-    x = {"left": margin, "center": (bw - card.width) // 2}.get(position.rpartition("_")[2], bw - card.width - margin)
-    y = margin if position.startswith("top") else bh - card.height - margin
-    base_img.paste(card, (x, y), corners)
+
+    def corner(name: str) -> tuple[int, int]:
+        x = {"left": margin, "center": (bw - card.width) // 2}.get(name.rpartition("_")[2], bw - card.width - margin)
+        return x, margin if name.startswith("top") else bh - card.height - margin
+
+    if position == "auto":
+        detail = {}
+        for name in ("bottom_right", "bottom_left", "top_right", "top_left"):
+            x, y = corner(name)
+            detail[name] = _detail(base_img, (x, y, x + card.width, y + card.height))
+        position = min(detail, key=detail.__getitem__)
+        if detail[position] > _BUSY_CORNER:
+            position = "below"
+    if position == "below":
+        base_img = _on_a_strip_below(base_img, code, label)
+    else:
+        base_img.paste(card, corner(position), corners)
 
     buf = BytesIO()
     base_img.save(buf, format="PNG")
@@ -3178,7 +3236,7 @@ def sd_generate_api():
 
     data = request.get_json() or {}
     qr_text = data.pop("qr_text", None) or data.pop("qr_url", None)
-    qr_position = data.pop("qr_position", "bottom_right")
+    qr_position = data.pop("qr_position", "") or "auto"
     qr_label = data.pop("qr_label", "SCAN ME")
 
     try:
@@ -3243,7 +3301,7 @@ def sd_edit_api():
         files = file_parts if file_parts else {}
 
         qr_text = data.pop("qr_text", None) or data.pop("qr_url", None)
-        qr_position = data.pop("qr_position", "bottom_right")
+        qr_position = data.pop("qr_position", "") or "auto"
         qr_label = data.pop("qr_label", "SCAN ME")
 
         # Multi-image Qwen edits can run 15+ minutes on the 4060.
@@ -4784,20 +4842,6 @@ def vision_synthesize_edit_prompt_api():
     if "redesign" in style_preset.lower() or "change face" in style_preset.lower():
         preserve_face = False
 
-    # Style-to-strength mapping: face/identity edits need low strength; outfit changes medium; full transformations higher
-    _style_lower = style_preset.lower()
-    if any(k in _style_lower for k in ("retouch", "restore", "polish", "tone", "color grade")):
-        strength = 0.25
-    elif any(k in _style_lower for k in ("outfit", "style transform", "hair", "makeup", "accessory")):
-        strength = 0.40
-    elif any(k in _style_lower for k in ("background", "scene", "environment", "lighting")):
-        strength = 0.50
-    else:
-        strength = 0.55
-
-    if not preserve_face:
-        strength = max(strength, 0.65)
-
     negative = (
         "painting, illustration, cartoon, digital art, anime, drawing, sketch, watercolor, "
         "oil painting, rendered, CGI, 3D render, plastic skin, airbrushed, doll, "
@@ -4891,7 +4935,6 @@ def vision_synthesize_edit_prompt_api():
                 {
                     "status": "success",
                     "master_prompt": master_prompt,
-                    "suggested_strength": strength,
                     "suggested_negative": negative,
                 }
             )
@@ -4905,7 +4948,6 @@ def vision_synthesize_edit_prompt_api():
             {
                 "status": "success",
                 "master_prompt": master_prompt,
-                "suggested_strength": strength,
                 "suggested_negative": negative,
             }
         )

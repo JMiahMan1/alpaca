@@ -597,3 +597,47 @@ def test_sd_status_reports_offline_rather_than_erroring(client):
 def test_sd_get_routes_reject_post(client):
     for route in ("/api/sd/models", "/api/sd/capabilities", "/api/sd/presets", "/api/sd/status"):
         assert client.post(route, json={}).status_code == 405
+
+
+def _b64(picture):
+    out = io.BytesIO()
+    picture.save(out, format="PNG")
+    return base64.b64encode(out.getvalue()).decode()
+
+
+def _with_code(picture, **options):
+    from PIL import Image
+
+    from web.app import embed_qr_code_onto_image
+
+    return Image.open(io.BytesIO(base64.b64decode(embed_qr_code_onto_image(_b64(picture), "https://x.test", **options))))
+
+
+def _written(places):
+    """A flyer with writing at the given places."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    flyer = Image.new("RGB", (832, 1216), (20, 20, 60))
+    for x, y in places:
+        ImageDraw.Draw(flyer).text((x, y), "DOORS OPEN\nSATURDAY\n10 AM", fill="white", font=ImageFont.load_default(size=44))
+    return flyer
+
+
+def test_the_code_goes_where_nothing_is_written():
+    from PIL import ImageChops
+
+    flyer = _written([(560, 1010), (560, 40), (40, 40)])
+    out = _with_code(flyer)
+    assert out.size == flyer.size
+    _left, top, right, _bottom = ImageChops.difference(out.convert("RGB"), flyer).getbbox()
+    assert right < 416 and top > 608, "bottom left is the only empty corner"
+
+
+def test_a_flyer_that_is_full_gets_a_strip_and_stays_whole():
+    from PIL import ImageChops
+
+    flyer = _written([(560, 1010), (560, 40), (40, 40), (40, 1010)])
+    out = _with_code(flyer).convert("RGB")
+    assert out.width == flyer.width and out.height > flyer.height
+    assert ImageChops.difference(out.crop((0, 0, *flyer.size)), flyer).getbbox() is None
+    assert out.getpixel((2, out.height - 2)) == (20, 20, 60), "the strip has the colour of the flyer"

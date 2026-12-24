@@ -1129,7 +1129,6 @@ document.addEventListener('DOMContentLoaded', () => {
     // Image-to-Prompt Assistant Logic
     let currentPromptgenFile = null;
     let synthesizedMasterPrompt = '';
-    let synthesizedSuggestedStrength = 0.55;
     let synthesizedSuggestedNegative = '';
 
     const promptgenDropzone = document.getElementById('sd-promptgen-dropzone');
@@ -1271,10 +1270,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 const data = await res.json();
                 if (res.ok && data.master_prompt) {
                     synthesizedMasterPrompt = data.master_prompt;
-                    synthesizedSuggestedStrength = data.suggested_strength ?? 0.55;
                     synthesizedSuggestedNegative = data.suggested_negative ?? '';
                     if (promptgenResultPrompt) promptgenResultPrompt.textContent = data.master_prompt;
-                    if (promptgenStatus) promptgenStatus.textContent = `✅ Master prompt ready! (strength: ${synthesizedSuggestedStrength})`;
+                    if (promptgenStatus) promptgenStatus.textContent = `✅ Master prompt ready!`;
                 } else {
                     if (promptgenStatus) promptgenStatus.textContent = `❌ Error: ${data.error || 'Failed'}`;
                 }
@@ -1304,31 +1302,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 photoPresetSel.value = 'custom';
             }
 
-            // 2b. Apply suggested strength from synthesis response
-            const photoStrengthInput = document.getElementById('sd-edit-strength');
-            const photoStrengthVal = document.getElementById('sd-strength-val');
-            if (photoStrengthInput && synthesizedSuggestedStrength) {
-                photoStrengthInput.value = synthesizedSuggestedStrength;
-                if (photoStrengthVal) photoStrengthVal.textContent = synthesizedSuggestedStrength;
-                // Highlight the closest strength preset button
-                const presetBtns = Array.from(document.querySelectorAll('.sd-strength-preset'));
-                let closest = null, closestDist = Infinity;
-                presetBtns.forEach(btn => {
-                    const dist = Math.abs(parseFloat(btn.dataset.strength) - parseFloat(synthesizedSuggestedStrength));
-                    if (dist < closestDist) { closestDist = dist; closest = btn; }
-                });
-                presetBtns.forEach(btn => {
-                    if (btn === closest) {
-                        btn.classList.add('active');
-                        btn.style.background = '#38bdf8';
-                        btn.style.borderColor = '#38bdf8';
-                    } else {
-                        btn.classList.remove('active');
-                        btn.style.background = '#1e293b';
-                        btn.style.borderColor = 'var(--border-color)';
-                    }
-                });
-            }
+            // 2b. The written instruction decides how much changes.
+            document.querySelector('.sd-strength-preset[data-strength="auto"]')?.click();
 
             // 2c. Apply suggested negative prompt from synthesis response
             const photoNegativeInput = document.getElementById('sd-edit-negative');
@@ -1459,7 +1434,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (qrEnable && qrEnable.checked && qrUrl && qrUrl.value.trim()) {
                 payload.qr_url = qrUrl.value.trim();
-                payload.qr_position = qrPosition ? qrPosition.value : 'bottom_right';
+                payload.qr_position = qrPosition ? qrPosition.value : 'auto';
                 payload.qr_label = qrLabel ? qrLabel.value.trim() : 'SCAN ME';
             }
 
@@ -1530,14 +1505,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (p) {
                 if (photoPromptInput) photoPromptInput.value = p.prompt;
                 if (photoNegativeInput) photoNegativeInput.value = p.negative;
-                if (photoStrengthInput) {
-                    photoStrengthInput.value = p.strength;
-                    if (photoStrengthVal) photoStrengthVal.textContent = p.strength;
-                }
-                strengthButtons.forEach(btn => {
-                    if (parseFloat(btn.dataset.strength) === p.strength) btn.classList.add('active');
-                    else btn.classList.remove('active');
-                });
+                setEditStrength(p.strength);
             }
         });
     }
@@ -1955,41 +1923,32 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     const strengthGuide = document.getElementById('sd-strength-guide');
-    const strengthGuides = {
-        0.25: 'Subtle Retouch (Enhance skin & remove minor blemishes)',
-        0.45: 'Balanced Edit (Modify subject details, outfit, studio lighting)',
-        0.65: 'Medium Style Refresh (Change background, color style, theme)',
-        0.85: 'Heavy Reimagine (Transform photo composition & style)'
-    };
 
-    function updateStrengthLabel(val) {
-        if (photoStrengthVal) photoStrengthVal.textContent = val;
-        if (strengthGuide) {
-            const v = parseFloat(val);
-            let text = 'Custom Strength';
-            if (v <= 0.3) text = strengthGuides[0.25];
-            else if (v <= 0.55) text = strengthGuides[0.45];
-            else if (v <= 0.75) text = strengthGuides[0.65];
-            else text = strengthGuides[0.85];
-            strengthGuide.textContent = text;
+    // 'auto' leaves the choice to the server: an instruction model draws the edit new.
+    // Any number starts from the photo itself, which suits light retouching only.
+    function setEditStrength(value) {
+        const auto = value === 'auto' || value === undefined || value === null;
+        const v = auto ? 1 : parseFloat(value);
+        if (photoStrengthInput) {
+            photoStrengthInput.dataset.auto = auto ? '1' : '';
+            photoStrengthInput.value = v;
         }
+        if (photoStrengthVal) photoStrengthVal.textContent = auto ? 'Automatic' : `${Math.round(v * 100)} %`;
+        if (strengthGuide) {
+            strengthGuide.textContent = auto ? 'Does what you ask and keeps the rest'
+                : v <= 0.35 ? 'Touches up skin, colour and sharpness only'
+                : v <= 0.75 ? 'Small changes; big ones may be ignored'
+                : 'Free to change light, place and faces';
+        }
+        strengthButtons.forEach(b => b.classList.toggle('active',
+            auto ? b.dataset.strength === 'auto' : parseFloat(b.dataset.strength) === v));
     }
+    setEditStrength('auto');
 
     if (photoStrengthInput) {
-        photoStrengthInput.addEventListener('input', () => {
-            updateStrengthLabel(photoStrengthInput.value);
-        });
+        photoStrengthInput.addEventListener('input', () => setEditStrength(photoStrengthInput.value));
     }
-
-    strengthButtons.forEach(btn => {
-        btn.addEventListener('click', () => {
-            const val = parseFloat(btn.dataset.strength);
-            if (photoStrengthInput) photoStrengthInput.value = val;
-            updateStrengthLabel(val);
-            strengthButtons.forEach(b => b.classList.remove('active'));
-            btn.classList.add('active');
-        });
-    });
+    strengthButtons.forEach(btn => btn.addEventListener('click', () => setEditStrength(btn.dataset.strength)));
 
     // Interactive Canvas Text & Typography Studio Engine
     const canvasElem = document.getElementById('sd-text-canvas');
@@ -2281,7 +2240,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const prompt = document.getElementById('sd-edit-prompt').value.trim();
             const size = document.getElementById('sd-edit-size').value.trim();
             const n = document.getElementById('sd-edit-n').value;
-            const strength = document.getElementById('sd-edit-strength').value;
+            const strength = document.getElementById('sd-edit-strength');
             const negative = document.getElementById('sd-edit-negative').value.trim();
             const steps = document.getElementById('sd-edit-steps');
             const files = Array.from((fileInput && fileInput.files) || []);
@@ -2299,7 +2258,7 @@ document.addEventListener('DOMContentLoaded', () => {
             fd.append('prompt', prompt);
             fd.append('size', size);
             fd.append('n', n);
-            fd.append('strength', String(parseFloat(strength) || 0.45));
+            if (strength && !strength.dataset.auto) fd.append('strength', strength.value);
             const stepVal = steps ? parseInt(steps.value, 10) : 0;
             if (stepVal > 0) fd.append('steps', String(stepVal));
             if (negative) fd.append('negative_prompt', negative);
