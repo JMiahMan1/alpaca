@@ -70,7 +70,6 @@ def run(
     random.seed(4)
     shot_set = set(shots)
     n = 0
-    drawn = -1
     held: dict[int, int] = {}
     info: dict[str, Any] = {
         "frames": 0,
@@ -80,7 +79,7 @@ def run(
     }
     last: bytes | None = None
     start_time = time.monotonic()
-    current_frame_id = -1  # Guard: one frame increment per distinct frame identity
+    last_counted_frame = -1  # Guard: one frame increment per distinct frame identity
 
     def _finish_now(exit_code: int = 0) -> None:
         _emit_json(info)
@@ -181,19 +180,19 @@ def run(
         return pygame.image.tobytes(small, "RGB")
 
     def step(*_args: Any) -> None:
-        nonlocal n, last, current_frame_id
+        nonlocal n, last, last_counted_frame
         # Guard: one frame increment per distinct frame.
         # flip/update/event wrappers may call step() multiple times per frame.
         # Track the last frame number we've counted so subsequent calls in the
         # same frame are no-ops.
-        if current_frame_id >= 0 and n == current_frame_id:
+        if last_counted_frame >= 0 and n == last_counted_frame + 1:
             return
         if max_wall_s > 0 and (time.monotonic() - start_time) >= max_wall_s:
             info["timed_out"] = True
             info["error"] = f"wall clock deadline exceeded ({max_wall_s:g}s)"
             _finish_now(0)
         n += 1
-        current_frame_id = n
+        last_counted_frame = n
         info["frames"] = n
         need_pic = (n % SAMPLE_EVERY == 0) or (n in shot_set)
         s = picture() if need_pic else pygame.display.get_surface()
@@ -252,11 +251,9 @@ def run(
 
     def _polled(real: Any) -> Any:
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
-            nonlocal drawn
-            # Track that we've seen frame n (before step() potentially increments it)
-            if drawn != n:
-                step()
-                drawn = n
+            # step() has its own guard using current_frame_id to prevent
+            # double-counting when multiple wrappers (flip/update/event) call it
+            step()
             return real(*args, **kwargs)
 
         return _wrapped
