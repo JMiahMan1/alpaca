@@ -342,6 +342,14 @@ def rank_reviewer_routes(
         privacy=privacy,
     )
     routes = list(curator.catalog.routes())
+    # Of the local models only the household's own, before anything is chosen: loading another one takes
+    # the voice assistant away. Filtered later, the choice after a long wait still took the others.
+    household = household_chat_models()
+    if household is not None:
+        routes = [
+            r for r in routes
+            if str(r.get("privacy_class") or "") != "local" or _native_id(r).split("/", 1)[-1] in household
+        ]
 
     # One probe-state pass for everything: the policy call, the health helpers,
     # and the verified/unknown boost all read this single dict. A route without
@@ -407,11 +415,6 @@ def rank_reviewer_routes(
     authors_only = all(_native_id(r) in authors for r in hosted)
     if hosted and not authors_only:
         candidates = hosted
-    else:
-        # Only the one the household already uses: loading another one takes its voice assistant away.
-        household = household_chat_models()
-        if household is not None:
-            candidates = [r for r in candidates if r in hosted or _native_id(r).split("/", 1)[-1] in household]
 
     # Boost verified-ok probe routes ahead of unknown-probe routes, preserving
     # policy ranking within each group.

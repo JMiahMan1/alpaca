@@ -1246,7 +1246,10 @@ def test_local_models_review_only_when_no_free_online_one_is_open(tmp_path, monk
     job = {"id": add_job(store, privacy="dev"), "privacy": "dev"}
 
     def ranked(routes, job):
-        monkeypatch.setattr(reviewer, "select", lambda *a, **k: FakeSelection(routes))
+        def select(_store, _constraints, offered, *_rest, **_more):
+            return FakeSelection([route for route in routes if route in offered])
+
+        monkeypatch.setattr(reviewer, "select", select)
         return [route.native_id for route in reviewer.rank_reviewer_routes(curator, job)]
 
     assert ranked([local, hosted], job) == [hosted.native_id]
@@ -1255,9 +1258,15 @@ def test_local_models_review_only_when_no_free_online_one_is_open(tmp_path, monk
 
     # Another local model holds the cards: the review waits instead of throwing it out.
     monkeypatch.setattr(reviewer, "household_chat_models", lambda: {"the-households-model"})
-    assert ranked([local], job) == ranked([local, hosted], {**job, "privacy": "private"}) == []
+    assert ranked([local], job) == [hosted.native_id]
+    assert ranked([local, hosted], {**job, "privacy": "private"}) == []
     assert ranked([local, hosted], job) == [hosted.native_id]
+    # Also after half an hour without a reviewer, when every independent one is considered again.
+    waited = {**job, "reviewer_wait_started": "2026-01-01T00:00:00+00:00"}
+    curator.catalog = FakeCurator(store, routes=[local]).catalog
+    assert ranked([], waited) == []
     monkeypatch.setattr(reviewer, "household_chat_models", lambda: {local.native_id})
+    assert ranked([], waited) == [local.native_id]
     assert ranked([local], job) == [local.native_id]
 
 
