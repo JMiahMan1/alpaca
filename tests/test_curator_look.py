@@ -1064,3 +1064,30 @@ def test_ui_jobs_get_the_design_bar_and_others_do_not() -> None:
     assert DESIGN_BAR in (add_ui_job_instructions("frontend_ui", "Any brief") or "")
     assert DESIGN_BAR in (add_ui_job_instructions("backend_agentic", "Change src/pages/Home.tsx") or "")
     assert add_ui_job_instructions("backend_agentic", "Fix the scheduler") is None
+
+
+def test_a_loaded_chat_model_that_sees_is_asked_instead_of_the_slow_vision_server(monkeypatch):
+    """On the processor one screen took minutes; the model that is in memory anyway needs seconds."""
+    from curator import look
+
+    asked = []
+
+    def answer(request, timeout=None):
+        url = request if isinstance(request, str) else request.full_url
+        asked.append((url, None if isinstance(request, str) else json.loads(request.data)["model"]))
+        body = {"data": listed} if url.endswith("/v1/vision/models") else {"choices": [{"message": {"content": "ok"}}]}
+        response = MagicMock(status=200)
+        response.read.return_value = json.dumps(body).encode()
+        response.__enter__.return_value = response
+        return response
+
+    monkeypatch.setenv("PROXY_URL", "http://proxy.test")
+    monkeypatch.setenv("VISION_LLAMA_SERVER_URL", "http://vision.test")
+    monkeypatch.setattr(look.urllib.request, "urlopen", answer)
+    listed = [{"id": "chat-model:q4", "loaded": True}, {"id": "small-vl:7b", "loaded": False}]
+    assert look._query_vision_model([("abc", "image/png")], "What is this?") == "ok"
+    assert asked[-1] == ("http://proxy.test/v1/chat/completions", "chat-model:q4")
+
+    listed = [{"id": "chat-model:q4", "loaded": False}]  # looking must never load a model
+    look._query_vision_model([("abc", "image/png")], "What is this?")
+    assert asked[-1] == ("http://vision.test/v1/chat/completions", "vision")

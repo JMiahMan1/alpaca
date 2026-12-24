@@ -29,7 +29,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from PIL import Image
 
-from web.app import PROXY_URL, app, benchmark, multistep_benchmark
+from web.app import _VISION_WAIT, PROXY_URL, app, benchmark, multistep_benchmark
 
 PROXY = "http://proxy.test:11434"
 
@@ -279,6 +279,12 @@ def test_vision_models_filters_and_sorts_largest_first(client, name, expected_fi
 def test_vision_models_orders_70b_before_7b(client):
     with patch("web.app._get_router_text_models", return_value=["x-vl-7b", "y-vl-70b", "z-llava-3b"]):
         assert client.get("/api/models/vision").get_json()["models"] == ["y-vl-70b", "x-vl-7b", "z-llava-3b"]
+
+
+def test_the_picture_reading_model_in_memory_is_offered_first(client):
+    listed = _upstream({"data": [{"id": "z-vl-70b", "loaded": False}, {"id": "chat-9b", "loaded": True}]})
+    with _patched(listed), patch("web.app._get_router_text_models", return_value=["z-vl-70b", "chat-9b", "plain-8b"]):
+        assert client.get("/api/models/vision").get_json()["models"] == ["chat-9b", "z-vl-70b"]
 
 
 def test_vision_models_empty_is_not_an_error(client):
@@ -1301,7 +1307,7 @@ def test_ocr_posts_the_image_as_a_jpeg_data_url(client):
     image_url = http.post.call_args.kwargs["json"]["messages"][0]["content"][1]["image_url"]["url"]
     assert image_url.startswith("data:image/jpeg;base64,")
     assert http.post.call_args.kwargs["headers"]["X-API-Key"] == "k"
-    assert rec.timeout == 300.0
+    assert rec.timeout == _VISION_WAIT
 
 
 def test_ocr_translates_a_router_model_id(client):

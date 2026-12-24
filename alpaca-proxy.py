@@ -14811,16 +14811,29 @@ async def tags():
 
 @app.get("/v1/vision/models")
 async def list_vision_models() -> JSONResponse:
-    """Models that can look at a picture.
+    """Models that can look at a picture, those already in memory first.
 
-    They live on an engine of their own and have no manifest, so ``/api/tags`` does not list them.
+    Two kinds: the models of the vision engine, and chat models that were given their picture encoder
+    (``mmproj``). While a chat model holds the cards the vision engine works on the processor and needs
+    minutes for a page, so a loaded chat model that can see is by far the quicker one to ask.
     """
-    names: list[str] = []
-    for entry in await _fetch_router_models_best_effort(ENGINE_VISION):
-        name = public_model_name(str(entry.get("id") or "").partition("@")[0])
-        if name and name not in names:
-            names.append(name)
-    return JSONResponse(content={"object": "list", "data": [{"id": name, "object": "model"} for name in names]})
+    loaded: dict[str, bool] = {}
+    for engine in (ENGINE_MAIN, ENGINE_VISION):
+        try:
+            entries = await _fetch_router_models_best_effort(engine)
+        except Exception as exc:
+            logger.debug(f"No picture-reading models known from {engine}: {exc}")
+            continue
+        for entry in entries:
+            backend = str(entry.get("id") or "").partition("@")[0]
+            if engine == ENGINE_MAIN and not _read_ini_model_setting(backend, "mmproj", "", engine=engine):
+                continue
+            name = public_model_name(backend)
+            if name:
+                loaded[name] = loaded.get(name, False) or router_entry_status(entry) == "loaded"
+    names = sorted(loaded, key=lambda name: not loaded[name])
+    return JSONResponse(content={"object": "list", "data": [
+        {"id": name, "object": "model", "loaded": loaded[name]} for name in names]})
 
 
 async def loaded_models_from_router():

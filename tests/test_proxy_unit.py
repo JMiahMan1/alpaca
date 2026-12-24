@@ -5757,3 +5757,26 @@ def test_cancelled_and_prompt_keeper_waiters_are_not_listed(_empty_queue):
     )
 
     assert alpaca_proxy.queued_request_details() == []
+
+
+@pytest.mark.asyncio
+async def test_chat_models_with_a_picture_encoder_are_listed_and_the_loaded_one_first(monkeypatch):
+    listings = {
+        alpaca_proxy.ENGINE_MAIN: [
+            {"id": "plain--8b", "status": {"value": "loaded"}},
+            {"id": "seeing--9b", "status": {"value": "loaded"}},
+        ],
+        alpaca_proxy.ENGINE_VISION: [
+            {"id": "small-vl--7b", "status": {"value": "unloaded"}},
+            {"id": "small-vl--7b@gpu", "status": {"value": "unloaded"}},
+        ],
+    }
+
+    async def listing(engine=None, **_):
+        return listings[engine]
+
+    monkeypatch.setattr(alpaca_proxy, "_fetch_router_models_best_effort", listing)
+    monkeypatch.setattr(alpaca_proxy, "_read_ini_model_setting",
+                        lambda model, key, default="", engine=None: "/m/eyes.gguf" if model == "seeing--9b" else default)
+    body = json.loads((await alpaca_proxy.list_vision_models()).body)
+    assert [(m["id"], m["loaded"]) for m in body["data"]] == [("seeing:9b", True), ("small-vl:7b", False)]

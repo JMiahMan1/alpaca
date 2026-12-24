@@ -3413,6 +3413,8 @@ def vision_ocr_api():
                             "messages": [{"role": "user", "content": content}],
                             "max_tokens": 4000,
                             "temperature": 0.1,
+                            # Copying words needs no thinking first, and thinking would use up the room.
+                            "chat_template_kwargs": {"enable_thinking": False},
                             # The engine then writes nothing but these fields, properly quoted.
                             "response_format": {"type": "json_schema", "json_schema": {
                                 "name": "page", "strict": True, "schema": _OCR_SCHEMA}},
@@ -3996,7 +3998,8 @@ def get_vision_models():
     # Filter strictly for Vision/VL models
     vision_models = [m for m in all_models if any(k in m.lower() for k in vl_keywords)]
 
-    # The vision engine has its own list; without it the picture reading tools had nothing to choose from.
+    # The proxy knows which models have a picture encoder and which one is in memory; names do not tell.
+    in_memory: set[str] = set()
     try:
         import httpx
 
@@ -4006,10 +4009,12 @@ def get_vision_models():
             name = _canonical_model_name(entry["id"])
             if name not in vision_models:
                 vision_models.append(name)
+            if entry.get("loaded"):
+                in_memory.add(name)
     except Exception as e:
         print(f"Warning: vision model list unavailable: {e}")
 
-    # Sort vision models by parameter count descending (7b > 3b)
+    # The one in memory answers in seconds; after that by parameter count, largest first.
     def _sort_key(name: str) -> int:
         name_lower = name.lower()
         if "70b" in name_lower:
@@ -4026,7 +4031,7 @@ def get_vision_models():
             return 2
         return 1
 
-    vision_models.sort(key=_sort_key, reverse=True)
+    vision_models.sort(key=lambda name: (name in in_memory, _sort_key(name)), reverse=True)
     return jsonify({"models": vision_models})
 
 
@@ -4779,6 +4784,7 @@ def vision_describe_api():
                         "messages": messages,
                         "max_tokens": 400,
                         "temperature": 0.2,
+                        "chat_template_kwargs": {"enable_thinking": False},
                     },
                     headers=get_proxy_headers(),
                 )
