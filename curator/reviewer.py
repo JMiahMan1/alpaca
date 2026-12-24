@@ -476,6 +476,8 @@ def parse_review_verdict(raw_output: str) -> dict[str, Any]:
     summary = ""
     issues: list[dict[str, Any]] = []
     broken: Any = []
+    came_back: Any = []
+    next_work: Any = []
     try:
         data = json.loads(cleaned)
         if isinstance(data, dict):
@@ -484,6 +486,11 @@ def parse_review_verdict(raw_output: str) -> dict[str, Any]:
                 verdict = "unparseable"
             summary = str(data.get("summary") or "")
             broken = data.get("lessons_broken")
+            # Diagnosis verdicts carry their own shape (which findings came back,
+            # why, and the one next piece of work). Keep them so the diagnosis
+            # brief can render them; a normal review simply leaves them empty.
+            came_back = data.get("came_back")
+            next_work = data.get("next_work")
             raw_issues = data.get("issues") or []
             if isinstance(raw_issues, list):
                 for item in raw_issues:
@@ -507,6 +514,8 @@ def parse_review_verdict(raw_output: str) -> dict[str, Any]:
         "summary": summary,
         "issues": issues,
         "lessons_broken": broken if isinstance(broken, list) else [],
+        "came_back": came_back if isinstance(came_back, list) else [],
+        "next_work": next_work if isinstance(next_work, list) else [],
     }
 
 

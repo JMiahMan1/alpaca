@@ -557,6 +557,12 @@ def test_ai_review_job_queues_fixup_up_to_max_rounds_then_escalates(tmp_path, mo
     job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=wt)
     store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
 
+    # This test exercises the per-job fixup-round bounding on its own. The
+    # worktree-level turned-back diagnosis (see test_curator_turned_back.py)
+    # would also fire at the third sent-back review of this one-job worktree,
+    # so raise its threshold out of reach here to keep the mechanisms separate.
+    monkeypatch.setenv("CURATOR_TURNED_BACK_DIAGNOSIS_AT", "99")
+
     import curator.api as api_mod
     monkeypatch.setattr(
         api_mod,
