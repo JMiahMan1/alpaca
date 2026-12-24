@@ -68,6 +68,18 @@ def test_it_brings_its_steps_and_words_but_what_the_caller_set_stands(folder):
     assert data == {"prompt": "x", "steps": "12", "cfg_scale": "1"}
 
 
+def test_one_brings_another_along_unless_it_is_set_or_missing(folder):
+    notes = json.loads((folder / "head.json").read_text())
+    (folder / "head.json").write_text(json.dumps({**notes, "with": ["fast", "gone"]}))
+
+    def names(wish):
+        return {lora["name"]: lora["strength"] for lora in image_loras.choose(wish, folder, EDITOR)}
+
+    assert set(names("head")) == {"head", "fast"}
+    assert names("head, fast:0.5")["fast"] == 0.5
+    assert set(names("head:0")) == {"head"}
+
+
 def test_a_models_own_ones_join_in_unless_the_caller_wants_none(folder, monkeypatch):
     monkeypatch.setattr(proxy, "find_local_model_file", lambda name: "/m")
     monkeypatch.setattr(proxy, "get_model_profile", lambda path: {"image_loras": ["fast", "gone"]})
