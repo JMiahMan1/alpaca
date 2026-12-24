@@ -614,14 +614,11 @@ services:
       # the host's PI exactly as configured. curator/pi_setup.py syncs the
       # provider keys into it at start (never printing them).
       - /home/jeremiah/.pi:/home/alpaca/.pi:rw
-      # Claude Code projects (read-only history subpath)
-      - ${CLAUDE_CODE_PROJECTS_DIR:-${HOME}/.claude/projects}:/home/alpaca/.claude/projects:ro
-      # Codex sessions (read-only history subpath)
-      - ${CODEX_SESSIONS_DIR:-${HOME}/.codex/sessions}:/home/alpaca/.codex/sessions:ro
-      # Cline tasks (read-only history subpath)
-      - ${CLINE_CONFIG_DIR:-${HOME}/.cline/tasks}:/home/alpaca/.cline/tasks:ro
-      # Antigravity transcripts (read-only history subpath)
-      - ${ANTIGRAVITY_CONFIG_DIR:-${HOME}/.gemini/antigravity-cli/conversations}:/home/alpaca/.gemini/antigravity-cli/conversations:ro
+      # No host history mounts for Claude Code/Codex/Cline/Antigravity: the
+      # confine lock limits writes only, so mounting private histories would
+      # let any job read them. Use `python3 -m curator.history_import` on the
+      # host to copy only sessions from a project folder, redacted, into
+      # data/curator/history/ for the readers to use.
     env_file:
       - ./.env
     environment:
