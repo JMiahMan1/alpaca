@@ -2637,8 +2637,7 @@ class CuratorAPI:
                 }
             )
 
-        # Build worktree-level turned_back counts
-        # Gather unique worktrees from the enriched rows
+        # Build worktree-level turned_back counts (one call per unique worktree)
         worktree_counts: dict[str, int] = {}
         worktree_set: set[str] = set()
         for row in rows:
@@ -2648,13 +2647,10 @@ class CuratorAPI:
                 count_result = _turned_back_count(self.store, worktree=wt)
                 worktree_counts[wt] = count_result.get("total", 0)
 
-        # Add the worktree count to each job row
+        # Add the worktree count to each job row (as turned_back for UI)
         for row in rows:
             wt = row.get("worktree")
-            if wt and wt in worktree_counts:
-                row["turned_back_worktree"] = worktree_counts[wt]
-            else:
-                row["turned_back_worktree"] = 0
+            row["turned_back"] = worktree_counts.get(wt, 0) if wt else 0
 
         # Recovery view: while automatic tries are left, a stopped job must
         # not look like it asks a person. The fields come from the same rule
@@ -2708,16 +2704,6 @@ class CuratorAPI:
                 "UPDATE jobs SET state=?, updated_at=? WHERE id=? AND state IN ('awaiting_review', 'needs_human', 'failed')",
                 (settled, utc_now_iso(), job_id),
             )
-            # Reset the turned_back counter when a job is accepted or merged
-            if decision in ("accepted", "accepted_with_fixes"):
-                self.store.execute(
-                    "UPDATE jobs SET turned_back = 0 WHERE id = ?", (job_id,),
-                )
-            # Increment the turned_back counter when a job is rejected
-            if decision == "rejected":
-                self.store.execute(
-                    "UPDATE jobs SET turned_back = turned_back + 1 WHERE id = ?", (job_id,),
-                )
         return {"job_id": job_id, "round": round_number, "decision": decision}
 
     def person_decided(self, job_id: str) -> bool:
@@ -3350,28 +3336,27 @@ class CuratorAPI:
             {"reviewer_model": reviewer_model, "verdict": verdict["verdict"], "summary": summary, "issues": issues},
         )
 
-        # Increment the turned_back counter for this job
-        self.store.execute(
-            "UPDATE jobs SET turned_back = turned_back + 1 WHERE id = ?", (job_id,),
-        )
+        # Compute worktree-level turned-back count from reviews table
+        from .store import turned_back_count as _turned_back_fn
 
-        # Check the turned_back count for this worktree
-        turned_back_row = self.store.fetchone(
-            "SELECT turned_back FROM jobs WHERE id = ?", (job_id,)
-        )
-        turned_back = turned_back_row["turned_back"] if turned_back_row else 0
+        turned_back_result = _turned_back_fn(self.store, worktree=worktree)
+        turned_back = turned_back_result.get("total", 0)
 
-        # At the third turn-back, run a diagnosis instead of sending the same list again.
+        # Configurable thresholds via env vars
+        diagnosis_threshold = int(os.environ.get("CURATOR_TURNED_BACK_DIAGNOSIS_AT", "3"))
+        needs_human_threshold = int(os.environ.get("CURATOR_TURNED_BACK_NEEDS_HUMAN_AT", "6"))
+
+        # At the diagnosis threshold, run a diagnosis instead of sending the same list again.
         # The diagnosis picks the best free non-author reviewer, reads all earlier findings
         # and the diff, and asks for which findings came back, why, and ONE next piece of work
         # (at most 3 points). That piece continues in the same session and folder with a
         # stronger model than before.
-        if turned_back == 3:
+        if turned_back == diagnosis_threshold:
             from .reviewer import rank_reviewer_routes, author_models, is_strong_reviewer
 
             # Find the best free reviewer route that is not the author model
-            authors = author_models(self, {"id": job_id, "model": ""})
-            ranked = rank_reviewer_routes(self, {"id": job_id, "model": "", "privacy": "private"}, limit=5)
+            authors = author_models(self, {"id": job_id, "model": job.get("requested_model", "")})
+            ranked = rank_reviewer_routes(self, job, limit=5)
             # Filter out author models and unhealthy/cooled routes
             candidates = []
             for route in ranked:
@@ -3388,7 +3373,7 @@ class CuratorAPI:
                     if tool_state in {"unavailable", "rate_limited", "quota_exhausted", "paid_only", "safety_blocked", "timeout"}:
                         continue
                 candidates.append(route)
-            # Also do last-resort scan
+            # If no candidates from rank_reviewer_routes, scan all routes
             if not candidates:
                 all_routes = list(self.catalog.routes())
                 for route in all_routes:
@@ -3402,46 +3387,49 @@ class CuratorAPI:
                 # Pick the highest-rated healthy independent route
                 candidates.sort(key=lambda r: not is_strong_reviewer(r), reverse=False)
                 top_candidate = candidates[0]
-                # Run a short review prompt asking for findings + one next piece of work
-                # (max 3 points). This is a special brief that asks the reviewer to
-                # identify the most critical findings and one smallest work item.
-                brief_path = str(Path(worktree) / ".curator-reports" / "diagnosis-round-3.md")
                 # Build a focused prompt asking for: which findings came back, why,
                 # and ONE next piece of work (max 3 points)
                 import json as _json
+
                 # Gather all earlier AI_REVIEW_FINDINGS events for this worktree's jobs
-                from .store import turned_back_count as _tbc
-                # Get the worktree-level count and earlier findings
-                worktree = job.get("worktree") or ""
-                if worktree:
-                    tbc_result = _tbc(self.store, worktree=worktree)
-                    earlier_findings = tbc_result.get("breakdown", {})
-                else:
-                    earlier_findings = {}
+                earlier_findings_events = self.store.fetchall(
+                    "SELECT je.job_id, je.payload_json FROM job_events je"
+                    " WHERE je.type='AI_REVIEW_FINDINGS'"
+                    " AND je.job_id IN (SELECT id FROM jobs WHERE worktree=?)"
+                    " ORDER BY je.created_at ASC",
+                    (worktree,),
+                )
+                earlier_findings = [json.loads(ev["payload_json"]) for ev in earlier_findings_events if ev["payload_json"]]
+
                 # Construct the diagnosis prompt
+                diag_brief_path = str(Path(worktree) / ".curator-reports" / f"diagnosis-round-{turned_back}.md")
+                brief_text = ""
+                brief_path = job.get("brief_path") or ""
+                if brief_path and Path(brief_path).is_file():
+                    brief_text = Path(brief_path).read_text(encoding="utf-8")[:8000]
                 prompt = (
                     "You are an independent reviewer. Review the committed diff and the following AI review findings.\n"
                     "Reply with STRICT JSON only and nothing else:\n"
                     "{\n"
-                    '  "came_back": [{"finding": "<description>", "why": "<why this finding persists>}],\n'
+                    '  "came_back": [{"finding": "<description>", "why": "<why this finding persists>"}],\n'
                     '  "next_work": ["<one smallest work item of max 3 points>"],\n'
                     '  "summary": "<1-2 sentences summary>"\n'
                     "}\n\n"
-                    f"## Brief (truncated to 8000 chars)\n{(job.get('brief') or '')[:8000]}\n\n"
-                    f"## Git diff {base_sha}..{commit_sha}\n{(job.get('diff_sha') or '')[:DIFF_MAX_CHARS]}\n\n"
+                    f"## Brief (truncated to 8000 chars)\n{brief_text[:8000]}\n\n"
+                    f"## Git diff {job.get('base_sha', '')}..{commit_sha}\n\n"
                     f"## Earlier review findings across this worktree's jobs:\n{_json.dumps(earlier_findings, indent=2)}\n\n"
                     "Identify which specific findings from earlier reviews came back, why they persist, "
                     "and propose ONE smallest work item (max 3 points) to address them."
                 )
                 # Run the reviewer through the probe executor
-                reviewer_model = self._reviewer_route_model(top_candidate)
+                diag_reviewer_model = self._reviewer_route_model(top_candidate)
                 try:
                     raw = self._run_reviewer(
                         top_candidate,
                         worktree,
-                        brief_path,  # reuse brief_path as cwd for context
+                        brief_path,
                         None,
-                        base_sha,
+                        str(job.get("base_sha") or ""),
                         commit_sha=commit_sha,
                     )
                 except Exception as exc:
@@ -3452,8 +3440,7 @@ class CuratorAPI:
                 next_work = verdict_dict.get("next_work", [])
                 diag_summary = verdict_dict.get("summary", "")
                 # Write the diagnosis brief
-                diag_brief_path = str(Path(worktree) / ".curator-reports" / "diagnosis-round-3.md")
-                write_fixup_brief(job, top_candidate.get("native_id", reviewer_model), {
+                write_fixup_brief(job, diag_reviewer_model, {
                     "verdict": "needs_fixes",
                     "summary": diag_summary,
                     "issues": came_back,
@@ -3462,61 +3449,56 @@ class CuratorAPI:
                 }, diag_brief_path)
                 # Queue a fixup with the diagnosis brief
                 fixup_round = 1
-                fixup_brief_path = str(Path(worktree) / ".curator-reports" / f"fixup-round-{fixup_round}.md")
-                # Copy the diagnosis brief as the fixup brief, or build a new one
                 self.store.append_event(
                     job_id,
                     "AI_FIXUP_QUEUED",
                     {
-                        "reviewer_model": top_candidate.get("native_id", reviewer_model),
+                        "reviewer_model": diag_reviewer_model,
                         "fixup_round": fixup_round,
                         "issues": came_back,
                         "brief": diag_brief_path,
-                        "turned_back": 3,
+                        "turned_back": turned_back,
+                        "diagnosis": True,
                     },
                 )
-                on_queue_fixup(job, fixup_brief_path, fixup_round)
+                on_queue_fixup(job, diag_brief_path, fixup_round)
                 return {
                     "status": "fixup_queued",
                     "round": fixup_round,
                     "issues": came_back,
-                    "reviewer_model": top_candidate.get("native_id", reviewer_model),
-                    "turned_back": 3,
+                    "reviewer_model": diag_reviewer_model,
+                    "turned_back": turned_back,
                     "diagnosis": True,
                 }
             # If no candidates found, fall through to issues_noted below
 
-        # At the sixth turn-back, the job becomes needs_human with that explanation.
-        if turned_back == 6:
+        # At the needs_human threshold, the job becomes needs_human with that explanation.
+        if turned_back >= needs_human_threshold:
             # Mark the job as needs_human with an explanation
             self.store.execute(
                 "UPDATE jobs SET state = ?, updated_at = ? WHERE id = ?",
                 ("needs_human", utc_now_iso(), job_id),
             )
             # Record the explanation event - include diagnosis info if available
-            explanation = "This job has been reviewed and sent back 6 times without progress. "
-            diag_brief = str(Path(worktree) / ".curator-reports" / "diagnosis-round-3.md") if worktree and Path(str(Path(worktree) / ".curator-reports" / "diagnosis-round-3.md")).exists() else ""
+            explanation = f"This job has been reviewed and sent back {turned_back} times without progress. "
+            diag_brief = str(Path(worktree) / ".curator-reports" / f"diagnosis-round-{diagnosis_threshold}.md") if worktree else ""
             if diag_brief and Path(diag_brief).exists():
-                explanation += f"A diagnosis was previously run (diagnosis-round-3.md). "
+                explanation += f"A diagnosis was previously run ({Path(diag_brief).name}). "
             explanation += "The workitem has been split into smallest possible pieces; a stronger model will be assigned for the next attempt."
             self.store.append_event(
                 job_id,
                 "TURNED_BACK_EXHAUSTED",
                 {
-                    "reason": "same work sent back 6 times without progress",
-                    "turned_back": 6,
+                    "reason": f"same work sent back {turned_back} times without progress",
+                    "turned_back": turned_back,
                     "explanation": explanation,
                 },
-            )
-            # Reset the turned_back counter since the job is now waiting for human
-            self.store.execute(
-                "UPDATE jobs SET turned_back = 0 WHERE id = ?", (job_id,),
             )
             return {
                 "status": "needs_human",
                 "reviewer_model": None,
-                "turned_back": 6,
-                "reason": "same work sent back 6 times without progress",
+                "turned_back": turned_back,
+                "reason": f"same work sent back {turned_back} times without progress",
             }
 
         # Count prior AI fixup rounds for this job.

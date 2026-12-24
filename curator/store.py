@@ -239,7 +239,6 @@ def _migration_003(conn: sqlite3.Connection) -> None:
             lane INTEGER,
             focus_rank INTEGER,
             state TEXT NOT NULL DEFAULT 'requested',
-            turned_back INTEGER NOT NULL DEFAULT 0,
             brief_path TEXT,
             brief_sha TEXT,
             requested_by TEXT,
@@ -2258,10 +2257,8 @@ def turned_back_count(store: Store, worktree: str | None = None) -> dict[str, An
       - "breakdown": per-worktree or per-job counts
       - "last_accepted": ISO timestamp of the last accepted/merged review, or None
     """
-    import json
-
     # Accepted verdicts that reset the counter
-    accepted_decisions = {"accepted", "accepted_with_fixes", "ai_reviewed_committed"}
+    accepted_decisions = {"accepted", "accepted_with_fixes", "ai_reviewed_committed", "committed_and_pushed"}
 
     # Gather all job IDs we need to consider
     if worktree:
@@ -2276,154 +2273,68 @@ def turned_back_count(store: Store, worktree: str | None = None) -> dict[str, An
     if not job_ids:
         return {"total": 0, "breakdown": {}, "last_accepted": None}
 
-    # Find the latest review decision per job from the reviews table
-    job_latest_review: dict[str, str] = {}
-    if job_ids:
-        job_ids_ph = ",".join("?" for _ in job_ids)
-        reviews = store.fetchall(
-            f"SELECT job_id, decision FROM reviews WHERE job_id IN ({job_ids_ph})"
-            " ORDER BY round DESC",
-            job_ids,
-        )
-        latest_per_job: dict[str, str] = {}
-        for r in reviews:
-            jid = r["job_id"]
-            if jid not in latest_per_job:
-                latest_per_job[jid] = r["decision"]
-        job_latest_review = latest_per_job
+    # Build a mapping of job_id -> worktree and fetch all reviews for these jobs
+    job_worktree: dict[str, str] = {}
+    for row in store.fetchall(
+        "SELECT id, worktree FROM jobs WHERE id IN ({marks})".format(marks=",".join("?" for _ in job_ids)),
+        job_ids,
+    ):
+        job_worktree[row["id"]] = row["worktree"] or ""
 
-    # Determine the global "last accepted" cutoff.
-    # A job is "accepted" if its latest review decision is in accepted_decisions.
-    accepted_job_ids: set[str] = {
-        jid for jid, dec in job_latest_review.items() if dec in accepted_decisions
-    }
+    # Get all reviews ordered by created_at
+    reviews = store.fetchall(
+        "SELECT job_id, decision, created_at FROM reviews"
+        " WHERE job_id IN ({marks}) ORDER BY created_at ASC".format(marks=",".join("?" for _ in job_ids)),
+        job_ids,
+    )
 
-    # Find the most recent REVIEWED event among accepted jobs.
-    # This is our cutoff: events after this timestamp are "since last accepted".
-    last_accepted_overall: str | None = None
-    if accepted_job_ids:
-        reviewed_rows = store.fetchall(
-            "SELECT job_id, created_at FROM job_events WHERE type='REVIEWED'"
-            " AND job_id IN ({marks})".format(marks=",".join("?" for _ in job_ids)),
-            job_ids,
-        )
-        accepted_review_rows = [
-            r for r in reviewed_rows if r["job_id"] in accepted_job_ids
+    # For each worktree, find the last accepted review timestamp and count turned-back reviews after it
+    worktree_last_accepted: dict[str, str | None] = {}
+    worktree_counts: dict[str, int] = {}
+
+    for job_id in job_ids:
+        wt = job_worktree.get(job_id, "")
+        # Find the latest accepted review for this worktree
+        accepted_reviews = [
+            r for r in reviews
+            if job_worktree.get(r["job_id"]) == wt and r["decision"] in accepted_decisions
         ]
-        if accepted_review_rows:
-            last_accepted_overall = max(accepted_review_rows, key=lambda r: r["created_at"])["created_at"]
+        if accepted_reviews:
+            last_accepted = max(r["created_at"] for r in accepted_reviews)
+            # Update worktree's last accepted timestamp
+            current = worktree_last_accepted.get(wt)
+            if current is None or last_accepted > current:
+                worktree_last_accepted[wt] = last_accepted
 
-    # Count AI_REVIEW_FINDINGS events after the cutoff
-    findings_rows = store.fetchall(
-        "SELECT job_id, created_at FROM job_events WHERE type='AI_REVIEW_FINDINGS'"
-        " AND job_id IN ({marks})".format(marks=",".join("?" for _ in job_ids)),
-        job_ids,
-    )
-    if last_accepted_overall is not None:
-        findings_after_cutoff = sum(
-            1 for row in findings_rows if row["created_at"] > last_accepted_overall
-        )
-    else:
-        findings_after_cutoff = len(findings_rows)
+    # Count turned-back reviews (rejected + ai_issues_found) after each worktree's cutoff
+    for job_id in job_ids:
+        wt = job_worktree.get(job_id, "")
+        cutoff = worktree_last_accepted.get(wt)
 
-    # Count REVIEWED events with decision=rejected after the cutoff
-    rejected_rows = store.fetchall(
-        "SELECT job_id, created_at FROM job_events"
-        " WHERE type='REVIEWED'"
-        " AND json_extract(payload_json, '$.decision')='rejected'"
-        " AND job_id IN ({marks})".format(marks=",".join("?" for _ in job_ids)),
-        job_ids,
-    )
-    if last_accepted_overall is not None:
-        rejected_after_cutoff = sum(
-            1 for row in rejected_rows if row["created_at"] > last_accepted_overall
-        )
-    else:
-        rejected_after_cutoff = len(rejected_rows)
+        # Count turned-back reviews for this job after the cutoff
+        turned_back_reviews = [
+            r for r in reviews
+            if r["job_id"] == job_id
+            and r["decision"] in {"rejected", "ai_issues_found"}
+            and (cutoff is None or r["created_at"] > cutoff)
+        ]
 
-    total = rejected_after_cutoff + findings_after_cutoff
+        worktree_counts[wt] = worktree_counts.get(wt, 0) + len(turned_back_reviews)
 
-    # Build breakdown
-    breakdown: dict[str, Any] = {}
-    if worktree:
-        # Per-job counts for this worktree
-        job_breakdown: dict[str, int] = {}
-        for job_id in job_ids:
-            # This job's personal cutoff: if its latest review is accepted,
-            # use the created_at of that accepted review; otherwise None (count from start)
-            job_cutoff: str | None = None
-            if job_id in accepted_job_ids:
-                # Find the accepted review event for this job
-                job_accepted_ev = next(
-                    (
-                        r["created_at"]
-                        for r in reviewed_rows
-                        if r["job_id"] == job_id
-                        and r["created_at"] <= (last_accepted_overall or "9999-99-99T99:99:99+00:00")
-                    ),
-                    None,
-                )
-                job_cutoff = job_accepted_ev
-            # Count events for this job after its personal cutoff
-            job_findings = sum(
-                1
-                for row in findings_rows
-                if row["job_id"] == job_id and (job_cutoff is None or row["created_at"] > job_cutoff)
-            )
-            job_rejected = sum(
-                1
-                for row in rejected_rows
-                if row["job_id"] == job_id and (job_cutoff is None or row["created_at"] > job_cutoff)
-            )
-            job_breakdown[job_id] = job_findings + job_rejected
-        breakdown = {"jobs": job_breakdown}
-    else:
-        # Per-worktree sums: group jobs by worktree and sum their counts
-        worktree_jobs: dict[str, list[str]] = {}
-        for job_id in job_ids:
-            j = store.fetchone("SELECT worktree FROM jobs WHERE id=?", (job_id,))
-            if j:
-                wt = j["worktree"]
-                worktree_jobs.setdefault(wt, []).append(job_id)
-
-        worktree_breakdown: dict[str, int] = {}
-        for wt, jids in worktree_jobs.items():
-            # Find this worktree's cutoff: latest REVIEWED event among its accepted jobs
-            wt_accepted = {jid for jid in jids if job_latest_review.get(jid) in accepted_decisions}
-            wt_cutoff: str | None = None
-            if wt_accepted and last_accepted_overall is not None:
-                # Use the global last_accepted_overall as the worktree cutoff
-                wt_cutoff = last_accepted_overall
-            elif wt_accepted:
-                # Find the latest REVIEWED event among this worktree's accepted jobs
-                wt_reviewed = [
-                    r for r in reviewed_rows if r["job_id"] in wt_accepted
-                ]
-                wt_cutoff = max(wt_reviewed, key=lambda r: r["created_at"])["created_at"] if wt_reviewed else None
-
-            wt_count = 0
-            for jid in jids:
-                fj = sum(
-                    1
-                    for row in findings_rows
-                    if row["job_id"] == jid and (wt_cutoff is None or row["created_at"] > wt_cutoff)
-                )
-                rj = sum(
-                    1
-                    for row in rejected_rows
-                    if row["job_id"] == jid and (wt_cutoff is None or row["created_at"] > wt_cutoff)
-                )
-                wt_count += fj + rj
-            worktree_breakdown[wt] = wt_count
-        breakdown = worktree_breakdown
+    total = sum(worktree_counts.values()) if not worktree else worktree_counts.get(worktree, 0)
+    breakdown = worktree_counts if not worktree else {"jobs": {job_id: sum(
+        1 for r in reviews
+        if r["job_id"] == job_id
+        and r["decision"] in {"rejected", "ai_issues_found"}
+        and (worktree_last_accepted.get(job_worktree.get(job_id, "")) is None
+             or r["created_at"] > worktree_last_accepted.get(job_worktree.get(job_id, "")))
+    ) for job_id in job_ids}}
 
     result: dict[str, Any] = {
         "total": total,
         "breakdown": breakdown,
-        "last_accepted": last_accepted_overall,
+        "last_accepted": worktree_last_accepted.get(worktree) if worktree else None,
     }
-    if worktree:
-        result["last_accepted"] = last_accepted_overall
 
     return result
 
