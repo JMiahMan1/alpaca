@@ -12456,7 +12456,9 @@ async def ensure_model(
         if status == "loaded" and await _is_healthy_for_engine(backend_model, engine):
             # A picture model on the same card must go first: the two do not fit
             # together (its decode step runs out of memory beside a loaded LLM).
-            await ensure_sd_unloaded(engine, waiting_for=backend_model)
+            # A model that runs on the processor takes no card: a camera check ended a picture that way.
+            if engine_uses_gpu(engine):
+                await ensure_sd_unloaded(engine, waiting_for=backend_model)
             mark_model_loaded(model_name)
             await record_model_loaded(model_name)
             return {
