@@ -2568,8 +2568,6 @@ def set_route_cooldown(
     This is used for special cases like slow first word detection, where
     a route should be cooled regardless of a failure classification.
     """
-    import time as _time
-
     now = cooldown_until_epoch
     now_iso = epoch_to_iso(now)
 

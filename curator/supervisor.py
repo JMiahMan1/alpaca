@@ -1159,6 +1159,8 @@ class SupervisorConfig:
     first_edit_grace_s: int = FIRST_EDIT_GRACE_S
     #: Subsequent gap limit between edits/commits (default 10 minutes).
     subsequent_gap_s: int = SUBSEQUENT_GAP_S
+    #: Threshold for detecting slow first word on a queued route (default 90 seconds).
+    slow_first_word_s: int = SLOW_FIRST_WORD_S
 
 
 def _env_int(name: str, default: int) -> int:
@@ -1196,6 +1198,7 @@ def supervisor_config_from_env() -> SupervisorConfig:
         max_runtime_s=max_runtime_s_raw if max_runtime_s_raw > 0 else None,
         first_edit_grace_s=_env_int("CURATOR_FIRST_EDIT_GRACE_S", FIRST_EDIT_GRACE_S),
         subsequent_gap_s=_env_int("CURATOR_SUBSEQUENT_GAP_S", SUBSEQUENT_GAP_S),
+        slow_first_word_s=_env_int("CURATOR_SLOW_FIRST_WORD_S", SLOW_FIRST_WORD_S),
     )
 
 
@@ -4046,7 +4049,6 @@ class Supervisor:
 
     def _cool_route(self, route_id: str, cooldown_seconds: float) -> None:
         """Set a cooldown on a route for the specified duration."""
-        import time as _time
         now = self.clock()
         set_route_cooldown(self.store, route_id, now + cooldown_seconds, error_class="slow_first_word")
         # Also update the entry's cooldown_until in memory
