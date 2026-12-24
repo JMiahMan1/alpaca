@@ -47,7 +47,7 @@ from .harness import (
 )
 from .harness import session_id as raw_session_id
 from .lessons import job_lessons
-from .look import add_ui_job_instructions
+from .look import add_ui_job_instructions, chat_models_in_memory
 from .own_changes import comparison_point, own_commits, project_from_worktree
 from .pricing import calculate_cost_microusd, extract_session_tokens, resolve_commercial_rates
 from .probes import ProbeRunner, classify_output, parse_reset, sanitize_error
@@ -2243,6 +2243,7 @@ class Supervisor:
         exhausted_fallthroughs = 0
         busy_fallthroughs = 0
         soonest_cooldown_s = float("inf")
+        local_waits = 0  # local models left alone because another one is in memory
         attempted_routes = 0
         cooldown_threshold_s = local_last_cooldown_threshold_s()
         # Post-commit verification failures per commit. A model that commits but
@@ -2406,6 +2407,13 @@ class Supervisor:
                     # let the common requeue below wait for the busy ones.
                     self.router.release(entry)
                     break
+                # Loading another model would throw out the one the household talks to: its voice
+                # assistant then waits a minute for each answer. Only the model in memory is used.
+                in_memory = chat_models_in_memory()
+                if in_memory is not None and entry.native_id.split("/", 1)[-1] not in in_memory:
+                    local_waits += 1
+                    self.router.release(entry)
+                    continue
             attempted_routes += 1
             try:
                 while True:
@@ -2616,7 +2624,7 @@ class Supervisor:
                 self.router.release(entry)
         # Check if any remote route was BUSY (temporary) - if so, requeue to wait
         # A long cooldown ends too: with nothing else left, wait for it as well.
-        if busy_skips > 0 or busy_fallthroughs > 0 or exhausted_skips > 0:
+        if busy_skips > 0 or busy_fallthroughs > 0 or exhausted_skips > 0 or local_waits > 0:
             # Some eligible routes were only busy or cooling down (short): they never
             # said no to this job, even when others it did try failed. That is
             # temporary, so this is NOT a terminal failure: the job returns to the waiting pool ('queued') and the
@@ -2624,7 +2632,7 @@ class Supervisor:
             # changes. No leases or pending entries leak: the router released
             # nothing it held, and the worker's finally clears the pending set.
             self._set_state(job_id, "queued")
-            if attempted_routes == 0 and soonest_cooldown_s == float("inf"):
+            if attempted_routes == 0 and soonest_cooldown_s == float("inf") and not local_waits:
                 # The dispatcher's capacity gate holds the job; no extra wait.
                 reason = "every eligible route was at capacity; requeued without an attempt"
                 retry_after_s = 0.0
@@ -2633,7 +2641,7 @@ class Supervisor:
                 # the job again at once. Back off instead of spinning.
                 reason = (
                     f"no route finished: {attempted_routes} tried, {exhausted_skips} exhausted,"
-                    f" {busy_skips} busy; requeued"
+                    f" {busy_skips} busy, {local_waits} local left alone; requeued"
                 )
                 if attempted_routes == 0:
                     # Nothing ran, so looking again is cheap: come back when the
