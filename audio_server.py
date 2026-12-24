@@ -77,6 +77,7 @@ MUSIC_MODEL_ID = os.getenv("MUSIC_MODEL_ID", "facebook/musicgen-small")
 SONG_ENGINE_URL = os.getenv("SONG_ENGINE_URL", "")
 #: The shortest piece that engine writes; a shorter request gets the start of one.
 SONG_ENGINE_MIN_S = 10.0
+SONG_ENGINE_AGAIN_S = 20.0
 MAX_MUSIC_SECONDS = float(os.getenv("AUDIO_MAX_MUSIC_S", "30"))
 MAX_TTS_CHARS = int(os.getenv("AUDIO_MAX_TTS_CHARS", "4000"))
 
@@ -1355,16 +1356,27 @@ def _ask_song_engine(req: dict):
 
 
 async def _song_from_engine(job: dict) -> None:
+    import music_song
+
     req = job["request"]
     started = time.perf_counter()
     job["progress"] = {"done": 0, "total": 1, "section": "composing"}
-    samples, rate, details = await asyncio.to_thread(_ask_song_engine, req)
+    try:
+        samples, rate, details = await asyncio.to_thread(_ask_song_engine, req)
+    except _SongEngineAway as error:
+        # A restart in between (Dec 2026) is over in seconds. The other engine is no match for this one.
+        logger.warning(f"[audio] song engine: {error}; asked once more in {SONG_ENGINE_AGAIN_S:g} s")
+        await asyncio.sleep(SONG_ENGINE_AGAIN_S)
+        samples, rate, details = await asyncio.to_thread(_ask_song_engine, req)
     loop_meta: dict = {}
     if req.get("loop"):
         import audio_loops
 
         samples, info = await asyncio.to_thread(audio_loops.loop_to_bars, samples, rate)
         loop_meta = {"loop": True, **info.to_dict()}
+    else:
+        samples = await asyncio.to_thread(music_song.without_empty_end, samples, rate)
+    samples = await asyncio.to_thread(music_song.evenly_loud, samples, rate)
     wav = await asyncio.to_thread(_wav_bytes, samples, rate, False)
     elapsed, duration = time.perf_counter() - started, len(samples) / rate
     job["progress"] = {"done": 1, "total": 1, "section": "done"}
