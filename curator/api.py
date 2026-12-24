@@ -3499,13 +3499,17 @@ class CuratorAPI:
 
         review_worktree: str | None = None
         review_source_dir = repo_dir if repo_dir and Path(repo_dir).is_dir() else None
-        if review_source_dir and commit_sha:
-            review_worktree = self._create_detached_review_worktree(
-                review_source_dir, commit_sha, job_id
-            )
-        effective_worktree = review_worktree or ""
-        effective_repo_dir: str | None = review_source_dir if review_worktree else None
+        effective_worktree = ""
+        effective_repo_dir: str | None = None
         try:
+            # Inside the try so a failure here still releases the review lock
+            # in the finally below.
+            if review_source_dir and commit_sha:
+                review_worktree = self._create_detached_review_worktree(
+                    review_source_dir, commit_sha, job_id
+                )
+            effective_worktree = review_worktree or ""
+            effective_repo_dir = review_source_dir if review_worktree else None
             if not review_worktree:
                 import tempfile
 
