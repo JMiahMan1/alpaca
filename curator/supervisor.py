@@ -1020,8 +1020,13 @@ def files_half_copied(files: dict[str, tuple[str | None, str | None]]) -> list[s
     return broken
 
 
-#: Single-line string literals and line comments, whose brackets are text.
-_STRING_OR_COMMENT = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|//.*$')
+#: Single-line strings, regular expressions and line comments, whose brackets are text. A regular
+#: expression comes before the comment: the end of ``/\\/api\\//.test(x)`` is no comment (Dec 2026).
+_STRING_OR_COMMENT = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`'
+    r"|(?:(?<=[(,=:\[!&|?{;])\s*|(?<=\breturn)\s+|^\s*)/(?![/*>])(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\[])+/[a-z]*"
+    r"|//.*$"
+)
 
 
 def _code_lines(text: str) -> list[str]:
@@ -1053,8 +1058,9 @@ def detect_weak_model_artifacts(diff_text: str, report: WorkerReport | None = No
     # lines that do not balance on their own, though every file does. Counting
     # the added lines alone rejected all three Wander jobs (Dec 2026).
     if files is not None:
-        if files_half_copied(files):
-            findings.append("half_copied_block_unbalanced_brackets")
+        broken = files_half_copied(files)
+        if broken:
+            findings.append("half_copied_block_unbalanced_brackets: " + ", ".join(broken))
     else:
         removed = [line for line in (diff_text or "").splitlines()
                    if line.startswith("-") and not line.startswith("---")]
@@ -3707,7 +3713,11 @@ class Supervisor:
         head = git.head()
         if not commits:
             reasons.append("no new commit since base_sha: exit zero without a commit is not done")
-        elif report is not None and report.commit_sha and report.commit_sha != head:
+        elif report is not None and report.commit_sha and not any(
+            sha.startswith(report.commit_sha) or report.commit_sha.startswith(sha) for sha in [str(head), *commits]
+        ):
+            # An earlier commit of this job is fine: Curator itself commits on top when it
+            # restarts, and HEAD is what gets checked and reviewed.
             reasons.append(f"reported commit {report.commit_sha[:12]} is not HEAD {str(head)[:12]}")
 
         dirty = git.status_porcelain()
