@@ -1254,10 +1254,10 @@ def test_local_models_review_only_when_no_free_online_one_is_open(tmp_path, monk
     assert ranked([local, hosted], {**job, "privacy": "private"}) == [local.native_id]
 
     # Another local model holds the cards: the review waits instead of throwing it out.
-    monkeypatch.setattr(reviewer, "chat_models_in_memory", lambda: {"the-households-model"})
+    monkeypatch.setattr(reviewer, "household_chat_models", lambda: {"the-households-model"})
     assert ranked([local], job) == ranked([local, hosted], {**job, "privacy": "private"}) == []
     assert ranked([local, hosted], job) == [hosted.native_id]
-    monkeypatch.setattr(reviewer, "chat_models_in_memory", lambda: {local.native_id})
+    monkeypatch.setattr(reviewer, "household_chat_models", lambda: {local.native_id})
     assert ranked([local], job) == [local.native_id]
 
 

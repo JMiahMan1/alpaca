@@ -65,14 +65,21 @@ def _model_in_memory_that_sees() -> tuple[str, str] | None:
         return None
 
 
-def chat_models_in_memory() -> set[str] | None:
-    """The local chat models the cards hold right now; None when there is no proxy to ask or it is silent."""
+def household_chat_models() -> set[str] | None:
+    """The local chat models background work may use without taking the household's voice assistant away.
+
+    That is the household's own model (``PROXY_HOME_MODEL`` of the proxy). Where none is named it is
+    whatever the cards hold right now. None when there is no proxy to ask or it is silent.
+    """
     proxy = (os.environ.get("PROXY_URL") or "").rstrip("/")
     if not proxy or urllib is None:
         return None
     try:
         with urllib.request.urlopen(f"{proxy}/admin/runtime", timeout=LOOK_HEALTH_TIMEOUT_S) as resp:
-            listed = json.loads(resp.read()).get("loaded_models") or []
+            runtime = json.loads(resp.read())
+        if runtime.get("home_model"):
+            return {str(runtime["home_model"])}
+        listed = runtime.get("loaded_models") or []
         return {str(m["name"]) for m in listed if isinstance(m, dict) and m.get("name") and m.get("engine") != "vision"}
     except Exception as exc:
         log.debug("the proxy does not say which models are in memory: %s", exc)

@@ -534,7 +534,7 @@ def test_a_local_model_runs_only_when_every_remote_route_is_spent(
 def test_curator_does_not_throw_the_households_model_off_the_cards(store, tmp_path, monkeypatch, in_memory, asked, runs):
     """24 December 2026: its jobs loaded four other local models and the voice assistant took a minute to answer."""
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("curator.supervisor.chat_models_in_memory", lambda: in_memory)
+    monkeypatch.setattr("curator.supervisor.household_chat_models", lambda: in_memory)
     worktree = init_worktree(tmp_path / "wt")
 
     launched = []

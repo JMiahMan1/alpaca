@@ -1091,3 +1091,23 @@ def test_a_loaded_chat_model_that_sees_is_asked_instead_of_the_slow_vision_serve
     listed = [{"id": "chat-model:q4", "loaded": False}]  # looking must never load a model
     look._query_vision_model([("abc", "image/png")], "What is this?")
     assert asked[-1] == ("http://vision.test/v1/chat/completions", "vision")
+
+
+def test_background_work_uses_the_households_own_model_even_when_another_is_loaded(monkeypatch):
+    from curator import look
+
+    runtime = {"loaded_models": [{"name": "stranger:q4", "engine": "main"}, {"name": "small-vl:7b", "engine": "vision"}]}
+
+    def answer(url, timeout=None):
+        response = MagicMock(status=200)
+        response.read.return_value = json.dumps(runtime).encode()
+        response.__enter__.return_value = response
+        return response
+
+    monkeypatch.setenv("PROXY_URL", "http://proxy.test")
+    monkeypatch.setattr(look.urllib.request, "urlopen", answer)
+    assert look.household_chat_models() == {"stranger:q4"}  # nobody named one: do not swap
+    runtime["home_model"] = "home:q4"
+    assert look.household_chat_models() == {"home:q4"}
+    monkeypatch.delenv("PROXY_URL")
+    assert look.household_chat_models() is None
