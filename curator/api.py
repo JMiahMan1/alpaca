@@ -3352,8 +3352,6 @@ class CuratorAPI:
         # (at most 3 points). That piece continues in the same session and folder with a
         # stronger model than before.
         if turned_back == diagnosis_threshold:
-            from .reviewer import rank_reviewer_routes, author_models, is_strong_reviewer
-
             # Find the best free reviewer route that is not the author model
             authors = author_models(self, {"id": job_id, "model": job.get("requested_model", "")})
             ranked = rank_reviewer_routes(self, job, limit=5)
@@ -3421,13 +3419,16 @@ class CuratorAPI:
                     "Identify which specific findings from earlier reviews came back, why they persist, "
                     "and propose ONE smallest work item (max 3 points) to address them."
                 )
+                # Write the diagnosis prompt as the brief the reviewer reads.
+                Path(diag_brief_path).parent.mkdir(parents=True, exist_ok=True)
+                Path(diag_brief_path).write_text(prompt, encoding="utf-8")
                 # Run the reviewer through the probe executor
                 diag_reviewer_model = self._reviewer_route_model(top_candidate)
                 try:
                     raw = self._run_reviewer(
                         top_candidate,
                         worktree,
-                        brief_path,
+                        diag_brief_path,
                         None,
                         str(job.get("base_sha") or ""),
                         commit_sha=commit_sha,
@@ -3439,13 +3440,27 @@ class CuratorAPI:
                 came_back = verdict_dict.get("came_back", [])
                 next_work = verdict_dict.get("next_work", [])
                 diag_summary = verdict_dict.get("summary", "")
+                # Normalize came_back items into issue-shaped dicts for the brief.
+                normalized_issues = []
+                for item in came_back:
+                    if isinstance(item, dict):
+                        finding = item.get("finding") or item.get("detail") or str(item)
+                        why = item.get("why") or ""
+                        detail = finding if not why else f"{finding} (why: {why})"
+                        normalized_issues.append({
+                            "severity": item.get("severity", "high"),
+                            "file": item.get("file", "(diagnosis)"),
+                            "detail": detail,
+                        })
+                    else:
+                        normalized_issues.append({"severity": "high", "file": "(diagnosis)", "detail": str(item)})
                 # Write the diagnosis brief
                 write_fixup_brief(job, diag_reviewer_model, {
                     "verdict": "needs_fixes",
                     "summary": diag_summary,
-                    "issues": came_back,
+                    "issues": normalized_issues,
                     "lessons_broken": [],
-                    "next_work": next_work,
+                    "next_work": next_work if isinstance(next_work, list) else [],
                 }, diag_brief_path)
                 # Queue a fixup with the diagnosis brief
                 fixup_round = 1
@@ -3461,9 +3476,10 @@ class CuratorAPI:
                         "diagnosis": True,
                     },
                 )
-                on_queue_fixup(job, diag_brief_path, fixup_round)
+                if on_queue_fixup is not None:
+                    on_queue_fixup(job, diag_brief_path, fixup_round)
                 return {
-                    "status": "fixup_queued",
+                    "status": "fixup_queued" if on_queue_fixup is not None else "diagnosis",
                     "round": fixup_round,
                     "issues": came_back,
                     "reviewer_model": diag_reviewer_model,

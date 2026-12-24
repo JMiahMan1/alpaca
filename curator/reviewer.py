@@ -537,9 +537,18 @@ def build_fixup_brief(job: dict[str, Any], reviewer_model: str, verdict: dict[st
     for issue in issues:
         lines.append(f"- [{issue.get('severity')}] {issue.get('file')}: {issue.get('detail')}")
     lines.append("")
+    next_work = verdict.get("next_work") or []
+    if next_work:
+        lines.append("## Next piece of work (max 3 points)")
+        for item in next_work[:3]:
+            lines.append(f"- {item}")
+        lines.append("")
     lines.append("## Instructions")
     lines.append("- Keep all prior commits; do not rewrite history.")
-    lines.append("- Fix ONLY the issues listed above.")
+    if next_work:
+        lines.append("- Do ONLY the next piece of work listed above.")
+    else:
+        lines.append("- Fix ONLY the issues listed above.")
     lines.append("- Re-run the project's tests after each fix.")
     lines.append("- Commit the fixes on this worktree and push to its branch.")
     lines.append("")
