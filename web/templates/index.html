@@ -2593,7 +2593,7 @@
 
                         <!-- Music pane -->
                         <div class="card" style="border-left:4px solid #f59e0b;">
-                            <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">🎼 Music Generator <span style="font-weight:400; font-size:0.7rem; color:#94a3b8;">MusicGen-small · 32 kHz</span></h3>
+                            <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">🎼 Music Generator <span id="music-engine" style="font-weight:400; font-size:0.7rem; color:#94a3b8;"></span></h3>
                             <textarea id="music-prompt" rows="3" placeholder="Describe the music: e.g. upbeat synthwave chase theme, driving arpeggios…" style="width:100%; box-sizing:border-box; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.6rem; font-size:0.85rem; resize:vertical;"></textarea>
                             <div id="music-presets" style="display:flex; flex-wrap:wrap; gap:0.3rem; margin-top:0.45rem;"></div>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.55rem; align-items:center;">
@@ -2602,12 +2602,24 @@
                                     <option value="10">10 s</option>
                                     <option value="20">20 s</option>
                                     <option value="30" selected>30 s</option>
+                                    <option value="60">1 min</option>
+                                    <option value="120">2 min</option>
+                                    <option value="180">3 min</option>
+                                    <option value="240">4 min</option>
+                                </select>
+                                <label for="music-voice" style="font-size:0.75rem; color:#94a3b8;">Singing</label>
+                                <select id="music-voice" style="background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;">
+                                    <option value="">Instrumental, no voice</option>
+                                    <option value="auto">Write the words for me</option>
+                                    <option value="own">My own words</option>
                                 </select>
                                 <label style="font-size:0.75rem; color:#94a3b8;">Seed (optional)</label>
                                 <input type="number" id="music-seed" placeholder="random" style="width:90px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;">
                             </div>
+                            <textarea id="music-lyrics" rows="6" hidden aria-label="The words to sing" placeholder="[Verse]&#10;Your first lines&#10;&#10;[Chorus]&#10;The lines that come back" style="width:100%; box-sizing:border-box; margin-top:0.55rem; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.6rem; font-size:0.85rem; resize:vertical;"></textarea>
                             <button id="btn-music-run" class="btn btn-amber" style="margin-top:0.7rem;">🎶 Generate Music</button>
-                            <div id="music-meta" style="font-size:0.72rem; color:#94a3b8; margin-top:0.5rem;"></div>
+                            <div id="music-meta" role="status" style="font-size:0.72rem; color:#94a3b8; margin-top:0.5rem;"></div>
+                            <details id="music-words" hidden style="font-size:0.8rem; color:#e2e8f0; margin-top:0.5rem;"><summary>The words of this song</summary><pre style="white-space:pre-wrap; overflow-wrap:anywhere; font-family:inherit; margin:0.5rem 0 0;"></pre></details>
                         </div>
                     </div>
 

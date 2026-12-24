@@ -64,6 +64,23 @@ This document covers Podcast Studio, Piper voices, OpenVoice cloning, speaker id
 
 `../SharedLLM` registers `sharedllm_podcast_render`, `sharedllm_speaker_identify` and `sharedllm_list_voices` (`tool_registry.py`), routed to `EXECUTION_SVC` (`/execute/podcast_render|identify|list_voices`) by `services/execution/handlers/podcast.py`, which calls the dashboard at `ALPACA_WEB_URL` (rendering - the mixer lives there) and the audio server at `ALPACA_AUDIO_URL` (identification - OpenVoice's reference encoder only exists in the container that has torch). `tests/test_sharedllm_contract.py` pins alpaca's copy of the tool vocabulary against SharedLLM's in **both** directions, so a tool added on either side without the other fails the build.
 
+## Music: whole songs, also sung (`music_server.py`, `Dockerfile.music-server`)
+
+- **Way of a request:** page or `POST /api/audio/music[/jobs]` -> `audio-server` (queue) -> proxy `/v1/audio/music` -> `music-server`.
+  The proxy takes the same turn as for a picture: language models and the picture model leave the cards, their next
+  requests wait instead of running out of memory.
+- **Engine:** ACE-Step 1.5 (MIT) through acestep.cpp, pinned to one commit. One model composes (words, tempo, key, notes),
+  a second one makes the sound. The composer runs on the card with the most memory, the sound on the next one; with one
+  card both use it. The choice is made for every song from the cards that are there, nothing names a card.
+- **Nothing stays on the cards:** both engine processes end with the song. An idle CUDA process holds memory that Qwen4 needs.
+- **Models** in `MUSIC_MODELS_HOST_DIR` (default `data/music-models`), one of each kind, from
+  `Serveurperso/ACE-Step-1.5-GGUF`: `acestep-5Hz-lm-4B-Q8_0`, `acestep-v15-xl-turbo-Q6_K`, `Qwen3-Embedding-0.6B-Q8_0`, `vae-BF16`.
+- **Request:** `lyrics` left out is instrumental, `"auto"` lets the engine write the words, anything else is sung as given
+  (`[Verse]`, `[Chorus]` lines mark the parts). Also `language`, `bpm`, `key`, `seed`. The engine writes at least 10 s;
+  a shorter clip is the start of one with a fade.
+- **MusicGen stays** for when the song engine is away or `SONG_ENGINE_URL` is empty. It cannot sing, so a song with words
+  is then refused with the reason instead of coming back without a voice.
+
 ## Seamless loops on whole bars (`audio_loops.py`)
 
 - **A crossfade at an arbitrary length makes a click-free seam but the beat stumbles:** a 23.4 s clip at 122 bpm is 48.8 beats, so each repeat lands ~80 ms off the grid. `loop_to_bars` estimates the tempo (onset-envelope autocorrelation for a coarse lag, then a vectorised grid search of period and phase over the whole clip), starts on the first beat, and cuts to whole 4-beat bars plus the crossfade tail, so after the equal-power fold the loop is exactly N bars.

@@ -7538,6 +7538,43 @@ def _maybe_return_image_file(result_data, response_format):
     )
 
 
+async def _clear_the_cards_of_language_models(llama_active: str | None) -> None:
+    """Make room for a picture or a song. The caller holds ``backend_swap_lock``."""
+    sd_cards_known = await engine_cards(SD_ENGINE) is not None
+    if sd_cards_known and not PROXY_CO_RESIDENT_SD:
+        await _evict_models_sharing_sd_card()
+    elif llama_active is not None and not PROXY_CO_RESIDENT_SD:
+        # Wait until there are no active OR queued LLM requests. Queued
+        # requests have been admitted (and may be mid-load / mid-queue) but
+        # are not yet in-flight; evicting their model now would force a
+        # thrash reload when they proceed.
+        async with active_requests_lock:
+            while any(count > 0 for count in active_requests.values()) or any(
+                count > 0 for count in queued_requests.values()
+            ):
+                logger.info("Active or queued LLM requests in progress, waiting before clearing LLM VRAM...")
+                await active_requests_lock.wait()
+
+        # Recheck active LLM model after wait to ensure it hasn't self-evicted
+        async with vram_monitoring_lock:
+            llama_active_now = active_llama_model
+
+        if llama_active_now is not None:
+            logger.info(f"Evicting LLM model '{llama_active_now}' from VRAM before loading Stable Diffusion model.")
+            try:
+                await _evict_llama_vram()
+                # Wait for VRAM to be freed by verifying loaded count is 0
+                for _ in range(30):
+                    router_models = await fetch_router_models(reload=True)
+                    loaded = [m for m in router_models if router_entry_status(m) == "loaded"]
+                    if not loaded:
+                        logger.info("llama-server VRAM successfully cleared.")
+                        break
+                    await asyncio.sleep(0.5)
+            except Exception as e:
+                logger.error(f"Error clearing llama-server VRAM: {e}")
+
+
 async def ensure_sd_model_loaded(requested_model: str) -> str:
     """Ensures ``requested_model`` is the active model loaded into the
     stable-diffusion.cpp (``sd-server``) backend.
@@ -7581,39 +7618,7 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
 
     # Use backend_swap_lock to atomicize model swaps and prevent concurrent swaps/evictions
     async with backend_swap_lock:
-        sd_cards_known = await engine_cards(SD_ENGINE) is not None
-        if sd_cards_known and not PROXY_CO_RESIDENT_SD:
-            await _evict_models_sharing_sd_card()
-        elif llama_active is not None and not PROXY_CO_RESIDENT_SD:
-            # Wait until there are no active OR queued LLM requests. Queued
-            # requests have been admitted (and may be mid-load / mid-queue) but
-            # are not yet in-flight; evicting their model now would force a
-            # thrash reload when they proceed.
-            async with active_requests_lock:
-                while any(count > 0 for count in active_requests.values()) or any(
-                    count > 0 for count in queued_requests.values()
-                ):
-                    logger.info("Active or queued LLM requests in progress, waiting before clearing LLM VRAM...")
-                    await active_requests_lock.wait()
-
-            # Recheck active LLM model after wait to ensure it hasn't self-evicted
-            async with vram_monitoring_lock:
-                llama_active_now = active_llama_model
-
-            if llama_active_now is not None:
-                logger.info(f"Evicting LLM model '{llama_active_now}' from VRAM before loading Stable Diffusion model.")
-                try:
-                    await _evict_llama_vram()
-                    # Wait for VRAM to be freed by verifying loaded count is 0
-                    for _ in range(30):
-                        router_models = await fetch_router_models(reload=True)
-                        loaded = [m for m in router_models if router_entry_status(m) == "loaded"]
-                        if not loaded:
-                            logger.info("llama-server VRAM successfully cleared.")
-                            break
-                        await asyncio.sleep(0.5)
-                except Exception as e:
-                    logger.error(f"Error clearing llama-server VRAM: {e}")
+        await _clear_the_cards_of_language_models(llama_active)
 
         # Check SD health dynamically after potential LLM eviction delay
         sd_healthy = await check_sd_server_health()
@@ -8120,6 +8125,52 @@ async def edit_images(request: Request) -> Response:
                     prompt_tokens=0,
                     completion_tokens=0,
                 )
+
+
+@app.post("/v1/audio/music")
+async def make_music(request: Request) -> Response:
+    """A song from the music server. It gets both cards for that time, in the same turn order as pictures.
+
+    Language model requests wait for it as they wait for a picture, instead of running out of memory.
+    """
+    global active_sd_requests
+    music_url = os.getenv("MUSIC_SERVER_URL", "")
+    if not music_url:
+        raise HTTPException(status_code=503, detail="No music server is set up (MUSIC_SERVER_URL).")
+    body = await request.body()
+    async with active_sd_requests_lock:
+        active_sd_requests += 1
+    my_turn = False
+    try:
+        my_turn = await sd_execution_lock.acquire()
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(1800.0, connect=5.0), transport=router_transport()
+        ) as client:
+            # Asked first: nobody's model is put aside for a server that is not there.
+            (await client.get(f"{music_url}/health")).raise_for_status()
+            async with vram_monitoring_lock:
+                llama_active, picture_model = active_llama_model, active_sd_model
+            if not PROXY_CO_RESIDENT_SD:
+                async with router_model_lock:
+                    pass  # A model that is loading right now finishes first, see ensure_sd_model_loaded.
+            async with backend_swap_lock:
+                await _clear_the_cards_of_language_models(llama_active)
+                if picture_model is not None:
+                    await _unload_sd_now()
+            answer = await client.post(f"{music_url}/song", content=body, headers={"Content-Type": "application/json"})
+    except httpx.HTTPError as exc:
+        logger.error(f"music server: {exc!r}")
+        raise HTTPException(status_code=503, detail="The music server does not answer.") from exc
+    finally:
+        if my_turn:
+            sd_execution_lock.release()
+        async with active_sd_requests_lock:
+            active_sd_requests = max(0, active_sd_requests - 1)
+            active_sd_requests_lock.notify_all()
+    if answer.status_code >= 400:
+        logger.error(f"music server error {answer.status_code}: {answer.text[:300]}")
+    kept = {name: answer.headers[name] for name in ("X-Song",) if name in answer.headers}
+    return Response(answer.content, answer.status_code, kept, answer.headers.get("Content-Type"))
 
 
 @app.post("/v1/images/generations")

@@ -1,0 +1,22 @@
+# Music engine: ACE-Step 1.5 (MIT) through acestep.cpp, on every NVIDIA card in the machine.
+# Pinned to one commit (with its ggml): a moving branch changes flags or sound under a rebuild.
+FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS build
+RUN apt-get update && apt-get install -y --no-install-recommends git cmake build-essential ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+ARG ACESTEP_COMMIT=dea01b490beb0a58dfd6d4b8d37bfb8392236176
+# Pascal (P100) up to RTX 40xx. Newer cards run the newest of these through the driver.
+ARG CUDA_ARCHS=60;61;75;86;89
+# Building with every core would stop the language model that answers the household.
+ARG BUILD_JOBS=4
+RUN git clone https://github.com/ServeurpersoCom/acestep.cpp.git /src && cd /src \
+    && git checkout -q "${ACESTEP_COMMIT}" && git submodule update --init --recursive --depth 1
+RUN cd /src && cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON \
+      -DGGML_F16C=ON -DBUILD_SHARED_LIBS=OFF -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+    && cmake --build build --target ace-server -j "${BUILD_JOBS}" && strip build/ace-server
+
+FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 python3 && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/build/ace-server /usr/local/bin/ace-server
+COPY --from=build /src/LICENSE /usr/local/share/acestep/LICENSE
+COPY music_server.py /app/music_server.py
+CMD ["python3", "/app/music_server.py"]
