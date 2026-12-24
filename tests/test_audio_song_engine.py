@@ -2,6 +2,7 @@
 import base64
 import io
 import json
+import shutil
 import sys
 import threading
 import wave
@@ -64,14 +65,17 @@ def test_a_clip_is_stereo_and_as_long_as_asked(engine):
     assert answer["meta"]["engine"] == "ace-step-1.5" and answer["meta"]["device"] == "Big + Small"
 
 
-@pytest.mark.parametrize(("level", "peak"), [(1.0, 0.84), (0.5, 0.5)])
-def test_a_song_filled_to_the_top_gets_headroom_and_a_quieter_one_is_left_alone(engine, level, peak):
-    engine[1]["level"] = level
-    with TestClient(audio.app) as client:
-        answer = client.post("/api/music", json={"prompt": "calm piano", "duration_s": 12}).json()
-    with wave.open(io.BytesIO(base64.b64decode(answer["audio_b64"]))) as wav:
-        samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
-    assert np.abs(samples / 32768).max() == pytest.approx(peak, abs=0.01)
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
+def test_a_loud_and_a_quiet_song_play_equally_loud_with_headroom(engine):
+    peaks = []
+    for level in (1.0, 0.5):
+        engine[1]["level"] = level
+        with TestClient(audio.app) as client:
+            answer = client.post("/api/music", json={"prompt": "calm piano", "duration_s": 12}).json()
+        with wave.open(io.BytesIO(base64.b64decode(answer["audio_b64"]))) as wav:
+            samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
+        peaks.append(np.abs(samples / 32768).max())
+    assert peaks[0] == pytest.approx(peaks[1], abs=0.02) and max(peaks) <= 0.85
 
 
 def test_words_are_sung_or_written(engine):
