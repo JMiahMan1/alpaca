@@ -401,6 +401,25 @@ def test_compose_mounts_the_host_pi_directory_read_write():
     text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     # PI sessions mounted read-write (as brief requires: opencode/pi behaviour must not change)
     assert "/home/jeremiah/.pi:/home/alpaca/.pi:rw" in text
+    # The original PI comment must remain.
+    assert "PI's own config, credentials, and session files" in text
+
+
+def test_compose_history_mounts_use_subpaths_not_whole_config_dirs():
+    text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    # No source path should end at the whole tool config dir (leaks sign-in files).
+    for bad in ("/.claude:", "/.codex:", "/.cline:", "/antigravity-cli:"):
+        assert bad not in text, bad
+    # Read-only history subpaths must be mounted.
+    assert "/.claude/projects:" in text
+    assert "/.codex/sessions:" in text
+    assert "/.cline/tasks:" in text
+    assert "/antigravity-cli/conversations:" in text
+    # No redundant second OpenCode config mount in alpaca-curator service.
+    # (the /opt/opencode-config mount is intentional; the duplicate
+    # /home/alpaca/.config/opencode mount was removed)
+    # Ensure only the opt mount remains for curator config source.
+    assert "/home/jeremiah/.config/opencode:/opt/opencode-config:ro" in text
 
 
 def test_docs_describe_the_harness_option():

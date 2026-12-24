@@ -502,6 +502,49 @@ def test_post_jobs_allows_a_subscription_harness_when_named(api, tmp_path, workt
         json={"title": "Paid job", "worktree": str(worktree), "brief": "x", "harness": "claude_code"},
     )
     assert resp.status_code == 422
+    detail = resp.json()["detail"]
+    assert "cannot run jobs" in detail
+    assert "opencode" in detail and "pi" in detail
+
+
+def test_post_jobs_rejects_non_job_harnesses_even_when_subscription_named(api, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    monkeypatch.setenv("CURATOR_SUBSCRIPTION_HARNESSES", "claude_code,codex,cline,antigravity")
+    client = job_client(api, tmp_path, lambda *_a: None)
+    for harness in ("cline", "antigravity", "codex"):
+        resp = client.post(
+            "/api/jobs",
+            json={"title": "Bad job", "worktree": str(worktree), "brief": "x", "harness": harness},
+        )
+        assert resp.status_code == 422, (harness, resp.text)
+        detail = resp.json()["detail"]
+        assert "cannot run jobs" in detail
+        assert "opencode" in detail
+        assert "pi" in detail
+
+
+def test_is_signed_in_uses_correct_auth_paths(tmp_path, monkeypatch):
+    # OpenCode auth is at ~/.local/share/opencode/auth.json
+    # PI auth is at ~/.pi/agent/auth.json
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    # No files -> unknown
+    assert HARNESS_REGISTRY["opencode"].is_signed_in() == "unknown"
+    assert HARNESS_REGISTRY["pi"].is_signed_in() == "unknown"
+    # Wrong locations should not count
+    (home / ".config" / "opencode").mkdir(parents=True)
+    (home / ".config" / "opencode" / "auth.json").write_text("{}", encoding="utf-8")
+    (home / ".pi").mkdir(parents=True)
+    (home / ".pi" / "auth.json").write_text("{}", encoding="utf-8")
+    assert HARNESS_REGISTRY["opencode"].is_signed_in() == "unknown"
+    assert HARNESS_REGISTRY["pi"].is_signed_in() == "unknown"
+    # Correct locations
+    (home / ".local" / "share" / "opencode").mkdir(parents=True)
+    (home / ".local" / "share" / "opencode" / "auth.json").write_text("{}", encoding="utf-8")
+    (home / ".pi" / "agent").mkdir(parents=True)
+    (home / ".pi" / "agent" / "auth.json").write_text("{}", encoding="utf-8")
+    assert HARNESS_REGISTRY["opencode"].is_signed_in() == "yes"
+    assert HARNESS_REGISTRY["pi"].is_signed_in() == "yes"
 
 
 def test_post_jobs_rejects_an_unknown_harness(api, tmp_path, worktree, monkeypatch):
@@ -513,3 +556,23 @@ def test_post_jobs_rejects_an_unknown_harness(api, tmp_path, worktree, monkeypat
         json={"title": "Bad job", "worktree": str(worktree), "brief": "x", "harness": "nope"},
     )
     assert resp.status_code == 422
+
+
+def test_web_relay_forwards_limit_and_after_for_harness_sessions():
+    # web.app.curator_proxy_api must forward limit and after to curator.
+    src = open("web/app.py").read()
+    assert '_CURATOR_EVENT_PARAMS = ("after", "limit"' in src
+    assert "params = {key: request.args[key] for key in _CURATOR_EVENT_PARAMS if key in request.args}" in src
+    # Also verify the harness-sessions endpoint is allowed by the GET regex.
+    assert "harness-sessions" in src
+    # Functional check: simulate the param filtering logic used by the relay.
+    args = {"after": "10", "limit": "25", "harness": "opencode", "cwd": "/tmp/x"}
+    event_params = ("after", "limit", "hide_heartbeats", "log_lines")
+    bool_params = {"true", "false", "1", "0"}
+    params = {key: args[key] for key in event_params if key in args}
+    if "limit" in params and not params["limit"].isdigit():
+        del params["limit"]
+    if "hide_heartbeats" in params and params["hide_heartbeats"].lower() not in bool_params:
+        del params["hide_heartbeats"]
+    assert params["after"] == "10"
+    assert params["limit"] == "25"
