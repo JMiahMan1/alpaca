@@ -42,6 +42,9 @@ as large as the band allows and is broken into lines when needed; `erase=0` keep
   only reads the photo. The engine itself starts from the photo at strength 0.75, which kept
   the old light and faces whatever was asked. A `strength` in the request is respected and
   suits light retouching; the page sends one only when "Automatic" is switched off.
+- Swapping a face does not work with the installed models: five tries with both of them gave
+  back the first photo's own face. Clothes, hair, background, light, objects and placing a
+  person in another photo do work.
 - Prompts may say `<image1>`, "image 1" or "photo 1"; the model gets "Picture 1", the name
   it was trained with.
 - A picture keeps its turn from the model check to the finished file, so a request for

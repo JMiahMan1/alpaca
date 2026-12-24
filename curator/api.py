@@ -2792,13 +2792,16 @@ class CuratorAPI:
                 with contextlib.suppress(
                     OSError, subprocess.SubprocessError, subprocess.TimeoutExpired
                 ):
-                    subprocess.run(
+                    fetched = subprocess.run(
                         ["git", "fetch", "--no-tags", "--quiet", "origin"],
                         cwd=str(repo),
                         capture_output=True,
                         text=True,
                         timeout=20,
                     )
+                    if fetched.returncode:
+                        # Unseen, this let new jobs start from code that was days old.
+                        log.warning("no new code for %s: %s", repo.name, (fetched.stderr or "").strip()[:200])
 
         # Base branches that count as "pushed" for reconciliation.
         BASE_REFS = ("origin/main", "origin/microservices")

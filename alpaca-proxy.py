@@ -6704,7 +6704,8 @@ _EDIT_RECIPES: dict[str, dict[str, Any]] = {
         # face and call it a result. Every other recipe here is a legitimate
         # single-image operation described in words (new outfit, shorter hair,
         # move them to a beach), so their references stay optional.
-        "label": "Swap the face",
+        # Tried five times with both edit models (Dec 2026): the first photo's own face comes back.
+        "label": "Swap the face (often leaves the face as it was)",
         "reference_noun": "face",
         "change": "face",
         "expects": "face",
