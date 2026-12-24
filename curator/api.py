@@ -3415,7 +3415,7 @@ class CuratorAPI:
             round_number = self._next_review_round(job_id)
             reason = verdict.get("summary") or verdict.get("issues", [{}])[0].get("detail", "") or "rejected by AI"
             issues = verdict.get("issues") or []
-            
+
             # Record the AI rejection in reviews table
             note = f"[AI rejected by {reviewer_model}] {reason}"
             self.store.execute(
@@ -3429,13 +3429,13 @@ class CuratorAPI:
                 "AI_REVIEW_REJECTED",
                 {"reviewer_model": reviewer_model, "reason": reason, "issues": issues, "summary": verdict.get("summary") or ""},
             )
-            
+
             # Count prior AI fixup rounds for this job.
             prior_rounds = 0
             for event in self.store.events(job_id):
                 if event["type"] == "AI_FIXUP_QUEUED" or event.get("payload", {}).get("fixup_round"):
                     prior_rounds = max(prior_rounds, int((event.get("payload") or {}).get("fixup_round") or 0))
-            
+
             # Auto-continue with the rejection reason under the round limit
             if auto_fixup and prior_rounds < max_fixup_rounds and on_queue_fixup is not None and worktree:
                 fixup_round = prior_rounds + 1
@@ -3455,7 +3455,7 @@ class CuratorAPI:
                 write_fixup_brief(job, reviewer_model, reject_verdict, brief_path_out)
                 # Prepend rejection reason to brief
                 Path(brief_path_out).write_text(rejection_note + Path(brief_path_out).read_text(encoding="utf-8"), encoding="utf-8")
-                
+
                 self.store.append_event(
                     job_id,
                     "AI_FIXUP_QUEUED",
@@ -3475,7 +3475,7 @@ class CuratorAPI:
                     "reviewer_model": reviewer_model,
                     "rejected": True,
                 }
-            
+
             # Escalate to human review: set to awaiting_review
             self.record_review(job_id, "rejected", reason)
             return {
