@@ -8,7 +8,7 @@ of the real bash with all arguments unchanged.  Never preexec_fn.
 
 Usage:  python -m curator.confine [--check] [command [args...]]
 
-Writable: the job's folder, its git data, a per-job TMPDIR, /dev, and the
+Writable: the job's folder, its git data, /tmp, /dev, and the
 shared download caches.  NOT writable: other worktrees, /app/curator,
 curator.db, site-packages, ~/.gitconfig, ~/.ssh, /app/data/arcade.
 
@@ -229,7 +229,7 @@ def _add_rule(libc: ctypes.CDLL, ruleset_fd: int, path: Path) -> bool:
 def _get_writable_paths(job_folder: Path) -> list[Path]:
     """Return the list of paths that should be writable under confinement.
 
-    Per the brief: the job's folder, its git data, a per-job TMPDIR, /dev,
+    Per the brief: the job's folder, its git data, /tmp, /dev,
     and the shared download caches.  Other worktrees, /app/curator,
     curator.db, site-packages, ~/.gitconfig, ~/.ssh, /app/data/arcade are
     NOT writable (they are simply not in this list).
@@ -264,22 +264,11 @@ def _get_writable_paths(job_folder: Path) -> list[Path]:
         # Non-worktree repo: git_dir is the common dir; already added.
         pass
 
-    # Per-job TMPDIR.
-    tmpdir = os.environ.get("CURATOR_CONFINE_TMPDIR")
-    if tmpdir:
-        tmp_path = Path(tmpdir)
-        if tmp_path.is_dir():
-            paths.append(tmp_path)
-    else:
-        # Create a per-job temp directory.
-        try:
-            import tempfile
-            tmp_path = Path(tempfile.mkdtemp(prefix="confine-"))
-            os.environ["CURATOR_CONFINE_TMPDIR"] = str(tmp_path)
-            os.environ["TMPDIR"] = str(tmp_path)
-            paths.append(tmp_path)
-        except OSError:
-            pass
+    # /tmp: shared temp space so files a command writes there survive to
+    # the next command (the old per-command mkdtemp folder is gone).
+    tmp_path = Path("/tmp")
+    if tmp_path.is_dir():
+        paths.append(tmp_path)
 
     # /dev (needed for /dev/null, /dev/urandom, etc.).
     dev_path = Path("/dev")
@@ -336,9 +325,14 @@ def _find_git_dir(folder: Path) -> Path | None:
             timeout=5,
         )
         if result.returncode == 0:
-            git_dir = Path(result.stdout.strip()).resolve()
-            if not git_dir.is_absolute():
-                git_dir = (folder / git_dir).resolve()
+            # git prints a relative git dir (".git") relative to the job
+            # folder, so join with it before resolving.  Resolving first
+            # would resolve against confine's own working directory.
+            raw = result.stdout.strip()
+            candidate = Path(raw)
+            if not candidate.is_absolute():
+                candidate = folder / candidate
+            git_dir = candidate.resolve()
             if git_dir.is_dir():
                 return git_dir
     except (OSError, subprocess.TimeoutExpired):
@@ -359,9 +353,13 @@ def _find_git_common_dir(folder: Path) -> Path | None:
             timeout=5,
         )
         if result.returncode == 0:
-            common_dir = Path(result.stdout.strip()).resolve()
-            if not common_dir.is_absolute():
-                common_dir = (folder / common_dir).resolve()
+            # Join a relative common dir with the job folder before
+            # resolving (see _find_git_dir).
+            raw = result.stdout.strip()
+            candidate = Path(raw)
+            if not candidate.is_absolute():
+                candidate = folder / candidate
+            common_dir = candidate.resolve()
             if common_dir.is_dir():
                 return common_dir
     except (OSError, subprocess.TimeoutExpired):

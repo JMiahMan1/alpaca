@@ -9,10 +9,13 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -47,6 +50,20 @@ def _make_job(root: Path, name: str) -> Path:
     job.mkdir(parents=True, exist_ok=True)
     (job / ".alpaca-router").mkdir(exist_ok=True)
     return job
+
+
+@pytest.fixture()
+def outside_root(tmp_path: Path) -> Path:
+    """Scratch directory outside /tmp for denied-write targets.
+
+    /tmp is writable by design, so a target under pytest's tmp_path
+    (which lives in /tmp) would wrongly succeed.  Denied-write targets
+    go here instead; the directory is removed after the test.
+    """
+    d = Path.home() / ".cache" / "alpaca-confine-tests" / tmp_path.name
+    d.mkdir(parents=True, exist_ok=True)
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
 
 
 def _write_probe(path: Path) -> list[str]:
@@ -86,9 +103,9 @@ def test_own_folder_writable(tmp_path: Path) -> None:
     assert target.read_text() == "x"
 
 
-def test_other_worktree_write_denied(tmp_path: Path) -> None:
+def test_other_worktree_write_denied(tmp_path: Path, outside_root: Path) -> None:
     job = _make_job(tmp_path, "job-a")
-    other = _make_job(tmp_path, "job-b")
+    other = _make_job(outside_root, "job-b")
     target = other / "should-not-exist.txt"
     result = _run(job, _write_probe(target), env_extra={"CURATOR_WORKTREE_ROOTS": str(tmp_path)})
     assert result.returncode != 0
@@ -97,9 +114,9 @@ def test_other_worktree_write_denied(tmp_path: Path) -> None:
     assert "permission" in err or "denied" in err or "read-only" in err
 
 
-def test_symlink_escape_write_denied(tmp_path: Path) -> None:
+def test_symlink_escape_write_denied(tmp_path: Path, outside_root: Path) -> None:
     job = _make_job(tmp_path, "job")
-    outside = tmp_path / "outside"
+    outside = outside_root / "outside"
     outside.mkdir()
     secret = outside / "secret.txt"
     secret.write_text("original")
@@ -111,9 +128,9 @@ def test_symlink_escape_write_denied(tmp_path: Path) -> None:
     assert secret.read_text() == "original"
 
 
-def test_app_like_source_write_denied(tmp_path: Path) -> None:
+def test_app_like_source_write_denied(tmp_path: Path, outside_root: Path) -> None:
     # Simulate /app-like source tree outside the job root.
-    app = tmp_path / "app"
+    app = outside_root / "app"
     (app / "curator").mkdir(parents=True)
     target = app / "curator" / "owned.py"
     target.write_text("original")
@@ -127,9 +144,9 @@ def test_app_like_source_write_denied(tmp_path: Path) -> None:
     assert target.read_text() == "original"
 
 
-def test_site_packages_write_denied(tmp_path: Path) -> None:
+def test_site_packages_write_denied(tmp_path: Path, outside_root: Path) -> None:
     # Create a fake site-packages outside the job.
-    site = tmp_path / "site-packages"
+    site = outside_root / "site-packages"
     site.mkdir()
     target = site / "pkg.py"
     target.write_text("original")
@@ -143,9 +160,9 @@ def test_site_packages_write_denied(tmp_path: Path) -> None:
     assert target.read_text() == "original"
 
 
-def test_rm_other_job_file_denied(tmp_path: Path) -> None:
+def test_rm_other_job_file_denied(tmp_path: Path, outside_root: Path) -> None:
     job = _make_job(tmp_path, "job-a")
-    other = _make_job(tmp_path, "job-b")
+    other = _make_job(outside_root, "job-b")
     victim = other / "victim.txt"
     victim.write_text("keep me")
     result = _run(job, _rm_probe(victim), env_extra={"CURATOR_WORKTREE_ROOTS": str(tmp_path)})
@@ -266,10 +283,10 @@ def test_signal_exit_code_passed_through(tmp_path: Path) -> None:
     assert result.returncode in (143, -signal.SIGTERM)
 
 
-def test_two_jobs_concurrent(tmp_path: Path) -> None:
+def test_two_jobs_concurrent(tmp_path: Path, outside_root: Path) -> None:
     job_a = _make_job(tmp_path, "job-a")
     job_b = _make_job(tmp_path, "job-b")
-    other = tmp_path / "outside.txt"
+    other = outside_root / "outside.txt"
     other.write_text("keep")
     env = {"CURATOR_WORKTREE_ROOTS": str(tmp_path)}
 
@@ -327,14 +344,14 @@ def test_working_folder_outside_every_root_no_marker_runs_unconfined(tmp_path: P
     assert target.read_text().strip() == "hello"
 
 
-def test_marked_folder_outside_configured_roots_is_still_confined(tmp_path: Path) -> None:
+def test_marked_folder_outside_configured_roots_is_still_confined(tmp_path: Path, outside_root: Path) -> None:
     # A marker-bearing folder is a job signal; failing open would be unsafe.
     roots = tmp_path / "roots"
     roots.mkdir()
-    job = tmp_path / "rogue-job"
+    job = outside_root / "rogue-job"
     job.mkdir()
     (job / ".alpaca-router").mkdir()
-    outside = tmp_path / "outside.txt"
+    outside = outside_root / "outside.txt"
     outside.write_text("keep")
     result = _run(
         job,
@@ -345,7 +362,7 @@ def test_marked_folder_outside_configured_roots_is_still_confined(tmp_path: Path
     assert outside.read_text() == "keep"
 
 
-def test_subprocess_runner_routes_through_confine_end_to_end(tmp_path: Path, monkeypatch) -> None:
+def test_subprocess_runner_routes_through_confine_end_to_end(tmp_path: Path, outside_root: Path, monkeypatch) -> None:
     """End-to-end: harness subprocess_runner uses the confine wrapper when configured."""
     from curator.harness import subprocess_runner
     from curator.opencode_setup import install_confine_shell
@@ -355,7 +372,7 @@ def test_subprocess_runner_routes_through_confine_end_to_end(tmp_path: Path, mon
     monkeypatch.setenv("CURATOR_WORKTREE_ROOTS", str(tmp_path))
 
     job = _make_job(tmp_path, "job")
-    outside = tmp_path / "outside.txt"
+    outside = outside_root / "outside.txt"
     outside.write_text("keep")
 
     # Inside write succeeds through the real subprocess_runner.
@@ -401,7 +418,7 @@ def test_opencode_prepare_installs_wrapper_and_denies_external_directory(tmp_pat
     assert ext["/tmp/**"] == "allow"
 
 
-def test_worktree_under_root_without_marker_is_confined(tmp_path: Path) -> None:
+def test_worktree_under_root_without_marker_is_confined(tmp_path: Path, outside_root: Path) -> None:
     """Placement under a configured root identifies the job folder; no marker needed."""
     roots = tmp_path / "roots"
     job = roots / "job-placement"
@@ -416,7 +433,7 @@ def test_worktree_under_root_without_marker_is_confined(tmp_path: Path) -> None:
     assert r.returncode == 0, r.stderr
     assert ok_target.read_text() == "x"
     # Writing outside the root is denied.
-    outside = tmp_path / "outside.txt"
+    outside = outside_root / "outside.txt"
     outside.write_text("keep")
     r = _run(
         job,
@@ -427,7 +444,7 @@ def test_worktree_under_root_without_marker_is_confined(tmp_path: Path) -> None:
     assert outside.read_text() == "keep"
 
 
-def test_worktree_subdirectory_confines_to_root_child(tmp_path: Path) -> None:
+def test_worktree_subdirectory_confines_to_root_child(tmp_path: Path, outside_root: Path) -> None:
     """A command in a subdirectory of the worktree confines to the worktree root."""
     roots = tmp_path / "roots"
     job = roots / "job-deep"
@@ -442,8 +459,8 @@ def test_worktree_subdirectory_confines_to_root_child(tmp_path: Path) -> None:
     assert r.returncode == 0, r.stderr
     assert ok_target.read_text() == "x"
     # A sibling worktree is not writable.
-    sibling = roots / "job-sibling"
-    sibling.mkdir()
+    sibling = outside_root / "job-sibling"
+    sibling.mkdir(parents=True)
     r = _run(
         sub,
         _write_probe(sibling / "x.txt"),
