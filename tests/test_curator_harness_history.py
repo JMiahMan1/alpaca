@@ -27,8 +27,8 @@ from curator.harnesses import (
 from curator.history_reader import (
     SessionSummary,
     antigravity_list_sessions,
-    cline_list_sessions,
     claude_code_list_sessions,
+    cline_list_sessions,
     codex_list_sessions,
     pi_list_sessions,
     read_harness_messages,
@@ -99,7 +99,7 @@ def test_reminder_harnesses_are_derived_from_the_registry():
 
 
 def test_harness_names_match_the_registry():
-    assert HARNESS_NAMES == tuple(HARNESS_REGISTRY)
+    assert tuple(HARNESS_REGISTRY) == HARNESS_NAMES
     assert HARNESS_NAMES == ("opencode", "pi", "claude_code", "codex", "cline", "antigravity")
 
 
