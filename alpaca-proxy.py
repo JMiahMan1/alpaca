@@ -7491,6 +7491,12 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
     async with vram_monitoring_lock:
         llama_active = active_llama_model
 
+    # A language model that is loading right now is not listed as loaded yet, so nobody would ask it to
+    # leave. Let it finish; the next one sees this picture's claim and steps aside.
+    if not PROXY_CO_RESIDENT_SD:
+        async with router_model_lock:
+            pass
+
     # Use backend_swap_lock to atomicize model swaps and prevent concurrent swaps/evictions
     async with backend_swap_lock:
         sd_cards_known = await engine_cards(SD_ENGINE) is not None
@@ -7831,7 +7837,7 @@ async def get_image_edit_recipes(model: str = "") -> JSONResponse:
 async def edit_images(request: Request) -> Response:
     """OpenAI-compatible image edits endpoint. Auto-loads the requested SD model,
     then forwards the multipart request to the stable-diffusion.cpp server."""
-    global active_sd_requests
+    global active_sd_requests, _last_picture_at
     try:
         form = await request.form()
     except Exception:
@@ -7985,6 +7991,7 @@ async def edit_images(request: Request) -> Response:
         else:
             raise HTTPException(status_code=503, detail="SD HTTP client is not initialized.")
     finally:
+        _last_picture_at = time.monotonic()
         async with active_sd_requests_lock:
             active_sd_requests = max(0, active_sd_requests - 1)
             active_sd_requests_lock.notify_all()
@@ -8022,7 +8029,7 @@ async def edit_images(request: Request) -> Response:
 @app.post("/v1/images/generations")
 async def generate_images(request: Request) -> JSONResponse:
     """OpenAI-compatible image generations endpoint. Fully protected by O.O.D.A loop and queue."""
-    global active_sd_requests
+    global active_sd_requests, _last_picture_at
     try:
         payload = await request.json()
     except Exception:
@@ -8100,6 +8107,7 @@ async def generate_images(request: Request) -> JSONResponse:
         else:
             raise HTTPException(status_code=503, detail="SD HTTP client is not initialized.")
     finally:
+        _last_picture_at = time.monotonic()
         async with active_sd_requests_lock:
             active_sd_requests = max(0, active_sd_requests - 1)
             active_sd_requests_lock.notify_all()
@@ -11701,6 +11709,19 @@ async def _ensure_model_skip_swap(model_name: str):
     await ensure_model(model_name, skip_swap=True)
 
 
+# People make pictures in a row: look, change a word, try again. Background work leaves the picture
+# model in place this long after the last one, because loading it again costs half a minute each time.
+PICTURE_KEEP_S = float(os.getenv("PROXY_PICTURE_KEEP_S", "90") or 0)
+_last_picture_at = 0.0
+
+
+def _picture_break_left() -> float:
+    """Seconds this request should still leave the picture model alone; 0 for anyone a person waits for."""
+    if active_sd_model is None or _CURRENT_REQUEST_PRIORITY.get() > PRIORITY_LOW:
+        return 0.0
+    return max(0.0, _last_picture_at + PICTURE_KEEP_S - time.monotonic())
+
+
 async def ensure_sd_unloaded(engine: str | None = None, waiting_for: str | None = None):
     """Unloads the Stable Diffusion model to free up VRAM for LLM usage.
 
@@ -11718,6 +11739,9 @@ async def ensure_sd_unloaded(engine: str | None = None, waiting_for: str | None 
     if engine is not None and not await engines_share_a_card(engine, SD_ENGINE):
         return  # The picture model lives on another card and takes nothing from this one.
     while True:
+        while active_sd_requests == 0 and _picture_break_left() > 0:
+            async with _not_blocking_a_swap(waiting_for):
+                await asyncio.sleep(min(1.0, _picture_break_left()))
         if active_sd_requests > 0:
             async with _not_blocking_a_swap(waiting_for), active_sd_requests_lock:
                 while active_sd_requests > 0:
@@ -11856,7 +11880,20 @@ async def ensure_model(
     except Exception as e:
         logger.warning(f"Lock-free status check failed: {e}")
 
-    await ensure_sd_unloaded(engine, waiting_for=backend_model)
+    while True:
+        await ensure_sd_unloaded(engine, waiting_for=backend_model)
+        try:
+            return await _load_in_turn(model_name, options, skip_swap, effective_priority, engine)
+        except _PictureCameFirst:
+            logger.info(f"A picture was asked for just before {model_name} could load; the picture goes first.")
+
+
+class _PictureCameFirst(Exception):
+    """A picture claimed the cards between the check and the load."""
+
+
+async def _load_in_turn(model_name, options, skip_swap, effective_priority, engine):
+    """Load a model, one at a time, unless a picture claimed the cards in the meantime."""
     # Track that this request is waiting to acquire router_model_lock so a peer
     # currently holding router_model_lock for a model swap does not deadlock
     # waiting for our own queued_requests count to drop to zero.
@@ -11874,6 +11911,9 @@ async def ensure_model(
             if _wait_backend:
                 _waiting_for_router_lock[_wait_backend] = max(0, _waiting_for_router_lock.get(_wait_backend, 0) - 1)
                 _wait_backend = None
+            in_the_way = active_sd_requests > 0 and not PROXY_CO_RESIDENT_SD
+            if in_the_way and (engine is None or await engines_share_a_card(engine, SD_ENGINE)):
+                raise _PictureCameFirst
             mark_model_loading(model_name)
             resolved = await resolve_router_model(model_name, reload=True)
             backend_model = resolved["backend_model"]
@@ -14714,6 +14754,20 @@ async def tags():
             entry["capabilities"] = ["image_generation"]
         models.append(entry)
     return {"models": models}
+
+
+@app.get("/v1/vision/models")
+async def list_vision_models() -> JSONResponse:
+    """Models that can look at a picture.
+
+    They live on an engine of their own and have no manifest, so ``/api/tags`` does not list them.
+    """
+    names: list[str] = []
+    for entry in await _fetch_router_models_best_effort(ENGINE_VISION):
+        name = public_model_name(str(entry.get("id") or "").partition("@")[0])
+        if name and name not in names:
+            names.append(name)
+    return JSONResponse(content={"object": "list", "data": [{"id": name, "object": "model"} for name in names]})
 
 
 async def loaded_models_from_router():

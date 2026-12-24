@@ -716,3 +716,52 @@ async def test_looking_at_a_model_never_starts_it(monkeypatch):
     await alpaca_proxy._fetch_model_slots("brain")
     await alpaca_proxy.find_idle_slot("brain")
     assert asked == [{"model": "brain", "autoload": "false"}] * 2
+
+
+@pytest.mark.asyncio
+async def test_background_work_leaves_the_picture_model_in_place_for_a_moment(monkeypatch):
+    """Every picture started cold because background checks pushed the model out in between."""
+    unload = AsyncMock()
+    monkeypatch.setattr(alpaca_proxy, "PROXY_CO_RESIDENT_SD", False)
+    monkeypatch.setattr(alpaca_proxy, "PICTURE_KEEP_S", 0.3)
+    monkeypatch.setattr(alpaca_proxy, "active_sd_model", "picture")
+    monkeypatch.setattr(alpaca_proxy, "active_sd_requests", 0)
+    monkeypatch.setattr(alpaca_proxy, "_unload_sd_now", unload)
+    monkeypatch.setattr(alpaca_proxy, "_last_picture_at", alpaca_proxy.time.monotonic())
+
+    async def ask(priority):
+        alpaca_proxy._CURRENT_REQUEST_PRIORITY.set(priority)
+        await alpaca_proxy.ensure_sd_unloaded()
+
+    background = asyncio.create_task(ask(alpaca_proxy.PRIORITY_LOW))
+    await asyncio.sleep(0.05)
+    unload.assert_not_awaited()
+    await asyncio.wait_for(asyncio.create_task(ask(alpaca_proxy.PRIORITY_NORMAL)), 0.2)  # A person does not wait.
+    unload.assert_awaited_once()
+    await asyncio.wait_for(background, 2)
+
+
+@pytest.mark.asyncio
+async def test_a_model_does_not_load_beside_a_picture_that_was_asked_for_meanwhile(monkeypatch):
+    """Both loaded at the same moment, and the picture ran out of card memory."""
+    monkeypatch.setattr(alpaca_proxy, "PROXY_CO_RESIDENT_SD", False)
+    monkeypatch.setattr(alpaca_proxy, "active_sd_model", None)
+    monkeypatch.setattr(alpaca_proxy, "active_sd_requests", 0)
+    resolved = {"backend_model": "brain", "manifest_path": "", "manifest": {}, "entry": {}, "engine": "main"}
+    monkeypatch.setattr(alpaca_proxy, "resolve_router_model", AsyncMock(return_value=resolved))
+    monkeypatch.setattr(alpaca_proxy, "engines_share_a_card", AsyncMock(return_value=True))
+    load = AsyncMock(return_value={"backend_model": "brain"})
+    monkeypatch.setattr(alpaca_proxy, "_ensure_model_impl", load)
+
+    async with alpaca_proxy.router_model_lock:  # Something else is loading; the question waits its turn.
+        question = asyncio.create_task(alpaca_proxy.ensure_model("brain"))
+        await asyncio.sleep(0.05)
+        alpaca_proxy.active_sd_requests = 1
+    await asyncio.sleep(0.05)
+    load.assert_not_awaited()
+
+    async with alpaca_proxy.active_sd_requests_lock:
+        alpaca_proxy.active_sd_requests = 0
+        alpaca_proxy.active_sd_requests_lock.notify_all()
+    await asyncio.wait_for(question, 2)
+    load.assert_awaited_once()

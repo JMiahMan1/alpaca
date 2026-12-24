@@ -3911,6 +3911,19 @@ def get_vision_models():
     # Filter strictly for Vision/VL models
     vision_models = [m for m in all_models if any(k in m.lower() for k in vl_keywords)]
 
+    # The vision engine has its own list; without it the picture reading tools had nothing to choose from.
+    try:
+        import httpx
+
+        with httpx.Client(timeout=5.0) as client:
+            listed = client.get(f"{PROXY_URL}/v1/vision/models", headers=get_proxy_headers())
+        for entry in listed.json().get("data", []) if listed.status_code == 200 else []:
+            name = _canonical_model_name(entry["id"])
+            if name not in vision_models:
+                vision_models.append(name)
+    except Exception as e:
+        print(f"Warning: vision model list unavailable: {e}")
+
     # Sort vision models by parameter count descending (7b > 3b)
     def _sort_key(name: str) -> int:
         name_lower = name.lower()
