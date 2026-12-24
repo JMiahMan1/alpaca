@@ -604,18 +604,17 @@ services:
       # compose file works on any host user account. A missing folder is
       # tolerated: the container starts and the harness code handles the
       # absence gracefully.
-      # PI sessions
+      # PI sessions (read-write so PI keeps models.json, auth.json, sessions across restarts)
       - /home/jeremiah/.pi:/home/alpaca/.pi:rw
-      # Claude Code projects
-      - ${CLAUDE_CODE_PROJECTS_DIR:-${HOME}/.claude}:/home/alpaca/.claude:ro
-      # Codex sessions
-      - ${CODEX_SESSIONS_DIR:-${HOME}/.codex}:/home/alpaca/.codex:ro
-      # Cline config
-      - ${CLINE_CONFIG_DIR:-${HOME}/.cline}:/home/alpaca/.cline:ro
-      # Antigravity transcripts
-      - ${ANTIGRAVITY_CONFIG_DIR:-${HOME}/.gemini/antigravity-cli}:/home/alpaca/.gemini/antigravity-cli:ro
-      # OpenCode config (already read-only above; keep for compatibility)
-      - /home/jeremiah/.config/opencode:/home/alpaca/.config/opencode:ro
+      # Claude Code projects (read-only history subpath)
+      - ${CLAUDE_CODE_PROJECTS_DIR:-${HOME}/.claude/projects}:/home/alpaca/.claude/projects:ro
+      # Codex sessions (read-only history subpath)
+      - ${CODEX_SESSIONS_DIR:-${HOME}/.codex/sessions}:/home/alpaca/.codex/sessions:ro
+      # Cline tasks (read-only history subpath)
+      - ${CLINE_CONFIG_DIR:-${HOME}/.cline/tasks}:/home/alpaca/.cline/tasks:ro
+      # Antigravity transcripts (read-only history subpath)
+      - ${ANTIGRAVITY_CONFIG_DIR:-${HOME}/.gemini/antigravity-cli/conversations}:/home/alpaca/.gemini/antigravity-cli/conversations:ro
+      # OpenCode config mount removed; curator-opencode volume provides OpenCode config
     env_file:
       - ./.env
     environment:
