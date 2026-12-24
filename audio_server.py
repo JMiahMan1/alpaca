@@ -57,6 +57,7 @@ from concurrent.futures import ThreadPoolExecutor
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+import tts_helper
 import tts_text
 import voice_clone
 
@@ -349,31 +350,23 @@ def _speak(pipe, text: str, **options) -> list:
     return run()
 
 
-def _helper_on(card: int):
-    """Kokoro once more, on another card, for texts of several sentences."""
-    from kokoro import KModel, KPipeline
-
-    return KPipeline(lang_code="a", repo_id=TTS_MODEL_ID, model=KModel(repo_id=TTS_MODEL_ID).to(f"cuda:{card}").eval())
-
-
 def _speakers(pipe, sentences: int) -> list:
-    """The voices that share a text: the loaded one, and one on every other card with room for it."""
+    """The voices that share a text: the loaded one, and a helper on every other card with room for it."""
     helpers: dict = _state["tts_helpers"]  # type: ignore[assignment]
+    for card in [card for card, helper in helpers.items() if not helper.alive()]:
+        del helpers[card]
     on = getattr(getattr(getattr(pipe, "model", None), "device", None), "type", None)
     if sentences < 2 or on != "cuda" or _device() != "cuda":
         return [pipe]
-    cuda = _torch().cuda
     own = getattr(pipe.model.device, "index", None) or 0
-    for card in range(cuda.device_count()):
-        if card == own or card in helpers or cuda.mem_get_info(card)[0] < TTS_ROOM_MB * 1024 * 1024:
-            continue
+    for card in range(_torch().cuda.device_count()):
         try:
-            helpers[card] = _helper_on(card)
+            if card == own or card in helpers or tts_helper.free_mb(card) < TTS_ROOM_MB:
+                continue
+            helpers[card] = tts_helper.Helper(card, TTS_MODEL_ID)
             logger.info(f"[audio] card {card} helps with long texts")
-        except RuntimeError as error:
-            if not _card_is_full(error):
-                raise
-            _empty_cache()
+        except OSError as error:
+            logger.warning(f"[audio] card {card} cannot help: {error}")
     return [pipe, *helpers.values()][:sentences]
 
 
@@ -383,25 +376,27 @@ def _speak_all(pipe, sentences: list[str], **options) -> list[list]:
     spoken: list = [None] * len(sentences)
     waiting = iter(range(len(sentences)))
     counter = threading.Lock()
+    left = len(sentences)
+
+    def take() -> int | None:
+        nonlocal left
+        with counter:
+            left -= 1
+            return next(waiting, None)
 
     def work(speaker) -> None:
-        while True:
-            with counter:
-                number = next(waiting, None)
-            if number is None:
-                return
+        if speaker is not pipe and not speaker.wait_ready(lambda: left > 0):
+            return
+        while (number := take()) is not None:
             if speaker is pipe:
                 spoken[number] = _speak(pipe, sentences[number], **options)
                 continue
             try:
-                spoken[number] = _sound(speaker, sentences[number], **options)
-            except RuntimeError as error:
-                if not _card_is_full(error):
-                    raise
+                spoken[number] = speaker.say(sentences[number], options)
+            except tts_helper.HelperGone as error:
                 # Something larger moved in there. The first voice says what is still missing.
-                helpers: dict = _state["tts_helpers"]  # type: ignore[assignment]
-                for card in [card for card, helper in helpers.items() if helper is speaker]:
-                    del helpers[card]
+                logger.info(f"[audio] card {speaker.card} no longer helps: {error}")
+                speaker.stop()
                 return
 
     if len(speakers) == 1:
@@ -419,6 +414,8 @@ async def _unload_model(name: str) -> bool:
         if name == "tts" and (_state["tts"] is not None or voice_clone.loaded()):
             # The OpenVoice converter only runs alongside Kokoro, so it shares its lifetime.
             _state["tts"] = None
+            for helper in _state["tts_helpers"].values():  # type: ignore[attr-defined]
+                helper.stop()
             _state["tts_helpers"].clear()  # type: ignore[attr-defined]
             voice_clone.unload()
         elif name == "music" and _state["music"] is not None:

@@ -1088,6 +1088,15 @@ async def test_restore_models_on_recovery_only_preloads_last():
 
 
 @pytest.mark.asyncio
+async def test_after_a_restart_the_household_model_comes_first(monkeypatch):
+    monkeypatch.setattr(alpaca_proxy, "HOME_MODEL", "home:latest")
+    alpaca_proxy.load_loaded_models_state = AsyncMock(return_value=["home:latest", "model-C:latest"])
+    alpaca_proxy.ensure_model = AsyncMock()
+    await alpaca_proxy.restore_models_on_recovery()
+    alpaca_proxy.ensure_model.assert_called_once_with("home:latest")
+
+
+@pytest.mark.asyncio
 async def test_ensure_model_skip_swap_does_not_unload_other_models():
     alpaca_proxy.ensure_model = REAL_ENSURE_MODEL
     alpaca_proxy.resolve_router_model = AsyncMock(

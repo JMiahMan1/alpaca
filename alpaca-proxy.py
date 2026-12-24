@@ -10465,9 +10465,10 @@ async def restore_models_on_recovery():
     if not loaded_models:
         logger.info("No persisted loaded models to restore.")
         return
-    # Only preload the last loaded model to conserve VRAM and avoid concurrent loading OOMs
-    last_model = loaded_models[-1]
-    logger.info(f"Restoring only the last loaded model after recovery: {last_model} (out of {loaded_models})")
+    # One model only: they share the cards. The household's own comes before whichever was used last, or the
+    # voice assistants wait while somebody else's model is loaded and unloaded again.
+    last_model = HOME_MODEL or loaded_models[-1]
+    logger.info(f"Restoring one model after recovery: {last_model} (out of {loaded_models})")
     try:
         # Never auto-load an image-generation (Stable Diffusion) model into
         # llama.cpp on startup. Those are handled exclusively by the sd-server.

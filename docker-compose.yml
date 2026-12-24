@@ -836,6 +836,7 @@ services:
       - ./audio_server.py:/app/audio_server.py:ro
       - ./audio_loops.py:/app/audio_loops.py:ro
       - ./music_song.py:/app/music_song.py:ro
+      - ./tts_helper.py:/app/tts_helper.py:ro
       - ./tts_text.py:/app/tts_text.py:ro
       - ./voice_clone.py:/app/voice_clone.py:ro
       # Custom voice profiles (recordings + speaker embeddings).
