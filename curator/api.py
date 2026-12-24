@@ -31,6 +31,12 @@ from .catalog import Catalog, RefreshReport
 from .compact import recheck_event_payload, selection_event_payload
 from .events import event_line
 from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
+from .harnesses import (  # noqa: F401 (HARNESS_NAMES re-exported for server.py)
+    HARNESS_NAMES,
+    HARNESS_REGISTRY,
+    subscription_harness_allowed,
+)
+from .history_reader import list_harness_sessions, read_harness_messages
 from .lessons import LessonBook
 from .own_changes import comparison_point, own_commits
 from .policy import (
@@ -82,6 +88,7 @@ from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
 from .store import Store, env_flag, epoch_to_iso, iso_to_epoch, utc_now_iso
 from .supervisor import Supervisor, SupervisorConfig, _session_created, worker_report_path
+from .turned_back import TurnedBackMixin, diagnosis_at, has_new_approach, stop_at, turned_back_counts
 from .work import (
     WorkTallyMixin,
     _parse_work_iso,
@@ -414,12 +421,6 @@ class RunOutcome:
     report_path: str = ""
 
 
-#: The harnesses a job can run on. OpenCode is the default; PI is the second
-#: first-class harness (:mod:`curator.pi_client`). Every validation point
-#: (CLI, HTTP, store) checks against this tuple.
-HARNESS_NAMES = ("opencode", "pi")
-
-
 def default_harness() -> HarnessClient:
     return OpenCodeClient()
 
@@ -471,7 +472,7 @@ def make_harness_launcher(
     return launcher
 
 
-class CuratorAPI(WorkTallyMixin):
+class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
     """One facade over discovery, probing, policy, and supervision."""
 
     def __init__(
@@ -511,7 +512,7 @@ class CuratorAPI(WorkTallyMixin):
         # Optional callback invoked by ai_review_job to queue an AI fixup run
         # back onto the job queue: (job, fixup_brief_path, fixup_round). Set by
         # the HTTP service so fixups re-enter the priority queue.
-        self.on_queue_fixup: Callable[[dict[str, Any], str, int], Any] | None = None
+        self.on_queue_fixup: Callable[..., Any] | None = None
         # Optional callback that answers why a queued job has not started:
         # (job_id) -> short reason or None. Set by the HTTP service to the
         # live JobDispatcher; without it a worktree/capacity fallback is used.
@@ -2680,8 +2681,13 @@ class CuratorAPI(WorkTallyMixin):
                     "ai_issues": findings_by_job.get(job_id, [])[-1] if findings_by_job.get(job_id) else None,
                     "session_id": session_id,
                     "rejection": self._rejection_payload(row),
+                    "turned_back": 0,
                 }
             )
+
+        turned_back = turned_back_counts(self.store)
+        for row in rows:
+            row["turned_back"] = turned_back.get(str(row.get("worktree") or ""), 0)
 
         # Recovery view: while automatic tries are left, a stopped job must
         # not look like it asks a person. The fields come from the same rule
@@ -3642,8 +3648,9 @@ class CuratorAPI(WorkTallyMixin):
         commit_sha: str,
         auto_fixup: bool,
         max_fixup_rounds: int,
-        on_queue_fixup: Callable[[dict[str, Any], str, int], Any] | None,
+        on_queue_fixup: Callable[..., Any] | None,
         worktree: str,
+        review_dir: str = "",
     ) -> dict[str, Any] | None:
         """Handle a valid (parseable) reviewer verdict. Returns a result dict, or None to keep trying."""
         reviewer_route_id = str((reviewer_route or {}).get("id") or "")
@@ -3708,11 +3715,22 @@ class CuratorAPI(WorkTallyMixin):
              "seconds": verdict.get("seconds")},
         )
 
+        turned_back = turned_back_counts(self.store, worktree).get(worktree, 0)
+        if auto_fixup and turned_back >= stop_at():
+            return self._stop_going_round(job, reviewer_model, turned_back, issues)
+        looks = auto_fixup and on_queue_fixup is not None and turned_back >= diagnosis_at()
+        if looks and not has_new_approach(self.store, worktree):
+            queued = self._change_the_approach(job, commit_sha, turned_back, on_queue_fixup, review_dir or worktree)
+            if queued is not None:
+                return queued
+
         # Count prior AI fixup rounds for this job.
         prior_rounds = 0
         for event in self.store.events(job_id):
             if event["type"] == "AI_FIXUP_QUEUED":
-                prior_rounds = max(prior_rounds, int((event.get("payload") or {}).get("fixup_round") or 0))
+                payload = event.get("payload") or {}
+                # A diagnosis is a new start with a smaller piece of work.
+                prior_rounds = 0 if payload.get("diagnosis") else max(prior_rounds, int(payload.get("fixup_round") or 0))
 
         if auto_fixup and prior_rounds < max_fixup_rounds and on_queue_fixup is not None and worktree:
             fixup_round = prior_rounds + 1
@@ -3755,7 +3773,7 @@ class CuratorAPI(WorkTallyMixin):
         *,
         auto_fixup: bool = True,
         max_fixup_rounds: int = 2,
-        on_queue_fixup: Callable[[dict[str, Any], str, int], Any] | None = None,
+        on_queue_fixup: Callable[..., Any] | None = None,
     ) -> dict[str, Any]:
         """Run an independent AI review of one job, with ranked candidates and clean fallback.
 
@@ -4014,6 +4032,7 @@ class CuratorAPI(WorkTallyMixin):
                     max_fixup_rounds,
                     on_queue_fixup,
                     worktree,
+                    effective_worktree,
                 )
                 if handled is not None:
                     return handled
@@ -4330,6 +4349,81 @@ class CuratorAPI(WorkTallyMixin):
         from .scoring import KINDS
 
         return list(KINDS)
+
+    # ---------------------------------------------------------------
+    # Harness registry API
+    # ---------------------------------------------------------------
+
+    def harness_registry(self) -> dict[str, Any]:
+        """Return the full harness registry state.
+
+        Each harness entry contains: display name, truthful install status,
+        version, sign-in status, capability flags, pricing tier, and an
+        ``allowed`` flag. Subscription harnesses are always reported
+        truthfully; ``allowed`` is false unless the harness is free or is
+        named in CURATOR_SUBSCRIPTION_HARNESSES. Job submission rejects a
+        disallowed harness with 422.
+        """
+        result: dict[str, Any] = {}
+        for name, info in HARNESS_REGISTRY.items():
+            entry = info.as_dict()
+            # Report truthful install/sign-in data; mark subscription harnesses
+            # as not allowed unless named in CURATOR_SUBSCRIPTION_HARNESSES.
+            if not subscription_harness_allowed(name) and info.pricing != "free":
+                entry["allowed"] = False
+            else:
+                entry["allowed"] = True
+            result[name] = entry
+        return result
+
+    def harness_sessions(self, harness: str, cwd: str | None = None) -> dict[str, Any]:
+        """List sessions for a given harness.
+
+        Returns a dict with a "sessions" key containing summaries and
+        a "count" of total sessions found.
+        """
+        sessions = list_harness_sessions(harness, cwd=cwd)
+        sessions_out = []
+        for s in sessions:
+            if hasattr(s, 'as_dict'):
+                sessions_out.append(s.as_dict())
+            else:
+                sessions_out.append({
+                    "id": s.id,
+                    "title": getattr(s, 'title', None),
+                    "started": getattr(s, 'started', None),
+                    "last_used": getattr(s, 'last_used', None),
+                    "model": getattr(s, 'model', None),
+                    "message_count": getattr(s, 'message_count', None),
+                    "token_count": getattr(s, 'token_count', None),
+                    "directory": getattr(s, 'directory', None),
+                })
+        return {
+            "harness": harness,
+            "sessions": sessions_out,
+            "count": len(sessions),
+        }
+
+    def harness_session_messages(self, harness: str, session_id: str, cwd: str | None = None, limit: int = 40) -> dict[str, Any]:
+        """Read messages from a harness session.
+
+        Returns the newest messages (up to ``limit``) in the shape that
+        ``session_notes.message_text`` already understands. Unknown records
+        are skipped; big files are read in parts.
+        """
+        registry = HARNESS_REGISTRY.get(harness)
+        if registry is None:
+            raise ValueError(f"unknown harness: {harness!r}")
+
+        messages = read_harness_messages(harness, session_id, cwd=cwd)
+        # Apply limit: return the newest messages
+        if limit and len(messages) > limit:
+            messages = messages[-limit:]
+        return {
+            "harness": harness,
+            "session_id": session_id,
+            "messages": messages,
+        }
 
     # ---------------------------------------------------------------- work done
     # The tally is computed from the source of truth (jobs, job_events,

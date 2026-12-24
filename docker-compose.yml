@@ -615,6 +615,11 @@ services:
       # the host's PI exactly as configured. curator/pi_setup.py syncs the
       # provider keys into it at start (never printing them).
       - /home/jeremiah/.pi:/home/alpaca/.pi:rw
+      # No host history mounts for Claude Code/Codex/Cline/Antigravity: the
+      # confine lock limits writes only, so mounting private histories would
+      # let any job read them. Use `python3 -m curator.history_import` on the
+      # host to copy only sessions from a project folder, redacted, into
+      # data/curator/history/ for the readers to use.
     env_file:
       - ./.env
     environment:

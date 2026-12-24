@@ -89,6 +89,7 @@ from pydantic import BaseModel, Field
 from . import __version__, leftovers, self_recovery
 from .api import (
     HARNESS_NAMES,
+    HARNESS_REGISTRY,
     LOG_TAIL_DEFAULT,
     OVERVIEW_DEFAULT_LIMIT,
     PROBE_TIERS,
@@ -97,9 +98,11 @@ from .api import (
     LocalProbeBusy,
     RejectionReasonRequired,
     RunRequest,
+    _redact_line,
     default_probe_executor,
     job_artifact_dir,
     make_harness_launcher,
+    subscription_harness_allowed,
 )
 from .catalog import LOCAL_OPENCODE_PROVIDER, LOCAL_PRIVACY_CLASS, _strip_local_prefix
 from .chat import (
@@ -115,6 +118,7 @@ from .chat import (
     sanitize_messages,
 )
 from .harness import OpenCodeClient
+from .history_reader import IMPORTED_HARNESSES, find_harness_session
 from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
@@ -326,6 +330,19 @@ def worktree_roots() -> list[Path]:
     return [Path(part).expanduser().resolve() for part in raw.split(os.pathsep) if part.strip()]
 
 
+def history_roots() -> list[Path]:
+    """Directories whose harness sessions may be listed and read.
+
+    Worktree roots always qualify; the operator may add extra folders
+    (for example a shared project checkout) with CURATOR_HISTORY_FOLDERS,
+    a pathsep-separated list. Both come from the environment only.
+    """
+    roots = worktree_roots()
+    raw = os.environ.get("CURATOR_HISTORY_FOLDERS", "")
+    roots.extend(Path(part).expanduser().resolve() for part in raw.split(os.pathsep) if part.strip())
+    return roots
+
+
 def _inside(path: Path, roots: list[Path]) -> bool:
     return any(path == root or root in path.parents for root in roots)
 
@@ -384,6 +401,27 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
     if not isinstance(harness, str) or harness not in HARNESS_NAMES:
         raise HTTPException(
             status_code=422, detail=f"harness must be one of: {', '.join(HARNESS_NAMES)}"
+        )
+    # Free models first: a subscription or paid harness is never chosen unless
+    # the operator named it in CURATOR_SUBSCRIPTION_HARNESSES. Refuse at the
+    # gate so a job can never be queued onto a paid harness by accident.
+    if not subscription_harness_allowed(harness):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"harness {harness!r} uses a subscription or paid key; set "
+                "CURATOR_SUBSCRIPTION_HARNESSES to allow it"
+            ),
+        )
+    # Only harnesses with a job client can run jobs.
+    info = HARNESS_REGISTRY.get(harness)
+    if info is not None and not info.can_run_job:
+        allowed = ", ".join(n for n, i in HARNESS_REGISTRY.items() if i.can_run_job)
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"harness {harness!r} cannot run jobs; only {allowed} are job-capable"
+            ),
         )
 
     raw_title = body.get("title")
@@ -1239,7 +1277,7 @@ def create_app(
             else:
                 requeue_submitted(request, job_id)
 
-    def queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int, requested_by: str = "") -> None:
+    def queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int, requested_by: str = "", model: str | None = None) -> None:
         """Re-queue an AI fixup run on the job's worktree through the priority queue.
 
         A fixup re-runs an existing job, so refresh its brief and re-request it
@@ -1264,6 +1302,8 @@ def create_app(
             owner_scope=job.get("owner_scope") or "",
             # A fixup re-runs the job on the harness the job itself uses.
             harness=str(job.get("harness") or "opencode"),
+            # Named only after a diagnosis: the model that found the cause goes first.
+            model=model,
         )
         job_id = job["id"]
         curator.store.execute(
@@ -2965,6 +3005,44 @@ def create_app(
             return repo_dir
         return worktree or (repo_dir or "")
 
+    def _review_question(row: dict[str, Any]) -> tuple[str, str]:
+        """Why a person looks at this job, and what they are asked."""
+        if row.get("state") == "needs_human":
+            return (
+                "Job needs a human decision before it can continue.",
+                "Should this job be approved, sent back for fixes, or disapproved?",
+            )
+        return (
+            "Job finished and has committed changes waiting for review.",
+            "Should these changes be approved, sent back for fixes, or disapproved?",
+        )
+
+    def _review_facts(job: dict[str, Any]) -> dict[str, Any]:
+        """Whether a person can decide now; if not, what was decided, by whom and why."""
+        state = str(job.get("state") or "")
+        can_decide = state in ("awaiting_review", "needs_human")
+        why, question = _review_question(job) if can_decide else ("", "")
+        last = curator.store.fetchone(
+            "SELECT decision, reviewer_route_id, ci_evidence_json, created_at FROM reviews"
+            " WHERE job_id=? ORDER BY round DESC LIMIT 1",
+            (job["id"],),
+        ) or {}
+        try:
+            evidence = json.loads(last.get("ci_evidence_json") or "{}")
+        except ValueError:
+            evidence = {}
+        note = evidence.get("note") if isinstance(evidence, dict) else ""
+        return {
+            "state": state,
+            "can_decide": can_decide,
+            "why": why,
+            "question": question,
+            "decision": last.get("decision"),
+            "decided_by": ("AI" if last.get("reviewer_route_id") else "a person") if last else None,
+            "decided_at": last.get("created_at"),
+            "note": str(note or ""),
+        }
+
     @app.get("/api/reviews", dependencies=auth)
     def list_reviews(
         state: str | None = None,
@@ -3050,12 +3128,7 @@ def create_app(
             repo = row.get("repo_id") or ""
             if isinstance(repo, str) and ("/" in repo or "\\" in repo):
                 repo = Path(repo).name
-            if row.get("state") == "needs_human":
-                why = "Job needs a human decision before it can continue."
-                question = "Should this job be approved, sent back for fixes, or disapproved?"
-            else:
-                why = "Job finished and has committed changes waiting for review."
-                question = "Should these changes be approved, sent back for fixes, or disapproved?"
+            why, question = _review_question(row)
             reviews.append({
                 "job_id": job_id,
                 "title": row.get("title") or "",
@@ -3141,7 +3214,16 @@ def create_app(
         total_additions = total_deletions = 0
         for f in diff.files:
             file_additions = file_deletions = 0
+            file_hunks: list[dict[str, Any]] = []
             for h in f.hunks:
+                file_hunks.append({
+                    "header": f"@@ -{h.old_start},{h.old_count} +{h.new_start},{h.new_count} @@",
+                    "old_start": h.old_start,
+                    "old_count": h.old_count,
+                    "new_start": h.new_start,
+                    "new_count": h.new_count,
+                    "lines": h.lines,
+                })
                 for line in h.lines:
                     if line.startswith("+"):
                         file_additions += 1
@@ -3156,6 +3238,10 @@ def create_app(
                 "deletions": file_deletions,
                 "generated": False,
                 "too_large": total_lines > 5000,
+                # Binary files carry no hunks; the review page shows a notice
+                # instead of code, keyed on this flag.
+                "binary": bool(f.binary or f.status == "binary"),
+                "hunks": file_hunks,
             })
             total_additions += file_additions
             total_deletions += file_deletions
@@ -3169,6 +3255,7 @@ def create_app(
             "job_id": job_id,
             "title": job.get("title") or "",
             "brief": _job_brief(job),
+            "review": _review_facts(job),
             "base_sha": actual_base,
             "base_kind": base_kind,
             "head_sha": actual_head,
@@ -4287,6 +4374,116 @@ def create_app(
             "count": len(messages),
             "messages": messages,
         }
+
+    # ---------------------------------------------------------------
+    # Harness registry and session API endpoints
+    # ---------------------------------------------------------------
+
+    @app.get("/api/harnesses", dependencies=auth)
+    def harness_registry() -> dict[str, Any]:
+        """Return the full harness registry state.
+
+        Each harness entry contains: display name, truthful install status,
+        version, sign-in status, capability flags, pricing tier, and an
+        ``allowed`` flag. Subscription harnesses are always reported truthfully
+        but ``allowed`` is false unless named in CURATOR_SUBSCRIPTION_HARNESSES;
+        job submission rejects a disallowed harness with 422.
+        """
+        return curator.harness_registry()
+
+    @app.get("/api/harness-sessions", dependencies=auth)
+    def harness_sessions(
+        harness: str = Query(...),
+        cwd: str | None = Query(default=None),
+        limit: int = Query(default=50),
+        after: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """List sessions for a given harness.
+
+        ``harness`` must be one of the registered harness names.
+        Sessions are limited to worktree roots (``CURATOR_WORKTREE_ROOTS``)
+        plus any operator opt-in folders in ``CURATOR_HISTORY_FOLDERS``.
+        Results are paged with ``after`` cursor (session id).
+        Session text is redacted for chat safety.
+        Returns session summaries and a total count.
+        """
+        if harness not in HARNESS_NAMES:
+            raise HTTPException(status_code=422, detail=f"harness must be one of: {', '.join(HARNESS_NAMES)}")
+        roots = history_roots()
+        result = curator.harness_sessions(harness, cwd=cwd)
+        sessions = result.get("sessions", [])
+        # Filter to the roots a harness session may live in
+        filtered: list[dict[str, Any]] = []
+        for s in sessions:
+            sw = s.get("directory") or s.get("worktree") or ""
+            if harness in IMPORTED_HARNESSES or (sw and _inside(Path(sw), roots)):
+                # Redact sensitive text
+                s = {k: (_redact_line(v) if isinstance(v, str) else v) for k, v in s.items()}
+                filtered.append(s)
+        total = len(filtered)
+        # Simple paging: return all if limit not set, otherwise slice.
+        # The cursor is exclusive: the page after "s2" starts at the session
+        # following it, never at the cursor itself.
+        if limit > 0:
+            start_idx = 0
+            if after:
+                idx = next((i for i, s in enumerate(filtered) if s.get("id") == after), None)
+                start_idx = 0 if idx is None else idx + 1
+            filtered = filtered[start_idx:start_idx + limit]
+        return {
+            "harness": harness,
+            "sessions": filtered,
+            "count": total,
+        }
+
+    def _redact_value(value: Any) -> Any:
+        if isinstance(value, str):
+            return _redact_line(value)
+        if isinstance(value, list):
+            return [_redact_value(v) for v in value]
+        if isinstance(value, dict):
+            return {k: _redact_value(v) for k, v in value.items()}
+        return value
+
+    @app.get("/api/harness-sessions/{harness}/{session_id}/messages", dependencies=auth)
+    def harness_session_messages(
+        harness: str,
+        session_id: str,
+        limit: int = Query(default=40),
+        cwd: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """Read messages from a harness session.
+
+        Returns the newest messages (up to ``limit``) in the shape that
+        ``session_notes.message_text`` already understands, sanitised for
+        chat. Unknown records are skipped; big files are read in parts.
+
+        The ``cwd`` parameter is informational: the harness client resolves
+        a stable runtime directory at send time. Only sessions whose working
+        directory is inside a worktree root or an operator opt-in folder in
+        ``CURATOR_HISTORY_FOLDERS`` are accessible.
+        """
+        roots = history_roots()
+        # Resolve the session by id without listing all sessions.
+        session = find_harness_session(harness, session_id, cwd=cwd)
+        session_dir = ""
+        if session is not None:
+            session_dir = session.directory or ""
+        if session is None:
+            # Fall back to job lookup for backwards compatibility
+            job = curator.job(session_id)  # type: ignore[attr-defined]
+            if job is None or not _inside(Path(job.get("worktree", "")), roots):
+                raise HTTPException(status_code=404, detail="session not found or access denied")
+            session_dir = str(job.get("worktree") or "")
+        # Check access against the session's own working directory.
+        # An imported session was chosen by a person, and its folder is a path on another machine or outside the container.
+        if harness not in IMPORTED_HARNESSES and (not session_dir or not _inside(Path(session_dir), roots)):
+            raise HTTPException(status_code=403, detail="session outside allowed worktree roots")
+        result = curator.harness_session_messages(harness, session_id, cwd=cwd, limit=limit)
+        # Redact any sensitive text in returned messages (recursive).
+        messages = result.get("messages", [])
+        redacted = [_redact_value(m) for m in messages]
+        return {"harness": harness, "session_id": session_id, "messages": redacted, "note": result.get("note", "")}
 
     # Fields a chat message may set. ``harness`` disambiguates a session id
     # that matches several harnesses; it is a selector, not a reminder field.
