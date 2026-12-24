@@ -182,16 +182,18 @@ def run(
 
     def step(*_args: Any) -> None:
         nonlocal n, last, current_frame_id
-        # Guard: one frame increment per distinct frame identity.
+        # Guard: one frame increment per distinct frame.
         # flip/update/event wrappers may call step() multiple times per frame.
-        if n == current_frame_id:
+        # Track the last frame number we've counted so subsequent calls in the
+        # same frame are no-ops.
+        if current_frame_id >= 0 and n == current_frame_id:
             return
-        current_frame_id = n
         if max_wall_s > 0 and (time.monotonic() - start_time) >= max_wall_s:
             info["timed_out"] = True
             info["error"] = f"wall clock deadline exceeded ({max_wall_s:g}s)"
             _finish_now(0)
         n += 1
+        current_frame_id = n
         info["frames"] = n
         need_pic = (n % SAMPLE_EVERY == 0) or (n in shot_set)
         s = picture() if need_pic else pygame.display.get_surface()
@@ -251,9 +253,10 @@ def run(
     def _polled(real: Any) -> Any:
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
             nonlocal drawn
-            if drawn == n:
+            # Only step once per frame value; drawn tracks the last n we stepped for
+            if drawn != n:
                 step()
-            drawn = n
+                drawn = n
             return real(*args, **kwargs)
 
         return _wrapped
