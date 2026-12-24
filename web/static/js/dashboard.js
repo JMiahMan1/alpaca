@@ -616,7 +616,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     const data = await res.json();
                     const models = (data.models || []).filter(m => !m.toLowerCase().includes('vl'));
                     synthSel.innerHTML = models.length
-                        ? models.map(m => `<option value="${m}">${humanizeModelName(m)}</option>`).join('')
+                        ? '<option value="">Automatic (the model in use)</option>'
+                            + models.map(m => `<option value="${m}">${humanizeModelName(m)}</option>`).join('')
                         : '<option value="" disabled>No models available</option>';
                 } catch(err) {
                     console.warn('Could not populate synthesis model selector:', err);
@@ -951,6 +952,8 @@ document.addEventListener('DOMContentLoaded', () => {
             if (modeTabs[k]) {
                 if (k === modeKey) {
                     modeTabs[k].classList.add('active');
+                    // On a phone the tools are one sideways strip; keep the chosen one in view.
+                    modeTabs[k].scrollIntoView({ block: 'nearest', inline: 'center' });
                     modeTabs[k].style.background = 'var(--color-primary)';
                     modeTabs[k].style.color = 'white';
                 } else {
@@ -1257,11 +1260,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     target_image_model: targetModel,
                     preserve_face: preserveFace
                 };
-                if (!synthModel) {
-                    if (promptgenStatus) promptgenStatus.textContent = '❌ Please select a Synthesis model first.';
-                    return;
-                }
-                payload.model = synthModel;
+                if (synthModel) payload.model = synthModel;
 
                 const res = await fetch('/api/vision/synthesize_edit_prompt', {
                     method: 'POST',
@@ -2078,6 +2077,27 @@ document.addEventListener('DOMContentLoaded', () => {
         img.src = 'data:image/png;base64,' + b64Data;
     }
 
+    // The text in lines that fit the width, as large as `size` where possible.
+    function fitCanvasText(ctx, text, font, size, maxWidth, maxLines) {
+        for (;; size = Math.floor(size * 0.94)) {
+            ctx.font = font(size);
+            const lines = [];
+            let line = '';
+            text.split(/\s+/).forEach(word => {
+                const longer = line ? `${line} ${word}` : word;
+                if (line && ctx.measureText(longer).width > maxWidth) {
+                    lines.push(line);
+                    line = word;
+                } else {
+                    line = longer;
+                }
+            });
+            lines.push(line);
+            const fits = lines.length <= maxLines && lines.every(l => ctx.measureText(l).width <= maxWidth);
+            if (fits || size <= 10) return { lines, size };
+        }
+    }
+
     function renderCanvasTextOverlay() {
         if (!canvasElem) return;
         const ctx = canvasElem.getContext('2d');
@@ -2119,33 +2139,35 @@ document.addEventListener('DOMContentLoaded', () => {
 
         // Headline
         if (t1) {
-            const size1 = Math.round(w * 0.058);
-            ctx.font = `900 ${size1}px ${font1}`;
+            const { lines, size } = fitCanvasText(ctx, t1, s => `900 ${s}px ${font1}`, Math.round(w * 0.085), w * 0.9, 2);
             ctx.fillStyle = color1;
-            ctx.fillText(t1, w / 2, startY);
-            startY += size1 * 1.15;
+            lines.forEach(line => {
+                ctx.fillText(line, w / 2, startY);
+                startY += size * 1.15;
+            });
         }
 
         // Subtitle
         if (t2) {
-            const size2 = Math.round(w * 0.032);
-            ctx.font = `600 ${size2}px system-ui, sans-serif`;
+            const { lines, size } = fitCanvasText(ctx, t2, s => `600 ${s}px system-ui, sans-serif`, Math.round(w * 0.038), w * 0.88, 2);
             ctx.fillStyle = '#e2e8f0';
-            ctx.fillText(t2, w / 2, startY);
-            startY += size2 * 1.4;
+            lines.forEach(line => {
+                ctx.fillText(line, w / 2, startY);
+                startY += size * 1.3;
+            });
+            startY += size * 0.4;
         }
 
         // Badge Tag (Pill)
         if (t3) {
-            const size3 = Math.round(w * 0.028);
-            ctx.font = `700 ${size3}px system-ui, sans-serif`;
+            const { size: size3 } = fitCanvasText(ctx, t3, s => `700 ${s}px system-ui, sans-serif`, Math.round(w * 0.032), w * 0.8, 1);
             const textMetrics = ctx.measureText(t3);
             const padX = size3 * 1.2;
             const padY = size3 * 0.5;
             const bw = textMetrics.width + padX * 2;
             const bh = size3 + padY * 2;
             const bx = (w - bw) / 2;
-            const by = startY - bh + size3 * 0.2;
+            const by = Math.min(startY - size3 * 0.4, h - bh - size3 * 0.5);
 
             ctx.shadowColor = 'transparent';
             ctx.fillStyle = badgeBg;
