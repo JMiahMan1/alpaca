@@ -660,7 +660,7 @@ function jobCostPill(job) {
     const rateKind = job.would_have_cost_rate_kind;
     if (would !== null && would !== undefined) {
         const source = job.would_have_cost_source || 'unknown source';
-        const kind = rateKind || 'unknown';
+        const kind = rateKind === 'base' ? 'lowest price for the same model in the cloud' : rateKind || 'unknown';
         const title = `Would-have commercial cost (actual $0.00). Source: ${source}. Rate: ${kind}.`;
         return `<span class="curator-pill curator-cost" title="${escapeHtml(title)}">~${escapeHtml(formatUsd(would))} commercial / ${escapeHtml(formatTokens(total))} tok</span>`;
     }
