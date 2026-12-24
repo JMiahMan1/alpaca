@@ -225,3 +225,15 @@ def test_the_image_server_uses_every_card(tmp_path, devices, model_mib, text_mib
     )
 
     assert result.stdout.strip() == expected
+
+
+@pytest.mark.parametrize("work", ["idle 10", "sleep 60 & SD_PID=$!; wait $SD_PID"])
+def test_the_image_server_stops_at_once(work):
+    """It ignored the stop signal, so every change of model took thirty seconds longer."""
+    script = (Path(proxy.__file__).parent / "sd-entrypoint.sh").read_text()
+    start = script.index('SD_PID=""\nstop_now() {')
+    part = script[start : script.index("\n", script.index("\nidle() {") + 1)]
+    process = subprocess.Popen(["bash", "-c", f"set -e\n{part}\necho ready\n{work}"], stdout=subprocess.PIPE)
+    assert process.stdout.readline() == b"ready\n"
+    process.terminate()
+    assert process.wait(timeout=5) == 0

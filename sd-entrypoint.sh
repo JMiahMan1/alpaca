@@ -297,6 +297,18 @@ if [ "$INTENTIONAL_IDLE" = false ] && [ -z "$MODEL_PATH" ]; then
     fi
 fi
 
+# Stop at once when asked to. A shell that is the container's first process ignores the stop signal
+# unless it says otherwise, and every change of model then waited thirty seconds to be killed.
+SD_PID=""
+stop_now() {
+    [ -n "$SD_PID" ] && kill -TERM "$SD_PID" 2>/dev/null && { sleep 3 & wait -n "$SD_PID" $! 2>/dev/null || true; }
+    [ -n "$SD_PID" ] && kill -KILL "$SD_PID" 2>/dev/null
+    exit 0
+}
+trap stop_now TERM INT
+# Waiting in the background lets the signal through while there is nothing to do.
+idle() { while true; do sleep "$1" & wait $! || true; done; }
+
 # If still no model (or intentional idle), wait in an idle loop
 if [ "$INTENTIONAL_IDLE" = true ] || [ -z "$MODEL_PATH" ] || [ ! -e "$MODEL_PATH" ]; then
     if [ "$INTENTIONAL_IDLE" = true ]; then
@@ -304,9 +316,7 @@ if [ "$INTENTIONAL_IDLE" = true ] || [ -z "$MODEL_PATH" ] || [ ! -e "$MODEL_PATH
     else
         echo "[sd-entrypoint] WARNING: No stable-diffusion image model file found. Entering idle loop. Please pull a model to start."
     fi
-    while true; do
-        sleep 10
-    done
+    idle 10
 fi
 
 # ── Config check (diagnostics ONLY - never changes launch behaviour) ────────
@@ -498,7 +508,5 @@ SD_RC=$?
 set -e
 if [ "$SD_RC" -ne 0 ]; then
     echo "[sd-entrypoint] sd-server exited with code $SD_RC. Entering idle loop (model may be incompatible or missing)."
-    while true; do
-        sleep 30
-    done
+    idle 30
 fi
