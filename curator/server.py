@@ -417,6 +417,13 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         brief_text = brief
         if explicit_title and not brief.lstrip().startswith("# "):
             brief_text = f"# {explicit_title}\n\n{brief}"
+        confinement_note = (
+            "\n\nYou may write only inside this job's worktree folder. "
+            "Put packages in this folder's own .venv or node_modules; "
+            "a refused write outside the worktree is not fatal, so do not end the job because of it.\n"
+        )
+        if "You may write only inside this job's worktree folder." not in brief_text:
+            brief_text = brief_text.rstrip() + confinement_note
         brief_dir.mkdir(parents=True, exist_ok=True)
         # Absolute: OpenCode runs in the worktree, so a relative path would
         # point the agent at a file that is not there.
@@ -1993,11 +2000,20 @@ def create_app(
     @app.get("/health")
     def health() -> dict[str, Any]:
         backlog = curator.review_backlog()
+        confinement: dict[str, object] = {"available": False, "reason": "unknown"}
+        try:
+            from curator.confine import confinement_status
+
+            confinement = confinement_status()
+        except Exception:
+            log.warning("confine health: unavailable (import/probe failed)")
         return {"status": "ok", "service": "alpaca-curator", "version": __version__,
                 "auth": bool(_token()), "db": str(curator.store.path),
                 "awaiting_review_count": backlog["awaiting_review_count"],
                 "oldest_unreviewed_age_s": backlog["oldest_unreviewed_age_s"],
-                "database": curator.store.database_size()}
+                "database": curator.store.database_size(),
+                "confined": confinement["available"],
+                "confinement_reason": confinement["reason"]}
 
     @app.get("/api/database", dependencies=auth)
     def database() -> dict[str, Any]:
