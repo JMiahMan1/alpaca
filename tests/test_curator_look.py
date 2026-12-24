@@ -1109,5 +1109,7 @@ def test_background_work_uses_the_households_own_model_even_when_another_is_load
     assert look.household_chat_models() == {"stranger:q4"}  # nobody named one: do not swap
     runtime["home_model"] = "home:q4"
     assert look.household_chat_models() == {"home:q4"}
+    monkeypatch.setattr(look.urllib.request, "urlopen", MagicMock(side_effect=OSError("restarting")))
+    assert look.household_chat_models() == set()  # silent for a moment is no leave to load any model
     monkeypatch.delenv("PROXY_URL")
     assert look.household_chat_models() is None
