@@ -235,7 +235,7 @@ SWAP_SIDE = 896
 # How large the square is, in distances between the eyes.
 _AROUND = 4.9
 _PLAIN = 128
-# How much the old face is blurred for the model, in distances between the eyes.
+# How much skin the new face does not cover is blurred for the model, in distances between the eyes.
 _BLUR = 0.16
 
 
@@ -244,7 +244,7 @@ class FaceSwap:
     """What the engine needs (PNG pictures) and what is needed to put its answer back."""
 
     target: bytes
-    #: The same with the old face blurred: what the model reads.
+    #: The same with the new face laid roughly over the old one: what the model reads.
     shown: bytes
     face: bytes
     mask: bytes
@@ -305,19 +305,32 @@ def _skin(picture: Image.Image, marks: tuple[complex, complex, complex], grow: b
     return cv2.dilate(skin, _round(between / 8)) if grow else skin
 
 
-def _nobody(picture: Image.Image, marks: tuple[complex, complex, complex]) -> Image.Image:
-    """The photo with its face blurred beyond recognition; its light and which way it looks can still be seen.
+def _cheeks(picture: np.ndarray, marks: tuple[complex, complex, complex]) -> np.ndarray:
+    """The tone of a face (logarithmic): of the skin under the eyes, above any beard."""
+    middle, between = (marks[0] + marks[1]) / 2, abs(marks[1] - marks[0])
+    turn = np.conj((marks[1] - marks[0]) / between)
+    rows, columns = np.mgrid[0:picture.shape[0], 0:picture.shape[1]]
+    spot = (columns + 1j * rows - middle) * turn
+    here = (abs(spot.real) < 0.6 * between) & (spot.imag > 0.3 * between) & (spot.imag < 0.7 * abs(marks[2] - middle))
+    return np.median(np.log(picture[here] + 4), axis=0)
 
-    With two faces to choose from, the model now and then kept the old one.
+
+def _roughly(target: Image.Image, here: tuple, new: Image.Image, there: tuple, share: np.ndarray) -> Image.Image:
+    """The photo as the model reads it: the new face laid roughly over the old one, which is gone.
+
+    With the old face in it the model now and then kept that one, and from a blurred one it guessed the
+    same person again. What the new face does not cover (ears, neck) is blurred and has its tone.
     """
-    between = abs(marks[1] - marks[0])
-    skin = _skin(picture, marks, grow=False).astype(np.float32)
-    seen, wide = np.asarray(picture).astype(np.float32), _BLUR * between
+    between = abs(here[1] - here[0])
+    skin = _skin(target, here, grow=False).astype(np.float32)
+    seen, face, wide = np.asarray(target).astype(np.float32), np.asarray(new).astype(np.float32), _BLUR * between
     # Only skin goes into the blur, or hair and background would run into the face.
     blurred = cv2.GaussianBlur(seen * skin[..., None], (0, 0), wide)
     blurred /= np.maximum(cv2.GaussianBlur(skin, (0, 0), wide), 1e-3)[..., None]
-    share = cv2.GaussianBlur(skin, (0, 0), between / 20)[..., None]
-    return Image.fromarray(np.clip(blurred * share + seen * (1 - share), 0, 255).astype(np.uint8))
+    blurred = np.exp(np.log(blurred + 4) + _cheeks(face, there) - _cheeks(seen, here)) - 4
+    laid = blurred * (1 - share) + face * share
+    room = cv2.GaussianBlur(skin, (0, 0), between / 20)[..., None]
+    return Image.fromarray(np.clip(laid * room + seen * (1 - room), 0, 255).astype(np.uint8))
 
 
 def prepare_swap(photo: bytes, face: bytes) -> FaceSwap:
@@ -349,13 +362,14 @@ def prepare_swap(photo: bytes, face: bytes) -> FaceSwap:
     there = tuple((mark - corner) * size for mark in there)
     # Without its hair: what the model saw of it came along, as a dark rim under grey hair.
     share = cv2.GaussianBlur(_skin(new, there, grow=False).astype(np.float32), (0, 0), abs(there[1] - there[0]) / 25)
+    shown = _roughly(target, here, new, there, share[..., None])
     new = Image.fromarray(
         (np.asarray(new) * share[..., None] + _PLAIN * (1 - share[..., None])).astype(np.uint8))
 
     mask = _skin(target, here, grow=True)
     soft = cv2.GaussianBlur(mask.astype(np.float32), (0, 0), SWAP_SIDE / 160)
     return FaceSwap(
-        _png(target), _png(_nobody(target, here)), _png(new), _png(Image.fromarray(mask * 255)), base, (x, y, side), cv2.resize(soft, (side, side)))
+        _png(target), _png(shown), _png(new), _png(Image.fromarray(mask * 255)), base, (x, y, side), cv2.resize(soft, (side, side)))
 
 
 def put_back(swap: FaceSwap, drawn: bytes, kind: str = "PNG") -> bytes:

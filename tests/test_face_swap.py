@@ -182,14 +182,11 @@ def test_both_heads_are_cut_out_alike(base, face):
     for mark in old:
         assert mask[int(mark.imag), int(mark.real)]
     assert 0.05 < mask.mean() < 0.6
-    # In the photo to edit there is no face left that the model could keep by mistake.
-    before, shown = pixels(swap.target), pixels(swap.shown)
-    x, y, r = int(sum(old).real / 3), int(sum(old).imag / 3), int(abs(old[1] - old[0]) * 0.6)
-
-    def detail(picture):
-        return np.abs(np.diff(picture[y - r:y + r, x - r:x + r], axis=1)).mean()
-
-    assert detail(shown) < 0.4 * detail(before)
+    # The photo the model reads shows the new face already, so that both pictures tell it the same.
+    before, shown, face_ = pixels(swap.target), pixels(swap.shown), pixels(swap.face)
+    x, y, r = int(sum(old).real / 3), int(sum(old).imag / 3), int(abs(old[1] - old[0]) * 0.4)
+    spot = np.s_[y - r:y + r, x - r:x + r]
+    assert np.abs(shown[spot] - face_[spot]).mean() < 0.2 * np.abs(shown[spot] - before[spot]).mean()
     assert np.abs(shown[mask == 0] - before[mask == 0]).mean() < 0.5
     # The model does not get to see the hair of the second photo, nor what is behind it.
     assert (np.asarray(pictures[1])[5, 5] == 128).all()
