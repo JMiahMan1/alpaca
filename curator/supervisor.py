@@ -51,7 +51,7 @@ from .lessons import job_lessons
 from .look import add_ui_job_instructions, household_chat_models
 from .own_changes import comparison_point, own_commits, project_from_worktree
 from .pricing import calculate_cost_microusd, extract_session_tokens, resolve_commercial_rates
-from .probes import ProbeRunner, classify_output, parse_reset, sanitize_error
+from .probes import ProbeRunner, classify_output, parse_reset, provider_words, sanitize_error
 from .router import (
     THROTTLE_COOLDOWN_S,
     THROTTLE_SCOPE_STATES,
@@ -1676,6 +1676,14 @@ class Supervisor:
             "SELECT 1 FROM job_events WHERE job_id=? AND type='ROUTE_FALLTHROUGH' AND sequence>?", (job_id, since)
         )
         fallthrough_count = len(fallthroughs)
+        # A provider that was full and a restart of the curator say nothing about the job. The former have
+        # a limit of their own; a page that was nearly done was stopped for them (Dec 2026).
+        stopped = self.store.fetchone(
+            "SELECT COUNT(*) AS n FROM job_events WHERE job_id=? AND sequence>? AND (type='MAINTENANCE_INTERRUPTED'"
+            " OR (type='RESUMED' AND json_extract(payload_json, '$.reason')='curator restarted'))",
+            (job_id, since),
+        ) or {"n": 0}
+        attempt_count = max(0, attempt_count - fallthrough_count - int(stopped["n"]))
         requeue_count = self._requeues_after_attempts(job_id)
         verification_failures = self.store.fetchall(
             "SELECT payload_json, created_at FROM job_events WHERE job_id=? AND type='VERIFICATION_FAILED'"
@@ -3744,7 +3752,7 @@ class Supervisor:
             report = WorkerReport.load(Path("data/curator/jobs") / job["id"] / REPORT_FILENAME)
         log_tail = self._log_tail(state)
         if exit_code != 0:
-            outcome = classify_output(log_tail, exit_code)
+            outcome = classify_output(provider_words(log_tail), exit_code)
             return AttemptOutcome(
                 exit_code=exit_code,
                 terminal=TerminalResult(
