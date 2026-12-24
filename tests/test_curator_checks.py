@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import time
@@ -123,56 +124,6 @@ def test_check_spec_format_command():
     assert "e2e/b.spec.ts" in cmd
 
 
-
-
-def test_match_checks_only_changed_specs(tmp_path):
-    worktree = init_worktree(tmp_path / "wt")
-    e2e = Path(worktree) / "e2e"
-    e2e.mkdir()
-    (e2e / "a.spec.ts").write_text("test a")
-    (e2e / "b.spec.ts").write_text("test b")
-    (e2e / "c.spec.ts").write_text("test c")
-
-    checks = ChecksFile.from_dict({
-        "checks": [
-            {
-                "name": "ui",
-                "when_changed": ["src/ui/**"],
-                "run": ["npx", "playwright", "test", "{changed_specs}"],
-                "changed_specs": "e2e/**/*.spec.ts",
-            }
-        ]
-    })
-    # Only a.spec.ts was changed (plus a src file that triggers the check)
-    changed = ["src/ui/app.tsx", "e2e/a.spec.ts"]
-    matched = match_checks(checks, changed, worktree)
-    assert len(matched) == 1
-    spec, specs_paths = matched[0]
-    # Only the changed spec should be included, not all specs in folder
-    assert specs_paths == ["e2e/a.spec.ts"]
-
-
-def test_match_checks_skips_when_no_changed_specs_match(tmp_path):
-    worktree = init_worktree(tmp_path / "wt")
-    e2e = Path(worktree) / "e2e"
-    e2e.mkdir()
-    (e2e / "a.spec.ts").write_text("test a")
-
-    checks = ChecksFile.from_dict({
-        "checks": [
-            {
-                "name": "ui",
-                "when_changed": ["src/ui/**"],
-                "run": ["npx", "playwright", "test", "{changed_specs}"],
-                "changed_specs": "e2e/**/*.spec.ts",
-            }
-        ]
-    })
-    # src/ui changed but no spec file changed
-    changed = ["src/ui/app.tsx"]
-    matched = match_checks(checks, changed, worktree)
-    # When a check asks for changed specs and none changed, leave the check out
-    assert matched == []
 def test_read_checks_file_from_worktree(tmp_path):
     worktree = init_worktree(tmp_path / "wt")
     checks_dir = Path(worktree) / ".curator"
@@ -385,6 +336,134 @@ def test_detect_test_failure_in_report_brief_rules():
 
     flags = detect_test_failure_in_report({"test_counts": {"pytest": 5}, "remaining_issues": ["3 failed in suite"], "ended_because": "complete"})
     assert any("3 failed" in f for f in flags)
+
+
+def test_match_checks_only_changed_specs(tmp_path):
+    worktree = init_worktree(tmp_path / "wt")
+    e2e = Path(worktree) / "e2e"
+    e2e.mkdir()
+    (e2e / "a.spec.ts").write_text("test a")
+    (e2e / "b.spec.ts").write_text("test b")
+    (e2e / "c.spec.ts").write_text("test c")
+
+    checks = ChecksFile.from_dict({
+        "checks": [
+            {
+                "name": "ui",
+                "when_changed": ["src/ui/**"],
+                "run": ["npx", "playwright", "test", "{changed_specs}"],
+                "changed_specs": "e2e/**/*.spec.ts",
+            }
+        ]
+    })
+    # Only a.spec.ts was changed (plus a src file that triggers the check)
+    changed = ["src/ui/app.tsx", "e2e/a.spec.ts"]
+    matched = match_checks(checks, changed, worktree)
+    assert len(matched) == 1
+    spec, specs_paths = matched[0]
+    # Only the changed spec should be included, not all specs in folder
+    assert specs_paths == ["e2e/a.spec.ts"]
+
+
+def test_match_checks_skips_when_no_changed_specs_match(tmp_path):
+    worktree = init_worktree(tmp_path / "wt")
+    e2e = Path(worktree) / "e2e"
+    e2e.mkdir()
+    (e2e / "a.spec.ts").write_text("test a")
+
+    checks = ChecksFile.from_dict({
+        "checks": [
+            {
+                "name": "ui",
+                "when_changed": ["src/ui/**"],
+                "run": ["npx", "playwright", "test", "{changed_specs}"],
+                "changed_specs": "e2e/**/*.spec.ts",
+            }
+        ]
+    })
+    # src/ui changed but no spec file changed
+    changed = ["src/ui/app.tsx"]
+    matched = match_checks(checks, changed, worktree)
+    # When a check asks for changed specs and none changed, leave the check out
+    assert matched == []
+
+
+def test_run_check_reads_output_while_running(tmp_path):
+    """A check that prints more than 64 KB must not deadlock on a full pipe."""
+    worktree = init_worktree(tmp_path / "wt")
+    # Print ~128KB then exit 0. With a pipe nobody reads, the child blocks
+    # after ~64KB and the current code only drains after the deadline.
+    script = "import sys; sys.stdout.write('x' * 131072 + '\\n'); print('done')"
+    spec = CheckSpec.from_dict({"name": "big_output", "run": ["python3", "-c", script], "timeout_s": 30})
+    started = time.time()
+    result = run_check(spec, [], worktree, timeout_s=30)
+    elapsed = time.time() - started
+    assert result.passed is True
+    assert result.error is None
+    # Must complete well before the 30s timeout; the old code waits until deadline.
+    assert elapsed < 10, f"took {elapsed:.1f}s, likely blocked on unread pipe"
+
+
+def test_run_check_strips_secret_env_and_sets_free_port(tmp_path):
+    """Check env must not leak tokens/keys/secrets and HERMETIC_PORT must be a real free port."""
+    worktree = init_worktree(tmp_path / "wt")
+    # Set secret-like env vars
+    os.environ["CURATOR_TOKEN"] = "secret-token"
+    os.environ["MY_API_KEY"] = "secret-key"
+    os.environ["SOMETHING_SECRET"] = "secret-secret"
+    os.environ["DB_PASSWORD"] = "secret-password"
+    os.environ["SAFE_VALUE"] = "keep-me"
+    try:
+        script = (
+            "import os, json; print(json.dumps({"
+            "'CURATOR_TOKEN': os.environ.get('CURATOR_TOKEN'),"
+            "'MY_API_KEY': os.environ.get('MY_API_KEY'),"
+            "'SOMETHING_SECRET': os.environ.get('SOMETHING_SECRET'),"
+            "'DB_PASSWORD': os.environ.get('DB_PASSWORD'),"
+            "'SAFE_VALUE': os.environ.get('SAFE_VALUE'),"
+            "'HERMETIC_PORT': os.environ.get('HERMETIC_PORT'),"
+            "}))"
+        )
+        spec = CheckSpec.from_dict({"name": "env_check", "run": ["python3", "-c", script], "timeout_s": 30})
+        result = run_check(spec, [], worktree, timeout_s=30)
+        assert result.passed is True
+        # Parse the output
+        output = "\n".join(result.last_lines)
+        data = json.loads(output)
+        assert data["CURATOR_TOKEN"] is None
+        assert data["MY_API_KEY"] is None
+        assert data["SOMETHING_SECRET"] is None
+        assert data["DB_PASSWORD"] is None
+        assert data["SAFE_VALUE"] == "keep-me"
+        port = int(data["HERMETIC_PORT"])
+        assert port > 0
+    finally:
+        for k in ["CURATOR_TOKEN", "MY_API_KEY", "SOMETHING_SECRET", "DB_PASSWORD", "SAFE_VALUE"]:
+            os.environ.pop(k, None)
+
+
+def test_run_check_screenshots_filtered(tmp_path):
+    worktree = init_worktree(tmp_path / "wt")
+    # Old screenshot (before check)
+    old = Path(worktree) / "old.png"
+    old.write_bytes(b"old")
+    old_time = time.time() - 3600
+    os.utime(old, (old_time, old_time))
+    # Screenshot in node_modules (should be ignored)
+    nm = Path(worktree) / "node_modules" / "pkg"
+    nm.mkdir(parents=True)
+    (nm / "bad.png").write_bytes(b"bad")
+    # Screenshot in .git (should be ignored)
+    git_dir = Path(worktree) / ".git" / "stuff"
+    git_dir.mkdir(parents=True, exist_ok=True)
+    (git_dir / "bad2.png").write_bytes(b"bad2")
+
+    spec = CheckSpec.from_dict({"name": "screenshot_test", "run": ["sh", "-c", "sleep 0.1; printf new > new.png"], "timeout_s": 30})
+    result = run_check(spec, [], worktree, timeout_s=30)
+    assert "new.png" in result.screenshots
+    assert "old.png" not in result.screenshots
+    assert not any("node_modules" in s for s in result.screenshots)
+    assert not any(".git/" in s or s.startswith(".git") for s in result.screenshots)
 
 
 def test_verify_completion_runs_checks(tmp_path, monkeypatch):

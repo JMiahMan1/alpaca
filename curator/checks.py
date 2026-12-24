@@ -265,6 +265,66 @@ def strip_ansi(text: str) -> str:
     return ansi_re.sub("", text)
 
 
+def _free_hermetic_port() -> str:
+    """Return a real free local TCP port as a string."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return str(sock.getsockname()[1])
+
+
+def _sanitized_check_env() -> dict[str, str]:
+    """Build env for a check, stripping secrets and setting a real free port."""
+    env = os.environ.copy()
+    for key in list(env.keys()):
+        upper = key.upper()
+        if upper == "CURATOR_TOKEN" or upper.endswith(("_TOKEN", "_KEY", "_SECRET", "_PASSWORD")):
+            env.pop(key, None)
+    env["HERMETIC_PORT"] = _free_hermetic_port()
+    return env
+
+
+def _collect_screenshots(worktree: str, cwd: Path, started_at: float) -> list[str]:
+    """Collect screenshots written after started_at, skipping node_modules and .git."""
+    exts = {".png", ".jpg", ".jpeg"}
+    skip_dirs = {"node_modules", ".git"}
+    found: list[str] = []
+    root = Path(cwd)
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        root_resolved = root
+    # Walk without descending into node_modules or .git.
+    for dirpath, dirnames, filenames in os.walk(root_resolved):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in skip_dirs and not (d.startswith(".") and d == ".git")
+        ]
+        # prune node_modules/.git explicitly
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        for name in filenames:
+            if Path(name).suffix.lower() not in exts:
+                continue
+            path = Path(dirpath) / name
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            if st.st_mtime < started_at:
+                continue
+            if st.st_size > 1_000_000:
+                continue
+            try:
+                rel = path.resolve().relative_to(Path(worktree).resolve()).as_posix()
+            except (OSError, ValueError):
+                continue
+            found.append(rel)
+    # Deterministic order, newest-ish last not required; cap at 12.
+    found = sorted(set(found))
+    return found[:12]
+
+
 def run_check(
     check: CheckSpec,
     specs_paths: list[str],
@@ -275,8 +335,11 @@ def run_check(
 ) -> CheckResult:
     """Run one check and return its result.
 
-    The check runs in the job's worktree with HERMETIC_PORT set for free ports.
+    The check runs in the job's worktree with HERMETIC_PORT set to a real free port.
+    Output is read while the check runs so a chatty check cannot block on a full pipe.
     """
+    import signal
+
     cmd = check.format_command(specs_paths)
     cwd = Path(worktree) / check.cwd
     if not cwd.is_absolute():
@@ -289,17 +352,15 @@ def run_check(
             cwd = Path(worktree) / check.cwd
 
     start = clock()
+    start_wall = time.time()
     last_lines: list[str] = []
     screenshots: list[str] = []
     error: str | None = None
     passed: bool | None = None
 
-    # Prepare environment with a free port
-    env = os.environ.copy()
-    # Set a free port for hermetic test runs
-    env["HERMETIC_PORT"] = "0"  # Let the test framework pick a free port
+    env = _sanitized_check_env()
 
-    output_lines: list[str] = []
+    output_chunks: list[str] = []
     try:
         proc = subprocess.Popen(
             cmd,
@@ -310,39 +371,54 @@ def run_check(
             env=env,
             start_new_session=True,
         )
-        # Read output line by line with timeout
+
+        def _drain_output() -> None:
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    output_chunks.append(line)
+            except Exception:
+                pass
+
+        reader = threading.Thread(target=_drain_output, daemon=True)
+        reader.start()
+
         timeout = timeout_s or check.timeout_s
         deadline = start + timeout
 
         while clock() < deadline:
             if proc.poll() is not None:
                 break
-            # Non-blocking read with small sleep
             time.sleep(0.1)
 
-        # Try to get remaining output
-        try:
-            stdout, _ = proc.communicate(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            # Kill the whole process group
-            import signal
+        if proc.poll() is None:
+            # Timed out: kill the whole process group
             try:
                 pgid = os.getpgid(proc.pid)
                 os.killpg(pgid, signal.SIGTERM)
                 time.sleep(1)
-                os.killpg(pgid, signal.SIGKILL)
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
             except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=5.0)
+            except Exception:
                 pass
-            proc.communicate()
+            reader.join(timeout=5.0)
             error = f"timeout after {timeout}s"
-            passed = None  # Unavailable due to timeout
+            passed = None
         else:
-            output_lines = stdout.splitlines() if stdout else []
+            reader.join(timeout=5.0)
             returncode = proc.returncode
             if returncode == 0:
                 passed = True
-            elif returncode < 0:
-                # Killed by signal
+            elif returncode is not None and returncode < 0:
                 passed = None
                 error = f"killed by signal {-returncode}"
             else:
@@ -360,28 +436,12 @@ def run_check(
 
     elapsed = clock() - start
 
+    output_lines = "".join(output_chunks).splitlines() if output_chunks else []
     # Extract last 60 useful lines (non-empty, colour stripped)
     useful = [strip_ansi(line) for line in output_lines if line.strip()]
     last_lines = useful[-60:]
 
-    # Look for screenshot files in the worktree (common patterns)
-    screenshot_patterns = [
-        "*.png",
-        "*.jpg",
-        "*.jpeg",
-        "**/*.png",
-        "**/*.jpg",
-        "**/*.jpeg",
-    ]
-    for pattern in screenshot_patterns:
-        for path in Path(cwd).glob(pattern):
-            try:
-                if path.stat().st_size <= 1_000_000:  # 1 MB limit
-                    rel = path.relative_to(worktree).as_posix()
-                    screenshots.append(rel)
-            except (OSError, ValueError):
-                pass
-    screenshots = screenshots[:12]  # At most 12 screenshots
+    screenshots = _collect_screenshots(worktree, cwd, start_wall)
 
     return CheckResult(
         name=check.name,
