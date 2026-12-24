@@ -500,7 +500,7 @@ def _extract_choice_letters(response: str) -> set[str] | None:
             return candidates
         # Several are named: the one the answer opens with is the choice, and without one it is ambiguous.
         opening = _opening_choice_letter(window)
-        return {opening} if opening in candidates else set()
+        return {opening} if opening is not None and opening in candidates else set()
     if saw_denied:
         return set()
     return None
