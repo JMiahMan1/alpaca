@@ -195,19 +195,28 @@ The second must name the number of places, the number of layers and the card.
 
 ## When the P100 becomes slow
 
-The open source driver can lose its clock control for the P100. The card then
-reports no clock and no power and answers drop to about 19 tokens a second. A
-restart of the machine is not needed: `scripts/gpu/gpu-recover` stops the card's
-services, releases both cards, loads the driver again and starts the services,
-in under a minute. `gpu-watch` checks every minute and does this by itself, at
-most once every 15 minutes, and after a failed repair again after two hours.
+This was a fault in the open source driver, and it is fixed there since
+24 December 2026 (local commit `251f9d1`, "a way back that misses goes one rung
+lower instead of ending the clock plan").
 
-Why it happens: the driver keeps the power limit by moving the clock up and down
-one point at a time. When a step up does not arrive and the step back does not
-settle either, the driver ends its clock plan for good (kernel log: note
-`4c4703d9` with outcome 1, then `4c4703ca` with reason 4). On 24 December 2026
-that came after 10.2 hours at full clock. A lasting fix would be in the driver:
-try the next lower point instead of giving up.
+What happened: the driver keeps the power limit by moving the clock up and down
+one point at a time, and accepts a clock that is at most 0.20 % off. A P100 that
+had been hot for hours came back 0.30 % low (2624 MHz where 2632 was asked).
+A step up did not arrive, the step back missed as well, and the driver ended its
+clock control for good (kernel log: note `4c4703d9` with outcome 1, then
+`4c4703ca` with reason 4). The card then reported no clock and no power, and
+answers dropped to about 19 tokens a second.
+
+What it does now: a step back that misses goes one point lower and tries again,
+at most four times. Clock and voltage only ever go down on that way. The point
+that failed is left out for ten minutes. The kernel log then says "the move up
+to ... did not arrive" and the card carries on.
+
+The repair without a restart stays as a safety net: `scripts/gpu/gpu-recover`
+stops the card's services, releases both cards, loads the driver again and
+starts the services, in under a minute. `gpu-watch` checks every minute and does
+this by itself, at most once every 15 minutes, and after a failed repair again
+after two hours.
 
 The proxy is frozen during the repair. Otherwise it sees the language model
 disappear, starts it again within three seconds and the driver cannot be
