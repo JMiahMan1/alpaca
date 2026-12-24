@@ -180,21 +180,21 @@ def run(
             small = pygame.transform.scale(converted, (64, 48))
         return pygame.image.tobytes(small, "RGB")
 
-    def step(frame_id: int = -1) -> None:
+    def step(fid: int = -1) -> None:
         nonlocal n, last, last_counted_frame_id, held
         # Guard: one frame increment per distinct frame.
         # flip/update wrappers pass the current frame_id, which is only incremented
         # when a new frame begins. event wrappers pass -1 and don't count as frames.
         # Track the last counted frame_id so subsequent calls with the same id are no-ops.
-        if frame_id >= 0 and frame_id <= last_counted_frame_id:
+        if fid >= 0 and fid <= last_counted_frame_id:
             return
         if max_wall_s > 0 and (time.monotonic() - start_time) >= max_wall_s:
             info["timed_out"] = True
             info["error"] = f"wall clock deadline exceeded ({max_wall_s:g}s)"
             _finish_now(0)
         n += 1
-        if frame_id >= 0:
-            last_counted_frame_id = frame_id
+        if fid >= 0:
+            last_counted_frame_id = fid
         info["frames"] = n
         need_pic = (n % SAMPLE_EVERY == 0) or (n in shot_set)
         s = picture() if need_pic else pygame.display.get_surface()
@@ -241,38 +241,38 @@ def run(
             _finish_now(0)
 
     def _flip() -> None:
-            nonlocal n, frame_id
-            frame_id += 1
-            step(frame_id)
-            real_flip()
+        nonlocal n, frame_id
+        frame_id += 1
+        step(frame_id)
+        real_flip()
 
-        def _update(*args: Any, **kwargs: Any) -> None:
-            nonlocal n, frame_id
-            frame_id += 1
-            step(frame_id)
-            real_update(*args, **kwargs)
+    def _update(*args: Any, **kwargs: Any) -> None:
+        nonlocal n, frame_id
+        real_update(*args, **kwargs)
+        frame_id += 1
+        step(frame_id)
 
-        pygame.display.flip = _flip
-        pygame.display.update = _update
+    pygame.display.flip = _flip
+    pygame.display.update = _update
 
-        def _polled(real: Any) -> Any:
-            def _wrapped(*args: Any, **kwargs: Any) -> Any:
-                # Event wrappers don't count as frames - pass -1 to skip frame count
-                step(-1)
-                return real(*args, **kwargs)
+    def _polled(real: Any) -> Any:
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            # Event wrappers don't count as frames - pass -1 to skip frame count
+            step(-1)
+            return real(*args, **kwargs)
 
-            return _wrapped
+        return _wrapped
 
-        pygame.event.get = _polled(pygame.event.get)
-        pygame.event.poll = _polled(pygame.event.poll)
-        real_wait = pygame.event.wait
+    pygame.event.get = _polled(pygame.event.get)
+    pygame.event.poll = _polled(pygame.event.poll)
+    real_wait = pygame.event.wait
 
-        def _wait(*args: Any, **kwargs: Any) -> None:
-            while not pygame.event.peek():
-                step(-1)  # Don't count as frames
-            return real_wait(*args, **kwargs)
+    def _wait(*args: Any, **kwargs: Any) -> Any:
+        while not pygame.event.peek():
+            step(-1)  # Don't count as frames
+        return real_wait(*args, **kwargs)
 
-        pygame.event.wait = _wait
+    pygame.event.wait = _wait
 
     try:
         if src:
