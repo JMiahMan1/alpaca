@@ -24,7 +24,18 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from flask import Flask, Response, jsonify, redirect, render_template, request, send_file, session, url_for
+from flask import (
+    Flask,
+    Response,
+    has_request_context,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    send_file,
+    session,
+    url_for,
+)
 from flask_cors import CORS
 from flask_socketio import SocketIO
 
@@ -304,6 +315,9 @@ def enforce_auth_middleware():
 
 def get_proxy_headers(extra_headers: dict[str, str] | None = None) -> dict[str, str]:
     headers = dict(extra_headers or {})
+    # A job or tool that says it can wait is also background work for the model behind this page.
+    if has_request_context() and request.headers.get("X-Priority"):
+        headers.setdefault("X-Priority", request.headers["X-Priority"])
     key = os.environ.get("ALPACA_API_KEY", "").strip()
     if key:
         headers.setdefault("Authorization", f"Bearer {key}")
