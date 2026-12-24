@@ -2212,6 +2212,34 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.get("/api/roster", dependencies=auth)
+    def get_roster() -> dict[str, Any]:
+        """Model roster: orchestrator self-knowledge and available models.
+
+        Returns the orchestrator's own model card and a list of all models with
+        their ratings, capabilities, and availability. Includes a text form
+        that fits in 8k context for the orchestrator model to read.
+
+        Uses the shared cached roster (built at first use, kept for 60s,
+        rebuilt in a background thread) so no request waits on a fresh build.
+        """
+        roster = curator.roster
+        if roster is None:
+            return {
+                "orchestrator": None,
+                "models": {},
+                "text_form": "ORCHESTRATOR: unavailable (roster build failed)",
+                "updated_at": utc_now_iso(),
+                "available": False,
+            }
+        return {
+            "orchestrator": roster.get_orchestrator_card().as_dict() if roster.get_orchestrator_card() else None,
+            "models": {mid: card.as_dict() for mid, card in roster.get_all_cards().items()},
+            "text_form": roster.to_text_form(),
+            "updated_at": utc_now_iso(),
+            "available": True,
+        }
+
     @app.post("/api/curate", dependencies=auth)
     async def curate(request: Request) -> dict[str, Any]:
         try:

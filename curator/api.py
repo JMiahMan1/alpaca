@@ -73,6 +73,7 @@ from .reviewer import (
     reviewer_timeout,
     write_fixup_brief,
 )
+from .roster import ModelRoster, create_roster
 from .router import Router
 from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
@@ -501,6 +502,8 @@ class CuratorAPI(WorkTallyMixin):
         # local probes on the single GPU and prevents GGUF VRAM thrashing.
         self._probe_locks: dict[str, threading.Lock] = {}
         self._probe_locks_guard = threading.Lock()
+        # Roster rebuild lock: prevents concurrent roster rebuild threads.
+        self._roster_rebuild_running = False
         self.leases = LeaseManager(self.store, clock=clock)
         # The quiesce callback reaches the supervisor, which owns the sessions;
         # it is resolved at call time because the supervisor is built below.
@@ -520,6 +523,63 @@ class CuratorAPI(WorkTallyMixin):
             harness_for=self.harness_for,
         )
         self.lessons = LessonBook(self.store, redact=_redact_line)
+        # Roster cache: built at first use, kept for 60s, rebuilt in background
+        self._roster: ModelRoster | None = None
+        self._roster_lock = threading.Lock()
+        self._roster_built_at: float = 0.0
+        self._roster_build_failed_logged: bool = False
+
+    def _build_roster(self) -> ModelRoster:
+        """Build a fresh ModelRoster. Called in a worker thread."""
+        orchestrator_route_id = os.environ.get("CURATOR_ORCHESTRATOR_ROUTE")
+        return create_roster(self.store, self, orchestrator_route_id)
+
+    def _rebuild_roster_background(self) -> None:
+        """Rebuild roster in a worker thread so no request waits."""
+        try:
+            new_roster = self._build_roster()
+            with self._roster_lock:
+                self._roster = new_roster
+                self._roster_built_at = self.clock()
+        except Exception:
+            log.exception("Background roster rebuild failed")
+        finally:
+            with self._probe_locks_guard:
+                self._roster_rebuild_running = False
+
+    def _get_roster(self) -> ModelRoster | None:
+        """Get roster, building at first use and refreshing after 60s in background."""
+        now = self.clock()
+        with self._roster_lock:
+            # First use: build synchronously
+            if self._roster is None:
+                try:
+                    self._roster = self._build_roster()
+                    self._roster_built_at = now
+                    self._roster_build_failed_logged = False
+                except Exception:
+                    log.exception("Initial roster build failed; reviewer selection will fall back to strong-first order")
+                    self._roster_build_failed_logged = True
+                    return None
+            # Cache expired: trigger background rebuild, return stale roster
+            elif now - self._roster_built_at > 60.0:
+                # Only trigger one rebuild at a time; skip if already rebuilding.
+                with self._probe_locks_guard:
+                    if self._roster_rebuild_running:
+                        pass  # caller gets stale roster without waiting
+                    else:
+                        self._roster_rebuild_running = True
+                        threading.Thread(
+                            target=self._rebuild_roster_background,
+                            name="curator-roster-rebuild",
+                            daemon=True,
+                        ).start()
+        return self._roster
+
+    @property
+    def roster(self) -> ModelRoster | None:
+        """Cached model roster (60s TTL, background rebuild)."""
+        return self._get_roster()
 
     def _quiesce_entry(self, entry: Any) -> None:
         """Router quiesce: interrupt the session a same-route retry left behind."""
