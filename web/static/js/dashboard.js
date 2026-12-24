@@ -1091,9 +1091,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (ocrResFull) ocrResFull.value = res.full_text || data.raw_response || '';
 
                     if (ocrResultsContainer) ocrResultsContainer.classList.remove('d-none');
-                    if (ocrStatus) ocrStatus.textContent = '✅ Text & Layout extracted successfully!';
+                    if (ocrStatus) ocrStatus.textContent = data.warning ? `⚠️ ${data.warning}` : '✅ Text & Layout extracted successfully!';
                 } else {
-                    if (ocrStatus) ocrStatus.textContent = `❌ OCR failed: ${data.error || 'Unknown error'}`;
+                    if (ocrStatus) ocrStatus.textContent = `❌ OCR failed: ${[data.error || 'Unknown error', data.details].filter(Boolean).join(': ')}`;
                 }
             } catch (err) {
                 if (ocrStatus) ocrStatus.textContent = `❌ OCR request error: ${err.message}`;
@@ -14583,10 +14583,10 @@ function animCollect() {
     const fd = new FormData();
     const kind = animCurrentKind();
     fd.append('kind', kind?.value || 'ken_burns');
-    fd.append('size', animEl('sd-anim-size')?.value || '768x768');
+    fd.append('size', animEl('sd-anim-size')?.value || 'auto');
     fd.append('format', animEl('sd-anim-format')?.value || 'webp');
-    fd.append('duration_ms', animEl('sd-anim-duration')?.value || '80');
-    fd.append('frames', animEl('sd-anim-frames')?.value || '24');
+    fd.append('duration_ms', animEl('sd-anim-duration')?.value || '40');
+    fd.append('frames', animEl('sd-anim-frames')?.value || '96');
     fd.append('zoom_from', animEl('sd-anim-zoom')?.value || '1.0');
     fd.append('zoom_to', animEl('sd-anim-zoom-to')?.value || '1.18');
     fd.append('pan_x', animEl('sd-anim-pan-x')?.value || '0');

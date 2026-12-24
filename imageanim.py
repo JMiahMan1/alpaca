@@ -60,7 +60,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image
 
 __all__ = [
     "ANIMATION_FORMATS",
@@ -75,12 +75,13 @@ __all__ = [
     "load_frames",
     "parallax_drift",
     "resize_cover",
+    "size_like",
     "smoothstep",
     "sprite_sheet_to_frames",
 ]
 
 ANIMATION_FORMATS = ("webp", "gif")
-DEFAULT_DURATION_MS = 80
+DEFAULT_DURATION_MS = 40  # 25 pictures a second; below about 20 the eye sees the steps
 #: Below this, a viewer is likely to clamp the frame time and the clip will run
 #: fast; some clients (notably older GIF viewers) ignore anything under 20 ms.
 MIN_DURATION_MS = 20
@@ -99,7 +100,7 @@ class AnimationSpec:
 
     kind: str = "ken_burns"
     size: tuple[int, int] = (768, 768)
-    frames: int = 48
+    frames: int = 96
     duration_ms: int = DEFAULT_DURATION_MS
     loop: int = 0  # 0 = forever, which is what both encoders mean by 0
     zoom_from: float = 1.0
@@ -205,6 +206,12 @@ def sprite_sheet_to_frames(
     return out
 
 
+def size_like(image: Image.Image, longest: int = 1024) -> tuple[int, int]:
+    """The picture's own shape, no side longer than ``longest``; even numbers, which every encoder takes."""
+    scale = min(1.0, longest / max(image.size))
+    return max(16, round(image.width * scale / 2) * 2), max(16, round(image.height * scale / 2) * 2)
+
+
 def _frame_positions(frames: int) -> list[float]:
     """Evenly spaced eased positions across the clip.
 
@@ -219,7 +226,7 @@ def _frame_positions(frames: int) -> list[float]:
     return [smoothstep(i / (frames - 1)) for i in range(frames)]
 
 
-def crossfade(stills: Sequence[Image.Image], size: tuple[int, int], frames: int = 48) -> list[Image.Image]:
+def crossfade(stills: Sequence[Image.Image], size: tuple[int, int], frames: int = 96) -> list[Image.Image]:
     """Morph through a sequence of stills with a dissolve between each pair.
 
     Held for the first and last still rather than dissolving straight through, so
@@ -245,20 +252,10 @@ def crossfade(stills: Sequence[Image.Image], size: tuple[int, int], frames: int 
     return out
 
 
-def _cover_scaled(image: Image.Image, size: tuple[int, int], scale: float) -> Image.Image:
-    """A copy of ``image`` scaled to cover ``size`` at an *extra* ``scale`` factor."""
-    tw, th = size
-    src_w, src_h = image.size
-    base = max(tw / src_w, th / src_h) * scale
-    new_w = max(tw, math.ceil(src_w * base))
-    new_h = max(th, math.ceil(src_h * base))
-    return image.resize((new_w, new_h), Image.Resampling.LANCZOS)
-
-
 def ken_burns(
     image: Image.Image,
     size: tuple[int, int],
-    frames: int = 48,
+    frames: int = 96,
     zoom_from: float = 1.0,
     zoom_to: float = 1.18,
     pan_x: float = 0.0,
@@ -272,82 +269,78 @@ def ken_burns(
     set where the shot *starts*; the move runs from there to the opposite side.
     """
     image = _as_rgb(image)
-    peak = max(1.0, float(zoom_from), float(zoom_to))
-    canvas = _cover_scaled(image, size, peak)
-    cw, ch = canvas.size
     tw, th = size
-
+    src_w, src_h = image.size
+    # The largest window of the output's shape that fits the picture. Every frame is cut straight from the
+    # original at a fractional position: rounding to whole pixels made slow moves tremble.
+    fit = min(src_w / tw, src_h / th)
+    if pan_x or pan_y:  # A window as large as the picture has nowhere to go.
+        zoom_from, zoom_to = max(1.1, float(zoom_from)), max(1.1, float(zoom_to))
     out: list[Image.Image] = []
     for t in _frame_positions(frames):
-        zoom = float(zoom_from) + (float(zoom_to) - float(zoom_from)) * t
-        # A window of the output size at the current zoom; at zoom 1 it exactly
-        # fills the canvas, at higher zoom it shrinks and can therefore move.
-        win_w = max(1, round(tw / zoom))
-        win_h = max(1, round(th / zoom))
-        win_w = min(win_w, cw)
-        win_h = min(win_h, ch)
+        zoom = max(1.0, float(zoom_from) + (float(zoom_to) - float(zoom_from)) * t)
+        win_w, win_h = tw * fit / zoom, th * fit / zoom
         # pan is applied as the *centre* offset, easing from one side to the other.
-        cx = cw / 2.0 + (float(pan_x) * 0.5) * (cw - win_w) * (1.0 - 2.0 * t)
-        cy = ch / 2.0 + (float(pan_y) * 0.5) * (ch - win_h) * (1.0 - 2.0 * t)
-        left = round(min(max(0.0, cx - win_w / 2.0), cw - win_w))
-        top = round(min(max(0.0, cy - win_h / 2.0), ch - win_h))
-        out.append(canvas.crop((left, top, left + win_w, top + win_h)).resize(size, Image.Resampling.LANCZOS))
+        cx = src_w / 2.0 + (float(pan_x) * 0.5) * (src_w - win_w) * (1.0 - 2.0 * t)
+        cy = src_h / 2.0 + (float(pan_y) * 0.5) * (src_h - win_h) * (1.0 - 2.0 * t)
+        left = min(max(0.0, cx - win_w / 2.0), src_w - win_w)
+        top = min(max(0.0, cy - win_h / 2.0), src_h - win_h)
+        box = (left, top, min(left + win_w, src_w), min(top + win_h, src_h))
+        out.append(image.resize(size, Image.Resampling.LANCZOS, box=box))
     return out
+
+
+def _nearness(width: int, height: int) -> np.ndarray:
+    """How near each point probably is, 0 (far) to 1 (near), without looking at the picture.
+
+    In most photographs the ground at the bottom and the subject in the middle are close and the top is
+    far away. The map is smooth on purpose, so the picture bends instead of tearing at the edges.
+    """
+    y, x = np.mgrid[0:height, 0:width].astype(np.float32)
+    x, y = x / max(1, width - 1), y / max(1, height - 1)
+    subject = np.exp(-(((x - 0.5) / 0.30) ** 2 + ((y - 0.58) / 0.42) ** 2))
+    near = 0.45 * y + 0.55 * subject
+    return (near - near.min()) / max(1e-6, float(near.max() - near.min()))
+
+
+def _sample(picture: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Read a picture at fractional positions (bilinear)."""
+    height, width = picture.shape[:2]
+    x, y = np.clip(x, 0, width - 1.001), np.clip(y, 0, height - 1.001)
+    x0, y0 = x.astype(np.int32), y.astype(np.int32)
+    fx, fy = (x - x0)[..., None], (y - y0)[..., None]
+    top = picture[y0, x0] * (1 - fx) + picture[y0, x0 + 1] * fx
+    bottom = picture[y0 + 1, x0] * (1 - fx) + picture[y0 + 1, x0 + 1] * fx
+    return top * (1 - fy) + bottom * fy
 
 
 def parallax_drift(
     image: Image.Image,
     size: tuple[int, int],
-    frames: int = 48,
+    frames: int = 96,
     depth: float = 0.5,
     drift: float = 0.06,
 ) -> list[Image.Image]:
-    """Two-plane drift: a sharp plane over a blurred one.
+    """A camera gliding sideways past one still: near things move further than far ones.
 
-    Blurring is a cheap and surprisingly decent depth estimate -- an out-of-focus
-    background really is the far plane -- so this is a two-layer parallax without
-    asking the model for a depth map. The far plane moves *more* than the near
-    one, which is what sells the depth; moving them by different amounts in
-    opposite directions is the whole effect.
+    Every point is moved by its own amount, so there is only ever one copy of the picture. (It used to
+    lay a blurred, shifted copy over the sharp one, which showed every edge twice.)
 
-    ``drift`` is the near plane's peak travel as a **fraction of the output
-    width**, and the canvas is grown to guarantee that many pixels of room in
-    each direction. The first version of this expressed the offset as a fraction
-    of the available slack, which made the slack itself the limiting quantity and
-    produced a clip whose frames were pixel-identical -- Pillow's encoder
-    collapsed 24 frames to 9, which is how the bug announced itself. Expressing
-    travel in pixels and deriving the slack from it removes the coupling.
-
-    This is the most cinematic thing here for one generation, and the cheapest:
-    the still is used whole rather than cropped into a corner of the frame.
+    ``drift`` is how far the nearest point travels, as a fraction of the output width. ``depth`` is how
+    much less the farthest point moves: 0 slides everything alike, 1 leaves the background still. The
+    picture is enlarged just enough that its edges never come into view.
     """
-    image = _as_rgb(image)
     tw, th = size
-    travel_x = max(1.0, abs(float(drift)) * tw)
-    travel_y = travel_x * 0.35  # a little vertical, so it is not a pure slide
-    # Guarantee room for both planes at their furthest apart.
-    peak = 1.0 + (2.0 * travel_x / tw) * (1.0 + abs(float(depth))) + 0.01
-    base = _cover_scaled(image, size, peak)
-    bw, bh = base.size
-    blurred = base.filter(ImageFilter.GaussianBlur(radius=max(1.0, min(bw, bh) * 0.012)))
-
+    travel = max(1.0, abs(float(drift)) * tw)
+    margin = math.ceil(travel) + 2
+    picture = np.asarray(resize_cover(_as_rgb(image), (tw + 2 * margin, th + 2 * margin)), dtype=np.float32)
+    y, x = np.mgrid[0:th, 0:tw].astype(np.float32)
+    amount = 1.0 - min(1.0, max(0.0, float(depth))) * (1.0 - _nearness(tw, th))
     out: list[Image.Image] = []
     for t in _frame_positions(frames):
-        frame = np.zeros((th, tw, 3), np.float32)
-        weight = 0.0
-        planes = ((base, 1.0, 0.0), (blurred, 0.55, 1.0 + float(depth)))
-        for canvas, layer_weight, plane_factor in planes:
-            # Symmetric travel about the centre, opposing between planes.
-            frac_x = (t - 0.5) * travel_x * plane_factor
-            frac_y = (t - 0.5) * travel_y * plane_factor
-            off_x = round((bw - tw) * 0.5 + frac_x)
-            off_y = round((bh - th) * 0.5 + frac_y)
-            off_x = min(max(0, off_x), bw - tw)
-            off_y = min(max(0, off_y), bh - th)
-            layer = np.asarray(canvas.crop((off_x, off_y, off_x + tw, off_y + th)), dtype=np.float32)
-            frame += layer * layer_weight
-            weight += layer_weight
-        out.append(Image.fromarray(np.clip(frame / weight, 0, 255).astype(np.uint8), "RGB"))
+        shift = (t - 0.5) * 2.0 * travel * amount
+        frame = _sample(picture, x + margin + shift, y + margin + shift * 0.2)
+        out.append(Image.fromarray(np.clip(frame + 0.5, 0, 255).astype(np.uint8), "RGB"))
     return out
 
 

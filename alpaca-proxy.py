@@ -6448,13 +6448,25 @@ def picture_dimensions(content: bytes) -> tuple[int, int] | None:
     return None
 
 
-def size_like_the_photo(content: bytes, pixels: int = 1024 * 1024) -> str:
-    """The result keeps the shape of the photo, so nobody comes out squeezed, at about one megapixel."""
-    width, height = picture_dimensions(content) or (1, 1)
-    if not width or not height:
-        width = height = 1
+def size_like_the_photo(data: bytes) -> str:
+    """About one megapixel in the photo's own shape; both sides multiples of 32.
+
+    The shape has to match closely: the engine crops and enlarges the photo to the size asked for, so
+    a small difference already moves everything in the picture, and the model then redraws it.
+    """
+    width, height = picture_dimensions(data) or (1024, 1024)
     shape = min(4.0, max(0.25, width / height))
-    return "x".join(str(max(256, round(side / 32) * 32)) for side in ((pixels * shape) ** 0.5, (pixels / shape) ** 0.5))
+    target = 1024 * 1024
+    best = (1024, 1024)
+    best_score = float("inf")
+    for w in range(512, 2049, 32):
+        for h in {int(w / shape // 32) * 32, int(w / shape // 32 + 1) * 32}:
+            if h <= 0 or not 0.8 * target <= w * h <= 1.15 * target:
+                continue
+            score = abs(math.log(w / h / shape)) + 0.02 * abs(math.log(w * h / target))
+            if score < best_score:
+                best, best_score = (w, h), score
+    return f"{best[0]}x{best[1]}"
 
 
 # sd-server prefers `image[]` for multi-image edits and still accepts legacy

@@ -124,7 +124,8 @@ def test_status_defaults_match_what_an_unadorned_request_produces(client):
     resp = client.post("/api/image/animate", data={"image": _upload(_png_bytes(), "a.png")})
     assert resp.status_code == 200, resp.get_data(as_text=True)
     got = resp.get_json()
-    assert got["size"] == body["defaults"]["size"]
+    assert body["defaults"]["size"] == "auto"
+    assert got["size"] == list(Image.open(io.BytesIO(_png_bytes())).size), "the picture's own shape"
     assert got["frames"] == body["defaults"]["frames"]
     assert got["duration_ms"] == body["defaults"]["duration_ms"]
     assert got["format"] == body["default_format"]

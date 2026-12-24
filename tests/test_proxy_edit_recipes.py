@@ -475,8 +475,9 @@ def _webp(width, height):
 @pytest.mark.parametrize("make", [_png, _jpeg, _webp])
 @pytest.mark.parametrize("width, height, expected", [
     (1000, 1000, "1024x1024"),
-    (4000, 3000, "1184x896"),
-    (1080, 1920, "768x1376"),
+    (4000, 3000, "1152x864"),
+    (1080, 1920, "736x1312"),
+    (1216, 832, "1216x832"),
 ])
 def test_the_result_keeps_the_shape_of_the_photo(make, width, height, expected):
     """A fixed size squeezed every photo of another shape."""

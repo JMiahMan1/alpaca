@@ -3094,80 +3094,69 @@ def sd_load_api():
 def embed_qr_code_onto_image(
     b64_image_str: str, qr_text: str, position: str = "bottom_right", label: str = "SCAN ME"
 ) -> str:
-    """Generates a scannable QR Code and merges it onto the base64 flyer image."""
+    """Put a scannable QR code on a white card on the picture; raises ValueError when that is not possible."""
     import base64
     from io import BytesIO
 
+    import qrcode
     from PIL import Image, ImageDraw, ImageFont
 
-    try:
-        import qrcode
-    except ImportError:
-        return b64_image_str
+    base_img = Image.open(BytesIO(base64.b64decode(b64_image_str))).convert("RGB")
+    bw, bh = base_img.size
 
+    qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=1, border=4)
+    qr.add_data(qr_text)
     try:
-        img_bytes = base64.b64decode(b64_image_str)
-        base_img = Image.open(BytesIO(img_bytes)).convert("RGBA")
-        bw, bh = base_img.size
-
-        # Generate QR Code image
-        qr = qrcode.QRCode(version=1, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=6, border=2)
-        qr.add_data(qr_text)
         qr.make(fit=True)
-        qr_img = qr.make_image(fill_color="black", back_color="white").convert("RGBA")
+    except Exception as exc:  # DataOverflowError, and ValueError in some versions of the library
+        raise ValueError("the text is too long for a QR code") from exc
+    # Every module is a whole number of pixels and at least 4 wide. A code squeezed to a fixed width has
+    # blurred modules, and a long address became too fine for a phone to read.
+    side = qr.modules_count + 2 * qr.border
+    module = max(4, round(min(bw, bh) * 0.22 / side))
+    if side * module > min(bw, bh) * 0.6:
+        raise ValueError("the text is too long for a QR code on a picture of this size")
+    qr_img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+    code = qr_img.resize((side * module, side * module), Image.Resampling.NEAREST)
 
-        # Size QR badge proportionally (approx 18% of flyer width)
-        qr_target_w = int(bw * 0.18)
-        qr_target_w = max(120, min(240, qr_target_w))
-        qr_img = qr_img.resize((qr_target_w, qr_target_w), Image.Resampling.LANCZOS)
+    label = (label or "").strip()
+    size = max(14, round(code.width * 0.13))
+    font = ImageFont.load_default(size=size)
+    while label and size > 9 and font.getlength(label) > code.width - 2 * module:
+        size -= 1
+        font = ImageFont.load_default(size=size)
+    text_h = round(size * 1.5) if label else 0
+    card = Image.new("RGB", (code.width, code.height + text_h), "white")
+    card.paste(code, (0, 0))
+    if label:
+        # The code's own white border already leaves room above the text.
+        ImageDraw.Draw(card).text((card.width // 2, code.height - module + text_h // 2 - size // 4), label,
+                                  fill=(15, 23, 42), anchor="mm", font=font)
+    corners = Image.new("L", card.size, 0)
+    ImageDraw.Draw(corners).rounded_rectangle((0, 0, card.width - 1, card.height - 1), radius=2 * module, fill=255)
 
-        # Create padded white card container with border and label
-        padding = 12
-        card_w = qr_target_w + (padding * 2)
-        card_h = qr_target_w + (padding * 2) + 20
+    margin = round(min(bw, bh) * 0.035)
+    x = {"left": margin, "center": (bw - card.width) // 2}.get(position.rpartition("_")[2], bw - card.width - margin)
+    y = margin if position.startswith("top") else bh - card.height - margin
+    base_img.paste(card, (x, y), corners)
 
-        card = Image.new("RGBA", (card_w, card_h), (255, 255, 255, 245))
-        draw = ImageDraw.Draw(card)
+    buf = BytesIO()
+    base_img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
 
-        # Draw dark border around card
-        draw.rectangle([(0, 0), (card_w - 1, card_h - 1)], outline=(30, 41, 59, 255), width=2)
 
-        # Paste QR code onto card
-        card.paste(qr_img, (padding, padding), qr_img)
-
-        # Draw label text below QR code
-        if label:
+def _with_qr_codes(answer: dict, qr_text: str, position: str, label: str) -> dict:
+    """The finished pictures with the code on them. A failure keeps the picture and says so in ``qr_error``."""
+    for item in answer.get("data") or []:
+        if "b64_json" in item:
             try:
-                font = ImageFont.load_default()
-            except Exception:
-                font = None
-            draw.text((card_w // 2, card_h - 12), label, fill=(15, 23, 42, 255), anchor="mm", font=font)
-
-        # Determine placement coordinates on base image
-        margin = 35
-        if position == "bottom_left":
-            pos_x = margin
-            pos_y = bh - card_h - margin
-        elif position == "bottom_center":
-            pos_x = (bw - card_w) // 2
-            pos_y = bh - card_h - margin
-        elif position == "top_right":
-            pos_x = bw - card_w - margin
-            pos_y = margin
-        else:  # default bottom_right
-            pos_x = bw - card_w - margin
-            pos_y = bh - card_h - margin
-
-        # Paste card onto base image
-        base_img.paste(card, (pos_x, pos_y), card)
-
-        # Convert back to RGB JPEG base64
-        buf = BytesIO()
-        base_img.convert("RGB").save(buf, format="JPEG", quality=95)
-        return base64.b64encode(buf.getvalue()).decode("utf-8")
-    except Exception as e:
-        print(f"Warning: QR embedding failed: {e}")
-        return b64_image_str
+                item["b64_json"] = embed_qr_code_onto_image(
+                    item["b64_json"], qr_text, position=position, label=label
+                )
+            except Exception as exc:
+                app.logger.warning("QR code not added: %s", exc)
+                answer["qr_error"] = f"The QR code could not be added: {exc}"
+    return answer
 
 
 @app.route("/api/sd/generate", methods=["POST"])
@@ -3185,14 +3174,7 @@ def sd_generate_api():
         with httpx.Client(timeout=httpx.Timeout(1800.0, connect=30.0)) as client:
             resp = client.post(f"{PROXY_URL}/v1/images/generations", json=data, headers=get_proxy_headers())
             if resp.status_code == 200 and qr_text:
-                resp_json = resp.json()
-                if "data" in resp_json and len(resp_json["data"]) > 0:
-                    for item in resp_json["data"]:
-                        if "b64_json" in item:
-                            item["b64_json"] = embed_qr_code_onto_image(
-                                item["b64_json"], qr_text, position=qr_position, label=qr_label
-                            )
-                return jsonify(resp_json), 200
+                return jsonify(_with_qr_codes(resp.json(), qr_text, qr_position, qr_label)), 200
             return jsonify(resp.json()), resp.status_code
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -3256,28 +3238,40 @@ def sd_edit_api():
         with httpx.Client(timeout=httpx.Timeout(1800.0, connect=30.0)) as client:
             resp = client.post(f"{PROXY_URL}/v1/images/edits", data=data, files=files, headers=get_proxy_headers())
             if resp.status_code == 200 and qr_text:
-                resp_json = resp.json()
-                if "data" in resp_json and len(resp_json["data"]) > 0:
-                    for item in resp_json["data"]:
-                        if "b64_json" in item:
-                            item["b64_json"] = embed_qr_code_onto_image(
-                                item["b64_json"], qr_text, position=qr_position, label=qr_label
-                            )
-                return jsonify(resp_json), 200
+                return jsonify(_with_qr_codes(resp.json(), qr_text, qr_position, qr_label)), 200
             return jsonify(resp.json()), resp.status_code
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+
+OCR_MAX_PAGES = int(os.getenv("OCR_MAX_PAGES", "20") or 20)
+_OCR_SCHEMA = {
+    "type": "object",
+    "properties": {key: {"type": "string"} for key in ("full_text", "headline", "subtext", "badge")},
+    "required": ["full_text", "headline", "subtext", "badge"],
+}
+
+
+def _ocr_fields(raw_text: str) -> dict[str, str]:
+    """The four fields from a model's answer; an answer in any other form counts as the full text."""
+    match = re.search(r"\{.*\}", raw_text, re.DOTALL)
+    try:
+        parsed = json.loads(match.group(0)) if match else None
+    except ValueError:
+        parsed = None
+    if not isinstance(parsed, dict):
+        parsed = {"full_text": raw_text}
+    return {key: str(parsed.get(key) or "").strip() for key in ("full_text", "headline", "subtext", "badge")}
 
 
 @app.route("/api/vision/ocr", methods=["POST"])
 def vision_ocr_api():
     """Extract text and document structure (headlines, subtext, badges) using Qwen2.5-VL vision model."""
     import base64
-    import json
     from io import BytesIO
 
     import httpx
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     try:
         if "file" not in request.files and "image" not in request.files:
@@ -3287,50 +3281,41 @@ def vision_ocr_api():
         filename = file_obj.filename.lower()
         file_bytes = file_obj.read()
 
-        b64_image = None
+        def for_the_model(img):
+            # Small print is lost below this size; the model reads up to it without shrinking again.
+            img = img.convert("RGB")
+            img.thumbnail((1600, 1600))
+            buf = BytesIO()
+            img.save(buf, format="JPEG", quality=92)
+            return base64.b64encode(buf.getvalue()).decode("utf-8")
 
+        pages_left_out = 0
         if filename.endswith(".pdf"):
             try:
                 import fitz  # PyMuPDF
 
                 doc = fitz.open(stream=file_bytes, filetype="pdf")
-                page = doc.load_page(0)
-                pix = page.get_pixmap(dpi=150)
-                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                img.thumbnail((1024, 1024))
-                buf = BytesIO()
-                img.save(buf, format="JPEG", quality=85)
-                b64_image = base64.b64encode(buf.getvalue()).decode("utf-8")
+                pages = []
+                for number in range(min(len(doc), OCR_MAX_PAGES)):
+                    pix = doc.load_page(number).get_pixmap(dpi=150)
+                    pages.append(for_the_model(Image.frombytes("RGB", (pix.width, pix.height), pix.samples)))
+                pages_left_out = max(0, len(doc) - OCR_MAX_PAGES)
             except Exception as pdf_err:
                 return jsonify({"error": f"PDF processing error: {pdf_err}"}), 400
         else:
-            img = Image.open(BytesIO(file_bytes)).convert("RGB")
-            img.thumbnail((1024, 1024))
-            buf = BytesIO()
-            img.save(buf, format="JPEG", quality=85)
-            b64_image = base64.b64encode(buf.getvalue()).decode("utf-8")
+            pages = [for_the_model(ImageOps.exif_transpose(Image.open(BytesIO(file_bytes))))]
 
         prompt = (
             "You are an expert Document AI and OCR vision assistant.\n"
             "Analyze the uploaded image or document and perform text extraction and layout parsing.\n\n"
             "Respond ONLY with a valid JSON object with the following structure:\n"
             "{\n"
-            '  "full_text": "Complete extracted text from top to bottom...",\n'
+            '  "full_text": "Every word from top to bottom, exactly as written, with its line breaks",\n'
             '  "headline": "Main title or headline text found in the image",\n'
             '  "subtext": "Subtitle, body text, or event details",\n'
             '  "badge": "Badge, price tag, or call-to-action text (e.g. 50% OFF, GET TICKETS)"\n'
             "}"
         )
-
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_image}"}},
-                ],
-            }
-        ]
 
         model = (request.form.get("model") or request.args.get("model", "")).strip()
         if not model:
@@ -3338,44 +3323,50 @@ def vision_ocr_api():
 
         proxy_model = model.replace("--", ":") if ("--" in model and ":" not in model) else model
         with httpx.Client(timeout=300.0) as client:
-            error_details = ""
-            raw_text = ""
-            try:
-                resp = client.post(
-                    f"{PROXY_URL}/v1/chat/completions",
-                    json={"model": proxy_model, "messages": messages, "max_tokens": 1000, "temperature": 0.1},
-                    headers=get_proxy_headers(),
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    raw_text = data["choices"][0]["message"]["content"]
-                else:
-                    error_details = f"Vision proxy returned HTTP {resp.status_code}: {resp.text[:200]}"
-            except Exception as exc:
-                error_details = str(exc)
+            read: list[dict] = []
+            raw_texts: list[str] = []
+            for number, page in enumerate(pages, 1):
+                raw_text, error_details = "", ""
+                content = [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{page}"}},
+                ]
+                try:
+                    resp = client.post(
+                        f"{PROXY_URL}/v1/chat/completions",
+                        json={
+                            "model": proxy_model,
+                            "messages": [{"role": "user", "content": content}],
+                            "max_tokens": 4000,
+                            "temperature": 0.1,
+                            # The engine then writes nothing but these fields, properly quoted.
+                            "response_format": {"type": "json_schema", "json_schema": {
+                                "name": "page", "strict": True, "schema": _OCR_SCHEMA}},
+                        },
+                        headers=get_proxy_headers(),
+                    )
+                    if resp.status_code == 200:
+                        raw_text = resp.json()["choices"][0]["message"]["content"] or ""
+                    else:
+                        error_details = f"Vision proxy returned HTTP {resp.status_code}: {resp.text[:200]}"
+                except Exception as exc:
+                    error_details = str(exc)
 
-            if not raw_text or "not supported" in raw_text.lower():
-                return (
-                    jsonify(
-                        {
-                            "error": "Vision OCR extraction failed",
-                            "details": error_details or "Model produced empty or unsupported response.",
-                        }
-                    ),
-                    502,
-                )
+                refused = "{" not in raw_text and "not supported" in raw_text.lower()
+                if not raw_text or refused:
+                    return jsonify({
+                        "error": "Vision OCR extraction failed" + (f" on page {number}" if len(pages) > 1 else ""),
+                        "details": error_details or "Model produced empty or unsupported response.",
+                    }), 502
+                raw_texts.append(raw_text)
+                read.append(_ocr_fields(raw_text))
 
-            try:
-                clean_json = raw_text.strip()
-                if "```json" in clean_json:
-                    clean_json = clean_json.split("```json")[1].split("```")[0].strip()
-                elif "```" in clean_json:
-                    clean_json = clean_json.split("```")[1].split("```")[0].strip()
-                parsed = json.loads(clean_json)
-            except Exception:
-                parsed = {"full_text": raw_text, "headline": "", "subtext": "", "badge": ""}
-
-            return jsonify({"status": "success", "ocr_result": parsed, "raw_response": raw_text})
+        result = {key: next((r[key] for r in read if r[key]), "") for key in ("headline", "subtext", "badge")}
+        result["full_text"] = "\n\n".join(r["full_text"] for r in read if r["full_text"])
+        answer = {"status": "success", "ocr_result": result, "raw_response": "\n\n".join(raw_texts), "pages": len(pages)}
+        if pages_left_out:
+            answer["warning"] = f"Only the first {OCR_MAX_PAGES} pages were read; {pages_left_out} more were left out."
+        return jsonify(answer)
 
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -3535,6 +3526,8 @@ def _anim_size(source: Mapping[str, Any]) -> tuple[int, int]:
 @app.route("/api/image/animate", methods=["GET"])
 def image_animate_status():
     """What this endpoint will accept, so the panel offers only what it can do."""
+    import imageanim
+
     return jsonify(
         {
             "kinds": [
@@ -3547,7 +3540,7 @@ def image_animate_status():
                 {
                     "id": "parallax",
                     "label": "Parallax drift",
-                    "note": "One still. Two depth planes from a cheap blur estimate.",
+                    "note": "One still. The camera glides sideways; near things move further than far ones.",
                     "needs_images": 1,
                 },
                 {
@@ -3570,9 +3563,9 @@ def image_animate_status():
                 "and it stays sharp where GIF is limited to 256 colours."
             ),
             "defaults": {
-                "size": [768, 768],
-                "frames": 48,
-                "duration_ms": 80,
+                "size": "auto",
+                "frames": 96,
+                "duration_ms": imageanim.DEFAULT_DURATION_MS,
                 "zoom_from": 1.0,
                 "zoom_to": 1.18,
                 "pan_x": 0.0,
@@ -3627,34 +3620,11 @@ def image_animate_render():
         if fmt not in imageanim.ANIMATION_FORMATS:
             return jsonify({"error": f"format must be one of {', '.join(imageanim.ANIMATION_FORMATS)}"}), 400
 
-        width, height = _anim_size(source)
-        frames = _anim_int(source, "frames", 48)
+        frames = _anim_int(source, "frames", 96)
         duration_ms = _anim_int(source, "duration_ms", imageanim.DEFAULT_DURATION_MS)
         sprite_cols = _anim_int(source, "sprite_cols", 0)
         sprite_rows = _anim_int(source, "sprite_rows", 0)
 
-        if width < 16 or height < 16:
-            return jsonify({"error": "size must be at least 16x16"}), 400
-        if width > _ANIM_MAX_DIM or height > _ANIM_MAX_DIM:
-            return jsonify(
-                {"error": f"size must not exceed {_ANIM_MAX_DIM}x{_ANIM_MAX_DIM} per axis (asked {width}x{height})"}
-            ), 400
-        if frames < 2:
-            return jsonify({"error": "frames must be at least 2, or there is nothing to animate"}), 400
-        if frames > _ANIM_MAX_FRAMES:
-            return jsonify({"error": f"frames must not exceed {_ANIM_MAX_FRAMES} (asked {frames})"}), 400
-
-        total_pixels = width * height * frames
-        if total_pixels > _ANIM_MAX_TOTAL_PIXELS:
-            return jsonify(
-                {
-                    "error": (
-                        f"{frames} frames at {width}x{height} is {total_pixels / 1e6:.0f} megapixels, "
-                        f"over the {_ANIM_MAX_TOTAL_PIXELS / 1e6:.0f} megapixel budget. "
-                        "Fewer frames, or a smaller size."
-                    )
-                }
-            ), 400
         if kind == "sprite" and (sprite_cols < 1 or sprite_rows < 1):
             return jsonify({"error": "the sprite kind needs sprite_cols and sprite_rows"}), 400
 
@@ -3681,6 +3651,38 @@ def image_animate_render():
         if kind == "sprite" and len(images) > 1:
             return jsonify({"error": f"the sprite kind takes exactly 1 sheet, got {len(images)}"}), 400
 
+        # The picture's own shape unless the caller names a size; a fixed square cut the sides off.
+        asked_size = source.get("size") or source.get("width") or source.get("height")
+        if not asked_size or str(asked_size).strip().lower() == "auto":
+            one = images[0]
+            if kind == "sprite":
+                one = one.crop((0, 0, max(1, one.width // sprite_cols), max(1, one.height // sprite_rows)))
+            width, height = imageanim.size_like(one)
+        else:
+            width, height = _anim_size(source)
+
+        if width < 16 or height < 16:
+            return jsonify({"error": "size must be at least 16x16"}), 400
+        if width > _ANIM_MAX_DIM or height > _ANIM_MAX_DIM:
+            return jsonify(
+                {"error": f"size must not exceed {_ANIM_MAX_DIM}x{_ANIM_MAX_DIM} per axis (asked {width}x{height})"}
+            ), 400
+        if frames < 2:
+            return jsonify({"error": "frames must be at least 2, or there is nothing to animate"}), 400
+        if frames > _ANIM_MAX_FRAMES:
+            return jsonify({"error": f"frames must not exceed {_ANIM_MAX_FRAMES} (asked {frames})"}), 400
+
+        total_pixels = width * height * frames
+        if total_pixels > _ANIM_MAX_TOTAL_PIXELS:
+            return jsonify(
+                {
+                    "error": (
+                        f"{frames} frames at {width}x{height} is {total_pixels / 1e6:.0f} megapixels, "
+                        f"over the {_ANIM_MAX_TOTAL_PIXELS / 1e6:.0f} megapixel budget. "
+                        "Fewer frames, or a smaller size."
+                    )
+                }
+            ), 400
         spec = imageanim.AnimationSpec(
             kind=kind,
             size=(width, height),
