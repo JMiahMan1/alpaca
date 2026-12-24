@@ -11,8 +11,9 @@ import re
 from pathlib import Path
 from typing import Any
 
-#: Two or three at once work; more spoil the picture and fill the cards.
+#: Where the picture engine's container sees the folder.
 ENGINE_FOLDER = "/router-models/companions/lora"
+#: Two or three at once work; more spoil the picture and fill the cards.
 MOST_AT_ONCE = 4
 STRONGEST = 2.0
 #: A LoRA is a small file; anything larger is a whole model.

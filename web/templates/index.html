@@ -1840,6 +1840,8 @@
                                         </div>
                                     </div>
 
+                                    <div class="sd-lora-box"></div>
+
                                     <!-- ComfyUI-Capability Advanced Pro Settings Drawer -->
                                     <details style="background:#090d16; border:1px solid rgba(139, 92, 246, 0.2); border-radius:8px; padding:0.5rem 0.75rem;">
                                         <summary style="font-size:0.78rem; font-weight:600; color:#c084fc; cursor:pointer; list-style:none; display:flex; align-items:center; justify-content:space-between;">
@@ -2074,6 +2076,8 @@
 
                                         <div id="sd-recipe-thumbs" style="display:flex; gap:0.5rem; flex-wrap:wrap;"></div>
 
+                                        <div class="sd-lora-box"></div>
+
                                         <div id="sd-recipe-preview" style="font-size:0.7rem; color:#c084fc; background:rgba(192,132,252,0.07); border:1px solid rgba(192,132,252,0.18); border-radius:8px; padding:0.5rem 0.6rem; line-height:1.45; display:none;"></div>
 
                                         <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap:0.65rem; align-items:end;">
@@ -2130,6 +2134,8 @@
                                         <label class="control-label" style="display:block; margin-bottom:0.25rem; font-size:0.78rem; font-weight:600; color:#e2e8f0;">Edit Instructions / Prompt</label>
                                         <textarea id="sd-edit-prompt" rows="2" placeholder="e.g. a beautiful woman wearing a clean white shirt, soft studio lighting" style="width:100%; background:#090d16; color:white; border:1px solid var(--border-color); padding:0.6rem; border-radius:8px; font-size:0.83rem; resize:vertical; line-height:1.4;"></textarea>
                                     </div>
+
+                                    <div class="sd-lora-box"></div>
 
                                     <!-- Intuitive Denoising Control Box -->
                                     <div style="background:#090d16; padding:0.75rem; border-radius:8px; border:1px solid rgba(255,255,255,0.08);">
@@ -3964,6 +3970,7 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
          flask-socketio server the page talks to. -->
     <script src="/static/vendor/socket.io.min.js"></script>
     <!-- Frontend logic script -->
+    <script src="{{ url_for('static', filename='js/lora-picker.js') }}"></script>
     <script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
     <script src="{{ url_for('static', filename='js/nav.js') }}"></script>
     {% if whats_new_enabled %}
