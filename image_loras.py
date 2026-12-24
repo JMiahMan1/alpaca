@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 #: Two or three at once work; more spoil the picture and fill the cards.
+ENGINE_FOLDER = "/router-models/companions/lora"
 MOST_AT_ONCE = 4
 STRONGEST = 2.0
 #: A LoRA is a small file; anything larger is a whole model.
@@ -108,8 +109,8 @@ def choose(value: Any, folder: Path, model: str) -> list[dict[str, Any]]:
 
 
 def for_the_engine(chosen: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The same in the words of stable-diffusion.cpp."""
-    return [{"path": f"{lora['name']}.safetensors", "multiplier": lora["strength"]} for lora in chosen]
+    """The same in the words of stable-diffusion.cpp, which wants the full path as its container sees it."""
+    return [{"path": f"{ENGINE_FOLDER}/{lora['name']}.safetensors", "multiplier": lora["strength"]} for lora in chosen]
 
 
 def from_link(link: str, name: str = "") -> tuple[str, str]:

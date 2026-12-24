@@ -38,8 +38,8 @@ def test_a_request_may_name_loras_in_every_usual_way(folder):
     ):
         chosen = image_loras.for_the_engine(image_loras.choose(wish, folder, EDITOR))
         assert chosen == [
-            {"path": "fast.safetensors", "multiplier": 0.5},
-            {"path": "head.safetensors", "multiplier": 0.9},
+            {"path": "/router-models/companions/lora/fast.safetensors", "multiplier": 0.5},
+            {"path": "/router-models/companions/lora/head.safetensors", "multiplier": 0.9},
         ]
 
 
@@ -71,7 +71,9 @@ def test_it_brings_its_steps_and_words_but_what_the_caller_set_stands(folder):
 def test_a_models_own_ones_join_in_unless_the_caller_wants_none(folder, monkeypatch):
     monkeypatch.setattr(proxy, "find_local_model_file", lambda name: "/m")
     monkeypatch.setattr(proxy, "get_model_profile", lambda path: {"image_loras": ["fast", "gone"]})
-    assert proxy.settle_loras({"prompt": ""}, EDITOR) == [{"path": "fast.safetensors", "multiplier": 1.0}]
+    assert proxy.settle_loras({"prompt": ""}, EDITOR) == [
+        {"path": "/router-models/companions/lora/fast.safetensors", "multiplier": 1.0}
+    ]
     assert proxy.settle_loras({"prompt": "", "lora": "none"}, EDITOR) == []
     assert proxy.settle_loras({"prompt": "", "lora": "fast:0"}, EDITOR) == []
 
@@ -96,7 +98,9 @@ def test_the_engine_gets_them(folder, monkeypatch):
     client = TestClient(proxy.app)
     body = {"model": EDITOR, "prompt": "a cat", "size": "512x512", "n": 1, "lora": ["fast"]}
     assert client.post("/v1/images/generations", json=body).status_code == 200
-    assert '"lora":[{"path":"fast.safetensors","multiplier":1.0}]' in sent["json"]["prompt"]
+    assert (
+        '"lora":[{"path":"/router-models/companions/lora/fast.safetensors","multiplier":1.0}]' in sent["json"]["prompt"]
+    )
     assert "lora" not in sent["json"]
     answer = client.post(
         "/v1/images/edits",
@@ -104,7 +108,9 @@ def test_the_engine_gets_them(folder, monkeypatch):
         files={"image": ("a.png", b"x", "image/png")},
     )
     assert answer.status_code == 200
-    assert '"lora":[{"path":"fast.safetensors","multiplier":0.7}]' in sent["data"]["prompt"]
+    assert (
+        '"lora":[{"path":"/router-models/companions/lora/fast.safetensors","multiplier":0.7}]' in sent["data"]["prompt"]
+    )
     assert "lora" not in sent["data"]
     refused = client.post("/v1/images/generations", json={**body, "lora": "nothere"})
     assert refused.status_code == 400
