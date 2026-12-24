@@ -1909,6 +1909,18 @@ def preempt_low_requests(
     return aborted
 
 
+def keeps_last_lane_free(total: int, free: int, priority: int, is_prompt_keeper: bool = False) -> bool:
+    """True when background work must wait because it would take a model's last free lane.
+
+    A model with several lanes keeps one for people: a question to the voice assistant then
+    starts at once instead of waiting for, or cancelling, a long coding task. A benchmark
+    that has the model to itself may use them all.
+    """
+    if is_prompt_keeper or priority > PRIORITY_LOW or total < 2 or _benchmark_exclusive_active():
+        return False
+    return free <= 1
+
+
 def priority_label(priority: int) -> str:
     """Human-readable tier name matching SharedLLM's PRIORITY_NAMES."""
     if priority >= PRIORITY_CRITICAL:
@@ -13075,14 +13087,15 @@ async def wait_for_slot(
             # the queue.
             cached_cap = _slot_capacity_cache.get(current_backend)
             in_flight = active_requests.get(current_backend, 0)
-            if priority >= PRIORITY_HIGH and not is_prompt_keeper:
-                preempt_low_requests(
-                    current_backend,
-                    for_request_id=request_id or "unknown",
-                    for_source=request_source,
-                    for_priority=priority,
-                )
             if cached_cap is not None and in_flight >= cached_cap:
+                # Only a full model costs somebody their work: with a free lane both run side by side.
+                if priority >= PRIORITY_HIGH and not is_prompt_keeper:
+                    preempt_low_requests(
+                        current_backend,
+                        for_request_id=request_id or "unknown",
+                        for_source=request_source,
+                        for_priority=priority,
+                    )
                 now_loop = loop.time()
                 since_admit = time.monotonic() - _last_slot_admit_ts.get(current_backend, 0.0)
                 if (now_loop - last_reconcile) >= reconcile_interval and since_admit >= reconcile_grace:
@@ -13127,7 +13140,12 @@ async def wait_for_slot(
 
             state = await router_model_state(current_backend)
             if state in ("loaded", "unknown"):
-                slots = await _fetch_model_slots(current_backend)
+                if state == "loaded" and cached_cap is not None and cached_cap > 1 and not is_prompt_keeper:
+                    # The proxy admitted fewer requests than there are lanes. The engine answers /slots only
+                    # between two steps, so asking would cost up to 2.5 seconds while it reads a long prompt.
+                    slots = [{"is_processing": i < in_flight} for i in range(cached_cap)]
+                else:
+                    slots = await _fetch_model_slots(current_backend)
                 if slots:
                     server_total = len(slots)
                     _slot_capacity_cache[current_backend] = server_total
@@ -13140,6 +13158,15 @@ async def wait_for_slot(
                         continue
                     in_flight = active_requests.get(current_backend, 0)
                     effective_free = min(server_free, max(0, server_total - in_flight))
+                    if effective_free <= 0 and priority >= PRIORITY_HIGH and not is_prompt_keeper:
+                        preempt_low_requests(
+                            current_backend,
+                            for_request_id=request_id or "unknown",
+                            for_source=request_source,
+                            for_priority=priority,
+                        )
+                    if keeps_last_lane_free(server_total, effective_free, priority, is_prompt_keeper):
+                        effective_free = 0
                     if effective_free > 0:
                         if (
                             not is_prompt_keeper
@@ -13148,13 +13175,6 @@ async def wait_for_slot(
                         ):
                             effective_free = 0
                         else:
-                            if priority >= PRIORITY_HIGH and not is_prompt_keeper:
-                                preempt_low_requests(
-                                    current_backend,
-                                    for_request_id=request_id or "unknown",
-                                    for_source=request_source,
-                                    for_priority=priority,
-                                )
                             # ATOMIC reservation: no `await` between checking effective_free
                             # and claiming active_requests, eliminating the TOCTOU stampede.
                             if reservation is not None:
