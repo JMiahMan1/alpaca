@@ -166,6 +166,15 @@
         renderFiles();
         renderDiff();
         renderVerdictBar();
+        // On small screens, bring the code into view so the review starts at
+        // the change, not at the chrome above it.
+        if (window.innerWidth <= 640) {
+            const diff = $('curator-review-diff');
+            if (diff) {
+                const top = diff.getBoundingClientRect().top + window.scrollY - 8;
+                if (top > window.scrollY) window.scrollTo({ top: Math.max(0, top), behavior: 'instant' });
+            }
+        }
     }
 
     function renderHeader() {

@@ -125,10 +125,15 @@ def _init_repo_with_change(tmp: Path) -> tuple[str, str]:
 
 def _seed_job(store: Store, repo: Path, base_sha: str, job_id: str, state: str = "awaiting_review", title: str = "Test review job"):
     now = utc_now_iso()
+    # A real brief path keeps resume_interrupted() from treating the seeded
+    # rows as broken restart leftovers (None -> Path(None) TypeError).
+    brief = repo / f".brief-{job_id}.md"
+    if not brief.exists():
+        brief.write_text(f"# {title}\n", encoding="utf-8")
     store.execute(
-        "INSERT INTO jobs (id, worktree, base_sha, privacy, kind, state, title, created_at, updated_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?)",
-        (job_id, str(repo), base_sha, "private", "backend_agentic", state, title, now, now),
+        "INSERT INTO jobs (id, worktree, base_sha, brief_path, privacy, kind, state, title, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (job_id, str(repo), base_sha, str(brief), "private", "backend_agentic", state, title, now, now),
     )
 
 
@@ -173,19 +178,9 @@ def curator_server(tmp_path_factory):
     store = Store(tmp / "review.db")
     base_sha, head_sha = _init_repo_with_change(tmp)
     repo = tmp / "repo"
-    # The job under test, plus a second waiting job for the next-job link, plus
-    # the states that must not offer a decision.
-    _seed_job(store, repo, base_sha, "test-job-1", "awaiting_review", "Test review job")
-    _seed_job(store, repo, base_sha, "test-job-2", "awaiting_review", "Second job waiting")
-    _seed_job(store, repo, base_sha, "job-running", "running", "A job still running")
-    _seed_job(store, repo, base_sha, "job-cancelled", "cancelled", "A cancelled job")
-    _seed_job(store, repo, base_sha, "job-decided", "done", "A decided job")
-    store.execute(
-        "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
-        " VALUES (?,?,?,?,?)",
-        ("job-decided", 1, "accepted", json.dumps({"note": "Looks right."}), utc_now_iso()),
-    )
-
+    # Start the servers first: create_app() runs resume_interrupted() at startup
+    # and would re-queue any seeded "running" job. Seeding after startup keeps
+    # the fixture's states exactly as the tests expect.
     saved_env = {key: os.environ.get(key) for key in _ENV_KEYS}
     # Hermetic: no token (loopback bind stays open), no background loops.
     os.environ["CURATOR_TOKEN"] = ""
@@ -235,6 +230,20 @@ def curator_server(tmp_path_factory):
     threading.Thread(target=flask_server.serve_forever, daemon=True).start()
 
     _wait_for_server(f"http://127.0.0.1:{curator_port}/health", timeout=60)
+
+    # The job under test, plus a second waiting job for the next-job link, plus
+    # the states that must not offer a decision.
+    _seed_job(store, repo, base_sha, "test-job-1", "awaiting_review", "Test review job")
+    _seed_job(store, repo, base_sha, "test-job-2", "awaiting_review", "Second job waiting")
+    _seed_job(store, repo, base_sha, "job-running", "running", "A job still running")
+    _seed_job(store, repo, base_sha, "job-cancelled", "cancelled", "A cancelled job")
+    _seed_job(store, repo, base_sha, "job-decided", "done", "A decided job")
+    store.execute(
+        "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
+        " VALUES (?,?,?,?,?)",
+        ("job-decided", 1, "accepted", json.dumps({"note": "Looks right."}), utc_now_iso()),
+    )
+
     _wait_for_server(f"http://127.0.0.1:{flask_port}/curator/review/test-job-1", timeout=60)
 
     yield {

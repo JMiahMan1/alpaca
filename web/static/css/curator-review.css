@@ -566,7 +566,8 @@ code, pre, .curator-diff-line-text, #curator-editor-textarea {
     display: flex;
     align-items: center;
     gap: 0.4rem;
-    padding: 0 0.5rem;
+    padding: 12px 0.5rem;
+    margin: -12px 0;
     min-width: 58px;
     flex-shrink: 0;
     border: none;
@@ -576,9 +577,19 @@ code, pre, .curator-diff-line-text, #curator-editor-textarea {
     font-size: 0.7rem;
     cursor: pointer;
     user-select: none;
-    height: 20px;
+    height: 44px;
+    box-sizing: border-box;
     position: relative;
+    z-index: 1;
     transition: background var(--cr-speed) ease, color var(--cr-speed) ease;
+}
+/* In a pair where both sides are real, bias the 44 px tap area outward so
+   the two buttons do not cover each other's centre (1 px gap sits between). */
+.curator-diff-pair .curator-diff-side:first-child:not(:last-child) .curator-diff-line-gutter {
+    margin: -22px 0 -2px 0;
+}
+.curator-diff-pair .curator-diff-side:last-child:not(:first-child) .curator-diff-line-gutter {
+    margin: -2px 0 -22px 0;
 }
 
 /* Placeholder on the empty side of a pair row: no number, no code, no
@@ -592,17 +603,6 @@ code, pre, .curator-diff-line-text, #curator-editor-textarea {
    and a finger both hit the button they aimed at. */
 .curator-diff-pair .curator-diff-side + .curator-diff-side { margin-top: 1px; }
 .curator-diff-line + .curator-diff-line { margin-top: 1px; }
-
-/* 44 px tap area that overflows the 20 px row without growing it. */
-.curator-diff-line-gutter::before {
-    content: '';
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: -12px;
-    bottom: -12px;
-    cursor: pointer;
-}
 
 .curator-diff-line-gutter:hover { color: var(--cr-text-strong); background: var(--cr-accent-soft); }
 
@@ -807,6 +807,27 @@ code, pre, .curator-diff-line-text, #curator-editor-textarea {
 
 @media (max-width: 640px) {
     .curator-review-verdict-actions .btn { flex: 1 1 calc(50% - 0.25rem); font-size: 0.82rem; padding: 0.5rem 0.6rem; }
+    /* Compact the chrome above the code on phones so real code is visible. */
+    .curator-review-header { padding: 0; gap: 0.25rem; min-height: 40px; }
+    .curator-review-back { min-height: 44px; padding: 0.15rem 0.3rem 0.15rem 0.1rem; font-size: 0.76rem; }
+    .curator-review-title { font-size: 0.9rem; }
+    /* Hide the long context block on phones so the code is the focus. */
+    .curator-review-context { display: none; }
+    .curator-review-question { padding: 0.2rem 0.45rem; font-size: 0.76rem; margin-bottom: 0.05rem; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .curator-review-more-summary { min-height: 24px; padding: 0.05rem 0.45rem; font-size: 0.72rem; }
+    .curator-diff-layout-toggle { display: none; }
+    .curator-diff-file-header { padding: 0.1rem 0.45rem; min-height: 28px; gap: 0.25rem; }
+    .curator-diff-line-gutter { height: 18px; font-size: 0.65rem; }
+    .curator-diff-line-text { line-height: 18px; font-size: 0.72rem; }
+    .curator-diff-file-header code { font-size: 0.68rem; }
+    .curator-diff-notice { padding: 0.1rem 0.45rem; font-size: 0.7rem; min-height: 0; line-height: 1.3; }
+    .curator-review-main { padding-top: 0.05rem; gap: 0.15rem; display: block; }
+    /* On phones the file list lives behind the sheet trigger, not inline. */
+    .curator-review-files { display: none; }
+    .curator-files-sheet-trigger { display: inline-flex; min-height: 28px; padding: 0.05rem 0.45rem; margin: 0 0 0.05rem 0; font-size: 0.72rem; }
+    .curator-review-diff { display: block; }
+    /* Keep verdict bar off the code on small screens so lines are readable. */
+    .curator-review-verdict-bar { position: static; box-shadow: none; border-top: 1px solid var(--cr-line); padding: 0.4rem 0.75rem; }
 }
 
 .curator-verdict-waiting {
