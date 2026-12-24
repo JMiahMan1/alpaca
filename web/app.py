@@ -3390,13 +3390,15 @@ def text_compose_api():
     draw replacement text. Pure PIL/numpy - no diffusion model, pixel-exact.
 
     Form params: image (file), band ('y0:y1' inclusive), gap_above, gap_below,
-    text (omit for erase-only), font, font_size, color ('r,g,b'),
+    text (omit for erase-only), font, font_size (default: as large as fits),
+    color ('r,g,b' or '#rrggbb'), erase (0 keeps the picture behind the text),
     post (none|vintage), output_format (png|jpeg).
     """
     import base64
     from io import BytesIO
 
     from PIL import Image as PILImage
+    from PIL import ImageColor
 
     try:
         if "image" not in request.files:
@@ -3420,12 +3422,14 @@ def text_compose_api():
         gap_above = int(gap_above) if gap_above else y0 - 1
         gap_below = int(gap_below) if gap_below else y1 + 1
 
-        result = fill_band_deterministic(image, y0, y1 + 1, gap_above, gap_below)
+        keep_picture = (request.form.get("erase") or "1").strip().lower() in ("0", "false", "no")
+        result = image if keep_picture else fill_band_deterministic(image, y0, y1 + 1, gap_above, gap_below)
         text = request.form.get("text", "")
         if text:
             color_str = request.form.get("color", "255,255,255")
-            color = tuple(int(v) for v in color_str.split(","))
-            result = draw_text(result, text, (y0, y1 + 1), request.form.get("font"), None, color)
+            color = ImageColor.getrgb(color_str if color_str.startswith("#") else f"rgb({color_str})")[:3]
+            font_size = int(request.form.get("font_size") or 0) or None
+            result = draw_text(result, text, (y0, y1 + 1), request.form.get("font"), font_size, color)
 
         post = (request.form.get("post") or "none").strip()
         if post == "vintage":
@@ -3606,6 +3610,7 @@ def image_animate_render():
     Everything is validated before the first frame is rendered, so a rejected
     request costs nothing.
     """
+    import base64
     import time as _time
     from io import BytesIO
 
@@ -3716,6 +3721,7 @@ def image_animate_render():
         started = _time.time()
         out = imageanim.build_animation(images, spec)
         blob = imageanim.encode_animation(out, spec)
+        data_uri = f"data:image/{fmt};base64,{base64.b64encode(blob).decode('ascii')}"
         elapsed = _time.time() - started
 
         stamp = _time.strftime("%Y%m%d-%H%M%S")
@@ -3727,7 +3733,7 @@ def image_animate_render():
             download_url = f"/api/artifacts/{name}"
         except OSError as e:
             # A disk problem must not discard the render the user just asked for.
-            return jsonify({"error": f"rendered, but could not save it: {e}", "data_uri": imageanim.animation_to_data_uri(out, spec)}), 500
+            return jsonify({"error": f"rendered, but could not save it: {e}", "data_uri": data_uri}), 500
 
         return jsonify(
             {
@@ -3742,7 +3748,7 @@ def image_animate_render():
                 "total_ms": len(out) * spec.duration_ms,
                 "bytes": len(blob),
                 "seconds": round(elapsed, 2),
-                "data_uri": imageanim.animation_to_data_uri(out, spec),
+                "data_uri": data_uri,
             }
         )
     except _BadNumber as e:

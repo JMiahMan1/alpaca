@@ -563,7 +563,7 @@ def test_the_module_imports_nothing_heavy():
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             imported.add(node.module.split(".")[0])
     assert imported <= {
-        "__future__", "io", "math", "base64", "struct", "collections",
+        "__future__", "io", "itertools", "math", "base64", "struct", "collections",
         "dataclasses", "pathlib", "typing", "numpy", "PIL",
     }, f"unexpected imports: {sorted(imported)}"
 

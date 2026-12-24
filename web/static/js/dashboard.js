@@ -1475,7 +1475,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 const data = await res.json();
                 if (res.ok && data.data) {
                     data.data.forEach(item => renderSDResultCard(item, sdResults, 'flyer', { seed: flyerSeed, prompt }));
-                    flyerStatus.textContent = `✅ Flyer generated (seed ${flyerSeed}).`;
+                    flyerStatus.textContent = data.qr_error
+                        ? `⚠️ Flyer generated (seed ${flyerSeed}), but without its QR code: ${data.qr_error}`
+                        : `✅ Flyer generated (seed ${flyerSeed}).`;
                 } else {
                     flyerStatus.textContent = `❌ ${data.error || 'Flyer generation failed'}`;
                 }
