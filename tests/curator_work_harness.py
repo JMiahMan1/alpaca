@@ -217,9 +217,9 @@ def build_relay(curator_port: int):
     async def index(request: Request) -> HTMLResponse:
         return HTMLResponse(harness_html())
 
-    async def api_relay(request: Request, sub: str):
+    async def api_relay(request: Request, path: str):
         headers = {"Authorization": f"Bearer {TOKEN}"}
-        target_url = f"http://127.0.0.1:{curator_port}/health" if sub == "health" else f"http://127.0.0.1:{curator_port}/api/{sub}"
+        target_url = f"http://127.0.0.1:{curator_port}/health" if path == "health" else f"http://127.0.0.1:{curator_port}/api/{path}"
         answer = httpx.request(
             request.method, target_url, headers=headers,
             content=(await request.body()) if request.method in ("POST", "PUT", "PATCH") else None,
@@ -228,7 +228,7 @@ def build_relay(curator_port: int):
         return JSONResponse(answer.json(), status_code=answer.status_code)
 
     app.add_api_route("/", index, methods=["GET"])
-    app.add_api_route("/api/curator/{sub:path}", api_relay, methods=["GET", "POST"])
+    app.add_api_route("/api/curator/{path:path}", api_relay, methods=["GET", "POST"])
     app.mount("/static", StaticFiles(directory=WEB_STATIC), name="static")
 
     return app
