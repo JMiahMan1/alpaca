@@ -453,7 +453,9 @@ def prepare_swap(photo: bytes, face: bytes) -> FaceSwap:
     new = Image.fromarray(
         (np.asarray(new) * share[..., None] + _PLAIN * (1 - share[..., None])).astype(np.uint8))
 
-    mask = _skin(target, here, grow=True)
+    # All that the new face or its tone was laid on is drawn anew.
+    laid_on = _outline(np.asarray(target).astype(np.float32), here, shine=True)
+    mask = _skin(target, here, grow=True) | cv2.dilate(laid_on, _round(abs(here[1] - here[0]) / 8))
     soft = cv2.GaussianBlur(mask.astype(np.float32), (0, 0), SWAP_SIDE / 160)
     return FaceSwap(
         _png(target), _png(shown), _png(new), _png(Image.fromarray(mask * 255)), base, (x, y, side), cv2.resize(soft, (side, side)))
