@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from ._brief_utils import determine_step_info, extract_numbered_points
+from ._brief_utils import extract_numbered_points
 from .harness import (
     CommandResult,
     HarnessClient,
