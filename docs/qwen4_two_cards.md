@@ -1,7 +1,7 @@
 # Qwen4 on a P100 and an RTX 4060 together
 
 How Qwen4-35B-A3B went from about 45 to 70 to 80 tokens a second on two cards
-used as one, with a context of 131,072 tokens and its own draft head (MTP), and
+used as one, with a context of 262,144 tokens and its own draft head (MTP), and
 how to do it again.
 
 Hardware: Tesla P100 16 GB in the x16 slot, limited to 150 W; RTX 4060 8 GB in
@@ -41,8 +41,10 @@ damage, not a full quality benchmark.
    card. Now it covers the layers whose experts are in main memory and that run
    on the first card, and leaves the layers on the second card alone
    (`engine/p100/70-moe-cache-with-a-second-card.patch`).
-4. **Settings.** `n-cpu-moe 30`, `tensor-split 30,12`, batch 1024, two drafted
-   tokens, `q4_0` for the context, 200 cache places in each layer.
+4. **Settings.** `n-cpu-moe 20`, `tensor-split 31,11`, batch 1024, two drafted
+   tokens, `q4_0` for the context, 150 cache places in each layer. Fewer expert
+   layers in main memory with a smaller cache beat the other way round, and
+   answers on a new subject start faster (50 instead of 43 a second).
 
 ## Do it again
 
@@ -63,14 +65,16 @@ Then in `.env`:
 
 ```sh
 LLAMA_MAIN_BASE_IMAGE=localhost/llama.cpp:server-cuda12-v1.1.0-p100
-LLAMA_MOE_CACHE=200
+LLAMA_MOE_CACHE=150
 ```
 
 and in the model's profile (`<model>--latest.profile.json`), because every new
 index of the models writes `models.ini` from it:
 
 ```ini
-ctx-size = 131072
+ctx-size = 294912
+kv-unified-per-slot = 262144
+parallel = 2
 cache-type-k = q4_0
 cache-type-v = q4_0
 cache-type-k-draft = q4_0
@@ -79,8 +83,8 @@ flash-attn = on
 spec-type = draft-mtp
 spec-draft-n-max = 2
 spec-draft-n-ubatch = 64
-n-cpu-moe = 30
-tensor-split = 30,12
+n-cpu-moe = 20
+tensor-split = 31,11
 batch-size = 1024
 ubatch-size = 1024
 override-tensor = per_layer_token_embd=CPU
@@ -88,6 +92,20 @@ override-tensor = per_layer_token_embd=CPU
 
 To go back, choose the original model again, remove both lines from `.env` and
 rebuild `llama-server`.
+
+## A question while a long task runs
+
+The model has two lanes on one shared context. Each may use the full 262,144
+tokens, and 32,768 more are there so that a full coding task leaves room for a
+short question. Three things keep the voice assistant quick:
+
+1. A long prompt used to fill every reading step (1024 tokens, 2.5 seconds), and
+   anybody else waited for each of them. Now it takes 28 tokens a step while
+   somebody is being answered or has less left to read, and full steps otherwise
+   (`engine/p100/80-long-prompts-share.patch`, `LLAMA_PROMPT_SHARE`).
+2. The proxy lets background work (priority low: coding agents, benchmarks) take
+   a lane only while another one stays free.
+3. A voice question cancels background work only when every lane is taken.
 
 ## The order of the work
 
