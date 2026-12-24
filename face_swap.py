@@ -361,6 +361,30 @@ def _oval(shape: tuple[int, ...], marks: tuple[complex, complex, complex], beard
     return cv2.GaussianBlur(oval.astype(np.float32), (0, 0), _SOFT_EDGE * between)[..., None]
 
 
+def _outline(picture: np.ndarray, marks: tuple[complex, complex, complex], shine: bool = False) -> np.ndarray:
+    """1 where the person's skin or beard really is: not on hair beside the face, a collar or what is behind it.
+
+    ``shine`` takes in all that is bright on the forehead; a wall beside a narrow head would be too.
+    """
+    along, below, between, down = _on_face(picture.shape, marks)
+    near = (abs(along) < 1.9 * between) & (below > -1.3 * between) & (below < 4.3 * down)
+    bare = cv2.morphologyEx((_is_skin(picture, marks) & near).astype(np.uint8), cv2.MORPH_OPEN, _round(between / 10))
+    beard = _has_beard(picture, marks)
+    inner = (_oval(picture.shape, marks, beard, 0.88)[..., 0] > 0.5).astype(np.uint8)
+    # A shine on the forehead has another tone than the cheeks. Hair is darker, and grey hair is not smooth.
+    light = np.log(picture + 4).mean(-1)
+    spread = cv2.GaussianBlur(light**2, (0, 0), between / 25) - cv2.GaussianBlur(light, (0, 0), between / 25) ** 2
+    bright = (light > _tone(picture, marks).mean() - 0.3) & (spread < 0.004)
+    brow = (abs(along) < 0.95 * between) & (below < 0) & (below > -1.25 * between)
+    whole = bare | inner | (shine & brow & bright).astype(np.uint8) | _beard(np.clip(picture, 0, 255).astype(np.uint8), marks)
+    _count, parts = cv2.connectedComponents(whole)
+    whole = (parts == parts[int(((marks[0] + marks[1]) / 2).imag), int(((marks[0] + marks[1]) / 2).real)]).astype(np.uint8)
+    whole = cv2.morphologyEx(whole, cv2.MORPH_CLOSE, _round(between / 4))
+    edges, _order = cv2.findContours(whole, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    cv2.drawContours(whole, edges, -1, 1, cv2.FILLED)
+    return whole
+
+
 def _roughly(target: Image.Image, here: tuple, new: Image.Image, there: tuple) -> Image.Image:
     """The photo as the model reads it: the new face laid over the old one, which is gone.
 
@@ -370,18 +394,26 @@ def _roughly(target: Image.Image, here: tuple, new: Image.Image, there: tuple) -
     seen, face = np.asarray(target).astype(np.float32), np.asarray(new).astype(np.float32)
     between, tone = abs(here[1] - here[0]), _tone(face, there)
     # Light and shade of the photo stay, on skin of the new tone.
-    skin = tone + 0.8 * (np.log(seen + 4) - _tone(seen, here))
+    shade = np.log(seen + 4) - _tone(seen, here)
     bare = _is_skin(seen, here).astype(np.float32)
     wide = 0.3 * between
-    smooth = cv2.GaussianBlur(skin * bare[..., None], (0, 0), wide)
+    smooth = cv2.GaussianBlur(shade * bare[..., None], (0, 0), wide)
     smooth /= np.maximum(cv2.GaussianBlur(bare, (0, 0), wide), 1e-3)[..., None]
     gone = _oval(seen.shape, here, _has_beard(seen, here), 1.12)
-    beard = cv2.dilate(_beard(np.asarray(target), here), _round(between / 8)).astype(np.float32)
-    gone = np.maximum(gone, cv2.GaussianBlur(beard, (0, 0), between / 30)[..., None])
-    laid = np.exp(smooth * gone + skin * (1 - gone)) - 4
-    share = _oval(face.shape, there, _has_beard(face, there))
+    old_beard = cv2.dilate(_beard(np.asarray(target), here), _round(between / 8)).astype(np.float32)
+    gone = np.maximum(gone, cv2.GaussianBlur(old_beard, (0, 0), between / 30)[..., None])
+    # A cheek in full sun would shine beside a face that was photographed indoors.
+    light = 0.5 * np.minimum(smooth, 0.1) * gone + 0.8 * np.minimum(shade, 0.35) * (1 - gone)
+    # Light and shade, but little of their colour: a white shine on fair skin is a grey patch on dark skin.
+    light = 0.3 * light + 0.7 * light.mean(-1, keepdims=True)
+    laid = np.exp(tone + light) - 4
+    # Of the new photo only skin: its hair beside the face came along as a dark line.
+    beard = _has_beard(face, there)
+    own = cv2.erode(_outline(face, there), _round(between / 14))
+    own = np.maximum(own, _oval(face.shape, there, beard, 0.88)[..., 0] > 0.5).astype(np.float32)
+    share = _oval(face.shape, there, beard) * cv2.GaussianBlur(own, (0, 0), between / 25)[..., None]
     laid = laid * (1 - share) + face * share
-    room = cv2.GaussianBlur(_skin(target, here, grow=False).astype(np.float32), (0, 0), between / 30)[..., None]
+    room = cv2.GaussianBlur(_outline(seen, here, shine=True).astype(np.float32), (0, 0), between / 40)[..., None]
     return Image.fromarray(np.clip(laid * room + seen * (1 - room), 0, 255).astype(np.uint8))
 
 
