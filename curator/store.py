@@ -2110,23 +2110,13 @@ class Store:
                 )
             return True
         except sqlite3.IntegrityError:
-            # Lock exists - check if it's expired
-            row = self.fetchone(
-                "SELECT expires_at FROM review_locks WHERE job_id=?", (job_id,)
+            # Expired-takeover: one atomic UPDATE with expiry in WHERE so two
+            # takers cannot both win.
+            cur = self.execute(
+                "UPDATE review_locks SET owner=?, acquired_at=?, expires_at=? WHERE job_id=? AND expires_at <= ?",
+                (owner, now_iso, expires_at, job_id, now_iso),
             )
-            if row and row["expires_at"]:
-                try:
-                    exp_epoch = iso_to_epoch(row["expires_at"])
-                    if exp_epoch and iso_to_epoch(now_iso) > exp_epoch:
-                        # Expired - steal it
-                        self.execute(
-                            "UPDATE review_locks SET owner=?, acquired_at=?, expires_at=? WHERE job_id=?",
-                            (owner, now_iso, expires_at, job_id),
-                        )
-                        return True
-                except Exception:
-                    pass
-            return False
+            return cur.rowcount > 0
 
     def release_review_lock(self, job_id: str, owner: str) -> bool:
         """Release a review lock if owned by the caller."""

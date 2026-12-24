@@ -3490,6 +3490,13 @@ class CuratorAPI:
         # directory is used (the diff is already in the prompt). The checkout is
         # removed afterwards, and a leftover from a crash is removed on the next
         # review of the same job.
+        lock_owner = f"review:{job_id}:{os.getpid()}:{threading.get_ident()}"
+        if not self.store.acquire_review_lock(job_id, lock_owner):
+            self.store.append_event(
+                job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "review_locked"}
+            )
+            return {"status": "review_locked", "reviewer_model": None}
+
         review_worktree: str | None = None
         review_source_dir = repo_dir if repo_dir and Path(repo_dir).is_dir() else None
         if review_source_dir and commit_sha:
@@ -3610,6 +3617,10 @@ class CuratorAPI:
             self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": tried})
             return {"status": "reviewer_failed", "reviewer_model": None, "tried": tried}
         finally:
+            try:
+                self.store.release_review_lock(job_id, lock_owner)
+            except Exception:
+                log.exception("failed to release review lock for job %s", job_id)
             # Clean up the temporary review checkout (also removes a leftover
             # from a crashed run, which the deterministic path replaced).
             if review_worktree:
