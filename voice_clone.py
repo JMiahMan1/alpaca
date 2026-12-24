@@ -1453,6 +1453,31 @@ def _source_key(voice: str) -> str:
     return re.sub(r"[^a-z0-9_,]+", "", voice.lower()).replace(",", "+")
 
 
+def _voice_prosody(voice: str, audio, sr: int) -> dict | None:
+    """Delivery of a base voice, measured once and kept for every profile.
+
+    It is most of the time a probe takes, and it does not depend on who is being cloned.
+    """
+    import torch
+
+    path = os.path.join(VOICES_DIR, "_sources", f"{_source_key(voice)}.prosody")
+    try:
+        kept = torch.load(path, map_location="cpu", weights_only=True)
+        if kept.get("method") == PROSODY_METHOD and kept.get("probe") == PROBE_METHOD:
+            return kept["prosody"]
+    except FileNotFoundError:
+        pass
+    except Exception:
+        logger.warning(f"[voice_clone] unreadable delivery of {voice}; measuring it again")
+    measured = prosody(audio, sr, len(_SOURCE_SCRIPT.split()))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        torch.save({"method": PROSODY_METHOD, "probe": PROBE_METHOD, "prosody": measured}, path)
+    except Exception as exc:
+        logger.warning(f"[voice_clone] could not keep the delivery of {voice}: {exc}")
+    return measured
+
+
 def converted_voice_f0(pid: str, voice: str, synth,
                        tau: float = DEFAULT_TAU) -> dict:
     """The pitch a candidate base voice speaks at *after* conversion to `pid`, cached.
@@ -1515,7 +1540,7 @@ def converted_voice_f0(pid: str, voice: str, synth,
         "similarity": clone_similarity(converted[:window], sr, pid),
         # Delivery is the base voice's own: the converter does not change it,
         # so it is read from the whole unconverted render.
-        "prosody": prosody(audio, sr, len(_SOURCE_SCRIPT.split())),
+        "prosody": _voice_prosody(voice, audio, sr),
         "probe": PROBE_METHOD,
     }
     os.makedirs(os.path.dirname(path), exist_ok=True)

@@ -229,6 +229,7 @@ _state: dict[str, object] = {
     "music_busy": False,  # a music job is running (the GPU model must stay)
 }
 _lock = asyncio.Lock()
+_pairing_tasks: set = set()  # keeps running background searches from being garbage collected
 
 app_start = time.time()
 app = FastAPI(title="alpaca-audio-server")
@@ -498,6 +499,38 @@ async def api_voices_list():
     return {"voices": voice_clone.list_profiles()}
 
 
+def _base_voice_renderer(pipe, sr: int):
+    import numpy as np
+
+    def render(script: str, in_voice: str):
+        chunks = [np.asarray(r.audio, dtype=np.float32) for r in pipe(script, voice=in_voice, speed=1.0)
+                  if getattr(r, "audio", None) is not None]
+        return np.concatenate(chunks), sr
+
+    return render
+
+
+async def _measure_base_voices(pid: str, tau: float) -> None:
+    """Try every base voice for a cloned speaker, letting other speech in between two of them.
+
+    The results are kept on disk, so `pair_base_voice` afterwards only reads and ranks them. Done under
+    one lock, this search kept the assistant from saying anything for more than three minutes.
+    """
+    for voice in KOKORO_VOICES:
+        try:
+            if voice_clone.get_profile(pid).get("pinned_base_voice"):
+                return
+            pipe = await _ensure_model("tts")
+            async with _lock:
+                await asyncio.to_thread(
+                    voice_clone.converted_voice_f0, pid, voice, _base_voice_renderer(pipe, 24000), tau
+                )
+        except KeyError:
+            return  # The voice was deleted in the meantime.
+        except Exception as exc:
+            logger.warning(f"[audio] could not try base voice {voice} for {pid}: {exc}")
+
+
 @app.post("/api/voices")
 async def api_voices_create(request: Request):
     """{name, consent: true, recordings: [{prompt_id, audio_b64}]} -> profile with quality report."""
@@ -524,6 +557,10 @@ async def api_voices_create(request: Request):
         return JSONResponse({"error": f"custom voice creation failed: {e}"}, status_code=500)
     finally:
         _empty_cache()
+    # Find the base voice that suits this speaker now, so the first narration does not wait for it.
+    search = asyncio.create_task(_measure_base_voices(meta["id"], voice_clone.DEFAULT_TAU))
+    _pairing_tasks.add(search)
+    search.add_done_callback(_pairing_tasks.discard)
     return {"voice": meta}
 
 
@@ -787,10 +824,9 @@ async def api_tts(request: Request):
                     out.append(np.asarray(audio, dtype=np.float32))
             return out
 
-        def _render(script: str, in_voice: str):
-            chunks = [np.asarray(r.audio, dtype=np.float32) for r in pipe(script, voice=in_voice, speed=1.0)
-                      if getattr(r, "audio", None) is not None]
-            return np.concatenate(chunks), sr
+        _render = _base_voice_renderer(pipe, sr)
+        if clone_meta and not voice:
+            await _measure_base_voices(clone_id, clone_tau)
 
         # Synthesize sentence by sentence so Kokoro never splits mid-sentence at
         # its token limit, then join with controlled pauses and short fades.

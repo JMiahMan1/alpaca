@@ -767,3 +767,35 @@ async def test_a_model_does_not_load_beside_a_picture_that_was_asked_for_meanwhi
         alpaca_proxy.active_sd_requests_lock.notify_all()
     await asyncio.wait_for(question, 2)
     load.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_background_work_that_waited_for_a_picture_still_leaves_the_break(monkeypatch):
+    """A camera check that waited for a picture threw the picture model out before the next one."""
+    monkeypatch.setattr(alpaca_proxy, "PROXY_CO_RESIDENT_SD", False)
+    monkeypatch.setattr(alpaca_proxy, "PICTURE_KEEP_S", 0.4)
+    monkeypatch.setattr(alpaca_proxy, "active_sd_model", "painter")
+    monkeypatch.setattr(alpaca_proxy, "active_sd_requests", 1)
+    unload = AsyncMock(return_value=True)
+    monkeypatch.setattr(alpaca_proxy, "_unload_sd_now", unload)
+    alpaca_proxy._CURRENT_REQUEST_PRIORITY.set(alpaca_proxy.PRIORITY_LOW)
+
+    camera_check = asyncio.create_task(alpaca_proxy.ensure_sd_unloaded())
+    await asyncio.sleep(0.05)
+    async with alpaca_proxy.active_sd_requests_lock:
+        alpaca_proxy.active_sd_requests = 0
+        alpaca_proxy._last_picture_at = alpaca_proxy.time.monotonic()
+        alpaca_proxy.active_sd_requests_lock.notify_all()
+    await asyncio.sleep(0.1)
+    unload.assert_not_awaited()
+    await asyncio.wait_for(camera_check, 3)
+    unload.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_unloading_the_picture_model_does_not_wait_for_an_answer_from_an_idle_server(monkeypatch, tmp_path):
+    """An idle picture server listens on nothing, and asking it thirty times took fifteen seconds."""
+    monkeypatch.setattr(alpaca_proxy, "ROUTER_MODELS_DIR", str(tmp_path))
+    monkeypatch.setattr(alpaca_proxy, "_stop_container_gracefully", AsyncMock(return_value=True))
+    monkeypatch.setattr(alpaca_proxy, "_start_container", AsyncMock(return_value=True))
+    assert await asyncio.wait_for(alpaca_proxy._unload_sd_now(), 1) is True

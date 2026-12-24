@@ -421,6 +421,13 @@ fi
 echo "[sd-entrypoint] Using $THREADS CPU threads for sd-server (of $(nproc) available)."
 CMD+=(--threads "$THREADS")
 
+# Without it the working memory grows with the square of the picture plus the photo being edited: one
+# step of an edit asked for 7.9 GB, more than a whole 8 GB card, and every edit failed.
+case " $EXTRA_ARGS " in
+    *" --fa "*|*" --diffusion-fa "*) ;;
+    *) CMD+=(--diffusion-fa) ;;
+esac
+
 if [ -n "$OFFLOAD_ARGS" ]; then
     # Log whether we are using GPU layers or a CPU-offload fallback so it is
     # immediately obvious in `docker logs` which path was chosen.

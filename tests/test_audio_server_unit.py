@@ -6,7 +6,9 @@ and most of it is exercisable with numpy + a fake pipeline. What is left needs a
 fake ``torch`` / ``kokoro`` injected into sys.modules.
 """
 
+import asyncio
 import sys
+import time
 import types
 import wave
 from io import BytesIO
@@ -50,7 +52,9 @@ def _clean_state():
 
 
 @pytest.fixture
-def client():
+def client(monkeypatch):
+    # Trying base voices for a clone renders real speech; tests of that search replace it themselves.
+    monkeypatch.setattr(audio.voice_clone, "converted_voice_f0", lambda *a, **k: {})
     # Deliberately NOT a context manager: entering would fire the startup hook and
     # spawn the real idle-unloader task.
     return TestClient(audio.app)
@@ -669,6 +673,35 @@ def test_a_clone_with_no_requested_voice_is_paired_to_the_closest_one(client):
     # which voices exist still gets the search run over the list that does.
     assert pairing.call_args.args[3] == audio.KOKORO_VOICES
     assert {c["voice"] for c in pipe.calls} == {"af_nicole"}
+
+
+def test_other_speech_gets_a_turn_while_base_voices_are_tried(monkeypatch):
+    """The search held the lock for over three minutes, and the assistant could not say a word."""
+    order = []
+
+    async def someone_else():
+        for _ in range(3):
+            async with audio._lock:
+                order.append("speech")
+            await asyncio.sleep(0)
+
+    async def both():
+        monkeypatch.setattr(audio, "_lock", asyncio.Lock())
+        search = asyncio.create_task(audio._measure_base_voices("v", 0.3))
+        await asyncio.sleep(0.01)
+        await asyncio.gather(search, someone_else())
+
+    def try_voice(pid, voice, render, tau):
+        time.sleep(0.005)
+        order.append(voice)
+
+    monkeypatch.setattr(audio, "KOKORO_VOICES", ["a", "b", "c", "d", "e", "f"])
+    monkeypatch.setattr(audio, "_ensure_model", AsyncMock(return_value=_pipe(seconds=0.1)))
+    monkeypatch.setattr(audio.voice_clone, "get_profile", lambda pid: {"id": pid})
+    monkeypatch.setattr(audio.voice_clone, "converted_voice_f0", try_voice)
+    asyncio.run(both())
+    assert [v for v in order if v != "speech"] == ["a", "b", "c", "d", "e", "f"]
+    assert order.index("speech") < order.index("f")
 
 
 def test_a_requested_voice_is_never_overridden_by_the_pairing(client):

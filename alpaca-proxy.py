@@ -7394,17 +7394,6 @@ async def _unload_sd_now() -> bool:
             logger.error("Failed to (re)start sd-server container.")
             return False
         logger.info("sd-server container restarted with idle (empty) config.")
-        for _ in range(30):
-            sd_url = os.getenv("SD_SERVER_URL", "http://localhost:8081")
-            try:
-                if client_sd_httpx:
-                    resp = await client_sd_httpx.get(f"{sd_url}/v1/models", timeout=1.0)
-                    if resp.status_code == 200 and not resp.json().get("data"):
-                        logger.info("SD model unload verified.")
-                        break
-            except Exception:
-                pass
-            await asyncio.sleep(0.5)
         return True
     except Exception as e:
         logger.error(f"Error restarting sd-server: {e}")
@@ -11711,7 +11700,7 @@ async def _ensure_model_skip_swap(model_name: str):
 
 # People make pictures in a row: look, change a word, try again. Background work leaves the picture
 # model in place this long after the last one, because loading it again costs half a minute each time.
-PICTURE_KEEP_S = float(os.getenv("PROXY_PICTURE_KEEP_S", "90") or 0)
+PICTURE_KEEP_S = float(os.getenv("PROXY_PICTURE_KEEP_S", "60") or 0)
 _last_picture_at = 0.0
 
 
@@ -11747,6 +11736,7 @@ async def ensure_sd_unloaded(engine: str | None = None, waiting_for: str | None 
                 while active_sd_requests > 0:
                     logger.info("Active Stable Diffusion requests in progress, waiting before LLM load...")
                     await active_sd_requests_lock.wait()
+            continue  # The picture that just ended may have another one coming; look at the break again.
 
         async with backend_swap_lock:
             async with active_sd_requests_lock:
