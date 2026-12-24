@@ -46,13 +46,24 @@ as large as the band allows and is broken into lines when needed; `erase=0` keep
   the old light and faces whatever was asked. A `strength` in the request is respected and
   suits light retouching; the page sends one only when "Automatic" is switched off.
 - Swapping a face (`preset=edit.face`, first the photo to edit, then the photo with the
-  face) happens in three steps. `face_swap.py` finds the largest face in both photos, turns and
-  sizes the new one so that the eyes match, and puts it in place; the model blends the edge;
-  then the person's own face goes back inside that edge, because the model smooths freckles
-  and lines away, and everything around the face is the untouched photo again, because the model
-  also changed the hair. Words alone never worked: the model copied one of the two photos whole or gave
-  back the first face. Both faces must be seen from the front, otherwise the answer says which
-  photo has none. The face finder is YuNet (MIT, `assets/`, from the OpenCV model zoo).
+  face) is drawn anew when a LoRA with `"change": "edit.face"` in its notes and a model it fits
+  are installed; that model is then used whichever one is chosen, and the answer names it.
+  `face_swap.py` cuts both heads out as the same square, the new face as large as the old one and
+  in the same spot, without its hair. The engine draws only inside a mask of the old face's skin
+  (with ears and neck), so hair, clothes and background cannot change, and only that square is
+  drawn, so a face in a large photo stays sharp. Without a mask the model mixed the two photos up:
+  two heads stacked, or the wrong photo kept. In the photo it reads, the old face is blurred beyond
+  recognition, because with two faces to choose from it now and then kept the old one. A wish in the prompt is added; words about which photo is
+  which are not, because the LoRA has them the other way round.
+  A LoRA for this: `bfs_face_v1_qwen_image_edit` from `Alissonerdx/BFS-Best-Face-Swap` on
+  Hugging Face, with an 8-step LoRA in its `with`.
+- Without such a LoRA the face is pasted: `face_swap.py` turns and sizes the new face so that the
+  eyes match, the model blends the edge, and the person's own face goes back inside it. This looks
+  pasted when the two faces differ much in light, skin or shape. In both ways the faces must be seen
+  from the front, otherwise the answer says which photo has none. The face finder is YuNet (MIT,
+  `assets/`, from the OpenCV model zoo).
+- Never put a picture into `<sd_cpp_extra_args>`: the engine searches the prompt with a regex and
+  crashes on long ones. `/sdapi/v1/img2img` takes the base picture, a mask, more pictures and LoRAs.
 - Prompts may say `<image1>`, "image 1" or "photo 1"; the model gets "Picture 1", the name
   it was trained with.
 - A picture keeps its turn from the model check to the finished file, so a request for

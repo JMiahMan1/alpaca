@@ -1,5 +1,6 @@
 """The face of one photo in the place of the face in another (pictures of people who do not exist)."""
 import asyncio
+import base64
 import importlib.util
 from io import BytesIO
 from pathlib import Path
@@ -166,3 +167,141 @@ def test_a_face_from_a_dim_photo_is_as_bright_as_the_photo_it_goes_into(dimmer):
     x, y, size = round(cheek.real), round(cheek.imag), max(3, round(abs(right - left) / 8))
     old, new = (pixels(p)[y - size:y + size, x - size:x + size].mean() for p in (base, face_swap.place_face(base, dim.getvalue())))
     assert new == pytest.approx(old, rel=0.2)
+
+
+@pytest.mark.parametrize("base,face", [("office", "freckles"), ("freckles", "office"), ("park", "freckles")])
+def test_both_heads_are_cut_out_alike(base, face):
+    swap = face_swap.prepare_swap(photo(base), photo(face))
+    pictures = [Image.open(BytesIO(data)) for data in (swap.target, swap.face, swap.mask)]
+    assert {picture.size for picture in pictures} == {(face_swap.SWAP_SIDE, face_swap.SWAP_SIDE)}
+    old, new = (face_swap.find_face(picture.convert("RGB")) for picture in pictures[:2])
+    # The same spot and the same size, so the model has nothing to move.
+    assert abs(sum(old) / 3 - sum(new) / 3) < 0.03 * face_swap.SWAP_SIDE
+    assert abs(new[1] - new[0]) == pytest.approx(abs(old[1] - old[0]), rel=0.2)
+    mask = np.asarray(pictures[2]) > 0
+    for mark in old:
+        assert mask[int(mark.imag), int(mark.real)]
+    assert 0.05 < mask.mean() < 0.6
+    # In the photo to edit there is no face left that the model could keep by mistake.
+    before, shown = pixels(swap.target), pixels(swap.shown)
+    x, y, r = int(sum(old).real / 3), int(sum(old).imag / 3), int(abs(old[1] - old[0]) * 0.6)
+
+    def detail(picture):
+        return np.abs(np.diff(picture[y - r:y + r, x - r:x + r], axis=1)).mean()
+
+    assert detail(shown) < 0.4 * detail(before)
+    assert np.abs(shown[mask == 0] - before[mask == 0]).mean() < 0.5
+    # The model does not get to see the hair of the second photo, nor what is behind it.
+    assert (np.asarray(pictures[1])[5, 5] == 128).all()
+
+
+def test_only_the_face_is_drawn_and_all_else_stays_the_photo():
+    before = pixels(photo("office"))
+    swap = face_swap.prepare_swap(photo("office"), photo("freckles"))
+    red = BytesIO()
+    Image.new("RGB", (face_swap.SWAP_SIDE,) * 2, "red").save(red, "PNG")
+    after = pixels(face_swap.put_back(swap, red.getvalue()))
+    assert after.shape == before.shape
+    x, y, side = swap.box
+    # The square may reach past the photo.
+    room = np.pad(np.zeros(before.shape[:2]), side)
+    room[y + side:y + 2 * side, x + side:x + 2 * side] = swap.share
+    share = room[side:-side, side:-side]
+    assert np.array_equal(after[share < 0.001], before[share < 0.001])
+    assert (after[share > 0.999] == (255, 0, 0)).all() and (share > 0.999).any()
+    # The hair at the very top of the head is not touched.
+    assert share[: before.shape[0] // 40].max() < 0.001
+    assert Image.open(BytesIO(face_swap.put_back(swap, red.getvalue(), "JPEG"))).format == "JPEG"
+
+
+def test_a_swap_says_which_photo_has_no_face():
+    with pytest.raises(face_swap.NoFaceError, match="photo to edit"):
+        face_swap.prepare_swap(photo("no_face"), photo("office"))
+    with pytest.raises(face_swap.NoFaceError, match="second photo"):
+        face_swap.prepare_swap(photo("office"), photo("no_face"))
+
+
+def test_the_page_gets_a_drawn_face_when_the_add_on_is_there(monkeypatch, tmp_path):
+    import json
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from tests.test_image_loras import FILE, proxy
+
+    folder = tmp_path / "companions" / "lora"
+    folder.mkdir(parents=True)
+    notes = {"swap": {"change": "edit.face", "models": ["edit-2511"], "words": "face swap.", "with": ["fast"]},
+             "fast": {"models": ["edit-2511"], "image_defaults": {"steps": 8, "cfg_scale": 1.0}}}
+    for name, note in notes.items():
+        (folder / f"{name}.safetensors").write_bytes(FILE)
+        (folder / f"{name}.json").write_text(json.dumps(note))
+    monkeypatch.setattr(proxy, "ROUTER_MODELS_DIR", str(tmp_path))
+    models = [("other-edit-aio", "a", {}), ("qwen-image-edit-2511:q3", "b", {})]
+    monkeypatch.setattr(proxy, "iter_all_sd_models", lambda: models)
+    loaded, sent = [], []
+
+    async def load(model, *_a, **_k):
+        loaded.append(model)
+
+    async def capabilities(*_a, **_k):
+        return {"loras": []}
+
+    class Engine:
+        async def post(self, url, **kwargs):
+            sent.append((url, kwargs["json"]))
+            out = BytesIO()
+            Image.new("RGB", (face_swap.SWAP_SIDE,) * 2, "red").save(out, "PNG")
+            return httpx.Response(200, json={"images": [base64.b64encode(out.getvalue()).decode()]})
+
+    monkeypatch.setattr(proxy, "ensure_sd_model_loaded", load)
+    monkeypatch.setattr(proxy, "get_sd_capabilities", capabilities)
+    monkeypatch.setattr(proxy, "client_sd_httpx", Engine())
+
+    def ask(prompt, face="freckles"):
+        return TestClient(proxy.app).post(
+            "/v1/images/edits",
+            data={"model": "other-edit-aio", "preset": "edit.face", "prompt": prompt, "seed": "7", "output_format": "jpeg"},
+            files=[("image[]", ("a.png", photo("office"), "image/png")), ("image[]", ("b.png", photo(face), "image/png"))],
+        )
+
+    answer = ask("with a smile")
+    assert answer.status_code == 200, answer.text
+    body, (url, order) = answer.json(), sent[0]
+    # The model that was taught it draws, and the answer says so.
+    assert loaded[0] == body["model"] == "qwen-image-edit-2511:q3"
+    assert url.endswith("/sdapi/v1/img2img") and body["preset"] == "edit.face" and body["seed"] == order["seed"] == 7
+    assert order["prompt"] == "face swap. with a smile"
+    assert (order["steps"], order["cfg_scale"], order["denoising_strength"]) == (8, 1.0, 1.0)
+    assert [lora["path"] for lora in order["lora"]] == ["swap.safetensors", "fast.safetensors"]
+    assert len(order["extra_images"]) == 2 and order["extra_images"][1] != order["init_images"][0]
+    picture = Image.open(BytesIO(base64.b64decode(body["data"][0]["b64_json"])))
+    assert picture.format == "JPEG" and picture.size == Image.open(BytesIO(photo("office"))).size
+
+    # The words on the page's button say which photo is which; the engine has them the other way round.
+    assert ask("Put the face from the second photo on the person in the first photo.").status_code == 200
+    assert sent[1][1]["prompt"].strip() == "face swap."
+    shown = {one["id"]: one["instruction"] for one in proxy._edit_recipe_summary()}
+    assert "hair" in shown["edit.face"] and "2511" not in shown["edit.face"]
+    refused = ask("", face="no_face")
+    assert refused.status_code == 400 and "second photo" in refused.json()["detail"]
+    assert len(sent) == 2
+
+
+def test_a_head_that_fills_the_photo_is_not_cut_off():
+    """A portrait taken close up: forehead and chin came back cut off in a straight line."""
+    whole = Image.open(BytesIO(photo("park"))).convert("RGB")
+    left, right, _mouth = face_swap.find_face(whole)
+    between, middle = abs(right - left), (left + right) / 2
+    near = whole.crop((round(middle.real - 1.3 * between), round(middle.imag - 1.6 * between),
+                       round(middle.real + 1.3 * between), round(middle.imag + 2.6 * between)))
+    data = BytesIO()
+    near.save(data, "PNG")
+    swap = face_swap.prepare_swap(data.getvalue(), photo("office"))
+    assert swap.box[2] > near.width
+    mask = pixels(swap.mask) > 0
+    assert not mask[0].any() and not mask[:, 0].any() and not mask[:, -1].any()
+    # Put back as it was, nothing in the photo moves.
+    same = pixels(face_swap.put_back(swap, swap.target))
+    assert same.shape == np.asarray(near).shape
+    assert np.abs(same - np.asarray(near).astype(np.float32)).mean() < 1.5

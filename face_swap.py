@@ -6,6 +6,7 @@ model only has to blend the edge.
 """
 import cmath
 import math
+from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 
@@ -220,4 +221,153 @@ def finish_face(retouched: bytes, face: bytes, photo: bytes) -> bytes:
         return done
     out = BytesIO()
     Image.open(BytesIO(done)).save(out, kind, quality=95)
+    return out.getvalue()
+
+
+# --- Drawing the face anew, for an engine with an add-on that was taught to swap faces ----------
+#
+# Both heads are cut out as the same square, the new face as large as the old one and in the same
+# spot. The engine draws only inside a mask of the old face's skin, so the hair, the clothes and the
+# background cannot change, and it cannot take one photo for the other (it did: Dec 2026).
+
+#: Side of that square as the engine draws it.
+SWAP_SIDE = 896
+# How large the square is, in distances between the eyes.
+_AROUND = 4.9
+_PLAIN = 128
+# How much the old face is blurred for the model, in distances between the eyes.
+_BLUR = 0.16
+
+
+@dataclass
+class FaceSwap:
+    """What the engine needs (PNG pictures) and what is needed to put its answer back."""
+
+    target: bytes
+    #: The same with the old face blurred: what the model reads.
+    shown: bytes
+    face: bytes
+    mask: bytes
+    photo: Image.Image
+    box: tuple[int, int, int]
+    share: np.ndarray
+    side: int = SWAP_SIDE
+
+
+def _png(picture: Image.Image) -> bytes:
+    out = BytesIO()
+    picture.save(out, "PNG")
+    return out.getvalue()
+
+
+def _cut(picture: Image.Image, x: float, y: float, side: float) -> Image.Image:
+    """The square at x, y as the engine draws it; beyond the photo its edge goes on."""
+    size = SWAP_SIDE / side
+    half = (size - 1) / 2  # Pixels are matched by their middle, as put_back() does.
+    turn = np.array([[size, 0, half - x * size], [0, size, half - y * size]], np.float32)
+    how = cv2.INTER_AREA if side > SWAP_SIDE else cv2.INTER_CUBIC
+    return Image.fromarray(cv2.warpAffine(
+        np.asarray(picture), turn, (SWAP_SIDE, SWAP_SIDE), flags=how, borderMode=cv2.BORDER_REPLICATE))
+
+
+def _round(size: float) -> np.ndarray:
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (int(size) | 1, int(size) | 1))
+
+
+def _skin(picture: Image.Image, marks: tuple[complex, complex, complex], grow: bool) -> np.ndarray:
+    """1 on the face, and on the ears, the neck and the forehead: all that hangs together with it and has its colour.
+
+    ``grow`` adds a margin, for the place where a face is drawn.
+    """
+    seen = np.asarray(picture)
+    left, right, mouth = marks
+    middle, between = (left + right) / 2, abs(right - left)
+    down, tilt = abs(mouth - middle), cmath.phase(right - left)
+    rows, columns = np.mgrid[0:picture.height, 0:picture.width]
+    dx, dy = columns - middle.real, rows - middle.imag
+    along, below = dx * math.cos(tilt) + dy * math.sin(tilt), dy * math.cos(tilt) - dx * math.sin(tilt)
+    up, low = (0.95 if grow else 0.8) * between, (2.35 if _has_beard(seen, marks) else 2.15) * down
+    oval = (along / (1.12 * between)) ** 2 + ((below - (low - up) / 2) / ((low + up) / 2)) ** 2 <= 1
+
+    colours = cv2.cvtColor(cv2.GaussianBlur(seen, (0, 0), between / 40), cv2.COLOR_RGB2LAB).astype(np.float32)
+    core = (abs(along) < 0.8 * between) & (below > -0.45 * between) & (below < 0.8 * down)
+    usual = np.median(colours[core], axis=0)
+    away = np.abs(colours - usual)
+    alike = (away[..., 1:].max(-1) < 13) & (away[..., 0] < 75)
+    alike &= (abs(along) < 1.9 * between) & (below > -1.3 * between) & (below < 4.3 * down)
+    skin = cv2.morphologyEx(alike.astype(np.uint8), cv2.MORPH_OPEN, _round(between / 10)) | oval.astype(np.uint8)
+    _count, parts = cv2.connectedComponents(skin)
+    skin = (parts == parts[int(middle.imag), int(middle.real)]).astype(np.uint8)
+    skin = cv2.morphologyEx(skin, cv2.MORPH_CLOSE, _round(between / 2.5))
+    # No holes: a shine on the forehead is skin too.
+    edges, _order = cv2.findContours(skin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    cv2.drawContours(skin, edges, -1, 1, cv2.FILLED)
+    return cv2.dilate(skin, _round(between / 8)) if grow else skin
+
+
+def _nobody(picture: Image.Image, marks: tuple[complex, complex, complex]) -> Image.Image:
+    """The photo with its face blurred beyond recognition; its light and which way it looks can still be seen.
+
+    With two faces to choose from, the model now and then kept the old one.
+    """
+    between = abs(marks[1] - marks[0])
+    skin = _skin(picture, marks, grow=False).astype(np.float32)
+    seen, wide = np.asarray(picture).astype(np.float32), _BLUR * between
+    # Only skin goes into the blur, or hair and background would run into the face.
+    blurred = cv2.GaussianBlur(seen * skin[..., None], (0, 0), wide)
+    blurred /= np.maximum(cv2.GaussianBlur(skin, (0, 0), wide), 1e-3)[..., None]
+    share = cv2.GaussianBlur(skin, (0, 0), between / 20)[..., None]
+    return Image.fromarray(np.clip(blurred * share + seen * (1 - share), 0, 255).astype(np.uint8))
+
+
+def prepare_swap(photo: bytes, face: bytes) -> FaceSwap:
+    """Everything the engine needs to draw the face of the second photo into the first one."""
+    base, other = _open(photo), _open(face)
+    here, there = find_face(base), find_face(other)
+    if here is None:
+        raise NoFaceError("No face was found in the photo to edit. Use a photo where the face is seen from the front.")
+    if there is None:
+        raise NoFaceError("No face was found in the second photo. Use one where the face is seen from the front.")
+    middle, between = (here[0] + here[1]) / 2, abs(here[1] - here[0])
+    # In a close-up the square is larger than the photo and reaches past it: a head without room around it
+    # was cut off straight at the forehead and the chin.
+    side = round(_AROUND * max(between, 0.9 * abs(here[2] - middle)))
+    centre = middle + 0.45 * (here[2] - middle)
+
+    def start(wanted: float, length: int) -> int:
+        return round(min(max(wanted, min(0, length - side)), max(0, length - side)))
+
+    x, y = start(centre.real - side / 2, base.width), start(centre.imag - side / 2, base.height)
+    target, size = _cut(base, x, y, side), SWAP_SIDE / side
+    here = tuple((mark - complex(x, y)) * size for mark in here)
+
+    eyes_here, eyes_there = (here[0] + here[1]) / 2, (there[0] + there[1]) / 2
+    size = math.sqrt(
+        abs(here[1] - here[0]) / abs(there[1] - there[0]) * abs(here[2] - eyes_here) / abs(there[2] - eyes_there))
+    corner = sum(there) / 3 - sum(here) / 3 / size
+    new = _cut(other, corner.real, corner.imag, SWAP_SIDE / size)
+    there = tuple((mark - corner) * size for mark in there)
+    # Without its hair: what the model saw of it came along, as a dark rim under grey hair.
+    share = cv2.GaussianBlur(_skin(new, there, grow=False).astype(np.float32), (0, 0), abs(there[1] - there[0]) / 25)
+    new = Image.fromarray(
+        (np.asarray(new) * share[..., None] + _PLAIN * (1 - share[..., None])).astype(np.uint8))
+
+    mask = _skin(target, here, grow=True)
+    soft = cv2.GaussianBlur(mask.astype(np.float32), (0, 0), SWAP_SIDE / 160)
+    return FaceSwap(
+        _png(target), _png(_nobody(target, here)), _png(new), _png(Image.fromarray(mask * 255)), base, (x, y, side), cv2.resize(soft, (side, side)))
+
+
+def put_back(swap: FaceSwap, drawn: bytes, kind: str = "PNG") -> bytes:
+    """The whole photo with the drawn face in it; outside the mask it is the photo, untouched."""
+    x, y, side = swap.box
+    piece = np.asarray(_open(drawn).resize((side, side), Image.Resampling.LANCZOS)).astype(np.float32)
+    whole, share = np.asarray(swap.photo).copy(), swap.share[..., None]
+    # Only what lies within the photo: the square may reach past it.
+    left, top = max(x, 0), max(y, 0)
+    part = whole[top:y + side, left:x + side]
+    inside = np.s_[top - y:top - y + part.shape[0], left - x:left - x + part.shape[1]]
+    part[:] = np.rint(piece[inside] * share[inside] + part * (1 - share[inside])).astype(np.uint8)
+    out = BytesIO()
+    Image.fromarray(whole).save(out, kind, **({} if kind == "PNG" else {"quality": 95}))
     return out.getvalue()

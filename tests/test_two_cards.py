@@ -480,3 +480,21 @@ def test_every_graphics_service_gets_every_card_and_no_setting_changes_that() ->
     asked = {name: devices for name, devices in asked.items() if devices}
     assert {"llama-server", "llama-server-vision", "sd-server", "music-server", "audio-server"} <= set(asked)
     assert all(devices == ["nvidia.com/gpu=all"] for devices in asked.values()), asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_the_cards", [False, True])
+async def test_a_camera_check_on_the_processor_leaves_the_picture_alone(monkeypatch, on_the_cards):
+    """Guardian's picture reader runs on the processor and still threw a drawing off the cards (Dec 2026)."""
+    clear = AsyncMock()
+    entry = {"id": "eye", "status": {"value": "loaded"}}
+    resolved = {"backend_model": "eye", "engine": "vision", "entry": entry, "manifest_path": "", "manifest": {}}
+    monkeypatch.setattr(proxy, "resolve_router_model", AsyncMock(return_value=resolved))
+    monkeypatch.setattr(proxy, "_is_healthy_for_engine", AsyncMock(return_value=True))
+    monkeypatch.setattr(proxy, "record_model_loaded", AsyncMock())
+    monkeypatch.setattr(proxy, "engine_uses_gpu", lambda _engine: on_the_cards)
+    monkeypatch.setattr(proxy, "ensure_sd_unloaded", clear)
+
+    assert (await proxy.ensure_model("eye"))["backend_model"] == "eye"
+
+    assert clear.await_count == int(on_the_cards)
