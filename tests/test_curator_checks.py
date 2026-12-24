@@ -984,10 +984,9 @@ def _ai_review_setup(tmp_path):
 
 
 def _rank_one_reviewer(monkeypatch):
-    from tests.test_curator_reviewer import FakeRoute
-
     import curator.api as api_mod
     from curator.reviewer import MAX_REVIEWER_ATTEMPTS
+    from tests.test_curator_reviewer import FakeRoute
 
     monkeypatch.setattr(
         api_mod,
