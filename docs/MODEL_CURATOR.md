@@ -424,6 +424,93 @@ The ranker filters hard constraints first, then calculates a versioned utility f
 
 Every returned reason includes score, confidence, contributing source dates, expected cost, probe age, and policy filters. A score cannot explain away an exclusion.
 
+## 5.3 Model Roster
+
+The curator maintains a **Model Roster** so the orchestrator (the model that decides what runs next) knows its own capabilities and the models it can use. The roster is exposed at `GET /api/roster` and provides:
+
+### 5.3.1 Model Cards
+
+One card per **route** (not per model), built from real database columns (`routes` and `models` tables) and measured outcomes:
+
+| Field | Source |
+|---|---|
+| `model_id`, `route_id`, `provider_id`, `native_id`, `family` | `routes` table |
+| `context_tokens`, `context_provenance`, `output_tokens` | `routes` table |
+| `tool_support`, `vision`, `free`, `privacy_class`, `enabled` | `routes` table |
+| `price_in_microusd`, `price_out_microusd`, `price_observed_at` | `routes` table |
+| `modalities`, `structured_output`, `speed_tier`, `quota_info` | `routes.card_json` |
+| Measured results per kind | `scores`, `observations`, `attempts`, `reviews` tables |
+
+Each measured value includes its **source** (`scoring`, `observation`, `measured`, `track_record`) and **sample count**. Unknown values stay unknown—never invented. A model with multiple routes gets a separate card per route.
+
+### 5.3.2 Skill Ratings
+
+Five skills are rated 0–100: `coding`, `review`, `planning`, `long_context`, `vision`.
+
+Ratings use **Bayesian shrinkage** toward the model's family strength:
+- Family priors derive from `STRENGTH_ORDER` in `scoring.py` via `strength_rank(kind, route)` (rank in the ordered family list), not from public leaderboards
+- Measured scores (from `scores` table, normalized observations, job success rates, track record) pull the rating toward evidence
+- Formula: `(mean * samples + prior * 5) / (samples + 5)` where `mean` is the sample-weighted mean of all evidence
+- Few samples → rating stays near family prior; many samples → rating reflects measurements
+- Each rating includes a one-sentence explanation: source, sample count, and how much it was pulled toward the prior
+
+### 5.3.3 Orchestrator Self-Knowledge
+
+The orchestrator's own card includes:
+- Its `model_id`, `route_id`, context size (from `CURATOR_ORCHESTRATOR_ROUTE`; "not set" if absent—no fallback to first local model)
+- Its own skill ratings and weak points (from calibration)
+- A **text form** (≤ 6,000 chars) the orchestrator model can read in-context:
+  ```
+  ORCHESTRATOR: qwen3-30b--q4_k_m
+    Context: 131072 tokens
+    Ratings: coding=72, review=68, planning=70, long_context=75, vision=55
+
+  CODING:
+    model_opencode_flint-40b-free (opencode) [80] OPEN
+    model_opencode_kimi-k3-free (opencode) [75] OPEN
+    model_local_qwen3-30b--q4_k_m (local_proxy) [70] COOLING until 2026-12-23T10:00:00Z
+  ...
+  ```
+  Format: who am I, then per skill the best 5 open now, then best 5 cooling with time.
+
+### 5.3.4 Reviewer Selection
+
+`rank_reviewer_routes` (in `curator/reviewer.py`) sorts candidates by the roster's **review rating** (continuous 0–100), keeping all existing rules:
+- Never the author model (from HEARTBEAT/DONE events)
+- Privacy respected (private jobs → local routes only)
+- Free routes only
+- Healthy probe state
+- Drops models rated **below the author** for review
+- If none remains, returns empty (waits) — never accepts a weaker reviewer
+
+The old boolean `is_strong_reviewer` (family in `STRONG_REVIEW_FAMILIES`) is no longer used for ranking; `approval_counts` retains its meaning for when a reviewer's approval may finish a job.
+
+### 5.3.5 Worker Selection
+
+Worker selection is **the router's responsibility**, not the roster's. The roster provides ratings; `curator/policy.py` and `curator/router.py` choose workers based on capability floor, free-first, privacy, and capacity.
+
+### 5.3.6 API
+
+```
+GET /api/roster
+```
+
+Returns:
+```json
+{
+  "orchestrator": { ... },
+  "models": { "route_id": { ... ModelCard ... } },
+  "text_form": "ORCHESTRATOR: ...\nCODING: ...\nREVIEW: ...\n...",
+  "updated_at": "2026-12-23T06:49:49.632736+00:00"
+}
+```
+
+Requires normal token auth (`Authorization: Bearer <CURATOR_TOKEN>`).
+
+### 5.3.7 Performance
+
+Target: roster build **under 200 ms** with 1,200 routes and 50,000 attempts; text form **under 50 ms** within 6,000 chars. Measured in `test_performance_under_load` (currently 300 ms with 1,200 routes, no attempts inserted — target not yet met).
+
 ## 6. Routing policy and fallback
 
 ### 6.1 Selection order
