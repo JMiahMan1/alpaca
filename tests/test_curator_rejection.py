@@ -205,3 +205,87 @@ def test_a_new_job_in_a_rejected_worktree_resumes_its_session(store, api, worktr
     follow = api.supervisor.job(follow_id)
 
     assert api.supervisor._resumable_session(follow) == "sess_rejected_1"
+
+
+def test_ai_rejection_after_last_fixup_round_leaves_job_awaiting_review(store, api, worktree):
+    job_id = make_job(api, worktree, state="awaiting_review")
+    # Two prior fixup rounds already happened, so the limit (2) is reached.
+    for n in (1, 2):
+        store.append_event(job_id, "AI_FIXUP_QUEUED", {"fixup_round": n, "issues": []})
+
+    queued = []
+    verdict = {
+        "verdict": "rejected",
+        "summary": "the fix is wrong",
+        "issues": [{"severity": "high", "file": "x.py", "detail": "still broken"}],
+    }
+    result = api._handle_reviewer_verdict(
+        job=api.job(job_id),
+        job_id=job_id,
+        reviewer_model="test-reviewer",
+        reviewer_route={"id": "r1"},
+        verdict=verdict,
+        commit_sha="abc123",
+        auto_fixup=True,
+        max_fixup_rounds=2,
+        on_queue_fixup=lambda *a: queued.append(a),
+        worktree=worktree,
+    )
+
+    assert result["status"] == "issues_noted"
+    assert result["verdict"] == "rejected"
+    row = api.job(job_id)
+    assert row["state"] == "awaiting_review", "only a person's verdict makes a job rejected"
+    assert row["rejection_reason"] is None
+    assert not queued, "no fixup queued once the round limit is reached"
+
+    reviews = store.fetchall("SELECT decision, ci_evidence_json FROM reviews WHERE job_id=?", (job_id,))
+    assert any(r["decision"] == "ai_issues_found" for r in reviews), "findings are recorded"
+    events = store.events(job_id)
+    assert any(e["type"] == "AI_REVIEW_FINDINGS" for e in events), "findings are attached as an event"
+
+
+def test_carried_reason_writes_new_brief_and_keeps_original(store, api, worktree):
+    job_id = make_job(api, worktree, state="awaiting_review")
+    api.record_review(job_id, "rejected", "the spinner never stops")
+
+    original = Path(worktree) / "brief.md"
+    original_text = original.read_text(encoding="utf-8")
+    follow_id = api.supervisor.create_job(
+        worktree=worktree, brief_path=str(original), kind="backend_agentic"
+    )
+    follow = api.job(follow_id)
+    assert follow["brief_path"] != str(original), "must point at a new brief file"
+    new_path = Path(follow["brief_path"])
+    assert new_path.exists()
+    assert new_path.parent == original.parent
+    combined = new_path.read_text(encoding="utf-8")
+    assert "## Rejection reason carried forward" in combined
+    assert "the spinner never stops" in combined
+    assert "Fix the widget" in combined
+    assert original.read_text(encoding="utf-8") == original_text, "caller's brief file is never mutated"
+
+
+def test_reason_not_carried_when_newest_earlier_job_is_not_rejected(store, api, worktree):
+    # An older job was rejected...
+    old_id = make_job(api, worktree, state="awaiting_review")
+    api.record_review(old_id, "rejected", "old reason")
+    store.execute(
+        "UPDATE jobs SET updated_at=? WHERE id=?",
+        ("2000-01-01T00:00:00+00:00", old_id),
+    )
+    # ...but a newer job in the same folder is not rejected.
+    newer_id = make_job(api, worktree, state="done")
+    store.execute(
+        "UPDATE jobs SET updated_at=? WHERE id=?",
+        ("2099-01-01T00:00:00+00:00", newer_id),
+    )
+
+    original = Path(worktree) / "fresh.md"
+    original.write_text("# Fresh\n\nDo it.\n", encoding="utf-8")
+    follow_id = api.supervisor.create_job(
+        worktree=worktree, brief_path=str(original), kind="backend_agentic"
+    )
+    follow = api.job(follow_id)
+    assert follow["brief_path"] == str(original), "no carry when newest earlier job is not rejected"
+    assert original.read_text(encoding="utf-8") == "# Fresh\n\nDo it.\n"
