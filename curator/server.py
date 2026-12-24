@@ -396,6 +396,16 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
                 "CURATOR_SUBSCRIPTION_HARNESSES to allow it"
             ),
         )
+    # Only harnesses with a job client can run jobs.
+    info = HARNESS_REGISTRY.get(harness)
+    if info is not None and not info.can_run_job:
+        allowed = ", ".join(n for n, i in HARNESS_REGISTRY.items() if i.can_run_job)
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"harness {harness!r} cannot run jobs; only {allowed} are job-capable"
+            ),
+        )
 
     raw_title = body.get("title")
     if raw_title is not None and not isinstance(raw_title, str):
