@@ -2741,7 +2741,10 @@ class CuratorAPI:
         )
 
         jobs = self.store.fetchall(
-            "SELECT id, worktree, base_sha, privacy FROM jobs WHERE state IN ('awaiting_review','needs_human') ORDER BY created_at"
+            # A failed job whose latest verdict is a person's yes was finished by hand; its folder is often gone.
+            "SELECT id, worktree, base_sha, privacy FROM jobs WHERE state IN ('awaiting_review','needs_human')"
+            " OR (state='failed' AND (SELECT decision FROM reviews WHERE job_id=jobs.id ORDER BY round DESC LIMIT 1)"
+            " IN ('accepted','accepted_with_fixes')) ORDER BY created_at"
         )
 
         # --- discover candidate git repo directories ---------------------
@@ -2792,13 +2795,16 @@ class CuratorAPI:
                 with contextlib.suppress(
                     OSError, subprocess.SubprocessError, subprocess.TimeoutExpired
                 ):
-                    subprocess.run(
+                    fetched = subprocess.run(
                         ["git", "fetch", "--no-tags", "--quiet", "origin"],
                         cwd=str(repo),
                         capture_output=True,
                         text=True,
                         timeout=20,
                     )
+                    if fetched.returncode:
+                        # Unseen, this let new jobs start from code that was days old.
+                        log.warning("no new code for %s: %s", repo.name, (fetched.stderr or "").strip()[:200])
 
         # Base branches that count as "pushed" for reconciliation.
         BASE_REFS = ("origin/main", "origin/microservices")

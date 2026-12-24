@@ -434,6 +434,20 @@ def frames_to_webp(
     return buf.getvalue()
 
 
+def _with_pattern(frame: Image.Image, strength: float = 14.0) -> Image.Image:
+    """The frame with a fine fixed pattern, so a soft sky becomes a blend instead of 256-colour bands.
+
+    The pattern depends on the place only. Error diffusion would look alike in one frame, but parts that stand
+    still would shimmer from frame to frame.
+    """
+    pattern = np.array([[0]])
+    for _ in range(3):  # the ordered 8 x 8 matrix
+        pattern = np.block([[4 * pattern, 4 * pattern + 2], [4 * pattern + 3, 4 * pattern + 1]])
+    w, h = frame.size
+    tile = np.tile((pattern + 0.5) / 64 - 0.5, (h // 8 + 1, w // 8 + 1))[:h, :w, None]
+    return Image.fromarray(np.clip(np.asarray(frame, dtype="float32") + tile * strength, 0, 255).astype("uint8"))
+
+
 def frames_to_gif(
     frames: Sequence[Image.Image],
     duration_ms: int = DEFAULT_DURATION_MS,
@@ -470,7 +484,7 @@ def frames_to_gif(
         montage.paste(img, (i * w, 0))
     master = montage.quantize(colors=256, method=Image.Quantize.MEDIANCUT)
 
-    quantized = [f.quantize(palette=master, dither=Image.Dither.NONE) for f in rgb]
+    quantized = [_with_pattern(f).quantize(palette=master, dither=Image.Dither.NONE) for f in rgb]
     buf = io.BytesIO()
     quantized[0].save(
         buf,

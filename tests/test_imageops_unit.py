@@ -370,3 +370,12 @@ def test_older_pillow_without_a_size_argument_still_renders(monkeypatch):
     assert out.size == (200, 50)
     assert _rows(out).sum() > 0
     assert seen and "size" in seen[0]  # the size argument is attempted first
+
+
+def test_pale_letters_get_a_dark_edge_only_where_the_picture_is_pale():
+    pale = Image.new("RGB", (400, 100), (225, 235, 205))
+    dark = Image.new("RGB", (400, 100), (20, 30, 25))
+    on_pale = np.asarray(imageops.draw_text(pale, "HELLO", (0, 100), color=(255, 225, 90)))
+    on_dark = np.asarray(imageops.draw_text(dark, "HELLO", (0, 100), color=(255, 225, 90)))
+    assert on_pale.max(axis=2).min() < 10
+    assert on_dark.max(axis=2).min() == 30

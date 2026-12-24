@@ -673,6 +673,11 @@ document.addEventListener('DOMContentLoaded', () => {
         const isQwen = nameLower.includes('qwen');
         const isFlux = nameLower.includes('flux');
         updateIdentityWorkflowVisibility(modelName);
+        // What this model can do (how many reference photos it reads) comes with its list of edits.
+        if (sdRecipe.capabilitiesFor !== modelName) {
+            sdRecipe.capabilitiesFor = modelName;
+            loadRecipeCatalogue(modelName);
+        }
 
         const badge = document.getElementById('sd-model-type-badge');
         const editNeg = document.getElementById('sd-edit-negative');
@@ -1815,6 +1820,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const url = model ? `/api/sd/edit-recipes?model=${encodeURIComponent(model)}` : '/api/sd/edit-recipes';
             const res = await fetch(url);
             const data = await res.json();
+            // A slower answer for the list without a model, or for the model chosen before, is out of date.
+            if ((sdRecipe.capabilitiesFor || '') !== model) return;
             if (!res.ok) {
                 const status = document.getElementById('sd-recipe-status');
                 if (status) status.textContent = data.error || 'Could not load the list of edits.';

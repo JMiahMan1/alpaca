@@ -689,6 +689,24 @@ def test_reconcile_pushed_jobs_preserves_accepted_with_fixes(tmp_path, monkeypat
     assert [row["decision"] for row in reviews] == ["accepted_with_fixes"]
 
 
+@pytest.mark.parametrize(("decisions", "state"), [
+    (["accepted_with_fixes"], "done"),
+    (["accepted", "send_back"], "failed"),
+    (["ai_issues_found"], "failed"),
+    ([], "failed"),
+])
+def test_a_failed_job_a_person_accepted_is_done_even_without_its_folder(tmp_path, decisions, state):
+    store = make_store(tmp_path)
+    job_id = add_job(store, state="failed", worktree=str(tmp_path / "cleaned-up"))
+    for number, decision in enumerate(decisions, 1):
+        store.execute(
+            "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at) VALUES (?, ?, ?, '{}', ?)",
+            (job_id, number, decision, utc_now_iso()),
+        )
+    CuratorAPI(store, harness=FakeHarness()).reconcile_pushed_jobs(fetch=False, search_roots=[])
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == state
+
+
 def test_reconcile_pushed_jobs_already_reviewed_accepted(tmp_path, monkeypatch):
     """An awaiting_review job with a final 'accepted' review clears as already_reviewed."""
     wt = init_worktree(tmp_path / "wt")
