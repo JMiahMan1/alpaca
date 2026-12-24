@@ -569,12 +569,15 @@ def merge_vision_variants(listing: Any) -> Any:
     return dict(listing, data=merged)
 
 
+def router_transport(**options: Any) -> httpx.AsyncBaseTransport:
+    """How every request to a router leaves the proxy, from the shared client and short-lived ones."""
+    return VisionVariantTransport(httpx.AsyncHTTPTransport(**options))
+
+
 def new_router_client() -> httpx.AsyncClient:
-    """The HTTP client for every llama.cpp router."""
+    """The shared HTTP client for the llama.cpp routers."""
     limits = httpx.Limits(max_connections=64, max_keepalive_connections=16)
-    return httpx.AsyncClient(
-        timeout=upstream_timeout(), transport=VisionVariantTransport(httpx.AsyncHTTPTransport(limits=limits))
-    )
+    return httpx.AsyncClient(timeout=upstream_timeout(), transport=router_transport(limits=limits))
 
 
 # Each spec names module globals rather than snapshotting their values: tests
@@ -10766,7 +10769,7 @@ async def is_child_model_healthy(backend_model: str, engine: str | None = None) 
                             return False
 
                         try:
-                            async with httpx.AsyncClient(timeout=5.0) as probe:
+                            async with httpx.AsyncClient(timeout=5.0, transport=router_transport()) as probe:
                                 health_resp = await probe.get(
                                     f"{base_url.rstrip('/')}/health",
                                     params={"model": backend_model},
@@ -13293,7 +13296,7 @@ def get_prefix_hash(model_name: str, messages: list, options: dict | None = None
 
 async def find_idle_slot(backend_model: str) -> int:
     try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
+        async with httpx.AsyncClient(timeout=3.0, transport=router_transport()) as client:
             resp = await client.get(
                 f"{engine_url_for_backend_model(backend_model)}/slots",
                 params={"model": backend_model},
@@ -13321,7 +13324,7 @@ async def restore_slot_cache(backend_model: str, prefix_hash: str) -> bool:
     try:
         target_slot_id = await find_idle_slot(backend_model)
         logger.info(f"Restoring KV Cache checkpoint {filename} into slot {target_slot_id}...")
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=10.0, transport=router_transport()) as client:
             resp = await client.post(
                 f"{engine_url_for_engine(engine)}/slots/{target_slot_id}",
                 params={"action": "restore"},
@@ -13340,7 +13343,7 @@ async def restore_slot_cache(backend_model: str, prefix_hash: str) -> bool:
 
 async def find_slot_for_request(backend_model: str, messages: list) -> int:
     try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
+        async with httpx.AsyncClient(timeout=3.0, transport=router_transport()) as client:
             resp = await client.get(
                 f"{engine_url_for_backend_model(backend_model)}/slots",
                 params={"model": backend_model},
@@ -13396,7 +13399,7 @@ async def save_slot_cache(backend_model: str, new_prefix_hash: str, slot_id: int
             )
             return False
         logger.info(f"Saving KV Cache checkpoint {filename} from slot {slot_id}...")
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=10.0, transport=router_transport()) as client:
             resp = await client.post(
                 f"{engine_url_for_engine(engine)}/slots/{slot_id}",
                 params={"action": "save"},
@@ -13753,7 +13756,7 @@ async def chat(request: Request):
                         await asyncio.sleep(wait_seconds)
                         # Re-probe the child health to confirm the model is ready
                         try:
-                            async with httpx.AsyncClient(timeout=5.0) as probe:
+                            async with httpx.AsyncClient(timeout=5.0, transport=router_transport()) as probe:
                                 health = await probe.get(
                                     f"{engine_url_for_backend_model(resolved_backend)}/health",
                                     params={"model": resolved_backend},
@@ -14501,7 +14504,7 @@ async def _fetch_model_slots(model_id: str, engine: str | None = None) -> list:
         engine = engine_for_backend_model(model_id)
     url = engine_url_for_engine(engine)
     try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
+        async with httpx.AsyncClient(timeout=3.0, transport=router_transport()) as client:
             resp = await client.get(f"{url}/slots", params={"model": model_id}, timeout=3.0)
         if resp.status_code != 200:
             return []

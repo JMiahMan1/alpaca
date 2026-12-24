@@ -1,6 +1,8 @@
 """Two cards: models on different cards leave each other alone; a shared or unknown card swaps."""
 
 import json
+import re
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
@@ -158,3 +160,25 @@ async def test_a_restarted_proxy_finds_the_copy_on_the_card(vision_router, monke
 
     assert entries[0]["status"]["value"] == "loaded"
     assert proxy.vision_variant_for("eye") == "gpu"
+
+
+@pytest.mark.asyncio
+async def test_free_slots_are_read_from_the_copy_in_use(vision_router, monkeypatch):
+    asked = []
+
+    async def answer(request):
+        asked.append(request.url.params["model"])
+        return httpx.Response(200, json=[{"id": 0, "is_processing": False}])
+
+    monkeypatch.setattr(proxy, "router_transport", lambda **_: proxy.VisionVariantTransport(httpx.MockTransport(answer)))
+    proxy._vision_gpu_residents.add("eye")
+
+    assert await proxy._fetch_model_slots("eye", proxy.ENGINE_VISION) == [{"id": 0, "is_processing": False}]
+    assert asked == ["eye@gpu"]
+
+
+def test_no_client_skips_the_router_transport():
+    """A client of its own would ask the vision router for the copy that is not loaded."""
+    calls = re.findall(r"httpx\.AsyncClient\((.*)", Path(proxy.__file__).read_text())
+    single_line = [call for call in calls if call.strip()]
+    assert single_line and all("transport=" in call for call in single_line)
