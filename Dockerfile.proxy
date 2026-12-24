@@ -11,6 +11,7 @@ COPY analyzer.py .
 COPY telemetry_monitor.py .
 COPY online_providers.py .
 COPY face_swap.py .
+COPY image_loras.py .
 COPY assets/face_detection_yunet_2023mar.onnx assets/
 RUN useradd -u 1000 -m -s /bin/bash alpaca && chown -R alpaca:alpaca /app
 USER alpaca

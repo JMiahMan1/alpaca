@@ -294,6 +294,7 @@ services:
       - ./analyzer.py:/app/analyzer.py:ro
       - ./online_providers.py:/app/online_providers.py:ro
       - ./face_swap.py:/app/face_swap.py:ro
+      - ./image_loras.py:/app/image_loras.py:ro
       - ./data:/app/data
     environment:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC

@@ -30,6 +30,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
+import image_loras
+
 # Precise logging setup with memory buffer
 LOG_BUFFER = deque(maxlen=1000)
 
@@ -6442,6 +6444,49 @@ def fill_image_defaults(data: dict[str, Any], model_name: str, as_text: bool = F
             data[key] = str(value) if as_text else value
 
 
+def image_model_loras(model_name: str) -> list[str]:
+    """The names of the LoRAs a model always draws with."""
+    path = find_local_model_file(model_name)
+    own = get_model_profile(path).get("image_loras") if path else None
+    return [str(name).partition(":")[0] for name in own or []]
+
+
+def lora_folder() -> Path:
+    return Path(ROUTER_MODELS_DIR) / "companions" / "lora"
+
+
+def settle_loras(data: dict[str, Any], model_name: str, as_text: bool = False) -> list[dict[str, Any]]:
+    """Take ``lora`` out of a request and return it in the engine's words.
+
+    The model's own ones (``image_loras`` in its profile) join in, unless the request says
+    ``none``. What a LoRA needs, such as fewer steps, fills in what the caller left open, so
+    call this before ``fill_image_defaults``.
+    """
+    asked = data.pop("lora", None)
+    if isinstance(asked, str) and asked.strip().lower() == "none":
+        return []
+    path = find_local_model_file(model_name)
+    own = get_model_profile(path).get("image_loras") if path else None
+    there = {lora["name"] for lora in image_loras.installed(lora_folder())} if own else set()
+    chosen = {
+        lora["name"]: lora
+        for wish in ([name for name in own or [] if str(name).partition(":")[0] in there], asked)
+        for lora in image_loras.choose(wish, lora_folder(), model_name)
+    }
+    for lora in chosen.values():
+        words = lora["words"].strip()
+        prompt = str(data.get("prompt") or "")
+        if words and not prompt.lower().startswith(words.lower()):
+            data["prompt"] = f"{words} {prompt}".strip()
+        given = {
+            _SD_NATIVE_PARAM_PATHS[k] for k, v in data.items() if k in _SD_NATIVE_PARAM_PATHS and v not in (None, "")
+        }
+        for key, value in lora["image_defaults"].items():
+            if key in _SD_NATIVE_PARAM_PATHS and _SD_NATIVE_PARAM_PATHS[key] not in given:
+                data[key] = str(value) if as_text else value
+    return image_loras.for_the_engine([lora for lora in chosen.values() if lora["strength"]])
+
+
 def start_edit_from_scratch(data: dict[str, Any], model_name: str) -> None:
     """Let an instruction model draw the edit new instead of painting over the photo.
 
@@ -7887,6 +7932,65 @@ async def get_image_capabilities() -> JSONResponse:
     return JSONResponse(content={**caps, "native": True})
 
 
+@app.get("/v1/images/loras")
+async def list_image_loras(model: str = "") -> JSONResponse:
+    """The installed LoRAs and what each is for; with ``model``, whether it works with that one."""
+    found = await asyncio.to_thread(image_loras.installed, lora_folder())
+    own = image_model_loras(model) if model else []
+    return JSONResponse(
+        content={
+            "loras": [
+                {**lora, "fits": image_loras.fits(lora, model) if model else None, "always_on": lora["name"] in own}
+                for lora in found
+            ],
+            "most_at_once": image_loras.MOST_AT_ONCE,
+        }
+    )
+
+
+@app.post("/v1/images/loras")
+async def add_image_lora(request: Request) -> JSONResponse:
+    """Download a LoRA from Hugging Face: ``link`` to its file, and what is known about it."""
+    try:
+        body = await request.json()
+        link, name = image_loras.from_link(str(body.get("link") or ""), str(body.get("name") or ""))
+        notes = image_loras.notes_from(body)
+    except (AttributeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    folder = lora_folder()
+    folder.mkdir(parents=True, exist_ok=True)
+    if (folder / f"{name}.safetensors").exists():
+        raise HTTPException(status_code=409, detail=f"There already is a LoRA named {name}.")
+    part = folder / f".{name}.{uuid.uuid4().hex[:8]}.part"
+    try:
+        async with (
+            httpx.AsyncClient(transport=router_transport(), follow_redirects=True, timeout=60.0) as client,
+            client.stream("GET", link) as answer,
+        ):
+            if answer.status_code != 200:
+                raise HTTPException(
+                    status_code=502, detail=f"Hugging Face answered {answer.status_code} for this file."
+                )
+            size = 0
+            with open(part, "wb") as out:
+                async for piece in answer.aiter_bytes(1 << 20):
+                    size += len(piece)
+                    if size > image_loras.LARGEST or shutil.disk_usage(folder).free < image_loras.KEEP_FREE:
+                        raise HTTPException(status_code=413, detail="The file is too large for the space there is.")
+                    await asyncio.to_thread(out.write, piece)
+        with open(part, "rb") as file:
+            start = file.read(16 << 20)
+        if not image_loras.looks_like_a_lora(start, size):
+            raise HTTPException(status_code=400, detail="This file is not a LoRA.")
+        image_loras.write_notes(folder / f"{name}.json", notes)
+        os.replace(part, folder / f"{name}.safetensors")
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="The download from Hugging Face broke off.") from exc
+    finally:
+        part.unlink(missing_ok=True)
+    return JSONResponse(content={"name": name, "bytes": size}, status_code=201)
+
+
 @app.get("/v1/images/presets")
 async def get_image_presets() -> JSONResponse:
     """Returns curated presets for realistic photo editing and flyer text generation."""
@@ -7988,6 +8092,10 @@ async def edit_images(request: Request) -> Response:
     if str(data.get("size") or "auto").strip().lower() == "auto":
         photo = next((part[1] for key, part in files if key in ("image", "image[]")), b"")
         data["size"] = size_like_the_photo(photo)
+    try:
+        loras = settle_loras(data, requested_model, as_text=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     fill_image_defaults(data, requested_model, as_text=True)
     start_edit_from_scratch(data, requested_model)
     data["prompt"] = name_pictures_like_the_model(str(data.get("prompt") or ""), requested_model, image_count)
@@ -8038,6 +8146,8 @@ async def edit_images(request: Request) -> Response:
             data["response_format"] = "b64_json"
 
         native_params = extract_sd_native_params(data)
+        if loras:
+            native_params["lora"] = loras
         if await get_sd_capabilities() is not None:
             data["prompt"] = apply_sd_native_params(str(data.get("prompt", "")), native_params)
         else:
@@ -8189,6 +8299,10 @@ async def generate_images(request: Request) -> JSONResponse:
 
     # Left out or null, as every tool of a workspace sends it: the household's own.
     requested_model = payload["model"] = payload.get("model") or default_image_model()
+    try:
+        loras = settle_loras(payload, requested_model)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     fill_image_defaults(payload, requested_model)
 
     # Claim the SD slot BEFORE ensure/load so unload_sd_model() cannot restart
@@ -8209,6 +8323,8 @@ async def generate_images(request: Request) -> JSONResponse:
         # actually reads (see extract_sd_native_params). Without this, steps, CFG,
         # seed, sampler and the negative prompt are accepted and then ignored.
         native_params = extract_sd_native_params(payload)
+        if loras:
+            native_params["lora"] = loras
         if native_params and await get_sd_capabilities() is not None:
             payload = {k: v for k, v in payload.items() if k not in _SD_NATIVE_PARAM_PATHS}
             payload["prompt"] = apply_sd_native_params(str(payload.get("prompt", "")), native_params)
@@ -8420,8 +8536,18 @@ async def admin_sd_health():
 @app.post("/admin/sd/unload")
 async def admin_sd_unload():
     """Manually request to unload the Stable Diffusion model."""
-    async with backend_swap_lock:
-        success = await unload_sd_model()
+    while True:
+        # Wait before taking the lock: a picture whose turn comes needs that lock to load its
+        # model, and with both waiting for each other nothing worked any more (Dec 2026).
+        async with active_sd_requests_lock:
+            while active_sd_requests > 0:
+                await active_sd_requests_lock.wait()
+        async with backend_swap_lock:
+            async with active_sd_requests_lock:
+                if active_sd_requests > 0:
+                    continue
+            success = await _unload_sd_now()
+        break
     if success:
         return {"status": "success", "message": "Stable Diffusion model evicted."}
     else:
