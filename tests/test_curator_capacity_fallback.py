@@ -527,6 +527,43 @@ def test_a_local_model_runs_only_when_every_remote_route_is_spent(
     assert store.fetchall("SELECT * FROM leases WHERE owner_id=?", (job_id,)) == []
 
 
+@pytest.mark.parametrize(("in_memory", "asked", "runs"), [
+    ({"another-model"}, None, False), (set(), None, False), ({CAPABLE_LOCAL.split("/", 1)[-1]}, None, True),
+    (None, None, True), ({"another-model"}, CAPABLE_LOCAL, True),
+])
+def test_curator_does_not_throw_the_households_model_off_the_cards(store, tmp_path, monkeypatch, in_memory, asked, runs):
+    """24 December 2026: its jobs loaded four other local models and the voice assistant took a minute to answer."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("curator.supervisor.chat_models_in_memory", lambda: in_memory)
+    worktree = init_worktree(tmp_path / "wt")
+
+    launched = []
+
+    def launcher(*args, **kwargs):
+        launched.append("run")
+        raise RuntimeError("stop here: only the choice of route is under test")
+
+    leases = LeaseManager(store)
+    leases.set_capacity("local:single-gpu", 1)
+    local = local_route_row(CAPABLE_LOCAL, concurrency_group="local:single-gpu")
+    seed_route(store, local["id"], native_id=CAPABLE_LOCAL)
+    supervisor = SupervisorFor(store, FakeHarness(worktree=worktree), launcher, Clock(), leases)
+    brief = tmp_path / "brief.md"
+    brief.write_text("fix the parser\n", encoding="utf-8")
+    job_id = supervisor.create_job(
+        worktree=worktree, brief_path=str(brief), kind="backend_agentic", requested_model=asked)
+    selection = selection_for([local])
+    selection.constraints = SimpleNamespace(requested_native_id=asked)
+    result = {}
+    with contextlib.suppress(RuntimeError):
+        result = supervisor.run(job_id, selection)
+    assert bool(launched) is runs
+    if not runs:
+        assert result["status"] == "requeued" and result["retry_after_s"] > 0
+        assert supervisor.job(job_id)["state"] == "queued"
+    assert store.fetchall("SELECT * FROM leases WHERE owner_id=?", (job_id,)) == []
+
+
 def test_a_job_whose_routes_all_cool_down_for_hours_waits_and_does_not_fail(store, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     clock = Clock()
