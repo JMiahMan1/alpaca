@@ -4095,7 +4095,12 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             if prompt_too_large:
                 self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": tried, "reason": "prompt_too_large"})
                 return {"status": "prompt_too_large", "reviewer_model": None, "tried": tried}
-            self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": tried})
+            # Nobody looked at the work: this does not count as one of the tries a review has.
+            full = all(entry["error"] in ROUTE_COOLDOWN_STATES for entry in tried)
+            self.supervisor.emit(
+                job_id, "AI_REVIEW_EXHAUSTED",
+                {"job_id": job_id, "tried": tried, **({"reason": "reviewers full"} if full else {})},
+            )
             return {"status": "reviewer_failed", "reviewer_model": None, "tried": tried}
         finally:
             try:

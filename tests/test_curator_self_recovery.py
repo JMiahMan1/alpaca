@@ -208,3 +208,15 @@ def test_later_tries_ask_for_another_way(world):
     row = dict(job())
     assert "different way" not in sr.continue_brief(row, "stalled", 0)
     assert "different way" in sr.continue_brief(row, "stalled", sr.RETHINK_AFTER)
+
+
+def test_full_reviewers_do_not_use_up_the_tries_of_a_review(world):
+    store, job, event, *_ = world
+    row = job(state="awaiting_review")
+    event("ATTEMPT_STARTED", NOW - 90000)
+    for _ in range(sr.MAX_REVIEW_RETRIES + 3):
+        event("AI_REVIEW_EXHAUSTED", NOW - 80000, reason="reviewers full")
+    assert sr.needs_review(store, row, NOW)
+    for _ in range(sr.MAX_REVIEW_RETRIES):
+        event("AI_REVIEW_EXHAUSTED", NOW - 70000)
+    assert not sr.needs_review(store, row, NOW)

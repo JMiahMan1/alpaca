@@ -132,3 +132,20 @@ def test_what_the_provider_said_is_kept_and_not_called_an_empty_answer(review, m
 def test_only_a_note_about_the_model_is_not_a_refusal():
     worked = SimpleNamespace(stdout="", stderr="> build · some-model", returncode=0)
     assert CuratorAPI._reviewer_said(worked) == ""
+
+
+def test_when_every_provider_is_full_the_job_only_waits(review, monkeypatch):
+    monkeypatch.setattr(CuratorAPI, "_rest_the_route", lambda *_a: None)
+    full = SimpleNamespace(stdout="", stderr="Rate limit exceeded. Please retry in 39s", returncode=1)
+    emitted = []
+    keep = CuratorAPI.ai_review_job
+
+    def watched(self, job_id):
+        emit = self.supervisor.emit
+        self.supervisor.emit = lambda job, kind, payload: (emitted.append((kind, payload)), emit(job, kind, payload))[1]
+        return keep(self, job_id)
+
+    monkeypatch.setattr(CuratorAPI, "ai_review_job", watched)
+    result, *_ = review([full, full], messages=[{"type": "user"}])
+    assert result["status"] == "reviewer_failed"
+    assert [p["reason"] for kind, p in emitted if kind == "AI_REVIEW_EXHAUSTED"] == ["reviewers full"]
