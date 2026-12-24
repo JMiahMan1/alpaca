@@ -3414,12 +3414,13 @@ class CuratorAPI:
             }
 
         if verdict["verdict"] == "rejected":
-            # AI reviewer rejected: record rejection, mark job rejected, auto-continue if rounds remain.
+            # AI reviewer rejected: record the reason, keep the work, and either
+            # continue automatically (like a fixup) or escalate to a person.
             round_number = self._next_review_round(job_id)
-            reason = verdict.get("summary") or verdict.get("issues", [{}])[0].get("detail", "") or "rejected by AI"
+            reason = verdict.get("summary") or (verdict.get("issues") or [{}])[0].get("detail", "") or "rejected by AI"
             issues = verdict.get("issues") or []
 
-            # Record the AI rejection in reviews table
+            # Record the AI rejection in reviews table (reason always present).
             note = f"[AI rejected by {reviewer_model}] {reason}"
             self.store.execute(
                 "INSERT INTO reviews (job_id, round, decision, diff_sha, reviewer_route_id, ci_evidence_json, created_at)"
@@ -3433,31 +3434,63 @@ class CuratorAPI:
                 {"reviewer_model": reviewer_model, "reason": reason, "issues": issues, "summary": verdict.get("summary") or ""},
             )
 
+            # Persist rejection facts on the job row so the reason/work are never
+            # lost. The payload is only surfaced while state == 'rejected'.
+            now = utc_now_iso()
+            self.store.execute(
+                "UPDATE jobs SET rejection_reason=?, rejection_by=?, rejection_at=?, work_kept_json=?, updated_at=?"
+                " WHERE id=?",
+                (reason, f"ai:{reviewer_model}", now, self._work_snapshot_json(job_id), now, job_id),
+            )
+
             # Count prior AI fixup rounds for this job.
             prior_rounds = 0
             for event in self.store.events(job_id):
                 if event["type"] == "AI_FIXUP_QUEUED" or event.get("payload", {}).get("fixup_round"):
                     prior_rounds = max(prior_rounds, int((event.get("payload") or {}).get("fixup_round") or 0))
 
-            # Auto-continue with the rejection reason under the round limit
+            # Auto-continue with the rejection reason under the round limit.
             if auto_fixup and prior_rounds < max_fixup_rounds and on_queue_fixup is not None and worktree:
+                # Keep uncommitted work before the next worker takes over.
+                try:
+                    status = subprocess.run(
+                        ["git", "-C", worktree, "status", "--porcelain"],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    if status.stdout.strip():
+                        subprocess.run(["git", "-C", worktree, "add", "-A", "."], capture_output=True, timeout=30)
+                        subprocess.run(
+                            ["git", "-C", worktree, "commit", "--allow-empty", "-m", "WIP: rejected by reviewer"],
+                            capture_output=True, text=True, timeout=60,
+                        )
+                except Exception:
+                    pass
+
                 fixup_round = prior_rounds + 1
-                # Build a rejection brief that includes the reason and issues
+                # Follow-up brief: rejection reason first, then the concrete issues.
                 brief_path_out = str(Path(worktree) / ".curator-reports" / f"fixup-round-{fixup_round}.md")
-                rejection_note = f"## AI-rejected job\n\nReason: {reason}\n\n"
+                lines = [
+                    "## AI-rejected job",
+                    "",
+                    f"Reason: {reason}",
+                    "",
+                ]
                 if issues:
-                    rejection_note += "**Issues:**\n"
+                    lines.append("**Issues:**")
                     for i, issue in enumerate(issues, 1):
-                        sev = issue.get("severity", "medium")
-                        f = issue.get("file", "general")
-                        d = issue.get("detail", "")
-                        rejection_note += f"{i}. [{sev}] {f}: {d}\n"
-                    rejection_note += "\n"
-                rejection_note += f"**Reviewer:** {reviewer_model}\n"
+                        sev = (issue or {}).get("severity", "medium")
+                        f = (issue or {}).get("file", "general")
+                        d = (issue or {}).get("detail", "")
+                        lines.append(f"{i}. [{sev}] {f}: {d}")
+                    lines.append("")
+                lines.append(f"**Reviewer:** {reviewer_model}")
+                lines.append("")
+                lines.append("Continue in this same worktree and session. Fix the issues above, then finish the original brief.")
+                lines.append("")
                 reject_verdict = {"verdict": "rejected", "summary": reason, "issues": issues}
                 write_fixup_brief(job, reviewer_model, reject_verdict, brief_path_out)
-                # Prepend rejection reason to brief
-                Path(brief_path_out).write_text(rejection_note + Path(brief_path_out).read_text(encoding="utf-8"), encoding="utf-8")
+                original = Path(brief_path_out).read_text(encoding="utf-8", errors="replace")
+                Path(brief_path_out).write_text("\n".join(lines) + "\n" + original, encoding="utf-8")
 
                 self.store.append_event(
                     job_id,
@@ -3479,8 +3512,11 @@ class CuratorAPI:
                     "rejected": True,
                 }
 
-            # Escalate to human review: set to awaiting_review
-            self.record_review(job_id, "rejected", reason)
+            # Escalate to human review: mark rejected with the reason kept.
+            self.store.execute(
+                "UPDATE jobs SET state='rejected', updated_at=? WHERE id=?",
+                (now, job_id),
+            )
             return {
                 "status": "issues_noted",
                 "reviewer_model": reviewer_model,

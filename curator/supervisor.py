@@ -1338,6 +1338,30 @@ class Supervisor:
         worktree and session it goes on in.
         """
         brief = Path(brief_path)
+        # A rejected job in this worktree carries a reason the next worker must
+        # read. If this new job is not already an explicit continue of that job,
+        # carry the reason to the top of its brief once (best effort).
+        if brief.is_file() and not continues_job_id:
+            try:
+                row = self.store.fetchone(
+                    "SELECT rejection_reason FROM jobs WHERE worktree=? AND state='rejected'"
+                    " AND rejection_reason IS NOT NULL AND TRIM(rejection_reason)!=''"
+                    " ORDER BY updated_at DESC LIMIT 1",
+                    (canonical(worktree),),
+                )
+                reason = ((row or {}).get("rejection_reason") or "").strip()
+                if reason:
+                    text = brief.read_text(encoding="utf-8", errors="replace")
+                    needle = " ".join(reason.lower().split())
+                    if needle and needle not in " ".join(text.lower().split()):
+                        carried = (
+                            "## Rejection reason carried forward\n\n"
+                            f"{reason}\n\n"
+                            "Fix this before the rest of the brief.\n\n"
+                        )
+                        brief.write_text(carried + text, encoding="utf-8")
+            except Exception:
+                pass
         brief_sha = hashlib.sha256(brief.read_bytes()).hexdigest() if brief.is_file() else ""
         job_id = new_id("job")
         now = utc_now_iso()
