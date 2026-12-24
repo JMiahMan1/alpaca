@@ -125,3 +125,26 @@ def test_result_record_has_all_keys():
     for key in ("harness", "model", "task", "result", "seconds", "tokens",
                 "files_changed", "claimed_success"):
         assert key in rec
+
+
+def test_a_change_the_worker_committed_itself_is_still_reported():
+    class Committer(FakeHarness):
+        def run(self, model, prompt, *, cwd, log_path=None, session_id=None):
+            handle = super().run(model, prompt, cwd=cwd)
+            (Path(cwd) / "notes.txt").write_text("not asked for")
+            subprocess.run(["git", "add", "-A"], cwd=cwd, check=True)
+            subprocess.run(["git", "-c", "user.email=w@local", "-c", "user.name=w", "commit", "-qm", "mine"], cwd=cwd, check=True)
+            return handle
+
+    record = run_task(Committer("fix_bug_off_by_one"), "fix_bug_off_by_one", "free/model", 5)
+    assert record["result"] == "passed"
+    assert record["files_changed"] == ["notes.txt"]
+
+
+def test_the_folder_stays_when_asked_for():
+    record = run_task(FakeHarness("fix_bug_off_by_one"), "fix_bug_off_by_one", "free/model", 5, keep=True)
+    folder = Path(record["folder"])
+    try:
+        assert (folder / "work" / "math_utils.py").is_file()
+    finally:
+        shutil.rmtree(folder)

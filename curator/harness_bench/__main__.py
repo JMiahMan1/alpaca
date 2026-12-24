@@ -51,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=600.0,
         help="per-run time limit in seconds (default: 600)",
     )
-    parser.add_argument("--keep-log", action="store_true", help="retain the temp work folder for debugging")
+    parser.add_argument("--keep-log", action="store_true", help="keep the work folder and the harness log, and print where they are")
     return parser
 
 
@@ -65,16 +65,6 @@ def _range(values: list[float]) -> str:
     if len(values) == 1:
         return _fmt_seconds(values[0])
     return f"{_fmt_seconds(min(values))}-{_fmt_seconds(max(values))}"
-
-
-def _row(harness: str, task: str, model: str, records: list[dict[str, Any]]) -> str:
-    valid = [r for r in records if r["result"] != "no_result"]
-    passed = sum(1 for r in valid if r["result"] == "passed")
-    seconds = [r["seconds"] for r in valid]
-    return (
-        f"{harness:<10} {task:<24} {len(valid):>4} {passed}/{len(valid):<2} "
-        f"{_range(seconds):<22} {_fmt_model(model)}"
-    )
 
 
 def _fmt_model(model: str) -> str:
@@ -111,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
     for harness_name, harness in harnesses.items():
         records = []
         for run_index in range(1, args.runs + 1):
-            record = run_task(harness, task_dir, args.model, args.time_limit)
+            record = run_task(harness, task_dir, args.model, args.time_limit, keep=args.keep_log)
             record["run"] = run_index
             records.append(record)
         overall[harness_name] = records
@@ -130,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(line)
         for record in records:
-            note = []
+            note = [f"kept in {record['folder']}"] if record.get("folder") else []
             if record["result"] == "no_result":
                 note.append(f"no_result ({record['reason']})")
             if record["reason"] and record["result"] != "no_result":

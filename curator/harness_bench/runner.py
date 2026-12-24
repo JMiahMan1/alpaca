@@ -44,8 +44,6 @@ from curator.pricing import extract_session_tokens
 
 TASKS_DIR = Path(__file__).resolve().parents[1] / "harness_bench" / "tasks"
 
-_QUIET_RE = re.compile(r"^\s*$")
-
 #: Files each task asks the worker to create or modify. A change to any other
 #: file is a change the task did not ask for.
 _ASKED_FILES: dict[str, set[str]] = {
@@ -98,24 +96,13 @@ def _noise(path: str) -> bool:
     return bool(_NOISE_RE.search(path))
 
 
-def _git_changed(worker: Path) -> list[str]:
-    try:
-        result = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=worker, capture_output=True, text=True, timeout=30,
-        )
-    except Exception:
-        return []
-    if result.returncode != 0:
-        return []
-    changed: list[str] = []
-    for line in result.stdout.splitlines():
-        entry = line[3:].strip() if len(line) >= 3 else line.strip()
-        if " -> " in entry:
-            entry = entry.split(" -> ")[-1].strip()
-        if entry:
-            changed.append(entry)
-    return sorted(set(changed))
+def _git_changed(worker: Path, start: str) -> list[str]:
+    """Files that differ from the ``start`` commit, also when the worker committed them itself."""
+    changed: set[str] = set()
+    for args in (["diff", "--name-only", start], ["ls-files", "--others", "--exclude-standard"]):
+        result = subprocess.run(["git", *args], cwd=worker, capture_output=True, text=True, timeout=30, check=True)
+        changed.update(line for line in result.stdout.splitlines() if line)
+    return sorted(changed)
 
 
 def _parse_junit(junit: Path):
@@ -181,6 +168,7 @@ def run_task(
     time_limit: float,
     *,
     tasks_dir: Path | None = None,
+    keep: bool = False,
 ) -> dict[str, Any]:
     """Run ``task`` (a task folder name or Path) through ``harness``.
 
@@ -223,6 +211,8 @@ def run_task(
             ],
             cwd=worker, check=True,
         )
+
+        start = subprocess.run(["git", "rev-parse", "HEAD"], cwd=worker, check=True, capture_output=True, text=True).stdout.strip()
 
         prompt = _prompt_for(brief)
         started = time.time()
@@ -317,7 +307,7 @@ def run_task(
             record["result"] = "no_result"
             return record
 
-        changed = _git_changed(worker)
+        changed = _git_changed(worker, start)
         asked = _ASKED_FILES.get(task.name, set())
         not_asked = sorted(
             p for p in changed
@@ -338,4 +328,7 @@ def run_task(
             )
         return record
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        if keep:
+            record["folder"] = str(tmp)
+        else:
+            shutil.rmtree(tmp, ignore_errors=True)
