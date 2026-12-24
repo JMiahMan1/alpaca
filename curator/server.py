@@ -86,7 +86,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import __version__, self_recovery
+from . import __version__, leftovers, self_recovery
 from .api import (
     HARNESS_NAMES,
     LOG_TAIL_DEFAULT,
@@ -985,6 +985,13 @@ def create_app(
             threading.Thread(
                 target=watchdog_loop, args=(stop_sweep, watchdog_s), name="curator-watchdog", daemon=True
             ).start()
+        # Commands a job left running keep a processor core busy for days.
+        leftovers_s = float(os.environ.get("CURATOR_LEFTOVERS_S") or 30)
+        if leftovers_s > 0:
+            threading.Thread(
+                target=leftovers.sweep_loop, args=(stop_sweep, leftovers_once, leftovers_s),
+                name="curator-leftovers", daemon=True,
+            ).start()
         # Maintenance drain loop: its own thread (not the watchdog). At the
         # deadline it stops each running job through stop_for_maintenance.
         threading.Thread(
@@ -1688,6 +1695,11 @@ def create_app(
                 log.exception("curator self-recovery failed")
             if stop.wait(interval):
                 return
+
+    def leftovers_once() -> list[dict[str, Any]]:
+        return leftovers.stop_leftovers(
+            [str(root) for root in worktree_roots()], leftovers.busy_folders(curator.store, TERMINAL_STATES)
+        )
 
     def maintenance_loop(stop: threading.Event, interval: float = 1.0) -> None:
         """Own thread: at drain deadline stop each running job for maintenance."""
