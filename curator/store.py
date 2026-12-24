@@ -754,6 +754,14 @@ def _migration_021(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_022(conn: sqlite3.Connection) -> None:
+    # The work-done tally groups by project. The folder name is not the
+    # project: "SharedLLM-tf-1" and "SharedLLM-mail-setup" are one project,
+    # so the repository of the worktree is saved on the job at creation and
+    # the tally reads it, which also works after the folder is gone.
+    conn.executescript("ALTER TABLE jobs ADD COLUMN project TEXT;")
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -776,6 +784,7 @@ _MIGRATIONS: Sequence = (
     _migration_019,
     _migration_020,
     _migration_021,
+    _migration_022,
 )
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API
