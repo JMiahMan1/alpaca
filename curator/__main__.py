@@ -76,7 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--harness",
         default="opencode",
-        choices=list(HARNESS_NAMES),
+        choices=[n for n in HARNESS_NAMES if HARNESS_REGISTRY[n].can_run_job],
         help="harness the job runs on (default: opencode)",
     )
 
