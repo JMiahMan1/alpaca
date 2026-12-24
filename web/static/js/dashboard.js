@@ -493,7 +493,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Advanced engine settings shared by the generation panels. Only keys the
     // user actually set are returned, so the model's own defaults stand.
     function collectSdAdvancedSettings() {
-        const settings = window.sdLoras ? window.sdLoras.fields() : {};
+        const settings = globalThis.sdLoras?.fields() || {};
         if (!sdCapabilities) return settings;
         const value = id => {
             const el = document.getElementById(id);
@@ -587,7 +587,7 @@ document.addEventListener('DOMContentLoaded', () => {
             showModelDefaults();
             sel.addEventListener('change', () => updateSDUIForModel(sel.value));
             if (sel.value) updateSDUIForModel(sel.value);
-            if (window.sdLoras) window.sdLoras.refresh();
+            globalThis.sdLoras?.refresh();
 
             // Populate Vision & Synthesis model selectors in Image-to-Prompt Assistant
             const visionSel = document.getElementById('sd-promptgen-vision-model');
@@ -2214,7 +2214,7 @@ document.addEventListener('DOMContentLoaded', () => {
             fd.append('n', '1');
             fd.append('seed', String(seed));
             fd.append('output_format', 'png');
-            Object.entries(window.sdLoras ? window.sdLoras.fields() : {}).forEach(([k, v]) => fd.append(k, v));
+            Object.entries(globalThis.sdLoras?.fields() || {}).forEach(([k, v]) => fd.append(k, v));
             sdRecipeBtn.disabled = true;
             let progressTimer = null;
             const progressStart = Date.now();
