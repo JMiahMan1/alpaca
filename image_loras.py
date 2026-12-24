@@ -2,7 +2,8 @@
 
 They lie in one folder as ``<name>.safetensors``. Next to one may lie ``<name>.json`` with what
 people and programs need to know about it: ``label``, ``about``, ``models`` (parts of the names
-of the models it was made for), ``strength``, ``words`` (what the prompt must begin with) and
+of the models it was made for), ``strength``, ``words`` (what the prompt must begin with),
+``with`` (names of others that come along, such as one that needs fewer steps) and
 ``image_defaults`` (steps and guidance it needs).
 """
 
@@ -47,6 +48,7 @@ def installed(folder: Path) -> list[dict[str, Any]]:
                 "models": [str(part) for part in notes.get("models") or []],
                 "strength": float(notes.get("strength") or 1.0),
                 "words": str(notes.get("words") or ""),
+                "with": [str(name) for name in notes.get("with") or []],
                 "image_defaults": dict(notes.get("image_defaults") or {}),
                 "bytes": file.stat().st_size,
             }
@@ -104,6 +106,9 @@ def choose(value: Any, folder: Path, model: str) -> list[dict[str, Any]]:
         if not -STRONGEST <= strong <= STRONGEST:
             raise ValueError(f"The strength of {name} must lie between {-STRONGEST} and {STRONGEST}.")
         chosen[name] = {**lora, "strength": strong}
+    for name in [other for lora in chosen.values() if lora["strength"] for other in lora["with"]]:
+        if name in there and fits(there[name], model):
+            chosen.setdefault(name, there[name])
     if len(chosen) > MOST_AT_ONCE:
         raise ValueError(f"At most {MOST_AT_ONCE} LoRAs work together.")
     return list(chosen.values())

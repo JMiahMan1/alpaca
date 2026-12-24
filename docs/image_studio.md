@@ -65,7 +65,8 @@ as large as the band allows and is broken into lines when needed; `erase=0` keep
 A LoRA is a small file that teaches a picture model one more thing. They lie in
 `.alpaca-router/companions/lora/` as `<name>.safetensors`; `<name>.json` beside it says what people
 and programs need to know: `label`, `about`, `models` (parts of the names of the models it fits),
-`strength`, `words` (what the prompt must begin with) and `image_defaults` (such as `steps`).
+`strength`, `words` (what the prompt must begin with), `with` (others that come along) and
+`image_defaults` (such as `steps`).
 
 - In the Image Studio: "Add-ons (LoRA)" in the create, change-one-thing and edit panels. Only those
   that fit the chosen model are shown. "Add one from Hugging Face" downloads another.
