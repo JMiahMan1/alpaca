@@ -107,6 +107,26 @@ def _largest_fit(draw: Any, text: str, path: str | None, width: float, height: i
         size = max(8, int(size * 0.94))
 
 
+def _luminance(rgb: Any) -> Any:
+    c = np.asarray(rgb, dtype="float64")[..., :3] / 255
+    c = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    return c @ np.array([0.2126, 0.7152, 0.0722])
+
+
+def _outline_for(image: Image.Image, box: tuple[int, int, int, int], color: tuple[int, int, int]) -> Any:
+    """Black or white for the edge of the letters when part of the picture behind them is too close in
+    brightness to read them (contrast below 3 to 1, the usual minimum for large text), else None."""
+    behind = np.asarray(image.crop(box).convert("RGB"))
+    if not behind.size:
+        return None
+    ink = float(_luminance(color))
+    there = _luminance(behind)
+    contrast = (np.maximum(there, ink) + 0.05) / (np.minimum(there, ink) + 0.05)
+    if np.mean(contrast < 3) < 0.1:
+        return None
+    return (0, 0, 0) if ink > 0.18 else (255, 255, 255)
+
+
 def draw_text(
     image: Image.Image,
     text: str,
@@ -136,5 +156,8 @@ def draw_text(
     if align == "left":
         x = 0.0
     y = (y0 + y1) / 2 - th / 2 - bbox[1]
-    draw.text((x, y), text, font=font, fill=color, align=align)
+    box = (int(x + bbox[0]), int(y + bbox[1]), int(x + bbox[2]) + 1, int(y + bbox[3]) + 1)
+    outline = _outline_for(out, box, color)
+    width = max(1, round(getattr(font, "size", th) / 22)) if outline else 0
+    draw.text((x, y), text, font=font, fill=color, align=align, stroke_width=width, stroke_fill=outline)
     return out

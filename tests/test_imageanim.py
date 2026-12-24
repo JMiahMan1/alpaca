@@ -646,3 +646,18 @@ def test_the_docstring_still_explains_why_seeding_does_not_animate():
     assert "still" in doc and "animate" in doc
 
 
+
+
+def test_a_soft_sky_in_a_gif_is_blended_and_still_parts_stay_still():
+    ramp = np.linspace(0, 255, 256)[None, :, None] * np.ones((64, 1, 3))
+    ramp[..., 0], ramp[..., 2] = ramp[..., 0] * 0.6, 255 - ramp[..., 2] * 0.4
+    noise = np.random.default_rng(1).integers(0, 255, (64, 256, 3))
+    sky, later = (Image.fromarray(np.vstack([top, ramp]).astype("uint8")) for top in (noise, noise[::-1]))
+    out = Image.open(io.BytesIO(ia.frames_to_gif([sky, later])))
+    first = np.asarray(out.convert("RGB")).astype(int)
+    out.seek(1)
+    assert (np.asarray(out.convert("RGB"))[64:] == first[64:]).all()
+    # The mean over small tiles follows the ramp, where plain rounding makes steps.
+    tiles = first[64:].reshape(8, 8, 32, 8, 3).mean(axis=(1, 3))
+    wanted = ramp.reshape(8, 8, 32, 8, 3).mean(axis=(1, 3))
+    assert np.abs(tiles - wanted).mean() < 6
