@@ -235,6 +235,11 @@ RUNTIME_PROGRESS_S = 10 * 60
 RUNTIME_HARD_FACTOR = 3
 #: How many such nudges one route gets; after that it is left to work.
 MAX_NUDGES = 2
+#: Threshold for detecting a slow first word from a provider queue.
+#: When the last two steps each waited longer than this, the route is considered
+#: "queued" (slow first word) and the job is rotated to another free route.
+#: Configurable via CURATOR_SLOW_FIRST_WORD_S. Default 90 seconds.
+SLOW_FIRST_WORD_S = 90
 #: A model still streaming (a long planning step, stored empty until it ends)
 #: is not nudged for up to this much longer: a nudge interrupts the step and
 #: throws the plan away (Dec 2026: a 13 minute plan cut off just before it
@@ -551,6 +556,53 @@ def provider_wait(message: dict[str, Any] | None, now: float) -> str:
     except (TypeError, ValueError):
         until = 0.0
     return text if max(until, parse_reset(text, now) or 0.0) - now > PROVIDER_WAIT_S else ""
+
+
+def first_word_wait_s(message: dict[str, Any] | None, now: float) -> float:
+    """Calculate the wait time for a model's first word.
+
+    A step still waiting for its first word has no ``firstToken``.
+    Returns the wait time in seconds: (firstToken - created) / 1000 if firstToken
+    is present, else (now - created) / 1000 for a still-waiting step.
+    Returns 0 if the message has no time data or is missing required fields.
+
+    Times are in milliseconds as stored by OpenCode.
+    """
+    if not isinstance(message, dict):
+        return 0.0
+    time_data = message.get("time")
+    if not isinstance(time_data, dict):
+        return 0.0
+    created = time_data.get("created")
+    if not isinstance(created, (int, float)):
+        return 0.0
+    created_s = created / 1000.0
+    first_token = time_data.get("firstToken")
+    if isinstance(first_token, (int, float)):
+        return max(0.0, (first_token / 1000.0) - created_s)
+    # No firstToken yet: step is still waiting
+    return max(0.0, now - created_s)
+
+
+def steps_slow_first_word(messages: list[dict[str, Any]], now: float, threshold_s: float) -> tuple[int, float, float]:
+    """Check if the last two steps each waited longer than threshold for their first word.
+
+    Returns (count, wait1, wait2) where count is the number of slow steps (0, 1, or 2),
+    and wait1, wait2 are the wait times of the last two assistant steps in seconds.
+    If there are fewer than 2 assistant steps, count will be less than 2.
+    """
+    # Filter for assistant messages (the model's steps)
+    assistant_steps = [m for m in messages if isinstance(m, dict) and m.get("type") == "assistant"]
+    if len(assistant_steps) < 2:
+        return 0, 0.0, 0.0
+    # Get the last two assistant steps
+    last_two = assistant_steps[-2:]
+    waits = []
+    for msg in last_two:
+        wait = first_word_wait_s(msg, now)
+        waits.append(wait)
+    slow_count = sum(1 for w in waits if w > threshold_s)
+    return slow_count, waits[0], waits[1]
 
 
 class StallWatchdog:
@@ -1179,6 +1231,8 @@ class AttemptState:
     no_progress_terminated: bool = False
     #: The provider's refusal this attempt was silently waiting on.
     limit_text: str = ""
+    #: Set when the attempt ends due to slow first word on a queued route.
+    slow_route: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -3157,6 +3211,35 @@ class Supervisor:
                         ),
                     )
             if state.session_id:
+                # Check for slow first word: if the last two steps each waited longer than
+                # SLOW_FIRST_WORD_S for their first token, rotate to another free route.
+                slow_first_word_threshold = self.config.slow_first_word_s if hasattr(self.config, 'slow_first_word_s') else SLOW_FIRST_WORD_S
+                try:
+                    messages = self.harness.recent_messages(state.session_id, cwd=worktree, limit=20)
+                    slow_count, wait1, wait2 = steps_slow_first_word(messages, now, slow_first_word_threshold)
+                    if slow_count == 2:
+                        self.emit(
+                            job_id,
+                            "SLOW_ROUTE",
+                            {
+                                "native_id": state.entry.native_id,
+                                "session_id": state.session_id,
+                                "wait1_s": round(wait1, 1),
+                                "wait2_s": round(wait2, 1),
+                                "threshold_s": slow_first_word_threshold,
+                                "route_is_local": str(state.entry.route.get("privacy_class") or "") == "local",
+                                "named_route": state.entry.native_id == getattr(getattr(job, 'constraints', None), 'requested_native_id', None),
+                            },
+                        )
+                        self.harness.interrupt_session(state.session_id, cwd=worktree)
+                        if handle is not None:
+                            handle.terminate()
+                        # Return (restart=False, stall_exhausted=True) to fall through
+                        # without counting against attempt limits
+                        return False, True
+                except Exception:
+                    pass  # Evidence only; never fail the watch
+
                 decision = watchdog.evaluate(state.session_id, worktree)
                 if now - watchdog.last_change >= PROVIDER_WAIT_S:
                     waiting = provider_wait(self._last_message(job_id, state), now)

@@ -2553,3 +2553,68 @@ def get_cooling_routes(store: Store, now_epoch: float | None = None) -> list[str
         "SELECT route_id FROM route_health WHERE cooldown_until > ?", (now_iso,)
     )
     return [row["route_id"] for row in rows]
+
+
+def set_route_cooldown(
+    store: Store,
+    route_id: str,
+    cooldown_until_epoch: float,
+    *,
+    error_class: str = "slow_first_word",
+    detail: str = "",
+) -> None:
+    """Set a cooldown on a route for the specified duration.
+
+    This is used for special cases like slow first word detection, where
+    a route should be cooled regardless of a failure classification.
+    """
+    import time as _time
+
+    now = cooldown_until_epoch
+    now_iso = epoch_to_iso(now)
+
+    # Get the model_id and provider_id from the routes table for reference
+    route_row = store.fetchone("SELECT model_id, provider_id FROM routes WHERE id=?", (route_id,))
+    model_id = route_row["model_id"] if route_row else ""
+    provider_id = route_row["provider_id"] if route_row else ""
+
+    existing = store.fetchone("SELECT * FROM route_health WHERE route_id=?", (route_id,))
+    if existing:
+        # Update existing record, preserving failure_count and success_count
+        store.execute(
+            """UPDATE route_health SET
+               failure_count=?, success_count=?, last_failure_class=?, last_failure_at=?,
+               cooldown_until=?, updated_at=?
+               WHERE route_id=?""",
+            (
+                existing["failure_count"],
+                existing["success_count"],
+                error_class,
+                now_iso,
+                now_iso,
+                now_iso,
+                route_id,
+            ),
+        )
+    else:
+        # Create new record
+        store.execute(
+            """INSERT INTO route_health (id, route_id, model_id, provider_id, account_id,
+               failure_count, success_count, last_failure_class, last_failure_at,
+               cooldown_until, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                new_id("rh"),
+                route_id,
+                model_id,
+                provider_id,
+                None,
+                0,
+                0,
+                error_class,
+                now_iso,
+                now_iso,
+                now_iso,
+                now_iso,
+            ),
+        )
