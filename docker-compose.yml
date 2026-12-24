@@ -353,6 +353,8 @@ services:
       # displaced it. Empty = off. See "home model" in alpaca-proxy.py.
       PROXY_HOME_MODEL: "${PROXY_HOME_MODEL:-}"
       PROXY_HOME_MODEL_RETURN_S: "${PROXY_HOME_MODEL_RETURN_S:-60}"
+      # Containers that may use the home model but not load another one instead.
+      PROXY_HOME_MODEL_ONLY_CLIENTS: "${PROXY_HOME_MODEL_ONLY_CLIENTS:-alpaca-curator}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:

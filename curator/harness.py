@@ -510,6 +510,8 @@ class EventActivity:
 # A summary by a free model can take minutes; giving up means a new session.
 COMPACT_TIMEOUT_S = 240.0
 COMPACT_POLL_S = 3.0
+#: Without a limit OpenCode answers with the newest 50 only, and older ones were never cleaned up.
+SESSION_LIST_LIMIT = 5000
 SESSION_LIST_TRIES = 3
 SESSION_LIST_WAIT_S = 1.0
 
@@ -607,7 +609,7 @@ class OpenCodeClient:
         for attempt in range(SESSION_LIST_TRIES):
             if attempt:
                 time.sleep(SESSION_LIST_WAIT_S)
-            data = self.api_get("/api/session", cwd=cwd)
+            data = self.api_get(f"/api/session?limit={SESSION_LIST_LIMIT}", cwd=cwd)
             if isinstance(data, dict):
                 data = data.get("data")
             if isinstance(data, list):
