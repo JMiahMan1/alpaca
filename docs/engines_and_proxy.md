@@ -52,6 +52,16 @@ This document covers per-model engine routing, proxy internals, llama.cpp preset
 - **LOW** means a source in `_LOW_PRIORITY_SOURCES` (opencode, cline, shared-llm/raven, benchmark...) or `X-Priority: low`. A client that sends no `x-request-source` is NORMAL, so local coding agents must send one (opencode: `"headers": {"x-request-source": "opencode"}` on the provider).
 - `GET /admin/context?model=` reports a model's live `n_ctx`, `n_ctx_per_slot` and `slots` without loading it (only asks `/props?model=` when `router_model_state` says loaded; 30 s cache). Raven sizes its context from it.
 
+## Pictures, songs and people take turns
+
+A picture or a song gets both cards for itself; everything else waits in line, by priority.
+
+- A voice (`HIGH` and above) interrupts it. It is made again afterwards, see `VOICE_QUIET_S`.
+- Somebody who writes (above `LOW`) lets it finish and goes before the next one, however many are in
+  line. The cards stay with the people until no request was seen for `VOICE_QUIET_S` seconds, at most
+  `PEOPLE_TURN_S` (600). Background work (`LOW`) waits until the line is empty.
+- `/admin/runtime` has `cards_busy_with`: `picture`, `song` or null.
+
 ## llama.cpp Preset Keys (models.ini)
 
 - `llama-server --models-preset` **rejects keys that are not its own arguments and the container then crash-loops.** `web/app.py` holds `LLAMA_PRESET_KEYS`; `split_preset_settings()` sends only those to `models.ini` and everything else to the `<section>.profile.json` overlay, which the proxy and `llm_benchmark_suite.py` read alongside the ini. Saving a profile also sweeps a stale harness key out of the section.

@@ -125,6 +125,7 @@ from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_cavea
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route, write_fixup_brief
 from .scheduler import DISPATCH_RESCAN_S, JobDispatcher, urgency
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
+from .sessions import interrupt_leftovers
 from .shrink import reclaim_at_start, shrink_pass
 from .store import (
     MAX_REMINDER_METADATA_BYTES,
@@ -1030,6 +1031,7 @@ def create_app(
 
         resume_interrupted()
         stop_sweep = threading.Event()
+        threading.Thread(target=end_leftover_sessions, name="curator-leftover-sessions", daemon=True).start()
 
         interval = int(os.environ.get("CURATOR_SWEEP_S") or 0)
         if interval > 0:
@@ -1491,6 +1493,25 @@ def create_app(
             curator.store.maintenance_job_clear(job_id)
 
     app.state.resume_interrupted = resume_interrupted
+
+    started = time.time()
+
+    def end_leftover_sessions() -> list[str]:
+        """See ``sessions.interrupt_leftovers``. Best effort: a start must not hang on it."""
+        try:
+            ended = interrupt_leftovers(
+                curator.harness, begun=started, keep=curator.store.sessions_in_use(), cwd=str(Path.home())
+            )
+        except FileNotFoundError:  # no OpenCode on this machine, so nothing it could have left
+            return []
+        except Exception:
+            log.warning("curator start: could not look for abandoned sessions", exc_info=True)
+            return []
+        if ended:
+            log.info("curator start: ended %d sessions nobody waits for: %s", len(ended), ", ".join(ended))
+        return ended
+
+    app.state.end_leftover_sessions = end_leftover_sessions
 
     def resubmit_queued(job_id: str) -> bool:
         """Put a queued job the dispatcher lost back in front of it.

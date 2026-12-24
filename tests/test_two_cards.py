@@ -300,6 +300,7 @@ class _MusicServer:
             return httpx.Response(200 if self.there else 502, json={"status": "ok"})
         assert self.done == ["language models", "picture model"], "the cards are cleared before the song"
         assert proxy.active_sd_requests == 1, "language models wait while the song is made"
+        assert proxy.cards_busy_with() == "song"
         self.sent = json.loads(request.content)
         return httpx.Response(200, content=b"RIFFsong", headers={"X-Song": "e30=", "Content-Type": "audio/wav"})
 
@@ -359,6 +360,9 @@ def drawing(monkeypatch):
     monkeypatch.setattr(proxy, "_voice_heard", asyncio.Event())
     monkeypatch.setattr(proxy, "_voices_waiting", 0)
     monkeypatch.setattr(proxy, "_last_voice_at", float("-inf"))
+    monkeypatch.setattr(proxy, "_people_waiting", 0)
+    monkeypatch.setattr(proxy, "_last_person_at", float("-inf"))
+    monkeypatch.setattr(proxy, "active_requests", {})
     done, finish = [], asyncio.Event()
 
     def step(name):
@@ -423,6 +427,44 @@ async def test_a_picture_nobody_waits_for_any_more_stops(drawing):
     picture.cancel()
     with pytest.raises(asyncio.CancelledError):
         await picture
+
+
+@pytest.mark.asyncio
+async def test_a_chat_goes_before_the_next_picture_and_not_after_the_whole_line(drawing, monkeypatch):
+    """Ten pictures in line kept a workspace waiting for an hour; now it waits for one."""
+    done, finish, draw = drawing
+    proxy.active_sd_requests = 3  # one is drawn, two more are in line
+    first = asyncio.create_task(draw())
+    await asyncio.sleep(0.01)
+    chat = asyncio.create_task(_ask_the_model(proxy.PRIORITY_NORMAL))
+    background = asyncio.create_task(_ask_the_model(proxy.PRIORITY_LOW))
+    await asyncio.sleep(0.05)
+    assert done == ["draw"] and not chat.done(), "somebody who writes does not stop the picture"
+    assert proxy.cards_busy_with() == "picture"
+    finish.set()
+    await first
+    proxy.active_sd_requests = 2
+
+    second = asyncio.create_task(proxy.let_people_go_first())
+    await asyncio.wait_for(chat, timeout=2)
+    assert not second.done() and proxy.cards_busy_with() is None
+    proxy.active_requests["m"] = 1  # its answer is being written
+    await asyncio.sleep(0.2)
+    assert not second.done(), "the next picture waits for the answer"
+    proxy.active_requests["m"] = 0
+    await asyncio.wait_for(second, timeout=2)
+    assert not background.done() and proxy.cards_busy_with() == "picture", "background work goes last"
+    background.cancel()
+
+
+@pytest.mark.asyncio
+async def test_pictures_are_not_kept_waiting_for_ever_or_without_a_reason(drawing, monkeypatch):
+    await asyncio.wait_for(proxy.let_people_go_first(), timeout=0.05)
+    monkeypatch.setattr(proxy, "PEOPLE_TURN_S", 0.2)
+    monkeypatch.setattr(proxy, "_people_waiting", 1)
+    begun = asyncio.get_running_loop().time()
+    await asyncio.wait_for(proxy.let_people_go_first(), timeout=2)
+    assert asyncio.get_running_loop().time() - begun >= 0.2 and proxy._cards_lent_from is None
 
 
 def test_every_graphics_service_gets_every_card_and_no_setting_changes_that() -> None:

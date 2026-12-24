@@ -8113,6 +8113,7 @@ async def edit_images(request: Request) -> Response:
         # The turn starts before the model is checked: a request for another model restarts
         # the picture server, which killed the picture somebody else was waiting for.
         my_turn = await sd_execution_lock.acquire()
+        await let_people_go_first()
         await ensure_sd_model_loaded(requested_model)
         request_id = str(uuid.uuid4())[:8]
         register_active_request(
@@ -8241,6 +8242,7 @@ async def make_music(request: Request) -> Response:
     my_turn = False
     try:
         my_turn = await sd_execution_lock.acquire()
+        await let_people_go_first()
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(1800.0, connect=5.0), transport=router_transport()
         ) as client:
@@ -8263,6 +8265,7 @@ async def make_music(request: Request) -> Response:
                 clear,
                 lambda: client.post(f"{music_url}/song", content=body, headers={"Content-Type": "application/json"}),
                 lambda: client.delete(f"{music_url}/song"),
+                "song",
             )
     except httpx.HTTPError as exc:
         logger.error(f"music server: {exc!r}")
@@ -8313,6 +8316,7 @@ async def generate_images(request: Request) -> JSONResponse:
         # The turn starts before the model is checked: a request for another model restarts
         # the picture server, which killed the picture somebody else was waiting for.
         my_turn = await sd_execution_lock.acquire()
+        await let_people_go_first()
         await ensure_sd_model_loaded(requested_model)
 
         # Translate the OpenAI-shaped quality fields into the native block sd-server
@@ -9365,6 +9369,7 @@ async def admin_runtime():
 
     return {
         "home_model": HOME_MODEL,
+        "cards_busy_with": cards_busy_with(),
         "loaded_models": loaded,
         "loading_models": loading,
         "active_requests": active,
@@ -12021,7 +12026,15 @@ VOICE_QUIET_S = float(os.getenv("VOICE_QUIET_S", "25"))
 _voices_waiting = 0
 _voice_heard = asyncio.Event()
 _last_voice_at = float("-inf")
-_cards_lent_to_voice = False
+#: Somebody who writes does not stop a picture, but goes before the next one: without this a chat waited
+#: until every picture in line was finished (Dec 2026: the workspace gave up). Pictures wait at most this long.
+PEOPLE_TURN_S = float(os.getenv("PEOPLE_TURN_S", "600"))
+_people_waiting = 0
+_last_person_at = float("-inf")
+#: While a picture or song steps aside: the lowest priority that may use the cards.
+_cards_lent_from: int | None = None
+#: "picture" or "song" while one is being made.
+_cards_make: str | None = None
 
 
 class _SomebodySpeaks(Exception):
@@ -12032,9 +12045,21 @@ def _is_voice(priority: int | None = None) -> bool:
     return (_CURRENT_REQUEST_PRIORITY.get() if priority is None else priority) >= PRIORITY_HIGH
 
 
+def _is_person(priority: int | None = None) -> bool:
+    """Somebody waits for the answer: a voice or a chat, not background work."""
+    return (_CURRENT_REQUEST_PRIORITY.get() if priority is None else priority) > PRIORITY_LOW
+
+
 def _pictures_hold_the_cards(priority: int | None = None) -> bool:
-    """Whether a request has to wait for a picture or song. While one steps aside, voices do not."""
-    return active_sd_requests > 0 and not (_cards_lent_to_voice and _is_voice(priority))
+    """Whether a request has to wait for a picture or song. While one steps aside, those it steps aside for do not."""
+    if priority is None:
+        priority = _CURRENT_REQUEST_PRIORITY.get()
+    return active_sd_requests > 0 and not (_cards_lent_from is not None and priority >= _cards_lent_from)
+
+
+def cards_busy_with() -> str | None:
+    """What language models wait for right now: "picture", "song" or nothing."""
+    return (_cards_make or "picture") if active_sd_requests > 0 and _cards_lent_from is None else None
 
 
 async def _unless_somebody_speaks(making):
@@ -12052,22 +12077,68 @@ async def _unless_somebody_speaks(making):
     raise _SomebodySpeaks
 
 
-async def _let_them_speak(leave) -> None:
-    """Give the cards to the voices until the house is quiet. The caller keeps its turn among the pictures."""
-    global _cards_lent_to_voice, _last_voice_at
+async def _lend_the_cards(leave, lowest: int, needed) -> None:
+    """Give the cards to requests from this priority on for as long as ``needed()`` says.
+
+    The caller keeps its turn among the pictures.
+    """
+    global _cards_lent_from
     async with backend_swap_lock:
         await leave()
     try:
         async with active_sd_requests_lock:
-            _cards_lent_to_voice, _last_voice_at = True, time.monotonic()
+            _cards_lent_from = lowest
             active_sd_requests_lock.notify_all()
-        while _voices_waiting > 0 or time.monotonic() - _last_voice_at < VOICE_QUIET_S:
+        while needed():
             await asyncio.sleep(min(0.5, VOICE_QUIET_S))
     finally:
-        _cards_lent_to_voice = False
+        _cards_lent_from = None
 
 
-async def make_on_the_cards(prepare, make, leave):
+async def _let_them_speak(leave) -> None:
+    """Give the cards to the voices until the house is quiet."""
+    global _last_voice_at
+    _last_voice_at = time.monotonic()
+    await _lend_the_cards(
+        leave,
+        PRIORITY_HIGH,
+        lambda: _voices_waiting > 0 or time.monotonic() - _last_voice_at < VOICE_QUIET_S,
+    )
+
+
+async def let_people_go_first() -> None:
+    """Before a picture or song starts: whoever waited for the one before it gets an answer now.
+
+    An answer often needs several steps with short breaks between them, so the cards stay lent until
+    nobody was heard for a moment. After ``PEOPLE_TURN_S`` the picture has its turn all the same.
+    """
+    global _last_person_at
+    if not _people_waiting:
+        return
+    logger.info("Somebody waits for an answer: they go before the next picture or song.")
+    begun = _last_person_at = time.monotonic()
+
+    def needed() -> bool:
+        global _last_person_at
+        now = time.monotonic()
+        if _people_waiting > 0 or sum(active_requests.values()) > 0:
+            _last_person_at = now
+        return now - _last_person_at < VOICE_QUIET_S and now - begun < PEOPLE_TURN_S
+
+    await _lend_the_cards(_leave_picture_server, PRIORITY_LOW + 1, needed)
+
+
+async def make_on_the_cards(prepare, make, leave, what="picture"):
+    """See ``_make_on_the_cards``; meanwhile ``cards_busy_with()`` says ``what`` is made."""
+    global _cards_make
+    _cards_make = what
+    try:
+        return await _make_on_the_cards(prepare, make, leave)
+    finally:
+        _cards_make = None
+
+
+async def _make_on_the_cards(prepare, make, leave):
     """``make()`` with the cards to itself. A voice may interrupt it: ``leave()``, listen, ``prepare()``, again.
 
     The caller has put its model on the cards for the first try.
@@ -12088,6 +12159,9 @@ async def make_on_the_cards(prepare, make, leave):
 
 async def _leave_picture_server() -> None:
     global active_sd_model
+    async with vram_monitoring_lock:
+        if active_sd_model is None:
+            return
     await _unload_sd_now()
     async with vram_monitoring_lock:
         active_sd_model = None
@@ -12116,9 +12190,11 @@ async def ensure_sd_unloaded(engine: str | None = None, waiting_for: str | None 
         return
     if engine is not None and not await engines_share_a_card(engine, SD_ENGINE):
         return  # The picture model lives on another card and takes nothing from this one.
-    global _voices_waiting, _last_voice_at
+    global _voices_waiting, _last_voice_at, _people_waiting, _last_person_at
     if _is_voice():
         _last_voice_at = time.monotonic()
+    if _is_person():
+        _last_person_at = time.monotonic()
     while True:
         while active_sd_requests == 0 and _picture_break_left() > 0:
             async with _not_blocking_a_swap(waiting_for):
@@ -12127,12 +12203,17 @@ async def ensure_sd_unloaded(engine: str | None = None, waiting_for: str | None 
             if _is_voice():
                 _voices_waiting += 1
                 _voice_heard.set()
+            if _is_person():
+                _people_waiting += 1
             try:
                 async with _not_blocking_a_swap(waiting_for), active_sd_requests_lock:
                     while _pictures_hold_the_cards():
                         logger.info("Active Stable Diffusion requests in progress, waiting before LLM load...")
                         await active_sd_requests_lock.wait()
             finally:
+                if _is_person():
+                    _last_person_at = time.monotonic()
+                    _people_waiting -= 1
                 if _is_voice():
                     _last_voice_at = time.monotonic()
                     _voices_waiting -= 1

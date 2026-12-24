@@ -30,7 +30,7 @@ from . import self_recovery
 from .catalog import Catalog, RefreshReport
 from .compact import recheck_event_payload, selection_event_payload
 from .events import event_line
-from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
+from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient, session_created
 from .harnesses import (  # noqa: F401 (HARNESS_NAMES re-exported for server.py)
     HARNESS_NAMES,
     HARNESS_REGISTRY,
@@ -87,7 +87,7 @@ from .router import Router
 from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
 from .store import Store, env_flag, epoch_to_iso, iso_to_epoch, utc_now_iso
-from .supervisor import Supervisor, SupervisorConfig, _session_created, worker_report_path
+from .supervisor import Supervisor, SupervisorConfig, worker_report_path
 from .turned_back import TurnedBackMixin, diagnosis_at, has_new_approach, stop_at, turned_back_counts
 from .work import (
     WorkTallyMixin,
@@ -3453,7 +3453,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             begun = [
                 (created, str(row.get("id") or ""))
                 for row in self.harness.sessions_in_worktree(review_dir)
-                if (created := _session_created(row)) is not None and created >= since
+                if (created := session_created(row)) is not None and created >= since
             ]
             for _created, session_id in sorted(begun, reverse=True):
                 messages = self.harness.all_messages(session_id, cwd=review_dir)

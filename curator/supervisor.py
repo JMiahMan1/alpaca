@@ -43,6 +43,7 @@ from .harness import (
     message_fingerprint,
     message_parts,
     running_shell_tool_secs,
+    session_created,
     session_directory,
 )
 from .harness import session_id as raw_session_id
@@ -322,15 +323,6 @@ def fixup_prompt(brief_path: str, reasons: list[str], *, in_session: bool) -> st
         " command you ran to the number of tests that passed. Commit or remove every changed file, so git"
         " status is clean. Do not redo finished work."
     )
-
-
-def _session_created(raw: dict[str, Any]) -> float | None:
-    """When a harness session was created, in epoch seconds, if it says."""
-    created = (raw.get("time") or {}).get("created")
-    try:
-        return float(created) / 1000.0 if created else None
-    except (TypeError, ValueError):
-        return None
 
 
 #: Said to every worker at the start. Without it some models stop at the first
@@ -3653,7 +3645,7 @@ class Supervisor:
             for session in candidates:
                 if session.id in known:
                     continue
-                created = _session_created(session.raw)
+                created = session_created(session.raw)
                 if created is None or created >= state.started_at - 2.0:
                     fresh.append(session)
             candidates = fresh
