@@ -54,13 +54,13 @@ class HarnessInfo:
             return "unknown"
         # OpenCode stores an auth.json file when signed in
         if self.id == "opencode":
-            auth_file = Path.home() / ".config" / "opencode" / "auth.json"
+            auth_file = Path.home() / ".local" / "share" / "opencode" / "auth.json"
             if auth_file.exists():
                 return "yes"
             return "unknown"
         # PI stores a credentials file when signed in
         if self.id == "pi":
-            auth_file = Path.home() / ".pi" / "auth.json"
+            auth_file = Path.home() / ".pi" / "agent" / "auth.json"
             if auth_file.exists():
                 return "yes"
             return "unknown"
