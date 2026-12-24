@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from llm_benchmark_suite import LLMModelBenchmark
+from llm_benchmark_suite import LLMModelBenchmark, _extract_choice_letters
 
 
 @pytest.mark.parametrize("test_id", ["bash_backup_rotate", "bash_health_loop", "bash_csv_sums", "bash_top_cpu"])
@@ -776,8 +776,22 @@ def test_denied_only_choice_is_not_accepted(benchmark):
 
 
 def test_ambiguous_choice_letters_are_not_guessed(benchmark):
-    # "I pick B." contains I and B but no clear choice marker; do not accept either.
+    # "I" is a word here, "B." is the choice.
     test_b = {"id": "gpqa_sn2_steric", "expected": "B"}
     test_i = {"id": "gpqa_sn2_steric", "expected": "I"}
-    assert benchmark._verify_functional_response(test_b, "I pick B.") is False
+    assert benchmark._verify_functional_response(test_b, "I pick B.") is True
     assert benchmark._verify_functional_response(test_i, "I pick B.") is False
+
+
+@pytest.mark.parametrize(
+    ("answer", "letters"),
+    [
+        ("A decrease in demand follows, so the answer is B.", {"B"}),
+        ("A) Decrease. Supply rises, so option D is incorrect.", {"A"}),
+        ("The answer is B, not A.", {"B"}),
+        ("B is wrong and C is wrong. The answer is D.", {"D"}),
+        ("(C)", {"C"}),
+    ],
+)
+def test_the_letter_an_answer_means_is_its_choice(answer, letters):
+    assert _extract_choice_letters(answer) == letters

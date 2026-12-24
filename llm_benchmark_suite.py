@@ -488,43 +488,33 @@ def _extract_choice_letters(response: str) -> set[str] | None:
     for window, _declared in _answer_windows(response):
         explicit = {m.group(1) for pattern in _CHOICE_PATTERNS for m in pattern.finditer(window)}
         bare = {m.group(1) for m in _BARE_CHOICE_RE.finditer(window)}
-        raw = explicit | bare
-        if not raw:
+        if not explicit and not bare:
             continue
-        candidates = raw - negated
+        # A letter named as the answer counts before one that merely stands there.
+        candidates = (explicit - negated) or (bare - negated)
         if not candidates:
             # Choice letters were found but every one was denied.
             saw_denied = True
             continue
-        # A letter the answer opens with is the choice.
+        if len(candidates) == 1:
+            return candidates
+        # Several are named: the one the answer opens with is the choice, and without one it is ambiguous.
         opening = _opening_choice_letter(window)
-        if opening is not None and opening not in negated:
-            return {opening}
-        if len(candidates) > 1:
-            # Multiple distinct candidates with no clear opening: ambiguous.
-            return set()
-        return candidates
+        return {opening} if opening in candidates else set()
     if saw_denied:
         return set()
     return None
 
 
-# A window that opens with an option letter ("A) Decrease", "(A) ...", "A: ...",
-# "A.", or a bare "A") states that letter as its answer.
-_CHOICE_OPENING_RE = re.compile(r"^\s*\(?\s*([A-J])\s*\)?")
-_CHOICE_OPENING_FOLLOWUP = " \t):."
+# A window that opens with a marked option letter: "A) Decrease", "(A) ...", "A: ...", "A." or nothing but "A".
+# "A decrease follows" opens with a word, not with a choice.
+_CHOICE_OPENING_RE = re.compile(r"\s*(?:\(([A-J])\)|([A-J])(?:[):.]|\s*$))")
 
 
 def _opening_choice_letter(window: str) -> str | None:
     """The option letter a window opens with, or None when it opens with prose."""
-    stripped = window.strip()
-    match = _CHOICE_OPENING_RE.match(stripped)
-    if not match:
-        return None
-    rest = stripped[match.end() :]
-    if rest == "" or rest[0] in _CHOICE_OPENING_FOLLOWUP:
-        return match.group(1)
-    return None
+    match = _CHOICE_OPENING_RE.match(window)
+    return (match.group(1) or match.group(2)) if match else None
 
 
 # Ways a model says a letter is the wrong option. A letter denied anywhere in
