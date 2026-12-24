@@ -18,15 +18,21 @@ and commands run as before.
 from __future__ import annotations
 
 import ctypes
-import json
-import logging
 import os
 import struct
 import sys
-import tempfile
 from pathlib import Path
 
-log = logging.getLogger("curator.confine")
+_log = None
+
+
+def _get_log():
+    global _log
+    if _log is None:
+        import logging
+        _log = logging.getLogger("curator.confine")
+    return _log
+
 
 # ---------------------------------------------------------------------------
 # Environment
@@ -267,6 +273,7 @@ def _get_writable_paths(job_folder: Path) -> list[Path]:
     else:
         # Create a per-job temp directory.
         try:
+            import tempfile
             tmp_path = Path(tempfile.mkdtemp(prefix="confine-"))
             os.environ["CURATOR_CONFINE_TMPDIR"] = str(tmp_path)
             os.environ["TMPDIR"] = str(tmp_path)
@@ -407,8 +414,10 @@ def _emit_health(confined: bool, job_folder: str | None) -> None:
     When Landlock is not available this is the only signal; the Curator
     /health endpoint also exposes the confinement status.
     """
+    import json as _json
+
     status = {"confined": confined, "job_folder": job_folder}
-    log.warning("confine health: %s", json.dumps(status))
+    _get_log().warning("confine health: %s", _json.dumps(status))
 
 
 # ---------------------------------------------------------------------------
@@ -446,7 +455,7 @@ def main() -> int:
 
     if job_folder is None:
         # No job folder: run unconfined but warn (brief point 5).
-        log.warning("No job folder found for this working folder; confinement disabled")
+        _get_log().warning("No job folder found for this working folder; confinement disabled")
         _emit_health(False, None)
         if args:
             os.execv("/bin/bash", ["/bin/bash", *args])
