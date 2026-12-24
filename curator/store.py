@@ -762,6 +762,19 @@ def _migration_022(conn: sqlite3.Connection) -> None:
     conn.executescript("ALTER TABLE jobs ADD COLUMN project TEXT;")
 
 
+def _migration_023(conn: sqlite3.Connection) -> None:
+    # check_results_json column on the jobs table (used by supervisor.verify_completion).
+    import contextlib as _cl
+    import sqlite3 as _sq
+    with _cl.suppress(_sq.OperationalError):
+        conn.execute("ALTER TABLE jobs ADD COLUMN check_results_json TEXT")
+    # review_locks table (used by acquire_review_lock, release_review_lock, is_review_locked).
+    with _cl.suppress(_sq.OperationalError):
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS review_locks "
+            "(job_id TEXT PRIMARY KEY REFERENCES jobs(id), owner TEXT NOT NULL, acquired_at TEXT NOT NULL, expires_at TEXT NOT NULL)"
+        )
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -785,6 +798,7 @@ _MIGRATIONS: Sequence = (
     _migration_020,
     _migration_021,
     _migration_022,
+    _migration_023,
 )
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API
@@ -2140,9 +2154,16 @@ class Store:
         return False
 
     def work_events(self, from_iso: str, to_iso: str) -> list[dict[str, Any]]:
-        """The job events the work tally reads inside a UTC range, oldest first."""
+        """The job events the work tally reads inside a UTC range, oldest first.
+
+        Nearly all of them are commits, of which only the sha counts: SQLite
+        takes it out, much faster than reading each payload here.
+        """
         return self.fetchall(
-            "SELECT job_id, type, payload_json, created_at FROM job_events"
+            "SELECT job_id, type, created_at,"
+            " CASE WHEN type='COMMIT' THEN NULL ELSE payload_json END AS payload_json,"
+            " CASE WHEN type='COMMIT' AND json_valid(payload_json)"
+            " THEN json_extract(payload_json, '$.sha') END AS sha FROM job_events"
             " WHERE type IN ('COMMIT', 'REVIEWED', 'AI_REVIEW_APPROVED', 'PUSHED_RECONCILED', 'CANCELLED')"
             " AND created_at >= ? AND created_at <= ?"
             " ORDER BY created_at, job_id, sequence",
@@ -2293,6 +2314,63 @@ class Store:
     def maintenance_job_clear(self, job_id: str) -> None:
         """Clear a maintenance job record."""
         self.execute("DELETE FROM maintenance_jobs WHERE job_id=?", (job_id,))
+
+    # Review lock: prevent concurrent reviews (AI, human, self-recovery) of the
+    # same job. Taken over an expired lock is one UPDATE with the expiry in its
+    # WHERE clause, so two takers cannot both win. Released in a ``finally``.
+    def acquire_review_lock(self, job_id: str, owner: str, ttl_s: int = 3600) -> bool:
+        """Try to acquire a review lock for a job.
+
+        Returns True if acquired, False if another owner holds a valid lock.
+        The lock expires after ``ttl_s`` seconds (default 1 hour).
+        """
+        now_iso = utc_now_iso()
+        expires_at = epoch_to_iso(iso_to_epoch(now_iso) + ttl_s)
+        try:
+            with self.transaction() as conn:
+                conn.execute(
+                    """INSERT INTO review_locks (job_id, owner, acquired_at, expires_at)
+                       VALUES (?,?,?,?)""",
+                    (job_id, owner, now_iso, expires_at),
+                )
+            return True
+        except sqlite3.IntegrityError:
+            # Expired-takeover: one atomic UPDATE with expiry in WHERE so two
+            # takers cannot both win.
+            cur = self.execute(
+                "UPDATE review_locks SET owner=?, acquired_at=?, expires_at=? WHERE job_id=? AND expires_at <= ?",
+                (owner, now_iso, expires_at, job_id, now_iso),
+            )
+            return cur.rowcount > 0
+
+    def release_review_lock(self, job_id: str, owner: str) -> bool:
+        """Release a review lock if owned by the caller."""
+        cur = self.execute(
+            "DELETE FROM review_locks WHERE job_id=? AND owner=?", (job_id, owner)
+        )
+        return cur.rowcount > 0
+
+    def is_review_locked(self, job_id: str) -> tuple[bool, str | None]:
+        """Check if a job has an active review lock.
+
+        Returns ``(locked, owner)``. If ``locked`` is True, ``owner`` is the
+        lock holder. Expired locks are cleaned up.
+        """
+        row = self.fetchone(
+            "SELECT owner, expires_at FROM review_locks WHERE job_id=?", (job_id,)
+        )
+        if not row:
+            return (False, None)
+        try:
+            exp_epoch = iso_to_epoch(row["expires_at"])
+            now = iso_to_epoch(utc_now_iso())
+            if exp_epoch and exp_epoch > now:
+                return (True, row["owner"])
+        except Exception:
+            pass
+        # Expired - clean up
+        self.execute("DELETE FROM review_locks WHERE job_id=?", (job_id,))
+        return (False, None)
 
 
 def env_flag(name: str, default: bool = False) -> bool:

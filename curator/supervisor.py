@@ -27,6 +27,12 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .checks import (
+    detect_test_failure_in_report,
+    match_checks,
+    read_checks_file,
+    run_checks_concurrently,
+)
 from .harness import (
     CommandResult,
     HarnessClient,
@@ -1020,8 +1026,13 @@ def files_half_copied(files: dict[str, tuple[str | None, str | None]]) -> list[s
     return broken
 
 
-#: Single-line string literals and line comments, whose brackets are text.
-_STRING_OR_COMMENT = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|//.*$')
+#: Single-line strings, regular expressions and line comments, whose brackets are text. A regular
+#: expression comes before the comment: the end of ``/\\/api\\//.test(x)`` is no comment (Dec 2026).
+_STRING_OR_COMMENT = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`'
+    r"|(?:(?<=[(,=:\[!&|?{;])\s*|(?<=\breturn)\s+|^\s*)/(?![/*>])(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\[])+/[a-z]*"
+    r"|//.*$"
+)
 
 
 def _code_lines(text: str) -> list[str]:
@@ -1053,8 +1064,9 @@ def detect_weak_model_artifacts(diff_text: str, report: WorkerReport | None = No
     # lines that do not balance on their own, though every file does. Counting
     # the added lines alone rejected all three Wander jobs (Dec 2026).
     if files is not None:
-        if files_half_copied(files):
-            findings.append("half_copied_block_unbalanced_brackets")
+        broken = files_half_copied(files)
+        if broken:
+            findings.append("half_copied_block_unbalanced_brackets: " + ", ".join(broken))
     else:
         removed = [line for line in (diff_text or "").splitlines()
                    if line.startswith("-") and not line.startswith("---")]
@@ -1259,6 +1271,11 @@ class Supervisor:
         # recent, and verification then rejected finished work as having
         # "a harness session still active" (Dec 2026).
         self._preflight_stopped: dict[str, set[str]] = {}
+        # Job ids whose project checks are running right now (or waiting their
+        # turn on the check semaphore): while one runs the job is making
+        # progress, so the watchdog and the job's time limit hold off.
+        self._checks_running: set[str] = set()
+        self._checks_running_lock = threading.Lock()
         # The newest session each route's attempts used, for the router's
         # quiesce on a same-route retry: an interrupted session must not keep
         # writing while the retry starts beside it.
@@ -1561,6 +1578,11 @@ class Supervisor:
         job_id = str(job["id"])
         state = str(job["state"])
         reasons: list[str] = []
+        # A project check running inside verification is progress, not a
+        # stall: it may take longer than every limit here. Hold off until it
+        # ends (covers the wait for a slot on the check semaphore too).
+        if self.checks_running_for(job_id):
+            return None
         # A continued or sent-back job starts its counts again: with the old
         # ones it would be stopped at once for what the last run did.
         since = restart_sequence(self.store, job_id)
@@ -3668,6 +3690,21 @@ class Supervisor:
         except OSError:
             return ""
 
+    # ------------------------------------------------- project check registry
+    def _checks_running_begin(self, job_id: str) -> None:
+        """Mark a job's project checks as running (or waiting their turn)."""
+        with self._checks_running_lock:
+            self._checks_running.add(job_id)
+
+    def _checks_running_end(self, job_id: str) -> None:
+        with self._checks_running_lock:
+            self._checks_running.discard(job_id)
+
+    def checks_running_for(self, job_id: str) -> bool:
+        """Is a project check running (or waiting its turn) for this job?"""
+        with self._checks_running_lock:
+            return job_id in self._checks_running
+
     # ----------------------------------------------------------- verification
     def verify_completion(
         self,
@@ -3681,6 +3718,11 @@ class Supervisor:
         Rejects exit zero without a new commit, with a dirty tree, with
         background tests still running, with exhausted context, with an
         unaccounted checklist, or when the diff carries weak-model artifacts.
+
+        Also runs project-defined checks from .curator/checks.json at the BASE
+        commit. A failed check becomes a verification failure with the last
+        60 useful lines. A check that could not run becomes CHECK_UNAVAILABLE
+        and counts against nobody.
         """
         reasons: list[str] = []
         worktree = job["worktree"]
@@ -3703,11 +3745,22 @@ class Supervisor:
             if report.remaining_issues and not report.checklist_accounted():
                 reasons.append("remaining issues reported without per-item evidence")
 
+        if report is not None:
+            # Lines that say tests failed or did not run: they belong in the
+            # verification reasons (and so the needs_human reason) and in the
+            # AI review prompt.
+            for flag in detect_test_failure_in_report(report):
+                reasons.append(flag)
+
         commits = git.commits_since(base_sha)
         head = git.head()
         if not commits:
             reasons.append("no new commit since base_sha: exit zero without a commit is not done")
-        elif report is not None and report.commit_sha and report.commit_sha != head:
+        elif report is not None and report.commit_sha and not any(
+            sha.startswith(report.commit_sha) or report.commit_sha.startswith(sha) for sha in [str(head), *commits]
+        ):
+            # An earlier commit of this job is fine: Curator itself commits on top when it
+            # restarts, and HEAD is what gets checked and reviewed.
             reasons.append(f"reported commit {report.commit_sha[:12]} is not HEAD {str(head)[:12]}")
 
         dirty = git.status_porcelain()
@@ -3735,6 +3788,53 @@ class Supervisor:
         # something is not evidence of a context failure.
         if CONTEXT_LIMIT_RE.search(log_tail or ""):
             reasons.append("worker stopped on a context limit or compression")
+
+        # Run project-defined checks from .curator/checks.json at BASE commit
+        if not reasons:  # Only run checks if basic verification passed
+            checks_file = read_checks_file(worktree, base_sha)
+            if checks_file is not None:
+                changed_paths = git.changed_paths(base_sha)
+                matched = match_checks(checks_file, changed_paths, worktree)
+                if matched:
+                    # A check may run longer than the job's own time limit:
+                    # mark it so the watchdog holds off while it runs or waits
+                    # its turn on the check semaphore.
+                    self._checks_running_begin(job["id"])
+                    try:
+                        check_results = run_checks_concurrently(matched, worktree)
+                    finally:
+                        self._checks_running_end(job["id"])
+                    check_results_json = []
+                    for result in check_results:
+                        check_results_json.append(result.as_dict())
+                        if result.passed is True:
+                            self.emit(
+                                job["id"],
+                                "CHECK_PASSED",
+                                {"job_id": job["id"], "check": result.as_dict()},
+                            )
+                        elif result.passed is False:
+                            self.emit(
+                                job["id"],
+                                "CHECK_FAILED",
+                                {"job_id": job["id"], "check": result.as_dict()},
+                            )
+                            # Failed check becomes verification failure with last 60 lines
+                            reasons.append(
+                                f"check '{result.name}' failed: {'; '.join(result.last_lines[-60:])}"
+                            )
+                        else:  # None = unavailable
+                            self.emit(
+                                job["id"],
+                                "CHECK_UNAVAILABLE",
+                                {"job_id": job["id"], "check": result.as_dict()},
+                            )
+                    # Store check results on the job row
+                    self.store.execute(
+                        "UPDATE jobs SET check_results_json=? WHERE id=?",
+                        (json.dumps(check_results_json), job["id"]),
+                    )
+
         return (not reasons), reasons
 
     # ----------------------------------------------------------- correct edit

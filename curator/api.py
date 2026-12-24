@@ -3126,6 +3126,7 @@ class CuratorAPI(WorkTallyMixin):
         repo_dir: str | None = None,
         timeout: float = DEFAULT_REVIEWER_TIMEOUT_S,
         lessons: str = "",
+        checks: list[dict[str, Any]] | None = None,
     ) -> str:
         """Run the selected reviewer route and return raw text output.
 
@@ -3136,7 +3137,9 @@ class CuratorAPI(WorkTallyMixin):
         AI review on a local model can never collide with another local probe
         or run. ``commit_sha``/``repo_dir`` are passed through to
         :func:`collect_review_context` so the repo-aware diff resolution works
-        even when the job's worktree was removed.
+        even when the job's worktree was removed. ``checks`` are project-defined
+        check results passed to :func:`collect_review_context` so the reviewer
+        sees them in the prompt.
         """
         reviewer_model = self._reviewer_route_model(reviewer_route)
         executor = self.review_executor
@@ -3156,6 +3159,7 @@ class CuratorAPI(WorkTallyMixin):
             report_path,
             commit_sha=commit_sha,
             repo_dir=repo_dir,
+            checks=checks,
         )
         prompt = build_review_prompt({**context, "lessons": lessons})
         room = int(reviewer_route.get("context_tokens") or 0)
@@ -3571,15 +3575,26 @@ class CuratorAPI(WorkTallyMixin):
         # directory is used (the diff is already in the prompt). The checkout is
         # removed afterwards, and a leftover from a crash is removed on the next
         # review of the same job.
+        lock_owner = f"review:{job_id}:{os.getpid()}:{threading.get_ident()}"
+        if not self.store.acquire_review_lock(job_id, lock_owner):
+            self.store.append_event(
+                job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "review_locked"}
+            )
+            return {"status": "review_locked", "reviewer_model": None}
+
         review_worktree: str | None = None
         review_source_dir = repo_dir if repo_dir and Path(repo_dir).is_dir() else None
-        if review_source_dir and commit_sha:
-            review_worktree = self._create_detached_review_worktree(
-                review_source_dir, commit_sha, job_id
-            )
-        effective_worktree = review_worktree or ""
-        effective_repo_dir: str | None = review_source_dir if review_worktree else None
+        effective_worktree = ""
+        effective_repo_dir: str | None = None
         try:
+            # Inside the try so a failure here still releases the review lock
+            # in the finally below.
+            if review_source_dir and commit_sha:
+                review_worktree = self._create_detached_review_worktree(
+                    review_source_dir, commit_sha, job_id
+                )
+            effective_worktree = review_worktree or ""
+            effective_repo_dir = review_source_dir if review_worktree else None
             if not review_worktree:
                 import tempfile
 
@@ -3595,6 +3610,17 @@ class CuratorAPI(WorkTallyMixin):
             )
             if not ctx["diff"] and not has_worktree_commit:
                 return {"status": "no_diff_available", "reviewer_model": None}
+
+            # Parse project-defined check results from the job row (if present).
+            checks: list[dict[str, Any]] = []
+            checks_json = job.get("check_results_json")
+            if checks_json and isinstance(checks_json, str):
+                try:
+                    parsed = json.loads(checks_json)
+                    if isinstance(parsed, list):
+                        checks = parsed
+                except (json.JSONDecodeError, ValueError):
+                    pass
 
             for candidate in ranked:
                 reviewer_model = self._reviewer_route_model(candidate)
@@ -3612,6 +3638,7 @@ class CuratorAPI(WorkTallyMixin):
                         repo_dir=effective_repo_dir,
                         timeout=reviewer_timeout(self.store, reviewer_model),
                         lessons=self.lessons.prompt_for_reviewer(job_id),
+                        checks=checks,
                     )
                 except OSError as exc:
                     # OSError at launch (e.g., errno 7 "Argument list too long") is a Curator
@@ -3681,6 +3708,10 @@ class CuratorAPI(WorkTallyMixin):
             self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": tried})
             return {"status": "reviewer_failed", "reviewer_model": None, "tried": tried}
         finally:
+            try:
+                self.store.release_review_lock(job_id, lock_owner)
+            except Exception:
+                log.exception("failed to release review lock for job %s", job_id)
             # Clean up the temporary review checkout (also removes a leftover
             # from a crashed run, which the deterministic path replaced).
             if review_worktree:
