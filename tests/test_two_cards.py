@@ -237,3 +237,61 @@ def test_the_image_server_stops_at_once(work):
     assert process.stdout.readline() == b"ready\n"
     process.terminate()
     assert process.wait(timeout=5) == 0
+
+
+class _MusicServer:
+    """Answers /health and /song; notes what was already out of the way when the song came."""
+
+    def __init__(self, done, there=True):
+        self.done, self.there, self.sent = done, there, None
+
+    def __call__(self, request):
+        if request.url.path == "/health":
+            return httpx.Response(200 if self.there else 502, json={"status": "ok"})
+        assert self.done == ["language models", "picture model"], "the cards are cleared before the song"
+        assert proxy.active_sd_requests == 1, "language models wait while the song is made"
+        self.sent = json.loads(request.content)
+        return httpx.Response(200, content=b"RIFFsong", headers={"X-Song": "e30=", "Content-Type": "audio/wav"})
+
+
+@pytest.fixture
+def music(monkeypatch):
+    done = []
+
+    async def clear(_active):
+        done.append("language models")
+
+    async def unload():
+        done.append("picture model")
+
+    server = _MusicServer(done)
+    monkeypatch.setenv("MUSIC_SERVER_URL", "http://music")
+    monkeypatch.setattr(proxy, "PROXY_CO_RESIDENT_SD", False)
+    monkeypatch.setattr(proxy, "active_sd_model", "picture")
+    monkeypatch.setattr(proxy, "active_sd_requests", 0)
+    monkeypatch.setattr(proxy, "_clear_the_cards_of_language_models", clear)
+    monkeypatch.setattr(proxy, "_unload_sd_now", unload)
+    monkeypatch.setattr(proxy, "router_transport", lambda **_k: httpx.MockTransport(server))
+    return server
+
+
+async def _ask_for_a_song():
+    transport = httpx.ASGITransport(app=proxy.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://proxy") as client:
+        return await client.post("/v1/audio/music", json={"caption": "calm piano"})
+
+
+@pytest.mark.asyncio
+async def test_a_song_gets_the_cards_to_itself_and_gives_them_back(music):
+    answer = await _ask_for_a_song()
+    assert (answer.status_code, answer.content, answer.headers["X-Song"]) == (200, b"RIFFsong", "e30=")
+    assert music.sent == {"caption": "calm piano"}
+    assert proxy.active_sd_requests == 0 and not proxy.sd_execution_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_nobody_leaves_the_cards_for_a_music_server_that_is_away(music):
+    music.there = False
+    answer = await _ask_for_a_song()
+    assert answer.status_code == 503 and music.done == []
+    assert proxy.active_sd_requests == 0 and not proxy.sd_execution_lock.locked()

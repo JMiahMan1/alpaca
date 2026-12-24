@@ -333,6 +333,7 @@ services:
       PXA_SERVER_URL: "${PXA_SERVER_URL:-}"
       ALPACA_EXTRA_ENGINES: "${ALPACA_EXTRA_ENGINES:-}"
       SD_SERVER_URL: "http://localhost:8081"
+      MUSIC_SERVER_URL: "http://localhost:8083"
       # The picture model for callers that name none; empty lets the proxy choose.
       DEFAULT_IMAGE_MODEL: ${DEFAULT_IMAGE_MODEL:-}
       SD_CONTAINER_NAME: "sd-server"
@@ -756,6 +757,41 @@ services:
     depends_on:
       - alpaca-web
 
+  music-server:
+    # Whole songs with ACE-Step 1.5 on every card (music_server.py). It holds no card memory between
+    # songs. Requests come through the proxy, /v1/audio/music, which clears the cards first.
+    build:
+      context: .
+      dockerfile: Dockerfile.music-server
+    container_name: music-server
+    logging:
+      driver: "local"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: always
+    ports:
+      - "127.0.0.1:8083:8083"
+    environment:
+      - TZ=${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
+      - CUDA_DEVICE_ORDER=PCI_BUS_ID
+      - MUSIC_MODELS_DIR=/models
+      - LD_LIBRARY_PATH=/opt/nvidia-580.196.07/lib64:/usr/local/cuda/lib64
+    volumes:
+      - ./music_server.py:/app/music_server.py:ro
+      - /opt/nvidia-580.196.07:/opt/nvidia-580.196.07
+      # One composing model, one text encoder, one sound model and its decoder (docs/audio_voice_studio.md).
+      - "${MUSIC_MODELS_HOST_DIR:-./data/music-models}:/models:ro"
+    deploy:
+      resources:
+        limits:
+          memory: 16G
+        reservations:
+          devices:
+            - driver: cdi
+              device_ids: ["${GPU_SECONDARY:-nvidia.com/gpu=all}"]
+              capabilities: [gpu]
+
   audio-server:
     build:
       context: .
@@ -785,10 +821,15 @@ services:
       - AUDIO_TTS_IDLE_UNLOAD_S=${AUDIO_TTS_IDLE_UNLOAD_S:-0}
       - AUDIO_DEVICE=cuda
       - TTS_MODEL_ID=hexgrad/Kokoro-82M
+      # Whole songs come from ACE-Step in music-server, asked for through the proxy, which clears
+      # the cards first. MusicGen stays for when that server is not there.
+      - SONG_ENGINE_URL=${SONG_ENGINE_URL-http://host.docker.internal:11434}
       - MUSIC_MODEL_ID=facebook/musicgen-small
       - HUGGING_FACE_TOKEN=${HUGGING_FACE_TOKEN:-}
       # Piper voices for "piper:<name>": <name>.onnx + <name>.onnx.json.
       - PIPER_VOICES_DIR=/data/voices/piper
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - audio-models:/cache/huggingface
       # Lexicon edits (or a git pull) apply on the next request, no rebuild.

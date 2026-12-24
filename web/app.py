@@ -2440,6 +2440,23 @@ def audio_music_api():
         return jsonify({"error": str(e)}), 502
 
 
+@app.route("/api/audio/music/jobs", methods=["POST"])
+@app.route("/api/audio/music/jobs/<job_id>", methods=["GET", "DELETE"])
+def audio_music_jobs_api(job_id: str = ""):
+    """Songs too long to wait for in one request: ask, then look until it is done."""
+    if job_id and not job_id.isalnum():
+        return jsonify({"error": "no such music job"}), 404
+    try:
+        with httpx.Client(timeout=30.0) as client:
+            resp = client.request(
+                request.method, f"{AUDIO_SERVER_URL}/api/music/jobs" + (f"/{job_id}" if job_id else ""),
+                json=(request.get_json(silent=True) or {}) if request.method == "POST" else None,
+            )
+        return jsonify(resp.json()), resp.status_code
+    except (httpx.HTTPError, ValueError) as exc:
+        return jsonify({"error": f"audio-server unreachable: {exc}"}), 503
+
+
 @app.route("/api/audio/unload", methods=["POST"])
 def audio_unload_api():
     """Ask the audio-server to drop loaded models and free VRAM."""
