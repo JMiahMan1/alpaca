@@ -2258,8 +2258,10 @@ class Supervisor:
                     continue
             # LOCAL_LAST: a local model runs only when every remote route is
             # spent. One that is merely busy is waited for, one not tried yet
-            # goes first. Exception: a vision question for the local vision model.
-            if is_local_route and not (job.get("needs_vision") and entry.route.get("vision")):
+            # goes first. Exceptions: a vision question for the local vision model,
+            # and the model the job asks for by name.
+            named = entry.native_id == requested
+            if is_local_route and not named and not (job.get("needs_vision") and entry.route.get("vision")):
                 total_busy = busy_skips + busy_fallthroughs
                 if any(str(e.route.get("privacy_class") or "") != "local" for e in remaining):
                     self.router.release(entry)
