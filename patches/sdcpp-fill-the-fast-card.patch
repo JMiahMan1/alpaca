@@ -1,8 +1,16 @@
 diff --git a/src/core/layer_split_partition.cpp b/src/core/layer_split_partition.cpp
-index 6429c66..cc9b20c 100644
+index 6429c66..51162b4 100644
 --- a/src/core/layer_split_partition.cpp
 +++ b/src/core/layer_split_partition.cpp
-@@ -110,6 +110,19 @@ namespace sd {
+@@ -4,6 +4,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <limits>
++#include <unordered_map>
+ #include <unordered_set>
+ #include <utility>
+ 
+@@ -110,6 +111,19 @@ namespace sd {
          if (!capacities_known || !graph_cut_layer_split_fits(segment_bytes, capacities, 1.0)) {
              return capacities;
          }
@@ -22,3 +30,60 @@ index 6429c66..cc9b20c 100644
          double low  = 0.0;
          double high = 1.0;
          for (int i = 0; i < 32; i++) {
+@@ -127,6 +141,42 @@ namespace sd {
+         return limits;
+     }
+ 
++    // The most memory the results in between take at any moment while the graph is calculated in order.
++    // Two photos and add-ons need far more than one photo, so a fixed reserve is too small for them.
++    static uint64_t graph_cut_layer_split_working_memory(ggml_cgraph* gf) {
++        const auto owner = [](const ggml_tensor* tensor) {
++            while (tensor->view_src != nullptr) {
++                tensor = tensor->view_src;
++            }
++            return tensor;
++        };
++        const int n_nodes = ggml_graph_n_nodes(gf);
++        std::unordered_map<const ggml_tensor*, int> last_use;
++        for (int i = 0; i < n_nodes; i++) {
++            const ggml_tensor* node = ggml_graph_node(gf, i);
++            last_use[owner(node)]   = i;
++            for (const ggml_tensor* source : node->src) {
++                if (source != nullptr) {
++                    last_use[owner(source)] = i;
++                }
++            }
++        }
++        std::vector<uint64_t> freed_after(n_nodes, 0);
++        uint64_t used = 0;
++        uint64_t most = 0;
++        for (int i = 0; i < n_nodes; i++) {
++            const ggml_tensor* node = ggml_graph_node(gf, i);
++            if (node->view_src == nullptr) {
++                const uint64_t bytes = ggml_nbytes(node);
++                used += bytes;
++                freed_after[last_use[node]] += bytes;
++            }
++            most = std::max(most, used);
++            used -= std::min(used, freed_after[i]);
++        }
++        return most;
++    }
++
+     bool partition_graph_cut_layer_split(const char* desc,
+                                          ggml_cgraph* gf,
+                                          const sd::ggml_graph_cut::Plan& plan,
+@@ -180,7 +230,12 @@ namespace sd {
+ 
+         std::vector<int64_t> backend_limits;
+         if (!reuse_assignments) {
+-            constexpr uint64_t compute_headroom = 2ULL * 1024 * 1024 * 1024;
++            // On top of the results in between: weights are unpacked and copied while they are used.
++            constexpr uint64_t mib          = 1024 * 1024;
++            const uint64_t working_memory   = graph_cut_layer_split_working_memory(gf);
++            const uint64_t compute_headroom = std::max<uint64_t>(2048 * mib, working_memory + 1024 * mib);
++            LOG_INFO("%s keeps %.1f MB of every card free for calculating (results in between: %.1f MB)",
++                     desc, compute_headroom / (double)mib, working_memory / (double)mib);
+             constexpr uint64_t unknown          = graph_cut_layer_split_unknown_capacity;
+             std::vector<int64_t> configured_limits;
+             std::vector<int64_t> total_capacities;
