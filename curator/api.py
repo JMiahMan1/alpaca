@@ -61,12 +61,15 @@ from .probes import (
 from .provider_status import ProviderRegistry, provider_vision_caveat
 from .reviewer import (
     DEFAULT_REVIEWER_TIMEOUT_S,
+    FINISH_TIMEOUT_S,
     MAX_AI_FIXUP_ROUNDS,
     MAX_REVIEWER_ATTEMPTS,
     RESTATE_TIMEOUT_S,
     approval_counts,
+    build_finish_prompt,
     build_restate_prompt,
     build_review_prompt,
+    build_takeover_prompt,
     collect_review_context,
     parse_review_verdict,
     rank_reviewer_routes,
@@ -78,7 +81,7 @@ from .router import Router
 from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
 from .store import Store, env_flag, epoch_to_iso, iso_to_epoch, utc_now_iso
-from .supervisor import Supervisor, SupervisorConfig, worker_report_path
+from .supervisor import Supervisor, SupervisorConfig, _session_created, worker_report_path
 from .work import (
     WorkTallyMixin,
     _parse_work_iso,
@@ -3369,8 +3372,12 @@ class CuratorAPI(WorkTallyMixin):
         timeout: float = DEFAULT_REVIEWER_TIMEOUT_S,
         lessons: str = "",
         checks: list[dict[str, Any]] | None = None,
+        session_id: str = "",
     ) -> str:
         """Run the selected reviewer route and return raw text output.
+
+        With ``session_id`` it takes over the session of a reviewer that could
+        not go on, instead of reading everything again.
 
         The probe call uses positional args ``(native_id, prompt, timeout,
         cwd)`` because :func:`curator.probes.harness_executor` returns a
@@ -3388,6 +3395,13 @@ class CuratorAPI(WorkTallyMixin):
         if executor is not None:
             with self._local_probe_guard(reviewer_route):
                 return str(executor(reviewer_route, worktree, brief_path))
+        room = int(reviewer_route.get("context_tokens") or 0)
+        if session_id and not (room and (self._review_size(session_id, worktree) or 0) + 4000 > room):
+            with self._local_probe_guard(reviewer_route):
+                taken = self.harness.probe(
+                    reviewer_model, build_takeover_prompt(), cwd=worktree, timeout=timeout, session_id=session_id
+                )
+            return str(getattr(taken, "stdout", taken))
         # Default: run the reviewer route through the harness probe executor on a
         # one-shot review prompt. Respects the local:single-gpu lock via the
         # probe slot when the route is local.
@@ -3404,13 +3418,53 @@ class CuratorAPI(WorkTallyMixin):
             checks=checks,
         )
         prompt = build_review_prompt({**context, "lessons": lessons})
-        room = int(reviewer_route.get("context_tokens") or 0)
         if room and str(reviewer_route.get("privacy_class") or "") == "local" and len(prompt) // 3 + 2000 > room:
             # About 3 characters a token for code, and room for the answer: the proxy would only refuse it.
             raise RuntimeError(f"the review does not fit into {room} tokens")
         with self._local_probe_guard(reviewer_route):
             result = probe(reviewer_model, prompt, timeout, worktree)
         return getattr(result, "stdout", str(result)) if hasattr(result, "stdout") else str(result)
+
+    def _review_size(self, session_id: str, cwd: str) -> int | None:
+        size = getattr(self.harness, "session_tokens", None)
+        return size(session_id, cwd=cwd) if size is not None else None
+
+    def _unfinished_review(self, review_dir: str, since: float) -> tuple[str, bool]:
+        """The newest session of this review in which a model has already worked, or "",
+        and whether its provider ended it with an error (then that model cannot go on now).
+
+        Only sessions begun after ``since``: the folder has the same name in every
+        round, and an earlier round judged other code.
+        """
+        if self.review_executor is not None:
+            return "", False
+        try:
+            begun = [
+                (created, str(row.get("id") or ""))
+                for row in self.harness.sessions_in_worktree(review_dir)
+                if (created := _session_created(row)) is not None and created >= since
+            ]
+            for _created, session_id in sorted(begun, reverse=True):
+                messages = self.harness.all_messages(session_id, cwd=review_dir)
+                if any(m.get("type") == "assistant" and m.get("content") for m in messages):
+                    return session_id, messages[-1].get("outcome") == "failed"
+        except Exception:  # a saving, never a condition: without it the next one reads anew
+            log.warning("could not look for the unfinished review in %s", review_dir, exc_info=True)
+        return "", False
+
+    def _finish_review(self, reviewer_route: dict[str, Any], session_id: str, cwd: str) -> dict[str, Any]:
+        """Ask a reviewer that read the work but gave no verdict for the verdict, in its own session."""
+        try:
+            with self._local_probe_guard(reviewer_route):
+                result = self.harness.probe(
+                    self._reviewer_route_model(reviewer_route), build_finish_prompt(), cwd=cwd,
+                    timeout=FINISH_TIMEOUT_S, session_id=session_id,
+                )
+        except (OSError, subprocess.TimeoutExpired, LocalProbeBusy, RuntimeError):
+            with contextlib.suppress(Exception):
+                self.harness.interrupt_session(session_id, cwd=cwd)
+            return parse_review_verdict("")
+        return parse_review_verdict(str(getattr(result, "stdout", result)))
 
     def _review_as_json(self, reviewer_route: dict[str, Any], review: str, cwd: str) -> dict[str, Any]:
         """Ask a reviewer that answered in prose to restate its own review as JSON."""
@@ -3872,10 +3926,21 @@ class CuratorAPI(WorkTallyMixin):
                 except (json.JSONDecodeError, ValueError):
                     pass
 
+            # One review is one session: whoever cannot go on leaves what it read to the next.
+            review_began = time.time()
+            session_id = ""
             for candidate in ranked:
                 reviewer_model = self._reviewer_route_model(candidate)
                 if not reviewer_model:
                     continue
+                if tried:
+                    session_id, _failed = self._unfinished_review(effective_worktree, review_began)
+                    if session_id:
+                        with contextlib.suppress(Exception):
+                            # A reviewer cut off by its time limit may still be at work in there.
+                            self.harness.interrupt_session(session_id, cwd=effective_worktree)
+                        self.supervisor.emit(job_id, "AI_REVIEW_CONTINUED",
+                                             {"reviewer_model": reviewer_model, "session_id": session_id})
                 review_started = time.monotonic()
                 try:
                     raw = self._run_reviewer(
@@ -3889,6 +3954,7 @@ class CuratorAPI(WorkTallyMixin):
                         timeout=reviewer_timeout(self.store, reviewer_model),
                         lessons=self.lessons.prompt_for_reviewer(job_id),
                         checks=checks,
+                        session_id=session_id,
                     )
                 except OSError as exc:
                     # OSError at launch (e.g., errno 7 "Argument list too long") is a Curator
@@ -3920,10 +3986,14 @@ class CuratorAPI(WorkTallyMixin):
                     tried.append({"model": reviewer_model, "error": type(exc).__name__})
                     continue
                 verdict = parse_review_verdict(raw)
-                if verdict["verdict"] == "unparseable" and raw.strip():
-                    # The review is often there, only written as prose. Asking the
-                    # same model for the short form costs one small question.
-                    verdict = self._review_as_json(candidate, raw, effective_worktree)
+                if verdict["verdict"] == "unparseable":
+                    # It has read the work already: one small question in its own session
+                    # brings the verdict that a new reviewer would need minutes for.
+                    unfinished, failed = self._unfinished_review(effective_worktree, review_began)
+                    if unfinished and not failed:
+                        verdict = self._finish_review(candidate, unfinished, effective_worktree)
+                    elif raw.strip() and not unfinished:
+                        verdict = self._review_as_json(candidate, raw, effective_worktree)
                 if verdict["verdict"] == "unparseable":
                     self._emit_ai_review_fallback(
                         job_id, reviewer_model, "unparseable", raw.strip()[-600:] or "empty answer"

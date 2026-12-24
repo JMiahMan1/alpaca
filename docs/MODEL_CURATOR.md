@@ -843,6 +843,11 @@ Commands come from a reviewed per-repository command manifest derived from CI, n
 
 Review outcomes are `accepted`, `send_back`, or `rejected`. A send-back includes precise findings and failing test IDs. Bounded repair rounds preserve the worktree and history; exceeding the configured round limit requires human direction.
 
+**One review is one session.** A reviewer that has read the work and stops without a verdict is asked for it
+in its own session. When it was cut off (time limit, provider limit), the next reviewer goes on in that session
+instead of reading everything again (`AI_REVIEW_CONTINUED`), unless the session is too large for its model.
+Sessions of an earlier round are never continued: they judged other code.
+
 ### 11.2 Merge and deployment
 
 An acceptance is valid only for the reviewed `diff_sha`, clean worktree, base SHA, and CI evidence. Any subsequent change invalidates it. The default merge gate requires human approval; the deterministic merger then verifies the same SHAs again. Workers never push. Push requires a separate approval bound to the merged commit.

@@ -57,6 +57,8 @@ REVIEWER_FAILS_MIN = 4
 #: Time for a reviewer to restate its prose review as JSON, and how much it gets.
 RESTATE_TIMEOUT_S = 120.0
 RESTATE_MAX_CHARS = 20_000
+#: Time for a reviewer that stopped without a verdict to give it, in its own session.
+FINISH_TIMEOUT_S = 240.0
 
 #: Probe states that mean a route is not a viable independent reviewer right now.
 _UNHEALTHY_PROBE_STATES = frozenset(
@@ -817,14 +819,36 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
     )
 
 
+VERDICT_FORM = (
+    '{"verdict": "approved" | "needs_fixes" | "rejected" | "unclear", "summary": "<1-2 sentences>",'
+    ' "issues": [{"severity": "high"|"medium"|"low", "file": "<path>", "detail": "<bug and required fix>"}]}'
+)
+
+
 def build_restate_prompt(review: str) -> str:
     """Ask for the JSON form of a review that was written as prose."""
     return (
         "Below is a finished code review. Restate it as STRICT JSON only, nothing else. Add no finding and drop none."
         " If the review reaches no clear decision, use \"unclear\" as the verdict.\n"
-        '{"verdict": "approved" | "needs_fixes" | "rejected" | "unclear", "summary": "<1-2 sentences>",'
-        ' "issues": [{"severity": "high"|"medium"|"low", "file": "<path>", "detail": "<bug and required fix>"}]}\n\n'
-        f"## Review\n{review.strip()[-RESTATE_MAX_CHARS:]}\n"
+        f"{VERDICT_FORM}\n\n## Review\n{review.strip()[-RESTATE_MAX_CHARS:]}\n"
+    )
+
+
+def build_finish_prompt() -> str:
+    """For the reviewer that read the work and stopped without a verdict."""
+    return (
+        "You stopped before giving the verdict of this review. Give it now, from what you have read so far; start no"
+        " long test run. If you have seen too little to judge, use \"unclear\". STRICT JSON only, nothing else:\n"
+        + VERDICT_FORM
+    )
+
+
+def build_takeover_prompt() -> str:
+    """For the next reviewer, in the session of one that could not go on."""
+    return (
+        "The reviewer before you in this session could not go on. Continue the review from the first message: what was"
+        " read above need not be read again, but judge for yourself and check whatever is still open. End with the"
+        " verdict as STRICT JSON only, nothing else:\n" + VERDICT_FORM
     )
 
 
