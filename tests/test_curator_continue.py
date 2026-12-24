@@ -175,3 +175,75 @@ def test_continue_carries_the_work_kept_snapshot(client, api, worktree):
     assert kept["worktree"] == worktree
     assert kept["head_sha"] == git_head(worktree)
     assert any(c["subject"] == "Fix the spinner" for c in kept["commits"])
+
+def test_continue_recreates_a_missing_worktree_from_its_branch(client, api, tmp_path, monkeypatch):
+    # A real base repo with a branch so the worktree can be recreated.
+    base = tmp_path / "repo"
+    base.mkdir()
+    import subprocess
+
+    def g(*args, cwd=base):
+        r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr + r.stdout
+        return r.stdout.strip()
+
+    g("init")
+    g("config", "user.email", "t@example.com")
+    g("config", "user.name", "T")
+    (base / "f.txt").write_text("hi\n", encoding="utf-8")
+    g("add", "f.txt")
+    g("commit", "-m", "init")
+    g("checkout", "-b", "curator/rejected-work")
+    (base / "f.txt").write_text("changed\n", encoding="utf-8")
+    g("commit", "-am", "work")
+    g("checkout", "--detach")
+
+    wt = tmp_path / "wt-gone"
+    g("worktree", "add", str(wt), "curator/rejected-work")
+    brief = wt / "BRIEF.md"
+    brief.write_text("# b\n", encoding="utf-8")
+
+    now = "2026-01-01T00:00:00Z"
+    with api.store.transaction() as con:
+        con.execute(
+            "INSERT INTO jobs (id, state, kind, priority, lane, title, worktree, branch, brief_path, created_at, updated_at, rejection_reason, rejection_by, rejection_at) "
+            "VALUES ('job-old','rejected','backend_agentic',3,3,'t',?,?,?,?,?,?,?,?)",
+            (str(wt), "curator/rejected-work", str(brief), now, now, "needs work", "ai:rev", now),
+        )
+
+    g("worktree", "remove", "--force", str(wt))
+    assert not wt.exists()
+
+    # The server discovers base repos from CURATOR_WORKTREE_ROOTS.
+    monkeypatch.setenv("CURATOR_WORKTREE_ROOTS", str(tmp_path))
+
+    res = client.post("/api/jobs/job-old/continue")
+    assert res.status_code == 202
+    body = res.json()
+    assert body["existing"] is False
+    assert wt.exists()
+    head_branch = subprocess.run(
+        ["git", "-C", str(wt), "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert head_branch == "curator/rejected-work"
+
+
+def test_continue_refuses_plainly_when_missing_worktree_cannot_be_recreated(client, api, tmp_path, monkeypatch):
+    # The worktree is gone and no known repo has the recorded branch.
+    wt = tmp_path / "gone"
+    now = "2026-01-01T00:00:00Z"
+    with api.store.transaction() as con:
+        con.execute(
+            "INSERT INTO jobs (id, state, kind, priority, lane, title, worktree, branch, brief_path, created_at, updated_at, rejection_reason, rejection_by, rejection_at) "
+            "VALUES ('job-old','rejected','backend_agentic',3,3,'t',?,?,?,?,?,?,?,?)",
+            (str(wt), "curator/no-such-branch", str(wt / "BRIEF.md"), now, now, "needs work", "ai:rev", now),
+        )
+    monkeypatch.setenv("CURATOR_WORKTREE_ROOTS", str(tmp_path))
+    res = client.post("/api/jobs/job-old/continue")
+    assert res.status_code == 409
+    detail = res.json().get("detail", "")
+    assert "gone and could not be recreated" in detail
+    assert "The rejected work was not deleted" in detail

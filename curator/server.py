@@ -2330,6 +2330,26 @@ def create_app(
             }
 
         worktree = str(old["worktree"] or "")
+        branch = str(old.get("branch") or "")
+        worktree_path = Path(worktree) if worktree else None
+        if worktree_path is not None and not worktree_path.is_dir():
+            from . import worktree_cleanup
+
+            ok, recreate_reason = worktree_cleanup.recreate_worktree_from_branch(
+                worktree_path,
+                branch,
+                store=curator.store,
+                roots=worktree_roots(),
+            )
+            if not ok:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"worktree {worktree} is gone and could not be recreated: "
+                        f"{recreate_reason}. The rejected work was not deleted; "
+                        "restore the worktree or its branch, then continue again."
+                    ),
+                )
         open_job = curator.store.fetchone(
             "SELECT id, state FROM jobs WHERE worktree=? AND id<>?"
             " AND state IN ('requested','queued','running','cancelling','starting','paused_checking')"
