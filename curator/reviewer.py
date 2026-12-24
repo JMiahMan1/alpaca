@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .checks import detect_test_failure_in_report
+from .look import chat_models_in_memory
 from .own_changes import comparison_point, own_commits
 from .pi_client import iso_to_epoch
 from .policy import Constraints, bootstrap_scores, select
@@ -406,6 +407,11 @@ def rank_reviewer_routes(
     authors_only = all(_native_id(r) in authors for r in hosted)
     if hosted and not authors_only:
         candidates = hosted
+    else:
+        # Only the one the household already uses: loading another one takes its voice assistant away.
+        in_memory = chat_models_in_memory()
+        if in_memory is not None:
+            candidates = [r for r in candidates if r in hosted or _native_id(r).split("/", 1)[-1] in in_memory]
 
     # Boost verified-ok probe routes ahead of unknown-probe routes, preserving
     # policy ranking within each group.

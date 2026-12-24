@@ -1253,6 +1253,13 @@ def test_local_models_review_only_when_no_free_online_one_is_open(tmp_path, monk
     assert ranked([local], job) == [local.native_id]
     assert ranked([local, hosted], {**job, "privacy": "private"}) == [local.native_id]
 
+    # Another local model holds the cards: the review waits instead of throwing it out.
+    monkeypatch.setattr(reviewer, "chat_models_in_memory", lambda: {"the-households-model"})
+    assert ranked([local], job) == ranked([local, hosted], {**job, "privacy": "private"}) == []
+    assert ranked([local, hosted], job) == [hosted.native_id]
+    monkeypatch.setattr(reviewer, "chat_models_in_memory", lambda: {local.native_id})
+    assert ranked([local], job) == [local.native_id]
+
 
 def test_a_review_written_as_prose_is_restated_by_the_same_model(tmp_path, monkeypatch):
     import curator.probes as probes
