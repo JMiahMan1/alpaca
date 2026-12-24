@@ -1,8 +1,5 @@
 import json
-import os
 import subprocess
-import pytest
-from pathlib import Path
 
 # Small games covering the three required branches
 # 1. Crash after ~100 frames
@@ -57,12 +54,12 @@ def test_play_pygame_branches(tmp_path):
     res1 = _run_test_game(tmp_path, CRASH_GAME, "crash")
     assert res1["error"] != ""
     assert res1["frames"] <= 110
-    
+
     # Test 2: Running
     res2 = _run_test_game(tmp_path, RUNNING_GAME, "running")
     assert res2["error"] == ""
     assert res2["frames"] == 960 # Full duration
-    
+
     # Test 3: Ending
     res3 = _run_test_game(tmp_path, ENDING_GAME, "ending")
     assert res3["ended"] is True
