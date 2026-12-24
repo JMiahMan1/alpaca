@@ -38,7 +38,8 @@ def _routes(count: int) -> list[dict]:
 def test_migration_019_adds_the_shrink_markers(tmp_path):
     store = Store(tmp_path / "curator.db")
     try:
-        assert store.schema_version == 20
+        # 019 added the shrink markers; later migrations (020, 021) build on it.
+        assert store.schema_version >= 20
         sel_cols = {row["name"] for row in store.fetchall("PRAGMA table_info(selections)")}
         assert "shrunk_at" in sel_cols
         ev_cols = {row["name"] for row in store.fetchall("PRAGMA table_info(job_events)")}
