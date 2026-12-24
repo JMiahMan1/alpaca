@@ -9,6 +9,7 @@ history.
 from __future__ import annotations
 
 import json
+import subprocess
 import time
 from datetime import UTC, datetime, timedelta
 
@@ -598,7 +599,62 @@ def test_5000_jobs_100k_events_answered_under_a_second(store, api):
     assert elapsed < 2.0, f"get_work took {elapsed:.3f}s"
 
 
-def timedelta_min(minutes: int):
-    from datetime import timedelta
+# ------------------------------------------------- saving numbers at finish
 
-    return timedelta(minutes=minutes)
+
+def test_record_review_accepted_saves_finish_stats(store, api, tmp_path):
+    # A real repository: the accepting verdict must save the numbers before
+    # the worktree can be cleaned up, so they survive its deletion.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=repo, capture_output=True, text=True, check=True
+        ).stdout
+
+    git("init", "-q")
+    git("config", "user.email", "curator@test.invalid")
+    git("config", "user.name", "Curator Test")
+    (repo / "file.txt").write_text("one\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    base_sha = git("rev-parse", "HEAD").strip()
+    (repo / "file.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+    (repo / "new.txt").write_text("new\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "the job's work")
+
+    add_job(store, "j1", str(repo), iso(2026, 6, 10, 9), state="awaiting_review")
+    store.execute("UPDATE jobs SET base_sha=? WHERE id='j1'", (base_sha,))
+    api.record_review("j1", "accepted", "looks good")
+    stats = store.get_job_finish_stats("j1")
+    assert stats is not None
+    assert stats["commits_on_finish"] == 1
+    assert stats["lines_added_on_finish"] == 3
+    assert stats["lines_removed_on_finish"] == 0
+    assert stats["files_changed_on_finish"] == 2
+    assert store.fetchone("SELECT state FROM jobs WHERE id='j1'")["state"] == "done"
+
+
+def test_backfill_work_stats_marks_old_done_jobs(store, api):
+    # An older job whose worktree is gone: the numbers stay unknown, but the
+    # job is tried once and never again.
+    add_job(store, "j-old", "/repos/gone", iso(2026, 6, 1, 9))
+    assert [row["id"] for row in store.jobs_needing_work_stats(10)] == ["j-old"]
+    result = api.backfill_work_stats(limit=5)
+    assert result == {"backfilled": 1}
+    assert store.fetchone("SELECT work_stats_backfilled FROM jobs WHERE id='j-old'")[
+        "work_stats_backfilled"] == 1
+    stats = store.get_job_finish_stats("j-old")
+    assert stats is not None
+    assert stats["lines_added_on_finish"] is None
+    assert store.jobs_needing_work_stats(10) == []
+
+
+def test_set_plan_item_strips_and_clears(store):
+    add_job(store, "j1", WT_ALPHA, iso(2026, 6, 10, 9))
+    store.set_plan_item("j1", "  Bug fixes  ")
+    assert store.fetchone("SELECT plan_item FROM jobs WHERE id='j1'")["plan_item"] == "Bug fixes"
+    store.set_plan_item("j1", "   ")
+    assert store.fetchone("SELECT plan_item FROM jobs WHERE id='j1'")["plan_item"] is None

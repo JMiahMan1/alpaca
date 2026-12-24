@@ -165,7 +165,7 @@ log = logging.getLogger("curator.server")
 JOB_FIELDS = {
     "brief", "brief_path", "worktree", "kind", "lane", "priority", "privacy", "model",
     "min_context", "needs_vision", "small_fix", "owner_scope", "requested_by", "harness",
-    "title",
+    "title", "plan_item",
 }
 PAID_FIELDS = {"free_only", "allow_paid", "max_cost_microusd"}
 PRIVACY_VALUES = ("private", "dev")
@@ -382,6 +382,9 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
     raw_title = body.get("title")
     if raw_title is not None and not isinstance(raw_title, str):
         raise HTTPException(status_code=422, detail="title must be a string")
+    raw_plan_item = body.get("plan_item")
+    if raw_plan_item is not None and not isinstance(raw_plan_item, str):
+        raise HTTPException(status_code=422, detail="plan_item must be a string")
     # Collapse every run of whitespace (newlines and tabs included) so a
     # multiline title cannot split the written "# {title}" line or store raw
     # newlines in jobs.title.
@@ -454,6 +457,7 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         requested_by=str(body.get("requested_by") or "http")[:64],
         harness=harness,
         title=stored_title,
+        plan_item=" ".join(raw_plan_item.split())[:500] if isinstance(raw_plan_item, str) else None,
     )
 
 
@@ -1519,6 +1523,14 @@ def create_app(
                 backfill(limit=15)
         except Exception:
             log.exception("curator sweep token backfill failed")
+        # Best-effort work-stats backfill for jobs that finished before the
+        # saving existed; small steps here, never in a request.
+        try:
+            work_backfill = getattr(curator, "backfill_work_stats", None)
+            if callable(work_backfill):
+                work_backfill(limit=15)
+        except Exception:
+            log.exception("curator sweep work stats backfill failed")
         candidates: list[tuple[int, dict[str, Any]]] = []
         for route in curator.catalog.routes():
             native = str(route.get("native_id") or "")
@@ -2229,6 +2241,8 @@ def create_app(
         # not executing yet. It turns 'running' atomically when a worker
         # starts it; until then it holds no leases and makes no attempts.
         curator.store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
+        if run.plan_item:
+            curator.store.set_plan_item(job_id, run.plan_item)
         is_local, group = classify_job(curator, run)
         groups = eligible_groups(curator, run)
         # New job: its created_at is now (the create_job call just happened).

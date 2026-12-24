@@ -33,6 +33,7 @@ from .compact import recheck_event_payload, selection_event_payload
 from .events import event_line
 from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
 from .lessons import LessonBook
+from .own_changes import comparison_point, own_commits
 from .policy import (
     NOT_A_CHAT_MODEL,
     Constraints,
@@ -399,6 +400,7 @@ class RunRequest:
     owner_scope: str = ""
     harness: str = "opencode"  # the harness this job runs on (see HARNESS_NAMES)
     title: str | None = None  # explicit job title; falls back to the brief heading
+    plan_item: str | None = None  # the plan-file heading this job works on
     routes: Sequence[dict[str, Any]] | None = None  # pre-discovered, for tests
     probe_states: dict[str, RouteProbeState] | None = None
     approvals: Sequence[dict[str, Any]] | None = None
@@ -2688,6 +2690,10 @@ class CuratorAPI:
                 " WHERE id=? AND state IN ('awaiting_review', 'needs_human', 'failed')",
                 (settled, utc_now_iso(), job_id),
             )
+            if settled == "done":
+                # An accepting verdict is a finish: save the numbers before the
+                # worktree can be cleaned up (brief point 3).
+                self._record_finish_stats(job_id)
         return {"job_id": job_id, "round": round_number, "decision": decision}
 
     def person_decided(self, job_id: str) -> bool:
@@ -3024,6 +3030,125 @@ class CuratorAPI:
         self.store.execute(
             "UPDATE jobs SET state='done', updated_at=? WHERE id=?", (utc_now_iso(), job_id)
         )
+        # Save the commit and line numbers now, while the worktree still exists;
+        # a cleanup that removes the folder must not lose them (brief point 3).
+        self._record_finish_stats(job_id)
+
+    def _compute_work_stats(self, worktree: str, base_sha: str) -> dict[str, Any]:
+        """The job's own git numbers, best-effort; unknown stays unknown.
+
+        Commits are the job's own (no merges, nothing merged in from the main
+        branch, see :mod:`curator.own_changes`). Lines and files are the diff
+        against the comparison point, so a job that merged main is not blamed
+        for main's work. Every value stays ``None`` when git cannot tell us, so
+        the tally shows unknown rather than a misleading zero.
+        """
+        stats: dict[str, Any] = {
+            "commits": None,
+            "lines_added": None,
+            "lines_removed": None,
+            "files_changed": None,
+            "excluded_shas": None,
+        }
+        if not worktree or not base_sha or not Path(worktree).is_dir():
+            return stats
+        folder = Path(worktree)
+
+        def git(*args: str) -> str | None:
+            try:
+                result = subprocess.run(
+                    ["git", *args],
+                    cwd=str(folder),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if result.returncode != 0:
+                return None
+            return result.stdout
+
+        # The base commit must exist here, or the worktree is not the repo we
+        # think it is and nothing below can be trusted.
+        if git("rev-parse", "--verify", "--quiet", f"{base_sha}^{{commit}}") is None:
+            return stats
+        own = own_commits(git, base_sha)
+        stats["commits"] = len(own)
+        merges = git("rev-list", "--merges", f"{base_sha}..HEAD")
+        if merges is not None:
+            stats["excluded_shas"] = merges.split()
+        point = comparison_point(git, base_sha)
+        numstat = git("diff", "--numstat", "-M", point, "HEAD")
+        if numstat is not None:
+            added = removed = files = 0
+            for line in numstat.splitlines():
+                parts = line.split("\t")
+                if len(parts) < 3:
+                    continue
+                files += 1
+                if parts[0] != "-":
+                    added += int(parts[0])
+                if parts[1] != "-":
+                    removed += int(parts[1])
+            stats["lines_added"] = added
+            stats["lines_removed"] = removed
+            stats["files_changed"] = files
+        return stats
+
+    def _work_seconds_for_job(self, job_id: str) -> int | None:
+        """Model seconds a job's attempts account for; None with no attempts."""
+        attempts = self.store.fetchall(
+            "SELECT started_at, ended_at FROM attempts WHERE job_id=?", (job_id,)
+        )
+        if not attempts:
+            return None
+        total = 0
+        for attempt in attempts:
+            started = _parse_work_iso(str(attempt["started_at"]))
+            ended = _parse_work_iso(str(attempt["ended_at"])) if attempt.get("ended_at") else None
+            if ended is None or ended < started:
+                continue
+            total += int((ended - started).total_seconds())
+        return total
+
+    def _record_finish_stats(self, job_id: str) -> None:
+        """Persist finish stats once; a reconfirm never overwrites them."""
+        job = self.store.fetchone(
+            "SELECT worktree, base_sha, commits_on_finish FROM jobs WHERE id=?", (job_id,)
+        )
+        if job is None or job.get("commits_on_finish") is not None:
+            return
+        stats = self._compute_work_stats(str(job.get("worktree") or ""), str(job.get("base_sha") or ""))
+        self.store.save_job_finish_stats(
+            job_id,
+            commits=stats["commits"],
+            lines_added=stats["lines_added"],
+            lines_removed=stats["lines_removed"],
+            files_changed=stats["files_changed"],
+            work_seconds=self._work_seconds_for_job(job_id),
+            excluded_shas=stats["excluded_shas"],
+        )
+
+    def backfill_work_stats(self, limit: int = 15) -> dict[str, int]:
+        """Fill finish stats for older done jobs, in small steps.
+
+        Jobs that finished before the saving existed have nothing to show.
+        The sweep walks a few of them per pass, asks the repository for
+        what it still knows, and marks each job done so it is only tried
+        once. A job whose worktree is gone stays unknown, and the tally
+        shows unknown rather than zero.
+        """
+        backfilled = 0
+        for row in self.store.jobs_needing_work_stats(limit):
+            job_id = str(row["id"])
+            try:
+                self._record_finish_stats(job_id)
+            except Exception:
+                log.exception("curator work stats backfill failed for %s", job_id)
+            self.store.mark_work_stats_backfilled(job_id)
+            backfilled += 1
+        return {"backfilled": backfilled}
 
     # ----------------------------------------------------------- AI review
 
@@ -4213,10 +4338,11 @@ class CuratorAPI:
                 decision = str(payload.get("decision") or "")
                 if decision == "committed_and_pushed":
                     settles.setdefault(job_id, []).append((epoch, "committed_and_pushed"))
-                elif decision in ("already_reviewed", "kept_review"):
+                elif decision in ("already_reviewed", "kept_review") and not approved_cache.get(
+                    (job_id, str(event["created_at"]))
+                ):
                     # Only a new finish when no earlier decision was accepted.
-                    if not approved_cache.get((job_id, str(event["created_at"]))):
-                        settles.setdefault(job_id, []).append((epoch, "committed_and_pushed"))
+                    settles.setdefault(job_id, []).append((epoch, "committed_and_pushed"))
             elif event_type == "COMMIT":
                 commits.append((epoch, job_id, str(payload.get("sha") or "")))
         return settles, sent_back, stopped, commits
@@ -4270,18 +4396,18 @@ class CuratorAPI:
                 row["features_finished"] += 1
             # Lines and files come from the stats saved at finish; a job whose
             # numbers were never saved makes the period unknown, not zero.
-            for field, column in (
+            for metric, column in (
                 ("lines_added", "lines_added_on_finish"),
                 ("lines_removed", "lines_removed_on_finish"),
                 ("files_changed", "files_changed_on_finish"),
             ):
                 value = job.get(column)
-                if row[field] is None:
+                if row[metric] is None:
                     continue
                 if value is None:
-                    row[field] = None
+                    row[metric] = None
                 else:
-                    row[field] = int(row[field]) + int(value)
+                    row[metric] = int(row[metric]) + int(value)
         for epoch in sent_back:
             index = period_index(epoch)
             if index is not None:
