@@ -2140,9 +2140,16 @@ class Store:
         return False
 
     def work_events(self, from_iso: str, to_iso: str) -> list[dict[str, Any]]:
-        """The job events the work tally reads inside a UTC range, oldest first."""
+        """The job events the work tally reads inside a UTC range, oldest first.
+
+        Nearly all of them are commits, of which only the sha counts: SQLite
+        takes it out, much faster than reading each payload here.
+        """
         return self.fetchall(
-            "SELECT job_id, type, payload_json, created_at FROM job_events"
+            "SELECT job_id, type, created_at,"
+            " CASE WHEN type='COMMIT' THEN NULL ELSE payload_json END AS payload_json,"
+            " CASE WHEN type='COMMIT' AND json_valid(payload_json)"
+            " THEN json_extract(payload_json, '$.sha') END AS sha FROM job_events"
             " WHERE type IN ('COMMIT', 'REVIEWED', 'AI_REVIEW_APPROVED', 'PUSHED_RECONCILED', 'CANCELLED')"
             " AND created_at >= ? AND created_at <= ?"
             " ORDER BY created_at, job_id, sequence",
