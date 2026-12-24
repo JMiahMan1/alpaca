@@ -1191,7 +1191,7 @@ def test_migration_010_upgrades_a_database_at_version_9(tmp_path):
     conn.commit()
     conn.close()
     store = Store(path)
-    assert store.schema_version == 20
+    assert store.schema_version == 21
     tables = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='table'")}
     assert "subscription_event_receipts" in tables
     cols = {row["name"] for row in store.fetchall("PRAGMA table_info(subscription_event_receipts)")}
