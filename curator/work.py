@@ -62,9 +62,9 @@ def _project_of_removed_folder(worktree: str, known: Iterable[str]) -> str:
 
     Folders are named after the repository they came from (``<project>-<task>``),
     so only a project that another folder proves to exist can match. The longest
-    name wins. 'unknown' when none does.
+    name wins. 'unknown' when none does, or when the folder is still there.
     """
-    if not worktree:
+    if not worktree or Path(worktree).exists():
         return "unknown"
     folder = Path(worktree).name.lower()
     matches = [name for name in known if name != "unknown" and (folder + "-").startswith(name.lower() + "-")]
@@ -671,7 +671,6 @@ def _project_for_job(job: dict[str, Any] | None, known: Iterable[str] = ()) -> s
         live = _project_from_worktree(worktree)
         if live and live != "unknown":
             return live
-    # Gone, or only an empty leftover of the folder.
     removed = _project_of_removed_folder(worktree, known)
     if removed != "unknown":
         return removed
