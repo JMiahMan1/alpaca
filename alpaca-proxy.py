@@ -6686,6 +6686,88 @@ async def put_the_face_in_place(files: list) -> tuple[list, tuple[bytes, bytes]]
     return [("image", ("photo.png", placed, "image/png")), *rest], (pictures[1], pictures[0])
 
 
+_ABOUT_THE_PHOTOS_RE = re.compile(r"\b(photo|image|picture|first|second|swap|<image)", re.IGNORECASE)
+
+
+_DRAWN_FACE_ABOUT = (
+    "Draws the face of the second photo into the first one, in its light and with its pose. Glasses stay on. The "
+    "hair, the clothes and the background are not touched. A wish such as \"with a smile\" may be added."
+)
+
+
+def face_drawing_model() -> tuple[str, str] | None:
+    """The model and the LoRA that draw a swapped face, when both are installed."""
+    names = [name for name, _blob, _meta in iter_all_sd_models() if _is_reference_model(name)]
+    for lora in image_loras.installed(lora_folder()):
+        if lora["change"] == "edit.face":
+            for name in names:
+                if image_loras.fits(lora, name):
+                    return name, lora["name"]
+    return None
+
+
+async def prepare_the_swap(files: list) -> Any:
+    """What the engine needs to draw the face of the second photo into the first (``face_swap.FaceSwap``)."""
+    pictures = [part[1] for key, part in files if key in ("image", "image[]")]
+    try:
+        import face_swap
+    except ImportError as exc:
+        logger.error("face swap: %s", exc)
+        raise HTTPException(status_code=503, detail="Swapping a face needs the picture server to be rebuilt.") from exc
+    try:
+        return await asyncio.to_thread(face_swap.prepare_swap, pictures[0], pictures[1])
+    except face_swap.NoFaceError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        logger.warning("face swap: unreadable photo: %r", exc)
+        raise HTTPException(status_code=400, detail="One of the two photos could not be read.") from exc
+
+
+def swap_order(swap: Any, data: dict[str, Any], loras: list[dict[str, Any]]) -> dict[str, Any]:
+    """The order for the engine's JSON route: the only one that takes a base picture, a mask and two photos to
+    read. (Pictures inside the prompt's extra arguments crash the engine: it searches them with a regex.)"""
+
+    def text(picture: bytes) -> str:
+        return base64.b64encode(picture).decode()
+
+    order: dict[str, Any] = {
+        "prompt": str(data["prompt"]),
+        "init_images": [text(swap.target)],
+        "mask": text(swap.mask),
+        # The order the LoRA was taught: the face, then the photo it goes into.
+        "extra_images": [text(swap.face), text(swap.target)],
+        "denoising_strength": 1.0,
+        "seed": _edit_seed(data.get("seed")),
+        "batch_size": int(str(data.get("n") or 1)),
+        # This route knows LoRAs by their name inside the folder.
+        "lora": [{**lora, "path": lora["path"].rpartition("/")[2]} for lora in loras],
+    }
+    order["width"], order["height"] = map(int, str(data["size"]).split("x"))
+    if data.get("steps"):
+        order["steps"] = int(float(data["steps"]))
+    if data.get("cfg_scale"):
+        order["cfg_scale"] = float(data["cfg_scale"])
+    return order
+
+
+async def finish_the_swap(swap: Any, answer: Any, order: dict[str, Any], output_format: str) -> dict[str, Any]:
+    """The engine's faces, back in the whole photo, as an answer like any other edit."""
+    import face_swap
+
+    kind = {"jpg": "JPEG", "jpeg": "JPEG", "webp": "WEBP"}.get(output_format.lower(), "PNG")
+    done = [
+        await asyncio.to_thread(face_swap.put_back, swap, base64.b64decode(picture), kind)
+        for picture in (answer.get("images") or [])
+    ]
+    if not done:
+        raise HTTPException(status_code=502, detail="The picture server sent no picture.")
+    return {
+        "created": int(time.time()),
+        "data": [{"b64_json": base64.b64encode(picture).decode()} for picture in done],
+        "seed": order["seed"],
+    }
+
+
 async def finish_the_face(result: Any, face: bytes, photo: bytes) -> None:
     """Give every finished picture the person's own face back, and the photo around it."""
     import face_swap
@@ -6893,6 +6975,7 @@ _MAX_REFERENCE_IMAGES = 4
 
 def _edit_recipe_summary() -> list[dict[str, Any]]:
     """The recipe catalogue for the UI, so it offers changes and not models."""
+    drawn = {"edit.face": _DRAWN_FACE_ABOUT} if face_drawing_model() else {}
     return [
         {
             "id": key,
@@ -6903,7 +6986,7 @@ def _edit_recipe_summary() -> list[dict[str, Any]]:
             # The instruction travels so the panel can show the user what is
             # actually going to be asked for. A feature that silently rewrites
             # your photo is worse than one that tells you what it is doing.
-            "instruction": recipe["instruction"],
+            "instruction": drawn.get(key, recipe["instruction"]),
             "min_images": 2 if recipe.get("needs_reference") else 1,
             "max_images": 1 + _MAX_REFERENCE_IMAGES,
         }
@@ -8060,6 +8143,12 @@ async def edit_images(request: Request) -> Response:
             detail=f"At most {_MAX_EDIT_IMAGES} source images are supported (got {image_count}).",
         )
 
+    said = str(data.get("prompt") or "").strip()
+    # A model that was taught to swap faces does it, whichever one is chosen on the page.
+    drawing = face_drawing_model() if data.get("preset") == "edit.face" else None
+    if drawing and drawing[0] != requested_model:
+        logger.info("face swap: drawn by %s, which was taught it, instead of %s", drawing[0], requested_model)
+        requested_model = data["model"] = drawing[0]
     try:
         data, preset_metadata = _apply_edit_preset(data, image_count, requested_model)
     except ValueError as exc:
@@ -8073,9 +8162,17 @@ async def edit_images(request: Request) -> Response:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     files = normalize_edit_image_parts(files, reference_roles)
     both_photos: tuple[bytes, ...] = ()
+    swap = None
     if (_EDIT_RECIPES.get(str(preset_metadata.get("preset"))) or {}).get("place_face"):
-        files, both_photos = await put_the_face_in_place(files)
-        image_count = 1
+        if drawing:
+            swap = await prepare_the_swap(files)
+            # The LoRA brings its own words, steps and guidance. A wish ("smiling") is added to them;
+            # words about which photo is which would contradict them.
+            wish = "" if _ABOUT_THE_PHOTOS_RE.search(said) else said
+            data.update(prompt=wish, lora=drawing[1], size=f"{swap.side}x{swap.side}", steps="", cfg_scale="")
+        else:
+            files, both_photos = await put_the_face_in_place(files)
+            image_count = 1
     if str(data.get("size") or "auto").strip().lower() == "auto":
         photo = next((part[1] for key, part in files if key in ("image", "image[]")), b"")
         data["size"] = size_like_the_photo(photo)
@@ -8085,6 +8182,7 @@ async def edit_images(request: Request) -> Response:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     fill_image_defaults(data, requested_model, as_text=True)
     start_edit_from_scratch(data, requested_model)
+    order = swap_order(swap, data, loras) if swap else None
     data["prompt"] = name_pictures_like_the_model(str(data.get("prompt") or ""), requested_model, image_count)
 
     try:
@@ -8155,6 +8253,10 @@ async def edit_images(request: Request) -> Response:
                 resp = await make_on_the_cards(
                     lambda: ensure_sd_model_loaded(requested_model),
                     lambda: client_sd_httpx.post(
+                        f"{sd_url}/sdapi/v1/img2img", json=order, headers=headers, timeout=httpx.Timeout(1800.0, connect=30.0)
+                    )
+                    if order
+                    else client_sd_httpx.post(
                         f"{sd_url}/v1/images/edits",
                         data=data,
                         files=files,
@@ -8167,6 +8269,8 @@ async def edit_images(request: Request) -> Response:
                     logger.error(f"sd-server edit error {resp.status_code}: {resp.text}")
                     raise HTTPException(status_code=502, detail=f"sd-server error: {resp.text}")
                 result_data = resp.json()
+                if swap:
+                    result_data = await finish_the_swap(swap, result_data, order, str(data.get("output_format") or "png"))
                 if both_photos:
                     await finish_the_face(result_data, *both_photos)
                 if isinstance(result_data, dict):

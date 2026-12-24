@@ -3,8 +3,9 @@
 They lie in one folder as ``<name>.safetensors``. Next to one may lie ``<name>.json`` with what
 people and programs need to know about it: ``label``, ``about``, ``models`` (parts of the names
 of the models it was made for), ``strength``, ``words`` (what the prompt must begin with),
-``with`` (names of others that come along, such as one that needs fewer steps) and
-``image_defaults`` (steps and guidance it needs).
+``with`` (names of others that come along, such as one that needs fewer steps),
+``image_defaults`` (steps and guidance it needs) and ``change`` (the photo change it was made for,
+such as ``edit.face``: that change then uses it by itself).
 """
 
 import json
@@ -50,6 +51,7 @@ def installed(folder: Path) -> list[dict[str, Any]]:
                 "words": str(notes.get("words") or ""),
                 "with": [str(name) for name in notes.get("with") or []],
                 "image_defaults": dict(notes.get("image_defaults") or {}),
+                "change": str(notes.get("change") or ""),
                 "bytes": file.stat().st_size,
             }
         )
