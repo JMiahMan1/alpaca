@@ -461,6 +461,7 @@ def vision_gpu_mode() -> str:
 # enters these sets, so it stays invisible to every GPU policy.
 _vision_gpu_residents: set[str] = set()
 _vision_gpu_sections: dict[str, str] = {}
+_vision_choice_made = False  # True once this process chose a variant itself
 
 
 def _vision_variant_key(model_id: str) -> str:
@@ -493,6 +494,88 @@ def forget_vision_variant(backend_model: str) -> None:
 def vision_variant_for(backend_model: str) -> str:
     """Whether a vision model is currently running from its hidden GPU preset."""
     return "gpu" if backend_model in _vision_gpu_residents else "cpu"
+
+
+class VisionVariantTransport(httpx.AsyncBaseTransport):
+    """Speaks to the vision router with the preset that is really in use.
+
+    The router lists a vision model twice: ``name`` (processor) and ``name@gpu``. Everything else
+    in the proxy uses the public ``name``. Requests to the vision router get the ``@gpu`` name while
+    that variant is chosen, and the model list shows one entry with the state of the copy in use.
+    """
+
+    def __init__(self, inner: httpx.AsyncBaseTransport):
+        self._inner = inner
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        target = httpx.URL(VISION_LLAMA_SERVER_URL)
+        if (request.url.host, request.url.port) != (target.host, target.port):
+            return await self._inner.handle_async_request(request)
+        listing = request.method == "GET" and request.url.path.rstrip("/").endswith("/models")
+        response = await self._inner.handle_async_request(await self._with_variant(request))
+        if not listing or response.status_code != 200:
+            return response
+        body = await response.aread()
+        await response.aclose()
+        with suppress(ValueError):
+            body = json.dumps(merge_vision_variants(json.loads(body))).encode()
+        headers = [
+            (k, v) for k, v in response.headers.items()
+            if k.lower() not in ("content-length", "content-encoding", "transfer-encoding")
+        ]
+        return httpx.Response(200, headers=headers, content=body, extensions=response.extensions)
+
+    async def _with_variant(self, request: httpx.Request) -> httpx.Request:
+        url, content = request.url, await request.aread()
+        name = url.params.get("model")
+        if name and vision_variant_for(name) == "gpu":
+            url = url.copy_set_param("model", name + GPU_VARIANT_SUFFIX)
+        if content:
+            with suppress(ValueError):
+                payload = json.loads(content)
+                name = payload.get("model") if isinstance(payload, dict) else None
+                if isinstance(name, str) and vision_variant_for(name) == "gpu":
+                    payload["model"] = name + GPU_VARIANT_SUFFIX
+                    content = json.dumps(payload).encode()
+        headers = [(k, v) for k, v in request.headers.multi_items() if k.lower() != "content-length"]
+        return httpx.Request(request.method, url, headers=headers, content=content, extensions=request.extensions)
+
+
+def merge_vision_variants(listing: Any) -> Any:
+    """One entry per vision model, carrying the state of the copy in use."""
+    entries = listing.get("data") if isinstance(listing, dict) else None
+    if not isinstance(entries, list):
+        return listing
+    twins = {str(e.get("id"))[: -len(GPU_VARIANT_SUFFIX)]: e for e in entries
+             if str(e.get("id")).endswith(GPU_VARIANT_SUFFIX)}
+    merged = []
+    for entry in entries:
+        name = str(entry.get("id"))
+        if name.endswith(GPU_VARIANT_SUFFIX) and any(e.get("id") == name[: -len(GPU_VARIANT_SUFFIX)] for e in entries):
+            continue
+        twin = twins.get(name)
+        if twin is not None:
+            loaded = (twin.get("status") or {}).get("value") in ("loaded", "loading")
+            # After a proxy restart the choice is forgotten while the copy still runs: take it up again.
+            if loaded and not _vision_choice_made:
+                _vision_gpu_residents.add(name)
+                _vision_gpu_sections[name] = GPU_VARIANT_SUFFIX
+            if vision_variant_for(name) == "gpu":
+                entry = dict(entry, status=twin.get("status"), **({"meta": twin["meta"]} if "meta" in twin else {}))
+        merged.append(entry)
+    return dict(listing, data=merged)
+
+
+def new_router_client() -> httpx.AsyncClient:
+    """The HTTP client for every llama.cpp router."""
+    limits = httpx.Limits(max_connections=64, max_keepalive_connections=16)
+    return httpx.AsyncClient(
+        timeout=upstream_timeout(), transport=VisionVariantTransport(httpx.AsyncHTTPTransport(limits=limits))
+    )
+
 
 # Each spec names module globals rather than snapshotting their values: tests
 # (and runtime config) patch LLAMA_SERVER_URL / ROUTER_MODELS_DIR / the Prism
@@ -4174,10 +4257,7 @@ def get_model_info(model_name):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global client_httpx, client_sd_httpx
-    client_httpx = httpx.AsyncClient(
-        timeout=upstream_timeout(),
-        limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
-    )
+    client_httpx = new_router_client()
     if UPSTREAM_RESPONSE_WATCHDOG_DISABLED or LLAMA_SERVER_READ_TIMEOUT_SECONDS in ("", "none", "None", "0", "0.0"):
         logger.warning(
             "Upstream response bounding is disabled (PROXY_UPSTREAM_RESPONSE_TIMEOUT_S / "
@@ -5322,10 +5402,7 @@ async def openai_chat_completions(request: Request):
                 )
                 if not any(v > 0 for v in active_requests.values()):
                     old_client = client_httpx
-                    client_httpx = httpx.AsyncClient(
-                        timeout=upstream_timeout(),
-                        limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
-                    )
+                    client_httpx = new_router_client()
                     task = asyncio.create_task(old_client.aclose())
                     task.set_name("close-old-client-chat")
                     task.add_done_callback(handle_background_task_result)
@@ -5698,10 +5775,7 @@ async def openai_completions(request: Request):
                 )
                 if not any(v > 0 for v in active_requests.values()):
                     old_client = client_httpx
-                    client_httpx = httpx.AsyncClient(
-                        timeout=upstream_timeout(),
-                        limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
-                    )
+                    client_httpx = new_router_client()
                     task = asyncio.create_task(old_client.aclose())
                     task.set_name("close-old-client-completions")
                     task.add_done_callback(handle_background_task_result)
@@ -11702,6 +11776,7 @@ async def _ensure_model_impl(
     *,
     priority: int = PRIORITY_NORMAL,
 ):
+    global _vision_choice_made
     engine = (resolved or {}).get("engine") or engine_for_backend_model(
         str((resolved or {}).get("backend_model") or model_name)
     )
@@ -11734,6 +11809,8 @@ async def _ensure_model_impl(
 
     # auto mode decides which preset to load THIS time. A model already on the
     # GPU keeps its variant; GPU engines always take priority for the card.
+    if engine == ENGINE_VISION:
+        _vision_choice_made = True
     if engine == ENGINE_VISION and vision_gpu_mode() == "auto":
         variant, reason = await _choose_vision_variant(backend_model, engine, entry)
         if variant == "gpu":
