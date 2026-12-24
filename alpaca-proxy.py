@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -376,11 +377,11 @@ PROXY_CO_RESIDENT_SD = os.getenv("PROXY_CO_RESIDENT_SD", "").strip().lower() in 
 ROUTER_MODELS_URL = f"{LLAMA_SERVER_URL}/models"
 ROUTER_MODELS_DIR = os.getenv("ROUTER_MODELS_DIR", "/router-models")
 LLAMA_SERVER_CONNECT_TIMEOUT_SECONDS = float(os.getenv("LLAMA_SERVER_CONNECT_TIMEOUT_SECONDS", "60"))
-LLAMA_SERVER_READ_TIMEOUT_SECONDS = os.getenv("LLAMA_SERVER_READ_TIMEOUT_SECONDS", "600").strip()  # Default to 600s
+LLAMA_SERVER_READ_TIMEOUT_SECONDS = os.getenv("LLAMA_SERVER_READ_TIMEOUT_SECONDS", "2400").strip()  # above the longest _first_answer_budget
 # First-response watchdog for proxied chat completions. An engine that accepts a
 # request but never answers (wedged generation, stalled decode) must fail the
 # caller within this budget instead of parking the slot and every queued request
-# behind it indefinitely. Mirrors LLAMA_SERVER_READ_TIMEOUT_SECONDS semantics:
+# behind it indefinitely. A long prompt gets more (_first_answer_budget). Mirrors LLAMA_SERVER_READ_TIMEOUT_SECONDS semantics:
 # '', 'none', or '0' disables it (a startup warning is logged, because the proxy
 # then has no bound at all on a wedged engine response).
 _upstream_watchdog_raw = os.getenv("PROXY_UPSTREAM_RESPONSE_TIMEOUT_S", "600").strip()
@@ -1563,6 +1564,7 @@ PRIORITY_KEEPER = -10     # Prompt-keeper warmups (yields immediately to all rea
 PRIORITY_LOW = 0          # Background Raven missions, trainer, benchmarks, coding agents
 PRIORITY_NORMAL = 50      # Standard interactive chat, librarian queries
 PRIORITY_HIGH = 100       # Voice commands, home automation, quick control
+PRIORITY_VOICE = 110      # Somebody is talking to the house: ahead of everything but an emergency
 PRIORITY_CRITICAL = 200   # Emergency (SOS, security alerts)
 
 PRIORITY_NAMES = {
@@ -1578,6 +1580,8 @@ HIGH_PRIORITY_QUEUE_RESERVE = max(1, int(os.getenv("PROXY_HIGH_PRIORITY_QUEUE_RE
 
 _CRITICAL_PRIORITY_SOURCES = ("emergency", "/sos", "shared-llm/critical", "security-alert")
 _HIGH_PRIORITY_SOURCES = ("voice/", "shared-llm/voice", "homehub/voice", "alexa", "echo")
+# Readers of the Bible, a devotional or a study: behind the voice assistant, ahead of the rest.
+_BIBLE_PRIORITY_SOURCES = ("shared-llm/bible", "shared-llm/devotional", "shared-llm/beloved")
 _LOW_PRIORITY_SOURCES = (
     "shared-llm/raven",
     "shared-llm/trainer",
@@ -1596,6 +1600,7 @@ _LOW_PRIORITY_SOURCES = (
 
 _slot_waiter_seq = itertools.count()
 # Per-task request priority inherited by ensure_model / swap drain without changing call signatures.
+_CURRENT_INFLIGHT: contextvars.ContextVar[Any] = contextvars.ContextVar("alpaca_inflight", default=None)
 _CURRENT_REQUEST_PRIORITY: contextvars.ContextVar[int] = contextvars.ContextVar(
     "_CURRENT_REQUEST_PRIORITY", default=PRIORITY_NORMAL
 )
@@ -1838,6 +1843,7 @@ def register_inflight_request(
     )
     with _inflight_lock:
         _inflight_by_backend.setdefault(backend_model, {})[request_id] = entry
+    _CURRENT_INFLIGHT.set(entry)
     return entry
 
 
@@ -1921,6 +1927,51 @@ def keeps_last_lane_free(total: int, free: int, priority: int, is_prompt_keeper:
     return free <= 1
 
 
+def _is_bible_source(source: str) -> bool:
+    return any(tok in source.lower() for tok in _BIBLE_PRIORITY_SOURCES)
+
+
+def lane_for_request(backend_model: str | None) -> int | None:
+    """The lane this request asks for on a model with two of them; None leaves it to the engine.
+
+    Left to itself the engine gives a new task the lane that was idle longest, which can be the one that
+    remembers the voice assistant's long system prompt. Reading that again takes half a minute. So
+    background work always has the last lane, and everyone else the first one while it is free.
+    """
+    if _slot_capacity_cache.get(backend_model or "") != 2:
+        return None
+    if _CURRENT_REQUEST_PRIORITY.get() == PRIORITY_LOW:
+        return 1
+    own = _CURRENT_INFLIGHT.get()
+    with _inflight_lock:
+        others = [e for e in _inflight_by_backend.get(backend_model, {}).values() if e is not own]
+    if not others and _is_bible_source(_CURRENT_REQUEST_SOURCE.get()):
+        return 1  # its own long prompt, so the voice assistant's stays where it is
+    return None if any(e.priority != PRIORITY_LOW for e in others) else 0
+
+
+def use_own_lane(payload: dict, backend_model: str | None) -> dict:
+    lane = lane_for_request(backend_model)
+    if lane is not None:
+        payload["id_slot"] = lane
+    return payload
+
+
+def _only_background_work(own_queued: int = 0) -> bool:
+    """True when all that runs or waits is background work, and each busy model still has a free lane."""
+    for backend, running in active_requests.items():
+        if running <= 0:
+            continue
+        with _inflight_lock:
+            background = sum(e.priority == PRIORITY_LOW for e in _inflight_by_backend.get(backend, {}).values())
+        if background < running or running >= _slot_capacity_cache.get(backend, 1):
+            return False
+    waiting = [item for heap in _slot_waiters.values() for item in heap if not item[2] and not item[3]]
+    if any(-item[0] > PRIORITY_LOW for item in waiting):
+        return False
+    return _total_queued_count() <= own_queued + len(waiting)
+
+
 def priority_label(priority: int) -> str:
     """Human-readable tier name matching SharedLLM's PRIORITY_NAMES."""
     if priority >= PRIORITY_CRITICAL:
@@ -1976,15 +2027,19 @@ def resolve_request_priority(request: Request | None, body: dict | None = None) 
     if not explicit_resolved:
         if any(tok in source for tok in _CRITICAL_PRIORITY_SOURCES):
             resolved = PRIORITY_CRITICAL
-        elif any(tok in source for tok in _HIGH_PRIORITY_SOURCES):
+        elif any(tok in source for tok in _HIGH_PRIORITY_SOURCES + _BIBLE_PRIORITY_SOURCES):
             resolved = PRIORITY_HIGH
         elif any(tok in source for tok in _LOW_PRIORITY_SOURCES):
             resolved = PRIORITY_LOW
+    if resolved == PRIORITY_HIGH and any(tok in source for tok in _HIGH_PRIORITY_SOURCES):
+        resolved = PRIORITY_VOICE
     if _is_benchmark_source(source):
         _touch_benchmark_activity()
         if _benchmark_exclusive_active():
             resolved = max(resolved, PRIORITY_HIGH)
     _CURRENT_REQUEST_PRIORITY.set(resolved)
+    if request is not None:
+        request.state.request_priority = resolved
     return resolved
 
 
@@ -2137,7 +2192,12 @@ def _queued_blocking_swap(other_id: str, caller_priority: int) -> int:
 
 
 def _has_non_keeper_work(backend_model: str | None = None, *, own_queued: int = 0) -> bool:
-    """Return True when real (non-prompt-keeper) inference work is active or waiting."""
+    """Return True when real (non-prompt-keeper) inference work is active or waiting.
+
+    Background work with its own lane does not count: the keeper warms the other one beside it.
+    """
+    if _only_background_work(own_queued):
+        return False
     if any(v > 0 for v in active_requests.values()):
         return True
     keeper_in_heaps = 0
@@ -3671,7 +3731,7 @@ def build_generate_chat_payload(body, backend_model):
     if body.get("enable_thinking") is not None:
         payload["thinking"] = body["enable_thinking"]
     apply_thinking_override(payload, body)
-    return payload
+    return use_own_lane(payload, backend_model)
 
 
 def build_chat_payload(body, backend_model):
@@ -3692,7 +3752,7 @@ def build_chat_payload(body, backend_model):
     if body.get("enable_thinking") is not None:
         payload["thinking"] = body["enable_thinking"]
     apply_thinking_override(payload, body)
-    return payload
+    return use_own_lane(payload, backend_model)
 
 
 def build_generate_payload(body, backend_model):
@@ -3717,7 +3777,7 @@ def build_generate_payload(body, backend_model):
     if isinstance(body.get("context"), list) and body["context"]:
         payload["prompt"] = [*list(body["context"]), payload["prompt"]]
     apply_thinking_override(payload, body)
-    return payload
+    return use_own_lane(payload, backend_model)
 
 
 async def fetch_router_models(reload=False, engine: str = ENGINE_MAIN):
@@ -4318,6 +4378,67 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
+#: Requests that keep a model busy. When their caller hangs up, the work ends too.
+_ENDS_WITH_CALLER = {"/v1/chat/completions", "/v1/completions", "/api/chat", "/api/generate"}
+
+
+class EndWithCaller:
+    """Cancel a request when its caller closes the connection before the answer is complete.
+
+    Without it the engine keeps a lane busy for an answer nobody reads, up to ten minutes for a long
+    prompt. A plain ASGI wrapper outside every other middleware, because ``request.is_disconnected()``
+    does not see the caller leave behind ``@app.middleware("http")``. The cancelled handler closes its
+    engine connection and releases its lane in its own ``finally`` blocks.
+    """
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope.get("method") != "POST" or scope["path"] not in _ENDS_WITH_CALLER:
+            await self.app(scope, receive, send)
+            return
+        messages: asyncio.Queue[dict] = asyncio.Queue()
+        left, answered = asyncio.Event(), False
+
+        async def pump() -> None:
+            while True:
+                message = await receive()
+                messages.put_nowait(message)
+                if message["type"] == "http.disconnect":
+                    left.set()
+                    return
+
+        async def pass_on() -> dict:
+            message = await messages.get()
+            if message["type"] == "http.disconnect":
+                messages.put_nowait(message)  # whoever asks again gets the same answer
+            return message
+
+        async def reply(message: dict) -> None:
+            nonlocal answered
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                answered = True
+
+        work = asyncio.create_task(self.app(scope, pass_on, reply))
+        reading, gone = asyncio.create_task(pump()), asyncio.create_task(left.wait())
+        try:
+            await asyncio.wait({work, gone}, return_when=asyncio.FIRST_COMPLETED)
+            if not work.done() and not answered:
+                request_id = scope.get("state", {}).get("request_id", "N/A")
+                logger.info(f"[caller-left] {scope['path']} ended: nobody waits for it", extra={"request_id": request_id})
+                work.cancel()
+                with suppress(asyncio.CancelledError):
+                    await work
+                return
+            await work
+        finally:
+            for task in (work, reading, gone):
+                task.cancel()
+            await asyncio.gather(work, reading, gone, return_exceptions=True)
+
+
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
     request_id = str(uuid.uuid4())[:8]
@@ -4455,8 +4576,7 @@ async def log_requests(request: Request, call_next):
     duration = time.time() - start_time
     if request.url.path in INFERENCE_PATHS:
         note_inference_activity(source=request_source)
-        if not is_prompt_keeper_request(request):
-            mark_kept_prompts_stale()
+        note_shared_lane_used(request)
 
     if DEBUG_LOGGING or response.status_code >= 400:
         log_func = logger.error if response.status_code >= 400 else logger.info
@@ -4514,6 +4634,10 @@ _ensure_registry_dirs()
 def _registry_path(registry_dir, name):
     sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")
     return os.path.join(registry_dir, f"{sanitized}.json")
+
+
+# Added last, so it is the outermost.
+app.add_middleware(EndWithCaller)
 
 
 @app.get("/admin/grammars")
@@ -4898,6 +5022,28 @@ async def openai_models():
     return {"object": "list", "data": models}
 
 
+async def _first_of(tasks: set[asyncio.Task]) -> set[asyncio.Task]:
+    """The tasks that are done first. When this request is cancelled, all of them end with it."""
+    try:
+        done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError:
+        # Not awaited: the middleware's task group cancels again, and that would reach them while they close.
+        for task in tasks:
+            task.cancel()
+        raise
+    return done
+
+
+def _first_answer_budget(body: dict) -> float:
+    """Seconds the engine may take for its first word: longer for a long prompt, which it has to read first.
+
+    A full context of 262,144 tokens takes about eleven minutes to read, more than the fixed budget.
+    Four characters a token and 200 tokens a second are both on the careful side.
+    """
+    letters = sum(len(str(m.get("content") or "")) for m in body.get("messages") or [] if isinstance(m, dict))
+    return UPSTREAM_RESPONSE_TIMEOUT_S + letters / 4 / 200
+
+
 async def _first_stream_line(aiter: AsyncIterator[str]) -> str | None:
     """First line of an async SSE line iterator, or None when the stream ends empty."""
     try:
@@ -4912,7 +5058,6 @@ async def openai_chat_completions(request: Request):
     global client_httpx
     body = await request.json()
     apply_thinking_to_body(body, getattr(request.state, "request_source", None))
-    note_long_system_prompt("/v1/chat/completions", body, request)
     started_ns = now_ns()
     model_name = body.get("model", "")
     online_rejection = _online_model_rejection(model_name)
@@ -4927,6 +5072,7 @@ async def openai_chat_completions(request: Request):
         request_id = str(uuid.uuid4())[:8]
     is_keeper = is_prompt_keeper_request(request)
     priority = resolve_request_priority(request, body)
+    note_long_system_prompt("/v1/chat/completions", body, request)
     admit_ok, reject_reason = _check_queue_admission(priority, is_prompt_keeper=is_keeper)
     if not admit_ok:
         return _queue_rejected_response(reject_reason, openai_format=True)
@@ -5006,6 +5152,7 @@ async def openai_chat_completions(request: Request):
                             queued_backend = None
                         admitted = True
                         body["model"] = backend_model
+                        use_own_lane(body, backend_model)
                         inflight_entry = register_inflight_request(
                             backend_model,
                             request_id,
@@ -5104,7 +5251,7 @@ async def openai_chat_completions(request: Request):
                                             # the normal per-line abort checks and mid-stream crash
                                             # handling take over, unchanged.
                                             first_task = asyncio.create_task(_first_stream_line(aiter))
-                                            watch_task = asyncio.create_task(asyncio.sleep(UPSTREAM_RESPONSE_TIMEOUT_S))
+                                            watch_task = asyncio.create_task(asyncio.sleep(_first_answer_budget(body)))
                                             try:
                                                 _done, _pending = await asyncio.wait(
                                                     {first_task, watch_task}, return_when=asyncio.FIRST_COMPLETED
@@ -5122,13 +5269,13 @@ async def openai_chat_completions(request: Request):
                                                 if s_attempt < max_retries - 1:
                                                     logger.warning(
                                                         "Upstream stream sent no first chunk within "
-                                                        f"{UPSTREAM_RESPONSE_TIMEOUT_S:.0f}s. Retrying recovery/load..."
+                                                        f"{_first_answer_budget(body):.0f}s. Retrying recovery/load..."
                                                     )
                                                     await ensure_model(model_name)
                                                     continue
                                                 stall_msg = (
                                                     "Upstream llama-server sent no first stream chunk within "
-                                                    f"{UPSTREAM_RESPONSE_TIMEOUT_S:.0f}s (first-response watchdog); "
+                                                    f"{_first_answer_budget(body):.0f}s (first-response watchdog); "
                                                     "the engine may be wedged"
                                                 )
                                                 logger.warning(f"{stall_msg}. Triggering background server recovery...")
@@ -5250,14 +5397,14 @@ async def openai_chat_completions(request: Request):
                             # First-response watchdog: the engine accepted the request but never
                             # answered. Cancel the POST and fail (or retry) within the budget
                             # instead of parking the slot and the whole queue behind it forever.
-                            watch_task = asyncio.create_task(asyncio.sleep(UPSTREAM_RESPONSE_TIMEOUT_S))
+                            watch_task = asyncio.create_task(asyncio.sleep(_first_answer_budget(body)))
                         wait_set: set[asyncio.Task] = {post_task}
                         if watch_task is not None:
                             wait_set.add(watch_task)
                         if inflight_entry is not None:
                             abort_task = asyncio.create_task(inflight_entry.abort_event.wait())
                             wait_set.add(abort_task)
-                        done, _pending = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+                        done = await _first_of(wait_set)
                         if abort_task is not None and abort_task in done and not post_task.done():
                             if watch_task is not None:
                                 watch_task.cancel()
@@ -5292,7 +5439,7 @@ async def openai_chat_completions(request: Request):
                                     await watch_task
                                 stall_msg = (
                                     f"Upstream llama-server sent no response within "
-                                    f"{UPSTREAM_RESPONSE_TIMEOUT_S:.0f}s (first-response watchdog); "
+                                    f"{_first_answer_budget(body):.0f}s (first-response watchdog); "
                                     "the engine may be wedged"
                                 )
                                 if attempt < max_retries - 1:
@@ -5529,6 +5676,7 @@ async def openai_completions(request: Request):
                             queued_backend = None
                         admitted = True
                         body["model"] = backend_model
+                        use_own_lane(body, backend_model)
                         inflight_entry = register_inflight_request(
                             backend_model,
                             request_id,
@@ -5690,9 +5838,7 @@ async def openai_completions(request: Request):
                         )
                         if inflight_entry is not None:
                             abort_task = asyncio.create_task(inflight_entry.abort_event.wait())
-                            done, _pending = await asyncio.wait(
-                                {post_task, abort_task}, return_when=asyncio.FIRST_COMPLETED
-                            )
+                            done = await _first_of({post_task, abort_task})
                             if abort_task in done and not post_task.done():
                                 post_task.cancel()
                                 with suppress(asyncio.CancelledError, Exception):
@@ -10098,19 +10244,26 @@ PROMPT_KEEPER_RETRY_MAX_S = 1800.0
 #: Max consecutive failures before forgetting.
 PROMPT_KEEPER_MAX_FAILURES = 5
 _kept_prompts: "OrderedDict[str, dict]" = OrderedDict()
+#: When a request last used a lane that a kept prompt may be in (background work has its own).
+_last_shared_lane_at = 0.0
 
 
-async def _get_loaded_model_ctx(engine: str = ENGINE_MAIN) -> int | None:
+async def _get_loaded_model_ctx(engine: str = ENGINE_MAIN, backend_model: str | None = None) -> int | None:
     """The context size the engine reports for the model it has loaded right now.
 
     Same read as /admin/context: top-level n_ctx, else default_generation_settings.
     The keeper only asks this for a model the router reports resident, and one GPU
-    holds one model, so the props describe that model. None when unreadable.
+    holds one model, so the props describe that model. None when unreadable. An engine that
+    manages several models answers 0 for itself, which is "unknown" and not a size, so the
+    model is named in the question.
     """
     if client_httpx is None:
         return None
     try:
-        resp = await client_httpx.get(f"{engine_url_for_engine(engine)}/props", timeout=httpx.Timeout(3.0))
+        url = f"{engine_url_for_engine(engine)}/props"
+        if backend_model:
+            url += f"?model={quote(backend_model, safe='')}&autoload=false"
+        resp = await client_httpx.get(url, timeout=httpx.Timeout(3.0))
         if resp.status_code != 200:
             return None
         props = resp.json() or {}
@@ -10120,12 +10273,12 @@ async def _get_loaded_model_ctx(engine: str = ENGINE_MAIN) -> int | None:
     if n_ctx is None:
         n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
     try:
-        return int(n_ctx) if n_ctx is not None else None
+        return int(n_ctx) or None if n_ctx is not None else None
     except (TypeError, ValueError):
         return None
 
 
-async def _prompt_fits_in_context(entry: dict, engine: str) -> bool:
+async def _prompt_fits_in_context(entry: dict, engine: str, backend_model: str | None = None) -> bool:
     """Whether the entry's prompt could fit the context the model is loaded with now.
 
     A rough token estimate (chars over 4 plus template overhead per message): when it
@@ -10133,7 +10286,7 @@ async def _prompt_fits_in_context(entry: dict, engine: str) -> bool:
     estimate leans to "fits" rather than silently dropping a prompt that would work.
     Unreadable context means "fits": the replay itself is the check.
     """
-    current_ctx = await _get_loaded_model_ctx(engine)
+    current_ctx = await _get_loaded_model_ctx(engine, backend_model)
     if current_ctx is None:
         return True
     messages = entry["body"].get("messages") or []
@@ -10152,10 +10305,28 @@ def mark_kept_prompts_stale() -> None:
         entry["stale"] = True
 
 
+def _ran_in_background_lane(request: Request) -> bool:
+    low = getattr(request.state, "request_priority", PRIORITY_NORMAL) == PRIORITY_LOW
+    return low and 2 in _slot_capacity_cache.values()
+
+
+def note_shared_lane_used(request: Request) -> None:
+    """After a request: the kept prompts need a new look, unless it ran in the background lane."""
+    global _last_shared_lane_at
+    if is_prompt_keeper_request(request):
+        return
+    if _ran_in_background_lane(request):
+        return
+    _last_shared_lane_at = time.time()
+    mark_kept_prompts_stale()
+
+
 def note_long_system_prompt(path: str, body: dict, request) -> None:
     """Remember a chat request's long system prompt (as sent, after the proxy's own changes)."""
-    if not PROMPT_KEEPER or is_prompt_keeper_request(request):
+    if not PROMPT_KEEPER or is_prompt_keeper_request(request) or _ran_in_background_lane(request):
         return
+    if _is_bible_source(str(getattr(request.state, "request_source", "") or "")):
+        return  # one prompt is kept per model, and that is the voice assistant's
     messages = body.get("messages") or []
     first = messages[0] if messages and isinstance(messages[0], dict) else {}
     text = first.get("content") if first.get("role") == "system" else None
@@ -10204,11 +10375,9 @@ async def prompt_keeper_once(now: float | None = None) -> str:
     if not PROMPT_KEEPER or not _kept_prompts:
         return "nothing"
     now = time.time() if now is None else now
-    if any(v > 0 for v in active_requests.values()) or _total_queued_count() > 0 or any(
-        any(not item[2] for item in heap) for heap in _slot_waiters.values()
-    ):
+    if not _only_background_work():
         return "busy"
-    if now - _last_inference_at < PROMPT_KEEPER_IDLE_S:
+    if now - _last_shared_lane_at < PROMPT_KEEPER_IDLE_S:
         return "recent"
     if sd_execution_lock.locked():
         return "image"
@@ -10235,8 +10404,12 @@ async def prompt_keeper_once(now: float | None = None) -> str:
         # A prompt that cannot fit the context loaded right now would only be refused again, so
         # it is not replayed. The entry is kept: if a clean load widens the context (see safe
         # settings) a later pass warms it. Silent, because skipping is not a change to the entry.
-        if not await _prompt_fits_in_context(entry, engine):
+        if not await _prompt_fits_in_context(entry, engine, backend):
+            if not entry.get("too_long"):
+                entry["too_long"] = True
+                logger.warning(f"[prompt-keeper] the {entry['chars']}-character prompt does not fit {entry['model']}")
             continue
+        entry["too_long"] = False
         headers = {PROMPT_KEEPER_HEADER: "1"}
         if entry["source"]:
             headers["x-request-source"] = entry["source"]
@@ -13511,7 +13684,6 @@ def _parse_sse_json_line(raw_line: str) -> dict | None:
 async def chat(request: Request):
     body = await request.json()
     apply_voice_thinking_default(body, request.state)
-    note_long_system_prompt("/api/chat", body, request)
     is_keeper = is_prompt_keeper_request(request)
     keep_conversation = not is_keeper
     model_name = body.get("model")
@@ -13519,6 +13691,7 @@ async def chat(request: Request):
     if online_rejection is not None:
         return online_rejection
     priority = resolve_request_priority(request, body)
+    note_long_system_prompt("/api/chat", body, request)
     admit_ok, reject_reason = _check_queue_admission(priority, is_prompt_keeper=is_keeper)
     if not admit_ok:
         return _queue_rejected_response(reject_reason, openai_format=False)

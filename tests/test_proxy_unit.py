@@ -4136,6 +4136,7 @@ def home_model(monkeypatch):
     monkeypatch.setattr(alpaca_proxy, "_router_resident_ids", resident)
     monkeypatch.setattr(alpaca_proxy, "ensure_model", ensure)
     alpaca_proxy.note_inference_activity(now=1000.0, source="shared-llm/app")
+    monkeypatch.setattr(alpaca_proxy, "_last_shared_lane_at", 1000.0)
     return state
 
 
@@ -4233,6 +4234,7 @@ def keeper(monkeypatch):
     monkeypatch.setattr(alpaca_proxy, "_router_resident_ids", resident)
     monkeypatch.setattr(alpaca_proxy, "client_httpx", Client())
     alpaca_proxy.note_inference_activity(now=1000.0, source="shared-llm/app")
+    monkeypatch.setattr(alpaca_proxy, "_last_shared_lane_at", 1000.0)
     return state
 
 
