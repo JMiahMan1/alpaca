@@ -305,31 +305,69 @@ def _skin(picture: Image.Image, marks: tuple[complex, complex, complex], grow: b
     return cv2.dilate(skin, _round(between / 8)) if grow else skin
 
 
-def _cheeks(picture: np.ndarray, marks: tuple[complex, complex, complex]) -> np.ndarray:
-    """The tone of a face (logarithmic): of the skin under the eyes, above any beard."""
+def _on_face(shape: tuple[int, ...], marks: tuple[complex, complex, complex]) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """Where every pixel lies seen from the middle of the eyes: across and down the face, and the two measures of it."""
     middle, between = (marks[0] + marks[1]) / 2, abs(marks[1] - marks[0])
-    turn = np.conj((marks[1] - marks[0]) / between)
-    rows, columns = np.mgrid[0:picture.shape[0], 0:picture.shape[1]]
-    spot = (columns + 1j * rows - middle) * turn
-    here = (abs(spot.real) < 0.6 * between) & (spot.imag > 0.3 * between) & (spot.imag < 0.7 * abs(marks[2] - middle))
-    return np.median(np.log(picture[here] + 4), axis=0)
+    rows, columns = np.mgrid[0:shape[0], 0:shape[1]]
+    spot = (columns + 1j * rows - middle) * np.conj((marks[1] - marks[0]) / between)
+    return spot.real, spot.imag, between, abs(marks[2] - middle)
 
 
-def _roughly(target: Image.Image, here: tuple, new: Image.Image, there: tuple, share: np.ndarray) -> Image.Image:
-    """The photo as the model reads it: the new face laid roughly over the old one, which is gone.
+def _tone(picture: np.ndarray, marks: tuple[complex, complex, complex]) -> np.ndarray:
+    """The tone of a face, as a logarithm: of the skin under the eyes, above any beard."""
+    along, below, between, down = _on_face(picture.shape, marks)
+    return np.median(np.log(picture[(abs(along) < 0.6 * between) & (below > 0.35 * between) & (below < 0.75 * down)] + 4), axis=0)
+
+
+def _is_skin(picture: np.ndarray, marks: tuple[complex, complex, complex]) -> np.ndarray:
+    """Where the photo has the tone of its face; not on brows, eyes, lips, hair and beard."""
+    away = cv2.GaussianBlur(np.log(picture + 4), (0, 0), abs(marks[1] - marks[0]) / 40) - _tone(picture, marks)
+    return (abs(away.mean(-1)) < 0.5) & (np.ptp(away, axis=-1) < 0.35)
+
+
+def _width(picture: np.ndarray, marks: tuple[complex, complex, complex]) -> float:
+    """How wide the face is between eyes and mouth, in distances between the eyes."""
+    along, below, between, down = _on_face(picture.shape, marks)
+    level = (below > 0.35 * between) & (below < 0.8 * down) & (abs(along) < 1.6 * between)
+    skin = _is_skin(picture, marks) & level
+    sides = []
+    for side in (along < 0, along > 0):
+        steps = np.histogram(abs(along[skin & side]) / between, 32, (0, 1.6))[0]
+        steps = steps / np.maximum(np.histogram(abs(along[level & side]) / between, 32, (0, 1.6))[0], 1)
+        gone = np.flatnonzero((steps < 0.5) & (np.arange(32) > 12))
+        sides.append(0.05 * (gone[0] if gone.size else 32))
+    return float(sum(sides))
+
+
+def _oval(shape: tuple[int, ...], marks: tuple[complex, complex, complex], beard: bool, side: float = 1.0) -> np.ndarray:
+    """The face from the brows to the chin, narrower toward the chin like a face; 0 to 1, with a soft edge."""
+    along, below, between, down = _on_face(shape, marks)
+    chin = max(_REACH_DOWN * between, _CHIN * down) * (_BEARD if beard else 1)
+    top = 0.8 * between
+    wide = side * between * (1 - (0 if beard else _JAW) * np.clip(below / chin, 0, 1) ** 2)
+    oval = (along / wide) ** 2 + ((below - (chin - top) / 2) / ((chin + top) / 2)) ** 2 <= 1
+    return cv2.GaussianBlur(oval.astype(np.float32), (0, 0), _SOFT_EDGE * between)[..., None]
+
+
+def _roughly(target: Image.Image, here: tuple, new: Image.Image, there: tuple) -> Image.Image:
+    """The photo as the model reads it: the new face laid over the old one, which is gone.
 
     With the old face in it the model now and then kept that one, and from a blurred one it guessed the
-    same person again. What the new face does not cover (ears, neck) is blurred and has its tone.
+    same person again. It keeps what it sees here, so ears and neck stay sharp and only take the new tone.
     """
-    between = abs(here[1] - here[0])
-    skin = _skin(target, here, grow=False).astype(np.float32)
-    seen, face, wide = np.asarray(target).astype(np.float32), np.asarray(new).astype(np.float32), _BLUR * between
-    # Only skin goes into the blur, or hair and background would run into the face.
-    blurred = cv2.GaussianBlur(seen * skin[..., None], (0, 0), wide)
-    blurred /= np.maximum(cv2.GaussianBlur(skin, (0, 0), wide), 1e-3)[..., None]
-    blurred = np.exp(np.log(blurred + 4) + _cheeks(face, there) - _cheeks(seen, here)) - 4
-    laid = blurred * (1 - share) + face * share
-    room = cv2.GaussianBlur(skin, (0, 0), between / 20)[..., None]
+    seen, face = np.asarray(target).astype(np.float32), np.asarray(new).astype(np.float32)
+    between, tone = abs(here[1] - here[0]), _tone(face, there)
+    # Light and shade of the photo stay, on skin of the new tone.
+    skin = tone + 0.8 * (np.log(seen + 4) - _tone(seen, here))
+    bare = _is_skin(seen, here).astype(np.float32)
+    wide = 0.3 * between
+    smooth = cv2.GaussianBlur(skin * bare[..., None], (0, 0), wide)
+    smooth /= np.maximum(cv2.GaussianBlur(bare, (0, 0), wide), 1e-3)[..., None]
+    gone = _oval(seen.shape, here, _has_beard(seen, here), 1.12)
+    laid = np.exp(smooth * gone + skin * (1 - gone)) - 4
+    share = _oval(face.shape, there, _has_beard(face, there))
+    laid = laid * (1 - share) + face * share
+    room = cv2.GaussianBlur(_skin(target, here, grow=False).astype(np.float32), (0, 0), between / 30)[..., None]
     return Image.fromarray(np.clip(laid * room + seen * (1 - room), 0, 255).astype(np.uint8))
 
 
@@ -357,12 +395,15 @@ def prepare_swap(photo: bytes, face: bytes) -> FaceSwap:
     eyes_here, eyes_there = (here[0] + here[1]) / 2, (there[0] + there[1]) / 2
     size = math.sqrt(
         abs(here[1] - here[0]) / abs(there[1] - there[0]) * abs(here[2] - eyes_here) / abs(there[2] - eyes_there))
+    # As wide as the head it goes on: a narrow face left a rim of the old one.
+    wider = _width(np.asarray(target).astype(np.float32), here) / _width(np.asarray(other).astype(np.float32), there)
+    size *= min(max(wider * abs(here[1] - here[0]) / abs(there[1] - there[0]) / size, 0.92), 1.2)
     corner = sum(there) / 3 - sum(here) / 3 / size
     new = _cut(other, corner.real, corner.imag, SWAP_SIDE / size)
     there = tuple((mark - corner) * size for mark in there)
     # Without its hair: what the model saw of it came along, as a dark rim under grey hair.
     share = cv2.GaussianBlur(_skin(new, there, grow=False).astype(np.float32), (0, 0), abs(there[1] - there[0]) / 25)
-    shown = _roughly(target, here, new, there, share[..., None])
+    shown = _roughly(target, here, new, there)
     new = Image.fromarray(
         (np.asarray(new) * share[..., None] + _PLAIN * (1 - share[..., None])).astype(np.uint8))
 
