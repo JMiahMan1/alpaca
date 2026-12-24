@@ -458,23 +458,53 @@ def _repo_file(*parts):
     return pathlib.Path(__file__).resolve().parent.parent.joinpath(*parts)
 
 
-def test_the_recipe_default_size_fits_the_card():
-    """The default must be a size the VAE encode can actually allocate.
+def _png(width, height):
+    return b"\x89PNG\r\n\x1a\n" + b"\0\0\0\rIHDR" + width.to_bytes(4, "big") + height.to_bytes(4, "big")
 
-    Measured on 192.168.2.43 with both reference models, a two-image face swap:
 
-        qwen-image-edit-rapid-aio:q4_k  640x768 -> 200, 708s, 832k chars of PNG
-        qwen-image-edit-rapid-aio:q4_k  768x768 -> 502
-        qwen-image-edit-2511:q3_k_s    640x768 -> 200, 820s, 477k chars of PNG
-        qwen-image-edit-2511:q3_k_s    768x768 -> 502
+def _jpeg(width, height):
+    size = height.to_bytes(2, "big") + width.to_bytes(2, "big")
+    return b"\xff\xd8\xff\xe0\x00\x04ab\xff\xc0\x00\x11\x08" + size + b"\0" * 12
 
-    768x768 is *my* guess, not a limit of the card: the legacy identity preset
-    shipped at 640x768 and worked all along, which is why this default is pinned
-    to the size that was actually measured working.
-    """
-    assert proxy._EDIT_RECIPE_DEFAULTS["size"] == "640x768", (
-        f"the recipe default size must be the measured-working one; got {proxy._EDIT_RECIPE_DEFAULTS['size']!r}"
-    )
+
+def _webp(width, height):
+    size = width.to_bytes(2, "little") + height.to_bytes(2, "little")
+    return b"RIFF\0\0\0\0WEBPVP8 " + b"\0" * 10 + size + b"\0" * 4
+
+
+@pytest.mark.parametrize("make", [_png, _jpeg, _webp])
+@pytest.mark.parametrize("width, height, expected", [
+    (1000, 1000, "1024x1024"),
+    (4000, 3000, "1184x896"),
+    (1080, 1920, "768x1376"),
+])
+def test_the_result_keeps_the_shape_of_the_photo(make, width, height, expected):
+    """A fixed size squeezed every photo of another shape."""
+    assert proxy.size_like_the_photo(make(width, height)) == expected
+
+
+def test_an_unreadable_photo_still_gets_a_usable_size():
+    assert proxy.size_like_the_photo(b"not a picture") == "1024x1024"
+
+
+def test_a_few_step_model_is_not_asked_for_many_steps(monkeypatch):
+    """The engine's own 20 steps with strong guidance took this model fifteen minutes and spoiled the picture."""
+    monkeypatch.setattr(proxy, "find_local_model_file", lambda name: None)
+    data = {"prompt": "a boat"}
+    proxy.fill_image_defaults(data, "qwen-image-edit-rapid-aio:q4_k")
+    assert (data["steps"], data["cfg_scale"]) == (6, 1.0)
+
+    many = {"prompt": "a boat", "sample_steps": 30, "guidance": 4}
+    proxy.fill_image_defaults(many, "qwen-image-edit-rapid-aio:q4_k")
+    assert many == {"prompt": "a boat", "sample_steps": 30, "guidance": 4}  # What the caller says counts.
+
+
+def test_a_models_own_profile_decides(monkeypatch):
+    monkeypatch.setattr(proxy, "find_local_model_file", lambda name: "/models/own")
+    monkeypatch.setattr(proxy, "get_model_profile", lambda path: {"image_defaults": {"steps": 9, "unknown": 1}})
+    data = {"steps": ""}
+    proxy.fill_image_defaults(data, "some-model", as_text=True)
+    assert data == {"steps": "9", "cfg_scale": "2.5"}
 
 
 def test_the_default_size_is_the_same_everywhere_it_is_written():
