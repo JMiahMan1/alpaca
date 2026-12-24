@@ -15,11 +15,14 @@ from curator.reviewer import (
     DEFAULT_REVIEWER_TIMEOUT_S,
     MAX_REVIEWER_ATTEMPTS,
     build_fixup_brief,
+    build_lost_mention_prompt,
     build_review_prompt,
     collect_review_context,
+    find_lost_tests,
     parse_review_verdict,
     rank_reviewer_routes,
     select_reviewer_route,
+    verdict_mentions_lost,
 )
 from curator.store import Store, utc_now_iso
 from tests.curator_fakes import FakeHarness, commit_file, git_head, init_worktree, seed_probe_ok, seed_route
@@ -824,6 +827,136 @@ def test_reconcile_pushed_jobs_patch_match_after_force_push(tmp_path, monkeypatc
     evidence = json.loads(review["ci_evidence_json"] or "{}")
     assert "Equivalent patch for commit" in evidence["note"]
     assert "origin/main" in evidence["note"]
+
+
+# ------------------------------------------------------------------ lost abilities
+
+_MOVED_TESTS_DIFF = """diff --git a/tests/test_old.py b/tests/test_old.py
+--- a/tests/test_old.py
++++ b/tests/test_old.py
+@@ -1,8 +0,0 @@
+-def test_kept_elsewhere():
+-    assert True
+-
+-def test_moved_to_another_file():
+-    assert True
+-
+-def test_gone_for_good():
+-    assert True
+diff --git a/tests/test_new.py b/tests/test_new.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_new.py
+@@ -0,0 +1,5 @@
++def test_kept_elsewhere():
++    assert True
++
++def test_moved_to_another_file():
++    assert True
+"""
+
+
+def test_a_test_that_moved_is_not_lost_and_one_that_vanished_is():
+    lost = find_lost_tests(_MOVED_TESTS_DIFF)
+    assert lost == ["test: test_gone_for_good"]
+
+
+def test_a_renamed_test_file_keeps_its_tests():
+    diff = """diff --git a/tests/test_one.js b/tests/test_two.js
+similarity index 95%
+rename from tests/test_one.js
+rename to tests/test_two.js
+--- a/tests/test_one.js
++++ b/tests/test_two.js
+@@ -1,3 +1,3 @@
+-it('draws the board', () => {
++it('draws the board', () => {
+"""
+    assert find_lost_tests(diff) == []
+
+
+def test_a_new_css_rule_that_hides_a_page_part_is_reported_with_its_selector():
+    diff = """diff --git a/web/static/app.css b/web/static/app.css
+--- a/web/static/app.css
++++ b/web/static/app.css
+@@ -10,3 +10,8 @@
++.question, .file-list {
++  display: none;
++}
++.decision-buttons { visibility: hidden; }
++.wrapper { color: red; }
+"""
+    lost = find_lost_tests(diff)
+    assert "hidden: .question, .file-list (web/static/app.css)" in lost
+    assert "hidden: .decision-buttons (web/static/app.css)" in lost
+    assert len(lost) == 2
+
+
+def test_the_review_prompt_asks_a_lost_test_to_be_justified():
+    prompt = build_review_prompt({"brief": "b", "diff": "d", "lost": ["test: test_gone_for_good"]})
+    assert "test: test_gone_for_good" in prompt
+    assert "must be justified by the task, otherwise it is a high finding" in prompt
+    assert "a feature is repaired, never taken out or hidden to pass a test" in prompt
+    # Nothing lost: no empty section to distract the reviewer.
+    assert "Lost tests" not in build_review_prompt({"brief": "b", "diff": "d", "lost": []})
+
+
+def test_an_approval_that_ignores_a_lost_test_is_asked_again(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    wt = init_worktree(tmp_path / "wt")
+    Path(wt, "tests").mkdir()
+    Path(wt, "tests", "test_old.py").write_text(
+        "def test_kept_elsewhere():\n    assert True\n\n\ndef test_gone_for_good():\n    assert True\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "-A"], cwd=wt, check=True)
+    subprocess.run(["git", "commit", "-qm", "old tests"], cwd=wt, check=True)
+    base = git_head(wt)
+    Path(wt, "tests", "test_old.py").write_text(
+        "def test_kept_elsewhere():\n    assert True\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "-A"], cwd=wt, check=True)
+    subprocess.run(["git", "commit", "-qm", "drop a test"], cwd=wt, check=True)
+
+    job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=wt)
+    store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
+
+    import curator.api as api_mod
+    import curator.probes as probes
+
+    route = FakeRoute("reviewer-one--q4_k_m", rating=9.0)
+    monkeypatch.setattr(
+        api_mod, "rank_reviewer_routes", lambda curator, job, *, limit=MAX_REVIEWER_ATTEMPTS: [route]
+    )
+    asked = []
+
+    def executor(harness, worktree):
+        def run(model, prompt, timeout, cwd):
+            asked.append(prompt)
+            if "Your review does not mention every ability" in prompt:
+                return (
+                    '{"verdict": "needs_fixes", "summary": "test_gone_for_good was removed; the brief does not'
+                    ' justify it.", "issues": [{"severity": "high", "file": "tests/test_old.py",'
+                    ' "detail": "put test_gone_for_good back"}]}'
+                )
+            return '{"verdict": "approved", "summary": "all good", "issues": []}'
+        return run
+
+    monkeypatch.setattr(probes, "harness_executor", executor)
+    curator = CuratorAPI(store, harness=FakeHarness(worktree=wt))
+    result = curator.ai_review_job(job_id, auto_fixup=False)
+
+    # The first approval ignored the lost test, so the same reviewer was asked once more.
+    assert len(asked) == 2
+    assert "test: test_gone_for_good" in asked[1]
+    assert "test: test_kept_elsewhere" not in asked[1]
+    events = [e["type"] for e in store.events(job_id)]
+    assert events.count("AI_REVIEW_ASKED_AGAIN") == 1
+    assert result["status"] == "issues_noted" or result["status"] == "approved"
+    assert verdict_mentions_lost(
+        {"verdict": "approved", "summary": "all good", "issues": []}, ["test: test_gone_for_good"]
+    ) == ["test: test_gone_for_good"]
+    assert build_lost_mention_prompt(["test: test_gone_for_good"]).count("test: test_gone_for_good") >= 1
 
 
 # ------------------------------------------------------------------ collect_review_context repo-aware fallback

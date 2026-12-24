@@ -19,6 +19,7 @@ import re
 import shlex
 import subprocess
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -672,6 +673,91 @@ def _run_git(cwd: str | None, *args: str, timeout: float = 60.0) -> str:
 #: its reviews with a bare OSError, so none could be approved).
 PROMPT_MAX_BYTES = 120_000
 
+# Regex patterns for finding test function names in Python and JS/TS files
+_TEST_PATTERNS = [
+    re.compile(r"\bdef\s+(test[_a-zA-Z0-9]*)\s*\("),  # Python test functions
+    re.compile(r"\b(?:it|test)\s*\(\s*['\"`]([^'\"]+)['\"`]", re.MULTILINE),  # JS/TS test/it blocks
+]
+
+
+#: Current file being read while walking a unified diff: `diff --git a/X b/Y`.
+_DIFF_FILE_RE = re.compile(r'^diff --git a/(?P<old>\S+) b/(?P<new>\S+)$')
+
+#: A new CSS rule that hides a page part, with the selector that carries it.
+_CSS_HIDE_RE = re.compile(r"(?P<selector>[^{}\n]*?)\s*\{[^{}]*?(?:display\s*:\s*none|visibility\s*:\s*hidden)", re.IGNORECASE)
+
+
+def _diff_file_of(line: str) -> str | None:
+    """The new-side path of a `diff --git` header line, or None."""
+    match = _DIFF_FILE_RE.match(line.strip())
+    return match.group("new") if match else None
+
+
+def _is_css(path: str) -> bool:
+    return path.endswith((".css", ".scss", ".sass", ".less"))
+
+
+def find_lost_tests(git_diff: str, base_sha: str = "", target: str = "", *, cwd: str | None = None) -> list[str]:
+    """Abilities the diff removed or hid, computed from the diff alone.
+
+    Two kinds of entries, prefixed so the reviewer can tell them apart:
+
+    - ``test: <name>`` for a test that was removed by this diff and added back
+      nowhere in it (Python ``def test_...``, JavaScript/TypeScript ``it(``/
+      ``test(`` names). A test that only moved to another file is added again
+      in the same diff, so it is not lost.
+    - ``hidden: <selector> (file)`` for a new ``display: none`` or
+      ``visibility: hidden`` rule in a CSS file.
+
+    Everything is read from the diff text itself, with no model and no extra
+    git call, so a large diff costs well under a second. ``base_sha``,
+    ``target`` and ``cwd`` are accepted for call symmetry and unused.
+    """
+    lost: set[str] = set()
+    removed: set[str] = set()
+    current_file: str | None = None
+    added_css: list[str] = []
+
+    def flush_css(path: str) -> None:
+        """Read the CSS lines added to one file as a whole: a rule can span lines."""
+        if not added_css:
+            return
+        text = "\n".join(added_css)
+        for match in _CSS_HIDE_RE.finditer(text):
+            selector = " ".join(match.group("selector").split()) or "(inline)"
+            lost.add(f"hidden: {selector} ({path})")
+        added_css.clear()
+
+    for line in git_diff.splitlines():
+        if line.startswith("diff --git "):
+            flush_css(current_file or "")
+            current_file = _diff_file_of(line)
+            continue
+        if line.startswith(("index ", "@@", "--- ", "+++ ")):
+            continue
+        path = current_file or ""
+        if line.startswith("-"):
+            content = line[1:]
+            for pattern in _TEST_PATTERNS:
+                match = pattern.search(content)
+                if match:
+                    removed.add(match.group(1))
+        elif line.startswith("+"):
+            content = line[1:]
+            # A test added back anywhere in the diff (another file included)
+            # means it moved, not vanished.
+            for pattern in _TEST_PATTERNS:
+                match = pattern.search(content)
+                if match:
+                    removed.discard(match.group(1))
+            # A new rule that hides a page part in a CSS file.
+            if _is_css(path):
+                added_css.append(content)
+    flush_css(current_file or "")
+
+    lost.update(f"test: {name}" for name in removed)
+    return sorted(lost)
+
 
 def bounded_diff(diff: str, base: str, target: str, limit: int = DIFF_MAX_CHARS) -> str:
     """The diff within ``limit``, small files first, and how to read what is left out.
@@ -766,6 +852,10 @@ def collect_review_context(
     # Lines that say tests failed or did not run: they belong in the prompt.
     test_failure_flags = detect_test_failure_in_report(report)
 
+    # Find lost tests (tests that existed before and exist nowhere now)
+    comparison_sha = base_sha or f"{target}~1"
+    lost_tests = find_lost_tests(diff, comparison_sha, target, cwd=git_dir) if git_dir else []
+
     return {
         "brief": brief,
         "diff": bounded_diff(diff, base_sha or f"{target}~1", target),
@@ -775,6 +865,7 @@ def collect_review_context(
         "commit_sha": commit_sha or "",
         "test_failure_flags": test_failure_flags,
         "checks": checks or [],
+        "lost": lost_tests,
     }
 
 
@@ -793,6 +884,18 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
             result_status = "passed" if passed is True else ("failed" if passed is False else "unavailable")
             checks_block += f"- **{name}**: {result_status} ({seconds}s)\n"
         checks_block += "\n"
+
+    # Build lost tests warning block
+    lost = ctx.get("lost") or []
+    lost_block = ""
+    if lost:
+        lost_block = "## Lost tests\n"
+        lost_block += "Each entry must be justified by the task, otherwise it is a high finding; "
+        lost_block += "a feature is repaired, never taken out or hidden to pass a test.\n"
+        for test_name in lost:
+            lost_block += f"- {test_name}\n"
+        lost_block += "\n"
+
     prompt = (
         "You are an independent reviewer. Review the committed diff against the brief below.\n"
         "Reply with STRICT JSON only and nothing else:\n"
@@ -806,6 +909,7 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
         f"## Git log\n{ctx.get('log', '')}\n\n"
         f"## Test-failure signals from the worker report\n{flags_block}\n\n"
         f"{checks_block}"
+        f"{lost_block}"
         f"## Worker report\n{json.dumps(ctx.get('report', {}), sort_keys=True)}\n"
     )
     # Before the brief: a long diff cuts the end of the prompt off.
@@ -843,6 +947,50 @@ def build_finish_prompt() -> str:
     )
 
 
+def _lost_key(entry: str) -> list[str]:
+    """The words a review must contain to have mentioned this lost entry.
+
+    ``test: <name>`` needs the test name. ``hidden: <selector> (<file>)``
+    needs the selector and the file, so a one-letter selector cannot be
+    matched by accident.
+    """
+    text = entry.strip()
+    if text.startswith("test:"):
+        return [text[len("test:"):].strip()]
+    if text.startswith("hidden:"):
+        rest = text[len("hidden:"):].strip()
+        match = re.match(r"(?P<selector>.*?)\s*\((?P<file>[^()]+)\)\s*$", rest)
+        if match:
+            return [match.group("selector").strip(), match.group("file").strip()]
+        return [rest]
+    return [text]
+
+
+def verdict_mentions_lost(verdict: dict[str, Any], lost: Sequence[str]) -> list[str]:
+    """Which entries of ``lost`` the review never names.
+
+    The summary and every issue are read together: naming the lost test or
+    the hidden selector where one of them is argued about is enough.
+    """
+    said = str(verdict.get("summary") or "")
+    for issue in verdict.get("issues") or []:
+        said += "\n" + str(issue.get("file") or "") + "\n" + str(issue.get("detail") or "")
+    return [entry for entry in lost if not all(word and word in said for word in _lost_key(entry))]
+
+
+def build_lost_mention_prompt(lost: Sequence[str]) -> str:
+    """Ask the same reviewer once more about the abilities its review left out."""
+    listing = "\n".join(f"- {entry}" for entry in lost)
+    return (
+        "Your review does not mention every ability this diff removed or hid:\n"
+        f"{listing}\n\n"
+        "Each entry above must be justified by the task, otherwise it is a high finding:"
+        " a feature is repaired, never taken out or hidden to pass a test."
+        " Answer again with the whole verdict, STRICT JSON only, nothing else,"
+        " and name every entry in the summary or in an issue:\n" + VERDICT_FORM
+    )
+
+
 def build_takeover_prompt() -> str:
     """For the next reviewer, in the session of one that could not go on."""
     return (
@@ -850,6 +998,37 @@ def build_takeover_prompt() -> str:
         " read above need not be read again, but judge for yourself and check whatever is still open. End with the"
         " verdict as STRICT JSON only, nothing else:\n" + VERDICT_FORM
     )
+
+
+def build_lost_list_prompt(lost: list[str]) -> str:
+    """Ask the same reviewer once more, with exactly the lost list its approval did not mention."""
+    lines = "\n".join(f"- {entry}" for entry in lost)
+    return (
+        "Your approval did not mention these abilities this diff removed or hid. Each entry must be justified by the"
+        " task, otherwise it is a high finding; a feature is repaired, never taken out or hidden to pass a test."
+        " Address every entry and give your verdict again. STRICT JSON only, nothing else:\n"
+        + VERDICT_FORM
+        + "\n\n## Lost\n"
+        + lines
+        + "\n"
+    )
+
+
+def mentions_lost(review_text: str, lost: list[str]) -> bool:
+    """Whether the review text mentions every entry of the lost list.
+
+    The identifying part of an entry is what the reviewer can name: the test
+    name for ``test: <name>``, the selector for ``hidden: <selector> (file)``.
+    An entry mentioned nowhere means the approval ignored the list.
+    """
+    text = review_text or ""
+    for entry in lost:
+        marker = entry.split(": ", 1)[-1] if ": " in entry else entry
+        if entry.startswith("hidden: ") and " (" in marker:
+            marker = marker.rsplit(" (", 1)[0]
+        if marker and marker not in text:
+            return False
+    return True
 
 
 def parse_review_verdict(raw_output: str) -> dict[str, Any]:

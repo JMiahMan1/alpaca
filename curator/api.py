@@ -73,6 +73,7 @@ from .reviewer import (
     RESTATE_TIMEOUT_S,
     approval_counts,
     build_finish_prompt,
+    build_lost_mention_prompt,
     build_restate_prompt,
     build_review_prompt,
     build_takeover_prompt,
@@ -80,6 +81,7 @@ from .reviewer import (
     parse_review_verdict,
     rank_reviewer_routes,
     reviewer_timeout,
+    verdict_mentions_lost,
     write_fixup_brief,
 )
 from .roster import ModelRoster, create_roster
@@ -3466,6 +3468,31 @@ class CuratorAPI(WorkTallyMixin):
             return parse_review_verdict("")
         return parse_review_verdict(str(getattr(result, "stdout", result)))
 
+    def _ask_again_about_lost(
+        self, reviewer_route: dict[str, Any], lost: Sequence[str], cwd: str
+    ) -> dict[str, Any]:
+        """Ask the same reviewer once more about the abilities its review left out.
+
+        The reviewer keeps its own session, so it answers from what it has
+        already read. When this second answer is no better, the first verdict
+        stands: one re-ask, never a loop.
+        """
+        if self.review_executor is not None:
+            return parse_review_verdict("")
+        from .probes import harness_executor
+
+        try:
+            with self._local_probe_guard(reviewer_route):
+                result = harness_executor(self.harness, cwd)(
+                    self._reviewer_route_model(reviewer_route),
+                    build_lost_mention_prompt(lost),
+                    RESTATE_TIMEOUT_S,
+                    cwd,
+                )
+        except (OSError, subprocess.TimeoutExpired, LocalProbeBusy, RuntimeError):
+            return parse_review_verdict("")
+        return parse_review_verdict(str(getattr(result, "stdout", result)))
+
     def _review_as_json(self, reviewer_route: dict[str, Any], review: str, cwd: str) -> dict[str, Any]:
         """Ask a reviewer that answered in prose to restate its own review as JSON."""
         if self.review_executor is not None:
@@ -3477,6 +3504,30 @@ class CuratorAPI(WorkTallyMixin):
                 result = harness_executor(self.harness, cwd)(
                     self._reviewer_route_model(reviewer_route), build_restate_prompt(review), RESTATE_TIMEOUT_S, cwd
                 )
+        except (OSError, subprocess.TimeoutExpired, LocalProbeBusy, RuntimeError):
+            return parse_review_verdict("")
+        return parse_review_verdict(str(getattr(result, "stdout", result)))
+
+    def _reask_reviewer(
+        self, reviewer_route: dict[str, Any], question: str, cwd: str, session_id: str = ""
+    ) -> dict[str, Any]:
+        """Ask the same reviewer once more, in its session when there is one."""
+        if self.review_executor is not None:
+            try:
+                return parse_review_verdict(str(self.review_executor(reviewer_route, cwd, question) or ""))
+            except Exception:
+                return parse_review_verdict("")
+        model = self._reviewer_route_model(reviewer_route)
+        try:
+            with self._local_probe_guard(reviewer_route):
+                if session_id:
+                    result = self.harness.probe(
+                        model, question, cwd=cwd, timeout=FINISH_TIMEOUT_S, session_id=session_id
+                    )
+                else:
+                    from .probes import harness_executor
+
+                    result = harness_executor(self.harness, cwd)(model, question, RESTATE_TIMEOUT_S, cwd)
         except (OSError, subprocess.TimeoutExpired, LocalProbeBusy, RuntimeError):
             return parse_review_verdict("")
         return parse_review_verdict(str(getattr(result, "stdout", result)))
@@ -4000,6 +4051,17 @@ class CuratorAPI(WorkTallyMixin):
                     )
                     tried.append({"model": reviewer_model, "error": "unparseable"})
                     continue
+                # An approval that leaves a lost test or a hidden page part unmentioned
+                # is not accepted: the same reviewer is asked once more with that list.
+                lost = list(ctx.get("lost") or [])
+                if verdict["verdict"] == "approved" and lost and verdict_mentions_lost(verdict, lost):
+                    self.store.append_event(
+                        job_id, "AI_REVIEW_ASKED_AGAIN", {"reviewer_model": reviewer_model, "lost": lost}
+                    )
+                    again = self._ask_again_about_lost(candidate, lost, effective_worktree)
+                    if again["verdict"] != "unparseable":
+                        again["seconds"] = round(time.monotonic() - review_started, 1)
+                        verdict = again
                 self.lessons.record_broken(job_id, verdict.get("lessons_broken"))
                 verdict["seconds"] = round(time.monotonic() - review_started, 1)
                 # A valid verdict: proceed as before and stop trying candidates.
