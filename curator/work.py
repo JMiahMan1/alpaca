@@ -335,7 +335,9 @@ class WorkTallyMixin:
     def _work_source_data(self, from_s: str, to_s: str, now_dt: datetime) -> dict[str, Any]:
         """Everything the tally needs for a UTC range, loaded in a few queries."""
         events = self.store.work_events(from_s, to_s)
+        commits = self.store.work_commits(from_s, to_s)
         job_ids: set[str] = {str(event["job_id"]) for event in events}
+        job_ids.update(job_id for _at, job_id, _sha in commits)
         attempts = self.store.work_attempts(from_s, to_s)
         job_ids.update(str(attempt["job_id"]) for attempt in attempts)
         jobs = {str(row["id"]): row for row in self.store.work_jobs(sorted(job_ids))}
@@ -366,7 +368,9 @@ class WorkTallyMixin:
                     )
         # The last event time of each loaded job: a job whose attempt never
         # ended (its process died) is counted up to this, not up to now.
-        last_event_epoch: dict[str, float] = {}
+        # The rows come oldest first, so the last one wins.
+        last_commit = {job_id: at for at, job_id, _sha in commits}
+        last_event_epoch = {job_id: _parse_work_iso(at).timestamp() for job_id, at in last_commit.items()}
         for event in events:
             job_id = str(event["job_id"])
             moment = event["epoch"] = _parse_work_iso(event["created_at"]).timestamp()
@@ -379,6 +383,7 @@ class WorkTallyMixin:
         )
         return {
             "events": events,
+            "commits": commits,
             "jobs": jobs,
             "attempts": attempts,
             "models": self.store.work_route_models(route_ids),
@@ -393,40 +398,45 @@ class WorkTallyMixin:
     def _work_classify(
         self, data: dict[str, Any], project: str | None
     ) -> tuple[
-        dict[str, list[tuple[float, str]]], list[float], list[float], list[float], dict[str, list[float]]
+        dict[str, list[tuple[float, str]]], list[float], list[float], list[str], dict[str, list[float]]
     ]:
         """Sort the loaded events into settles, sent-backs, stops, and commits.
 
         Settles are (epoch, decision) pairs per job; a job's finish is its
         earliest settle. Sent-backs and stops are the epochs of rejected
-        verdicts and cancellations. Commits are the sorted epochs of the
-        counted ones.
+        verdicts and cancellations. Commits are the saved times of the counted
+        ones, oldest first; they are compared as text, which is their order.
         """
         settles: dict[str, list[tuple[float, str]]] = {}
         sent_back: list[float] = []
         stopped: list[float] = []
-        commits: list[float] = []
+        commits: list[str] = []
         seen_shas: set[str] = set()
         excluded = data["excluded"]
         rejected_by_job: dict[str, list[float]] = {}
         approved_cache = data["approved_cache"]
+        # Asked once per job: a job's project may need a look at the disk.
+        counted = {
+            job_id
+            for job_id, job in data["jobs"].items()
+            if not project or _project_for_job(job, data.get("known_projects", ())) == project
+        }
+        for at, job_id, sha in data["commits"]:
+            if job_id not in counted:
+                continue
+            # Once by sha, however many events carry it; merge commits and
+            # commits that came in from the main branch never count.
+            if sha:
+                if sha in seen_shas or sha in excluded.get(job_id, ()):
+                    continue
+                seen_shas.add(sha)
+            commits.append(at)
         for event in data["events"]:
             job_id = str(event["job_id"])
-            job = data["jobs"].get(job_id)
-            if project and _project_for_job(job, data.get("known_projects", ())) != project:
+            if job_id not in counted:
                 continue
             event_type = str(event["type"])
             epoch = event["epoch"]
-            if event_type == "COMMIT":
-                # Once by sha, however many events carry it; merge commits and
-                # commits that came in from the main branch never count.
-                sha = event["sha"]
-                if sha:
-                    if sha in seen_shas or sha in excluded.get(job_id, ()):
-                        continue
-                    seen_shas.add(sha)
-                commits.append(epoch)
-                continue
             try:
                 payload = json.loads(event["payload_json"] or "{}")
             except ValueError:
@@ -451,7 +461,6 @@ class WorkTallyMixin:
                 ):
                     # Only a new finish when no earlier decision was accepted.
                     settles.setdefault(job_id, []).append((epoch, "committed_and_pushed"))
-        commits.sort()
         return settles, sent_back, stopped, commits, rejected_by_job
 
     def _work_aggregate(
@@ -461,7 +470,7 @@ class WorkTallyMixin:
         project: str | None,
         tz_info: ZoneInfo,
         by: str,
-        classified: tuple[dict[str, Any], list[float], list[float], list[float], dict[str, list[float]]] | None = None,
+        classified: tuple[dict[str, Any], list[float], list[float], list[str], dict[str, list[float]]] | None = None,
     ) -> list[dict[str, Any]]:
         """One metric row per (start, end) bound, from the loaded data."""
         if classified is None:
@@ -560,8 +569,12 @@ class WorkTallyMixin:
             index = period_index(epoch)
             if index is not None:
                 rows[index]["stopped"] += 1
-        for row, start, end in zip(rows, starts, ends, strict=True):
-            row["commits"] += bisect.bisect_left(commits, end) - bisect.bisect_left(commits, start)
+        for row, bound in zip(rows, bounds, strict=True):
+            start, end = (
+                bisect.bisect_left(commits, moment.astimezone(UTC).isoformat(timespec="microseconds"))
+                for moment in bound
+            )
+            row["commits"] += end - start
         # Hours the models worked: attempt time clamped to each period.
         now_dt = data["now"]
         for attempt in data["attempts"]:
