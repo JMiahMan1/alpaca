@@ -1208,7 +1208,7 @@ def create_app(
             else:
                 requeue_submitted(request, job_id)
 
-    def queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int, requested_by: str = "") -> None:
+    def queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int, requested_by: str = "", model: str | None = None) -> None:
         """Re-queue an AI fixup run on the job's worktree through the priority queue.
 
         A fixup re-runs an existing job, so refresh its brief and re-request it
@@ -1233,6 +1233,10 @@ def create_app(
             owner_scope=job.get("owner_scope") or "",
             # A fixup re-runs the job on the harness the job itself uses.
             harness=str(job.get("harness") or "opencode"),
+            # A diagnosis fixup prefers the strongest free non-author model; the
+            # next attempt goes on with a stronger model than the one that was
+            # rejected.
+            model=model,
         )
         job_id = job["id"]
         curator.store.execute(

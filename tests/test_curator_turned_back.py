@@ -205,3 +205,54 @@ def test_other_worktrees_untouched(tmp_path):
     by_id = {j["id"]: j for j in jobs}
     assert by_id["job_a1"]["turned_back"] == 3
     assert by_id["job_b1"]["turned_back"] == 0
+
+
+def test_diagnosis_fixup_queues_with_stronger_model(tmp_path, monkeypatch):
+    """The diagnosis queues the fixup preferring the strongest free non-author model."""
+    store = make_store(tmp_path)
+    wt = init_worktree(tmp_path / "wt")
+    base = git_head(wt)
+
+    job_id = "job_diag_strong"
+    _insert_job(store, job_id, wt, base)
+
+    import curator.api as api_mod
+    from curator.api import CuratorAPI
+
+    def mock_rank_routes(curator, job, *, limit=5):
+        return [route_row("reviewer-1--q4_k_m", family="qwen3-30b", free=True, privacy_class="hosted")]
+
+    monkeypatch.setattr(api_mod, "rank_reviewer_routes", mock_rank_routes)
+
+    def mock_review_executor(route, worktree, brief_path):
+        if "diagnosis-round-" in str(brief_path):
+            return json.dumps({
+                "came_back": [{"finding": "memory leak", "why": "not freed"}],
+                "next_work": ["optimize loop"],
+                "summary": "Found memory leak",
+            })
+        return json.dumps({
+            "verdict": "needs_fixes",
+            "summary": "issue",
+            "issues": [{"severity": "high", "file": "a.py", "detail": "fix it"}],
+        })
+
+    curator = CuratorAPI(store, harness=FakeHarness(worktree=wt))
+    curator.review_executor = mock_review_executor
+
+    queued = []
+
+    def on_queue_fixup(job, brief_path, fixup_round, model=None):
+        queued.append((brief_path, fixup_round, model))
+
+    result = None
+    for _ in range(3):
+        result = curator.ai_review_job(job_id, auto_fixup=False, on_queue_fixup=on_queue_fixup)
+
+    assert result.get("diagnosis") is True, f"Third review should be a diagnosis, got {result}"
+    assert queued, "The diagnosis should queue the fixup"
+    brief_path, fixup_round, model = queued[0]
+    assert "diagnosis-round-3.md" in str(brief_path)
+    assert model == "reviewer-1--q4_k_m", (
+        f"Fixup should prefer the strong free non-author model, got {model!r}"
+    )

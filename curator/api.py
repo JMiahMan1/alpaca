@@ -525,7 +525,7 @@ class CuratorAPI:
         # Optional callback invoked by ai_review_job to queue an AI fixup run
         # back onto the job queue: (job, fixup_brief_path, fixup_round). Set by
         # the HTTP service so fixups re-enter the priority queue.
-        self.on_queue_fixup: Callable[[dict[str, Any], str, int], Any] | None = None
+        self.on_queue_fixup: Callable[..., Any] | None = None
         # Optional callback that answers why a queued job has not started:
         # (job_id) -> short reason or None. Set by the HTTP service to the
         # live JobDispatcher; without it a worktree/capacity fallback is used.
@@ -3276,7 +3276,7 @@ class CuratorAPI:
         commit_sha: str,
         auto_fixup: bool,
         max_fixup_rounds: int,
-        on_queue_fixup: Callable[[dict[str, Any], str, int], Any] | None,
+        on_queue_fixup: Callable[..., Any] | None,
         worktree: str,
     ) -> dict[str, Any] | None:
         """Handle a valid (parseable) reviewer verdict. Returns a result dict, or None to keep trying."""
@@ -3476,8 +3476,12 @@ class CuratorAPI:
                         "diagnosis": True,
                     },
                 )
+                fixup_model = str(top_candidate.get("native_id") or "")
                 if on_queue_fixup is not None:
-                    on_queue_fixup(job, diag_brief_path, fixup_round)
+                    # The next piece of work goes on with the strong non-author
+                    # model the diagnosis picked, not the weak model that was
+                    # rejected.
+                    on_queue_fixup(job, diag_brief_path, fixup_round, model=fixup_model)
                 return {
                     "status": "fixup_queued" if on_queue_fixup is not None else "diagnosis",
                     "round": fixup_round,
@@ -3560,7 +3564,7 @@ class CuratorAPI:
         *,
         auto_fixup: bool = True,
         max_fixup_rounds: int = 2,
-        on_queue_fixup: Callable[[dict[str, Any], str, int], Any] | None = None,
+        on_queue_fixup: Callable[..., Any] | None = None,
     ) -> dict[str, Any]:
         """Run an independent AI review of one job, with ranked candidates and clean fallback.
 
