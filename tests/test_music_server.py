@@ -3,6 +3,7 @@ import json
 import sys
 import textwrap
 import threading
+import time
 import urllib.error
 import urllib.request
 from base64 import b64decode
@@ -92,6 +93,23 @@ def test_the_engine_failing_is_said(service, monkeypatch):
     monkeypatch.setenv("FAKE_END", "failed")
     status, answer, _details = service({"caption": "calm piano"})
     assert status == 500 and "lm failed" in answer["error"]
+
+
+def test_a_song_is_stopped_when_somebody_speaks_and_the_next_one_works(service, monkeypatch):
+    monkeypatch.setenv("FAKE_END", "running")  # never done by itself
+    got = []
+    asking = threading.Thread(target=lambda: got.append(service({"caption": "calm piano"})))
+    asking.start()
+    until = time.monotonic() + 10
+    while music_server._state["engine"] is None and time.monotonic() < until:
+        time.sleep(0.02)
+    request = urllib.request.Request(f"http://127.0.0.1:{music_server.PORT}/song", method="DELETE")
+    with urllib.request.urlopen(request, timeout=10) as answer:
+        assert answer.status == 200
+    asking.join(10)
+    assert got[0][0] == 500 and music_server._state == {"step": "idle", "engine": None, "stop": False}
+    monkeypatch.setenv("FAKE_END", "done")
+    assert service({"caption": "calm piano"})[0] == 200
 
 
 @pytest.mark.parametrize("song", [{}, {"caption": " "}, {"caption": "x", "duration": 5}, {"caption": "x", "bpm": "fast"}, []])

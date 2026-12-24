@@ -44,7 +44,7 @@ FIELDS: dict[str, type] = {
 }
 
 _turn = threading.Lock()
-_state: dict[str, Any] = {"step": "idle"}
+_state: dict[str, Any] = {"step": "idle", "engine": None, "stop": False}
 
 
 class EngineError(RuntimeError):
@@ -111,7 +111,10 @@ class Engine:
         self.base = f"http://127.0.0.1:{port}"
         # The engine spreads each model over all the cards it sees, so none may be hidden from it.
         env = {name: value for name, value in os.environ.items() if name != "CUDA_VISIBLE_DEVICES"}
+        if _state["stop"]:
+            raise EngineError("somebody else needs the cards")
         self.process = subprocess.Popen([ENGINE, "--models", MODELS_DIR, "--port", str(port)], env=env)
+        _state["engine"] = self.process
 
     def __enter__(self) -> Engine:
         try:
@@ -211,11 +214,25 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     wav, details = make_song(song)
                 finally:
-                    _state["step"] = "idle"
+                    _state.update(step="idle", engine=None)
         except Exception as error:
             logger.exception("a song failed")
             return self._answer(500, json.dumps({"error": str(error)}).encode())
         return self._answer(200, wav, "audio/wav", X_Song=base64.b64encode(json.dumps(details).encode()).decode())
+
+    def do_DELETE(self) -> None:
+        """Stop the song that is being made and answer once the cards are free."""
+        if self.path != "/song":
+            return self._answer(404, b'{"error": "not found"}')
+        _state["stop"] = True
+        try:
+            if (engine := _state["engine"]) is not None:
+                engine.kill()
+            with _turn:
+                pass
+        finally:
+            _state["stop"] = False
+        return self._answer(200, b'{"status": "stopped"}')
 
     def log_message(self, format: str, *args: Any) -> None:
         if "/health" not in str(args[:1]):
