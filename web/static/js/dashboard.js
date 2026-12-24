@@ -12352,10 +12352,67 @@ document.addEventListener('DOMContentLoaded', () => {
     const btnTestClineHarness = document.getElementById('btn-test-cline-harness');
     const testResultClineHarness = document.getElementById('test-result-cline-harness');
     const badgeStatusClineHarness = document.getElementById('badge-status-cline-harness');
-    const badgeStatusClaudeHarness = document.getElementById('badge-status-claude');
-    const badgeStatusCodexHarness = document.getElementById('badge-status-codex');
-    const badgeStatusDeepseekHarness = document.getElementById('badge-status-deepseek');
-    const badgeStatusPiHarness = document.getElementById('badge-status-pi');
+
+    // Agent harness badges: fetch from API and render
+    const harnessBadgesContainer = document.getElementById('harness-badges');
+
+    // Friendly labels keyed by harness id. The registry's display_name is the
+    // primary source; this map is the fallback so a harness the registry does
+    // not report yet still gets a readable name instead of a raw id.
+    const HARNESS_LABELS = {
+        opencode: 'OpenCode',
+        pi: 'Pi',
+        claude_code: 'Claude Code',
+        codex: 'Codex',
+        cline: 'Cline',
+        antigravity: 'Antigravity',
+    };
+
+    async function renderHarnessBadges() {
+        if (!harnessBadgesContainer) return;
+        harnessBadgesContainer.innerHTML = '';
+        let registry = {};
+        try {
+            // The dashboard relays Curator reads through /api/curator/<sub>.
+            const res = await fetch('/api/curator/harnesses');
+            if (res.ok) registry = await res.json();
+        } catch (err) {
+            console.error('Failed to fetch the harness registry:', err);
+        }
+        const rendered = new Set();
+        for (const [name, info] of Object.entries(registry || {})) {
+            const label = (info && info.display_name) || HARNESS_LABELS[name] || name;
+            const installed = Boolean(info && info.installed);
+            const signedIn = info && info.signed_in;
+            const version = (info && info.version) || 'unknown';
+            const pricing = (info && info.pricing) || 'free';
+            const badge = document.createElement('span');
+            badge.className = installed ? 'badge badge-success' : 'badge badge-secondary';
+            badge.style.fontSize = '0.68rem';
+            if (!installed) {
+                badge.textContent = `${label}: not installed`;
+            } else {
+                let text = `${label}: v${version}`;
+                if (signedIn === 'yes') text += ' - signed in';
+                if (pricing && pricing !== 'free') text += ` - ${pricing}`;
+                badge.textContent = text;
+            }
+            harnessBadgesContainer.appendChild(badge);
+            rendered.add(name);
+        }
+        // Any harness the registry did not report still gets a quiet badge.
+        for (const [name, label] of Object.entries(HARNESS_LABELS)) {
+            if (rendered.has(name)) continue;
+            const badge = document.createElement('span');
+            badge.className = 'badge badge-secondary';
+            badge.style.fontSize = '0.68rem';
+            badge.textContent = `${label}: not installed`;
+            harnessBadgesContainer.appendChild(badge);
+        }
+    }
+
+    // Initial render on load
+    renderHarnessBadges().catch(console.error);
 
     const inputLlmBudget = document.getElementById('input-llm-budget');
     const inputLlmFormat = document.getElementById('input-llm-format');
@@ -12491,18 +12548,17 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
 
-            const harnessBadges = [
-                [badgeStatusClaudeHarness, 'claude', 'Claude Code'],
-                [badgeStatusCodexHarness, 'codex', 'Codex'],
-                [badgeStatusDeepseekHarness, 'deepseek', 'DeepSeek'],
-                [badgeStatusPiHarness, 'pi', 'Pi'],
-            ];
-            for (const [badge, providerKey, label] of harnessBadges) {
-                if (!badge) continue;
-                const ready = Boolean(providers[providerKey] && providers[providerKey].configured);
-                badge.className = ready ? 'badge badge-success' : 'badge badge-secondary';
-                badge.textContent = `${label}: ${ready ? 'Ready' : 'Not installed'}`;
+            // DeepSeek is a benchmark CLI provider, not a Curator registry
+            // harness, so its badge is not one of the registry-rendered ones.
+            if (providers.deepseek) {
+                const badgeStatusDeepseekHarness = document.getElementById('badge-status-deepseek');
+                if (badgeStatusDeepseekHarness) {
+                    const deepseekReady = Boolean(providers.deepseek.configured);
+                    badgeStatusDeepseekHarness.className = deepseekReady ? 'badge badge-success' : 'badge badge-secondary';
+                    badgeStatusDeepseekHarness.textContent = `DeepSeek: ${deepseekReady ? 'Ready' : 'Not installed'}`;
+                }
             }
+
         } catch (err) {
             console.error('Error loading provider credentials:', err);
         }
