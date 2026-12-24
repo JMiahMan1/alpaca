@@ -3,13 +3,13 @@
 exec 8>/run/gpu-recover.lock; flock -n 8 || { echo "already running"; exit 0; }
 P100=$(lspci -D | awk '/P100/{print $1; exit}')
 docker inspect wide-test >/dev/null 2>&1 && { echo "a benchmark is running"; exit 1; }
-RUN=$(docker ps --format '{{.Names}}' | grep -xE 'llama-server|llama-server-vision|llama-server-prism|sd-server|audio-server|alpaca-telemetry|benchmark-runner')
+RUN=$(docker ps --format '{{.Names}}' | grep -xE 'llama-server|llama-server-vision|llama-server-prism|sd-server|audio-server|music-server|alpaca-telemetry|benchmark-runner')
 # The proxy starts a language model that disappears again within seconds. Frozen, its callers wait instead of failing.
 HOLD=$(docker ps --filter status=running --format '{{.Names}}' | grep -x 'alpaca-proxy')
 back(){ [ -z "$RUN" ] || docker start $RUN >/dev/null; [ -z "$HOLD" ] || docker unpause $HOLD >/dev/null; }; trap back EXIT
 [ -z "$HOLD" ] || docker pause $HOLD >/dev/null
 [ -z "$RUN" ] || docker stop -t 8 $RUN >/dev/null; sleep 2
-left=$(nvidia-smi --query-compute-apps=pid,name --format=csv,noheader 2>/dev/null); [ -z "$left" ] || { echo "the cards are still in use: $left"; exit 1; }
+left=$(nvidia-smi --query-compute-apps=pid,name --format=csv,noheader 2>/dev/null) || left=""; [ -z "$left" ] || { echo "the cards are still in use: $left"; exit 1; }
 sync; systemctl stop nvdriver-devnodes
 for m in nvidia_rs_drm nvidia_rs_modeset; do grep -q "^$m " /proc/modules && timeout 25 modprobe -r $m; done
 for d in /sys/bus/pci/drivers/nvidia_rs/0000:*; do [ -e "$d" ] && echo "${d##*/}" > /sys/bus/pci/drivers/nvidia_rs/unbind; done
