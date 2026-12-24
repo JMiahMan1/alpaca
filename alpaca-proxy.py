@@ -3999,6 +3999,8 @@ async def post_router_model_action(action, payload, engine: str | None = None):
         # residency directly and do not expose llama.cpp /models/{load,unload}.
         return {"status": "ok", "protocol": "openai", "action": action}
     url = f"{router_models_url_for_engine(engine)}/{action}"
+    if action == "load":
+        _leaving_the_cards.pop(str(payload.get("model") if isinstance(payload, dict) else payload), None)
 
     # If payload is just a string, wrap it. If it's a dict, use it as is.
     json_body = {"model": payload} if isinstance(payload, str) else payload
@@ -7481,20 +7483,25 @@ async def _evict_llama_vram() -> None:
 
 
 async def _evict_models_sharing_sd_card() -> None:
-    """Unload only the models whose engine uses the image server's card."""
-    for entry in await _gpu_engine_residents():
-        engine, backend_model = entry.get("_engine") or ENGINE_MAIN, entry.get("id")
-        if not backend_model or not await engines_share_a_card(engine, SD_ENGINE):
-            continue
-        await _wait_for_requests_to_finish(backend_model, PRIORITY_NORMAL)
-        before = await _get_gpu_vram_used_mib(engine=engine)
-        logger.info(f"Evicting {backend_model} from the {engine} engine: it shares a card with the image server.")
-        try:
-            await post_router_model_action("unload", backend_model, engine=engine)
-            await record_model_unloaded_by_backend_id(backend_model)
-            await _wait_release_for_engine(engine, [backend_model], before)
-        except Exception as exc:
-            logger.warning(f"Could not unload {backend_model} before loading the image model: {exc}")
+    """Unload the models whose engine uses the image server's cards, until none is left there."""
+    for _attempt in range(3):
+        found = False
+        for entry in await _gpu_engine_residents():
+            engine, backend_model = entry.get("_engine") or ENGINE_MAIN, entry.get("id")
+            if not backend_model or not await engines_share_a_card(engine, SD_ENGINE):
+                continue
+            found = True
+            await _wait_for_requests_to_finish(backend_model, PRIORITY_NORMAL)
+            before = await _get_gpu_vram_used_mib(engine=engine)
+            logger.info(f"Evicting {backend_model} from the {engine} engine: it shares a card with the image server.")
+            try:
+                await post_router_model_action("unload", backend_model, engine=engine)
+                await record_model_unloaded_by_backend_id(backend_model)
+                await _wait_release_for_engine(engine, [backend_model], before)
+            except Exception as exc:
+                logger.warning(f"Could not unload {backend_model} before loading the image model: {exc}")
+        if not found:
+            return
 
 
 async def _unload_sd_now() -> bool:
@@ -12195,8 +12202,10 @@ async def _load_in_turn(model_name, options, skip_swap, effective_priority, engi
         _wait_backend = None
     if _wait_backend:
         _waiting_for_router_lock[_wait_backend] = _waiting_for_router_lock.get(_wait_backend, 0) + 1
-        await _notify_active_lock_safe()
     try:
+        # Inside the try: a caller that hangs up right here must not leave the count one too high.
+        if _wait_backend:
+            await _notify_active_lock_safe()
         async with router_model_lock:
             if _wait_backend:
                 _waiting_for_router_lock[_wait_backend] = max(0, _waiting_for_router_lock.get(_wait_backend, 0) - 1)
@@ -12291,12 +12300,31 @@ async def _wait_release_for_engine(
     return await wait_for_models_released(backend_models, before_used_mib, timeout=timeout, engine=engine)
 
 
+#: Models about to leave the cards, and until when that is believed. From the moment their last
+#: request is done nobody else is let in: a queued request that slipped through made the engine
+#: load the model again, on top of the picture the cards were cleared for (2026-12-24).
+_leaving_the_cards: dict[str, float] = {}
+LEAVING_BELIEVED_S = 60.0
+
+
+def _is_leaving_the_cards(backend_model: str) -> bool:
+    return _leaving_the_cards.get(backend_model, 0.0) > time.monotonic()
+
+
 async def _wait_for_requests_to_finish(other_id: str, priority: int) -> bool:
-    """Wait for active and blocking queued requests on a model about to be unloaded.
+    """Wait for active and blocking queued requests on a model about to be unloaded, then close its door.
 
     Returns False when the wait timed out; the caller still forces the unload,
     matching the original swap behaviour.
     """
+    try:
+        return await _requests_finished(other_id, priority)
+    finally:
+        # No await between the last request's end and this line.
+        _leaving_the_cards[other_id] = time.monotonic() + LEAVING_BELIEVED_S
+
+
+async def _requests_finished(other_id: str, priority: int) -> bool:
     if crashed_models.get(other_id, False):
         # A crashed model is dead; waiting on its requests would block forever.
         return True
@@ -13723,6 +13751,13 @@ async def wait_for_slot(
             drift_strikes = 0
 
             state = await router_model_state(current_backend)
+            if _is_leaving_the_cards(current_backend):
+                if state in ("loaded", "unknown"):
+                    # It still looks loaded, but its place is promised to other work.
+                    await asyncio.sleep(0.25)
+                    deadline += 0.25
+                    continue
+                _leaving_the_cards.pop(current_backend, None)
             if state in ("loaded", "unknown"):
                 if state == "loaded" and cached_cap is not None and cached_cap > 1 and not is_prompt_keeper:
                     # The proxy admitted fewer requests than there are lanes. The engine answers /slots only
@@ -13738,7 +13773,8 @@ async def wait_for_slot(
                         logger.info(f"[prompt-keeper] Yielding slot admission on {current_backend} to real traffic.")
                         return False
                     # If a higher-priority request arrived while we were querying /slots, let it go first!
-                    if not _is_head_waiter(current_backend, entry):
+                    # And if the model was told to leave meanwhile, nobody enters any more.
+                    if not _is_head_waiter(current_backend, entry) or _is_leaving_the_cards(current_backend):
                         continue
                     in_flight = active_requests.get(current_backend, 0)
                     effective_free = min(server_free, max(0, server_total - in_flight))

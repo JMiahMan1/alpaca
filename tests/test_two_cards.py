@@ -80,8 +80,9 @@ async def test_vision_uses_its_own_card_beside_a_loaded_model(two_cards, monkeyp
 @pytest.mark.asyncio
 async def test_a_picture_evicts_only_models_on_its_card(two_cards, monkeypatch):
     unload = AsyncMock()
-    monkeypatch.setattr(proxy, "_gpu_engine_residents", AsyncMock(return_value=[
-        resident_entry("big-model", "main"), resident_entry("eye", "vision"),
+    monkeypatch.setattr(proxy, "_gpu_engine_residents", AsyncMock(side_effect=[
+        [resident_entry("big-model", "main"), resident_entry("eye", "vision")],
+        [resident_entry("big-model", "main")],
     ]))
     monkeypatch.setattr(proxy, "post_router_model_action", unload)
     monkeypatch.setattr(proxy, "record_model_unloaded_by_backend_id", AsyncMock())
@@ -91,6 +92,21 @@ async def test_a_picture_evicts_only_models_on_its_card(two_cards, monkeypatch):
     await proxy._evict_models_sharing_sd_card()
 
     unload.assert_awaited_once_with("unload", "eye", engine="vision")
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_came_back_is_unloaded_again_before_the_picture(two_cards, monkeypatch):
+    unload = AsyncMock()
+    eye = [resident_entry("eye", "vision")]
+    monkeypatch.setattr(proxy, "_gpu_engine_residents", AsyncMock(side_effect=[eye, eye, []]))
+    monkeypatch.setattr(proxy, "post_router_model_action", unload)
+    monkeypatch.setattr(proxy, "record_model_unloaded_by_backend_id", AsyncMock())
+    monkeypatch.setattr(proxy, "_wait_for_requests_to_finish", AsyncMock())
+    monkeypatch.setattr(proxy, "_wait_release_for_engine", AsyncMock(return_value=True))
+
+    await proxy._evict_models_sharing_sd_card()
+
+    assert unload.await_count == 2
 
 
 @pytest.mark.asyncio
