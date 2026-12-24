@@ -302,3 +302,34 @@ def test_prepare_ssh_skips_when_host_dir_missing(tmp_path):
     home.mkdir()
     assert prepare_ssh(home, host_ssh=tmp_path / "does-not-exist") is None
     assert not (home / ".ssh").exists()
+
+
+def test_local_models_are_registered_before_opencode_starts(tmp_path, monkeypatch, capsys):
+    # OpenCode reads its config once. With an empty list at the start every local model stayed
+    # "Model unavailable", although the catalog wrote the real list a minute later.
+    from curator import catalog, opencode_setup
+
+    monkeypatch.setattr(opencode_setup.Path, "home", staticmethod(lambda: tmp_path))
+    monkeypatch.setenv("PROXY_URL", "http://alpaca.example:11434")
+    monkeypatch.delenv("CURATOR_OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(opencode_setup, "prepare_ssh", lambda home: None)
+    asked = []
+    known = []
+
+    def discover(**kwargs):
+        asked.append(kwargs["proxy_base_url"])
+        if len(asked) < 3:
+            raise OSError("not up yet")
+        return [{"native_id": "alpaca-local/big-model", "context_tokens": 262144}], None
+
+    def connect(*_args, **_kwargs):  # the first call that starts OpenCode
+        text = (tmp_path / ".config" / "opencode" / "opencode.jsonc").read_text()
+        known.extend(json.loads(text)["provider"]["alpaca-local"]["models"])
+        return "ok"
+
+    monkeypatch.setattr(catalog, "discover_local", discover)
+    monkeypatch.setattr(opencode_setup.time, "sleep", lambda s: None)
+    monkeypatch.setattr(opencode_setup, "connect_zen_key", connect)
+    opencode_setup.main()
+    assert asked == ["http://alpaca.example:11434"] * 3
+    assert known == ["big-model"]
