@@ -176,6 +176,13 @@ def test_without_a_diagnosis_the_usual_way_goes_on(work):
     assert "fix it" in work.queued[-1][0]
 
 
+def test_the_cause_is_looked_for_again_when_nobody_could_say_the_first_time(work):
+    work.said = {"strong-model": RuntimeError("throttled"), "other-model": RuntimeError("throttled")}
+    assert "diagnosis" not in work.review(3, max_fixup_rounds=5)
+    work.said = {"strong-model": DIAGNOSIS, "other-model": DIAGNOSIS}
+    assert work.review(max_fixup_rounds=5)["diagnosis"] is True
+
+
 def test_after_a_new_approach_two_more_fixups_then_a_person(work):
     work.review(5)
     assert [entry[1] for entry in work.queued] == [1, 2, 1, 1, 2]

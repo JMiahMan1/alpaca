@@ -88,7 +88,7 @@ from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
 from .store import Store, env_flag, epoch_to_iso, iso_to_epoch, utc_now_iso
 from .supervisor import Supervisor, SupervisorConfig, _session_created, worker_report_path
-from .turned_back import TurnedBackMixin, diagnosis_at, stop_at, turned_back_counts
+from .turned_back import TurnedBackMixin, diagnosis_at, has_new_approach, stop_at, turned_back_counts
 from .work import (
     WorkTallyMixin,
     _parse_work_iso,
@@ -3718,7 +3718,8 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         turned_back = turned_back_counts(self.store, worktree).get(worktree, 0)
         if auto_fixup and turned_back >= stop_at():
             return self._stop_going_round(job, reviewer_model, turned_back, issues)
-        if auto_fixup and turned_back == diagnosis_at() and on_queue_fixup is not None and worktree:
+        looks = auto_fixup and on_queue_fixup is not None and turned_back >= diagnosis_at()
+        if looks and not has_new_approach(self.store, worktree):
             queued = self._change_the_approach(job, commit_sha, turned_back, on_queue_fixup, review_dir or worktree)
             if queued is not None:
                 return queued

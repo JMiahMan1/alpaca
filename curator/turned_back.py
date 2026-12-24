@@ -60,6 +60,17 @@ def turned_back_counts(store: Store, worktree: str | None = None) -> dict[str, i
     return {str(row["folder"]): int(row["n"]) for row in rows}
 
 
+def has_new_approach(store: Store, worktree: str) -> bool:
+    """Was the cause already looked for since the folder's last new start?"""
+    new = ",".join("?" * len(_NEW_START))
+    return store.fetchone(
+        "SELECT 1 FROM job_events e JOIN jobs j ON j.id=e.job_id WHERE j.worktree=? AND e.type='AI_FIXUP_QUEUED'"
+        " AND json_extract(e.payload_json,'$.diagnosis')=1 AND e.created_at > COALESCE((SELECT MAX(v.created_at)"
+        f" FROM reviews v JOIN jobs k ON k.id=v.job_id WHERE k.worktree=? AND v.decision IN ({new})),'') LIMIT 1",
+        (worktree, worktree, *_NEW_START),
+    ) is not None
+
+
 def build_diagnosis_prompt(brief: str, base_sha: str, commit_sha: str, findings: list[dict[str, Any]]) -> str:
     rounds = []
     for number, found in enumerate(findings[-MAX_FINDINGS:], start=1):
