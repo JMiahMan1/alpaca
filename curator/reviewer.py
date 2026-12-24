@@ -88,13 +88,15 @@ def reviewer_timeout(store: Any, native_id: str) -> float:
 def failing_reviewers(store: Any) -> set[str]:
     """Reviewers that gave no usable answer more often than one, over the last day.
 
-    They stay usable, behind the others. A launch fault (``OSError``) is ours, not the model's.
+    They stay usable, behind the others. A launch fault (``OSError``) is ours, not the model's, and a
+    full provider says nothing about the model either: its route rests as long as it said.
     """
     rows = store.fetchall(
         "SELECT json_extract(payload_json, '$.reviewer_model') AS model,"
         " SUM(type='AI_REVIEW_FALLBACK') AS failed, SUM(type<>'AI_REVIEW_FALLBACK') AS answered FROM job_events"
         " WHERE type IN ('AI_REVIEW_FALLBACK', 'AI_REVIEW_APPROVED', 'AI_REVIEW_FINDINGS', 'AI_REVIEW_WEAK')"
-        " AND created_at>=? AND COALESCE(json_extract(payload_json, '$.reason'), '')<>'OSError' GROUP BY model",
+        " AND created_at>=? AND COALESCE(json_extract(payload_json, '$.reason'), '')"
+        " NOT IN ('OSError', 'rate_limited', 'capacity_limited', 'quota_exhausted') GROUP BY model",
         (epoch_to_iso(time.time() - 86400),),
     )
     return {str(r["model"]) for r in rows if r["failed"] >= REVIEWER_FAILS_MIN and r["failed"] > r["answered"]}
