@@ -86,7 +86,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import __version__, leftovers, self_recovery
+from . import __version__, landing, leftovers, self_recovery
 from .api import (
     HARNESS_NAMES,
     HARNESS_REGISTRY,
@@ -1052,6 +1052,10 @@ def create_app(
                 target=leftovers.sweep_loop, args=(stop_sweep, leftovers_once, leftovers_s),
                 name="curator-leftovers", daemon=True,
             ).start()
+        if landing.repositories():
+            threading.Thread(
+                target=landing_loop, args=(stop_sweep, 30.0), name="curator-landing", daemon=True
+            ).start()
         # Maintenance drain loop: its own thread (not the watchdog). At the
         # deadline it stops each running job through stop_for_maintenance.
         threading.Thread(
@@ -1701,6 +1705,35 @@ def create_app(
                 log.exception("curator sweep learning failed")
 
         return {"routes": report.routes, "probed": probed, "waiting": max(0, len(candidates) - max_probes)}
+
+    def send_back_from_landing(job: dict[str, Any], why: str, points: list[str]) -> None:
+        """The same job goes on with what stopped its work from landing."""
+        job_id = str(job["id"])
+        issues = [{"severity": "high", "file": "(landing)", "detail": point} for point in points]
+        curator.store.execute(
+            "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at) VALUES (?,?,?,?,?)",
+            (job_id, curator._next_review_round(job_id), "ai_issues_found",
+             json.dumps({"note": f"[landing] {why}", "issues": issues}), utc_now_iso()),
+        )
+        verdict = {"verdict": "needs_fixes", "summary": f"Approved, but it did not land: {why}", "issues": issues}
+        path = write_fixup_brief(job, "landing", verdict, briefs / f"landing_{job_id}_{int(time.time())}.md")
+        queue_fixup(job, str(path), 1, requested_by="landing")
+
+    def landing_needs_person(job_id: str, reason: str) -> None:
+        curator.store.execute("UPDATE jobs SET state='needs_human', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
+        curator.supervisor.emit(job_id, "JOB_NEEDS_HUMAN", {"job_id": job_id, "reason": reason, "source": "landing"})
+
+    lander = landing.Landing(curator.store, send_back_from_landing, landing_needs_person)
+    app.state.lander = lander
+
+    def landing_loop(stop: threading.Event, interval: float) -> None:
+        while not stop.wait(interval):
+            if is_drain_active():
+                continue
+            try:
+                lander.tick()
+            except Exception:
+                log.exception("curator landing failed")
 
     def is_drain_active() -> bool:
         """Check if maintenance drain is currently active."""
@@ -3692,6 +3725,8 @@ def create_app(
 
         if body.verdict == "approve":
             review = curator.record_review(job_id, "accepted", body.body)
+            if landing.repositories() and current_head:
+                lander.approve(job_id, current_head)
             curator.store.execute(
                 "UPDATE jobs SET state=?, updated_at=? WHERE id=?",
                 ("done", utc_now_iso(), job_id),

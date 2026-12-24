@@ -821,6 +821,31 @@ def _migration_025(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_026(conn: sqlite3.Connection) -> None:
+    # Approved work on its way into the base branch (curator/landing.py). ``sha`` is the reviewed
+    # commit, ``merged_sha`` that commit merged with the base, which is what CI checks and what lands.
+    conn.executescript(
+        """
+        CREATE TABLE landings (
+            job_id TEXT PRIMARY KEY REFERENCES jobs(id),
+            sha TEXT NOT NULL,
+            state TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            repo TEXT,
+            base TEXT,
+            base_sha TEXT,
+            merged_sha TEXT,
+            tries INTEGER NOT NULL DEFAULT 0,
+            pushed_at REAL,
+            looked_at REAL,
+            queued_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_landings_state ON landings(state);
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -847,6 +872,7 @@ _MIGRATIONS: Sequence = (
     _migration_023,
     _migration_024,
     _migration_025,
+    _migration_026,
 )
 
 # Reminder bounds enforced by the store; the HTTP layer validates first so a

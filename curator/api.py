@@ -2686,8 +2686,13 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             )
 
         turned_back = turned_back_counts(self.store)
+        landings = {
+            str(r["job_id"]): {"state": r["state"], "detail": r["detail"]}
+            for r in self.store.fetchall("SELECT job_id, state, detail FROM landings")
+        }
         for row in rows:
             row["turned_back"] = turned_back.get(str(row.get("worktree") or ""), 0)
+            row["landing"] = landings.get(str(row["id"]))
 
         # Recovery view: while automatic tries are left, a stopped job must
         # not look like it asks a person. The fields come from the same rule
