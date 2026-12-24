@@ -257,10 +257,14 @@ def test_run_check_timeout(tmp_path):
 
 def test_run_check_screenshots_collected(tmp_path):
     worktree = init_worktree(tmp_path / "wt")
-    # Create a fake screenshot
-    screenshot = Path(worktree) / "test.png"
-    screenshot.write_bytes(b"fake png data")
-    spec = CheckSpec.from_dict({"name": "screenshot_test", "run": ["echo", "done"]})
+    # Screenshot must be written after the check started (brief rule).
+    spec = CheckSpec.from_dict(
+        {
+            "name": "screenshot_test",
+            "run": ["python3", "-c", "open('test.png','wb').write(b'fake png data')"],
+            "timeout_s": 30,
+        }
+    )
     result = run_check(spec, [], worktree)
     assert "test.png" in result.screenshots
 
