@@ -41,7 +41,7 @@ damage, not a full quality benchmark.
    card. Now it covers the layers whose experts are in main memory and that run
    on the first card, and leaves the layers on the second card alone
    (`engine/p100/70-moe-cache-with-a-second-card.patch`).
-4. **Settings.** `n-cpu-moe 21`, `tensor-split 31,11`, batch 1024, two drafted
+4. **Settings.** `n-cpu-moe 24`, `tensor-split 31,11`, batch 1024, two drafted
    tokens, `q4_0` for the context, 150 cache places in each layer. Fewer expert
    layers in main memory with a smaller cache beat the other way round, and
    answers on a new subject start faster (50 instead of 43 a second).
@@ -84,7 +84,7 @@ flash-attn = on
 spec-type = draft-mtp
 spec-draft-n-max = 2
 spec-draft-n-ubatch = 64
-n-cpu-moe = 21
+n-cpu-moe = 24
 mmproj = /router-models/companions/mmproj-Qwen4-35B-A3B-BF16.gguf
 tensor-split = 31,11
 batch-size = 1024
@@ -195,6 +195,12 @@ Qwen4 holds the cards.
 | Two-page PDF | gave up after 300 s | 21 s, every checked word right |
 | Poster | gave up after 300 s | 6 s |
 
-The encoder leaves the P100 almost full, so one more expert layer moved to normal memory (`n-cpu-moe` 20 to
-21). Measured with nothing else running, writing speed stayed the same: 58 tokens a second for code and 80
-on the repeat, with and without the encoder.
+The encoder leaves the P100 almost full. At `n-cpu-moe 21` writing was as fast as without it (58 tokens a second
+for code, 80 on the repeat), but that was measured while speech was idle. Speech rests at 1.0 GB and needs more
+while it speaks, and it failed for lack of memory. So the setting is `n-cpu-moe 24`:
+
+- Speaking a text of 1,200 characters takes 2.1 s with Qwen4 loaded, and at least 766 MB stay free meanwhile.
+- Code is written at 66 to 75 tokens a second, and at about 30 while speech runs at the same moment.
+- If the card is full all the same, speech carries on with the processor and returns to the card later.
+
+Measure free memory while speech runs, never while it is idle.
