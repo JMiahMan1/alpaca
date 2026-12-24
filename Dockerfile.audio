@@ -58,7 +58,7 @@ RUN pip install --no-cache-dir piper-tts==1.8.0 onnxruntime==1.32.0
 RUN python3 -c "import torch; from kokoro.model import KModel; from openvoice.api import ToneColorConverter; \
 from transformers import AlbertModel, MusicgenForConditionalGeneration; assert torch.version.cuda == '12.1', torch.version.cuda"
 
-COPY audio_server.py audio_loops.py music_song.py tts_text.py voice_clone.py /app/
+COPY audio_server.py audio_loops.py music_song.py tts_helper.py tts_text.py voice_clone.py /app/
 COPY audio/ /app/audio/
 
 WORKDIR /app
