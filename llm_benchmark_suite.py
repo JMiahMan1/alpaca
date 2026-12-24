@@ -377,6 +377,37 @@ def _ascii_fold(text: str) -> str:
     return "".join(ch for ch in normalized if not unicodedata.combining(ch)).lower()
 
 
+# LaTeX spelling a model wraps an answer in. `\boxed{...}` and `\text{...}`
+# contribute their content, `{:}` is a colon and `\,` / `\!` are spacing.
+_LATEX_SPACING_RE = re.compile(r"\\[,!]")
+_LATEX_WRAPPED_RE = re.compile(r"\\(?:boxed|text)\s*\{((?:[^{}]|\{[^{}]*\})*)\}")
+
+
+def _latex_to_plain(text: str) -> str:
+    """Turn LaTeX spelling into plain text before any answer is graded.
+
+    A model that answers `$$\\boxed{\\text{They meet at about } 1{:}08{:}34
+    \\text{PM}}$$` gave the right answer; the grader has to read it as
+    "They meet at about 1:08:34 PM" instead of failing it on presentation.
+    """
+    original = text
+    text = _LATEX_SPACING_RE.sub("", text)
+    while True:
+        updated = _LATEX_WRAPPED_RE.sub(r"\1", text)
+        if updated == text:
+            break
+        text = updated
+    text = text.replace("{:}", ":")
+    text = text.replace("$$", "")
+    if text == original:
+        return text
+    # Normalize whitespace after LaTeX unwrapping (removes double spaces left by
+    # removed wrappers) but preserve line-leading indentation so code is intact.
+    text = re.sub(r"(?<=\S)[^\S\n]+", " ", text)
+    text = re.sub(r"[^\S\n]+\n", "\n", text)
+    return text.strip()
+
+
 # ---------------------------------------------------------------------------
 # Final-answer extraction for objectively-keyed tests (multiple choice, numeric)
 #
@@ -445,15 +476,76 @@ def _answer_windows(response: str) -> list[tuple[str, bool]]:
 
 
 def _extract_choice_letters(response: str) -> set[str] | None:
-    """Option letters named in the model's final-answer span, or None if it named none."""
+    """Option letters named in the model's final-answer span.
+
+    Returns a set with the chosen letter, an empty set when a window named
+    choices but they were all denied or ambiguous, or None when no choice was
+    found at all.
+    """
+    text = _THINK_TAG_RE.sub("", response or "")
+    negated = _negated_choice_letters(text)
+    saw_denied = False
     for window, _declared in _answer_windows(response):
         explicit = {m.group(1) for pattern in _CHOICE_PATTERNS for m in pattern.finditer(window)}
-        if explicit:
-            return explicit
         bare = {m.group(1) for m in _BARE_CHOICE_RE.finditer(window)}
-        if bare:
-            return bare
+        raw = explicit | bare
+        if not raw:
+            continue
+        candidates = raw - negated
+        if not candidates:
+            # Choice letters were found but every one was denied.
+            saw_denied = True
+            continue
+        # A letter the answer opens with is the choice.
+        opening = _opening_choice_letter(window)
+        if opening is not None and opening not in negated:
+            return {opening}
+        if len(candidates) > 1:
+            # Multiple distinct candidates with no clear opening: ambiguous.
+            return set()
+        return candidates
+    if saw_denied:
+        return set()
     return None
+
+
+# A window that opens with an option letter ("A) Decrease", "(A) ...", "A: ...",
+# "A.", or a bare "A") states that letter as its answer.
+_CHOICE_OPENING_RE = re.compile(r"^\s*\(?\s*([A-J])\s*\)?")
+_CHOICE_OPENING_FOLLOWUP = " \t):."
+
+
+def _opening_choice_letter(window: str) -> str | None:
+    """The option letter a window opens with, or None when it opens with prose."""
+    stripped = window.strip()
+    match = _CHOICE_OPENING_RE.match(stripped)
+    if not match:
+        return None
+    rest = stripped[match.end() :]
+    if rest == "" or rest[0] in _CHOICE_OPENING_FOLLOWUP:
+        return match.group(1)
+    return None
+
+
+# Ways a model says a letter is the wrong option. A letter denied anywhere in
+# the response is never the choice ("option D is incorrect", "not B",
+# "C is wrong").
+_NEGATED_CHOICE_RES = (
+    re.compile(r"\boption\s+([A-J])\b[^.;\n]{0,40}?\b(?:is|are)\s+(?:incorrect|wrong|not\b)", re.IGNORECASE),
+    re.compile(r"\b([A-J])\s+is\s+(?:incorrect|wrong)\b"),
+    # "not B" (denied) but not "A is not B" (A denied, B is the answer).
+    re.compile(r"(?<![A-J]\sis\s)\bnot\s+([A-J])\b"),
+    re.compile(r"\b([A-J])\s+is\s+not\b"),
+)
+
+
+def _negated_choice_letters(text: str) -> set[str]:
+    """Option letters the response calls wrong, so they cannot be its choice."""
+    negated: set[str] = set()
+    for pattern in _NEGATED_CHOICE_RES:
+        for match in pattern.finditer(text):
+            negated.add(match.group(1).upper())
+    return negated
 
 
 def _numbers_equal(candidate: str, expected: str) -> bool:
@@ -1998,6 +2090,9 @@ class LLMModelBenchmark:
 
         if not response or len(response.strip()) == 0:
             return False
+
+        # A model may wrap its answer in LaTeX; grade the plain text.
+        response = _latex_to_plain(response)
 
         # Clean the response from potential think tags
         cleaned = re.sub(r"<(think|thinking)>[\s\S]*?</\1>", "", response, flags=re.IGNORECASE).strip().lower()
