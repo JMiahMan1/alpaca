@@ -76,20 +76,16 @@ def service(tmp_path, monkeypatch):
 
 
 def test_a_song_uses_both_cards_and_leaves_nothing_running(service, monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")  # even then no card is hidden from the engine
     started = []
     real = music_server.subprocess.Popen
     monkeypatch.setattr(music_server.subprocess, "Popen", lambda *a, **k: started.append(real(*a, **k)) or started[-1])
     status, wav, details = service({"caption": "calm piano", "duration": 60})
     assert (status, wav) == (200, b"RIFF\r\n\r\nsound\r\n--b"), "the sound may contain line ends and dashes"
-    assert service.log() == ["/lm on 1", "/synth on 0"]
+    assert service.log() == ["/lm on none", "/synth on none"], "no card is hidden from the engine"
     assert details["cards"] == ["Big", "Small"] and details["bpm"] == 120
     assert details["lyrics"] == "[Instrumental]"
     assert [process.poll() is not None for process in started] == [True, True]
-
-
-@pytest.mark.parametrize("cards,both", [([BIG, SMALL], (BIG, SMALL)), ([SMALL], (SMALL, SMALL)), ([], (None, None))])
-def test_one_card_does_both_halves(cards, both):
-    assert music_server.share_out(cards) == both
 
 
 def test_the_engine_failing_is_said(service, monkeypatch):
