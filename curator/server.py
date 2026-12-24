@@ -95,6 +95,7 @@ from .api import (
     TITLE_MAX_CHARS,
     CuratorAPI,
     LocalProbeBusy,
+    RejectionReasonRequired,
     RunRequest,
     default_probe_executor,
     job_artifact_dir,
@@ -236,6 +237,12 @@ JobRunner = Callable[[CuratorAPI, RunRequest, str], Any]
 class ReviewRequest(BaseModel):
     decision: Literal["accepted", "accepted_with_fixes", "rejected"]
     note: str = Field(default="", max_length=500)
+
+
+# Body of POST /api/jobs/{job_id}/continue: optional extra instructions for
+# the follow-up job that goes on in the rejected job's worktree.
+class ContinueRequest(BaseModel):
+    instructions: str = Field(default="", max_length=4000)
 
 
 class LessonRequest(BaseModel):
@@ -1117,6 +1124,8 @@ def create_app(
     curator.supervisor.dispatcher_tracks = jobs_pool.tracks
     pending: set[str] = set()
     pending_lock = threading.Lock()
+    # One continuation per rejected job, even when two presses race.
+    continue_lock = threading.Lock()
     # Auto AI review of finished/pushed jobs (CURATOR_AUTO_AI_REVIEW).
     auto_ai_review = os.environ.get("CURATOR_AUTO_AI_REVIEW", "").strip().lower() in {"1", "true", "yes"}
     ai_review_lock = threading.Lock()
@@ -2491,6 +2500,178 @@ def create_app(
         if curator.job(job_id) is None:
             raise HTTPException(status_code=404, detail="no such job")
         return curator.record_review(job_id, body.decision, body.note)
+
+    def continue_job_payload(job_id: str, instructions: str) -> dict[str, Any]:
+        """Make the follow-up job that continues a rejected job's work.
+
+        One action does it all: the new job keeps the worktree's code and
+        session, its brief opens with the rejection reason and the open review
+        comments marked as what to correct, and the link is recorded both ways
+        (``follow_up_job_id`` on the old job, ``continues_job_id`` on the new
+        one). Twice gives one job. Refused in plain words while a job is still
+        open in that worktree: the follow-up starts only when the old worker
+        has really left it.
+        """
+        with continue_lock:
+            return _continue_job_payload_locked(job_id, instructions)
+
+    def _continue_job_payload_locked(job_id: str, instructions: str) -> dict[str, Any]:
+        old = curator.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+        if old is None:
+            raise HTTPException(status_code=404, detail="no such job")
+        if str(old["state"]) != "rejected":
+            raise HTTPException(
+                status_code=409,
+                detail=f"only a rejected job can be continued; job {job_id} is {old['state']}",
+            )
+
+        def linked() -> dict[str, Any] | None:
+            follow = str(old["follow_up_job_id"] or "")
+            if follow:
+                row = curator.store.fetchone("SELECT id, state FROM jobs WHERE id=?", (follow,))
+                if row is not None:
+                    return dict(row)
+            row = curator.store.fetchone(
+                "SELECT id, state FROM jobs WHERE continues_job_id=? ORDER BY created_at DESC LIMIT 1",
+                (job_id,),
+            )
+            return dict(row) if row else None
+
+        existing = linked()
+        if existing is not None:
+            # Idempotent: a second press points at the follow-up that exists.
+            return {
+                "job_id": str(existing["id"]),
+                "state": str(existing["state"]),
+                "continued_from": job_id,
+                "existing": True,
+            }
+
+        worktree = str(old["worktree"] or "")
+        branch = str(old.get("branch") or "")
+        worktree_path = Path(worktree) if worktree else None
+        if worktree_path is not None and not worktree_path.is_dir():
+            from . import worktree_cleanup
+
+            ok, recreate_reason = worktree_cleanup.recreate_worktree_from_branch(
+                worktree_path,
+                branch,
+                store=curator.store,
+                roots=worktree_roots(),
+            )
+            if not ok:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"worktree {worktree} is gone and could not be recreated: "
+                        f"{recreate_reason}. The rejected work was not deleted; "
+                        "restore the worktree or its branch, then continue again."
+                    ),
+                )
+        open_job = curator.store.fetchone(
+            "SELECT id, state FROM jobs WHERE worktree=? AND id<>?"
+            " AND state IN ('requested','queued','running','cancelling','starting','paused_checking')"
+            " ORDER BY created_at DESC LIMIT 1",
+            (worktree, job_id),
+        )
+        if open_job is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"worktree {worktree} still has an open job ({open_job['id']}, state"
+                    f" {open_job['state']}); wait until that worker has left the worktree,"
+                    " then continue again"
+                ),
+            )
+
+        rejection = curator._rejection_payload(dict(old)) or {}
+        reason = str(rejection.get("reason") or "")
+        comments = curator.store.list_review_comments(job_id, draft=False, limit=200)
+        comments = [c for c in comments if not c.get("resolved")]
+        kept = rejection.get("work_kept") or {}
+        brief_text = self_recovery.rejected_continue_brief(
+            dict(old), "" if reason == "No reason was recorded" else reason, comments, instructions
+        )
+        briefs.mkdir(parents=True, exist_ok=True)
+        brief_path = briefs / f"continue_{job_id}.md"
+        brief_path.write_text(brief_text, encoding="utf-8")
+
+        old_title = str(old.get("title") or "").strip()
+        follow_id = curator.supervisor.create_job(
+            worktree=worktree,
+            brief_path=str(brief_path),
+            kind=str(old["kind"] or "backend_agentic"),
+            lane=urgency(old["lane"]),
+            priority=urgency(old["priority"]),
+            privacy=str(old["privacy"] or "private"),
+            branch=str(old.get("branch") or "") or None,
+            base_sha=str(old.get("base_sha") or "") or None,
+            requested_by="fix-it-keep-the-work",
+            requested_model=str(old.get("requested_model") or "") or None,
+            min_context=old.get("min_context"),
+            needs_vision=bool(old.get("needs_vision")),
+            small_fix=bool(old.get("small_fix")),
+            owner_scope=str(old.get("owner_scope") or ""),
+            harness=str(old.get("harness") or "opencode"),
+            title=(f"Fix it, keep the work: {old_title}" if old_title else "Fix it, keep the work"),
+            continues_job_id=job_id,
+        )
+        now = utc_now_iso()
+        curator.store.execute(
+            "UPDATE jobs SET follow_up_job_id=?, updated_at=? WHERE id=?", (follow_id, now, job_id)
+        )
+        curator.store.append_event(job_id, "CONTINUED", {"follow_up_job_id": follow_id, "reason": reason})
+        curator.store.append_event(follow_id, "CONTINUED", {"continues_job_id": job_id})
+        # Explicit queued state, as a fresh submission gets; the dispatcher's
+        # one-job-per-worktree gate holds it until the old worker has left.
+        curator.store.execute(
+            "UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (now, follow_id)
+        )
+        run = request_from_row(curator.store.fetchone("SELECT * FROM jobs WHERE id=?", (follow_id,)) or {})
+        is_local, group = classify_job(curator, run)
+        groups = eligible_groups(curator, run)
+        row = curator.store.fetchone("SELECT created_at FROM jobs WHERE id=?", (follow_id,))
+        created_at = iso_to_epoch(row["created_at"]) if row and row.get("created_at") else time.time()
+        with pending_lock:
+            ahead = len(pending)
+            pending.add(follow_id)
+        jobs_pool.submit(
+            lambda _run=run, _job_id=follow_id: run_submitted(_run, _job_id),
+            lane=run.lane,
+            priority=run.priority,
+            job_id=follow_id,
+            worktree=run.worktree,
+            is_local=is_local,
+            group=group,
+            groups=groups,
+            created_at=created_at,
+        )
+        follow = curator.job(follow_id) or {}
+        return {
+            "job_id": follow_id,
+            "state": follow.get("state", "queued"),
+            "continued_from": job_id,
+            "existing": False,
+            "jobs_ahead": ahead,
+            "brief_path": str(brief_path),
+            "rejection_reason": reason,
+            "work_kept": kept,
+            "links": {"job": f"/api/jobs/{follow_id}", "events": f"/api/jobs/{follow_id}/events"},
+        }
+
+    @app.post("/api/jobs/{job_id}/continue", dependencies=auth, status_code=202)
+    async def continue_job(job_id: str, request: Request) -> dict[str, Any]:
+        """Continue a rejected job's work: one action, the code and session stay."""
+        body = await optional_json_body(request)
+        instructions = ""
+        if body:
+            if not isinstance(body, dict):
+                raise HTTPException(status_code=422, detail="body must be a JSON object")
+            raw = body.get("instructions", "")
+            if not isinstance(raw, str):
+                raise HTTPException(status_code=422, detail="instructions must be a string")
+            instructions = raw
+        return continue_job_payload(job_id, instructions)
 
     @app.post("/api/jobs/{job_id}/ai-review", dependencies=auth)
     async def ai_review_job_endpoint(job_id: str, request: Request) -> dict[str, Any]:
@@ -4479,6 +4660,12 @@ def create_app(
     @app.exception_handler(KeyError)
     async def missing(_request: Request, exc: KeyError) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": f"not found: {exc}"})
+
+    @app.exception_handler(RejectionReasonRequired)
+    async def rejection_needs_reason(_request: Request, exc: RejectionReasonRequired) -> JSONResponse:
+        # A rejection without a reason is refused where it was given, with the
+        # plain words the caller needs to fill it in.
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
 
     return app
 

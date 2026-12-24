@@ -73,6 +73,10 @@ def test_migrations_are_idempotent_on_reopen(tmp_path):
     # Migration 007: the harness column, defaulted for every pre-existing row.
     assert second.job("job_1")["worktree"] == "/w"
     assert second.job("job_1")["harness"] == "opencode"
+    # Migration 024: rejection tracking columns, NULL for pre-existing rows.
+    assert second.job("job_1")["rejection_reason"] is None
+    assert second.job("job_1")["follow_up_job_id"] is None
+    assert second.job("job_1")["continues_job_id"] is None
     second.close()
 
 

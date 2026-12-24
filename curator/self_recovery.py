@@ -225,6 +225,71 @@ def continue_brief(job: dict[str, Any], reason: str, tries: int) -> str:
     ])
 
 
+def _reason_already_in_brief(brief_text: str, reason: str) -> bool:
+    """Whether the brief already names the reason, so it is not repeated."""
+    needle = " ".join((reason or "").lower().split())
+    if not needle:
+        return True
+    haystack = " ".join(brief_text.lower().split())
+    return needle in haystack
+
+
+def rejected_continue_brief(
+    job: dict[str, Any],
+    reason: str,
+    comments: list[dict[str, Any]],
+    instructions: str = "",
+) -> str:
+    """A follow-up brief for a rejected job: what to correct at the top, once.
+
+    The original brief is kept in full under the continue mark, so the worker
+    reads why the job was refused and what to fix before it re-reads the task.
+    The reason appears once: when the original brief already holds it, it is
+    not repeated. Open review comments ride along as concrete corrections.
+    """
+    worktree = str(job["worktree"])
+    base = str(job.get("base_sha") or "")
+    commits = _git(worktree, "log", "--oneline", "-20", f"{base}..HEAD") if base else ""
+    changed = _git(worktree, "status", "--short")
+    changed = "\n".join(changed.splitlines()[:40])
+    original = ""
+    brief_path = str(job.get("brief_path") or "")
+    if brief_path:
+        try:
+            original = original_brief(Path(brief_path).read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            original = ""
+    parts = [original, "", CONTINUE_MARK, "", "## Fix it, keep the work: what to correct", ""]
+    if reason and not _reason_already_in_brief(original, reason):
+        parts += [f"The reason this work was rejected: {reason}", ""]
+    corrections = []
+    for comment in comments:
+        where = str(comment.get("file_path") or "").strip()
+        line = int(comment.get("line") or 0)
+        at = f"{where}:{line}" if where and line else (where or "general")
+        corrections.append(f"- {at}: {str(comment.get('body') or '').strip()}")
+        suggestion = str(comment.get("suggestion") or "").strip()
+        if suggestion:
+            corrections.append(f"  suggested change: {suggestion}")
+    if corrections:
+        parts += ["Open review comments:", *corrections, ""]
+    if (instructions or "").strip():
+        parts += ["Extra instructions from the person who sent it back:", (instructions or "").strip(), ""]
+    parts += [
+        "Commits so far (kept, not thrown away):",
+        commits or "none",
+        "",
+        "Changed but not committed (your earlier work, still in the folder):",
+        changed or "nothing",
+        "",
+        "Go on from here, do not start over, and do not read the same file again and again. First commit the",
+        "uncommitted work that is right and undo what is not. Then correct every point above, run the tests",
+        "and commit. Commit at least every 20 minutes.",
+        "",
+    ]
+    return "\n".join(parts)
+
+
 def needs_review(store: Store, job: dict[str, Any], now: float) -> bool:
     """A finished job whose latest work has no verdict, and whose next try is due."""
     job_id = str(job["id"])
