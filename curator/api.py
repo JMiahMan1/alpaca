@@ -88,6 +88,7 @@ from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
 from .store import Store, env_flag, epoch_to_iso, iso_to_epoch, utc_now_iso
 from .supervisor import Supervisor, SupervisorConfig, _session_created, worker_report_path
+from .turned_back import TurnedBackMixin, diagnosis_at, has_new_approach, stop_at, turned_back_counts
 from .work import (
     WorkTallyMixin,
     _parse_work_iso,
@@ -471,7 +472,7 @@ def make_harness_launcher(
     return launcher
 
 
-class CuratorAPI(WorkTallyMixin):
+class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
     """One facade over discovery, probing, policy, and supervision."""
 
     def __init__(
@@ -511,7 +512,7 @@ class CuratorAPI(WorkTallyMixin):
         # Optional callback invoked by ai_review_job to queue an AI fixup run
         # back onto the job queue: (job, fixup_brief_path, fixup_round). Set by
         # the HTTP service so fixups re-enter the priority queue.
-        self.on_queue_fixup: Callable[[dict[str, Any], str, int], Any] | None = None
+        self.on_queue_fixup: Callable[..., Any] | None = None
         # Optional callback that answers why a queued job has not started:
         # (job_id) -> short reason or None. Set by the HTTP service to the
         # live JobDispatcher; without it a worktree/capacity fallback is used.
@@ -2680,8 +2681,13 @@ class CuratorAPI(WorkTallyMixin):
                     "ai_issues": findings_by_job.get(job_id, [])[-1] if findings_by_job.get(job_id) else None,
                     "session_id": session_id,
                     "rejection": self._rejection_payload(row),
+                    "turned_back": 0,
                 }
             )
+
+        turned_back = turned_back_counts(self.store)
+        for row in rows:
+            row["turned_back"] = turned_back.get(str(row.get("worktree") or ""), 0)
 
         # Recovery view: while automatic tries are left, a stopped job must
         # not look like it asks a person. The fields come from the same rule
@@ -3642,8 +3648,9 @@ class CuratorAPI(WorkTallyMixin):
         commit_sha: str,
         auto_fixup: bool,
         max_fixup_rounds: int,
-        on_queue_fixup: Callable[[dict[str, Any], str, int], Any] | None,
+        on_queue_fixup: Callable[..., Any] | None,
         worktree: str,
+        review_dir: str = "",
     ) -> dict[str, Any] | None:
         """Handle a valid (parseable) reviewer verdict. Returns a result dict, or None to keep trying."""
         reviewer_route_id = str((reviewer_route or {}).get("id") or "")
@@ -3708,11 +3715,22 @@ class CuratorAPI(WorkTallyMixin):
              "seconds": verdict.get("seconds")},
         )
 
+        turned_back = turned_back_counts(self.store, worktree).get(worktree, 0)
+        if auto_fixup and turned_back >= stop_at():
+            return self._stop_going_round(job, reviewer_model, turned_back, issues)
+        looks = auto_fixup and on_queue_fixup is not None and turned_back >= diagnosis_at()
+        if looks and not has_new_approach(self.store, worktree):
+            queued = self._change_the_approach(job, commit_sha, turned_back, on_queue_fixup, review_dir or worktree)
+            if queued is not None:
+                return queued
+
         # Count prior AI fixup rounds for this job.
         prior_rounds = 0
         for event in self.store.events(job_id):
             if event["type"] == "AI_FIXUP_QUEUED":
-                prior_rounds = max(prior_rounds, int((event.get("payload") or {}).get("fixup_round") or 0))
+                payload = event.get("payload") or {}
+                # A diagnosis is a new start with a smaller piece of work.
+                prior_rounds = 0 if payload.get("diagnosis") else max(prior_rounds, int(payload.get("fixup_round") or 0))
 
         if auto_fixup and prior_rounds < max_fixup_rounds and on_queue_fixup is not None and worktree:
             fixup_round = prior_rounds + 1
@@ -3755,7 +3773,7 @@ class CuratorAPI(WorkTallyMixin):
         *,
         auto_fixup: bool = True,
         max_fixup_rounds: int = 2,
-        on_queue_fixup: Callable[[dict[str, Any], str, int], Any] | None = None,
+        on_queue_fixup: Callable[..., Any] | None = None,
     ) -> dict[str, Any]:
         """Run an independent AI review of one job, with ranked candidates and clean fallback.
 
@@ -4014,6 +4032,7 @@ class CuratorAPI(WorkTallyMixin):
                     max_fixup_rounds,
                     on_queue_fixup,
                     worktree,
+                    effective_worktree,
                 )
                 if handled is not None:
                     return handled

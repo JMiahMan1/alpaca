@@ -29,7 +29,7 @@ STOPPED_STATES = ("needs_human", "failed")
 #: Marks where the original brief ends, so briefs never nest.
 CONTINUE_MARK = "<!-- curator:continue -->"
 #: Reasons that a second run cannot change.
-FINAL_REASONS = ("worktree or brief gone",)
+FINAL_REASONS = ("worktree or brief gone", "sent back too often")
 #: Wait before try 1, 2, 3...: a short outage should pass in between.
 #: After those it goes on slowly: other models become free, limits reset.
 RECOVERY_DELAYS_S = (60.0, 600.0, 1800.0, 7200.0)
