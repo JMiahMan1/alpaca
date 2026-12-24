@@ -461,13 +461,21 @@ commands.
 
 **How it works**
 
-1. The program finds the job folder by walking up from CWD looking for a
-   `.alpaca-router` marker.  The marker is the job signal: a marked directory
-   under `CURATOR_WORKTREE_ROOTS` (os.pathsep-separated) or under the reviewer
-   `/tmp/curator-review-*` prefix is confined.  A marked directory outside
-   those scopes is also confined (fail closed) so a real job is never silently
-   run without confinement.  A directory with no marker is not a job and runs
-   unconfined.
+1. The program finds the job folder with three independent accept scopes:
+   - Marker walk: the nearest ancestor of CWD carrying a `.alpaca-router`
+     marker (file or directory) is the job folder.  The marker is
+     authoritative and the walk is fail closed: a marked folder is confined
+     even when it sits outside every configured root.
+   - Root placement: when CWD sits under a configured root
+     (`CURATOR_WORKTREE_ROOTS`, os.pathsep-separated), the job folder is the
+     direct child of that root containing CWD.  Job worktrees are created
+     there by the Curator, so placement alone identifies them; no marker file
+     needs to exist and none is committed to any repository.
+   - Reviewer placement: a CWD under `/tmp/curator-review-*` is confined to
+     that folder.
+
+   A CWD outside every scope is not a job and runs unconfined (the brief
+   allows unlimited runs only for non-jobs).
 
 2. Landlock restriction (ABI 11, when available):
    - `landlock_create_ruleset(attr=struct.pack("Q", handled), size=8, flags=0)`

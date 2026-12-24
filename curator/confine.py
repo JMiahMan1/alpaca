@@ -84,17 +84,24 @@ LANDLOCK_ACCESS_RIGHTS = (
 
 
 def _find_job_folder() -> Path | None:
-    """Find the job folder by walking up from CWD.
+    """Work out the job folder for the current process.
 
-    The job folder is the worktree directory containing the .alpaca-router
-    marker.  The search is scoped to CURATOR_WORKTREE_ROOTS (os.pathsep-
-    separated) and the reviewer's /tmp/curator-review-* prefix.  Returns
-    None when no job folder is found (the command then runs unconfined).
+    Three independent accept scopes, checked in order:
 
-    When the marker is found under any configured root or the reviewer
-    prefix, the folder is confined.  The marker is the authoritative
-    signal: a directory that carries it is a job worktree.  A directory
-    with no marker is not a job and runs unconfined.
+    1. Marker walk: the nearest ancestor of CWD (or CWD itself) carrying a
+       ``.alpaca-router`` marker (file or directory) is the job folder.
+       The marker is authoritative and the walk is fail closed: a marked
+       folder is confined even when it sits outside every configured root.
+    2. Root placement: when CWD sits under a configured root
+       (CURATOR_WORKTREE_ROOTS, os.pathsep-separated), the job folder is the
+       direct child of that root containing CWD.  Job worktrees are created
+       there by the Curator, so placement alone identifies them; no marker
+       file needs to exist (and none is committed to any repository).
+    3. Reviewer placement: a CWD under the reviewer's ``/tmp/curator-review-*``
+       folder is confined to that folder.
+
+    Returns None when CWD is outside every scope: a non-job command then runs
+    unconfined (the brief allows unlimited runs only for non-jobs).
     """
     cwd = Path(os.getcwd()).resolve()
 
@@ -109,35 +116,28 @@ def _find_job_folder() -> Path | None:
                 if rp.is_dir():
                     roots.append(rp)
 
-    # Walk up from CWD looking for the marker.
+    # 1. Marker walk (authoritative, fail closed).
     for check in [cwd, *cwd.parents]:
-        marker = check / WORKTREE_MARKER
-        if not marker.exists():
-            continue
+        if (check / WORKTREE_MARKER).exists():
+            return check
 
-        job_folder = check
+    # 2. Root placement: the direct child of a configured root.
+    for root in roots:
+        if _is_under(cwd, root) and cwd != root:
+            node = cwd
+            while node.parent != root and _is_under(node.parent, root):
+                node = node.parent
+            return node
 
-        # Accept when under any configured root.
-        if roots and any(_is_under(job_folder, root) for root in roots):
-            return job_folder
+    # 3. Reviewer placement: /tmp/curator-review-<name>.
+    cwd_str = str(cwd)
+    if cwd_str.startswith(REVIEWER_PREFIX):
+        rest = cwd_str[len(REVIEWER_PREFIX):]
+        name = rest.split("/", 1)[0]
+        if name:
+            return Path(REVIEWER_PREFIX + name)
 
-        # Accept when under the reviewer prefix (string prefix, so
-        # /tmp/curator-review-foo matches even though it is not a
-        # subdirectory of a /tmp/curator-review- path component).
-        job_str = str(job_folder)
-        if job_str == REVIEWER_PREFIX.rstrip("/") or job_str.startswith(REVIEWER_PREFIX):
-            return job_folder
-
-        # If roots were configured but this marker is outside them and
-        # outside the reviewer prefix, still confine: the marker is the
-        # authoritative job signal and falling open would run unconfined.
-        # This keeps confinement fail-closed for any marked job folder.
-        if roots:
-            return job_folder
-
-        # No roots configured: any folder with the marker is a job folder.
-        return job_folder
-
+    # Outside every scope: not a job, runs unconfined.
     return None
 
 
@@ -435,8 +435,10 @@ def main() -> int:
             print("  reading and executing stay free.)")
         else:
             print("You are not confined to folder: none")
-            print("No .alpaca-router marker found in the working folder or")
-            print("its parents under CURATOR_WORKTREE_ROOTS.")
+            print("This working folder is outside every job scope: no")
+            print(".alpaca-router marker in it or its parents, not under")
+            print("CURATOR_WORKTREE_ROOTS, and not under /tmp/curator-review-.")
+            print("A non-job command runs unconfined.")
         return 0
 
     # Normal mode: find the job folder, confine, then exec bash.
@@ -444,7 +446,7 @@ def main() -> int:
 
     if job_folder is None:
         # No job folder: run unconfined but warn (brief point 5).
-        log.warning("No curator worktree marker found; confinement disabled")
+        log.warning("No job folder found for this working folder; confinement disabled")
         _emit_health(False, None)
         if args:
             os.execv("/bin/bash", ["/bin/bash", *args])

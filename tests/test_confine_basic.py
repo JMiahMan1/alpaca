@@ -399,3 +399,55 @@ def test_opencode_prepare_installs_wrapper_and_denies_external_directory(tmp_pat
     ext = config["permission"]["external_directory"]
     assert ext["*"] == "deny"
     assert ext["/tmp/**"] == "allow"
+
+
+def test_worktree_under_root_without_marker_is_confined(tmp_path: Path) -> None:
+    """Placement under a configured root identifies the job folder; no marker needed."""
+    roots = tmp_path / "roots"
+    job = roots / "job-placement"
+    job.mkdir(parents=True)
+    # No .alpaca-router marker anywhere: detection must use placement.
+    ok_target = job / "inside.txt"
+    r = _run(
+        job,
+        _write_probe(ok_target),
+        env_extra={"CURATOR_WORKTREE_ROOTS": str(roots)},
+    )
+    assert r.returncode == 0, r.stderr
+    assert ok_target.read_text() == "x"
+    # Writing outside the root is denied.
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep")
+    r = _run(
+        job,
+        _write_probe(outside),
+        env_extra={"CURATOR_WORKTREE_ROOTS": str(roots)},
+    )
+    assert r.returncode != 0
+    assert outside.read_text() == "keep"
+
+
+def test_worktree_subdirectory_confines_to_root_child(tmp_path: Path) -> None:
+    """A command in a subdirectory of the worktree confines to the worktree root."""
+    roots = tmp_path / "roots"
+    job = roots / "job-deep"
+    sub = job / "src" / "nested"
+    sub.mkdir(parents=True)
+    ok_target = job / "inside.txt"
+    r = _run(
+        sub,
+        _write_probe(ok_target),
+        env_extra={"CURATOR_WORKTREE_ROOTS": str(roots)},
+    )
+    assert r.returncode == 0, r.stderr
+    assert ok_target.read_text() == "x"
+    # A sibling worktree is not writable.
+    sibling = roots / "job-sibling"
+    sibling.mkdir()
+    r = _run(
+        sub,
+        _write_probe(sibling / "x.txt"),
+        env_extra={"CURATOR_WORKTREE_ROOTS": str(roots)},
+    )
+    assert r.returncode != 0
+    assert not (sibling / "x.txt").exists()
