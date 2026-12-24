@@ -18,7 +18,7 @@ import subprocess
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -32,6 +32,7 @@ from .compact import recheck_event_payload, selection_event_payload
 from .events import event_line
 from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
 from .lessons import LessonBook
+from .own_changes import comparison_point, own_commits
 from .policy import (
     NOT_A_CHAT_MODEL,
     Constraints,
@@ -77,6 +78,12 @@ from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
 from .store import Store, env_flag, epoch_to_iso, iso_to_epoch, utc_now_iso
 from .supervisor import Supervisor, SupervisorConfig, worker_report_path
+from .work import (
+    WorkTallyMixin,
+    _parse_work_iso,
+    _project_from_worktree,
+    _project_of_removed_folder,
+)
 
 log = logging.getLogger("curator.api")
 
@@ -265,62 +272,6 @@ def _parse_date_in_service_tz(date_str: str) -> date:
     return dt.date()
 
 
-# Cache for worktree -> project name resolution
-_project_cache: dict[str, str] = {}
-
-
-def _project_from_worktree(worktree: str) -> str:
-    """Get the repository/project name from a worktree path.
-
-    Uses git's common directory to find the shared repository root.
-    Returns 'unknown' if the project cannot be determined.
-    """
-    if not worktree:
-        return "unknown"
-
-    # Check cache first
-    if worktree in _project_cache:
-        return _project_cache[worktree]
-
-    project = "unknown"
-    try:
-        # Try to get the git common directory (shared by all worktrees of a repo)
-        result = subprocess.run(
-            ["git", "-C", worktree, "rev-parse", "--git-common-dir"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode == 0:
-            common_dir = result.stdout.strip()
-            if common_dir:
-                # The common dir is typically <repo_root>/.git; git may print it
-                # relative to the worktree, so resolve it first.
-                common_path = Path(common_dir)
-                if not common_path.is_absolute():
-                    common_path = (Path(worktree) / common_path).resolve()
-                project = common_path.parent.name if common_path.name == ".git" else common_path.name
-    except Exception:
-        pass
-
-    _project_cache[worktree] = project
-    return project
-
-
-def _project_of_removed_folder(worktree: str, known: Iterable[str]) -> str:
-    """The project of a job whose folder was cleaned up after its work was merged.
-
-    Folders are named after the repository they came from (``<project>-<task>``),
-    so only a project that another folder proves to exist can match. The longest
-    name wins. 'unknown' when none does, or when the folder is still there.
-    """
-    if not worktree or Path(worktree).exists():
-        return "unknown"
-    folder = Path(worktree).name.lower()
-    matches = [name for name in known if name != "unknown" and (folder + "-").startswith(name.lower() + "-")]
-    return max(matches, key=len, default="unknown")
-
-
 def _brief_heading_and_fallback(brief_path: str) -> tuple[str | None, str | None]:
     """Return (heading_title, fallback_title) from a brief file.
 
@@ -399,6 +350,7 @@ class RunRequest:
     owner_scope: str = ""
     harness: str = "opencode"  # the harness this job runs on (see HARNESS_NAMES)
     title: str | None = None  # explicit job title; falls back to the brief heading
+    plan_item: str | None = None  # the plan-file heading this job works on
     routes: Sequence[dict[str, Any]] | None = None  # pre-discovered, for tests
     probe_states: dict[str, RouteProbeState] | None = None
     approvals: Sequence[dict[str, Any]] | None = None
@@ -484,7 +436,7 @@ def make_harness_launcher(
     return launcher
 
 
-class CuratorAPI:
+class CuratorAPI(WorkTallyMixin):
     """One facade over discovery, probing, policy, and supervision."""
 
     def __init__(
@@ -2689,6 +2641,10 @@ class CuratorAPI:
                 " WHERE id=? AND state IN ('awaiting_review', 'needs_human', 'failed')",
                 (settled, utc_now_iso(), job_id),
             )
+            if settled == "done":
+                # An accepting verdict is a finish: save the numbers before the
+                # worktree can be cleaned up (brief point 3).
+                self._record_finish_stats(job_id)
         return {"job_id": job_id, "round": round_number, "decision": decision}
 
     def person_decided(self, job_id: str) -> bool:
@@ -3031,6 +2987,125 @@ class CuratorAPI:
         self.store.execute(
             "UPDATE jobs SET state='done', updated_at=? WHERE id=?", (utc_now_iso(), job_id)
         )
+        # Save the commit and line numbers now, while the worktree still exists;
+        # a cleanup that removes the folder must not lose them (brief point 3).
+        self._record_finish_stats(job_id)
+
+    def _compute_work_stats(self, worktree: str, base_sha: str) -> dict[str, Any]:
+        """The job's own git numbers, best-effort; unknown stays unknown.
+
+        Commits are the job's own (no merges, nothing merged in from the main
+        branch, see :mod:`curator.own_changes`). Lines and files are the diff
+        against the comparison point, so a job that merged main is not blamed
+        for main's work. Every value stays ``None`` when git cannot tell us, so
+        the tally shows unknown rather than a misleading zero.
+        """
+        stats: dict[str, Any] = {
+            "commits": None,
+            "lines_added": None,
+            "lines_removed": None,
+            "files_changed": None,
+            "excluded_shas": None,
+        }
+        if not worktree or not base_sha or not Path(worktree).is_dir():
+            return stats
+        folder = Path(worktree)
+
+        def git(*args: str) -> str | None:
+            try:
+                result = subprocess.run(
+                    ["git", *args],
+                    cwd=str(folder),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if result.returncode != 0:
+                return None
+            return result.stdout
+
+        # The base commit must exist here, or the worktree is not the repo we
+        # think it is and nothing below can be trusted.
+        if git("rev-parse", "--verify", "--quiet", f"{base_sha}^{{commit}}") is None:
+            return stats
+        own = own_commits(git, base_sha)
+        stats["commits"] = len(own)
+        merges = git("rev-list", "--merges", f"{base_sha}..HEAD")
+        if merges is not None:
+            stats["excluded_shas"] = merges.split()
+        point = comparison_point(git, base_sha)
+        numstat = git("diff", "--numstat", "-M", point, "HEAD")
+        if numstat is not None:
+            added = removed = files = 0
+            for line in numstat.splitlines():
+                parts = line.split("\t")
+                if len(parts) < 3:
+                    continue
+                files += 1
+                if parts[0] != "-":
+                    added += int(parts[0])
+                if parts[1] != "-":
+                    removed += int(parts[1])
+            stats["lines_added"] = added
+            stats["lines_removed"] = removed
+            stats["files_changed"] = files
+        return stats
+
+    def _work_seconds_for_job(self, job_id: str) -> int | None:
+        """Model seconds a job's attempts account for; None with no attempts."""
+        attempts = self.store.fetchall(
+            "SELECT started_at, ended_at FROM attempts WHERE job_id=?", (job_id,)
+        )
+        if not attempts:
+            return None
+        total = 0
+        for attempt in attempts:
+            started = _parse_work_iso(str(attempt["started_at"]))
+            ended = _parse_work_iso(str(attempt["ended_at"])) if attempt.get("ended_at") else None
+            if ended is None or ended < started:
+                continue
+            total += int((ended - started).total_seconds())
+        return total
+
+    def _record_finish_stats(self, job_id: str) -> None:
+        """Persist finish stats once; a reconfirm never overwrites them."""
+        job = self.store.fetchone(
+            "SELECT worktree, base_sha, commits_on_finish FROM jobs WHERE id=?", (job_id,)
+        )
+        if job is None or job.get("commits_on_finish") is not None:
+            return
+        stats = self._compute_work_stats(str(job.get("worktree") or ""), str(job.get("base_sha") or ""))
+        self.store.save_job_finish_stats(
+            job_id,
+            commits=stats["commits"],
+            lines_added=stats["lines_added"],
+            lines_removed=stats["lines_removed"],
+            files_changed=stats["files_changed"],
+            work_seconds=self._work_seconds_for_job(job_id),
+            excluded_shas=stats["excluded_shas"],
+        )
+
+    def backfill_work_stats(self, limit: int = 15) -> dict[str, int]:
+        """Fill finish stats for older done jobs, in small steps.
+
+        Jobs that finished before the saving existed have nothing to show.
+        The sweep walks a few of them per pass, asks the repository for
+        what it still knows, and marks each job done so it is only tried
+        once. A job whose worktree is gone stays unknown, and the tally
+        shows unknown rather than zero.
+        """
+        backfilled = 0
+        for row in self.store.jobs_needing_work_stats(limit):
+            job_id = str(row["id"])
+            try:
+                self._record_finish_stats(job_id)
+            except Exception:
+                log.exception("curator work stats backfill failed for %s", job_id)
+            self.store.mark_work_stats_backfilled(job_id)
+            backfilled += 1
+        return {"backfilled": backfilled}
 
     # ----------------------------------------------------------- AI review
 
@@ -3904,3 +3979,9 @@ class CuratorAPI:
         from .scoring import KINDS
 
         return list(KINDS)
+
+    # ---------------------------------------------------------------- work done
+    # The tally is computed from the source of truth (jobs, job_events,
+    # attempts, reviews) on every read. Nothing is materialised, so a job that
+    # changes state can never leave a stale aggregate behind, and a number
+    # that was never saved stays None: unknown, not zero.

@@ -42,7 +42,7 @@ from .harness import (
 from .harness import session_id as raw_session_id
 from .lessons import job_lessons
 from .look import add_ui_job_instructions
-from .own_changes import comparison_point, own_commits
+from .own_changes import comparison_point, own_commits, project_from_worktree
 from .pricing import calculate_cost_microusd, extract_session_tokens, resolve_commercial_rates
 from .probes import ProbeRunner, classify_output, parse_reset, sanitize_error
 from .router import (
@@ -1020,8 +1020,13 @@ def files_half_copied(files: dict[str, tuple[str | None, str | None]]) -> list[s
     return broken
 
 
-#: Single-line string literals and line comments, whose brackets are text.
-_STRING_OR_COMMENT = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|//.*$')
+#: Single-line strings, regular expressions and line comments, whose brackets are text. A regular
+#: expression comes before the comment: the end of ``/\\/api\\//.test(x)`` is no comment (Dec 2026).
+_STRING_OR_COMMENT = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`'
+    r"|(?:(?<=[(,=:\[!&|?{;])\s*|(?<=\breturn)\s+|^\s*)/(?![/*>])(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\[])+/[a-z]*"
+    r"|//.*$"
+)
 
 
 def _code_lines(text: str) -> list[str]:
@@ -1053,8 +1058,9 @@ def detect_weak_model_artifacts(diff_text: str, report: WorkerReport | None = No
     # lines that do not balance on their own, though every file does. Counting
     # the added lines alone rejected all three Wander jobs (Dec 2026).
     if files is not None:
-        if files_half_copied(files):
-            findings.append("half_copied_block_unbalanced_brackets")
+        broken = files_half_copied(files)
+        if broken:
+            findings.append("half_copied_block_unbalanced_brackets: " + ", ".join(broken))
     else:
         removed = [line for line in (diff_text or "").splitlines()
                    if line.startswith("-") and not line.startswith("---")]
@@ -1406,12 +1412,15 @@ class Supervisor:
         brief_sha = hashlib.sha256(brief.read_bytes()).hexdigest() if brief.is_file() else ""
         job_id = new_id("job")
         now = utc_now_iso()
+        # The repository this job belongs to, saved at creation so the work
+        # tally can group by it even after the worktree folder is cleaned up.
+        project = project_from_worktree(canonical(worktree))
         self.store.execute(
             "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
             " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
             " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
-            " owner_scope, harness, title)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " owner_scope, harness, title, project)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 job_id,
                 "local",
@@ -1439,6 +1448,7 @@ class Supervisor:
                 owner_scope or None,
                 harness or "opencode",
                 (title or "").strip()[:120] or None,
+                project,
             ),
         )
         return job_id
@@ -3703,7 +3713,11 @@ class Supervisor:
         head = git.head()
         if not commits:
             reasons.append("no new commit since base_sha: exit zero without a commit is not done")
-        elif report is not None and report.commit_sha and report.commit_sha != head:
+        elif report is not None and report.commit_sha and not any(
+            sha.startswith(report.commit_sha) or report.commit_sha.startswith(sha) for sha in [str(head), *commits]
+        ):
+            # An earlier commit of this job is fine: Curator itself commits on top when it
+            # restarts, and HEAD is what gets checked and reviewed.
             reasons.append(f"reported commit {report.commit_sha[:12]} is not HEAD {str(head)[:12]}")
 
         dirty = git.status_porcelain()

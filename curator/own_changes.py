@@ -9,7 +9,9 @@ whatever came in from the main branch.
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Callable
+from pathlib import Path
 
 #: Runs one git command; the output, or None when git failed.
 Git = Callable[..., "str | None"]
@@ -64,3 +66,34 @@ def own_commits(git: Git, base_sha: str, target: str = "HEAD") -> list[str]:
     if branch and git("merge-base", "--is-ancestor", head, branch) is None:
         args.append(f"^{branch}")
     return (git(*args) or "").split()
+
+
+def project_from_worktree(worktree: str) -> str | None:
+    """The repository name a worktree belongs to, or None when unknown.
+
+    Two worktrees of one repository share its git common directory, so
+    ``SharedLLM-tf-1`` and ``SharedLLM-mail-setup`` both resolve to the
+    project they came from instead of being two projects by folder name.
+    Runs its own git because callers here (job creation) hold no git runner.
+    """
+    if not worktree:
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "-C", worktree, "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    common = result.stdout.strip()
+    if not common:
+        return None
+    path = Path(common)
+    if not path.is_absolute():
+        path = (Path(worktree) / path).resolve()
+    name = path.parent.name if path.name == ".git" else path.name
+    return name or None

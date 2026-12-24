@@ -506,23 +506,28 @@ def test_dirty_tree_and_max_context_block_done(store, worktree, harness, tmp_pat
     assert any("context limit" in reason for reason in reasons)
 
 
-def test_verify_completion_rejects_a_reported_commit_that_is_not_head(store, worktree, harness, tmp_path, monkeypatch):
+def test_a_reported_commit_must_be_one_of_the_job(store, worktree, harness, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), clock)
     job_id = create_job(supervisor, worktree, write_brief(tmp_path))
     job = supervisor.job(job_id) or {}
     job["base_sha"] = git_head(worktree)
-    other = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
-    head = git_head(worktree)
-    report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=other)
+    reported = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+    # Curator commits on top when it restarts; the report then names the commit before it.
     Path(worktree, "more.py").write_text("x = 1\n", encoding="utf-8")
-    supervisor.git(worktree).commit("second", "Curator")
-    assert git_head(worktree) != other
-    assert head == other  # the reported commit was HEAD once, but is not now
-    verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
-    assert not verified
-    assert any("is not HEAD" in reason for reason in reasons)
+    supervisor.git(worktree).commit("WIP: maintenance interrupt", "Curator")
+    assert git_head(worktree) != reported
+    report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=reported)
+    _verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
+    assert not any("is not HEAD" in reason for reason in reasons)
+
+    # A commit that is not the job's own still stops it.
+    for foreign in (str(job["base_sha"]), "0" * 40):
+        report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=foreign)
+        verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
+        assert not verified
+        assert any("is not HEAD" in reason for reason in reasons)
 
 
 # ------------------------------------------------------------- diff detectors
@@ -2539,3 +2544,14 @@ def test_default_max_runtime_s_halts_runaway_attempt(store, worktree, harness, t
         if e["type"] == "JOB_WATCHDOG" and e["payload"]["action"] == "runtime_cap"
     )
     assert MAX_RUNTIME_S * 3 <= cap["payload"]["run_s"] < MAX_RUNTIME_S * 3 + 300
+
+
+def test_a_regular_expression_is_not_a_comment_that_hides_brackets():
+    # The Dec 2026 false alarm: a finished job waited for a person because of this correct line.
+    line = "if (/\\/api\\/telemetry\\//.test(p)) return fulfil({ json: { jobs: [] } });\n"
+    assert files_half_copied({"a.spec.ts": ("", line)}) == []
+    assert files_half_copied({"a.spec.ts": ("", "const x = p.replace(/[/(]+/g, '');\nconst y = (a / b) / (c);\n")}) == []
+    # A block that really is cut off is still found, and the file is named.
+    cut = {"a.ts": ("", "if (/x\\//.test(p)) {\n  run();\n")}
+    assert files_half_copied(cut) == ["a.ts"]
+    assert detect_weak_model_artifacts("", files=cut) == ["half_copied_block_unbalanced_brackets: a.ts"]
