@@ -762,7 +762,7 @@ def _migration_022(conn: sqlite3.Connection) -> None:
     conn.executescript("ALTER TABLE jobs ADD COLUMN project TEXT;")
 
 
-def _migration_025(conn: sqlite3.Connection) -> None:
+def _migration_023(conn: sqlite3.Connection) -> None:
     """Add step and step_size columns to jobs table for step-split briefs."""
     conn.executescript(
         """
@@ -795,7 +795,7 @@ _MIGRATIONS: Sequence = (
     _migration_020,
     _migration_021,
     _migration_022,
-    _migration_025,
+    _migration_023,
 )
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API
@@ -2476,6 +2476,3 @@ def get_cooling_routes(store: Store, now_epoch: float | None = None) -> list[str
         "SELECT route_id FROM route_health WHERE cooldown_until > ?", (now_iso,)
     )
     return [row["route_id"] for row in rows]
-
-
-
