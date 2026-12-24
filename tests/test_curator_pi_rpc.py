@@ -17,7 +17,7 @@ import pytest
 
 from curator.notifier import Notifier, NotifierConfig
 from curator.pi_client import PiClient
-from curator.pi_rpc import start_pi_rpc_process
+from curator.pi_rpc import PiRpcProcessExited, PiRpcSession, start_pi_rpc_process
 from curator.store import Store
 
 NOW = "2026-12-18T00:00:00.000000+00:00"
@@ -377,3 +377,16 @@ time.sleep(0.2)
     assert "SUPERSECRET123" not in stderr
     assert "<redacted>" in stderr.lower() or "redacted" in stderr.lower()
     rpc.close()
+
+
+@pytest.mark.timeout(20)
+def test_an_ended_session_never_waits_for_itself(tmp_path, monkeypatch):
+    """Closing before the reader noticed the end, and a command after it, both waited for their own lock forever."""
+    # The reader thread is late, so close() is the one that has to write the message.
+    monkeypatch.setattr(PiRpcSession, "_on_exit", lambda self: None)
+    binary, *_ = install_fake_pi_rpc(tmp_path, monkeypatch)
+    rpc = start_pi_rpc_process([str(binary), "--mode", "rpc"], cwd=str(tmp_path), env={**os.environ})
+    rpc.close()
+    monkeypatch.setattr(PiRpcSession, "is_alive", lambda self: True)
+    with pytest.raises(PiRpcProcessExited, match="exited"):
+        rpc.send_command({"type": "get_state"}, timeout=1)
