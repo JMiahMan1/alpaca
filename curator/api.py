@@ -4385,21 +4385,12 @@ class CuratorAPI(WorkTallyMixin):
         """Read messages from a harness session.
 
         Returns the newest messages (up to ``limit``) in the shape that
-        ``session_notes.message_text`` already understands, sanitised for
-        chat. Unknown records are skipped; big files are read in parts.
+        ``session_notes.message_text`` already understands. Unknown records
+        are skipped; big files are read in parts.
         """
         registry = HARNESS_REGISTRY.get(harness)
         if registry is None:
             raise ValueError(f"unknown harness: {harness!r}")
-
-        sessions = list_harness_sessions(harness, cwd=cwd)
-        target_session = None
-        for s in sessions:
-            if s.id == session_id:
-                target_session = s
-                break
-        if target_session is None:
-            return {"harness": harness, "session_id": session_id, "messages": [], "note": "session not found"}
 
         messages = read_harness_messages(harness, session_id, cwd=cwd)
         # Apply limit: return the newest messages

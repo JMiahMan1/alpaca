@@ -4,15 +4,17 @@ Provides: list_sessions (id, title, started, last used, model, message count),
           read_messages in the shape session_notes.message_text already understands,
           count_tokens when stored.
 
-Known formats (verified where noted, "not verified" where the format was
-inferred from documentation or observed structure without running the tool):
+Known formats:
 
 - OpenCode: session database via the OpenCode API (verified)
 - PI: ~/.pi/agent/sessions/*.jsonl (verified)
-- Claude Code: ~/.claude/projects/<folder>/<session>.jsonl (not verified)
-- Codex: ~/.codex/sessions/**/rollout-*.jsonl (not verified)
-- Antigravity: ~/.gemini/antigravity-cli/ (not verified)
-- Cline: VSCode globalStorage task directories (not verified)
+- Claude Code: imported JSONL copies under data/curator/history/claude_code/
+  (real format verified: user/assistant rows, sessionId/cwd/isSidechain,
+  message.role/model/content)
+- Codex: imported JSONL copies under data/curator/history/codex/
+  (real format verified: session_meta payload.id/cwd, turn_context model,
+  response_item payload.type==message user/assistant only)
+- Cline / Antigravity: no readable history (can_read_history=False)
 
 An unknown record is skipped and counted, never a crash.
 Big files are read in parts so no model's context limit applies.
@@ -93,24 +95,24 @@ def opencode_list_sessions(cwd: str) -> list[SessionSummary]:
         if not sid:
             continue
         try:
-            msg = client.last_message(sid, cwd=cwd)
-            parts = msg.get("parts", []) if isinstance(msg, dict) else []
-            title = ""
-            model = None
-            for part in parts:
-                ptype = str(part.get("type") or "")
-                if ptype == "text" and part.get("text"):
-                    title = str(part["text"])[:100]
-                elif ptype == "model" and part.get("model"):
-                    model = str(part["model"])[:50]
-            created = row.get("time", {}).get("created") if isinstance(row.get("time"), dict) else None
-            updated = row.get("time", {}).get("updated") if isinstance(row.get("time"), dict) else None
+            title = str(row.get("title") or "")[:100] or None
+            t = row.get("time") if isinstance(row.get("time"), dict) else {}
+            created = t.get("created")
+            updated = t.get("updated")
+            def _ms_epoch(v: Any) -> float | None:
+                # OpenCode stores time.created/updated as millisecond numbers.
+                if isinstance(v, (int, float)):
+                    return float(v) / 1000.0
+                if isinstance(v, str):
+                    # fall back for ISO strings
+                    return _epoch_from_iso(v)
+                return None
             summaries.append(SessionSummary(
                 id=sid,
-                title=title or None,
-                started=_iso_from_epoch(_epoch_from_iso(str(created) if created else None)),
-                last_used=_iso_from_epoch(_epoch_from_iso(str(updated) if updated else None)),
-                model=model or None,
+                title=title,
+                started=_iso_from_epoch(_ms_epoch(created)),
+                last_used=_iso_from_epoch(_ms_epoch(updated)),
+                model=None,
                 # OpenCode session rows carry no message count; counting would
                 # mean paging the whole message history per session, so report
                 # None (unknown) instead of a wrong zero.
@@ -127,45 +129,26 @@ def opencode_list_sessions(cwd: str) -> list[SessionSummary]:
 # PI transport via session files
 # ---------------------------------------------------------------------------
 
-def pi_list_sessions(sessions_dir: Path) -> list[SessionSummary]:
-    """List PI session files under the given sessions directory.
-
-    Each session file is a .jsonl with a header entry containing id, timestamp,
-    etc. Returns summaries for each parsable session.
-    """
-    summaries: list[SessionSummary] = []
-    if not sessions_dir.is_dir():
-        return summaries
-    paths = sorted(sessions_dir.glob("*/*.jsonl")) + sorted(sessions_dir.glob("*.jsonl"))
-    for path in paths:
-        header = None
-        text = ""
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-            for line in text.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                header = _safe_json_loads(line)
-                if isinstance(header, dict) and str(header.get("id") or ""):
-                    break
-                header = None
-        except Exception:
-            continue
-        if header is None:
-            continue
-        entry_count = 0
-        model = None
-        first_ts: float | None = None
-        last_ts: float | None = None
-        try:
-            for line in text.splitlines():
+def _pi_session_summary(path: Path) -> SessionSummary | None:
+    key = _cache_key(path)
+    if key is not None and key in _SUMMARY_CACHE:
+        return _SUMMARY_CACHE[key]
+    header = None
+    entry_count = 0
+    model = None
+    first_ts: float | None = None
+    last_ts: float | None = None
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
                 line = line.strip()
                 if not line:
                     continue
                 row = _safe_json_loads(line)
                 if row is None or not isinstance(row, dict):
                     continue
+                if header is None and str(row.get("id") or ""):
+                    header = row
                 ts = _epoch_from_iso(str(row.get("timestamp") or row.get("time") or ""))
                 if ts is not None:
                     if first_ts is None:
@@ -173,236 +156,266 @@ def pi_list_sessions(sessions_dir: Path) -> list[SessionSummary]:
                     last_ts = ts
                 if not model and isinstance(row.get("model"), str):
                     model = str(row["model"])[:50]
-                # Only message entries count; the header line and anything
-                # else without a message body is metadata, not a message.
                 if _pi_message_of(row) is not None:
                     entry_count += 1
-        except Exception:
-            pass
-        summaries.append(SessionSummary(
-            id=str(header.get("id") or ""),
-            title=None,
-            started=_iso_from_epoch(first_ts),
-            last_used=_iso_from_epoch(last_ts),
-            model=model,
-            message_count=entry_count,
-            token_count=None,
-            directory=str(header.get("cwd") or header.get("directory") or ""),
-        ))
+    except Exception:
+        return None
+    if header is None:
+        return None
+    summary = SessionSummary(
+        id=str(header.get("id") or ""),
+        title=None,
+        started=_iso_from_epoch(first_ts),
+        last_used=_iso_from_epoch(last_ts),
+        model=model,
+        message_count=entry_count,
+        token_count=None,
+        directory=str(header.get("cwd") or header.get("directory") or ""),
+    )
+    if key is not None:
+        _SUMMARY_CACHE[key] = summary
+    return summary
+
+
+def pi_list_sessions(sessions_dir: Path) -> list[SessionSummary]:
+    """List PI session files under the given sessions directory.
+
+    Each session file is a .jsonl with a header entry containing id, timestamp,
+    etc. Returns summaries for each parsable session. Files are read line by
+    line and summarized with a small in-memory cache keyed by path/mtime/size.
+    """
+    summaries: list[SessionSummary] = []
+    if not sessions_dir.is_dir():
+        return summaries
+    paths = sorted(sessions_dir.glob("*/*.jsonl")) + sorted(sessions_dir.glob("*.jsonl"))
+    for path in paths:
+        summary = _pi_session_summary(path)
+        if summary is not None:
+            summaries.append(summary)
     return summaries
 
 
 # ---------------------------------------------------------------------------
-# Claude Code transport (format not verified against running program)
+# Imported history location (confine blocks reads of host home dirs)
 # ---------------------------------------------------------------------------
 
-#: Claude Code JSONL record types that represent user/assistant messages.
-#: Other record types (summary, system, etc.) are skipped, not counted.
-_CLAUDE_MESSAGE_TYPES = frozenset({"human", "assistant", "user"})
+HISTORY_ROOT = Path("data/curator/history")
+
+# Small in-memory summary cache: (path, mtime_ns, size) -> SessionSummary
+_SUMMARY_CACHE: dict[tuple[str, int, int], SessionSummary] = {}
+
+
+def _cache_key(path: Path) -> tuple[str, int, int] | None:
+    try:
+        st = path.stat()
+    except Exception:
+        return None
+    return (str(path), st.st_mtime_ns, st.st_size)
+
+
+def _iter_jsonl_lines(path: Path):
+    """Yield parsed JSON objects from a JSONL file, line by line."""
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            row = _safe_json_loads(line)
+            if isinstance(row, dict):
+                yield row
+
+
+# ---------------------------------------------------------------------------
+# Claude Code transport (verified against real session files)
+# ---------------------------------------------------------------------------
+
+_CLAUDE_MESSAGE_TYPES = frozenset({"user", "assistant"})
+_CLAUDE_SKIP_TYPES = frozenset({
+    "system", "attachment", "file-history-snapshot", "permission-mode", "last-prompt", "summary",
+})
+
+
+def _claude_session_summary(path: Path) -> SessionSummary | None:
+    key = _cache_key(path)
+    if key is not None and key in _SUMMARY_CACHE:
+        return _SUMMARY_CACHE[key]
+    entry_count = 0
+    model = None
+    cwd = ""
+    session_id = path.stem
+    first_ts: float | None = None
+    last_ts: float | None = None
+    try:
+        for row in _iter_jsonl_lines(path):
+            rtype = str(row.get("type") or "")
+            if rtype in _CLAUDE_SKIP_TYPES:
+                continue
+            if row.get("isSidechain") is True:
+                continue
+            row_cwd = row.get("cwd")
+            if not cwd and isinstance(row_cwd, str) and row_cwd:
+                cwd = row_cwd
+            sid = row.get("sessionId")
+            if isinstance(sid, str) and sid:
+                session_id = sid
+            ts = _epoch_from_iso(str(row.get("timestamp") or ""))
+            if ts is not None:
+                if first_ts is None:
+                    first_ts = ts
+                last_ts = ts
+            if rtype not in _CLAUDE_MESSAGE_TYPES:
+                continue
+            entry_count += 1
+            msg = row.get("message")
+            if isinstance(msg, dict) and not model:
+                m = msg.get("model")
+                if isinstance(m, str) and m:
+                    model = m[:50]
+    except Exception:
+        return None
+    summary = SessionSummary(
+        id=session_id,
+        title=None,
+        started=_iso_from_epoch(first_ts),
+        last_used=_iso_from_epoch(last_ts),
+        model=model,
+        message_count=entry_count,
+        token_count=None,
+        directory=cwd or None,
+    )
+    if key is not None:
+        _SUMMARY_CACHE[key] = summary
+    return summary
 
 
 def claude_code_list_sessions(projects_dir: Path | None = None) -> list[SessionSummary]:
-    """List Claude Code sessions.
+    """List Claude Code sessions from imported history.
 
-    Claude Code stores sessions at:
-      ~/.claude/projects/<folder>/<session>.jsonl
-
-    Each .jsonl file has JSONL entries. Only human/assistant/user type records
-    are counted as messages; other record types are skipped.
+    Real format (verified): message rows are type "user" or "assistant" with
+    timestamp, cwd, sessionId, isSidechain and message{role, model (assistant
+    only), content str|list}. Model is message.model. Rows with isSidechain
+    true and types system/attachment/file-history-snapshot/permission-mode/
+    last-prompt/summary are skipped.
     """
+    # Only read imported, redacted copies. Never read ~/.claude directly.
+    root = projects_dir if projects_dir is not None else (HISTORY_ROOT / "claude_code")
+    if not root.is_dir():
+        return []
     summaries: list[SessionSummary] = []
-    if projects_dir is None:
-        projects_dir = Path.home() / ".claude" / "projects"
-    if not projects_dir.is_dir():
-        return summaries
-    for project_entry in projects_dir.iterdir():
-        if not project_entry.is_dir():
-            continue
-        for session_file in project_entry.glob("*.jsonl"):
-            entry_count = 0
-            model = None
-            cwd = ""
-            first_ts: float | None = None
-            last_ts: float | None = None
-            try:
-                text = session_file.read_text(encoding="utf-8", errors="replace")
-                for line in text.splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    row = _safe_json_loads(line)
-                    if row is None or not isinstance(row, dict):
-                        continue
-                    # Message records carry the session's working directory;
-                    # used for worktree-root filtering (format not verified).
-                    if not cwd:
-                        row_cwd = row.get("cwd")
-                        if isinstance(row_cwd, str) and row_cwd:
-                            cwd = row_cwd
-                    rtype = str(row.get("type") or "")
-                    if rtype not in _CLAUDE_MESSAGE_TYPES:
-                        continue
-                    entry_count += 1
-                    ts = _epoch_from_iso(str(row.get("timestamp") or ""))
-                    if ts is not None:
-                        if first_ts is None:
-                            first_ts = ts
-                        last_ts = ts
-                    msg = row.get("message") or row
-                    if isinstance(msg, dict) and not model:
-                        usage = msg.get("usage") or {}
-                        if isinstance(usage, dict) and usage.get("model"):
-                            model = str(usage["model"])[:50]
-            except Exception:
-                continue
-            summaries.append(SessionSummary(
-                id=session_file.stem,
-                title=None,
-                started=_iso_from_epoch(first_ts),
-                last_used=_iso_from_epoch(last_ts),
-                model=model,
-                message_count=entry_count,
-                token_count=None,
-                # Fall back to the project folder name when no record carries
-                # a cwd, so the worktree filter simply fails closed.
-                directory=cwd or str(project_entry.name),
-            ))
+    for session_file in sorted(root.glob("*.jsonl")):
+        summary = _claude_session_summary(session_file)
+        if summary is not None:
+            summaries.append(summary)
     return summaries
 
 
 # ---------------------------------------------------------------------------
-# Codex transport (format not verified against running program)
+# Codex transport (verified against real session files)
 # ---------------------------------------------------------------------------
 
-#: Codex rollout record types that represent conversation events.
-_CODEX_MESSAGE_TYPES = frozenset({"response_item", "event_msg", "function_call", "function_call_output"})
+
+def _codex_session_summary(path: Path) -> SessionSummary | None:
+    key = _cache_key(path)
+    if key is not None and key in _SUMMARY_CACHE:
+        return _SUMMARY_CACHE[key]
+    entry_count = 0
+    model = None
+    cwd = ""
+    session_id = path.stem
+    first_ts: float | None = None
+    last_ts: float | None = None
+    try:
+        for row in _iter_jsonl_lines(path):
+            rtype = str(row.get("type") or "")
+            if rtype == "session_meta":
+                meta = row.get("payload")
+                if isinstance(meta, dict):
+                    sid = meta.get("id")
+                    if isinstance(sid, str) and sid:
+                        session_id = sid
+                    meta_cwd = meta.get("cwd")
+                    if isinstance(meta_cwd, str) and meta_cwd:
+                        cwd = meta_cwd
+                    ts = _epoch_from_iso(str(meta.get("timestamp") or row.get("timestamp") or ""))
+                    if ts is not None and first_ts is None:
+                        first_ts = ts
+                continue
+            if rtype == "turn_context":
+                payload = row.get("payload")
+                if isinstance(payload, dict) and not model:
+                    m = payload.get("model")
+                    if isinstance(m, str) and m:
+                        model = m[:50]
+                continue
+            # Messages are ONLY response_item with payload.type == "message"
+            if rtype != "response_item":
+                continue
+            payload = row.get("payload")
+            if not isinstance(payload, dict) or str(payload.get("type") or "") != "message":
+                continue
+            role = str(payload.get("role") or "")
+            if role in ("developer", "system"):
+                continue
+            if role not in ("user", "assistant"):
+                # unknown role - skip rather than crash
+                continue
+            entry_count += 1
+            ts = _epoch_from_iso(str(row.get("timestamp") or ""))
+            if ts is not None:
+                if first_ts is None:
+                    first_ts = ts
+                last_ts = ts
+    except Exception:
+        return None
+    summary = SessionSummary(
+        id=session_id,
+        title=None,
+        started=_iso_from_epoch(first_ts),
+        last_used=_iso_from_epoch(last_ts),
+        model=model,
+        message_count=entry_count,
+        token_count=None,
+        directory=cwd or None,
+    )
+    if key is not None:
+        _SUMMARY_CACHE[key] = summary
+    return summary
 
 
 def codex_list_sessions(sessions_dir: Path | None = None) -> list[SessionSummary]:
-    """List Codex CLI sessions.
+    """List Codex CLI sessions from imported history.
 
-    Codex stores sessions at:
-      ~/.codex/sessions/**/rollout-*.jsonl
-
-    Each file is JSONL; unknown records are skipped. Only recognized
-    conversation record types are counted as messages.
+    Real format (verified): first row session_meta with payload {id,timestamp,
+    cwd,model_provider}; session id is payload.id. Messages are ONLY rows with
+    type "response_item" and payload.type "message" (payload.role,
+    payload.content [{type:"input_text"|"output_text",text}]). function_call,
+    function_call_output, reasoning, custom_tool_call and event_msg rows are
+    not messages. developer/system roles are left out. Model comes from
+    turn_context.
     """
+    root = sessions_dir if sessions_dir is not None else (HISTORY_ROOT / "codex")
+    if not root.is_dir():
+        return []
     summaries: list[SessionSummary] = []
-    if sessions_dir is None:
-        sessions_dir = Path.home() / ".codex" / "sessions"
-    if not sessions_dir.is_dir():
-        return summaries
-    for path in sessions_dir.glob("**/rollout-*.jsonl"):
-        entry_count = 0
-        model = None
-        cwd = ""
-        first_ts: float | None = None
-        last_ts: float | None = None
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-            for line in text.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                row = _safe_json_loads(line)
-                if row is None or not isinstance(row, dict):
-                    continue
-                rtype = str(row.get("type") or "")
-                # The first record is a session_meta entry whose payload
-                # carries the starting directory; used for worktree-root
-                # filtering (format not verified).
-                if rtype == "session_meta":
-                    meta = row.get("payload")
-                    if isinstance(meta, dict):
-                        meta_cwd = meta.get("cwd")
-                        if isinstance(meta_cwd, str) and meta_cwd:
-                            cwd = meta_cwd
-                    continue
-                if rtype not in _CODEX_MESSAGE_TYPES:
-                    continue
-                entry_count += 1
-                ts = _epoch_from_iso(str(row.get("timestamp") or ""))
-                if ts is not None:
-                    if first_ts is None:
-                        first_ts = ts
-                    last_ts = ts
-                payload = row.get("payload") or row
-                if isinstance(payload, dict) and not model:
-                    model_val = payload.get("model")
-                    if model_val and isinstance(model_val, str):
-                        model = model_val[:50]
-        except Exception:
-            continue
-        summaries.append(SessionSummary(
-            id=path.stem,
-            title=None,
-            started=_iso_from_epoch(first_ts),
-            last_used=_iso_from_epoch(last_ts),
-            model=model,
-            message_count=entry_count,
-            token_count=None,
-            directory=cwd,
-        ))
+    for path in sorted(root.glob("*.jsonl")):
+        summary = _codex_session_summary(path)
+        if summary is not None:
+            summaries.append(summary)
     return summaries
 
 
 # ---------------------------------------------------------------------------
-# Cline transport (format not verified; Cline CLI task storage location unknown)
+# Cline / Antigravity: no verified readable history in this environment.
 # ---------------------------------------------------------------------------
 
 def cline_list_sessions(tasks_dir: Path | None = None) -> list[SessionSummary]:
-    """List Cline sessions.
-
-    Cline is a VSCode extension; its CLI task storage location is not
-    documented. This transport returns an empty list and is marked
-    'not verified' in the registry. If Cline adds a CLI with session
-    files, update this function.
-    """
+    """Cline history reading is not implemented (no verified format)."""
     return []
 
 
-# ---------------------------------------------------------------------------
-# Antigravity transport (format not verified against running program)
-# ---------------------------------------------------------------------------
-
 def antigravity_list_sessions(config_dir: Path | None = None) -> list[SessionSummary]:
-    """List Antigravity sessions.
-
-    Antigravity (agy) stores data at ~/.gemini/antigravity-cli/ according
-    to documentation, but the exact transcript format has not been
-    verified against a running instance. This transport attempts to find
-    .jsonl files and count lines, marked 'not verified'.
-    """
-    summaries: list[SessionSummary] = []
-    if config_dir is None:
-        config_dir = Path.home() / ".gemini" / "antigravity-cli"
-    if not config_dir.is_dir():
-        return summaries
-    for path in sorted(config_dir.glob("**/*.jsonl")):
-        entry_count = 0
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-            for line in text.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                if _safe_json_loads(line) is not None:
-                    entry_count += 1
-        except Exception:
-            continue
-        if entry_count == 0:
-            continue
-        summaries.append(SessionSummary(
-            id=path.stem,
-            title=None,
-            started=None,
-            last_used=None,
-            model=None,
-            message_count=entry_count,
-            token_count=None,
-            directory="",
-        ))
-    return summaries
+    """Antigravity history reading is not implemented (no verified format)."""
+    return []
 
 
 # ---------------------------------------------------------------------------
@@ -414,8 +427,6 @@ TRANSPORT_FNS: dict[str, Callable[..., list[SessionSummary]]] = {
     "pi": pi_list_sessions,
     "claude_code": claude_code_list_sessions,
     "codex": codex_list_sessions,
-    "cline": cline_list_sessions,
-    "antigravity": antigravity_list_sessions,
 }
 
 
@@ -423,6 +434,7 @@ def list_harness_sessions(harness: str, cwd: str | Path | None = None) -> list[S
     """List sessions for one harness, using the registered transport.
 
     ``cwd`` is informational: the transport may or may not use it.
+    Claude/Codex read only imported, redacted history under data/curator/history/.
     """
     fn = TRANSPORT_FNS.get(harness)
     if fn is None:
@@ -432,10 +444,31 @@ def list_harness_sessions(harness: str, cwd: str | Path | None = None) -> list[S
         agent_dir = default_agent_dir()
         sessions_dir = default_sessions_dir(agent_dir)
         return fn(sessions_dir)
-    cwd_path = Path(cwd) if cwd else None
-    if harness in ("claude_code", "codex", "cline", "antigravity"):
+    if harness in ("claude_code", "codex"):
         return fn()
-    return fn(cwd_path)
+    if harness == "opencode":
+        cwd_path = str(cwd) if cwd else str(Path.cwd())
+        return fn(cwd_path)
+    return []
+
+
+def find_harness_session(harness: str, session_id: str, cwd: str | Path | None = None) -> SessionSummary | None:
+    """Look up one session by id without listing others where possible."""
+    if harness in ("claude_code", "codex"):
+        path = HISTORY_ROOT / harness / f"{session_id}.jsonl"
+        if path.is_file():
+            if harness == "claude_code":
+                return _claude_session_summary(path)
+            return _codex_session_summary(path)
+        # fallback: scan (but still uses cache)
+        for s in list_harness_sessions(harness, cwd=cwd):
+            if s.id == session_id:
+                return s
+        return None
+    for s in list_harness_sessions(harness, cwd=cwd):
+        if s.id == session_id:
+            return s
+    return None
 
 
 def count_harness_tokens(harness: str, session_id: str, cwd: str | Path | None = None) -> int | None:
@@ -532,18 +565,21 @@ def _pi_read_messages(session_id: str) -> list[dict[str, Any]]:
             sessions_dir.glob(f"*{session_id}*.jsonl")
         )
         for path in candidates:
-            text = path.read_text(encoding="utf-8", errors="replace")
             result = []
-            for line in text.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                row = _safe_json_loads(line)
-                if not isinstance(row, dict):
-                    continue
-                message = _pi_message_of(row)
-                if message is not None:
-                    result.append(message)
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        row = _safe_json_loads(line)
+                        if not isinstance(row, dict):
+                            continue
+                        message = _pi_message_of(row)
+                        if message is not None:
+                            result.append(message)
+            except Exception:
+                return result
             return result
     except Exception:
         pass
@@ -551,69 +587,68 @@ def _pi_read_messages(session_id: str) -> list[dict[str, Any]]:
 
 
 def _claude_code_read_messages(session_id: str) -> list[dict[str, Any]]:
-    """Read Claude Code session messages from the JSONL file."""
-    projects_dir = Path.home() / ".claude" / "projects"
-    if not projects_dir.is_dir():
-        return []
-    for project_entry in projects_dir.iterdir():
-        if not project_entry.is_dir():
-            continue
-        session_file = project_entry / f"{session_id}.jsonl"
-        if not session_file.is_file():
-            continue
-        try:
-            text = session_file.read_text(encoding="utf-8", errors="replace")
-            result = []
-            for line in text.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                row = _safe_json_loads(line)
-                if row is None or not isinstance(row, dict):
-                    continue
-                rtype = str(row.get("type") or "")
-                if rtype not in _CLAUDE_MESSAGE_TYPES:
-                    continue
-                msg = row.get("message") or row
-                if isinstance(msg, dict):
-                    text, parts = _text_and_parts(msg.get("content"))
-                    raw_parts = msg.get("parts")
-                    if isinstance(raw_parts, list):
-                        parts = parts or [p for p in raw_parts if isinstance(p, dict)]
-                    result.append({"type": rtype, "text": text, "parts": parts})
-            return result
-        except Exception:
-            continue
-    return []
+    """Read Claude Code session messages from imported history (line by line)."""
+    path = HISTORY_ROOT / "claude_code" / f"{session_id}.jsonl"
+    if not path.is_file():
+        # Fallback: look by sessionId inside files (import may name by stem).
+        root = HISTORY_ROOT / "claude_code"
+        if root.is_dir():
+            for candidate in root.glob("*.jsonl"):
+                # quick check filename first
+                if candidate.stem == session_id:
+                    path = candidate
+                    break
+        if not path.is_file():
+            return []
+    result: list[dict[str, Any]] = []
+    try:
+        for row in _iter_jsonl_lines(path):
+            rtype = str(row.get("type") or "")
+            if rtype in _CLAUDE_SKIP_TYPES or row.get("isSidechain") is True:
+                continue
+            if rtype not in _CLAUDE_MESSAGE_TYPES:
+                continue
+            msg = row.get("message")
+            if not isinstance(msg, dict):
+                continue
+            text, parts = _text_and_parts(msg.get("content"))
+            result.append({"type": str(msg.get("role") or rtype), "text": text, "parts": parts})
+    except Exception:
+        return result
+    return result
 
 
 def _codex_read_messages(session_id: str) -> list[dict[str, Any]]:
-    """Read Codex session messages from the rollout JSONL file."""
-    sessions_dir = Path.home() / ".codex" / "sessions"
-    if not sessions_dir.is_dir():
-        return []
-    for path in sessions_dir.glob(f"**/*{session_id}*.jsonl"):
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-            result = []
-            for line in text.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                row = _safe_json_loads(line)
-                if row is None or not isinstance(row, dict):
-                    continue
-                rtype = str(row.get("type") or "")
-                if rtype not in _CODEX_MESSAGE_TYPES:
-                    continue
-                payload = row.get("payload") or row
-                if isinstance(payload, dict):
-                    text, parts = _text_and_parts(payload.get("content"))
-                    result.append({"type": rtype, "text": text, "parts": parts})
-            return result
-        except Exception:
-            continue
-    return []
+    """Read Codex session messages from imported history (line by line)."""
+    path = HISTORY_ROOT / "codex" / f"{session_id}.jsonl"
+    if not path.is_file():
+        # session id may differ from filename; scan only as fallback.
+        root = HISTORY_ROOT / "codex"
+        if root.is_dir():
+            for candidate in root.glob("*.jsonl"):
+                summary = _codex_session_summary(candidate)
+                if summary and summary.id == session_id:
+                    path = candidate
+                    break
+        if not path.is_file():
+            return []
+    result: list[dict[str, Any]] = []
+    try:
+        for row in _iter_jsonl_lines(path):
+            rtype = str(row.get("type") or "")
+            if rtype != "response_item":
+                continue
+            payload = row.get("payload")
+            if not isinstance(payload, dict) or str(payload.get("type") or "") != "message":
+                continue
+            role = str(payload.get("role") or "")
+            if role in ("developer", "system") or role not in ("user", "assistant"):
+                continue
+            text, parts = _text_and_parts(payload.get("content"))
+            result.append({"type": role, "text": text, "parts": parts})
+    except Exception:
+        return result
+    return result
 
 
 # ---------------------------------------------------------------------------

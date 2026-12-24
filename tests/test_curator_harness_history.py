@@ -170,38 +170,46 @@ def test_claude_code_missing_projects_dir_is_empty(tmp_path, monkeypatch):
 
 
 def test_claude_code_counts_only_message_records(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    project = tmp_path / ".claude" / "projects" / "-tmp-some-project"
-    project.mkdir(parents=True)
+    # Real format (verified): type user/assistant, sessionId, cwd, isSidechain,
+    # message.role/model/content. Skip isSidechain and non-message types.
+    monkeypatch.setattr(history_reader, "HISTORY_ROOT", tmp_path / "history")
+    root = tmp_path / "history" / "claude_code"
+    root.mkdir(parents=True)
     rows = [
         {"type": "summary", "summary": "earlier work"},
-        {"type": "human", "timestamp": "2026-12-01T10:00:00Z", "cwd": str(tmp_path),
-         "message": {"role": "user", "content": "hi"}},
-        {"type": "assistant", "timestamp": "2026-12-01T10:05:00Z", "cwd": str(tmp_path),
-         "message": {"role": "assistant", "content": "hello"}},
+        {"type": "file-history-snapshot", "snapshot": {}},
         {"type": "system", "content": "noise"},
+        {"type": "user", "sessionId": "sess-1", "timestamp": "2026-12-01T10:00:00Z", "cwd": str(tmp_path),
+         "isSidechain": False, "message": {"role": "user", "content": "hi"}},
+        {"type": "assistant", "sessionId": "sess-1", "timestamp": "2026-12-01T10:05:00Z", "cwd": str(tmp_path),
+         "isSidechain": False, "message": {"role": "assistant", "model": "claude-sonnet-4-5", "content": [{"type": "text", "text": "hello"}]}},
+        {"type": "assistant", "sessionId": "sess-1", "timestamp": "2026-12-01T10:06:00Z", "cwd": str(tmp_path),
+         "isSidechain": True, "message": {"role": "assistant", "model": "claude-sonnet-4-5", "content": "sidechain"}},
     ]
     text = "\n".join(json.dumps(row) for row in rows) + "\nnot json at all\n"
-    (project / "sess-1.jsonl").write_text(text, encoding="utf-8")
+    (root / "sess-1.jsonl").write_text(text, encoding="utf-8")
     sessions = claude_code_list_sessions()
     assert len(sessions) == 1
     session = sessions[0]
     assert session.id == "sess-1"
-    assert session.message_count == 2  # human + assistant only
+    assert session.message_count == 2  # user + assistant only, sidechain skipped
     assert session.started is not None
     assert session.last_used is not None
-    assert session.directory == str(tmp_path)  # cwd carried by the records
+    assert session.directory == str(tmp_path)
+    assert session.model == "claude-sonnet-4-5"
 
 
-def test_claude_code_directory_falls_back_to_folder_name(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    project = tmp_path / ".claude" / "projects" / "-tmp-legacy-project"
-    project.mkdir(parents=True)
-    (project / "s.jsonl").write_text(
-        json.dumps({"type": "human", "message": {"content": "x"}}) + "\n", encoding="utf-8"
+def test_claude_code_directory_missing_is_none(tmp_path, monkeypatch):
+    monkeypatch.setattr(history_reader, "HISTORY_ROOT", tmp_path / "history")
+    root = tmp_path / "history" / "claude_code"
+    root.mkdir(parents=True)
+    (root / "s.jsonl").write_text(
+        json.dumps({"type": "user", "sessionId": "s", "message": {"role": "user", "content": "x"}}) + "\n",
+        encoding="utf-8",
     )
     sessions = claude_code_list_sessions()
-    assert sessions[0].directory == "-tmp-legacy-project"
+    assert len(sessions) == 1
+    assert sessions[0].directory is None
 
 
 def test_pi_session_summary_counts_message_entries(tmp_path):
@@ -230,25 +238,33 @@ def test_pi_session_summary_counts_message_entries(tmp_path):
     assert session.directory == str(tmp_path)
 
 
-def test_codex_session_summary_filters_types_and_reads_cwd(tmp_path):
-    sessions_dir = tmp_path / "codex" / "sessions" / "2026" / "12" / "23"
-    sessions_dir.mkdir(parents=True)
+def test_codex_session_summary_filters_types_and_reads_cwd(tmp_path, monkeypatch):
+    monkeypatch.setattr(history_reader, "HISTORY_ROOT", tmp_path / "history")
+    root = tmp_path / "history" / "codex"
+    root.mkdir(parents=True)
     rows = [
-        {"type": "session_meta", "payload": {"cwd": str(tmp_path), "model": "codex-mini"}},
-        {"type": "response_item", "timestamp": "2026-12-23T09:00:00Z", "payload": {"content": "do thing"}},
-        {"type": "response_item", "timestamp": "2026-12-23T09:01:00Z", "payload": {"content": "done"}},
-        {"type": "some_unknown_record"},
+        {"type": "session_meta", "payload": {"id": "codex-sess-1", "timestamp": "2026-12-23T09:00:00Z", "cwd": str(tmp_path), "model_provider": "openai"}},
+        {"type": "turn_context", "payload": {"model": "gpt-5-codex"}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:01:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "do thing"}]}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:02:00Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:02:30Z", "payload": {"type": "function_call", "name": "ls", "arguments": "{}"}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:02:31Z", "payload": {"type": "function_call_output", "output": "ok"}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:02:32Z", "payload": {"type": "reasoning", "summary": []}},
+        {"type": "event_msg", "payload": {"type": "token_count"}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:03:00Z", "payload": {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "system"}]}},
     ]
-    (sessions_dir / "rollout-2026-12-23T09-00-00-abc123.jsonl").write_text(
+    (root / "rollout-2026-12-23T09-00-00-abc123.jsonl").write_text(
         "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
     )
-    sessions = codex_list_sessions(sessions_dir)
+    sessions = codex_list_sessions()
     assert len(sessions) == 1
     session = sessions[0]
-    assert session.message_count == 2  # response_item only
-    assert session.directory == str(tmp_path)  # cwd from the session_meta payload
+    assert session.id == "codex-sess-1"  # payload.id, not filename
+    assert session.message_count == 2  # user+assistant message items only
+    assert session.directory == str(tmp_path)
     assert session.started is not None
     assert session.last_used is not None
+    assert session.model == "gpt-5-codex"
 
 
 def test_cline_and_antigravity_transports_never_crash(tmp_path, monkeypatch):
@@ -260,15 +276,18 @@ def test_cline_and_antigravity_transports_never_crash(tmp_path, monkeypatch):
 
 
 def test_read_harness_messages_claude_code_feeds_message_text(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    project = tmp_path / ".claude" / "projects" / "-tmp-p"
-    project.mkdir(parents=True)
+    monkeypatch.setattr(history_reader, "HISTORY_ROOT", tmp_path / "history")
+    root = tmp_path / "history" / "claude_code"
+    root.mkdir(parents=True)
     rows = [
-        {"type": "human", "message": {"role": "user", "content": "first prompt"}},
-        {"type": "assistant", "message": {"role": "assistant", "content": "first reply"}},
+        {"type": "user", "sessionId": "sess-9", "timestamp": "2026-12-01T10:00:00Z", "cwd": str(tmp_path), "isSidechain": False,
+         "message": {"role": "user", "content": "first prompt"}},
+        {"type": "assistant", "sessionId": "sess-9", "timestamp": "2026-12-01T10:05:00Z", "cwd": str(tmp_path), "isSidechain": False,
+         "message": {"role": "assistant", "model": "claude-sonnet-4-5", "content": [{"type": "text", "text": "first reply"}]}},
         {"type": "summary", "summary": "noise that must not leak"},
+        {"type": "file-history-snapshot", "snapshot": {}},
     ]
-    (project / "sess-9.jsonl").write_text(
+    (root / "sess-9.jsonl").write_text(
         "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
     )
     messages = read_harness_messages("claude_code", "sess-9")
@@ -287,15 +306,16 @@ def test_read_harness_messages_unknown_harness_is_empty():
 
 
 def _seed_claude_recording(home: Path, sid: str, prompt: str) -> None:
-    project = home / ".claude" / "projects" / "-tmp-p"
-    project.mkdir(parents=True, exist_ok=True)
+    # Imported history layout (readers read only here).
+    root = home / "history" / "claude_code"
+    root.mkdir(parents=True, exist_ok=True)
     rows = [
-        {"type": "human", "timestamp": "2026-12-01T10:00:00Z", "cwd": str(home),
+        {"type": "user", "sessionId": sid, "timestamp": "2026-12-01T10:00:00Z", "cwd": str(home), "isSidechain": False,
          "message": {"role": "user", "content": prompt}},
-        {"type": "assistant", "timestamp": "2026-12-01T10:05:00Z", "cwd": str(home),
-         "message": {"role": "assistant", "content": "reply to " + prompt}},
+        {"type": "assistant", "sessionId": sid, "timestamp": "2026-12-01T10:05:00Z", "cwd": str(home), "isSidechain": False,
+         "message": {"role": "assistant", "model": "claude-sonnet-4-5", "content": "reply to " + prompt}},
     ]
-    (project / f"{sid}.jsonl").write_text(
+    (root / f"{sid}.jsonl").write_text(
         "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
     )
 
@@ -320,6 +340,7 @@ def test_write_history_notes_covers_a_move_between_harnesses(tmp_path, monkeypat
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(history_reader, "HISTORY_ROOT", home / "history")
     _seed_claude_recording(home, "sess-claude", "claude prompt")
 
     agent_dir = home / ".pi" / "agent"
@@ -556,6 +577,33 @@ def test_post_jobs_rejects_an_unknown_harness(api, tmp_path, worktree, monkeypat
         json={"title": "Bad job", "worktree": str(worktree), "brief": "x", "harness": "nope"},
     )
     assert resp.status_code == 422
+
+
+def test_harness_session_messages_redacts_nested_parts(api, monkeypatch, worktree):
+    # Token inside parts[0].text must be redacted (recursive).
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    monkeypatch.setenv("CURATOR_WORKTREE_ROOTS", str(worktree))
+    secret = "sk-" + "A1B2C3D4E5F6G7H8"
+    sid = "sess-redact"
+    # Seed imported history for claude_code so find/read works.
+    monkeypatch.setattr(history_reader, "HISTORY_ROOT", Path(worktree) / ".history")
+    hroot = Path(worktree) / ".history" / "claude_code"
+    hroot.mkdir(parents=True)
+    rows = [
+        {"type": "user", "sessionId": sid, "timestamp": "2026-12-01T10:00:00Z", "cwd": str(worktree), "isSidechain": False,
+         "message": {"role": "user", "content": [{"type": "text", "text": f"hello {secret}"}]}},
+    ]
+    (hroot / f"{sid}.jsonl").write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    client = TestClient(create_app(api))
+    resp = client.get(f"/api/harness-sessions/claude_code/{sid}/messages", params={"cwd": str(worktree)})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert secret not in json.dumps(body)
+    # ensure structure preserved
+    msgs = body.get("messages", [])
+    assert msgs
+    assert msgs[0]["parts"][0]["type"] == "text"
+
 
 
 def test_web_relay_forwards_limit_and_after_for_harness_sessions():

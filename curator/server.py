@@ -4366,20 +4366,30 @@ def create_app(
                 # Redact sensitive text
                 s = {k: (_redact_line(v) if isinstance(v, str) else v) for k, v in s.items()}
                 filtered.append(s)
+        total = len(filtered)
         # Simple paging: return all if limit not set, otherwise slice.
         # The cursor is exclusive: the page after "s2" starts at the session
         # following it, never at the cursor itself.
         if limit > 0:
-            start = 0
+            start_idx = 0
             if after:
                 idx = next((i for i, s in enumerate(filtered) if s.get("id") == after), None)
-                start = 0 if idx is None else idx + 1
-            filtered = filtered[start:start + limit]
+                start_idx = 0 if idx is None else idx + 1
+            filtered = filtered[start_idx:start_idx + limit]
         return {
             "harness": harness,
             "sessions": filtered,
-            "count": len(filtered),
+            "count": total,
         }
+
+    def _redact_value(value: Any) -> Any:
+        if isinstance(value, str):
+            return _redact_line(value)
+        if isinstance(value, list):
+            return [_redact_value(v) for v in value]
+        if isinstance(value, dict):
+            return {k: _redact_value(v) for k, v in value.items()}
+        return value
 
     @app.get("/api/harness-sessions/{harness}/{session_id}/messages", dependencies=auth)
     def harness_session_messages(
@@ -4400,35 +4410,25 @@ def create_app(
         ``CURATOR_HISTORY_FOLDERS`` are accessible.
         """
         roots = history_roots()
-        # Resolve the session via the harness transport; fall back to job lookup
-        # if the session cannot be found through the transport.
-        session = None
-        for s in curator.harness_sessions(harness, cwd=cwd).get("sessions", []):
-            if s.get("id") == session_id:
-                session = s
-                break
+        # Resolve the session by id without listing all sessions.
+        from .history_reader import find_harness_session
+        session = find_harness_session(harness, session_id, cwd=cwd)
+        session_dir = ""
+        if session is not None:
+            session_dir = session.directory or ""
         if session is None:
             # Fall back to job lookup for backwards compatibility
             job = curator.job(session_id)  # type: ignore[attr-defined]
             if job is None or not _inside(Path(job.get("worktree", "")), roots):
                 raise HTTPException(status_code=404, detail="session not found or access denied")
-            session = {"id": session_id, "worktree": job.get("worktree", ""), "directory": job.get("worktree", "")}
-        # Check access against the session's own working directory; harness
-        # sessions carry "directory", curator jobs carry "worktree".
-        session_dir = session.get("directory") or session.get("worktree") or ""
+            session_dir = str(job.get("worktree") or "")
+        # Check access against the session's own working directory.
         if not session_dir or not _inside(Path(session_dir), roots):
             raise HTTPException(status_code=403, detail="session outside allowed worktree roots")
         result = curator.harness_session_messages(harness, session_id, cwd=cwd, limit=limit)
-        # Redact any sensitive text in returned messages
+        # Redact any sensitive text in returned messages (recursive).
         messages = result.get("messages", [])
-        redacted = []
-        for m in messages:
-            if isinstance(m, str):
-                redacted.append(_redact_line(m))
-            elif isinstance(m, dict):
-                redacted.append({k: (_redact_line(v) if isinstance(v, str) else v) for k, v in m.items()})
-            else:
-                redacted.append(m)
+        redacted = [_redact_value(m) for m in messages]
         return {"harness": harness, "session_id": session_id, "messages": redacted, "note": result.get("note", "")}
 
     # Fields a chat message may set. ``harness`` disambiguates a session id
