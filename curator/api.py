@@ -23,6 +23,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -33,7 +34,7 @@ from .compact import recheck_event_payload, selection_event_payload
 from .events import event_line
 from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
 from .lessons import LessonBook
-from .own_changes import comparison_point, own_commits
+from .own_changes import comparison_point, own_commits, project_from_worktree
 from .policy import (
     NOT_A_CHAT_MODEL,
     Constraints,
@@ -273,8 +274,9 @@ _project_cache: dict[str, str] = {}
 def _project_from_worktree(worktree: str) -> str:
     """Get the repository/project name from a worktree path.
 
-    Uses git's common directory to find the shared repository root.
-    Returns 'unknown' if the project cannot be determined.
+    Uses git's common directory to find the shared repository root, so all
+    worktrees of one repository resolve to the same project. Returns
+    'unknown' if the project cannot be determined.
     """
     if not worktree:
         return "unknown"
@@ -283,27 +285,7 @@ def _project_from_worktree(worktree: str) -> str:
     if worktree in _project_cache:
         return _project_cache[worktree]
 
-    project = "unknown"
-    try:
-        # Try to get the git common directory (shared by all worktrees of a repo)
-        result = subprocess.run(
-            ["git", "-C", worktree, "rev-parse", "--git-common-dir"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode == 0:
-            common_dir = result.stdout.strip()
-            if common_dir:
-                # The common dir is typically <repo_root>/.git; git may print it
-                # relative to the worktree, so resolve it first.
-                common_path = Path(common_dir)
-                if not common_path.is_absolute():
-                    common_path = (Path(worktree) / common_path).resolve()
-                project = common_path.parent.name if common_path.name == ".git" else common_path.name
-    except Exception:
-        pass
-
+    project = project_from_worktree(worktree) or "unknown"
     _project_cache[worktree] = project
     return project
 
@@ -4067,9 +4049,12 @@ class CuratorAPI:
             to_dt.astimezone(UTC).isoformat(timespec="microseconds"),
             now_dt,
         )
-        rows = self._work_aggregate(bounds, data, project, tz_info, by)
-        prev_rows = self._work_aggregate([prev_bound], data, project, tz_info, by)
-        prev_window = self._work_aggregate([(from_dt - span, from_dt)], data, project, tz_info, by)
+        # The events are sorted once per request; the three windows below only
+        # differ in their bounds, so the classify work is shared.
+        classified = self._work_classify(data, project)
+        rows = self._work_aggregate(bounds, data, project, tz_info, by, classified)
+        prev_rows = self._work_aggregate([prev_bound], data, project, tz_info, by, classified)
+        prev_window = self._work_aggregate([(from_dt - span, from_dt)], data, project, tz_info, by, classified)
         totals = _work_sum_periods(rows)
         prev_totals = _work_sum_periods(prev_window)
         for index, row in enumerate(rows):
@@ -4088,10 +4073,37 @@ class CuratorAPI:
             "periods": rows,
             "totals": totals,
             "totals_change": {f: _work_delta(totals[f], prev_totals[f]) for f in _WORK_NUMERIC_FIELDS},
-            "projects": sorted(
-                {p for p in (_project_of_worktree(wt) for wt in self.store.work_tree()) if p}
-            ),
+            "projects": self._work_projects(),
         }
+
+    def _work_projects(self) -> list[str]:
+        """Every project the tally can filter by, resolved from the jobs.
+
+        A job's project is the repository saved on it, so two folders of one
+        repository are one project; a folder whose name is all that is left
+        still resolves through the live repository or the removed-folder
+        match. Sorted and de-duplicated for the filter dropdown.
+        """
+        rows = self.store.fetchall(
+            "SELECT DISTINCT worktree, project FROM jobs"
+            " WHERE worktree IS NOT NULL AND worktree <> ''"
+        )
+        known = {
+            str(row["project"])
+            for row in rows
+            if str(row.get("project") or "").strip()
+        }
+        resolved = {
+            p
+            for p in (
+                _project_for_job(
+                    {"worktree": row["worktree"], "project": row.get("project")}, known
+                )
+                for row in rows
+            )
+            if p
+        }
+        return sorted(resolved)
 
     def get_work_finished(
         self,
@@ -4233,7 +4245,7 @@ class CuratorAPI:
                     "feature": key,
                     "job_ids": sorted(job_ids),
                     "title": title,
-                    "project": _project_of_worktree(latest.get("worktree")),
+                    "project": _project_for_job(latest, data.get("known_projects", ())),
                     "finished_at": finished_at.isoformat(timespec="microseconds"),
                     "duration_seconds": (
                         int(last_epoch - _parse_work_iso(first_created).timestamp())
@@ -4286,6 +4298,11 @@ class CuratorAPI:
                     approved_cache[key] = self.store.job_approved_before(
                         str(event["job_id"]), str(event["created_at"])
                     )
+        # The saved repositories of the loaded jobs, so a job whose folder was
+        # cleaned up can still be matched to the project it belongs to.
+        known_projects = {
+            str(job["project"]) for job in jobs.values() if str(job.get("project") or "").strip()
+        }
         return {
             "events": events,
             "jobs": jobs,
@@ -4294,6 +4311,7 @@ class CuratorAPI:
             "reviews": self.store.work_reviews(sorted(job_ids)),
             "excluded": excluded,
             "approved_cache": approved_cache,
+            "known_projects": known_projects,
             "now": now_dt,
         }
 
@@ -4316,7 +4334,7 @@ class CuratorAPI:
         for event in data["events"]:
             job_id = str(event["job_id"])
             job = data["jobs"].get(job_id)
-            if project and _project_of_worktree(job.get("worktree") if job else None) != project:
+            if project and _project_for_job(job, data.get("known_projects", ())) != project:
                 continue
             event_type = str(event["type"])
             epoch = _parse_work_iso(str(event["created_at"])).timestamp()
@@ -4354,9 +4372,13 @@ class CuratorAPI:
         project: str | None,
         tz_info: ZoneInfo,
         by: str,
+        classified: tuple[dict[str, Any], list[float], list[float], list[Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """One metric row per (start, end) bound, from the loaded data."""
-        settles_by_job, sent_back, stopped, commits = self._work_classify(data, project)
+        if classified is None:
+            settles_by_job, sent_back, stopped, commits = self._work_classify(data, project)
+        else:
+            settles_by_job, sent_back, stopped, commits = classified
         starts = [b[0].timestamp() for b in bounds]
         ends = [b[1].timestamp() for b in bounds]
         count = len(bounds)
@@ -4433,7 +4455,7 @@ class CuratorAPI:
         now_dt = data["now"]
         for attempt in data["attempts"]:
             job = jobs.get(str(attempt["job_id"]))
-            if project and _project_of_worktree(job.get("worktree") if job else None) != project:
+            if project and _project_for_job(job, data.get("known_projects", ())) != project:
                 continue
             start_epoch = _parse_work_iso(str(attempt["started_at"])).timestamp()
             ended = attempt.get("ended_at")
@@ -4501,6 +4523,7 @@ _WORK_UNKNOWN_MODEL = "unknown"
 _PR_URL_RE = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+")
 
 
+@lru_cache(maxsize=1024)
 def _parse_work_iso(value: str) -> datetime:
     """Parse a persisted or supplied ISO timestamp; a naive value is UTC."""
     parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
@@ -4509,10 +4532,38 @@ def _parse_work_iso(value: str) -> datetime:
     return parsed
 
 
+def _project_for_job(job: dict[str, Any] | None, known: Iterable[str] = ()) -> str | None:
+    """The project a job belongs to: the repository it ran in.
+
+    The repository is saved on the job when it is created, so the answer
+    survives deletion of the worktree. A job without a saved project (one
+    created before the column existed) falls back to the live repository,
+    then to the project the folder's name records, then to the folder name.
+    """
+    if not job:
+        return None
+    saved = str(job.get("project") or "").strip()
+    if saved:
+        return saved
+    worktree = str(job.get("worktree") or "").strip()
+    if not worktree:
+        return None
+    if Path(worktree).exists():
+        live = _project_from_worktree(worktree)
+        if live and live != "unknown":
+            return live
+    else:
+        removed = _project_of_removed_folder(worktree, known)
+        if removed and removed != "unknown":
+            return removed
+    return _project_of_worktree(worktree)
+
+
 def _project_of_worktree(worktree: str | None) -> str | None:
     """The project a job belongs to: the worktree's own directory name.
 
-    Derived from the stored string, so it survives deletion of the worktree.
+    The last resort of :func:`_project_for_job`, for a job with no saved
+    repository and a folder that no longer proves which repository it was.
     """
     cleaned = str(worktree or "").strip().rstrip("/")
     if not cleaned:

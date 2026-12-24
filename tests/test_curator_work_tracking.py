@@ -50,14 +50,15 @@ def add_job(
     state: str = "done",
     title: str | None = None,
     plan_item: str | None = None,
+    project: str | None = None,
     stats: dict[str, int | None] | None = None,
     excluded: list[str] | None = None,
 ) -> None:
     store.execute(
         "INSERT INTO jobs (id, repo_id, worktree, state, created_at, updated_at, title,"
-        " plan_item, commits_on_finish, lines_added_on_finish, lines_removed_on_finish,"
+        " plan_item, project, commits_on_finish, lines_added_on_finish, lines_removed_on_finish,"
         " files_changed_on_finish, work_seconds_on_finish, work_excluded_shas_json)"
-        " VALUES (?, 'local', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " VALUES (?, 'local', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             job_id,
             worktree,
@@ -66,6 +67,7 @@ def add_job(
             created_at,
             title,
             plan_item,
+            project,
             None if stats is None else stats.get("commits"),
             None if stats is None else stats.get("lines_added"),
             None if stats is None else stats.get("lines_removed"),
@@ -503,6 +505,32 @@ def test_finished_list_project_filter(store, api):
     assert [row["title"] for row in finished["finished"]] == ["Alpha work"]
 
 
+def test_two_folders_of_one_repo_count_as_one_project(store, api):
+    # Two folders of the same repository are one project, not two: the saved
+    # repository wins over the folder name.
+    add_job(store, "j1", "/repos/sharedllm-tf-1", iso(2026, 6, 10, 9), project="sharedllm")
+    settle_accepted(store, "j1", iso(2026, 6, 10, 10))
+    add_job(store, "j2", "/repos/sharedllm-mail-setup", iso(2026, 6, 10, 9), project="sharedllm")
+    settle_accepted(store, "j2", iso(2026, 6, 10, 11))
+    result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11))
+    assert result["projects"] == ["sharedllm"]
+    assert result["totals"]["jobs_finished"] == 2
+    both = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11),
+                        project="sharedllm")
+    assert both["totals"]["jobs_finished"] == 2
+    folder = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11),
+                          project="sharedllm-tf-1")
+    assert folder["totals"]["jobs_finished"] == 0
+
+
+def test_saved_project_survives_gone_worktree(store, api):
+    # The repository saved on the job answers even after the folder is gone.
+    add_job(store, "j1", "/repos/gone-feature", iso(2026, 6, 10, 9), project="sharedllm")
+    settle_accepted(store, "j1", iso(2026, 6, 10, 10))
+    finished = api.get_work_finished(from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11))
+    assert finished["finished"][0]["project"] == "sharedllm"
+
+
 # -------------------------------------------------------------- model hours
 
 
@@ -628,7 +656,7 @@ def test_5000_jobs_100k_events_answered_under_a_second(store, api):
     elapsed = time.perf_counter() - start
     assert result["totals"]["jobs_finished"] == 5000
     assert result["totals"]["commits"] == 5000 * 19
-    assert elapsed < 2.0, f"get_work took {elapsed:.3f}s"
+    assert elapsed < 1.0, f"get_work took {elapsed:.3f}s"
 
 
 # ------------------------------------------------- saving numbers at finish

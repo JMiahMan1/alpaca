@@ -2172,7 +2172,7 @@ class Store:
             return []
         marks = ", ".join("?" for _ in job_ids)
         return self.fetchall(
-            "SELECT id, worktree, title, brief_path, created_at, state, plan_item,"
+            "SELECT id, worktree, project, title, brief_path, created_at, state, plan_item,"
             " commits_on_finish, lines_added_on_finish, lines_removed_on_finish,"
             " files_changed_on_finish, work_seconds_on_finish, work_excluded_shas_json"
             f" FROM jobs WHERE id IN ({marks})",
@@ -2185,7 +2185,7 @@ class Store:
             return []
         marks = ", ".join("?" for _ in worktrees)
         return self.fetchall(
-            "SELECT id, worktree, title, brief_path, created_at, state, plan_item,"
+            "SELECT id, worktree, project, title, brief_path, created_at, state, plan_item,"
             " commits_on_finish, lines_added_on_finish, lines_removed_on_finish,"
             " files_changed_on_finish, work_seconds_on_finish, work_excluded_shas_json"
             f" FROM jobs WHERE worktree IN ({marks}) ORDER BY created_at, id",
