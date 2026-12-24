@@ -282,6 +282,48 @@ def _total_steps(job: dict[str, Any], step_size: int | None = None) -> int:
     return (num_points + step_size - 1) // step_size  # ceiling division
 
 
+def _step_instruction(brief_path: str, job: dict[str, Any] | None) -> str:
+    """The "do points X to Y now, only these" instruction for a step-split job.
+
+    Returns "" when the job is not step-split (a brief with no numbered points,
+    or every point fitting in one step): such a job works exactly as before. For
+    a multi-step job it names the points of the job's current step and notes how
+    many more come next, so the worker does only this step's points.
+    """
+    if job is None or not brief_path:
+        return ""
+    try:
+        step = int(job.get("step") or 1)
+        step_size = int(job.get("step_size") or 3)
+    except (TypeError, ValueError):
+        return ""
+    if step_size <= 0:
+        step_size = 3
+    points = extract_numbered_points(brief_path)
+    num_points = len(points)
+    if num_points == 0:
+        return ""
+    total = (num_points + step_size - 1) // step_size
+    if total <= 1:
+        return ""  # one step covers the whole brief: work as today
+    step = max(1, min(step, total))
+    step_start = (step - 1) * step_size + 1  # 1-based
+    step_end = min(step * step_size, num_points)
+    current_points = points[step_start - 1:step_end]
+    remaining = points[step_end:]
+    lines = [
+        f"Do points {step_start} to {step_end} of {num_points} now, only these;"
+        " the rest comes next."
+    ]
+    for index, point in enumerate(current_points, start=step_start):
+        lines.append(f"  {index}. {point}")
+    if remaining:
+        lines.append(f"{len(remaining)} more points come next step.")
+    else:
+        lines.append("This is the last step.")
+    return f" **Step {step} of {total}:** " + " ".join(lines)
+
+
 #: Checklist statuses that are the absence of evidence, not evidence.
 _NOT_DONE_STATUSES = frozenset(
     {"", "no", "false", "not done", "pending", "todo", "failed", "skipped", "incomplete", "blocked"}
@@ -2273,16 +2315,23 @@ class Supervisor:
                                 self.emit(
                                     job_id,
                                     "STEP_ADVANCED",
-                                    {"job_id": job_id, "new_step": new_step, "old_step": current_step},
+                                    {"job_id": job_id, "new_step": new_step, "old_step": current_step,
+                                     "total_steps": _total_steps(job, step_size)},
                                 )
-                                return {
-                                    "status": "continuing",
-                                    "native_id": entry.native_id,
-                                    "attempts": attempts,
-                                    "fallthroughs": fallthroughs,
-                                    "step_advanced": True,
-                                    "message": f"Step {new_step} of {_total_steps(job, step_size)} continues in same session",
-                                }
+                                # The next step goes on in the same session on the
+                                # same route: this step's points are committed and
+                                # their tests passed. Carry the session this step
+                                # just used and launch the next attempt right here.
+                                carry_session = str(outcome.terminal.evidence.get("session_id") or "")
+                                if not carry_session:
+                                    last = self._last_session.get(entry.route_id)
+                                    carry_session = str(last[0]) if last else ""
+                                carry_why = (
+                                    f"step {current_step} of {_total_steps(job, step_size)} is committed;"
+                                    f" continue with step {new_step}"
+                                )
+                                job["step"] = new_step
+                                continue
                             else:
                                 # This was the last step: job goes to review
                                 self._set_state(job_id, "awaiting_review")
@@ -3431,18 +3480,22 @@ class Supervisor:
         if not brief_path:
             return "Read the instructions in the brief and carry them out." + report + vision_helper
         instruction = f"Read the instructions in {brief_path} and carry them out."
+        # The step-splitting instruction for a multi-step job ("" when the whole
+        # brief fits one step): it names this step's points, so the worker does
+        # only these and the rest comes in a later step of the same session.
+        step_info = _step_instruction(brief_path, job)
         if follow_up:
             return (
                 f"This is the next job in the worktree you already worked in. {instruction} You know this code from"
                 " earlier in this session: use that, but the new instructions come first. Run git status and"
-                " git log --oneline -5 before you start, and commit after each working step."
+                " git log --oneline -5 before you start, and commit after each working step." + step_info
             ) + report + vision_helper
         if continued:
             return (
                 f"Continue carrying out the instructions in {brief_path} from where this session stopped:"
                 f" {continued_why or 'the work was interrupted'}. First run git status and"
                 " git log --oneline -5 in this worktree, keep what is right, do not redo finished steps,"
-                " and commit after each working step."
+                " and commit after each working step." + step_info
             ) + report + vision_helper
         if resume:
             instruction = (
@@ -3450,41 +3503,7 @@ class Supervisor:
                 " git log --oneline -5 and git diff --stat in this worktree to see what the previous session"
                 " already did, keep what is right, and continue from there. Commit after each working step."
             )
-
-        # Add step-splitting instruction when job has step > 1
-        if job is not None and job.get("step", 1) > 1:
-            step = job.get("step", 1)
-            step_size = job.get("step_size", 3)
-            try:
-                points = extract_numbered_points(brief_path) if brief_path else []
-                num_points = len(points)
-                if num_points > 0:
-                    # Calculate the range for this step (1-based)
-                    step_start = (step - 1) * step_size + 1  # 1-based
-                    step_end = min(step * step_size, num_points)
-                    if step_start <= num_points:
-                        # Format info string showing current step points
-                        current_points = points[step_start - 1:step_end]
-                        remaining = points[step_end:]
-                        lines = [f"Do points {step_start} to {step_end} of {num_points} now, only these; the rest comes next."]
-                        for i, point in enumerate(current_points, start=step_start):
-                            lines.append(f"  {i}. {point}")
-                        if remaining:
-                            lines.append(f"\n{len(remaining)} more points come next step.")
-                        step_info = "\n".join(lines)
-                        instruction = (
-                            f"{instruction} **Step {step} of {num_points // step_size + (1 if num_points % step_size > 0 else 0)}:** "
-                            f"{step_info}"
-                        )
-                    else:
-                        instruction = instruction + report + vision_helper
-                        return instruction
-                # else: no numbered points, continue as normal
-            except Exception:
-                # If step info computation fails, continue without step-splitting
-                pass
-
-        return instruction + report + vision_helper
+        return instruction + step_info + report + vision_helper
 
     def _resolve_session(self, worktree: str, state: AttemptState | None = None) -> str:
         """This attempt's session: the one it continues, else the newest in the
@@ -3640,7 +3659,10 @@ class Supervisor:
             exit_code=exit_code,
             terminal=TerminalResult(
                 ok=True,
-                evidence={"report": report.as_dict() if report else {}, "worktree": job["worktree"]},
+                # session_id lets a step advance carry this session to the next
+                # step of the same job (the brief's "same session, next step").
+                evidence={"report": report.as_dict() if report else {}, "worktree": job["worktree"],
+                          "session_id": state.session_id or ""},
             ),
             log_tail=log_tail,
         )
@@ -3677,6 +3699,12 @@ class Supervisor:
         base_sha = job.get("base_sha")
         git = self.git(worktree)
 
+        # A step of a step-split job is not the whole job: its points are a
+        # subset of the brief, so the later points are legitimately "not done".
+        # Only the last step must account for every brief item; an earlier step
+        # is accepted on its commit, its tests, and at least one done item.
+        intermediate_step = int(job.get("step") or 1) < _total_steps(job)
+
         if report is None:
             reasons.append("no structured worker report")
         else:
@@ -3684,13 +3712,23 @@ class Supervisor:
                 reasons.append("worker report names no commit")
             if not report.test_counts:
                 reasons.append("worker report names no verification counts")
-            if not report.checklist_accounted():
+            if intermediate_step:
+                done_items = [
+                    item for item in (report.checklist or [])
+                    if isinstance(item, dict)
+                    and str(item.get("status") or "").strip().lower() not in _NOT_DONE_STATUSES
+                ]
+                if not report.checklist:
+                    reasons.append("step report carries no checklist")
+                elif not done_items:
+                    reasons.append("step report shows no completed item")
+            elif not report.checklist_accounted():
                 reasons.append("brief checklist items are not all accounted for")
             if report.background_processes:
                 reasons.append(f"background processes still reported: {report.background_processes}")
             if report.ended_because not in ("complete", "checkpoint"):
                 reasons.append(f"worker ended because of {report.ended_because}")
-            if report.remaining_issues and not report.checklist_accounted():
+            if report.remaining_issues and not intermediate_step and not report.checklist_accounted():
                 reasons.append("remaining issues reported without per-item evidence")
 
         commits = git.commits_since(base_sha)
