@@ -24,32 +24,39 @@ def test_without_a_zen_key_the_host_auth_is_kept():
     assert merged_auth(host, "") == host
 
 
-def test_prepare_copies_config_and_writes_a_private_auth_file(tmp_path):
+def test_prepare_copies_config_and_writes_a_private_auth_file(tmp_path, monkeypatch):
     host_config = tmp_path / "host-config"
     host_config.mkdir()
     (host_config / "instructions.md").write_text("hi")
     host_auth = tmp_path / "auth.json"
     host_auth.write_text(json.dumps({"opencode": {"type": "api", "key": "old"}}))
     home = tmp_path / "home"
+    monkeypatch.setenv("CURATOR_CONFINE_SHELL", str(tmp_path / "bin" / "curator-confine"))
 
     target = prepare(home, host_config=host_config, host_auth=host_auth, zen_key=" new ")
 
     assert (home / ".config" / "opencode" / "instructions.md").read_text() == "hi"
     assert json.loads(target.read_text())["opencode"]["key"] == "new"
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    confine = tmp_path / "bin" / "curator-confine"
+    assert confine.is_file()
+    assert stat.S_IMODE(confine.stat().st_mode) == 0o755
+    assert "confine.py" in confine.read_text()
 
 
-def test_prepare_survives_a_missing_host_auth(tmp_path):
+def test_prepare_survives_a_missing_host_auth(tmp_path, monkeypatch):
+    monkeypatch.setenv("CURATOR_CONFINE_SHELL", str(tmp_path / "bin" / "curator-confine"))
     target = prepare(tmp_path / "home", host_config=tmp_path / "none", host_auth=tmp_path / "none.json", zen_key="k")
     assert json.loads(target.read_text()) == {"opencode": {"type": "api", "key": "k"}}
 
 
-def test_prepare_replaces_an_auth_file_it_cannot_write(tmp_path):
+def test_prepare_replaces_an_auth_file_it_cannot_write(tmp_path, monkeypatch):
     data_dir = tmp_path / "home" / ".local" / "share" / "opencode"
     data_dir.mkdir(parents=True)
-    old = data_dir / "auth.json"
-    old.write_text("")
-    old.chmod(0o400)
+    old_auth = data_dir / "auth.json"
+    old_auth.write_text("")
+    old_auth.chmod(0o400)
+    monkeypatch.setenv("CURATOR_CONFINE_SHELL", str(tmp_path / "bin" / "curator-confine"))
     target = prepare(tmp_path / "home", host_config=tmp_path / "none", host_auth=tmp_path / "none.json", zen_key="k")
     assert json.loads(target.read_text()) == {"opencode": {"type": "api", "key": "k"}}
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
@@ -302,3 +309,43 @@ def test_prepare_ssh_skips_when_host_dir_missing(tmp_path):
     home.mkdir()
     assert prepare_ssh(home, host_ssh=tmp_path / "does-not-exist") is None
     assert not (home / ".ssh").exists()
+
+
+def test_local_models_are_registered_before_opencode_starts(tmp_path, monkeypatch, capsys):
+    # OpenCode reads its config once. With an empty list at the start every local model stayed
+    # "Model unavailable", although the catalog wrote the real list a minute later.
+    from curator import catalog, opencode_setup
+
+    monkeypatch.setattr(opencode_setup.Path, "home", staticmethod(lambda: tmp_path))
+    monkeypatch.setenv("PROXY_URL", "http://alpaca.example:11434")
+    monkeypatch.delenv("CURATOR_OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(opencode_setup, "prepare_ssh", lambda home: None)
+    asked = []
+    known = []
+
+    def discover(**kwargs):
+        asked.append(kwargs["proxy_base_url"])
+        if len(asked) < 3:
+            raise OSError("not up yet")
+        return [{"native_id": "alpaca-local/big-model", "context_tokens": 262144}], None
+
+    def connect(*_args, **_kwargs):  # the first call that starts OpenCode
+        text = (tmp_path / ".config" / "opencode" / "opencode.jsonc").read_text()
+        known.extend(json.loads(text)["provider"]["alpaca-local"]["models"])
+        return "ok"
+
+    monkeypatch.setattr(catalog, "discover_local", discover)
+    monkeypatch.setattr(opencode_setup.time, "sleep", lambda s: None)
+    monkeypatch.setattr(opencode_setup, "connect_zen_key", connect)
+    opencode_setup.main()
+    assert asked == ["http://alpaca.example:11434"] * 3
+    assert known == ["big-model"]
+
+
+def test_settings_that_cannot_be_read_are_left_alone(tmp_path, monkeypatch):
+    monkeypatch.setenv("CURATOR_CONFINE_SHELL", str(tmp_path / "bin" / "curator-confine"))
+    host = tmp_path / "host"
+    host.mkdir()
+    (host / "opencode.jsonc").write_text('{"provider": {"a": 1}')
+    prepare(tmp_path / "home", host_config=host, host_auth=tmp_path / "none.json")
+    assert (tmp_path / "home/.config/opencode/opencode.jsonc").read_text() == '{"provider": {"a": 1}'

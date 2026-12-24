@@ -1,0 +1,221 @@
+# Qwen4 on a P100 and an RTX 4060 together
+
+How Qwen4-35B-A3B went from about 45 to 70 to 80 tokens a second on two cards
+used as one, with a context of 262,144 tokens and its own draft head (MTP), and
+how to do it again.
+
+Hardware: Tesla P100 16 GB in the x16 slot, limited to 150 W; RTX 4060 8 GB in
+an x4 slot; 8-core Ryzen; 64 GB DDR4. No model or service is tied to one card.
+
+## Result
+
+Measured with `real.py`-style prompts (greedy, thinking off), with speech
+running on the same cards. "Read" is a 20,000 token file read from scratch.
+
+| Setup | write code | edit code | essay | read |
+|---|---|---|---|---|
+| Stock engine, original file | 61.6 | 64.5 | 50.3 | not measured |
+| Patched engine, original file, cache 150 | 62.8 | 70.9 | 50.7 | not measured |
+| Stock engine, true Q4 file | 57.3 | 72.5 | 58.9 | not measured |
+| Patched engine, true Q4 file, no cache | 71.2 | 74.1 | 58.5 | 466 |
+| Patched engine, our own true Q4 file, cache 200 | 70.4 | 79.8 | 59.4 | 415 |
+| **Patched engine, published 4 bit file (ISTA), cache 200** | **72.1** | **82.1** | **58.9** | **407** |
+
+The first 200 tokens on a new subject run at about 43 a second while the cache
+fills. Deep in a 20,000 token conversation it writes code at 73 and text at 65.
+All files answered 16 of 16 short test questions correctly. That is a check for
+damage, not a full quality benchmark.
+
+## What made the difference
+
+1. **The file was not really Q4.** The one called `UD-Q4_K_XL` keeps its
+   attention at 8 bit and most experts at 5 or 6 bit. A copy with those parts at
+   4 bit gave the largest gain. No importance matrix was used for our copy. The
+   file in use now is a published one that is really 4 bit:
+   `Qwen4-35B-A3B-GSQ-RCO-Q4_K_S` by ISTA-DASLab, tuned after quantizing. Its
+   authors report no loss against the full model on their four benchmarks.
+2. **An engine built for the P100.** Stock builds leave the P100 on slow paths.
+   53 public patches fix that and add an expert cache: the experts used most
+   stay on the card, the others stay in main memory.
+3. **Our own change to that cache.** It only worked when every layer ran on one
+   card. Now it covers the layers whose experts are in main memory and that run
+   on the first card, and leaves the layers on the second card alone
+   (`engine/p100/70-moe-cache-with-a-second-card.patch`).
+4. **Settings.** `n-cpu-moe 24`, `tensor-split 31,11`, batch 1024, two drafted
+   tokens, `q4_0` for the context, 150 cache places in each layer. Fewer expert
+   layers in main memory with a smaller cache beat the other way round, and
+   answers on a new subject start faster (50 instead of 43 a second).
+
+## Do it again
+
+```sh
+scripts/build-p100-engine.sh
+```
+
+Download the first part of `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` (Q4_K_S). Its
+second part holds only the per-layer word table; ours is the 4 bit one that came
+with the original file. Both parts need links in the router folder that end in
+`-00001-of-00002.gguf` and `-00002-of-00002.gguf`. To make a 4 bit copy yourself:
+
+```sh
+scripts/make-true-q4.sh <first part> <second part> <empty folder>
+```
+
+Then in `.env`:
+
+```sh
+LLAMA_MAIN_BASE_IMAGE=localhost/llama.cpp:server-cuda12-v1.1.0-p100
+LLAMA_MOE_CACHE=150
+```
+
+and in the model's profile (`<model>--latest.profile.json`), because every new
+index of the models writes `models.ini` from it:
+
+```ini
+ctx-size = 294912
+kv-unified-per-slot = 262144
+parallel = 2
+cache-idle-slots = false
+cache-type-k = q4_0
+cache-type-v = q4_0
+cache-type-k-draft = q4_0
+cache-type-v-draft = q4_0
+flash-attn = on
+spec-type = draft-mtp
+spec-draft-n-max = 2
+spec-draft-n-ubatch = 64
+n-cpu-moe = 24
+mmproj = /router-models/companions/mmproj-Qwen4-35B-A3B-BF16.gguf
+tensor-split = 31,11
+batch-size = 1024
+ubatch-size = 1024
+override-tensor = per_layer_token_embd=CPU
+```
+
+To go back, choose the original model again, remove both lines from `.env` and
+rebuild `llama-server`.
+
+## A question while a long task runs
+
+The model has two lanes on one shared context. Each may use the full 262,144
+tokens, and 32,768 more are there so that a full coding task leaves room for a
+short question. Three things keep the voice assistant quick:
+
+1. A long prompt used to fill every reading step (1024 tokens, 2.5 seconds), and
+   anybody else waited for each of them. Now it takes 28 tokens a step while
+   somebody is being answered or has less left to read, and full steps otherwise
+   (`engine/p100/80-long-prompts-share.patch`, `LLAMA_PROMPT_SHARE`).
+2. The proxy lets background work (priority low: coding agents, benchmarks) take
+   a lane only while another one stays free.
+3. A voice question cancels background work only when every lane is taken.
+4. Voice goes first, then Bible, devotional and study questions, then other
+   chats, then background work.
+5. Background work always runs in the last lane. The voice assistant's system
+   prompt is about 12,000 tokens, and reading it again takes 30 seconds, so its
+   lane must keep it. The prompt keeper refreshes it beside background work.
+   `cache-idle-slots = false` keeps the engine from emptying a lane that is idle.
+
+## The order of the work
+
+1. Ran the stock engine on both cards at the full context, with MTP: 50 to 65.
+2. Looked for people with the same cards and found the P100 patches.
+3. Built the patched engine, first for the P100 alone: 36.7 stock, 53 to 58.8
+   patched with the cache.
+4. Added the 4060 again. The cache did nothing useful there, because it expected
+   one card. Changed it (point 3 above).
+5. Tried a larger cache, more threads, more drafted tokens, sampling on the card,
+   polling, and `f16` and `q8` for the context. None helped: the P100 itself was
+   busy for most of each step.
+6. Read what the file is made of and found the 5, 6 and 8 bit parts. Made the
+   true Q4 copy: 70 to 80 on code.
+7. Tried it on the stock engine, hoping to drop the custom one. Writing code
+   stayed at 55 to 58, so the custom engine stays.
+8. Compared answers, long conversations and batch sizes. Batch 1024 reads new
+   text at 415 instead of 283 tokens a second and writes just as fast.
+9. Compared our copy with the published 4 bit file at the same settings. The
+   published one was slightly faster and is tuned by its authors, so it is used.
+
+## What did not help
+
+| Tried | Outcome |
+|---|---|
+| Three drafted tokens | slower: 62 code, 56 essay |
+| Drafting only when sure (0.75, 0.5, 0.3) | slower or the same |
+| Batch 2048 | reads at 541, but slower in long conversations |
+| No cache, 5 expert layers in main memory | as fast, but the P100 was full and speech stopped working |
+| `FUSE_PRE_ADD`, `FUSE_ADD_UNARY_MUL` | no gain, and answers differ between runs |
+
+## Checking that the right engine runs
+
+A test can quietly use the stock engine. Two proofs:
+
+```sh
+docker exec llama-server sh -c 'grep -o "/p100/[^ ]*" /proc/[0-9]*/maps | sort -u'
+docker logs llama-server 2>&1 | grep "expert cache"
+```
+
+The second must name the number of places, the number of layers and the card.
+
+## When the P100 becomes slow
+
+The open source driver can lose its clock control for the P100. The card then
+reports no clock and no power and answers drop to about 19 tokens a second. A
+restart of the machine is not needed: `scripts/gpu/gpu-recover` stops the card's
+services, releases both cards, loads the driver again and starts the services,
+in under a minute. `gpu-watch` checks every minute and does this by itself, at
+most once every 15 minutes. Why the clock control stops is not known yet.
+
+The driver's display parts are switched off, because the desktop runs on the
+Ryzen graphics. With them loaded the driver could not be released.
+
+Install on the host:
+
+```sh
+sudo scripts/gpu/install.sh
+```
+
+Never split the picture editing model's drawing part over both cards: that
+crashed the P100 and only a restart of the machine helped.
+
+## Sources
+
+- <https://github.com/shinbunbun/llama-cpp-p100-patches>
+- <https://github.com/ggml-org/llama.cpp>
+- <https://github.com/natkal-coder/p100-moe-llamacpp>
+- <https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF>
+
+## Letting Qwen4 see
+
+The model reads pictures itself once its picture encoder is next to it (`mmproj`, 0.9 GB, from the page the
+model came from). Before, a page went to the separate vision model, which has to work on the processor while
+Qwen4 holds the cards.
+
+| Same picture | Separate model on the processor | Qwen4 with its encoder |
+| --- | --- | --- |
+| Two-page PDF | gave up after 300 s | 21 s, every checked word right |
+| Poster | gave up after 300 s | 6 s |
+
+The encoder leaves the P100 almost full. At `n-cpu-moe 21` writing was as fast as without it (58 tokens a second
+for code, 80 on the repeat), but that was measured while speech was idle. Speech rests at 1.0 GB and needs more
+while it speaks, and it failed for lack of memory. So the setting is `n-cpu-moe 24`:
+
+- Speaking a text of 1,200 characters takes 2.1 s with Qwen4 loaded, and at least 766 MB stay free meanwhile.
+- Code is written at 66 to 75 tokens a second, and at about 30 while speech runs at the same moment.
+- If the card is full all the same, speech carries on with the processor and returns to the card later.
+
+Measure free memory while speech runs, never while it is idle.
+
+## Other mixture models
+
+Models of this kind do not need the work above. Without its own `n-cpu-moe` or `n-gpu-layers` a model gets
+`n-gpu-layers = auto` and `fit = on`: llama.cpp measures the cards it finds and fills them. Measured with speech
+loaded, on the two models whose saved numbers came from the time with one 8 GB card (24 December 2026):
+
+| Model | Saved numbers | Fitted | Reading a 9,357-token text |
+| --- | --- | --- | --- |
+| kat-coder v2.5 (35B), 64K context | 21.8 tokens a second, 7.5 of 24 GB used | 72.2, 21.3 GB used | 270 to 844 tokens a second |
+| Qwen 3.6 35B with its draft model, 128K context | 24.8 | 43.9 | 409 to 626 tokens a second |
+
+The fitting does not count the memory of a built-in draft model: Qwen 3.6 failed to load with the usual 1 GB
+left free, so such models leave 2 GB (`fit-target = 2048`). A profile with its own numbers is never changed;
+Qwen4 keeps the ones above, which were measured with speech and the picture encoder in use.

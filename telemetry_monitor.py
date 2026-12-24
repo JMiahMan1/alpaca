@@ -254,7 +254,9 @@ async def get_llama_server_metrics(client: httpx.AsyncClient):
     if backend_model:
         try:
             slots_url = f"{LLAMA_SERVER_URL}/slots"
-            slots_resp = await client.get(slots_url, params={"model": backend_model}, timeout=2.0)
+            # A model that is just being unloaded is still listed as loaded, so say it in the question too.
+            asked = {"model": backend_model, "autoload": "false"}
+            slots_resp = await client.get(slots_url, params=asked, timeout=2.0)
             if slots_resp.status_code == 200:
                 slots = slots_resp.json()
         except Exception as e:

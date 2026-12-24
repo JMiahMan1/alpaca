@@ -284,6 +284,12 @@ def subprocess_runner(
     ``TimeoutExpired`` the entire process group is killed (SIGTERM then
     SIGKILL) instead of leaving orphaned children holding a llama-server slot.
     Job subprocesses run at nice 10 (below API) with daemons disabled.
+
+    Note: subprocess_runner starts the agent program itself (OpenCode, PI).
+    It must NOT route commands through the confine wrapper: a confined agent
+    could not save its session under ~/.local/share/opencode or ~/.pi and
+    every job would stop.  Only the shell commands the agent runs are
+    confined, through SHELL (see opencode_setup.install_confine_shell).
     """
     job_env = _job_env(env)
     if to_file:
@@ -390,7 +396,9 @@ class HarnessClient(Protocol):
 
     def delete_session(self, session_id: str, *, cwd: str) -> bool: ...
 
-    def probe(self, model: str, prompt: str, *, cwd: str, timeout: float) -> CommandResult: ...
+    def probe(
+        self, model: str, prompt: str, *, cwd: str, timeout: float, session_id: str | None = None
+    ) -> CommandResult: ...
 
     def run(
         self, model: str, prompt: str, *, cwd: str, log_path: str | None = None, session_id: str | None = None
@@ -724,9 +732,11 @@ class OpenCodeClient:
         result = self.runner([self.binary, "session", "delete", session_id], cwd=cwd, timeout=60.0)
         return result.returncode == 0
 
-    def probe(self, model: str, prompt: str, *, cwd: str, timeout: float) -> CommandResult:
+    def probe(
+        self, model: str, prompt: str, *, cwd: str, timeout: float, session_id: str | None = None
+    ) -> CommandResult:
         return self.runner(
-            [self.binary, "run", "--auto", "-m", model],
+            [self.binary, "run", "--auto", "-m", model, *(["-s", session_id] if session_id else [])],
             cwd=cwd,
             stdin_text=prompt,
             timeout=timeout,

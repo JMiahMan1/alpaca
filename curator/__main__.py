@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -439,8 +440,14 @@ def cmd_maintenance(args: argparse.Namespace, store: Store) -> int:
 
 
 def cmd_serve(args: argparse.Namespace, store: Store) -> int:
+    from .opencode_setup import confine_shell_path
     from .server import serve
 
+    # Every agent and OpenCode service started from here runs its commands as ``$SHELL -c <command>``.
+    # This one lets a command write only in the folder of its job (curator/confine.py).
+    shell = confine_shell_path()
+    if os.access(shell, os.X_OK):
+        os.environ["SHELL"] = str(shell)
     serve(args.host, args.port, store=store)
     return 0
 

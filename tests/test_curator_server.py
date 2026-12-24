@@ -248,8 +248,40 @@ def test_a_brief_is_queued_and_run_on_free_models_only(api, tmp_path, worktree, 
     assert request.worktree == str(worktree.resolve())
     assert request.requested_by == "http"
     assert Path(request.brief_path).is_absolute()  # the agent runs in the worktree
-    assert Path(request.brief_path).read_text(encoding="utf-8") == "# Test job\n\nFix the tests."
+    brief_text = Path(request.brief_path).read_text(encoding="utf-8")
+    assert brief_text.startswith("# Test job\n\nFix the tests.")
+    assert "You may write only inside this job's worktree folder." in brief_text
+    assert ".venv or node_modules" in brief_text
     assert client.get(f"/api/jobs/{job_id}").json()["worktree"] == str(worktree.resolve())
+
+
+def test_plan_item_is_taken_at_submission(api, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    done = threading.Event()
+
+    def runner(curator, request, job_id):
+        done.set()
+
+    monkeypatch.chdir(tmp_path)
+    client = TestClient(create_app(api, job_runner=runner, brief_dir="data/curator/briefs"))
+    resp = client.post(
+        "/api/jobs",
+        json={"title": "Test job", "worktree": str(worktree), "brief": "Fix the tests.",
+              "plan_item": "Bug fixes"},
+    )
+    assert resp.status_code == 202
+    job_id = resp.json()["job_id"]
+    assert done.wait(5)
+    assert api.store.fetchone("SELECT plan_item FROM jobs WHERE id=?", (job_id,))[
+        "plan_item"] == "Bug fixes"
+    # A non-string plan_item is refused, the same as the other job fields.
+    bad = client.post(
+        "/api/jobs",
+        json={"title": "Test job", "worktree": str(worktree), "brief": "Fix it.",
+              "plan_item": 5},
+    )
+    assert bad.status_code == 422
+    assert "plan_item" in bad.json()["detail"]
 
 
 def test_a_brief_path_must_be_a_file_inside_the_worktree(api, tmp_path, worktree, monkeypatch):
@@ -2228,3 +2260,45 @@ def test_cost_microusd_paid_route_schema_support(client, store, api):
     assert data["overall"]["paid_usd"] == 0.00005
     assert data["overall"]["would_have_cost_usd"] > 0
     assert data["overall"]["saved_usd"] == data["overall"]["would_have_cost_usd"] - data["overall"]["paid_usd"]
+
+
+def test_the_sweep_shrinks_old_choices_and_health_tells_the_size(api, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    monkeypatch.setattr(api, "refresh_catalog", lambda **kw: RefreshReport(0, 0, 0, 0))
+    api.store.execute(
+        "INSERT INTO selections (id, request_metadata_json, policy_version, scoring_version, ranked_json, excluded_json, created_at)"
+        " VALUES ('old', '{}', 'p', 's', '[{\"route_id\": \"r\", \"native_id\": \"m\"}]', '[]', ?)",
+        (utc_now_iso(),),
+    )
+    app = create_app(api)
+    app.state.sweep_once()
+    row = api.store.fetchone("SELECT ranked_json, shrunk_at FROM selections WHERE id='old'")
+    assert json.loads(row["ranked_json"])["v"] == 2 and row["shrunk_at"]
+    with TestClient(app) as client:
+        assert client.get("/health").json()["database"]["size_bytes"] > 0
+        assert client.get("/api/database").json()["largest_tables"]
+
+
+def test_a_restart_closes_the_attempts_whose_process_died(api, store, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    brief = tmp_path / "brief.md"
+    brief.write_text("do the thing", encoding="utf-8")
+    job_id = _seed_detached_cancelling(api, store, worktree, brief)
+    store.execute("UPDATE jobs SET state='done' WHERE id=?", (job_id,))
+    store.execute("DELETE FROM job_events WHERE job_id=?", (job_id,))
+    for number, start in ((1, "10:00"), (2, "12:00")):
+        store.execute(
+            "INSERT INTO attempts (id, job_id, attempt_number, result_class, started_at) VALUES (?,?,?,'running',?)",
+            (f"att_{number}", job_id, number, f"2026-12-20T{start}:00+00:00"),
+        )
+    for number, moment in enumerate(("10:01", "10:40", "12:05"), start=1):
+        store.execute(
+            "INSERT INTO job_events (job_id, sequence, type, payload_json, created_at) VALUES (?,?,'COMMIT','{}',?)",
+            (job_id, number, f"2026-12-20T{moment}:00+00:00"),
+        )
+
+    job_client(api, tmp_path, lambda *_a: None).app.state.resume_interrupted()
+
+    rows = store.fetchall("SELECT ended_at, result_class FROM attempts WHERE job_id=? ORDER BY attempt_number", (job_id,))
+    assert [row["ended_at"][11:16] for row in rows] == ["10:40", "12:05"]
+    assert {row["result_class"] for row in rows} == {"maintenance_stop"}

@@ -783,6 +783,42 @@ async def test_ensure_model_uses_saved_safe_settings_immediately(monkeypatch):
     )
 
 
+@pytest.mark.asyncio
+async def test_safe_settings_last_for_one_load(monkeypatch):
+    alpaca_proxy.ensure_model = REAL_ENSURE_MODEL
+    model = "qwen3.5--9b.gguf"
+    saved = MagicMock()
+    monkeypatch.setattr(alpaca_proxy, "runtime_gpu_override_allowed", lambda engine: True)
+    monkeypatch.setattr(alpaca_proxy, "save_safe_settings_models", saved)
+    monkeypatch.setattr(alpaca_proxy, "SAFE_SETTINGS_MODELS", {model})
+    monkeypatch.setattr(alpaca_proxy, "SAFE_SETTINGS_CAP_APPLIED", set())
+    alpaca_proxy.resolve_router_model = AsyncMock(
+        return_value={
+            "model_name": "qwen3.5:9b",
+            "backend_model": model,
+            "entry": {"id": model, "status": {"value": "unloaded"}},
+            "manifest_path": "/tmp/manifest",
+            "manifest": make_manifest(digest="sha256:qwen35"),
+            "router_models": [{"id": model, "status": {"value": "unloaded"}}],
+        }
+    )
+    alpaca_proxy.post_router_model_action = AsyncMock()
+
+    async def load():
+        await alpaca_proxy.ensure_model("qwen3.5:9b")
+        return alpaca_proxy.post_router_model_action.await_args.args[1]
+
+    small = await load()
+    assert (small["n_ctx"], small["n_parallel"]) == (8192, 1)
+    normal = await load()
+    assert normal.get("n_ctx") != 8192 and normal.get("flash_attn") is not False
+    assert not alpaca_proxy.SAFE_SETTINGS_MODELS
+    saved.assert_called_once()
+    # Out of memory again: marked anew, so it starts small anew.
+    alpaca_proxy.SAFE_SETTINGS_MODELS.add(model)
+    assert (await load())["n_ctx"] == 8192
+
+
 @pytest.mark.parametrize(
     ("section", "expected"),
     [
@@ -4100,6 +4136,7 @@ def home_model(monkeypatch):
     monkeypatch.setattr(alpaca_proxy, "_router_resident_ids", resident)
     monkeypatch.setattr(alpaca_proxy, "ensure_model", ensure)
     alpaca_proxy.note_inference_activity(now=1000.0, source="shared-llm/app")
+    monkeypatch.setattr(alpaca_proxy, "_last_shared_lane_at", 1000.0)
     return state
 
 
@@ -4158,6 +4195,17 @@ class _KeeperRequest:
 _LONG_SYSTEM = "You are Jarvis. " + "Tool guide line. " * 600
 
 
+class _KeeperProps:
+    """Just what the keeper's does-it-fit check reads from the engine /props."""
+
+    def __init__(self, n_ctx):
+        self.status_code = 200
+        self._n_ctx = n_ctx
+
+    def json(self):
+        return {"default_generation_settings": {"n_ctx": self._n_ctx}}
+
+
 @pytest.fixture
 def keeper(monkeypatch):
     """The keeper on, the server quiet, the chat model resident, and replays recorded."""
@@ -4175,11 +4223,18 @@ def keeper(monkeypatch):
     class Client:
         async def post(self, url, json=None, headers=None, timeout=None):
             state["posts"].append({"url": url, "json": json, "headers": headers})
-            return type("Resp", (), {"status_code": 200})()
+            return type("Resp", (), {"status_code": state.get("post_status", 200)})()
+
+        async def get(self, url, timeout=None):
+            # The engine /props read behind the keeper's does-it-fit check.
+            if "/props" in url:
+                return _KeeperProps(state.get("props_n_ctx", 32768))
+            return type("Resp", (), {"status_code": 404})()
 
     monkeypatch.setattr(alpaca_proxy, "_router_resident_ids", resident)
     monkeypatch.setattr(alpaca_proxy, "client_httpx", Client())
     alpaca_proxy.note_inference_activity(now=1000.0, source="shared-llm/app")
+    monkeypatch.setattr(alpaca_proxy, "_last_shared_lane_at", 1000.0)
     return state
 
 
@@ -4272,6 +4327,119 @@ def test_only_the_latest_system_prompt_of_each_model_is_kept(keeper):
         body["model"] = f"model-{i}"
         alpaca_proxy.note_long_system_prompt("/api/chat", body, _KeeperRequest())
     assert len(alpaca_proxy._kept_prompts) == alpaca_proxy.PROMPT_KEEPER_MAX
+
+
+@pytest.mark.asyncio
+async def test_a_replay_the_server_will_never_answer_is_forgotten(keeper):
+    # 400, 404, 413 and 422 mean the prompt can never succeed for this model: forget it at once.
+    assert {400, 404, 413, 422} == alpaca_proxy.PROMPT_KEEPER_UNRECOVERABLE_CODES
+    keeper["post_status"] = 400
+    alpaca_proxy.note_long_system_prompt("/api/chat", _voice_question("01"), _KeeperRequest())
+    assert await alpaca_proxy.prompt_keeper_once(now=1010.0) == "failed"
+    assert len(keeper["posts"]) == 1
+    assert alpaca_proxy._kept_prompts == alpaca_proxy.OrderedDict()
+    # Nothing left to retry, so the storm of the old code (a refused replay every few seconds) ends.
+    assert await alpaca_proxy.prompt_keeper_once(now=1020.0) == "nothing"
+
+
+@pytest.mark.asyncio
+async def test_a_refused_replay_backs_off_before_the_next_try(keeper):
+    keeper["post_status"] = 503
+    alpaca_proxy.note_long_system_prompt("/api/chat", _voice_question("01"), _KeeperRequest())
+    assert await alpaca_proxy.prompt_keeper_once(now=1010.0) == "failed"
+    [entry] = alpaca_proxy._kept_prompts.values()
+    assert entry["failures"] == 1
+    assert entry["next_retry"] == 1010.0 + alpaca_proxy.PROMPT_KEEPER_RETRY_BASE_S
+    # Inside the backoff window: no replay, no log line, the entry is left alone.
+    assert await alpaca_proxy.prompt_keeper_once(now=1069.0) == "waiting"
+    assert len(keeper["posts"]) == 1
+    # Once the minute is up, one more try, then the wait doubles.
+    assert await alpaca_proxy.prompt_keeper_once(now=1070.0) == "failed"
+    assert len(keeper["posts"]) == 2
+    assert entry["failures"] == 2
+    assert entry["next_retry"] == 1070.0 + 2 * alpaca_proxy.PROMPT_KEEPER_RETRY_BASE_S
+    # The wait never grows past half an hour.
+    entry["failures"] = alpaca_proxy.PROMPT_KEEPER_MAX_FAILURES - 1
+    await alpaca_proxy.prompt_keeper_once(now=2000.0)
+    assert entry["next_retry"] <= 2000.0 + alpaca_proxy.PROMPT_KEEPER_RETRY_MAX_S
+
+
+@pytest.mark.asyncio
+async def test_the_keeper_forgets_a_prompt_after_five_failures_in_a_row(keeper):
+    keeper["post_status"] = 503
+    alpaca_proxy.note_long_system_prompt("/api/chat", _voice_question("01"), _KeeperRequest())
+    for now in (1010.0, 1070.0, 1190.0, 1430.0):  # one minute, two, four, eight
+        assert await alpaca_proxy.prompt_keeper_once(now=now) == "failed"
+        assert len(keeper["posts"]) == 1 + [1010.0, 1070.0, 1190.0, 1430.0].index(now)
+        assert len(alpaca_proxy._kept_prompts) == 1  # kept for the next, longer wait
+    assert await alpaca_proxy.prompt_keeper_once(now=1910.0) == "failed"  # the fifth: forget
+    assert len(keeper["posts"]) == alpaca_proxy.PROMPT_KEEPER_MAX_FAILURES
+    assert alpaca_proxy._kept_prompts == alpaca_proxy.OrderedDict()
+    assert await alpaca_proxy.prompt_keeper_once(now=2000.0) == "nothing"
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_that_does_not_fit_the_loaded_context_is_not_replayed(keeper):
+    keeper["props_n_ctx"] = 64  # the model came back in safe settings; the prompt cannot fit
+    alpaca_proxy.note_long_system_prompt("/api/chat", _voice_question("01"), _KeeperRequest())
+    assert await alpaca_proxy.prompt_keeper_once(now=1010.0) == "waiting"
+    assert keeper["posts"] == []
+    # The entry is kept, not forgotten: a clean load widens the context and a later pass warms it.
+    [entry] = alpaca_proxy._kept_prompts.values()
+    assert entry["stale"] is True
+    keeper["props_n_ctx"] = 32768
+    assert await alpaca_proxy.prompt_keeper_once(now=1020.0) == "warmed"
+    assert len(keeper["posts"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_new_request_with_the_prompt_starts_the_keeper_fresh(keeper):
+    keeper["post_status"] = 503
+    alpaca_proxy.note_long_system_prompt("/api/chat", _voice_question("01"), _KeeperRequest())
+    assert await alpaca_proxy.prompt_keeper_once(now=1010.0) == "failed"
+    [entry] = alpaca_proxy._kept_prompts.values()
+    assert entry["next_retry"] > 1010.0
+    # A real request with the same prompt proves the prompt is in use again: clear the backoff.
+    alpaca_proxy.note_long_system_prompt("/api/chat", _voice_question("01"), _KeeperRequest())
+    assert entry["failures"] == 0 and entry["next_retry"] == 0.0
+    assert await alpaca_proxy.prompt_keeper_once(now=1020.0) == "failed"  # tries again at once
+    assert len(keeper["posts"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_the_keeper_logs_each_change_once_and_stays_quiet_between_tries(keeper, monkeypatch):
+    class Recorder:
+        def __init__(self):
+            self.lines = []
+
+        def _add(self, level):
+            def inner(msg, *args, **kwargs):
+                self.lines.append((level, msg))
+
+            return inner
+
+        def __getattr__(self, name):
+            if name in ("debug", "info", "warning", "error"):
+                return self._add(name)
+            raise AttributeError(name)
+
+    recorder = Recorder()
+    monkeypatch.setattr(alpaca_proxy, "logger", recorder)
+
+    keeper["post_status"] = 503
+    alpaca_proxy.note_long_system_prompt("/api/chat", _voice_question("01"), _KeeperRequest())
+    assert await alpaca_proxy.prompt_keeper_once(now=1010.0) == "failed"
+    assert [level for level, _ in recorder.lines] == ["warning"]  # one line for the failure
+    # Quiet passes inside the backoff window add no lines at all.
+    assert await alpaca_proxy.prompt_keeper_once(now=1030.0) == "waiting"
+    assert await alpaca_proxy.prompt_keeper_once(now=1050.0) == "waiting"
+    assert len(recorder.lines) == 1
+    # Forgetting the entry logs once more, and nothing after that.
+    keeper["post_status"] = 400
+    assert await alpaca_proxy.prompt_keeper_once(now=1070.0) == "failed"
+    assert [level for level, _ in recorder.lines] == ["warning", "warning"]
+    assert await alpaca_proxy.prompt_keeper_once(now=1090.0) == "nothing"
+    assert len(recorder.lines) == 2
 
 
 def test_register_active_request_tags_prompt_keeper_warmups(monkeypatch, tmp_path):
@@ -5241,8 +5409,25 @@ async def test_preempt_aborts_low_when_no_benchmark_active(_benchmark_context, m
 
 
 @pytest.mark.asyncio
-async def test_admin_benchmark_active_toggle(_benchmark_context):
+async def test_a_benchmark_of_a_model_that_does_not_exist_closes_nothing(_benchmark_context, monkeypatch):
+    """A test run said it was measuring model "m", and the live proxy turned everybody away."""
+    unknown = AsyncMock(side_effect=alpaca_proxy.HTTPException(status_code=404, detail="Model m:latest not found"))
+    monkeypatch.setattr(alpaca_proxy, "resolve_router_model", unknown)
+    req = make_request("/admin/benchmark/active", payload={"active": True, "model": "m"})
+    with pytest.raises(alpaca_proxy.HTTPException) as refused:
+        await alpaca_proxy.admin_set_benchmark_active(req)
+    assert refused.value.status_code == 404
+    assert (await alpaca_proxy.admin_get_benchmark_active())["benchmark"]["active"] is False
+
+
+def test_the_suite_does_not_know_the_live_services():
+    assert os.environ["PROXY_URL"] == "http://127.0.0.1:9"
+
+
+@pytest.mark.asyncio
+async def test_admin_benchmark_active_toggle(_benchmark_context, monkeypatch):
     """POST/GET /admin/benchmark/active flip the exclusive flag."""
+    monkeypatch.setattr(alpaca_proxy, "resolve_router_model", AsyncMock(return_value={}))
     req = make_request(
         "/admin/benchmark/active",
         payload={"active": True, "model": "inkling", "run_id": "run-1", "eta_s": 300},
@@ -5572,3 +5757,26 @@ def test_cancelled_and_prompt_keeper_waiters_are_not_listed(_empty_queue):
     )
 
     assert alpaca_proxy.queued_request_details() == []
+
+
+@pytest.mark.asyncio
+async def test_chat_models_with_a_picture_encoder_are_listed_and_the_loaded_one_first(monkeypatch):
+    listings = {
+        alpaca_proxy.ENGINE_MAIN: [
+            {"id": "plain--8b", "status": {"value": "loaded"}},
+            {"id": "seeing--9b", "status": {"value": "loaded"}},
+        ],
+        alpaca_proxy.ENGINE_VISION: [
+            {"id": "small-vl--7b", "status": {"value": "unloaded"}},
+            {"id": "small-vl--7b@gpu", "status": {"value": "unloaded"}},
+        ],
+    }
+
+    async def listing(engine=None, **_):
+        return listings[engine]
+
+    monkeypatch.setattr(alpaca_proxy, "_fetch_router_models_best_effort", listing)
+    monkeypatch.setattr(alpaca_proxy, "_read_ini_model_setting",
+                        lambda model, key, default="", engine=None: "/m/eyes.gguf" if model == "seeing--9b" else default)
+    body = json.loads((await alpaca_proxy.list_vision_models()).body)
+    assert [(m["id"], m["loaded"]) for m in body["data"]] == [("seeing:9b", True), ("small-vl:7b", False)]

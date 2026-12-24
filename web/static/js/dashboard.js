@@ -282,12 +282,18 @@ document.addEventListener('DOMContentLoaded', () => {
         return display.substring(0, head) + '…' + display.substring(display.length - tail);
     }
 
+    /** The tab an address opens: "#costs?period=all" is a saved view inside the Curator tab. */
+    function tabOfHash() {
+        const name = window.location.hash.substring(1).split('?')[0];
+        return name === 'costs' ? 'curator' : name;
+    }
+
     // Tab Navigation Logic
     function switchTab(tabName) {
         activeTab = tabName;
         
         // Update URL hash without causing page reload
-        if (window.location.hash !== `#${tabName}`) {
+        if (tabOfHash() !== tabName) {
             history.replaceState(null, null, `#${tabName}`);
         }
         
@@ -566,6 +572,19 @@ document.addEventListener('DOMContentLoaded', () => {
             sel.innerHTML = imageModels.map(m => `<option value="${m.name}">${m.name}</option>`).join('');
 
             // Attach change listener to update UI options dynamically for Qwen vs Diffusion models
+            // An empty field means: what suits the model. The hint shows what that is.
+            const showModelDefaults = () => {
+                const own = (imageModels.find(m => m.name === sel.value) || {}).defaults || {};
+                const hint = (id, value) => {
+                    const field = document.getElementById(id);
+                    if (field && value) field.placeholder = `Best: ${value}`;
+                };
+                hint('sd-gen-steps', own.steps);
+                hint('sd-edit-steps', own.steps);
+                hint('sd-gen-guidance', own.cfg_scale);
+            };
+            sel.addEventListener('change', showModelDefaults);
+            showModelDefaults();
             sel.addEventListener('change', () => updateSDUIForModel(sel.value));
             if (sel.value) updateSDUIForModel(sel.value);
 
@@ -597,7 +616,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     const data = await res.json();
                     const models = (data.models || []).filter(m => !m.toLowerCase().includes('vl'));
                     synthSel.innerHTML = models.length
-                        ? models.map(m => `<option value="${m}">${humanizeModelName(m)}</option>`).join('')
+                        ? '<option value="">Automatic (the model in use)</option>'
+                            + models.map(m => `<option value="${m}">${humanizeModelName(m)}</option>`).join('')
                         : '<option value="" disabled>No models available</option>';
                 } catch(err) {
                     console.warn('Could not populate synthesis model selector:', err);
@@ -653,6 +673,11 @@ document.addEventListener('DOMContentLoaded', () => {
         const isQwen = nameLower.includes('qwen');
         const isFlux = nameLower.includes('flux');
         updateIdentityWorkflowVisibility(modelName);
+        // What this model can do (how many reference photos it reads) comes with its list of edits.
+        if (sdRecipe.capabilitiesFor !== modelName) {
+            sdRecipe.capabilitiesFor = modelName;
+            loadRecipeCatalogue(modelName);
+        }
 
         const badge = document.getElementById('sd-model-type-badge');
         const editNeg = document.getElementById('sd-edit-negative');
@@ -932,6 +957,8 @@ document.addEventListener('DOMContentLoaded', () => {
             if (modeTabs[k]) {
                 if (k === modeKey) {
                     modeTabs[k].classList.add('active');
+                    // On a phone the tools are one sideways strip; keep the chosen one in view.
+                    modeTabs[k].scrollIntoView({ block: 'nearest', inline: 'center' });
                     modeTabs[k].style.background = 'var(--color-primary)';
                     modeTabs[k].style.color = 'white';
                 } else {
@@ -1072,9 +1099,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (ocrResFull) ocrResFull.value = res.full_text || data.raw_response || '';
 
                     if (ocrResultsContainer) ocrResultsContainer.classList.remove('d-none');
-                    if (ocrStatus) ocrStatus.textContent = '✅ Text & Layout extracted successfully!';
+                    if (ocrStatus) ocrStatus.textContent = data.warning ? `⚠️ ${data.warning}` : '✅ Text & Layout extracted successfully!';
                 } else {
-                    if (ocrStatus) ocrStatus.textContent = `❌ OCR failed: ${data.error || 'Unknown error'}`;
+                    if (ocrStatus) ocrStatus.textContent = `❌ OCR failed: ${[data.error || 'Unknown error', data.details].filter(Boolean).join(': ')}`;
                 }
             } catch (err) {
                 if (ocrStatus) ocrStatus.textContent = `❌ OCR request error: ${err.message}`;
@@ -1107,7 +1134,6 @@ document.addEventListener('DOMContentLoaded', () => {
     // Image-to-Prompt Assistant Logic
     let currentPromptgenFile = null;
     let synthesizedMasterPrompt = '';
-    let synthesizedSuggestedStrength = 0.55;
     let synthesizedSuggestedNegative = '';
 
     const promptgenDropzone = document.getElementById('sd-promptgen-dropzone');
@@ -1238,11 +1264,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     target_image_model: targetModel,
                     preserve_face: preserveFace
                 };
-                if (!synthModel) {
-                    if (promptgenStatus) promptgenStatus.textContent = '❌ Please select a Synthesis model first.';
-                    return;
-                }
-                payload.model = synthModel;
+                if (synthModel) payload.model = synthModel;
 
                 const res = await fetch('/api/vision/synthesize_edit_prompt', {
                     method: 'POST',
@@ -1253,10 +1275,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 const data = await res.json();
                 if (res.ok && data.master_prompt) {
                     synthesizedMasterPrompt = data.master_prompt;
-                    synthesizedSuggestedStrength = data.suggested_strength ?? 0.55;
                     synthesizedSuggestedNegative = data.suggested_negative ?? '';
                     if (promptgenResultPrompt) promptgenResultPrompt.textContent = data.master_prompt;
-                    if (promptgenStatus) promptgenStatus.textContent = `✅ Master prompt ready! (strength: ${synthesizedSuggestedStrength})`;
+                    if (promptgenStatus) promptgenStatus.textContent = `✅ Master prompt ready!`;
                 } else {
                     if (promptgenStatus) promptgenStatus.textContent = `❌ Error: ${data.error || 'Failed'}`;
                 }
@@ -1286,31 +1307,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 photoPresetSel.value = 'custom';
             }
 
-            // 2b. Apply suggested strength from synthesis response
-            const photoStrengthInput = document.getElementById('sd-edit-strength');
-            const photoStrengthVal = document.getElementById('sd-strength-val');
-            if (photoStrengthInput && synthesizedSuggestedStrength) {
-                photoStrengthInput.value = synthesizedSuggestedStrength;
-                if (photoStrengthVal) photoStrengthVal.textContent = synthesizedSuggestedStrength;
-                // Highlight the closest strength preset button
-                const presetBtns = Array.from(document.querySelectorAll('.sd-strength-preset'));
-                let closest = null, closestDist = Infinity;
-                presetBtns.forEach(btn => {
-                    const dist = Math.abs(parseFloat(btn.dataset.strength) - parseFloat(synthesizedSuggestedStrength));
-                    if (dist < closestDist) { closestDist = dist; closest = btn; }
-                });
-                presetBtns.forEach(btn => {
-                    if (btn === closest) {
-                        btn.classList.add('active');
-                        btn.style.background = '#38bdf8';
-                        btn.style.borderColor = '#38bdf8';
-                    } else {
-                        btn.classList.remove('active');
-                        btn.style.background = '#1e293b';
-                        btn.style.borderColor = 'var(--border-color)';
-                    }
-                });
-            }
+            // 2b. The written instruction decides how much changes.
+            document.querySelector('.sd-strength-preset[data-strength="auto"]')?.click();
 
             // 2c. Apply suggested negative prompt from synthesis response
             const photoNegativeInput = document.getElementById('sd-edit-negative');
@@ -1430,8 +1428,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 size,
                 n: 1,
                 negative_prompt: negative,
-                steps: 25,
-                guidance: 8.0,
                 seed: flyerSeed,
                 ...collectSdAdvancedSettings(),
             };
@@ -1443,7 +1439,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (qrEnable && qrEnable.checked && qrUrl && qrUrl.value.trim()) {
                 payload.qr_url = qrUrl.value.trim();
-                payload.qr_position = qrPosition ? qrPosition.value : 'bottom_right';
+                payload.qr_position = qrPosition ? qrPosition.value : 'auto';
                 payload.qr_label = qrLabel ? qrLabel.value.trim() : 'SCAN ME';
             }
 
@@ -1458,7 +1454,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 const data = await res.json();
                 if (res.ok && data.data) {
                     data.data.forEach(item => renderSDResultCard(item, sdResults, 'flyer', { seed: flyerSeed, prompt }));
-                    flyerStatus.textContent = `✅ Flyer generated (seed ${flyerSeed}).`;
+                    flyerStatus.textContent = data.qr_error
+                        ? `⚠️ Flyer generated (seed ${flyerSeed}), but without its QR code: ${data.qr_error}`
+                        : `✅ Flyer generated (seed ${flyerSeed}).`;
                 } else {
                     flyerStatus.textContent = `❌ ${data.error || 'Flyer generation failed'}`;
                 }
@@ -1512,14 +1510,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (p) {
                 if (photoPromptInput) photoPromptInput.value = p.prompt;
                 if (photoNegativeInput) photoNegativeInput.value = p.negative;
-                if (photoStrengthInput) {
-                    photoStrengthInput.value = p.strength;
-                    if (photoStrengthVal) photoStrengthVal.textContent = p.strength;
-                }
-                strengthButtons.forEach(btn => {
-                    if (parseFloat(btn.dataset.strength) === p.strength) btn.classList.add('active');
-                    else btn.classList.remove('active');
-                });
+                setEditStrength(p.strength);
             }
         });
     }
@@ -1829,6 +1820,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const url = model ? `/api/sd/edit-recipes?model=${encodeURIComponent(model)}` : '/api/sd/edit-recipes';
             const res = await fetch(url);
             const data = await res.json();
+            // A slower answer for the list without a model, or for the model chosen before, is out of date.
+            if ((sdRecipe.capabilitiesFor || '') !== model) return;
             if (!res.ok) {
                 const status = document.getElementById('sd-recipe-status');
                 if (status) status.textContent = data.error || 'Could not load the list of edits.';
@@ -1937,41 +1930,32 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     const strengthGuide = document.getElementById('sd-strength-guide');
-    const strengthGuides = {
-        0.25: 'Subtle Retouch (Enhance skin & remove minor blemishes)',
-        0.45: 'Balanced Edit (Modify subject details, outfit, studio lighting)',
-        0.65: 'Medium Style Refresh (Change background, color style, theme)',
-        0.85: 'Heavy Reimagine (Transform photo composition & style)'
-    };
 
-    function updateStrengthLabel(val) {
-        if (photoStrengthVal) photoStrengthVal.textContent = val;
-        if (strengthGuide) {
-            const v = parseFloat(val);
-            let text = 'Custom Strength';
-            if (v <= 0.3) text = strengthGuides[0.25];
-            else if (v <= 0.55) text = strengthGuides[0.45];
-            else if (v <= 0.75) text = strengthGuides[0.65];
-            else text = strengthGuides[0.85];
-            strengthGuide.textContent = text;
+    // 'auto' leaves the choice to the server: an instruction model draws the edit new.
+    // Any number starts from the photo itself, which suits light retouching only.
+    function setEditStrength(value) {
+        const auto = value === 'auto' || value === undefined || value === null;
+        const v = auto ? 1 : parseFloat(value);
+        if (photoStrengthInput) {
+            photoStrengthInput.dataset.auto = auto ? '1' : '';
+            photoStrengthInput.value = v;
         }
+        if (photoStrengthVal) photoStrengthVal.textContent = auto ? 'Automatic' : `${Math.round(v * 100)} %`;
+        if (strengthGuide) {
+            strengthGuide.textContent = auto ? 'Does what you ask and keeps the rest'
+                : v <= 0.35 ? 'Touches up skin, colour and sharpness only'
+                : v <= 0.75 ? 'Small changes; big ones may be ignored'
+                : 'Free to change light, place and faces';
+        }
+        strengthButtons.forEach(b => b.classList.toggle('active',
+            auto ? b.dataset.strength === 'auto' : parseFloat(b.dataset.strength) === v));
     }
+    setEditStrength('auto');
 
     if (photoStrengthInput) {
-        photoStrengthInput.addEventListener('input', () => {
-            updateStrengthLabel(photoStrengthInput.value);
-        });
+        photoStrengthInput.addEventListener('input', () => setEditStrength(photoStrengthInput.value));
     }
-
-    strengthButtons.forEach(btn => {
-        btn.addEventListener('click', () => {
-            const val = parseFloat(btn.dataset.strength);
-            if (photoStrengthInput) photoStrengthInput.value = val;
-            updateStrengthLabel(val);
-            strengthButtons.forEach(b => b.classList.remove('active'));
-            btn.classList.add('active');
-        });
-    });
+    strengthButtons.forEach(btn => btn.addEventListener('click', () => setEditStrength(btn.dataset.strength)));
 
     // Interactive Canvas Text & Typography Studio Engine
     const canvasElem = document.getElementById('sd-text-canvas');
@@ -2059,6 +2043,27 @@ document.addEventListener('DOMContentLoaded', () => {
         img.src = 'data:image/png;base64,' + b64Data;
     }
 
+    // The text in lines that fit the width, as large as `size` where possible.
+    function fitCanvasText(ctx, text, font, size, maxWidth, maxLines) {
+        for (;; size = Math.floor(size * 0.94)) {
+            ctx.font = font(size);
+            const lines = [];
+            let line = '';
+            text.split(/\s+/).forEach(word => {
+                const longer = line ? `${line} ${word}` : word;
+                if (line && ctx.measureText(longer).width > maxWidth) {
+                    lines.push(line);
+                    line = word;
+                } else {
+                    line = longer;
+                }
+            });
+            lines.push(line);
+            const fits = lines.length <= maxLines && lines.every(l => ctx.measureText(l).width <= maxWidth);
+            if (fits || size <= 10) return { lines, size };
+        }
+    }
+
     function renderCanvasTextOverlay() {
         if (!canvasElem) return;
         const ctx = canvasElem.getContext('2d');
@@ -2100,33 +2105,35 @@ document.addEventListener('DOMContentLoaded', () => {
 
         // Headline
         if (t1) {
-            const size1 = Math.round(w * 0.058);
-            ctx.font = `900 ${size1}px ${font1}`;
+            const { lines, size } = fitCanvasText(ctx, t1, s => `900 ${s}px ${font1}`, Math.round(w * 0.085), w * 0.9, 2);
             ctx.fillStyle = color1;
-            ctx.fillText(t1, w / 2, startY);
-            startY += size1 * 1.15;
+            lines.forEach(line => {
+                ctx.fillText(line, w / 2, startY);
+                startY += size * 1.15;
+            });
         }
 
         // Subtitle
         if (t2) {
-            const size2 = Math.round(w * 0.032);
-            ctx.font = `600 ${size2}px system-ui, sans-serif`;
+            const { lines, size } = fitCanvasText(ctx, t2, s => `600 ${s}px system-ui, sans-serif`, Math.round(w * 0.038), w * 0.88, 2);
             ctx.fillStyle = '#e2e8f0';
-            ctx.fillText(t2, w / 2, startY);
-            startY += size2 * 1.4;
+            lines.forEach(line => {
+                ctx.fillText(line, w / 2, startY);
+                startY += size * 1.3;
+            });
+            startY += size * 0.4;
         }
 
         // Badge Tag (Pill)
         if (t3) {
-            const size3 = Math.round(w * 0.028);
-            ctx.font = `700 ${size3}px system-ui, sans-serif`;
+            const { size: size3 } = fitCanvasText(ctx, t3, s => `700 ${s}px system-ui, sans-serif`, Math.round(w * 0.032), w * 0.8, 1);
             const textMetrics = ctx.measureText(t3);
             const padX = size3 * 1.2;
             const padY = size3 * 0.5;
             const bw = textMetrics.width + padX * 2;
             const bh = size3 + padY * 2;
             const bx = (w - bw) / 2;
-            const by = startY - bh + size3 * 0.2;
+            const by = Math.min(startY - size3 * 0.4, h - bh - size3 * 0.5);
 
             ctx.shadowColor = 'transparent';
             ctx.fillStyle = badgeBg;
@@ -2183,7 +2190,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     + ' needs two people: the photo you are editing, and a photo of the face you are copying from.';
                 return;
             }
-            const size = document.getElementById('sd-recipe-size').value.trim() || '640x768';
+            const size = document.getElementById('sd-recipe-size').value.trim() || 'auto';
             const instruction = document.getElementById('sd-recipe-prompt').value.trim();
             const seed = resolveSdSeed(document.getElementById('sd-recipe-seed').value);
             const entries = recipeEntries();
@@ -2240,7 +2247,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const prompt = document.getElementById('sd-edit-prompt').value.trim();
             const size = document.getElementById('sd-edit-size').value.trim();
             const n = document.getElementById('sd-edit-n').value;
-            const strength = document.getElementById('sd-edit-strength').value;
+            const strength = document.getElementById('sd-edit-strength');
             const negative = document.getElementById('sd-edit-negative').value.trim();
             const steps = document.getElementById('sd-edit-steps');
             const files = Array.from((fileInput && fileInput.files) || []);
@@ -2258,7 +2265,7 @@ document.addEventListener('DOMContentLoaded', () => {
             fd.append('prompt', prompt);
             fd.append('size', size);
             fd.append('n', n);
-            fd.append('strength', String(parseFloat(strength) || 0.45));
+            if (strength && !strength.dataset.auto) fd.append('strength', strength.value);
             const stepVal = steps ? parseInt(steps.value, 10) : 0;
             if (stepVal > 0) fd.append('steps', String(stepVal));
             if (negative) fd.append('negative_prompt', negative);
@@ -12007,7 +12014,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }, 3000);
 
     // Initial tab routing based on URL hash
-    const initialHash = window.location.hash.substring(1);
+    const initialHash = tabOfHash();
     const validTabs = Array.from(document.querySelectorAll('.main-tabs .nav-tab')).map(b => b.dataset.tab);
     if (window.alpacaNav && typeof window.alpacaNav.initialTab === 'function') {
         switchTab(window.alpacaNav.initialTab(initialHash, validTabs, window.alpacaNav.store));
@@ -13518,7 +13525,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Listen for hashchange event to handle back/forward navigation
     window.addEventListener('hashchange', () => {
-        const hash = window.location.hash.substring(1);
+        const hash = tabOfHash();
         if (validTabs.includes(hash)) {
             switchTab(hash);
         }
@@ -14621,10 +14628,10 @@ function animCollect() {
     const fd = new FormData();
     const kind = animCurrentKind();
     fd.append('kind', kind?.value || 'ken_burns');
-    fd.append('size', animEl('sd-anim-size')?.value || '768x768');
+    fd.append('size', animEl('sd-anim-size')?.value || 'auto');
     fd.append('format', animEl('sd-anim-format')?.value || 'webp');
-    fd.append('duration_ms', animEl('sd-anim-duration')?.value || '80');
-    fd.append('frames', animEl('sd-anim-frames')?.value || '24');
+    fd.append('duration_ms', animEl('sd-anim-duration')?.value || '40');
+    fd.append('frames', animEl('sd-anim-frames')?.value || '96');
     fd.append('zoom_from', animEl('sd-anim-zoom')?.value || '1.0');
     fd.append('zoom_to', animEl('sd-anim-zoom-to')?.value || '1.18');
     fd.append('pan_x', animEl('sd-anim-pan-x')?.value || '0');

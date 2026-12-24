@@ -666,6 +666,161 @@ def _migration_018(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_019(conn: sqlite3.Connection) -> None:
+    # The small-database work: a marker column so the background shrink pass
+    # (curator/shrink.py) finds only the rows it has not compacted yet, and
+    # partial indexes that stay small because compacted rows leave the index.
+    # New rows are written in the compact shape and marked at insert
+    # (curator/compact.py), so the pass only ever rewrites the old rows.
+    conn.executescript(
+        """
+        ALTER TABLE selections ADD COLUMN shrunk_at TEXT;
+        ALTER TABLE job_events ADD COLUMN shrunk_at TEXT;
+        CREATE INDEX selections_shrink_pending ON selections(shrunk_at, id) WHERE shrunk_at IS NULL;
+        CREATE INDEX job_events_shrink_pending ON job_events(shrunk_at, type) WHERE shrunk_at IS NULL;
+        """
+    )
+
+
+def _migration_020(conn: sqlite3.Connection) -> None:
+    # Lessons from reviews (curator/lessons.py). The first five were learned by hand; as part of
+    # the migration they are added once, and one that a person retires stays retired.
+    conn.executescript(
+        """
+        CREATE TABLE lessons (
+            id TEXT PRIMARY KEY,
+            problem TEXT NOT NULL,
+            advice TEXT NOT NULL,
+            project TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'proposed',
+            source TEXT NOT NULL,
+            times_seen INTEGER NOT NULL DEFAULT 1,
+            jobs_json TEXT NOT NULL DEFAULT '[]',
+            rewritten_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE lesson_shows (
+            lesson_id TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+            job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            shown_at TEXT NOT NULL,
+            came_back INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (lesson_id, job_id)
+        );
+        CREATE INDEX lesson_shows_job ON lesson_shows(job_id);
+        CREATE TABLE lesson_notes (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        """
+    )
+    now = utc_now_iso()
+    first = (
+        ("", "New code passed its tests, but nothing in the running program called it.",
+         "Add one test that starts the real program and reaches the new code the way a user does."),
+        ("", "A migration that is already on main was changed or renumbered, which breaks the live database.",
+         "Add a new migration at the end; never touch one that is on main."),
+        ("", "A button looked fine in the test but an invisible layer covered it.",
+         "In a browser test click the button itself, or check document.elementFromPoint at its centre."),
+        ("", "In Playwright a later page.route rule wins, so a broad pattern swallowed a specific address.",
+         "Register broad rules first and end address patterns with (\\?|$)."),
+        ("sharedllm", "New Tailwind colour classes showed the wrong colour, because the theme file remaps named colours.",
+         "After adding colour classes run scripts/gen-theme-css.mjs in services/ui and commit theme-remap.css."),
+    )
+    conn.executemany(
+        "INSERT INTO lessons (id, project, problem, advice, state, source, created_at, updated_at)"
+        " VALUES (?,?,?,?,'active','person',?,?)",
+        [(f"les_first{number}", *item, now, now) for number, item in enumerate(first, start=1)],
+    )
+
+
+def _migration_021(conn: sqlite3.Connection) -> None:
+    # Work done tally (docs/MODEL_CURATOR.md): commit and line stats saved on
+    # the job when it finishes, so the numbers survive deletion of the
+    # worktree; the shas that must not count (merges, commits that came in
+    # from the main branch); and a plan-item heading given at submission.
+    # Numbered 021, the next free number after main's last (020); the tally
+    # itself is computed from jobs, job_events, attempts and reviews on every
+    # read, so no aggregate table is stored. The notification switches for the
+    # daily and weekly work summaries belong to the notices job, not this one.
+    conn.executescript(
+        """
+        ALTER TABLE jobs ADD COLUMN commits_on_finish INTEGER;
+        ALTER TABLE jobs ADD COLUMN lines_added_on_finish INTEGER;
+        ALTER TABLE jobs ADD COLUMN lines_removed_on_finish INTEGER;
+        ALTER TABLE jobs ADD COLUMN files_changed_on_finish INTEGER;
+        ALTER TABLE jobs ADD COLUMN work_seconds_on_finish INTEGER;
+        ALTER TABLE jobs ADD COLUMN work_excluded_shas_json TEXT;
+        ALTER TABLE jobs ADD COLUMN work_stats_backfilled INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE jobs ADD COLUMN plan_item TEXT;
+        CREATE INDEX job_events_type_created ON job_events(type, created_at);
+        CREATE INDEX attempts_started_at ON attempts(started_at);
+        """
+    )
+
+
+def _migration_022(conn: sqlite3.Connection) -> None:
+    # The work-done tally groups by project. The folder name is not the
+    # project: "SharedLLM-tf-1" and "SharedLLM-mail-setup" are one project,
+    # so the repository of the worktree is saved on the job at creation and
+    # the tally reads it, which also works after the folder is gone.
+    conn.executescript("ALTER TABLE jobs ADD COLUMN project TEXT;")
+
+
+def _migration_023(conn: sqlite3.Connection) -> None:
+    # check_results_json column on the jobs table (used by supervisor.verify_completion).
+    import contextlib as _cl
+    import sqlite3 as _sq
+    with _cl.suppress(_sq.OperationalError):
+        conn.execute("ALTER TABLE jobs ADD COLUMN check_results_json TEXT")
+    # review_locks table (used by acquire_review_lock, release_review_lock, is_review_locked).
+    with _cl.suppress(_sq.OperationalError):
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS review_locks "
+            "(job_id TEXT PRIMARY KEY REFERENCES jobs(id), owner TEXT NOT NULL, acquired_at TEXT NOT NULL, expires_at TEXT NOT NULL)"
+        )
+
+
+def _migration_024(conn: sqlite3.Connection) -> None:
+    # Waiting notes: persist per-job wait state for provider-group slot contention.
+    # lane: the job's lane priority (lower = more urgent)
+    # priority: the job's priority (lower = more urgent)
+    conn.executescript(
+        """
+        CREATE TABLE waiting_notes (
+            id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL,
+            group_id TEXT NOT NULL,
+            lane INTEGER NOT NULL,
+            priority INTEGER NOT NULL,
+            waited_at TEXT NOT NULL,
+            expired INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX waiting_notes_job ON waiting_notes(job_id);
+        CREATE INDEX waiting_notes_group_expired ON waiting_notes(group_id, expired, lane, priority);
+        """
+    )
+
+
+def _migration_025(conn: sqlite3.Connection) -> None:
+    # Rejection tracking and job continuation linkage.
+    # rejection_reason: the human-readable reason for rejection (never empty for new rejections)
+    # rejection_by: 'person' or 'ai'
+    # rejection_at: ISO timestamp when rejected
+    # follow_up_job_id: the job that continued from this rejected job
+    # continues_job_id: the rejected job this job continues from
+    # work_kept_json: JSON with worktree, branch, head_sha, commits, uncommitted files
+    conn.executescript(
+        """
+        ALTER TABLE jobs ADD COLUMN rejection_reason TEXT;
+        ALTER TABLE jobs ADD COLUMN rejection_by TEXT;
+        ALTER TABLE jobs ADD COLUMN rejection_at TEXT;
+        ALTER TABLE jobs ADD COLUMN follow_up_job_id TEXT REFERENCES jobs(id);
+        ALTER TABLE jobs ADD COLUMN continues_job_id TEXT REFERENCES jobs(id);
+        ALTER TABLE jobs ADD COLUMN work_kept_json TEXT;
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -685,6 +840,13 @@ _MIGRATIONS: Sequence = (
     _migration_016,
     _migration_017,
     _migration_018,
+    _migration_019,
+    _migration_020,
+    _migration_021,
+    _migration_022,
+    _migration_023,
+    _migration_024,
+    _migration_025,
 )
 
 # Reminder bounds enforced by the store; the HTTP layer validates first so a
@@ -808,6 +970,37 @@ class Store:
     def schema_version(self) -> int:
         return int(self.conn.execute("PRAGMA user_version").fetchone()[0])
 
+    # ------------------------------------------------------------ size stats
+    def database_size(self) -> dict[str, int]:
+        """The file's size and what a rebuild would give back; instant, for /health."""
+        free_pages = int(self.conn.execute("PRAGMA freelist_count").fetchone()[0])
+        page_size = int(self.conn.execute("PRAGMA page_size").fetchone()[0])
+        size = self.path.stat().st_size if self.path.exists() else 0
+        return {"size_bytes": size, "reclaimable_bytes": free_pages * page_size}
+
+    def database_stats(self) -> dict[str, Any]:
+        """The size of the database file and its largest tables, for /api/database.
+
+        ``size_bytes`` is the main database file on disk (the WAL is separate
+        and transient). ``largest_tables`` comes from the ``dbstat`` virtual
+        table; a SQLite build without it reports an empty list rather than
+        guessing, and the health answer says so.
+        """
+        size = self.path.stat().st_size if self.path.exists() else 0
+        tables: list[dict[str, Any]] = []
+        unavailable = False
+        try:
+            rows = self.fetchall(
+                "SELECT name, SUM(pgsize) AS bytes FROM dbstat GROUP BY name ORDER BY bytes DESC LIMIT 5"
+            )
+            tables = [{"table": str(row["name"]), "bytes": int(row["bytes"] or 0)} for row in rows]
+        except sqlite3.Error:
+            unavailable = True
+        stats: dict[str, Any] = {"size_bytes": size, "largest_tables": tables}
+        if unavailable:
+            stats["largest_tables_error"] = "dbstat unavailable in this SQLite build"
+        return stats
+
     # ------------------------------------------------------------- transactions
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -863,10 +1056,13 @@ class Store:
                 "SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM job_events WHERE job_id=?",
                 (job_id,),
             ).fetchone()
+            # Every new event is written in its current (compact) shape and
+            # marked at insert, so the background shrink pass only ever
+            # rewrites the old rows that predate this marker (migration 019).
             conn.execute(
-                "INSERT INTO job_events (job_id, sequence, type, payload_json, created_at, dedupe_key)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (job_id, row["next"], event_type, payload_json, stamp, dedupe_key),
+                "INSERT INTO job_events (job_id, sequence, type, payload_json, created_at, dedupe_key, shrunk_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (job_id, row["next"], event_type, payload_json, stamp, dedupe_key, stamp),
             )
         return {
             "job_id": job_id,
@@ -1543,6 +1739,21 @@ class Store:
             )
         return self.get_subscription(subscription_id)
 
+    def end_session_subscriptions(self, harness: str, session_id: str) -> int:
+        """Cancel every subscription of a session that no longer exists, and its waiting reminders."""
+        stamp = utc_now_iso()
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE reminders SET status='cancelled', last_error='session is gone', updated_at=?"
+                " WHERE harness=? AND session_id=? AND status IN ('pending', 'queued')",
+                (stamp, harness, session_id),
+            )
+            return conn.execute(
+                "UPDATE job_subscriptions SET status='cancelled', updated_at=?"
+                " WHERE harness=? AND session_id=? AND status<>'cancelled'",
+                (stamp, harness, session_id),
+            ).rowcount
+
     def cancel_subscription(self, subscription_id: str) -> dict[str, Any] | None:
         """Cancel a subscription; idempotent for an already cancelled row."""
         return self.set_subscription_status(subscription_id, "cancelled")
@@ -1893,6 +2104,207 @@ class Store:
             (scope, job_id, idempotency_key),
         )
 
+    # ------------------------------------------------------- work tracking
+    # The work-done tally reads jobs, job_events, attempts and reviews
+    # directly on every request, so nothing is materialised and a job that
+    # changes state can never leave a stale aggregate behind. The store only
+    # offers the pieces: finish stats saved on the job when it finishes (they
+    # survive deletion of the worktree), the event and attempt windows the API
+    # aggregates, and the plan-item heading. A number that was never saved
+    # stays NULL: unknown, never an invented zero.
+    def save_job_finish_stats(
+        self,
+        job_id: str,
+        *,
+        commits: int | None,
+        lines_added: int | None,
+        lines_removed: int | None,
+        files_changed: int | None,
+        work_seconds: int | None,
+        excluded_shas: Sequence[str] | None = None,
+    ) -> None:
+        """Save commit and line stats on the job when it finishes.
+
+        ``excluded_shas`` are the shas that must not count in the tally:
+        merge commits and commits that came in from the main branch.
+        """
+        self.execute(
+            "UPDATE jobs SET commits_on_finish=?, lines_added_on_finish=?, lines_removed_on_finish=?,"
+            " files_changed_on_finish=?, work_seconds_on_finish=?, work_excluded_shas_json=? WHERE id=?",
+            (
+                commits,
+                lines_added,
+                lines_removed,
+                files_changed,
+                work_seconds,
+                json.dumps(list(excluded_shas)) if excluded_shas is not None else None,
+                job_id,
+            ),
+        )
+
+    def get_job_finish_stats(self, job_id: str) -> dict[str, Any] | None:
+        """The saved finish stats for a job, or None when the job is unknown."""
+        return self.fetchone(
+            "SELECT commits_on_finish, lines_added_on_finish, lines_removed_on_finish,"
+            " files_changed_on_finish, work_seconds_on_finish, work_excluded_shas_json"
+            " FROM jobs WHERE id=?",
+            (job_id,),
+        )
+
+    def mark_work_stats_backfilled(self, job_id: str) -> None:
+        """Remember that a job's finish stats were filled in, or tried once."""
+        self.execute("UPDATE jobs SET work_stats_backfilled=1 WHERE id=?", (job_id,))
+
+    def jobs_needing_work_stats(self, limit: int) -> list[dict[str, Any]]:
+        """Done jobs whose finish stats were never saved or attempted."""
+        return self.fetchall(
+            "SELECT id, worktree, base_sha FROM jobs"
+            " WHERE work_stats_backfilled=0 AND state='done'"
+            " ORDER BY updated_at LIMIT ?",
+            (limit,),
+        )
+
+    def set_plan_item(self, job_id: str, plan_item: str) -> None:
+        """The heading in the project's plan file a finished job matches."""
+        self.execute(
+            "UPDATE jobs SET plan_item=? WHERE id=?", (plan_item.strip()[:500] or None, job_id)
+        )
+
+    def job_approved_before(self, job_id: str, before_iso: str) -> bool:
+        """Whether a person or the AI already accepted the job at or before a time.
+
+        A reconcile that only confirms an older decision must not count the
+        job as finished a second time, in a later period.
+        """
+        rows = self.fetchall(
+            "SELECT type, payload_json FROM job_events"
+            " WHERE job_id=? AND type IN ('REVIEWED', 'AI_REVIEW_APPROVED', 'PUSHED_RECONCILED')"
+            " AND created_at <= ?",
+            (job_id, before_iso),
+        )
+        for row in rows:
+            event_type = str(row["type"])
+            if event_type == "AI_REVIEW_APPROVED":
+                return True
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except ValueError:
+                continue
+            decision = str(payload.get("decision") or "")
+            if event_type == "REVIEWED" and decision in ("accepted", "accepted_with_fixes"):
+                return True
+            if event_type == "PUSHED_RECONCILED" and decision == "committed_and_pushed":
+                return True
+        return False
+
+    def work_events(self, from_iso: str, to_iso: str) -> list[dict[str, Any]]:
+        """The job events the work tally reads inside a UTC range, oldest first, without the commits."""
+        return self.fetchall(
+            "SELECT job_id, type, payload_json, created_at FROM job_events"
+            " WHERE type IN ('REVIEWED', 'AI_REVIEW_APPROVED', 'PUSHED_RECONCILED', 'CANCELLED')"
+            " AND created_at >= ? AND created_at <= ?"
+            " ORDER BY created_at, job_id, sequence",
+            (from_iso, to_iso),
+        )
+
+    def work_commits(self, from_iso: str, to_iso: str) -> list[tuple[str, str, str | None]]:
+        """(created_at, job_id, sha) of the commits inside a UTC range, oldest first.
+
+        They are nearly all the events, so they come as plain values and SQLite
+        reads the sha out of the payload.
+        """
+        return [
+            tuple(row)
+            for row in self.conn.execute(
+                "SELECT created_at, job_id,"
+                " CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.sha') END"
+                " FROM job_events WHERE type='COMMIT' AND created_at >= ? AND created_at <= ?"
+                " ORDER BY created_at",
+                (from_iso, to_iso),
+            )
+        ]
+
+    def work_events_for_jobs(self, job_ids: Sequence[str], types: Sequence[str]) -> list[dict[str, Any]]:
+        """Events of the given types for a set of jobs, over all time.
+
+        The finished-features list needs a feature's whole commit and push
+        history, which can predate the queried range.
+        """
+        if not job_ids or not types:
+            return []
+        job_marks = ", ".join("?" for _ in job_ids)
+        type_marks = ", ".join("?" for _ in types)
+        return self.fetchall(
+            "SELECT job_id, type, payload_json, created_at FROM job_events"
+            f" WHERE job_id IN ({job_marks}) AND type IN ({type_marks})"
+            " ORDER BY job_id, created_at, sequence",
+            [*job_ids, *types],
+        )
+
+    def work_jobs(self, job_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """The job rows the tally needs for a set of ids."""
+        if not job_ids:
+            return []
+        marks = ", ".join("?" for _ in job_ids)
+        return self.fetchall(
+            "SELECT id, worktree, project, title, brief_path, created_at, state, plan_item,"
+            " commits_on_finish, lines_added_on_finish, lines_removed_on_finish,"
+            " files_changed_on_finish, work_seconds_on_finish, work_excluded_shas_json"
+            f" FROM jobs WHERE id IN ({marks})",
+            list(job_ids),
+        )
+
+    def work_jobs_by_worktree(self, worktrees: Sequence[str]) -> list[dict[str, Any]]:
+        """Every job that ran in the given worktrees, the feature's rounds."""
+        if not worktrees:
+            return []
+        marks = ", ".join("?" for _ in worktrees)
+        return self.fetchall(
+            "SELECT id, worktree, project, title, brief_path, created_at, state, plan_item,"
+            " commits_on_finish, lines_added_on_finish, lines_removed_on_finish,"
+            " files_changed_on_finish, work_seconds_on_finish, work_excluded_shas_json"
+            f" FROM jobs WHERE worktree IN ({marks}) ORDER BY created_at, id",
+            list(worktrees),
+        )
+
+    def work_attempts(self, from_iso: str, to_iso: str) -> list[dict[str, Any]]:
+        """Attempts overlapping a UTC range, each with its job's worktree."""
+        return self.fetchall(
+            "SELECT a.job_id, a.route_id, a.started_at, a.ended_at, j.worktree"
+            " FROM attempts a JOIN jobs j ON j.id = a.job_id"
+            " WHERE a.started_at <= ? AND (a.ended_at IS NULL OR a.ended_at >= ?)"
+            " ORDER BY a.started_at",
+            (to_iso, from_iso),
+        )
+
+    def work_reviews(self, job_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """Review rows for a set of jobs, oldest round first per job."""
+        if not job_ids:
+            return []
+        marks = ", ".join("?" for _ in job_ids)
+        return self.fetchall(
+            "SELECT job_id, round, decision, ci_evidence_json, created_at FROM reviews"
+            f" WHERE job_id IN ({marks}) ORDER BY job_id, round",
+            list(job_ids),
+        )
+
+    def work_route_models(self, route_ids: Sequence[str]) -> dict[str, str]:
+        """Map route id to the model name the route serves."""
+        if not route_ids:
+            return {}
+        marks = ", ".join("?" for _ in route_ids)
+        rows = self.fetchall(
+            f"SELECT id, native_id FROM routes WHERE id IN ({marks})", list(route_ids)
+        )
+        return {str(r["id"]): str(r["native_id"] or r["id"]) for r in rows}
+
+    def work_tree(self) -> list[str]:
+        """Every distinct worktree string on record, for the project list."""
+        rows = self.fetchall(
+            "SELECT DISTINCT worktree FROM jobs WHERE worktree IS NOT NULL AND worktree <> ''"
+        )
+        return [str(r["worktree"]) for r in rows]
+
     # ----------------------------------------------------------- maintenance
     def sessions_in_use(self) -> set[str]:
         """Sessions a job can still go on in.
@@ -1956,6 +2368,63 @@ class Store:
     def maintenance_job_clear(self, job_id: str) -> None:
         """Clear a maintenance job record."""
         self.execute("DELETE FROM maintenance_jobs WHERE job_id=?", (job_id,))
+
+    # Review lock: prevent concurrent reviews (AI, human, self-recovery) of the
+    # same job. Taken over an expired lock is one UPDATE with the expiry in its
+    # WHERE clause, so two takers cannot both win. Released in a ``finally``.
+    def acquire_review_lock(self, job_id: str, owner: str, ttl_s: int = 3600) -> bool:
+        """Try to acquire a review lock for a job.
+
+        Returns True if acquired, False if another owner holds a valid lock.
+        The lock expires after ``ttl_s`` seconds (default 1 hour).
+        """
+        now_iso = utc_now_iso()
+        expires_at = epoch_to_iso(iso_to_epoch(now_iso) + ttl_s)
+        try:
+            with self.transaction() as conn:
+                conn.execute(
+                    """INSERT INTO review_locks (job_id, owner, acquired_at, expires_at)
+                       VALUES (?,?,?,?)""",
+                    (job_id, owner, now_iso, expires_at),
+                )
+            return True
+        except sqlite3.IntegrityError:
+            # Expired-takeover: one atomic UPDATE with expiry in WHERE so two
+            # takers cannot both win.
+            cur = self.execute(
+                "UPDATE review_locks SET owner=?, acquired_at=?, expires_at=? WHERE job_id=? AND expires_at <= ?",
+                (owner, now_iso, expires_at, job_id, now_iso),
+            )
+            return cur.rowcount > 0
+
+    def release_review_lock(self, job_id: str, owner: str) -> bool:
+        """Release a review lock if owned by the caller."""
+        cur = self.execute(
+            "DELETE FROM review_locks WHERE job_id=? AND owner=?", (job_id, owner)
+        )
+        return cur.rowcount > 0
+
+    def is_review_locked(self, job_id: str) -> tuple[bool, str | None]:
+        """Check if a job has an active review lock.
+
+        Returns ``(locked, owner)``. If ``locked`` is True, ``owner`` is the
+        lock holder. Expired locks are cleaned up.
+        """
+        row = self.fetchone(
+            "SELECT owner, expires_at FROM review_locks WHERE job_id=?", (job_id,)
+        )
+        if not row:
+            return (False, None)
+        try:
+            exp_epoch = iso_to_epoch(row["expires_at"])
+            now = iso_to_epoch(utc_now_iso())
+            if exp_epoch and exp_epoch > now:
+                return (True, row["owner"])
+        except Exception:
+            pass
+        # Expired - clean up
+        self.execute("DELETE FROM review_locks WHERE job_id=?", (job_id,))
+        return (False, None)
 
 
 def env_flag(name: str, default: bool = False) -> bool:

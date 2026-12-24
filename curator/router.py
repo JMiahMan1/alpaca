@@ -62,8 +62,12 @@ ROUTE_COOLDOWN_S = 120.0
 # Used when the provider names no reset time of its own.
 QUOTA_COOLDOWN_S = 1800.0
 ACCOUNT_COOLDOWN_S = 3600.0
-NO_MODEL_ACCESS = re.compile(r"does not have access to model", re.IGNORECASE)
+NO_MODEL_ACCESS = re.compile(r"does not have access to model|no longer available", re.IGNORECASE)
 NO_MODEL_ACCESS_COOLDOWN_S = 6 * 3600.0
+# NVIDIA takes a hosted model down and puts it back within the hour. Asked again every two minutes it
+# cost 57 attempts in one day.
+MODEL_AWAY = re.compile(r"not found for account", re.IGNORECASE)
+MODEL_AWAY_COOLDOWN_S = 1800.0
 # Never trust a stated reset further out than this without asking again.
 MAX_COOLDOWN_S = 24 * 3600.0
 
@@ -76,6 +80,8 @@ def cooldown_seconds(error_class: str, detail: str = "", now: float | None = Non
     """
     if error_class not in ROUTE_COOLDOWN_STATES:
         return 0.0
+    if MODEL_AWAY.search(detail):
+        return MODEL_AWAY_COOLDOWN_S
     if NO_MODEL_ACCESS.search(detail):
         # The key is fine, this one model is not part of it. Only a person
         # changes that, so do not ask again every two minutes.
@@ -296,12 +302,20 @@ class Router:
             entries.append(PlanEntry(route=route, provider=str(route.get("provider_id") or route.get("provider") or "")))
         return entries
 
-    def acquire(self, entry: PlanEntry, leases: LeaseManager | None, owner_id: str) -> bool:
-        """Per-provider concurrency lease. A route at its limit is skipped."""
+    def acquire(self, entry: PlanEntry, leases: LeaseManager | None, owner_id: str,
+                requester_lane: int | None = None, requester_priority: int | None = None) -> bool:
+        """Per-provider concurrency lease. A route at its limit is skipped.
+
+        ``requester_lane``/``requester_priority`` describe the requesting job so
+        the lease manager can refuse a less urgent job while a more urgent one
+        waits for this group (see ``LeaseManager.acquire``). Callers without job
+        context pass nothing and keep the plain grant behaviour.
+        """
         if leases is None:
             entry.status = "leased"
             return True
-        lease = leases.acquire(entry.concurrency_group, owner_id or f"job:{entry.route_id}")
+        lease = leases.acquire(entry.concurrency_group, owner_id or f"job:{entry.route_id}",
+                               requester_lane=requester_lane, requester_priority=requester_priority)
         if lease is None:
             entry.status = "skipped_capacity"
             return False

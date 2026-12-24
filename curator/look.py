@@ -6,8 +6,9 @@ from the local vision model. Usable from a job's shell inside its worktree.
 Images must resolve (after symlinks) inside the job's worktree or the job
 artifact directory. One question at a time across all jobs (file lock with
 wait limit). 90 s total timeout, short max_tokens. Does NOT take the
-local:single-gpu job slot and never loads, swaps or restarts a model. If the
-vision server is not healthy, prints "vision model not available" and exits 3.
+local:single-gpu job slot and never loads, swaps or restarts a model: a chat
+model that is in memory and can see is asked as background work, otherwise the
+separate vision server. If the vision server is not healthy, prints "vision model not available" and exits 3.
 """
 
 from __future__ import annotations
@@ -44,6 +45,24 @@ COMPARE_QUESTION = "Compare the two images. What visual differences do you see?"
 def _get_vision_server_url() -> str:
     """Get the vision server URL from environment (read at call time for testability)."""
     return os.environ.get("VISION_LLAMA_SERVER_URL", "http://127.0.0.1:8084")
+
+
+def _model_in_memory_that_sees() -> tuple[str, str] | None:
+    """(proxy address, model) of a loaded chat model that can look at pictures, if there is one.
+
+    The separate vision server works on the processor while a chat model holds the cards: minutes for one
+    screen instead of seconds, and the jobs' own tests lose that processor time.
+    """
+    proxy = (os.environ.get("PROXY_URL") or "").rstrip("/")
+    if not proxy or urllib is None:
+        return None
+    try:
+        with urllib.request.urlopen(f"{proxy}/v1/vision/models", timeout=LOOK_HEALTH_TIMEOUT_S) as resp:
+            listed = json.loads(resp.read()).get("data") or []
+        return next(((proxy, str(m["id"])) for m in listed if m.get("loaded")), None)
+    except Exception as exc:
+        log.debug("no picture-reading model known from the proxy: %s", exc)
+        return None
 
 
 def _get_lock_path() -> Path:
@@ -212,22 +231,26 @@ def _query_vision_model(
     for b64_data, mime in images:
         content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64_data}"}})
 
+    in_memory = _model_in_memory_that_sees()
+    server, model = in_memory or (_get_vision_server_url().rstrip("/"), "vision")
     payload = {
-        "model": "vision",
+        "model": model,
         "messages": [{"role": "user", "content": content}],
         "max_tokens": 512,
         "temperature": 0.0,
         "stream": False,
+        "chat_template_kwargs": {"enable_thinking": False},
     }
 
     data = json.dumps(payload).encode("utf-8")
-    url = _get_vision_server_url().rstrip("/") + "/v1/chat/completions"
+    url = server + "/v1/chat/completions"
     req = urllib.request.Request(
         url,
         data=data,
         headers={
             "Content-Type": "application/json",
             "User-Agent": "Alpaca-Curator/0.1",
+            "X-Priority": "low",
         },
     )
 
@@ -374,7 +397,7 @@ def run_look(
     start_time = time.time()
     try:
         # Health check
-        if not _vision_health_check():
+        if not _model_in_memory_that_sees() and not _vision_health_check():
             _log_call("unavailable", time.time() - start_time, len(images), str(wt))
             raise VisionUnavailableError("vision model not available", 3)
 

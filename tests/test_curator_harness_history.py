@@ -560,7 +560,8 @@ def test_post_jobs_rejects_an_unknown_harness(api, tmp_path, worktree, monkeypat
 
 def test_web_relay_forwards_limit_and_after_for_harness_sessions():
     # web.app.curator_proxy_api must forward limit and after to curator.
-    src = open("web/app.py").read()
+    from pathlib import Path
+    src = Path("web/app.py").read_text()
     assert '_CURATOR_EVENT_PARAMS = ("after", "limit"' in src
     assert "params = {key: request.args[key] for key in _CURATOR_EVENT_PARAMS if key in request.args}" in src
     # Also verify the harness-sessions endpoint is allowed by the GET regex.

@@ -79,7 +79,7 @@ def refuses(preset, needle, **kw):
 
 def test_the_catalogue_lists_four_changes_plus_keep_the_face():
     ids = [r["id"] for r in proxy._edit_recipe_summary()]
-    assert ids == ["edit.face", "edit.outfit", "edit.hair", "edit.background", "edit.identity"]
+    assert ids == ["edit.outfit", "edit.hair", "edit.background", "edit.identity", "edit.face"]
 
 
 def test_every_catalogue_entry_carries_what_a_panel_needs_to_render_it():
@@ -458,23 +458,54 @@ def _repo_file(*parts):
     return pathlib.Path(__file__).resolve().parent.parent.joinpath(*parts)
 
 
-def test_the_recipe_default_size_fits_the_card():
-    """The default must be a size the VAE encode can actually allocate.
+def _png(width, height):
+    return b"\x89PNG\r\n\x1a\n" + b"\0\0\0\rIHDR" + width.to_bytes(4, "big") + height.to_bytes(4, "big")
 
-    Measured on 192.168.2.43 with both reference models, a two-image face swap:
 
-        qwen-image-edit-rapid-aio:q4_k  640x768 -> 200, 708s, 832k chars of PNG
-        qwen-image-edit-rapid-aio:q4_k  768x768 -> 502
-        qwen-image-edit-2511:q3_k_s    640x768 -> 200, 820s, 477k chars of PNG
-        qwen-image-edit-2511:q3_k_s    768x768 -> 502
+def _jpeg(width, height):
+    size = height.to_bytes(2, "big") + width.to_bytes(2, "big")
+    return b"\xff\xd8\xff\xe0\x00\x04ab\xff\xc0\x00\x11\x08" + size + b"\0" * 12
 
-    768x768 is *my* guess, not a limit of the card: the legacy identity preset
-    shipped at 640x768 and worked all along, which is why this default is pinned
-    to the size that was actually measured working.
-    """
-    assert proxy._EDIT_RECIPE_DEFAULTS["size"] == "640x768", (
-        f"the recipe default size must be the measured-working one; got {proxy._EDIT_RECIPE_DEFAULTS['size']!r}"
-    )
+
+def _webp(width, height):
+    size = width.to_bytes(2, "little") + height.to_bytes(2, "little")
+    return b"RIFF\0\0\0\0WEBPVP8 " + b"\0" * 10 + size + b"\0" * 4
+
+
+@pytest.mark.parametrize("make", [_png, _jpeg, _webp])
+@pytest.mark.parametrize("width, height, expected", [
+    (1000, 1000, "1024x1024"),
+    (4000, 3000, "1152x864"),
+    (1080, 1920, "736x1312"),
+    (1216, 832, "1216x832"),
+])
+def test_the_result_keeps_the_shape_of_the_photo(make, width, height, expected):
+    """A fixed size squeezed every photo of another shape."""
+    assert proxy.size_like_the_photo(make(width, height)) == expected
+
+
+def test_an_unreadable_photo_still_gets_a_usable_size():
+    assert proxy.size_like_the_photo(b"not a picture") == "1024x1024"
+
+
+def test_a_few_step_model_is_not_asked_for_many_steps(monkeypatch):
+    """The engine's own 20 steps with strong guidance took this model fifteen minutes and spoiled the picture."""
+    monkeypatch.setattr(proxy, "find_local_model_file", lambda name: None)
+    data = {"prompt": "a boat"}
+    proxy.fill_image_defaults(data, "qwen-image-edit-rapid-aio:q4_k")
+    assert (data["steps"], data["cfg_scale"]) == (6, 1.0)
+
+    many = {"prompt": "a boat", "sample_steps": 30, "guidance": 4}
+    proxy.fill_image_defaults(many, "qwen-image-edit-rapid-aio:q4_k")
+    assert many == {"prompt": "a boat", "sample_steps": 30, "guidance": 4}  # What the caller says counts.
+
+
+def test_a_models_own_profile_decides(monkeypatch):
+    monkeypatch.setattr(proxy, "find_local_model_file", lambda name: "/models/own")
+    monkeypatch.setattr(proxy, "get_model_profile", lambda path: {"image_defaults": {"steps": 9, "unknown": 1}})
+    data = {"steps": ""}
+    proxy.fill_image_defaults(data, "some-model", as_text=True)
+    assert data == {"steps": "9", "cfg_scale": "2.5"}
 
 
 def test_the_default_size_is_the_same_everywhere_it_is_written():
@@ -497,3 +528,62 @@ def test_the_default_size_is_the_same_everywhere_it_is_written():
     line = next((s for s in js.splitlines() if "getElementById('sd-recipe-size')" in s), None)
     assert line is not None, "the recipe submit handler no longer reads sd-recipe-size"
     assert f"'{size}'" in line, f"the JS fallback disagrees with the proxy default {size}: {line.strip()}"
+
+
+EDIT_MODEL = "qwen-image-edit-rapid-aio:q4_k"
+
+
+def test_an_instruction_model_draws_the_edit_new():
+    """Starting from the photo kept its daylight and its faces, whatever was asked."""
+    data = {"prompt": "make it night"}
+    proxy.start_edit_from_scratch(data, EDIT_MODEL)
+    assert data["strength"] == "1.0"
+    recipe, _ = proxy._apply_edit_preset({"preset": "edit.background", "prompt": "a beach"}, 1, EDIT_MODEL)
+    assert "strength" not in recipe
+
+
+def test_a_chosen_strength_is_respected_and_other_models_keep_the_photo():
+    chosen = {"prompt": "softer skin", "strength": "0.3"}
+    proxy.start_edit_from_scratch(chosen, EDIT_MODEL)
+    assert chosen["strength"] == "0.3"
+    other = {"prompt": "make it night"}
+    proxy.start_edit_from_scratch(other, "sdxl-base")
+    assert "strength" not in other
+
+
+def test_the_photos_get_the_names_the_model_knows():
+    name = proxy.name_pictures_like_the_model
+    assert name("Edit <image1> using <image2>.", EDIT_MODEL, 2) == "Edit Picture 1 using Picture 2."
+    assert name("the man from image 2 in photo 1", EDIT_MODEL, 2) == "the man from Picture 2 in Picture 1"
+    assert name("an image 2 metres wide", EDIT_MODEL, 1) == "an image 2 metres wide"
+    assert name("Edit <image1>.", "sdxl-base", 1) == "Edit <image1>."
+
+
+def test_the_page_leaves_the_strength_to_the_server():
+    js = _repo_file("web", "static", "js", "dashboard.js").read_text()
+    assert "!strength.dataset.auto" in js
+    assert 'data-strength="auto"' in _repo_file("web", "templates", "index.html").read_text()
+
+
+@pytest.mark.parametrize(
+    ("installed", "wanted", "edit", "expected"),
+    [
+        (["Qwen-Image-2.1", "qwen-image-edit-rapid-aio:q4_k"], "", False, "qwen-image-edit-rapid-aio:q4_k"),
+        (["Qwen-Image-2.1", "qwen-image-edit-rapid-aio:q4_k"], "qwen-image-2.1", False, "Qwen-Image-2.1"),
+        (["Qwen-Image-2.1", "qwen-image-edit-rapid-aio:q4_k"], "not-installed", False, "qwen-image-edit-rapid-aio:q4_k"),
+        (["flux-schnell", "qwen-image-edit-2511"], "", True, "qwen-image-edit-2511"),
+        (["only-one"], "", False, "only-one"),
+    ],
+)
+def test_a_caller_that_names_no_model_gets_the_households(monkeypatch, installed, wanted, edit, expected):
+    """Every tool of a workspace sent ``model: null`` and got "Model 'None' not found" (Dec 2026)."""
+    monkeypatch.setattr(proxy, "iter_all_sd_models", lambda: [(name, "/blob", {}) for name in installed])
+    monkeypatch.setattr(proxy, "_model_family", lambda name: "qwen-image" if "qwen" in name.lower() else "flux")
+    monkeypatch.setenv("DEFAULT_IMAGE_MODEL", wanted)
+    assert proxy.default_image_model(edit) == expected
+
+
+def test_no_picture_model_at_all_is_said_plainly(monkeypatch):
+    monkeypatch.setattr(proxy, "iter_all_sd_models", lambda: [])
+    with pytest.raises(proxy.HTTPException, match="No picture model is installed"):
+        proxy.default_image_model()

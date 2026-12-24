@@ -41,7 +41,8 @@ services:
       context: .
       dockerfile: Dockerfile.llama-server
       args:
-        LLAMA_BASE_IMAGE: ${LLAMA_BASE_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda12-b12211}
+        # LLAMA_MAIN_BASE_IMAGE: an engine for this service only (docs/qwen4_two_cards.md)
+        LLAMA_BASE_IMAGE: ${LLAMA_MAIN_BASE_IMAGE:-${LLAMA_BASE_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda12-b12211}}
     container_name: llama-server
     logging:
       driver: "local"
@@ -65,6 +66,8 @@ services:
     environment:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
       CUDA_DEVICE_ORDER: PCI_BUS_ID
+      # Experts kept on the first card per layer; only the engine from scripts/build-p100-engine.sh reads it.
+      LLAMA_MOE_CACHE: "${LLAMA_MOE_CACHE:-0}"
       # Use the host nvdriver-matched 580.196.07 userspace (libcuda/libnvidia-ml
       # from /opt/nvidia-580.196.07/lib64) instead of the container image's
       # CUDA 12.8 libcuda, which cannot init against the 580.196.07 kernel.
@@ -329,6 +332,8 @@ services:
       PXA_SERVER_URL: "${PXA_SERVER_URL:-}"
       ALPACA_EXTRA_ENGINES: "${ALPACA_EXTRA_ENGINES:-}"
       SD_SERVER_URL: "http://localhost:8081"
+      # The picture model for callers that name none; empty lets the proxy choose.
+      DEFAULT_IMAGE_MODEL: ${DEFAULT_IMAGE_MODEL:-}
       SD_CONTAINER_NAME: "sd-server"
       # Keep the assistant model resident. The card is an 8 GB RTX 4060, so only
       # one model fits (MAX_LOADED_MODELS=1) and the default 5m keep-alive unloads
@@ -582,6 +587,10 @@ services:
     # times in a day.
     mem_limit: 24g
     memswap_limit: 24g
+    # All jobs together share this many processor cores (0 = no limit), and give way to the other services
+    # when the machine is busy. It is not a limit on the number of jobs.
+    cpus: "${CURATOR_CPUS:-0}"
+    cpu_shares: 256
     ports:
       - "${CURATOR_BIND_HOST:-127.0.0.1}:11436:11436"
     volumes:
@@ -645,6 +654,8 @@ services:
       # baseURL (for example a local guard bridge). Comma-separated provider
       # IDs; default empty keeps the default rejection of private providers.
       CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS: "${CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS:-}"
+      # The shell of the agents' commands: it can only write in the job's own folder (curator/confine.py).
+      CURATOR_CONFINE_SHELL: /home/alpaca/.local/bin/curator-confine
       PROXY_URL: "http://host.docker.internal:11434"
       # Auto AI review of finished jobs: on in live compose, off unless set in tests.
       CURATOR_AUTO_AI_REVIEW: "1"
@@ -781,6 +792,12 @@ services:
       - audio-models:/cache/huggingface
       # Lexicon edits (or a git pull) apply on the next request, no rebuild.
       - ./audio:/app/audio:ro
+      # The program itself, so a change needs a restart and not a new image.
+      - ./audio_server.py:/app/audio_server.py:ro
+      - ./audio_loops.py:/app/audio_loops.py:ro
+      - ./music_song.py:/app/music_song.py:ro
+      - ./tts_text.py:/app/tts_text.py:ro
+      - ./voice_clone.py:/app/voice_clone.py:ro
       # Custom voice profiles (recordings + speaker embeddings).
       - audio-voices:/data/voices
       # Piper voice models, dropped in on the host (PIPER_VOICES_HOST_DIR in .env

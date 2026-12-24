@@ -24,7 +24,7 @@ from typing import Any
 from .store import Store, iso_to_epoch
 
 #: Events after which the watchdog's counters start again.
-RESTART_EVENTS = ("JOB_RECOVERED", "AI_FIXUP_QUEUED")
+RESTART_EVENTS = ("JOB_RECOVERED", "AI_FIXUP_QUEUED", "REVIEW_VERDICT")
 STOPPED_STATES = ("needs_human", "failed")
 #: Marks where the original brief ends, so briefs never nest.
 CONTINUE_MARK = "<!-- curator:continue -->"
@@ -116,14 +116,64 @@ def decide(store: Store, job: dict[str, Any], now: float, *, alive: Callable[[di
         return Decision("leave", "worktree or brief is gone")
     if not _git(worktree, "rev-parse", "--git-dir"):
         return Decision("leave", "the folder is no longer a git worktree")
-    row = store.fetchone("SELECT COUNT(*) AS n FROM job_events WHERE job_id=? AND type='JOB_RECOVERED'", (job_id,))
-    tries = int(row["n"]) if row else 0
+    tries = recovery_try(store, job_id)
     if tries >= max_recoveries():
         return Decision("ask", stop["reason"], tries)
-    delay = RECOVERY_DELAYS_S[min(tries, len(RECOVERY_DELAYS_S) - 1)]
-    if now - stop["at"] < delay or alive(job):
+    if now - stop["at"] < next_delay(tries) or alive(job):
         return Decision("wait", stop["reason"], tries)
     return Decision("continue", stop["reason"], tries)
+
+
+def recovery_try(store: Store, job_id: str) -> int:
+    """Automatic tries this job already used (JOB_RECOVERED events)."""
+    row = store.fetchone("SELECT COUNT(*) AS n FROM job_events WHERE job_id=? AND type='JOB_RECOVERED'", (job_id,))
+    return int(row["n"]) if row else 0
+
+
+def next_delay(tries: int) -> float:
+    """Wait before the next automatic try; the only copy of that rule."""
+    return RECOVERY_DELAYS_S[min(max(0, tries), len(RECOVERY_DELAYS_S) - 1)]
+
+
+#: Leave reasons that mean a person must decide; no automatic try will come.
+PERSON_NEEDED_REASONS = (
+    *FINAL_REASONS,
+    "stopped too long ago",
+    "worktree or brief is gone",
+    "no longer a git worktree",
+)
+
+
+def stop_status(
+    store: Store, job: dict[str, Any], now: float, *, alive: Callable[[dict[str, Any]], bool]
+) -> dict[str, Any]:
+    """How one stopped job presents itself: the next try, and whether a person is asked.
+
+    This is the read side of :func:`decide` and shares every rule with it:
+    the try count comes from :func:`recovery_try`, the next try time from
+    :func:`next_delay`, and a person is asked exactly when decide would ask
+    (the tries are exhausted) or when a leave reason means no automatic try
+    can ever come. ``continues_at`` is a wall-clock epoch or None.
+    """
+    job_id = str(job["id"])
+    tries = recovery_try(store, job_id)
+    if str(job.get("state")) not in STOPPED_STATES:
+        return {"recovery_try": tries, "continues_at": None, "asks_person": False}
+    exhausted = store.fetchone(
+        "SELECT 1 FROM job_events WHERE job_id=? AND type='RECOVERY_EXHAUSTED' LIMIT 1", (job_id,)
+    )
+    decision = decide(store, job, now, alive=alive)
+    if decision.action in ("wait", "continue"):
+        stop = _last_stop(store, job_id)
+        continues_at = (stop["at"] + next_delay(tries)) if stop else None
+        return {"recovery_try": tries, "continues_at": continues_at, "asks_person": False}
+    if decision.action == "ask":
+        return {"recovery_try": tries, "continues_at": None, "asks_person": True}
+    # Leave: a person is asked only when the reason says no automatic try
+    # can ever come (final reason, outside the window) or a question is
+    # already on record.
+    asks = bool(exhausted) or any(text in decision.reason for text in PERSON_NEEDED_REASONS)
+    return {"recovery_try": tries, "continues_at": None, "asks_person": asks}
 
 
 def original_brief(text: str) -> str:
@@ -173,6 +223,71 @@ def continue_brief(job: dict[str, Any], reason: str, tries: int) -> str:
         "",
         *rethink,
     ])
+
+
+def _reason_already_in_brief(brief_text: str, reason: str) -> bool:
+    """Whether the brief already names the reason, so it is not repeated."""
+    needle = " ".join((reason or "").lower().split())
+    if not needle:
+        return True
+    haystack = " ".join(brief_text.lower().split())
+    return needle in haystack
+
+
+def rejected_continue_brief(
+    job: dict[str, Any],
+    reason: str,
+    comments: list[dict[str, Any]],
+    instructions: str = "",
+) -> str:
+    """A follow-up brief for a rejected job: what to correct at the top, once.
+
+    The original brief is kept in full under the continue mark, so the worker
+    reads why the job was refused and what to fix before it re-reads the task.
+    The reason appears once: when the original brief already holds it, it is
+    not repeated. Open review comments ride along as concrete corrections.
+    """
+    worktree = str(job["worktree"])
+    base = str(job.get("base_sha") or "")
+    commits = _git(worktree, "log", "--oneline", "-20", f"{base}..HEAD") if base else ""
+    changed = _git(worktree, "status", "--short")
+    changed = "\n".join(changed.splitlines()[:40])
+    original = ""
+    brief_path = str(job.get("brief_path") or "")
+    if brief_path:
+        try:
+            original = original_brief(Path(brief_path).read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            original = ""
+    parts = [original, "", CONTINUE_MARK, "", "## Fix it, keep the work: what to correct", ""]
+    if reason and not _reason_already_in_brief(original, reason):
+        parts += [f"The reason this work was rejected: {reason}", ""]
+    corrections = []
+    for comment in comments:
+        where = str(comment.get("file_path") or "").strip()
+        line = int(comment.get("line") or 0)
+        at = f"{where}:{line}" if where and line else (where or "general")
+        corrections.append(f"- {at}: {str(comment.get('body') or '').strip()}")
+        suggestion = str(comment.get("suggestion") or "").strip()
+        if suggestion:
+            corrections.append(f"  suggested change: {suggestion}")
+    if corrections:
+        parts += ["Open review comments:", *corrections, ""]
+    if (instructions or "").strip():
+        parts += ["Extra instructions from the person who sent it back:", (instructions or "").strip(), ""]
+    parts += [
+        "Commits so far (kept, not thrown away):",
+        commits or "none",
+        "",
+        "Changed but not committed (your earlier work, still in the folder):",
+        changed or "nothing",
+        "",
+        "Go on from here, do not start over, and do not read the same file again and again. First commit the",
+        "uncommitted work that is right and undo what is not. Then correct every point above, run the tests",
+        "and commit. Commit at least every 20 minutes.",
+        "",
+    ]
+    return "\n".join(parts)
 
 
 def needs_review(store: Store, job: dict[str, Any], now: float) -> bool:

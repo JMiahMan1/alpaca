@@ -16,6 +16,8 @@ from typing import Any
 
 import pytest
 
+import curator.supervisor as supervisor_module
+from curator.harness import subprocess_runner
 from curator.router import Router
 from curator.scheduler import LeaseManager
 from curator.store import Store
@@ -25,6 +27,7 @@ from curator.supervisor import (
     NO_PROGRESS_S,
     STALL_SECS,
     TOOL_MAX_SECS,
+    GitRepo,
     StallWatchdog,
     Supervisor,
     SupervisorConfig,
@@ -503,23 +506,28 @@ def test_dirty_tree_and_max_context_block_done(store, worktree, harness, tmp_pat
     assert any("context limit" in reason for reason in reasons)
 
 
-def test_verify_completion_rejects_a_reported_commit_that_is_not_head(store, worktree, harness, tmp_path, monkeypatch):
+def test_a_reported_commit_must_be_one_of_the_job(store, worktree, harness, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), clock)
     job_id = create_job(supervisor, worktree, write_brief(tmp_path))
     job = supervisor.job(job_id) or {}
     job["base_sha"] = git_head(worktree)
-    other = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
-    head = git_head(worktree)
-    report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=other)
+    reported = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+    # Curator commits on top when it restarts; the report then names the commit before it.
     Path(worktree, "more.py").write_text("x = 1\n", encoding="utf-8")
-    supervisor.git(worktree).commit("second", "Curator")
-    assert git_head(worktree) != other
-    assert head == other  # the reported commit was HEAD once, but is not now
-    verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
-    assert not verified
-    assert any("is not HEAD" in reason for reason in reasons)
+    supervisor.git(worktree).commit("WIP: maintenance interrupt", "Curator")
+    assert git_head(worktree) != reported
+    report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=reported)
+    _verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
+    assert not any("is not HEAD" in reason for reason in reasons)
+
+    # A commit that is not the job's own still stops it.
+    for foreign in (str(job["base_sha"]), "0" * 40):
+        report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=foreign)
+        verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
+        assert not verified
+        assert any("is not HEAD" in reason for reason in reasons)
 
 
 # ------------------------------------------------------------- diff detectors
@@ -1700,6 +1708,15 @@ def test_a_script_file_whose_braces_no_longer_balance_is_flagged():
     assert files_half_copied({"gone.ts": (old, None)}) == []
 
 
+def test_an_apostrophe_in_a_comment_is_no_open_string():
+    """Two balanced files stopped a finished job for a person (Dec 2026)."""
+    new = """/** The sender's display name (for 'them' messages in groups). */
+export const name = (user: { name: string }) => user.name
+"""
+    assert files_half_copied({"a.tsx": (None, new)}) == []
+    assert files_half_copied({"a.tsx": (None, new.partition("name: string")[0])}) == ["a.tsx"]
+
+
 def test_git_gives_each_changed_file_before_and_after(worktree):
     base = git_head(worktree)
     commit_file(worktree, "fix.py", "print('fixed')\n", "add fix")
@@ -2230,6 +2247,62 @@ def test_max_runtime_s_caps_runaway_job(store, worktree, harness, tmp_path, monk
     assert cap is not None
 
 
+@pytest.mark.parametrize(("works_until_s", "stopped_after_s"), [(10_000, 1800), (900, 900)])
+def test_runtime_cap_leaves_a_model_that_is_still_working(
+    store, worktree, harness, tmp_path, monkeypatch, works_until_s, stopped_after_s
+):
+    # Edits go to files inside a brand-new folder, which git status shows as one
+    # line. While they come, the attempt gets three times the cap; once they
+    # stop, the cap of 600 seconds applies as soon as the last edit is old.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(supervisor_module, "RUNTIME_PROGRESS_S", 120)
+    clock = Clock()
+    behaviors: list[Any] = []
+    supervisor = make_supervisor(
+        store, harness, scripted_launcher(behaviors), clock,
+        max_runtime_s=600, stall_secs=100_000, no_progress_s=100_000, max_stall_restarts=0,
+    )
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    started = clock.now
+
+    def worker(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
+        harness.add_session("ses_busy", worktree)
+        harness.set_message("ses_busy", [FakeHarness.text_part("working")])
+
+        def on_poll(polls: int) -> int | None:
+            if clock.now - started < works_until_s:
+                path = Path(worktree, "new_folder", "deep", "part.py")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"step = {polls}\n", encoding="utf-8")
+                os.utime(path, (clock.now, clock.now))
+            return None
+
+        return ScriptedHandle(on_poll)
+
+    behaviors.append(worker)
+    supervisor.run(job_id, selection(local_route_row(MODEL)))
+    cap = next(
+        e for e in store.events(job_id)
+        if e["type"] == "JOB_WATCHDOG" and e["payload"]["action"] == "runtime_cap"
+    )
+    assert stopped_after_s <= cap["payload"]["run_s"] <= stopped_after_s + 240
+
+
+def test_an_edit_inside_a_new_folder_is_seen(worktree):
+    git = GitRepo(worktree, subprocess_runner)
+    path = Path(worktree, "new folder", "tief", "größe.py")
+    path.parent.mkdir(parents=True)
+    path.write_text("a = 1\n", encoding="utf-8")
+    os.utime(path, (1000, 1000))
+    first, before = git.newest_change_mtime(), git.worktree_fingerprint()
+    path.write_text("a = 2\n", encoding="utf-8")
+    os.utime(path, (2000, 2000))
+    assert (first, git.newest_change_mtime()) == (1000, 2000)
+    assert git.worktree_fingerprint() != before
+    path.write_text("a = 1\n", encoding="utf-8")
+    assert git.worktree_fingerprint() == before
+
+
 def test_first_attempt_stall_rotates_before_needs_human(store, worktree, harness, tmp_path, monkeypatch):
     # A genuine stall on the first attempt rotates (max_stall_restarts=0) instead
     # of restarting forever or escalating to needs_human.
@@ -2440,7 +2513,7 @@ def test_log_chatter_without_novel_edits_does_not_prevent_no_progress(
 
 def test_default_max_runtime_s_halts_runaway_attempt(store, worktree, harness, tmp_path, monkeypatch):
     # Default config sets a runtime cap so a runaway attempt cannot loop forever
-    # even when it keeps making novel edits.
+    # even when it keeps making novel edits: those get three times the cap, no more.
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     behaviors: list[Any] = []
@@ -2450,8 +2523,8 @@ def test_default_max_runtime_s_halts_runaway_attempt(store, worktree, harness, t
         harness,
         scripted_launcher(behaviors),
         clock,
-        stall_secs=3600,
-        no_progress_s=3600,
+        stall_secs=100_000,
+        no_progress_s=100_000,
     )
     job_id = create_job(supervisor, worktree, write_brief(tmp_path))
 
@@ -2479,4 +2552,15 @@ def test_default_max_runtime_s_halts_runaway_attempt(store, worktree, harness, t
         for e in store.events(job_id)
         if e["type"] == "JOB_WATCHDOG" and e["payload"]["action"] == "runtime_cap"
     )
-    assert cap is not None
+    assert MAX_RUNTIME_S * 3 <= cap["payload"]["run_s"] < MAX_RUNTIME_S * 3 + 300
+
+
+def test_a_regular_expression_is_not_a_comment_that_hides_brackets():
+    # The Dec 2026 false alarm: a finished job waited for a person because of this correct line.
+    line = "if (/\\/api\\/telemetry\\//.test(p)) return fulfil({ json: { jobs: [] } });\n"
+    assert files_half_copied({"a.spec.ts": ("", line)}) == []
+    assert files_half_copied({"a.spec.ts": ("", "const x = p.replace(/[/(]+/g, '');\nconst y = (a / b) / (c);\n")}) == []
+    # A block that really is cut off is still found, and the file is named.
+    cut = {"a.ts": ("", "if (/x\\//.test(p)) {\n  run();\n")}
+    assert files_half_copied(cut) == ["a.ts"]
+    assert detect_weak_model_artifacts("", files=cut) == ["half_copied_block_unbalanced_brackets: a.ts"]

@@ -7,12 +7,12 @@ import time
 import pytest
 
 from curator import store as store_mod
-from curator.store import Store
+from curator.store import _MIGRATIONS, Store
 
 
 def test_migrations_apply_in_order_and_record_version(tmp_path):
     store = Store(tmp_path / "curator.db")
-    assert store.schema_version == 18
+    assert store.schema_version == len(_MIGRATIONS)
     tables = {row["name"] for row in store.fetchall("SELECT name FROM sqlite_master WHERE type='table'")}
     for required in (
         "providers",
@@ -42,6 +42,22 @@ def test_migrations_apply_in_order_and_record_version(tmp_path):
         "task_file_items",
     ):
         assert required in tables
+    # Migration 021 adds the work-done tally columns; the tally itself is
+    # computed on read, so no aggregate table is stored. Migration 022 adds
+    # the project (repository) column a job saves at creation.
+    job_columns = {row["name"] for row in store.fetchall("PRAGMA table_info(jobs)")}
+    for column in (
+        "commits_on_finish",
+        "lines_added_on_finish",
+        "lines_removed_on_finish",
+        "files_changed_on_finish",
+        "work_seconds_on_finish",
+        "work_excluded_shas_json",
+        "work_stats_backfilled",
+        "plan_item",
+        "project",
+    ):
+        assert column in job_columns
     store.close()
 
 
@@ -53,10 +69,14 @@ def test_migrations_are_idempotent_on_reopen(tmp_path):
     )
     first.close()
     second = Store(path)
-    assert second.schema_version == 18
+    assert second.schema_version == len(_MIGRATIONS)
     # Migration 007: the harness column, defaulted for every pre-existing row.
     assert second.job("job_1")["worktree"] == "/w"
     assert second.job("job_1")["harness"] == "opencode"
+    # Migration 024: rejection tracking columns, NULL for pre-existing rows.
+    assert second.job("job_1")["rejection_reason"] is None
+    assert second.job("job_1")["follow_up_job_id"] is None
+    assert second.job("job_1")["continues_job_id"] is None
     second.close()
 
 

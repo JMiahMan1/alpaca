@@ -88,6 +88,19 @@ function jobStateClass(state) {
     return 'curator-ok';
 }
 
+// A stopped job that will go on by itself says when, and which try it is,
+// so an automatic continue never reads like a request for a person. Shown
+// only while asks_person is false; a job that truly waits for a person
+// never gets this badge.
+function continuesBadge(job) {
+    if (!job || job.asks_person || !job.continues_at) return '';
+    const when = new Date(job.continues_at);
+    if (Number.isNaN(when.getTime())) return '';
+    const time = when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const tryNo = (Number(job.recovery_try) || 0) + 1;
+    return `<span class="curator-pill curator-queued" title="this job goes on by itself">Goes on at ${escapeHtml(time)} (try ${tryNo})</span>`;
+}
+
 // Splits the Now card's jobs into running vs queued so the header count never
 // counts a queued job as running.
 function nowCounts(jobs) {
@@ -501,6 +514,7 @@ function renderNowItem(job, options) {
         `<span class="curator-muted">elapsed <span class="curator-elapsed" data-started-at="${escapeHtml(started)}">${elapsed}</span></span>`,
         `<span class="curator-muted">attempts ${attempts}</span>`,
         commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : '',
+        continuesBadge(job),
         (wait && !queueReason) ? `<span class="curator-pill curator-queued" title="waiting to start">${wait}</span>` : '',
     ].filter(Boolean).join(' ');
     const queuedPopover = (isQueuedState(job.state) && queueReason)
@@ -535,9 +549,47 @@ function renderNowItem(job, options) {
     <div class="curator-events d-none" id="curator-events-${id}"></div>`;
 }
 
+// The rejection block of a rejected job's card: the reason in plain words with
+// its first lines visible without a click, who rejected it and when, what work
+// was kept, a link to the job that carried on, and the one-action
+// "Fix it, keep the work" button. Jobs rejected before reasons were required
+// show "No reason was recorded"; a reason is never invented here.
+function rejectionBlock(job) {
+    if (!job || job.state !== 'rejected') return '';
+    const id = escapeHtml(job.id || '');
+    const rejection = job.rejection || {};
+    const reason = String(rejection.reason || 'No reason was recorded');
+    const by = rejection.by == null ? '' : String(rejection.by);
+    const at = rejection.at == null ? '' : String(rejection.at);
+    const follow = rejection.follow_up_job_id == null ? '' : String(rejection.follow_up_job_id);
+    const workKept = rejection.work_kept || {};
+    const keptBits = [];
+    if (workKept.branch) keptBits.push(`branch ${workKept.branch}`);
+    if (workKept.head_sha) keptBits.push(`head ${String(workKept.head_sha).slice(0, 8)}`);
+    const uncommitted = Array.isArray(workKept.uncommitted) ? workKept.uncommitted : [];
+    if (uncommitted.length) keptBits.push(`${uncommitted.length} uncommitted file(s) kept`);
+    const kept = keptBits.length
+        ? `<span class="curator-muted">work kept: ${escapeHtml(keptBits.join(', '))}</span>`
+        : '';
+    const meta = [
+        by ? `<span class="curator-muted">by ${escapeHtml(by)}</span>` : '',
+        at ? `<span class="curator-muted" title="${escapeHtml(at)}">${escapeHtml(at)}</span>` : '',
+    ].filter(Boolean).join('<span class="curator-dot">·</span>');
+    const followLink = follow
+        ? `<span class="curator-muted curator-job-link" role="link" tabindex="0" data-job-link="${escapeHtml(follow)}">continued by job ${escapeHtml(follow)}</span>`
+        : '';
+    const button = `<button type="button" class="btn btn-secondary curator-continue-btn" data-continue-job="${id}">Fix it, keep the work</button>`;
+    return `<div class="curator-rejection">
+            <div class="curator-rejection-reason" title="${escapeHtml(reason)}">${escapeHtml(reason)}</div>
+            ${meta || kept || followLink ? `<div class="curator-job-line2">${[meta, kept, followLink].filter(Boolean).join('<span class="curator-dot">·</span>')}</div>` : ''}
+            <div class="curator-now-actions">${button}</div>
+        </div>`;
+}
+
 // One Recent jobs row: state pill, title, provider badge beside the model,
 // harness, worktree basename, duration, attempts, commits, fix-ups and review
-// pills, plus the hidden events box the toggle fills.
+// pills, the rejection block when the job was rejected, plus the hidden events
+// box the toggle fills.
 function renderRecentItem(job) {
     const id = escapeHtml(job.id || '');
     const title = escapeHtml((job.title || '').trim() || job.id || '');
@@ -562,6 +614,7 @@ function renderRecentItem(job) {
         `<span class="curator-muted">${escapeHtml(runTime)}</span>`,
         `<span class="curator-muted">attempts ${attempts}</span>`,
         costPill,
+        continuesBadge(job),
     ].filter(Boolean).join('<span class="curator-dot">·</span>');
     return `<div role="button" tabindex="0" class="curator-job" data-job="${id}" title="${escapeHtml(fullModel)}">
             <div class="curator-job-line1">
@@ -570,6 +623,7 @@ function renderRecentItem(job) {
                 <span class="curator-job-badges">${commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : ''}${fixupPill}${reviewPill}${reviewBadge}</span>
             </div>
             <div class="curator-job-line2">${recentMeta}</div>
+            ${rejectionBlock(job)}
         </div>
         <div class="curator-events d-none" id="curator-events-${id}"></div>`;
 }
@@ -645,7 +699,7 @@ function jobCostPill(job) {
     const rateKind = job.would_have_cost_rate_kind;
     if (would !== null && would !== undefined) {
         const source = job.would_have_cost_source || 'unknown source';
-        const kind = rateKind || 'unknown';
+        const kind = rateKind === 'base' ? 'lowest price for the same model in the cloud' : rateKind || 'unknown';
         const title = `Would-have commercial cost (actual $0.00). Source: ${source}. Rate: ${kind}.`;
         return `<span class="curator-pill curator-cost" title="${escapeHtml(title)}">~${escapeHtml(formatUsd(would))} commercial / ${escapeHtml(formatTokens(total))} tok</span>`;
     }
@@ -723,6 +777,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {
     isQueuedState,
     jobStateLabel,
     jobStateClass,
+    continuesBadge,
     nowCounts,
     reviewLabel,
     qualityByModel,
@@ -750,6 +805,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {
     renderNowItem,
     renderRecentItem,
     renderNowSummary,
+    rejectionBlock,
 };
 
 if (typeof document !== 'undefined') {
@@ -1552,17 +1608,33 @@ if (typeof document !== 'undefined') {
                 ${tabBtn('models', 'Models & Pricing', modelsCount)}
                 ${tabBtn('providers', 'Providers & Routing', provCount)}
                 ${tabBtn('costs', 'Costs', costsCount)}
+                <button type="button" class="curator-subtab ${activeSubtab === 'lessons' ? 'active' : ''}" data-curator-subtab="lessons">Learned</button>
             </div>`;
         }
 
         /** Redraw the page, keeping the costs panel: it loads its own numbers and may be in use. */
         function drawAll(root, payload) {
             const costs = root.querySelector('[data-curator-panel="costs"]');
+            const learned = root.querySelector('[data-curator-panel="lessons"]');
             root.innerHTML = renderAll(payload);
+            if (learned && learned.childElementCount) {
+                learned.classList.toggle('d-none', activeSubtab !== 'lessons');
+                root.querySelector('[data-curator-panel="lessons"]').replaceWith(learned);
+            }
             if (costs && costs.childElementCount) {
                 costs.classList.toggle('d-none', activeSubtab !== 'costs');
                 root.querySelector('[data-curator-panel="costs"]').replaceWith(costs);
+            } else if (activeSubtab === 'costs') {
+                loadCosts(true);
             }
+        }
+
+        function showSubtab(id) {
+            activeSubtab = id;
+            const root = document.getElementById(ROOT_ID);
+            if (!root) return;
+            root.querySelectorAll('[data-curator-subtab]').forEach((b) => b.classList.toggle('active', b.getAttribute('data-curator-subtab') === id));
+            root.querySelectorAll('[data-curator-panel]').forEach((p) => p.classList.toggle('d-none', p.getAttribute('data-curator-panel') !== id));
         }
 
         function renderAll(payload) {
@@ -1594,7 +1666,8 @@ if (typeof document !== 'undefined') {
                     ${renderPreview()}
                     ${renderRoutes(health, routes, pricingSummary)}
                 </div>
-                <div class="curator-panel ${activeSubtab === 'costs' ? '' : 'd-none'}" data-curator-panel="costs"></div>`;
+                <div class="curator-panel ${activeSubtab === 'costs' ? '' : 'd-none'}" data-curator-panel="costs"></div>
+                <div class="curator-panel ${activeSubtab === 'lessons' ? '' : 'd-none'}" data-curator-panel="lessons"></div>`;
         }
 
         function renderRoutes(health, rows, pricingSummary) {
@@ -1735,21 +1808,24 @@ if (typeof document !== 'undefined') {
             const queryStart = hash.indexOf('?');
             if (queryStart === -1) return;
             const params = new URLSearchParams(hash.slice(queryStart + 1));
-            if (params.has('period')) costsState.period = params.get('period');
-            if (params.has('breakdown')) costsState.breakdown = params.get('breakdown');
-            if (params.has('from')) costsState.fromDate = params.get('from');
-            if (params.has('to')) costsState.toDate = params.get('to');
-            if (params.has('filter_type') && params.has('filter_value')) {
-                costsState.filter = { type: params.get('filter_type'), value: params.get('filter_value') };
-            }
+            costsState.period = params.get('period') || '7d';
+            costsState.breakdown = params.get('breakdown') || 'day';
+            costsState.fromDate = params.get('from') || costsState.fromDate;
+            costsState.toDate = params.get('to') || costsState.toDate;
+            costsState.filter = params.has('filter_type') && params.has('filter_value')
+                ? { type: params.get('filter_type'), value: params.get('filter_value') }
+                : null;
         }
 
         window.addEventListener('hashchange', () => {
             if (window.location.hash.startsWith('#costs')) {
                 parseCostsUrlParams();
+                showSubtab('costs');
                 loadCosts(true);
             }
         });
+
+        let costsRequest = 0;
 
         async function loadCosts(showLoading = true) {
             const root = document.getElementById(ROOT_ID);
@@ -1759,15 +1835,21 @@ if (typeof document !== 'undefined') {
             if (showLoading) {
                 container.innerHTML = renderCostsLoading();
             }
+            const request = ++costsRequest;
+            container.setAttribute('aria-busy', 'true');
 
             try {
                 const query = buildCostsQueryParams();
                 const data = await getJson(`costs?${query}`);
+                // A slower answer to an earlier choice must not replace the newest one.
+                if (request !== costsRequest) return;
                 renderCostsPanel(container, data);
             } catch (err) {
+                if (request !== costsRequest) return;
                 container.innerHTML = renderCostsError(err.message);
                 container.querySelector('[data-costs-retry]').addEventListener('click', () => loadCosts(true));
             }
+            container.removeAttribute('aria-busy');
         }
 
         function renderCostsLoading() {
@@ -2134,6 +2216,45 @@ if (typeof document !== 'undefined') {
             if (failure) setStatus(failure);
         }
 
+        // "Fix it, keep the work": one action makes the follow-up job that
+        // goes on in the rejected job's worktree with its reason. Twice gives
+        // one job; the API says so and the status repeats it.
+        async function doContinue(jobId) {
+            let failure = '';
+            let status = '';
+            try {
+                const res = await getJson(`jobs/${encodeURIComponent(jobId)}/continue`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: '{}',
+                });
+                if (res && res.existing) {
+                    status = `Job ${res.job_id} already continues this work.`;
+                } else if (res && res.job_id) {
+                    status = `Follow-up job ${res.job_id} queued with the reason and the work kept.`;
+                }
+            } catch (err) {
+                failure = `Continue failed: ${err.message}`;
+            }
+            await load(true);
+            if (failure) setStatus(failure);
+            else if (status) setStatus(status);
+        }
+
+        // Jump to another job's row in the recent list (the follow-up link of
+        // a rejection). When the job is not in the loaded list, say so.
+        function jumpToJob(jobId) {
+            if (!jobId) return;
+            const row = document.querySelector(`[data-job="${CSS.escape(jobId)}"]`);
+            if (row && typeof row.scrollIntoView === 'function') {
+                row.scrollIntoView({ block: 'center' });
+                row.classList.add('curator-job-flash');
+                setTimeout(() => row.classList.remove('curator-job-flash'), 2000);
+            } else {
+                setStatus(`Job ${jobId} is not in the recent list.`);
+            }
+        }
+
         async function doReview(jobId, decision) {
             const noteInput = document.querySelector(`[data-review-note="${CSS.escape(jobId)}"]`);
             const note = noteInput ? noteInput.value : '';
@@ -2393,15 +2514,13 @@ if (typeof document !== 'undefined') {
             const subtabBtn = target.closest('[data-curator-subtab]');
             if (subtabBtn) {
                 event.preventDefault();
-                activeSubtab = subtabBtn.getAttribute('data-curator-subtab') || 'jobs';
-                const root = document.getElementById(ROOT_ID);
-                if (root) {
-                    root.querySelectorAll('[data-curator-subtab]').forEach((b) => b.classList.toggle('active', b.getAttribute('data-curator-subtab') === activeSubtab));
-                    root.querySelectorAll('[data-curator-panel]').forEach((p) => p.classList.toggle('d-none', p.getAttribute('data-curator-panel') !== activeSubtab));
-                }
+                showSubtab(subtabBtn.getAttribute('data-curator-subtab') || 'jobs');
+                if (activeSubtab === 'lessons') window.CuratorLessons.load(document.querySelector('[data-curator-panel="lessons"]'));
                 if (activeSubtab === 'costs') {
-                    parseCostsUrlParams();
+                    updateUrlFromCostsState();
                     loadCosts(true);
+                } else if (window.location.hash.startsWith('#costs')) {
+                    history.replaceState(null, '', '#curator');
                 }
                 return;
             }
@@ -2476,6 +2595,23 @@ if (typeof document !== 'undefined') {
                     return;
                 }
                 armCancel(jobId, cancelBtn);
+                return;
+            }
+            const continueBtn = target.closest('[data-continue-job]');
+            if (continueBtn) {
+                event.preventDefault();
+                event.stopPropagation();
+                const jobId = continueBtn.getAttribute('data-continue-job');
+                if (!jobId) return;
+                continueBtn.disabled = true;
+                await doContinue(jobId);
+                return;
+            }
+            const jobLink = target.closest('[data-job-link]');
+            if (jobLink) {
+                event.preventDefault();
+                event.stopPropagation();
+                jumpToJob(jobLink.getAttribute('data-job-link'));
                 return;
             }
             const previewRun = target.closest('#curator-preview-run');
@@ -2597,6 +2733,10 @@ if (typeof document !== 'undefined') {
         document.addEventListener('tabChanged', (event) => {
             activeTab = event.detail || '';
             if (activeTab === 'curator') {
+                if (window.location.hash.startsWith('#costs')) {
+                    parseCostsUrlParams();
+                    showSubtab('costs');
+                }
                 load(true);
                 schedulePoll();
             } else {

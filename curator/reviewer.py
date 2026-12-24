@@ -11,18 +11,26 @@ for human inspection.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
+import logging
 import re
 import shlex
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
+from .checks import detect_test_failure_in_report
 from .own_changes import comparison_point, own_commits
+from .pi_client import iso_to_epoch
 from .policy import Constraints, bootstrap_scores, select
 from .probes import RouteProbeState
 from .scoring import STRENGTH_ORDER, family_of_route
-from .store import is_route_cooling
+from .store import epoch_to_iso, get_cooling_routes
+
+log = logging.getLogger("curator.reviewer")
 
 #: At most this many AI fixup rounds are queued for one job before escalating
 #: to human review. Keeps the automatic fixup loop bounded.
@@ -38,9 +46,19 @@ MAX_REVIEWER_ATTEMPTS = 5
 #: Default timeout (seconds) for one AI reviewer run. A large change takes a good
 #: model longer than the 7 minutes this used to be: it reads files on its own.
 DEFAULT_REVIEWER_TIMEOUT_S = 900.0
+#: A reviewer gets this many times what it usually needs (three of four of its
+#: finished reviews), within these bounds. Half of all reviews end in under a
+#: minute, yet a stuck one was waited for 15 minutes each time (Dec 2026).
+REVIEWER_PACE_FACTOR = 3.0
+REVIEWER_MIN_TIMEOUT_S = 300.0
+REVIEWER_PACE_MIN_COUNT = 5
+#: A reviewer that failed this often in a day, and more often than it answered, is asked last.
+REVIEWER_FAILS_MIN = 4
 #: Time for a reviewer to restate its prose review as JSON, and how much it gets.
 RESTATE_TIMEOUT_S = 120.0
 RESTATE_MAX_CHARS = 20_000
+#: Time for a reviewer that stopped without a verdict to give it, in its own session.
+FINISH_TIMEOUT_S = 240.0
 
 #: Probe states that mean a route is not a viable independent reviewer right now.
 _UNHEALTHY_PROBE_STATES = frozenset(
@@ -49,6 +67,36 @@ _UNHEALTHY_PROBE_STATES = frozenset(
 
 #: Event payload keys used by the fixup loop.
 FIXUP_ROUND_KEY = "fixup_round"
+
+
+def reviewer_timeout(store: Any, native_id: str) -> float:
+    """How long this reviewer may take, from its own finished reviews of the last two weeks."""
+    rows = store.fetchall(
+        "SELECT json_extract(payload_json, '$.seconds') AS s FROM job_events"
+        " WHERE type IN ('AI_REVIEW_APPROVED', 'AI_REVIEW_FINDINGS')"
+        " AND json_extract(payload_json, '$.reviewer_model')=? AND created_at>=? AND s IS NOT NULL",
+        (native_id, epoch_to_iso(time.time() - 14 * 86400)),
+    )
+    seconds = sorted(float(row["s"]) for row in rows)
+    if len(seconds) < REVIEWER_PACE_MIN_COUNT:
+        return DEFAULT_REVIEWER_TIMEOUT_S
+    usual = seconds[min(len(seconds) - 1, len(seconds) * 3 // 4)]
+    return min(DEFAULT_REVIEWER_TIMEOUT_S, max(REVIEWER_MIN_TIMEOUT_S, usual * REVIEWER_PACE_FACTOR))
+
+
+def failing_reviewers(store: Any) -> set[str]:
+    """Reviewers that gave no usable answer more often than one, over the last day.
+
+    They stay usable, behind the others. A launch fault (``OSError``) is ours, not the model's.
+    """
+    rows = store.fetchall(
+        "SELECT json_extract(payload_json, '$.reviewer_model') AS model,"
+        " SUM(type='AI_REVIEW_FALLBACK') AS failed, SUM(type<>'AI_REVIEW_FALLBACK') AS answered FROM job_events"
+        " WHERE type IN ('AI_REVIEW_FALLBACK', 'AI_REVIEW_APPROVED', 'AI_REVIEW_FINDINGS', 'AI_REVIEW_WEAK')"
+        " AND created_at>=? AND COALESCE(json_extract(payload_json, '$.reason'), '')<>'OSError' GROUP BY model",
+        (epoch_to_iso(time.time() - 86400),),
+    )
+    return {str(r["model"]) for r in rows if r["failed"] >= REVIEWER_FAILS_MIN and r["failed"] > r["answered"]}
 
 
 def _native_id(route: Any) -> str:
@@ -67,6 +115,132 @@ def _rate(route: Any) -> float:
 def _healthy(route: Any) -> bool:
     state = str(route.get("health") or route.get("state") or "ok").lower()
     return state not in {"unavailable", "rate_limited", "quota_exhausted", "paid_only", "safety_blocked"}
+
+
+def _filter_independent_candidates(
+    routes: list[dict[str, Any]],
+    authors: set[str],
+    privacy: str,
+    is_healthy_probe: callable,
+    store: Any,
+    *,
+    exclude_authors: bool = True,
+    cooling_route_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Filter routes for independent reviewer candidates.
+
+    Applies privacy, free, healthy, not cooling, native-required, and (when
+    ``exclude_authors``) the author exclusion. The normal rank path keeps the
+    author filter at the end so its "below-author" semantics are unchanged;
+    the 30-minute takeover path wants the author excluded up front.
+
+    Cooling is checked in one pass: the caller may pass ``cooling_route_ids``
+    (a set of route ids already cooling) to avoid one query per route.
+    """
+    cooling = set(get_cooling_routes(store)) if cooling_route_ids is None else cooling_route_ids
+    candidates: list[dict[str, Any]] = []
+    for route in routes:
+        native = _native_id(route)
+        if not native:
+            continue
+        if exclude_authors and native in authors:
+            continue
+        if not bool(route.get("free")):
+            continue
+        if privacy == "private" and str(route.get("privacy_class") or "") != "local":
+            continue
+        if not is_healthy_probe(route):
+            continue
+        if str(route.get("id") or "") in cooling:
+            continue
+        candidates.append(route)
+    return candidates
+
+
+def _dedupe_by_native_id(routes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """De-duplicate routes by native_id, preserving order."""
+    seen: set[str] = set()
+    deduped: list[dict[str, Any]] = []
+    for route in routes:
+        native = _native_id(route)
+        if native and native not in seen:
+            seen.add(native)
+            deduped.append(route)
+    return deduped
+
+
+def _effective_rating(entry: tuple[float | None, float, int]) -> float:
+    """Effective review score: family prior when rating is unknown (None).
+
+    Measured 0.0 stays measured; only a missing rating falls back to the family prior.
+    """
+    rating, family_prior, _samples = entry
+    return family_prior if rating is None else rating
+
+
+def _build_rating_lookup(roster: Any) -> tuple[dict[str, tuple[float | None, float, int]], dict[str, tuple[float | None, float, int]]]:
+    """Build route_id- and native_id-keyed review rating lookups in one pass.
+
+    Returns ``(by_route, by_native)`` where each value is
+    ``(rating, family_prior, samples)``:
+
+    - ``rating`` is the card's review score, or ``None`` when the card carries no
+      review rating at all (unknown),
+    - ``family_prior`` is the prior used only when the rating is unknown,
+    - ``samples`` is the number of held-up/rejected review rows behind the score.
+
+    The route_id-keyed dict lets the same model name from different providers
+    each get its own entry. The native_id-keyed dict keeps the best effective
+    rating across a model's cards (the author block only needs one entry).
+    """
+    by_route: dict[str, tuple[float | None, float, int]] = {}
+    by_native: dict[str, tuple[float | None, float, int]] = {}
+    if roster is None:
+        return by_route, by_native
+    for card in roster.get_all_cards().values():
+        rating = card.get_rating("review")
+        detail = card.get_rating_detail("review")
+        family_prior = 0.0
+        samples = 0
+        if detail:
+            if detail.get("family_prior") is not None:
+                family_prior = float(detail["family_prior"])
+            try:
+                samples = int(detail.get("samples", 0))
+            except (TypeError, ValueError):
+                samples = 0
+        entry = (rating, family_prior, samples)
+        rid = str(card.route_id or "")
+        if rid:
+            by_route[rid] = entry
+        native = str(card.native_id or "")
+        if native:
+            prev = by_native.get(native)
+            if prev is None or _effective_rating(entry) > _effective_rating(prev):
+                by_native[native] = entry
+    return by_route, by_native
+
+
+def _get_review_rating(lookup: dict[str, tuple[float | None, float, int]], route_id: str) -> float:
+    """Get the effective review rating for a route_id.
+
+    Family prior is preferred only when the card carries no measured rating,
+    so a measured 0.0 stays a measured 0.0. Unknown route_ids (absent from the
+    roster) return 0.0.
+    """
+    entry = lookup.get(route_id)
+    if entry is None:
+        return 0.0
+    return _effective_rating(entry)
+
+
+def _is_unproven(lookup: dict[str, tuple[float | None, float, int]], route: dict[str, Any]) -> bool:
+    """Whether a route carries no measured review evidence (samples <= 0)."""
+    entry = lookup.get(str(route.get("id") or ""))
+    if entry is None:
+        return True
+    rating, _prior, samples = entry
+    return rating is None or samples <= 0
 
 
 def _author_model(curator: Any, job: dict[str, Any]) -> str:
@@ -110,15 +284,42 @@ def author_models(curator: Any, job: dict[str, Any]) -> set[str]:
     return models
 
 
+def takeover_from_events(store: Any, job_id: str) -> dict[str, Any] | None:
+    """Read back the last REVIEWER_SELECTED_AFTER_WAIT event for a job.
+
+    Returns the event's payload dict, or None when no such event exists.
+    """
+    if store is None or not job_id:
+        return None
+    rows = store.fetchall(
+        "SELECT payload_json FROM job_events"
+        " WHERE job_id=? AND type='REVIEWER_SELECTED_AFTER_WAIT'"
+        " ORDER BY sequence DESC LIMIT 1",
+        (job_id,),
+    )
+    if not rows:
+        return None
+    try:
+        payload = json.loads(rows[0]["payload_json"] or "{}")
+    except (ValueError, TypeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+#: How long a job waits for a reviewer rated at least like its author.
+REVIEWER_WAIT_SECONDS = 30 * 60
+
+
 def rank_reviewer_routes(
     curator: Any, job: dict[str, Any], *, limit: int = MAX_REVIEWER_ATTEMPTS
 ) -> list[dict[str, Any]]:
-    """Rank independent reviewer candidates for one job.
+    """Rank independent reviewer candidates for one job by review rating.
 
-    Returns up to ``limit`` route dicts, highest-rated healthy independent
-    route first. The job's author model is excluded when other candidates
-    exist. Privacy is strictly enforced: a private job only ever sees local
-    routes, so no hosted fallback leak.
+    Returns up to ``limit`` route dicts: first the models whose approval can finish
+    the job (strong, with measured reviews), the best rated first; then the others
+    rated at least like the author. The author never reviews its own job. A private
+    job only ever sees local routes. With nobody left the job waits (empty list),
+    and after ``REVIEWER_WAIT_SECONDS`` takes the best independent model there is.
 
     Candidates come from ``policy.select`` with ``kind='reasoning_planning'``,
     ``free_only=True`` and real ``bootstrap_scores``. Routes whose probe state
@@ -126,9 +327,13 @@ def rank_reviewer_routes(
     are filtered out, and routes with a verified ok probe state
     (``tool_state == 'ok'`` or ``text_state == 'ok'``) are boosted ahead of
     unknown-probe routes while preserving policy ranking within each group.
+    Then sorted by review rating (descending).
     """
     authors = author_models(curator, job)
     privacy = str(job.get("privacy") or "private")
+
+    # Get roster once at the start for efficient lookups
+    roster = getattr(curator, "roster", None)
 
     constraints = Constraints(
         kind="reasoning_planning",
@@ -136,12 +341,21 @@ def rank_reviewer_routes(
         privacy=privacy,
     )
     routes = list(curator.catalog.routes())
+
+    # One probe-state pass for everything: the policy call, the health helpers,
+    # and the verified/unknown boost all read this single dict. A route without
+    # a state in it falls back to a default probe state, as before.
+    probe_states = curator._probe_states(routes) if hasattr(curator, "_probe_states") else {}
+
+    # One cooling query for the whole set, not one per route.
+    cooling_route_ids = set(get_cooling_routes(curator.store))
+
     try:
         selection = select(
             curator.store,
             constraints,
             routes,
-            curator._probe_states(routes),
+            probe_states,
             bootstrap_scores(curator.store, routes),
         )
     except Exception:
@@ -151,12 +365,9 @@ def rank_reviewer_routes(
     if selection is not None:
         ranked = [candidate.route for candidate in selection.ranked]
 
-    probes = getattr(curator, "probes", None)
-
     def probe_state(route_id: str) -> RouteProbeState:
-        if probes is None:
-            return RouteProbeState(route_id=route_id)
-        return probes.state_for(str(route_id))
+        state = probe_states.get(str(route_id))
+        return state if state is not None else RouteProbeState(route_id=route_id)
 
     def probe_state_name(route: dict[str, Any]) -> str:
         state = probe_state(str(route.get("id") or ""))
@@ -169,15 +380,11 @@ def rank_reviewer_routes(
         state = probe_state(str(route.get("id") or ""))
         return str(state.tool_state) == "ok" or str(state.text_state) == "ok"
 
-    candidates: list[dict[str, Any]] = []
-    for route in ranked:
-        if privacy == "private" and str(route.get("privacy_class") or "") != "local":
-            continue
-        if not bool(route.get("free")):
-            continue
-        if not is_healthy_probe(route) or is_route_cooling(curator.store, str(route.get("id") or "")):
-            continue
-        candidates.append(route)
+    candidates: list[dict[str, Any]] = _filter_independent_candidates(
+        ranked, authors, privacy, is_healthy_probe, curator.store,
+        exclude_authors=False,
+        cooling_route_ids=cooling_route_ids,
+    )
 
     # Last-resort scan so a test-only catalog still gets reviewers when the
     # full policy chain returned nothing. When the job is private, never return
@@ -205,33 +412,157 @@ def rank_reviewer_routes(
     verified = [r for r in candidates if is_verified_ok(r)]
     unknown = [r for r in candidates if not is_verified_ok(r)]
     ordered = verified + unknown
-    ordered.sort(key=lambda route: not is_strong_reviewer(route))
+
+    failing = failing_reviewers(curator.store)
+
+    # Build efficient rating lookup with family_prior (Point 3: one pass, O(1) lookups)
+    by_route, by_native = _build_rating_lookup(roster) if roster else ({}, {})
+
+    # Get author's review rating from roster (if available), using family prior if unknown
+    # Fall back to family prior only when rating is absent (None), keeping measured 0.0 distinct
+    author_review_rating = 0.0
+    if roster:
+        for author_native_id in authors:
+            entry = by_native.get(author_native_id)
+            if entry is not None:
+                author_rating = _effective_rating(entry)
+                if author_rating > author_review_rating:
+                    author_review_rating = author_rating
+
+    # Sort by review rating (descending), drop models rated below author.
+    # If roster is unavailable, fall back to old strong-first order (strong reviewers first).
+    if roster:
+        def review_rating(route: dict[str, Any]) -> float:
+            return _get_review_rating(by_route, str(route.get("id") or ""))
+
+        # First the reviewers whose approval finishes the job (a weak one's answer
+        # needs a second review), the best rated first. One that keeps failing stays
+        # usable, behind the others.
+        def settles(route: dict[str, Any]) -> bool:
+            return is_strong_reviewer(route) and not _is_unproven(by_route, route)
+
+        ordered.sort(key=lambda route: (_native_id(route) in failing, not settles(route), -review_rating(route)))
+
+        # Gather unproven candidates BEFORE the below-author drop: a route is
+        # unproven when the roster card carries no measured review samples.
+        is_small_fix = bool(job.get("small_fix"))
+        unproven: list[dict[str, Any]] = []
+        if is_small_fix:
+            for route in ordered:
+                if not bool(route.get("free")):
+                    continue
+                if _native_id(route) in authors:
+                    continue
+                if _is_unproven(by_route, route):
+                    unproven.append(route)
+
+        # A model rated below the author waits for a better one, unless it is strong
+        # and proven: the best rated reviewer writes most of the code, and each of its
+        # jobs would wait half an hour for nobody.
+        ordered = [r for r in ordered if settles(r) or review_rating(r) >= author_review_rating]
+
+        # Exploration: 1 in 10 reviews goes to most promising unproven free model
+        # (small changes only). Use stable hash from job id, not random (Point 4).
+        if is_small_fix and unproven:
+            job_id = str(job.get("id") or "")
+            if job_id:
+                hash_val = int(hashlib.md5(job_id.encode()).hexdigest()[:8], 16)
+                if (hash_val % 10) == 0:  # 1 in 10
+                    # Move the top unproven to front even if it sits below the author
+                    top_unproven = unproven[0]
+                    if top_unproven in ordered:
+                        ordered.remove(top_unproven)
+                    ordered.insert(0, top_unproven)
+    else:
+        # Fallback: old strong-first order. Log once per process.
+        if not getattr(rank_reviewer_routes, "_fallback_logged", False):
+            log.warning("Roster unavailable; reviewer selection falling back to strong-first order")
+            rank_reviewer_routes._fallback_logged = True
+        ordered.sort(key=lambda route: (not is_strong_reviewer(route), _native_id(route) in failing))
 
     # Exclude the author model when other candidates exist.
+    # Authors are native_ids from HEARTBEAT/DONE events
     result: list[dict[str, Any]] = []
     others = [r for r in ordered if _native_id(r) not in authors]
     if others:
         result.extend(others)
-    elif ordered:
-        # The author is the only candidate: keep it rather than returning none.
-        result.extend(ordered)
+    # If no others, return empty (wait) - do not accept weaker reviewer
+    # Point 8: After 30 minutes without a better model, take the best independent model
+    # and note it in the job event, so the wait is not infinite.
+    # Use the persisted job row's updated_at (when it entered awaiting_review) and curator's clock.
+    # Restore any prior takeover event first: a restarted job keeps its recorded decision.
+    prior_takeover = takeover_from_events(getattr(curator, "store", None), str(job.get("id") or ""))
+    if prior_takeover is not None:
+        job["reviewer_selected_after_wait"] = True
+        if prior_takeover.get("native_id"):
+            job["reviewer_model_selected"] = str(prior_takeover["native_id"])
+        with contextlib.suppress(TypeError, ValueError):
+            job["reviewer_wait_minutes"] = int(prior_takeover.get("wait_minutes") or 0)
 
-    # De-duplicate by native_id while preserving order.
-    seen: set[str] = set()
-    deduped: list[dict[str, Any]] = []
-    for route in result:
-        native = _native_id(route)
-        if native and native not in seen:
-            seen.add(native)
-            deduped.append(route)
+    if "reviewer_wait_started" not in job:
+        # First call for this job: use updated_at if available (set when state -> awaiting_review)
+        job["reviewer_wait_started"] = job.get("updated_at") or job.get("started_at")
 
-    if limit is not None:
-        try:
-            bounded = max(1, int(limit))
-        except (TypeError, ValueError):
-            bounded = MAX_REVIEWER_ATTEMPTS
-        deduped = deduped[:bounded]
-    return deduped
+    wait_seconds = 0.0
+    if job.get("reviewer_wait_started"):
+        now = getattr(curator, "clock", time.time)()
+        wait_seconds = max(0.0, now - (iso_to_epoch(job["reviewer_wait_started"]) or now))
+
+    if result or wait_seconds < REVIEWER_WAIT_SECONDS:
+        # A good enough reviewer is there, or it is still worth waiting for one.
+        result = _dedupe_by_native_id(result)
+        if limit is not None:
+            try:
+                bounded = max(1, int(limit))
+            except (TypeError, ValueError):
+                bounded = MAX_REVIEWER_ATTEMPTS
+        return result[:bounded]
+    else:
+        # Waited long enough: take the best independent model.
+        # Use the same filtering logic as the normal path (Point 2)
+        job_id = str(job.get("id") or "")
+        independent_candidates = _filter_independent_candidates(
+            routes, authors, privacy, is_healthy_probe, curator.store,
+            cooling_route_ids=cooling_route_ids,
+        )
+
+        if independent_candidates:
+            # Sort by review rating using efficient lookup (Point 3)
+            independent_candidates.sort(
+                key=lambda r: (_native_id(r) in failing, -_get_review_rating(by_route, str(r.get("id") or "")))
+            )
+            chosen = independent_candidates[0]
+            if prior_takeover is not None:
+                # Keep the recorded decision: the stable event stays the reason.
+                job["reviewer_model_selected"] = str(prior_takeover.get("native_id") or chosen.get("native_id", "unknown"))
+                job["reviewer_wait_minutes"] = job.get("reviewer_wait_minutes") if job.get("reviewer_wait_minutes") is not None else int(wait_seconds / 60)
+            else:
+                # Note the event that we took the best independent model after 30 min wait
+                job["reviewer_model_selected"] = chosen.get("native_id", "unknown")
+                job["reviewer_selected_after_wait"] = True
+                job["reviewer_wait_minutes"] = int(wait_seconds / 60)
+                # Persist the event to store (Point 1). Dedupe key makes repeat
+                # takeovers a no-op so the original reason never double-reports.
+                if job_id and getattr(curator, "store", None) is not None:
+                    curator.store.append_event(
+                        job_id,
+                        "REVIEWER_SELECTED_AFTER_WAIT",
+                        {"native_id": chosen.get("native_id", "unknown"), "wait_minutes": job["reviewer_wait_minutes"]},
+                        dedupe_key=f"reviewer-takeover:{job_id}",
+                    )
+
+            # De-duplicate by native_id while preserving order.
+            deduped = _dedupe_by_native_id(independent_candidates)
+        else:
+            # No independent candidates available either
+            deduped = _dedupe_by_native_id(result)
+
+        if limit is not None:
+            try:
+                bounded = max(1, int(limit))
+            except (TypeError, ValueError):
+                bounded = MAX_REVIEWER_ATTEMPTS
+        return deduped[:bounded]
 
 
 #: Families whose approval may finish a job. A weaker model may still report
@@ -247,18 +578,53 @@ def is_strong_reviewer(route: dict[str, Any]) -> bool:
     return any(family in name for family in STRONG_REVIEW_FAMILIES)
 
 
+def _is_unproven_route(curator: Any, route: dict[str, Any]) -> bool:
+    """Whether a route carries no measured review evidence (samples <= 0).
+
+    A route missing from the roster is treated as proven: with no roster there
+    is no review evidence at all, and the legacy strong-or-private path must
+    not be blocked by an absent card. No roster at all is the same. Only a
+    measured card with samples == 0 (the family prior with no reviews behind
+    it) is unproven.
+    """
+    roster = getattr(curator, "roster", None)
+    if roster is None:
+        return False
+    get_card = getattr(roster, "get_card_by_route", None)
+    card = get_card(str(route.get("id") or "")) if callable(get_card) else None
+    if card is None:
+        return False
+    detail = card.get_rating_detail("review")
+    if not detail:
+        return False
+    try:
+        samples = int(detail.get("samples", 0))
+    except (TypeError, ValueError):
+        samples = 0
+    return samples <= 0
+
+
 def approval_counts(curator: Any, job: dict[str, Any], route: dict[str, Any]) -> bool:
     """Whether this reviewer's approval may finish the job.
 
-    A strong reviewer always counts. A weaker one counts only when waiting is
-    pointless: a private job (local models only), or a catalog without a strong
-    free model other than the author.
+    A strong reviewer with measured reviews always counts. A weaker or unproven
+    one counts only when waiting is pointless: no other model that could review
+    this job is both strong and proven. A private job knows local models only,
+    so there strength is not asked for.
     """
-    if is_strong_reviewer(route) or str(job.get("privacy") or "private") == "private":
+    private = str(job.get("privacy") or "private") == "private"
+
+    def settles(candidate: dict[str, Any]) -> bool:
+        return (private or is_strong_reviewer(candidate)) and not _is_unproven_route(curator, candidate)
+
+    if settles(route):
         return True
     authors = author_models(curator, job)
     return not any(
-        bool(other.get("free")) and is_strong_reviewer(other) and _native_id(other) not in authors
+        bool(other.get("free"))
+        and _native_id(other) not in authors
+        and (not private or str(other.get("privacy_class") or "") == "local")
+        and settles(other)
         for other in curator.catalog.routes()
     )
 
@@ -347,6 +713,7 @@ def collect_review_context(
     *,
     commit_sha: str | None = None,
     repo_dir: str | None = None,
+    checks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Read the brief, the committed diff, recent commits, and the worker report.
 
@@ -390,9 +757,14 @@ def collect_review_context(
     report: dict[str, Any] = {}
     if report_path:
         try:
-            report = json.loads(Path(report_path).read_text(encoding="utf-8"))
+            loaded = json.loads(Path(report_path).read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                report = loaded
         except (OSError, ValueError):
             report = {}
+
+    # Lines that say tests failed or did not run: they belong in the prompt.
+    test_failure_flags = detect_test_failure_in_report(report)
 
     return {
         "brief": brief,
@@ -401,11 +773,26 @@ def collect_review_context(
         "report": report,
         "base_sha": base_sha,
         "commit_sha": commit_sha or "",
+        "test_failure_flags": test_failure_flags,
+        "checks": checks or [],
     }
 
 
 def build_review_prompt(ctx: dict[str, Any]) -> str:
     """Ask the reviewer for strict JSON only: verdict, summary, issues."""
+    test_failure_flags = ctx.get("test_failure_flags") or []
+    flags_block = "\n".join(f"- {flag}" for flag in test_failure_flags) if test_failure_flags else "none flagged"
+    checks = ctx.get("checks") or []
+    checks_block = ""
+    if checks:
+        checks_block = "## Project checks\n"
+        for check in checks:
+            name = check.get("name", "unnamed")
+            passed = check.get("passed")
+            seconds = check.get("seconds", 0)
+            result_status = "passed" if passed is True else ("failed" if passed is False else "unavailable")
+            checks_block += f"- **{name}**: {result_status} ({seconds}s)\n"
+        checks_block += "\n"
     prompt = (
         "You are an independent reviewer. Review the committed diff against the brief below.\n"
         "Reply with STRICT JSON only and nothing else:\n"
@@ -417,8 +804,12 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
         f"## Brief (truncated to {BRIEF_MAX_CHARS} chars)\n{ctx.get('brief', '')}\n\n"
         f"## Git diff {ctx.get('base_sha', '')}..{ctx.get('commit_sha', 'HEAD')}\n{ctx.get('diff', '')}\n\n"
         f"## Git log\n{ctx.get('log', '')}\n\n"
+        f"## Test-failure signals from the worker report\n{flags_block}\n\n"
+        f"{checks_block}"
         f"## Worker report\n{json.dumps(ctx.get('report', {}), sort_keys=True)}\n"
     )
+    # Before the brief: a long diff cuts the end of the prompt off.
+    prompt = prompt.replace("\n\n## Brief ", f"{ctx.get('lessons', '')}\n\n## Brief ", 1)
     raw = prompt.encode("utf-8")
     if len(raw) <= PROMPT_MAX_BYTES:
         return prompt
@@ -428,14 +819,36 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
     )
 
 
+VERDICT_FORM = (
+    '{"verdict": "approved" | "needs_fixes" | "rejected" | "unclear", "summary": "<1-2 sentences>",'
+    ' "issues": [{"severity": "high"|"medium"|"low", "file": "<path>", "detail": "<bug and required fix>"}]}'
+)
+
+
 def build_restate_prompt(review: str) -> str:
     """Ask for the JSON form of a review that was written as prose."""
     return (
         "Below is a finished code review. Restate it as STRICT JSON only, nothing else. Add no finding and drop none."
         " If the review reaches no clear decision, use \"unclear\" as the verdict.\n"
-        '{"verdict": "approved" | "needs_fixes" | "rejected" | "unclear", "summary": "<1-2 sentences>",'
-        ' "issues": [{"severity": "high"|"medium"|"low", "file": "<path>", "detail": "<bug and required fix>"}]}\n\n'
-        f"## Review\n{review.strip()[-RESTATE_MAX_CHARS:]}\n"
+        f"{VERDICT_FORM}\n\n## Review\n{review.strip()[-RESTATE_MAX_CHARS:]}\n"
+    )
+
+
+def build_finish_prompt() -> str:
+    """For the reviewer that read the work and stopped without a verdict."""
+    return (
+        "You stopped before giving the verdict of this review. Give it now, from what you have read so far; start no"
+        " long test run. If you have seen too little to judge, use \"unclear\". STRICT JSON only, nothing else:\n"
+        + VERDICT_FORM
+    )
+
+
+def build_takeover_prompt() -> str:
+    """For the next reviewer, in the session of one that could not go on."""
+    return (
+        "The reviewer before you in this session could not go on. Continue the review from the first message: what was"
+        " read above need not be read again, but judge for yourself and check whatever is still open. End with the"
+        " verdict as STRICT JSON only, nothing else:\n" + VERDICT_FORM
     )
 
 
@@ -473,6 +886,7 @@ def parse_review_verdict(raw_output: str) -> dict[str, Any]:
     verdict = "unparseable"
     summary = ""
     issues: list[dict[str, Any]] = []
+    broken: Any = []
     try:
         data = json.loads(cleaned)
         if isinstance(data, dict):
@@ -480,6 +894,7 @@ def parse_review_verdict(raw_output: str) -> dict[str, Any]:
             if verdict not in {"approved", "needs_fixes", "rejected"}:
                 verdict = "unparseable"
             summary = str(data.get("summary") or "")
+            broken = data.get("lessons_broken")
             raw_issues = data.get("issues") or []
             if isinstance(raw_issues, list):
                 for item in raw_issues:
@@ -502,6 +917,7 @@ def parse_review_verdict(raw_output: str) -> dict[str, Any]:
         "verdict": verdict,
         "summary": summary,
         "issues": issues,
+        "lessons_broken": broken if isinstance(broken, list) else [],
     }
 
 

@@ -25,6 +25,11 @@ PRIOR_SCORE = 50.0
 SOURCE_WEIGHT_CAP = 0.5  # one source family may carry at most half the weight
 ESTABLISHED_CONFIDENCE = 0.5
 
+# Provider prefixes for extracting family from native_id
+# Shared by scoring.family_of_route and roster for stealth detection
+_PROVIDER_PREFIXES = ("opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/",
+                       "cohere/", "cline-pass/", "cloudflare-workers-ai/", "local/")
+
 # The seven public kinds. ``small_fix`` is a routing feature, not an eighth kind.
 KINDS = (
     "frontend_ui",
@@ -101,6 +106,15 @@ TRACK_DEFAULT_REFERENCE_MIN = 60.0
 TRACK_POINTS_PER_MIN = 0.2
 TRACK_MIN_POINTS = -30.0
 TRACK_MAX_POINTS = 15.0
+#: How the work did in Curator's own review. Handing in quickly is worth
+#: nothing when the work never passes (Dec 2026: the model started most often
+#: handed in 47 results in two days and not one was approved).
+REVIEW_PASSED = "ai_reviewed_committed"
+REVIEW_FAILED = "ai_issues_found"
+#: Utility points between a model whose work always passes and one whose never does.
+REVIEW_POINTS = 60.0
+#: Reviews the shared average counts for, so one or two verdicts decide little.
+REVIEW_PRIOR_COUNT = 4
 
 
 def track_key(native_id: str) -> str:
@@ -125,6 +139,9 @@ class TrackRecord:
     #: the router had to route around). It says nothing about the model, so it
     #: never changes minutes, jobs, finished, or the ranking points.
     fallthroughs: int = 0
+    #: Results this model handed in that Curator's reviewer judged, and approved.
+    judged: int = 0
+    passed: int = 0
 
     def expected_minutes(self, reference: float) -> float:
         """Minutes per finished job, smoothed toward ``reference`` like one more finish.
@@ -141,6 +158,8 @@ class TrackRecord:
             "jobs": self.jobs,
             "finished": self.finished,
             "fallthroughs": self.fallthroughs,
+            "reviews_judged": self.judged,
+            "reviews_passed": self.passed,
             "expected_minutes_per_finished_job": round(self.expected_minutes(reference), 1),
             "points": round(track_points(self, reference), 1),
         }
@@ -188,7 +207,45 @@ def job_track_record(store: Store, *, now_epoch: float | None = None,
         record.jobs = len(jobs.get(key, ()))
         record.finished = len(finished.get(key, ()))
         record.fallthroughs = fallthroughs.get(key, 0)
+    _count_reviews(store, rows, records, since)
     return records
+
+
+def _count_reviews(store: Store, attempts: Sequence[dict[str, Any]], records: dict[str, TrackRecord], since: str) -> None:
+    """Credit each review verdict to the model that wrote the work, never to the reviewer.
+
+    The writer is the last attempt that handed in (``ok``) before the verdict.
+    """
+    handed_in: dict[str, list[tuple[str, str]]] = {}
+    for row in attempts:
+        if row["error_class"] == "ok":
+            handed_in.setdefault(row["job_id"], []).append((row["ended_at"], track_key(row["native_id"])))
+    for review in store.fetchall(
+        "SELECT job_id, decision, created_at FROM reviews WHERE created_at >= ? AND decision IN (?, ?)",
+        (since, REVIEW_PASSED, REVIEW_FAILED),
+    ):
+        before = [entry for entry in handed_in.get(review["job_id"], ()) if entry[0] <= review["created_at"]]
+        if not before:
+            continue
+        record = records.get(max(before)[1])
+        if record is None:
+            continue
+        record.judged += 1
+        record.passed += review["decision"] == REVIEW_PASSED
+
+
+def review_reference(track: dict[str, TrackRecord]) -> float:
+    """The share of all judged work that passed; one half before anything was judged."""
+    judged = sum(record.judged for record in track.values())
+    return sum(record.passed for record in track.values()) / judged if judged else 0.5
+
+
+def review_points(record: TrackRecord | None, reference: float) -> float:
+    """Utility points for how often a model's work passes review, against the average."""
+    if record is None or not record.judged:
+        return 0.0
+    rate = (record.passed + REVIEW_PRIOR_COUNT * reference) / (record.judged + REVIEW_PRIOR_COUNT)
+    return REVIEW_POINTS * (rate - reference)
 
 
 def track_reference(track: dict[str, TrackRecord]) -> float:
@@ -263,13 +320,6 @@ def is_free_route(route: dict[str, Any]) -> bool:
     survives catalog refresh and is kept distinct from ``free`` in the API.
     """
     return bool(route.get("free")) or bool(route.get("free_tier"))
-
-
-def _family_of(native_id: str) -> str:
-    family = native_id.split(":")[0]
-    for prefix in ("opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/", "cohere/", "cline-pass/", "cloudflare-workers-ai/", "local/"):
-        family = family.removeprefix(prefix)
-    return family
 
 
 def seed_observations(store: Store, family_index: dict[str, str], scoring_version: int = SCORING_VERSION) -> int:
@@ -468,7 +518,12 @@ def family_of_route(route: dict[str, Any]) -> str:
     family = route.get("family") or ""
     if family:
         return family
-    return _family_of(str(route.get("native_id") or ""))
+    # Extract family from native_id by stripping known prefixes
+    native = str(route.get("native_id") or "")
+    family = native.split(":")[0] if ":" in native else native
+    for prefix in _PROVIDER_PREFIXES:
+        family = family.removeprefix(prefix)
+    return family
 
 
 def strength_rank(kind: str, route: dict[str, Any]) -> int:
@@ -561,6 +616,7 @@ def rank_candidates(
     latencies = probe_latencies or {}
     track = track or {}
     reference = track_reference(track)
+    pass_rate = review_reference(track)
     candidates: list[Candidate] = []
     proven_of: dict[int, bool] = {}
     for route in routes:
@@ -575,7 +631,7 @@ def rank_candidates(
             rank = min(rank, PROVEN_NEW_FAMILY_RANK)
         utility = utility_for(kind, route, score_value, confidence, small_fix=small_fix, rank=rank)
         record = track.get(track_key(str(route.get("native_id") or "")))
-        utility += track_points(record, reference)
+        utility += track_points(record, reference) + review_points(record, pass_rate)
         free = is_free_route(route)
         if not free and not paid_allowed:
             continue
@@ -594,6 +650,11 @@ def rank_candidates(
                 f" {record.expected_minutes(reference):.0f} min per finished job"
                 f" (typical {reference:.0f}), {track_points(record, reference):+.1f} points"
             )
+            if record.judged:
+                reasons.append(
+                    f"our reviews: {record.passed} of {record.judged} passed"
+                    f" (average {pass_rate:.0%}), {review_points(record, pass_rate):+.1f} points"
+                )
         candidates.append(
             Candidate(
                 route=route,
@@ -655,7 +716,10 @@ def catalog_family_index(store: Store) -> dict[str, str]:
     """Map route family to model ID, so priors attach to discovered models."""
     index: dict[str, str] = {}
     for row in store.fetchall("SELECT m.id AS model_id, m.family, r.native_id FROM models m LEFT JOIN routes r ON r.model_id=m.id"):
-        family = row.get("family") or _family_of(str(row.get("native_id") or ""))
+        family = row.get("family")
+        if not family:
+            # Use the centralized family extraction function
+            family = family_of_route({"native_id": row.get("native_id"), "family": row.get("family")})
         if family:
             index.setdefault(family, row["model_id"])
     return index
