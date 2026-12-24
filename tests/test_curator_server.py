@@ -248,7 +248,10 @@ def test_a_brief_is_queued_and_run_on_free_models_only(api, tmp_path, worktree, 
     assert request.worktree == str(worktree.resolve())
     assert request.requested_by == "http"
     assert Path(request.brief_path).is_absolute()  # the agent runs in the worktree
-    assert Path(request.brief_path).read_text(encoding="utf-8") == "# Test job\n\nFix the tests."
+    brief_text = Path(request.brief_path).read_text(encoding="utf-8")
+    assert brief_text.startswith("# Test job\n\nFix the tests.")
+    assert "You may write only inside this job's worktree folder." in brief_text
+    assert ".venv or node_modules" in brief_text
     assert client.get(f"/api/jobs/{job_id}").json()["worktree"] == str(worktree.resolve())
 
 

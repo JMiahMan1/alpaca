@@ -483,6 +483,32 @@ A job is never left queued behind one provider group while any other eligible fr
 - Before queueing or failing a job that found no model, the curator runs one bounded capable-model recheck: a single catalog refresh pass, throttled by a 30 second cooldown so a burst of jobs cannot storm the providers with discovery passes, plus a full re-selection across every provider and the local models under the job's constraints. The outcome is observable as a `CAPABLE_MODEL_RECHECK` event carrying the capable routes, the exclusions, and whether any group has capacity.
 - The recheck never loosens a guard. Privacy (private means local only), free-only, the paid guard, and the capability floor apply to the recheck selection exactly as they apply to the first one.
 
+## A job writes only in its own folder
+
+`curator/confine.py` is the shell of the commands an OpenCode agent runs. It finds the job's folder, asks the
+Linux kernel (Landlock) to refuse every write outside a short list, and becomes the real `bash` with the arguments
+unchanged. What a command starts inherits the limit. Reading and running programs stay free.
+
+- **The job's folder**: the direct child of a folder in `CURATOR_WORKTREE_ROOTS` that contains the working folder;
+  otherwise the nearest folder with a `.alpaca-router` marker; otherwise a reviewer's `/tmp/curator-review-*` folder.
+  A command anywhere else is not a job's and is not limited.
+- **Writable**: that folder, its git data (its own git dir, and `objects`, `refs` and `logs` of the shared one),
+  `/tmp`, `/dev` and the download caches of npm, pip, Gradle, NuGet and Playwright. Hooks and settings of the shared
+  repository are not, nor are other jobs' folders, Curator's own code and database, or installed packages.
+- **Started by its path with `python3 -I`**: with `-m`, Python looks in the job's folder first, and an Alpaca job
+  would run its own copy of the program.
+- **Wiring**: `python -m curator.opencode_setup` installs the shell at `CURATOR_CONFINE_SHELL` (default
+  `~/.local/bin/curator-confine`) and `curator serve` points `SHELL` at it. The agent program itself is not limited,
+  because it saves its session in the home folder.
+- **OpenCode's own file tools** do not use the shell. They are refused outside the project by
+  `permission.external_directory` in Curator's copy of the OpenCode settings; `/tmp`, the job briefs and OpenCode's
+  saved tool output stay open. The last rule that fits wins, so `"*": "deny"` has to come first.
+- **PI** starts `/bin/bash` unless its settings name a shell. Those settings are the owner's file, which Curator does
+  not change, so PI jobs are not limited.
+
+`/health` reports `confined`. Where the kernel has no Landlock, commands run as before. To see what a folder may
+write: `cd <folder> && python3 -I /app/curator/confine.py --check`.
+
 ## 7. API
 
 ### 7.1 Recommendations
