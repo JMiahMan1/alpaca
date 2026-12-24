@@ -285,13 +285,44 @@ def test_detect_test_failure_in_report_not_executed():
 
 
 def test_detect_test_failure_in_report_ended_because_not_complete():
+    # Per brief: missing or empty ended_because is not a failure. The flag list is
+    # exhaustive (count 0, "not executed", "could not be executed", "0 passed",
+    # "<number above 0> failed"), so other ended_because values are also not flagged.
     report = WorkerReport(
         test_counts={"pytest": 10},
         checklist=[{"item": "fix", "status": "done"}],
         ended_because="max_context",
     )
     flags = detect_test_failure_in_report(report)
-    assert any("ended_because: max_context" in f for f in flags)
+    assert not any("ended_because" in f for f in flags)
+
+
+def test_detect_test_failure_in_report_brief_rules():
+    # Missing or empty ended_because is NOT a failure
+    assert detect_test_failure_in_report({"test_counts": {"pytest": 5}, "remaining_issues": [], "ended_because": ""}) == []
+    assert detect_test_failure_in_report({"test_counts": {"pytest": 5}, "remaining_issues": [], "ended_because": None}) == []
+    assert detect_test_failure_in_report({"test_counts": {"pytest": 5}, "remaining_issues": []}) == []
+
+    # "playwright", "layout spec", "test_counts" or bare "failed" in remaining_issues is NOT a failure
+    assert detect_test_failure_in_report({"test_counts": {"pytest": 5}, "remaining_issues": ["Playwright layout spec needs manual review"], "ended_because": "complete"}) == []
+    assert detect_test_failure_in_report({"test_counts": {"pytest": 5}, "remaining_issues": ["test_counts were not collected"], "ended_because": "complete"}) == []
+    assert detect_test_failure_in_report({"test_counts": {"pytest": 5}, "remaining_issues": ["no test failed"], "ended_because": "complete"}) == []
+
+    # These SHOULD be flagged
+    flags = detect_test_failure_in_report({"test_counts": {"pytest": 0}, "remaining_issues": [], "ended_because": "complete"})
+    assert any("0 passed" in f or "0" in f for f in flags)
+
+    flags = detect_test_failure_in_report({"test_counts": {"pytest": 5}, "remaining_issues": ["tests not executed due to missing dep"], "ended_because": "complete"})
+    assert any("not executed" in f for f in flags)
+
+    flags = detect_test_failure_in_report({"test_counts": {"pytest": 5}, "remaining_issues": ["could not be executed"], "ended_because": "complete"})
+    assert any("could not be executed" in f for f in flags)
+
+    flags = detect_test_failure_in_report({"test_counts": {"pytest": 5}, "remaining_issues": ["0 passed, something went wrong"], "ended_because": "complete"})
+    assert any("0 passed" in f for f in flags)
+
+    flags = detect_test_failure_in_report({"test_counts": {"pytest": 5}, "remaining_issues": ["3 failed in suite"], "ended_because": "complete"})
+    assert any("3 failed" in f for f in flags)
 
 
 def test_verify_completion_runs_checks(tmp_path, monkeypatch):

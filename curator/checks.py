@@ -446,35 +446,30 @@ def detect_test_failure_in_report(report: Any) -> list[str]:
     Works on a WorkerReport object and on a plain dict (as loaded from the
     report file). Returns a list of flagged phrases found.
     """
-    flags = []
+    flags: list[str] = []
     if not report:
         return flags
 
-    # Check test_counts for "0 passed" or "N failed" patterns
+    # Check test_counts for 0 passed
     test_counts = _report_field(report, "test_counts", {}) or {}
     for cmd, count in test_counts.items():
         if isinstance(count, int) and count == 0:
             flags.append(f"test_counts.{cmd}: 0 passed")
-        # Can't detect "N failed" from just a count, but we can check remaining_issues
 
-    # Check remaining_issues for failure phrases
+    # Check remaining_issues for failure phrases (only the explicit ones)
     remaining = _report_field(report, "remaining_issues", []) or []
     for issue in remaining:
-        text = str(issue).lower()
-        if any(phrase in text for phrase in [
-            "not executed",
-            "could not be executed",
-            "0 passed",
-            " failed",
-            "test_counts",
-            "playwright",
-            "layout spec",
-        ]):
-            flags.append(f"remaining_issues: {str(issue)[:200]}")
+        text = str(issue)
+        lower = text.lower()
+        if "not executed" in lower or "could not be executed" in lower:
+            flags.append(f"remaining_issues: {text[:200]}")
+            continue
+        if re.search(r"\b0\s+passed\b", lower):
+            flags.append(f"remaining_issues: {text[:200]}")
+            continue
+        # "<number above 0> failed" - match a positive integer followed by "failed"
+        if re.search(r"(?<!\d)([1-9]\d*)\s+failed\b", lower):
+            flags.append(f"remaining_issues: {text[:200]}")
 
-    # Check ended_because
-    ended = _report_field(report, "ended_because", "") or ""
-    if ended not in ("complete", "checkpoint"):
-        flags.append(f"ended_because: {ended}")
-
+    # ended_because: missing or empty is NOT a failure (per brief)
     return flags
