@@ -4157,6 +4157,19 @@ async def test_the_home_model_never_loads_into_an_empty_card_or_over_itself(home
 
 
 @pytest.mark.asyncio
+async def test_the_home_model_comes_back_after_a_picture_or_song_emptied_the_cards(home_model):
+    async def nothing():
+        return "a picture"
+
+    home_model["resident"] = []
+    assert await alpaca_proxy.make_on_the_cards(nothing, nothing, nothing) == "a picture"
+    just_made = alpaca_proxy._last_inference_at
+    assert await alpaca_proxy.home_model_return_once(now=just_made + 5) == "recent"
+    assert await alpaca_proxy.home_model_return_once(now=just_made + 100) == "returned"
+    assert await alpaca_proxy.home_model_return_once(now=just_made + 200) == "empty"
+
+
+@pytest.mark.asyncio
 async def test_the_home_model_waits_for_work_in_flight_images_and_scans(home_model, monkeypatch):
     monkeypatch.setattr(alpaca_proxy, "active_requests", {"qwen2.5-vl--7b": 1})
     assert await alpaca_proxy.home_model_return_once(now=1100.0) == "busy"

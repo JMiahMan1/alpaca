@@ -47,7 +47,7 @@ from .harness import (
 )
 from .harness import session_id as raw_session_id
 from .lessons import job_lessons
-from .look import add_ui_job_instructions, chat_models_in_memory
+from .look import add_ui_job_instructions, household_chat_models
 from .own_changes import comparison_point, own_commits, project_from_worktree
 from .pricing import calculate_cost_microusd, extract_session_tokens, resolve_commercial_rates
 from .probes import ProbeRunner, classify_output, parse_reset, sanitize_error
@@ -2408,9 +2408,9 @@ class Supervisor:
                     self.router.release(entry)
                     break
                 # Loading another model would throw out the one the household talks to: its voice
-                # assistant then waits a minute for each answer. Only the model in memory is used.
-                in_memory = chat_models_in_memory()
-                if in_memory is not None and entry.native_id.split("/", 1)[-1] not in in_memory:
+                # assistant then waits a minute for each answer. Only that one is used.
+                household = household_chat_models()
+                if household is not None and entry.native_id.split("/", 1)[-1] not in household:
                     local_waits += 1
                     self.router.release(entry)
                     continue

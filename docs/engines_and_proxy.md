@@ -16,7 +16,7 @@ This document covers per-model engine routing, proxy internals, llama.cpp preset
 
 ## Home model (`PROXY_HOME_MODEL`)
 
-- The card holds one model, so a vision job (Guardian's image check) or a benchmark swaps the household's chat model out and the next question waits out a reload (24 s on 2026-11-15). With `PROXY_HOME_MODEL` set (in `.env`; empty = off), `home_model_return_loop` loads it back once the server has been quiet for `PROXY_HOME_MODEL_RETURN_S` (60) - or 30 min after benchmark traffic (`X-Request-Source` containing "benchmark"), so a run is not made to swap back and forth. It never loads into an empty card, over requests in flight, during an image generation or a settings scan.
+- The card holds one model, so a vision job (Guardian's image check) or a benchmark swaps the household's chat model out and the next question waits out a reload (24 s on 2026-11-15). With `PROXY_HOME_MODEL` set (in `.env`; empty = off), `home_model_return_loop` loads it back once the server has been quiet for `PROXY_HOME_MODEL_RETURN_S` (60) - or 30 min after benchmark traffic (`X-Request-Source` containing "benchmark"), so a run is not made to swap back and forth. It never loads into an empty card (unless a picture or song emptied it), over requests in flight, during an image generation or a settings scan.
 
 ## Model swaps wait for the old model's VRAM (`PROXY_SWAP_RELEASE_TIMEOUT_S`)
 

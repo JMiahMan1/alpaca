@@ -9360,6 +9360,7 @@ async def admin_runtime():
             }
 
     return {
+        "home_model": HOME_MODEL,
         "loaded_models": loaded,
         "loading_models": loading,
         "active_requests": active,
@@ -10482,7 +10483,8 @@ async def restore_models_on_recovery():
 # question then waits out a full reload: on 2026-11-15 a spoken question waited 24 s for it.
 # With PROXY_HOME_MODEL set, once the server has been quiet for PROXY_HOME_MODEL_RETURN_S
 # and some OTHER model holds the card, the home model is loaded back. It never loads into an
-# empty card (keep-alive expiry unloaded it on purpose), never while anything is in flight,
+# empty card (keep-alive expiry unloaded it on purpose) unless a picture or song emptied it,
+# never while anything is in flight,
 # while an image is being generated, or while settings_scan.py owns models.ini.
 
 #: The household's chat model (a router id or public name). Read once, at start; unset = off.
@@ -10499,6 +10501,8 @@ INFERENCE_PATHS = frozenset({
 })
 _last_inference_at = time.time()
 _last_inference_was_benchmark = False
+#: A picture or song took the cards since the home model was last there.
+_home_model_gave_way = False
 
 
 def note_inference_activity(now: float | None = None, source: str | None = None) -> None:
@@ -10529,6 +10533,7 @@ async def _router_resident_ids(engine: str = ENGINE_MAIN) -> list[str]:
 
 async def home_model_return_once(now: float | None = None) -> str:
     """One check; returns what it decided (for the log and the tests)."""
+    global _home_model_gave_way
     if not HOME_MODEL:
         return "off"
     now = time.time() if now is None else now
@@ -10548,11 +10553,14 @@ async def home_model_return_once(now: float | None = None) -> str:
     # vision request on the CPU-only engine coexists and is not an eviction.
     resident = await _router_resident_ids()
     if home in resident:
+        _home_model_gave_way = False
         return "home"
-    if not resident:
+    if not resident and not _home_model_gave_way:
         return "empty"
-    logger.info(f"[home-model] {', '.join(resident)} displaced {home}; the server is quiet, loading it back")
+    taken_by = ", ".join(resident) or "a picture or song"
+    logger.info(f"[home-model] {taken_by} displaced {home}; the server is quiet, loading it back")
     loaded = await ensure_model(HOME_MODEL)
+    _home_model_gave_way = False
     # The home model may have evicted an auto-mode vision GPU variant. Its
     # own unload path clears the marker; do this after the load so a variant
     # still resident here is not mistaken for a live GPU peer during it.
@@ -12059,9 +12067,13 @@ async def make_on_the_cards(prepare, make, leave):
 
     The caller has put its model on the cards for the first try.
     """
+    global _home_model_gave_way
+    _home_model_gave_way = True
     for _break in range(VOICE_BREAKS):
         try:
-            return await _unless_somebody_speaks(make())
+            made = await _unless_somebody_speaks(make())
+            note_inference_activity()  # the quiet before the home model comes back starts now
+            return made
         except _SomebodySpeaks:
             logger.info("Somebody speaks: the picture or song steps aside and is made again afterwards.")
             await _let_them_speak(leave)
