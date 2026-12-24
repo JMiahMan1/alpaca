@@ -5409,8 +5409,25 @@ async def test_preempt_aborts_low_when_no_benchmark_active(_benchmark_context, m
 
 
 @pytest.mark.asyncio
-async def test_admin_benchmark_active_toggle(_benchmark_context):
+async def test_a_benchmark_of_a_model_that_does_not_exist_closes_nothing(_benchmark_context, monkeypatch):
+    """A test run said it was measuring model "m", and the live proxy turned everybody away."""
+    unknown = AsyncMock(side_effect=alpaca_proxy.HTTPException(status_code=404, detail="Model m:latest not found"))
+    monkeypatch.setattr(alpaca_proxy, "resolve_router_model", unknown)
+    req = make_request("/admin/benchmark/active", payload={"active": True, "model": "m"})
+    with pytest.raises(alpaca_proxy.HTTPException) as refused:
+        await alpaca_proxy.admin_set_benchmark_active(req)
+    assert refused.value.status_code == 404
+    assert (await alpaca_proxy.admin_get_benchmark_active())["benchmark"]["active"] is False
+
+
+def test_the_suite_does_not_know_the_live_services():
+    assert os.environ["PROXY_URL"] == "http://127.0.0.1:9"
+
+
+@pytest.mark.asyncio
+async def test_admin_benchmark_active_toggle(_benchmark_context, monkeypatch):
     """POST/GET /admin/benchmark/active flip the exclusive flag."""
+    monkeypatch.setattr(alpaca_proxy, "resolve_router_model", AsyncMock(return_value={}))
     req = make_request(
         "/admin/benchmark/active",
         payload={"active": True, "model": "inkling", "run_id": "run-1", "eta_s": 300},

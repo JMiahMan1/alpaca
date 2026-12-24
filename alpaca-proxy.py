@@ -9151,6 +9151,15 @@ async def admin_set_benchmark_active(request: Request):
     except Exception:
         data = {}
     active = bool(data.get("active"))
+    model = str(data.get("model") or "")
+    if active and model and not _is_online_model(model):
+        # Exclusive mode turns everybody else away. A name that no engine knows cannot be measured.
+        try:
+            await resolve_router_model(model, reload=False)
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                logger.warning(f"[benchmark] exclusive mode refused: no model {model!r}")
+                raise
     state = set_benchmark_state(
         active,
         model=data.get("model"),

@@ -3334,6 +3334,10 @@ def _ocr_fields(raw_text: str) -> dict[str, str]:
     return {key: str(parsed.get(key) or "").strip() for key in ("full_text", "headline", "subtext", "badge")}
 
 
+#: A reader may first have to wait for a picture that is being drawn on the same cards.
+_VISION_WAIT = 900.0
+
+
 @app.route("/api/vision/ocr", methods=["POST"])
 def vision_ocr_api():
     """Extract text and document structure (headlines, subtext, badges) using Qwen2.5-VL vision model."""
@@ -3392,7 +3396,7 @@ def vision_ocr_api():
             return jsonify({"error": "'model' parameter is required"}), 400
 
         proxy_model = model.replace("--", ":") if ("--" in model and ":" not in model) else model
-        with httpx.Client(timeout=300.0) as client:
+        with httpx.Client(timeout=_VISION_WAIT) as client:
             read: list[dict] = []
             raw_texts: list[str] = []
             for number, page in enumerate(pages, 1):
@@ -4757,14 +4761,14 @@ def vision_describe_api():
         description = ""
         error_detail = None
 
-        with httpx.Client(timeout=300.0) as client:
+        with httpx.Client(timeout=_VISION_WAIT) as client:
             # Pre-warm / ensure model is loaded in proxy first
             with contextlib.suppress(Exception):
                 client.post(
                     f"{PROXY_URL}/admin/models/switch",
                     json={"model": proxy_model},
                     headers=get_proxy_headers(),
-                    timeout=300.0,
+                    timeout=_VISION_WAIT,
                 )
 
             try:
