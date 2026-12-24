@@ -369,7 +369,7 @@ class WorkTallyMixin:
         last_event_epoch: dict[str, float] = {}
         for event in events:
             job_id = str(event["job_id"])
-            moment = _parse_work_iso(str(event["created_at"])).timestamp()
+            moment = event["epoch"] = _parse_work_iso(event["created_at"]).timestamp()
             if job_id not in last_event_epoch or moment > last_event_epoch[job_id]:
                 last_event_epoch[job_id] = moment
         # The saved repositories of the loaded jobs, so a job whose folder was
@@ -413,7 +413,10 @@ class WorkTallyMixin:
             if project and _project_for_job(job, data.get("known_projects", ())) != project:
                 continue
             event_type = str(event["type"])
-            epoch = _parse_work_iso(str(event["created_at"])).timestamp()
+            epoch = event["epoch"]
+            if event_type == "COMMIT":
+                commits.append((epoch, job_id, str(event["sha"] or "")))
+                continue
             try:
                 payload = json.loads(event["payload_json"] or "{}")
             except ValueError:
@@ -438,8 +441,6 @@ class WorkTallyMixin:
                 ):
                     # Only a new finish when no earlier decision was accepted.
                     settles.setdefault(job_id, []).append((epoch, "committed_and_pushed"))
-            elif event_type == "COMMIT":
-                commits.append((epoch, job_id, str(payload.get("sha") or "")))
         return settles, sent_back, stopped, commits, rejected_by_job
 
     def _work_aggregate(
