@@ -43,9 +43,9 @@ from .harness import (
 from .harness import session_id as raw_session_id
 from .lessons import job_lessons
 from .look import add_ui_job_instructions
-from .own_changes import comparison_point, own_commits
+from .own_changes import comparison_point, own_commits, project_from_worktree
 from .pricing import calculate_cost_microusd, extract_session_tokens, resolve_commercial_rates
-from .probes import ProbeRunner, classify_output
+from .probes import ProbeRunner, classify_output, parse_reset, sanitize_error
 from .router import (
     THROTTLE_COOLDOWN_S,
     THROTTLE_SCOPE_STATES,
@@ -72,6 +72,7 @@ from .store import (
     record_route_success,
     utc_now_iso,
 )
+from .studio import add_studio_instructions
 
 log = logging.getLogger(__name__)
 
@@ -573,6 +574,38 @@ class Diagnosis:
         }
 
 
+#: A model may wait this long for its provider before the message it waits on is read.
+PROVIDER_WAIT_S = 60.0
+#: Limits that end an attempt while the harness would go on waiting.
+PROVIDER_WAIT_STATES = frozenset({
+    "rate_limited", "quota_exhausted", "capacity_limited", "credit_error", "auth_error", "paid_only", "unavailable",
+    "too_large",
+})
+
+
+def provider_wait(message: dict[str, Any] | None, now: float) -> str:
+    """The provider's refusal a session is silently waiting on, or ''.
+
+    OpenCode keeps the refusal on the message as ``retry`` and tries again by
+    itself, for hours if need be. That looked like a silent model: five models
+    with a spent daily limit cost a job 35 minutes (Dec 2026). A wait that ends
+    within ``PROVIDER_WAIT_S`` is left alone.
+    """
+    retry = (message or {}).get("retry")
+    if not isinstance(retry, dict):
+        return ""
+    error = retry.get("error")
+    text = str((error.get("message") if isinstance(error, dict) else error) or "").strip()
+    outcome = classify_output(text, 1) if text else None
+    if outcome is None or outcome.state not in PROVIDER_WAIT_STATES:
+        return ""
+    try:
+        until = float(retry.get("at") or 0) / 1000.0
+    except (TypeError, ValueError):
+        until = 0.0
+    return text if max(until, parse_reset(text, now) or 0.0) - now > PROVIDER_WAIT_S else ""
+
+
 class StallWatchdog:
     """Measures content growth, never the session's ``time.updated`` alone.
 
@@ -957,6 +990,21 @@ class WorkerReport:
             "ended_because": self.ended_because,
         }
 
+    def open_items_text(self) -> str:
+        """Which items are still open, for the model that goes on with them.
+
+        It also tells progress from standing still: a report with fewer open
+        items than the last one is not the same failure again.
+        """
+        if not self.checklist:
+            return ": the report has no checklist"
+        still_open = [
+            " ".join(str(item.get("item") or "an item without a name").split())[:160]
+            for item in self.checklist
+            if isinstance(item, dict) and str(item.get("status") or "").strip().lower() in _NOT_DONE_STATUSES
+        ]
+        return f"; still open ({len(still_open)}): " + " | ".join(still_open) if still_open else ""
+
     def checklist_accounted(self) -> bool:
         """Every checklist item is accounted for, with per-item evidence.
 
@@ -1176,6 +1224,8 @@ class AttemptState:
     nudge_note: str = ""
     #: Set when the watch loop terminates the attempt for no progress (no file change and no commit).
     no_progress_terminated: bool = False
+    #: The provider's refusal this attempt was silently waiting on.
+    limit_text: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -1417,12 +1467,15 @@ class Supervisor:
         brief_sha = hashlib.sha256(brief.read_bytes()).hexdigest() if brief.is_file() else ""
         job_id = new_id("job")
         now = utc_now_iso()
+        # The repository this job belongs to, saved at creation so the work
+        # tally can group by it even after the worktree folder is cleaned up.
+        project = project_from_worktree(canonical(worktree))
         self.store.execute(
             "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
             " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
             " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
-            " owner_scope, harness, title, step, step_size)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " owner_scope, harness, title, step, step_size, project)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 job_id,
                 "local",
@@ -1452,6 +1505,7 @@ class Supervisor:
                 (title or "").strip()[:120] or None,
                 step,
                 step_size,
+                project,
             ),
         )
         return job_id
@@ -1591,6 +1645,14 @@ class Supervisor:
             " AND sequence>? ORDER BY sequence ASC",
             (job_id, since),
         )
+        newest_attempt = self.store.fetchone(
+            "SELECT payload_json FROM job_events WHERE job_id=? AND type='ATTEMPT_STARTED' ORDER BY sequence DESC LIMIT 1",
+            (job_id,),
+        )
+        try:
+            working_model = json.loads((newest_attempt or {}).get("payload_json") or "{}").get("native_id")
+        except ValueError:
+            working_model = None
         repeated_identical_verification = 0
         last_verification_reason = None
         for row in verification_failures:
@@ -1598,6 +1660,11 @@ class Supervisor:
                 payload = json.loads(row["payload_json"] or "{}")
             except Exception:
                 payload = {}
+            failed_model = payload.get("native_id")
+            if failed_model and working_model and failed_model != working_model:
+                # Another model has taken over since: it is judged by its own work.
+                repeated_identical_verification, last_verification_reason = 0, None
+                continue
             reason_key = json.dumps(payload.get("reasons") or payload.get("detail") or "", sort_keys=True)
             if reason_key == last_verification_reason:
                 repeated_identical_verification += 1
@@ -2259,8 +2326,10 @@ class Supervisor:
                     continue
             # LOCAL_LAST: a local model runs only when every remote route is
             # spent. One that is merely busy is waited for, one not tried yet
-            # goes first. Exception: a vision question for the local vision model.
-            if is_local_route and not (job.get("needs_vision") and entry.route.get("vision")):
+            # goes first. Exceptions: a vision question for the local vision model,
+            # and the model the job asks for by name.
+            named = entry.native_id == requested
+            if is_local_route and not named and not (job.get("needs_vision") and entry.route.get("vision")):
                 total_busy = busy_skips + busy_fallthroughs
                 if any(str(e.route.get("privacy_class") or "") != "local" for e in remaining):
                     self.router.release(entry)
@@ -2961,6 +3030,17 @@ class Supervisor:
                     fixup_reasons = reasons
                 watchdog.reset()
                 continue
+            if stall_exhausted and state.limit_text:
+                limit = classify_output(state.limit_text, 1)
+                return AttemptOutcome(
+                    exit_code=exit_code,
+                    terminal=TerminalResult(
+                        ok=False,
+                        error_class=limit.state,
+                        detail=limit.sanitized_error,
+                        evidence={"session_id": state.session_id},
+                    ),
+                )
             if stall_exhausted:
                 # Two fresh restarts on this model already happened: fall
                 # through to the next route with evidence.
@@ -3154,6 +3234,19 @@ class Supervisor:
                     )
             if state.session_id:
                 decision = watchdog.evaluate(state.session_id, worktree)
+                if now - watchdog.last_change >= PROVIDER_WAIT_S:
+                    waiting = provider_wait(self._last_message(job_id, state), now)
+                    if waiting:
+                        state.limit_text = waiting
+                        self.emit(
+                            job_id,
+                            "PROVIDER_LIMIT_SEEN",
+                            {"native_id": state.entry.native_id, "session_id": state.session_id,
+                             "quiet_s": now - watchdog.last_change, "message": sanitize_error(waiting)},
+                        )
+                        if not self._halt_attempt(job, state, handle):
+                            raise WriterSurvived(job_id)
+                        return False, True
                 if decision is WatchDecision.PROGRESS:
                     pass
                 elif decision is WatchDecision.EXEMPT_TOOL:
@@ -3469,7 +3562,7 @@ class Supervisor:
             if brief_path:
                 with contextlib.suppress(OSError):
                     brief_text = Path(brief_path).read_text(encoding="utf-8", errors="replace")
-            vision_helper = add_ui_job_instructions(kind, brief_text) or ""
+            vision_helper = (add_ui_job_instructions(kind, brief_text) or "") + add_studio_instructions(brief_text)
 
         if nudge:
             return nudge_prompt(brief_path, nudge) + report + vision_helper
@@ -3479,30 +3572,31 @@ class Supervisor:
             return fixup_prompt(brief_path, fixup_reasons, in_session=fixup_in_session) + report + vision_helper
         if not brief_path:
             return "Read the instructions in the brief and carry them out." + report + vision_helper
-        instruction = f"Read the instructions in {brief_path} and carry them out."
         # The step-splitting instruction for a multi-step job ("" when the whole
         # brief fits one step): it names this step's points, so the worker does
         # only these and the rest comes in a later step of the same session.
         step_info = _step_instruction(brief_path, job)
         if follow_up:
-            return (
-                f"This is the next job in the worktree you already worked in. {instruction} You know this code from"
+            instruction = (
+                f"This is the next job in the worktree you already worked in. Read the instructions in {brief_path} and carry them out. You know this code from"
                 " earlier in this session: use that, but the new instructions come first. Run git status and"
-                " git log --oneline -5 before you start, and commit after each working step." + step_info
-            ) + report + vision_helper
-        if continued:
-            return (
+                " git log --oneline -5 before you start, and commit after each working step."
+            )
+        elif continued:
+            instruction = (
                 f"Continue carrying out the instructions in {brief_path} from where this session stopped:"
                 f" {continued_why or 'the work was interrupted'}. First run git status and"
                 " git log --oneline -5 in this worktree, keep what is right, do not redo finished steps,"
-                " and commit after each working step." + step_info
-            ) + report + vision_helper
-        if resume:
+                " and commit after each working step."
+            )
+        elif resume:
             instruction = (
-                f"{instruction} Another session already worked on this and could not go on: first run git status,"
+                f"Read the instructions in {brief_path} and carry them out. Another session already worked on this and could not go on: first run git status,"
                 " git log --oneline -5 and git diff --stat in this worktree to see what the previous session"
                 " already did, keep what is right, and continue from there. Commit after each working step."
             )
+        else:
+            instruction = f"Read the instructions in {brief_path} and carry them out."
         return instruction + step_info + report + vision_helper
 
     def _resolve_session(self, worktree: str, state: AttemptState | None = None) -> str:
@@ -3723,7 +3817,7 @@ class Supervisor:
                 elif not done_items:
                     reasons.append("step report shows no completed item")
             elif not report.checklist_accounted():
-                reasons.append("brief checklist items are not all accounted for")
+                reasons.append("brief checklist items are not all accounted for" + report.open_items_text())
             if report.background_processes:
                 reasons.append(f"background processes still reported: {report.background_processes}")
             if report.ended_because not in ("complete", "checkpoint"):

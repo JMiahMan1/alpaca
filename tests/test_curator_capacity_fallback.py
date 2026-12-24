@@ -571,6 +571,35 @@ def test_a_model_that_never_finishes_anything_gets_no_more_work(store):
     assert names("backend_agentic") == [REQ]
 
 
+@pytest.mark.parametrize(("passed", "expected"), [(0, [REQ]), (1, [REQ, FALLBACK])])
+def test_a_model_whose_work_never_passes_review_rests(store, passed, expected):
+    from curator.policy import HOPELESS_MIN_REVIEWS
+    from curator.store import utc_now_iso
+
+    good, bad = route_row(REQ), route_row(FALLBACK)
+    for route in (good, bad):
+        seed_route(store, route["id"], native_id=route["native_id"])
+    now = utc_now_iso()
+    for index in range(HOPELESS_MIN_REVIEWS):
+        store.execute("INSERT INTO jobs (id, state, privacy, created_at, updated_at) VALUES (?,'done','dev',?,?)",
+                      (f"j{index}", now, now))
+        store.execute(
+            "INSERT INTO attempts (id, job_id, route_id, attempt_number, started_at, ended_at, error_class)"
+            " VALUES (?,?,?,1,?,?,'ok')", (f"a{index}", f"j{index}", bad["id"], now, now))
+        store.execute("INSERT INTO reviews (job_id, round, decision, created_at) VALUES (?,1,?,?)",
+                      (f"j{index}", "ai_reviewed_committed" if index < passed else "ai_issues_found", now))
+    routes = [good, bad]
+
+    def ranked(kind, given):
+        found = select(store, Constraints(kind=kind, privacy="dev"), given, probe_states_for(given),
+                       bootstrap_scores(store, given))
+        return [candidate.route["native_id"] for candidate in found.ranked]
+
+    assert sorted(ranked("backend_agentic", routes)) == sorted(expected)
+    # With nothing better free, a weak model is still better than none.
+    assert ranked("backend_agentic", [bad]) == [FALLBACK]
+
+
 # ----------------------------------------------- 9. fair scheduling end-to-end
 def test_priority_job_requeued_gets_slot_before_lower_priority(store):
     """When a slot frees, the highest priority waiting job that can use it gets it."""
@@ -925,3 +954,35 @@ def test_waiting_jobs_are_sorted_again_as_they_age(store, monkeypatch):
         assert order[0] == "old"
     finally:
         dispatcher.shutdown(wait=True)
+
+
+# ------------------------------------------------- 9. a local model asked for by name
+@pytest.mark.parametrize(("asked", "runs_on"), [(CAPABLE_LOCAL, CAPABLE_LOCAL), (None, FALLBACK)])
+def test_a_local_model_asked_for_by_name_runs_before_free_remote_ones(store, tmp_path, monkeypatch, asked, runs_on):
+    # "Local models last" is for jobs that leave the choice to Curator. A job that named the local
+    # model was put behind every free remote one, and ran on another model without saying so.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Catalog, "refresh", lambda self, **kw: RefreshReport(inserted=0, updated=0, tombstoned=0, routes=0))
+    for row in (route_row(FALLBACK), local_route_row(CAPABLE_LOCAL, concurrency_group="local:single-gpu")):
+        seed_route(store, str(row["id"]), provider_id=str(row["provider_id"]), native_id=str(row["native_id"]),
+                   model_id=str(row["model_id"]), concurrency_group=str(row["concurrency_group"]),
+                   privacy_class=str(row["privacy_class"]), access_type=str(row["access_type"]), free=1,
+                   tool_support=1, context_tokens=131072, enabled=1, tombstoned=0)
+        seed_probe_ok(store, str(row["id"]))
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path)))
+    brief = tmp_path / "brief.md"
+    brief.write_text("fix the parser\n", encoding="utf-8")
+    worktree = init_worktree(tmp_path / "wt")
+    job_id = api.supervisor.create_job(
+        worktree=worktree, brief_path=str(brief), kind="backend_agentic", requested_model=asked
+    )
+    api.supervisor.set_job_launcher(
+        job_id, scripted_launcher([finishing_worker(worktree, tmp_path / "data" / "curator" / "jobs" / job_id)])
+    )
+    api.run_job(
+        RunRequest(brief_path=str(brief), worktree=str(worktree), kind="backend_agentic", privacy="dev",
+                   harness="opencode", model=asked),
+        job_id=job_id,
+    )
+    started = [e["payload"]["native_id"] for e in store.events(job_id) if e["type"] == "ATTEMPT_STARTED"]
+    assert started[0] == runs_on

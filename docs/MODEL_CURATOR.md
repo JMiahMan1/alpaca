@@ -187,6 +187,20 @@ curl -s -X POST "http://127.0.0.1:11436/api/jobs/<job_id>/edits" \
   -d '{"files": [{"path": "src/main.py", "content": "print(\"fixed\")\n", "blob_sha": "abc123..."}], "message": "Fix error handling", "head_sha": "abc123...", "author": "reviewer1", "idempotency_key": "edit-1"}'
 ```
 
+### 2.2 Work done
+
+`GET /api/work?by=hour|day|week&from=&to=&tz=&project=` answers with one row for each hour, day or week, the totals and the
+change against the period before. `GET /api/work/finished` lists the finished features, newest first.
+
+- A feature counts once, in the period of its last accepting verdict, however many jobs and rounds it took.
+- Lines, files and commits are saved when a job is accepted, before its folder is cleaned up. Older jobs are filled in
+  step by step; where that is no longer possible the number is unknown, never 0. Commits that came from the main
+  branch do not count.
+- Model hours are the time the attempts really ran. A restart ends the attempts it cut off at the last thing their job
+  recorded.
+- The project is the repository, not the folder of the job. `POST /api/jobs` takes `plan_item`, the heading of the plan
+  the job belongs to.
+
 These modules replace seven hand-written scripts: `oc_free_run.sh`, `queue_run.sh`, `lane.sh`, `provider_status.py`, `stallwatch.sh`, `ocmon.sh`, and `watch_mission.sh`, plus the ad-hoc session cleanup. Section 14 maps each script and each operating lesson to the component that owns it and the test that proves it. The scripts are the acceptance specification, not an implementation shortcut: where they encode a behaviour that cost time or money, the curator must reproduce the fixed behaviour and its regression test.
 
 There are two routing planes because an agent CLI is not necessarily an OpenAI chat endpoint:
@@ -1564,3 +1578,33 @@ The Curator tab includes a "Costs" subtab showing:
 - `cost_microusd` is 0 for free routes (actual spend); `would_have_cost_microusd` is the commercial equivalent.
 - For paid routes, `cost_microusd` records actual spend from provider billing; the schema supports this but current routes are all free.
 - Coverage fields (`recorded_since`, `attempts_without_tokens`, `attempts_without_price`) never show missing data as $0.
+
+## Limits a model waits on, and stuck reviewers
+
+OpenCode keeps a provider refusal (for example "20 requests per day, retry in 8h21m") on the message and
+waits by itself. After one quiet minute the supervisor reads it, ends the attempt, records the limit with the
+time the provider gave (`PROVIDER_LIMIT_SEEN`) and lets the next model go on in the same session. A wait that
+ends within a minute is left alone. An offer to upgrade behind a timed free limit does not make a model paid.
+
+A reviewer gets three times what it usually needs, from its own finished reviews (5 to 15 minutes; 15 until five
+reviews are known). One that failed at least four times in a day, and more often than it answered, is asked last.
+
+## Studios for jobs
+
+A job whose task mentions pictures, sound, music, podcasts, animations or text in pictures is told about
+`curator/curator-studio.sh`:
+
+```text
+picture PROMPT out.png [--size 1216x832]
+edit photo.png PROMPT out.png [--with second.png]
+speak TEXT out.wav [--voice af_heart]        (TEXT can be @file)
+music PROMPT out.wav [--seconds 20]
+podcast TOPIC-or-@script out.wav [--words 400]
+animate a.png [b.png ...] out.webp
+read document.pdf
+describe picture.png
+```
+
+It uses the same routes as the dashboard (`ALPACA_WEB_URL`, default `http://alpaca-web:5000`), reads and writes
+only inside the job's folder, and asks for everything as background work: people and the voice assistant go
+first.

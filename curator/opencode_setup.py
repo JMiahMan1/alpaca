@@ -326,6 +326,20 @@ def sync_local_opencode_models(models: Sequence[Any] = (), *, proxy_url: str | N
         sync_local_provider(config_dir, proxy_url=proxy_url, models=models)
 
 
+def local_models(proxy_url: str, *, tries: int = 10) -> list[Any]:
+    """The models Alpaca offers now; waits a little, since both may be starting together."""
+    from .catalog import discover_local
+
+    for attempt in range(tries):
+        with contextlib.suppress(Exception):
+            routes, _report = discover_local(proxy_base_url=proxy_url)
+            if routes:
+                return list(routes)
+        if attempt + 1 < tries:
+            time.sleep(3.0)
+    return []
+
+
 #: Runs an opencode CLI argv from a directory and returns (exit code, stdout).
 OpenCodeRun = Callable[[list[str], str], tuple[int, str]]
 
@@ -399,8 +413,13 @@ def main() -> None:
     # Self-heal: register the Alpaca Local OpenCode provider (and repair any
     # stale localhost proxy URL copied from the host config) before OpenCode
     # starts. Best-effort: never keeps the service from coming up.
+    # OpenCode reads its config once, at its start. An empty list here meant
+    # "Model unavailable" for every local model until OpenCode started again.
+    proxy_url = os.environ.get("PROXY_URL", "http://127.0.0.1:11434")
     try:
-        sync_local_opencode_models([], proxy_url=os.environ.get("PROXY_URL"))
+        models = local_models(proxy_url)
+        print(f"opencode: {len(models)} local model(s) registered", flush=True)
+        sync_local_opencode_models(models, proxy_url=proxy_url)
     except Exception:
         print("opencode: local provider sync skipped", flush=True)
     try:

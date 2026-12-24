@@ -15,6 +15,7 @@ import json
 import re
 import shlex
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,7 @@ from .own_changes import comparison_point, own_commits
 from .policy import Constraints, bootstrap_scores, select
 from .probes import RouteProbeState
 from .scoring import STRENGTH_ORDER, family_of_route
-from .store import is_route_cooling
+from .store import epoch_to_iso, is_route_cooling
 
 #: At most this many AI fixup rounds are queued for one job before escalating
 #: to human review. Keeps the automatic fixup loop bounded.
@@ -38,6 +39,14 @@ MAX_REVIEWER_ATTEMPTS = 5
 #: Default timeout (seconds) for one AI reviewer run. A large change takes a good
 #: model longer than the 7 minutes this used to be: it reads files on its own.
 DEFAULT_REVIEWER_TIMEOUT_S = 900.0
+#: A reviewer gets this many times what it usually needs (three of four of its
+#: finished reviews), within these bounds. Half of all reviews end in under a
+#: minute, yet a stuck one was waited for 15 minutes each time (Dec 2026).
+REVIEWER_PACE_FACTOR = 3.0
+REVIEWER_MIN_TIMEOUT_S = 300.0
+REVIEWER_PACE_MIN_COUNT = 5
+#: A reviewer that failed this often in a day, and more often than it answered, is asked last.
+REVIEWER_FAILS_MIN = 4
 #: Time for a reviewer to restate its prose review as JSON, and how much it gets.
 RESTATE_TIMEOUT_S = 120.0
 RESTATE_MAX_CHARS = 20_000
@@ -49,6 +58,36 @@ _UNHEALTHY_PROBE_STATES = frozenset(
 
 #: Event payload keys used by the fixup loop.
 FIXUP_ROUND_KEY = "fixup_round"
+
+
+def reviewer_timeout(store: Any, native_id: str) -> float:
+    """How long this reviewer may take, from its own finished reviews of the last two weeks."""
+    rows = store.fetchall(
+        "SELECT json_extract(payload_json, '$.seconds') AS s FROM job_events"
+        " WHERE type IN ('AI_REVIEW_APPROVED', 'AI_REVIEW_FINDINGS')"
+        " AND json_extract(payload_json, '$.reviewer_model')=? AND created_at>=? AND s IS NOT NULL",
+        (native_id, epoch_to_iso(time.time() - 14 * 86400)),
+    )
+    seconds = sorted(float(row["s"]) for row in rows)
+    if len(seconds) < REVIEWER_PACE_MIN_COUNT:
+        return DEFAULT_REVIEWER_TIMEOUT_S
+    usual = seconds[min(len(seconds) - 1, len(seconds) * 3 // 4)]
+    return min(DEFAULT_REVIEWER_TIMEOUT_S, max(REVIEWER_MIN_TIMEOUT_S, usual * REVIEWER_PACE_FACTOR))
+
+
+def failing_reviewers(store: Any) -> set[str]:
+    """Reviewers that gave no usable answer more often than one, over the last day.
+
+    They stay usable, behind the others. A launch fault (``OSError``) is ours, not the model's.
+    """
+    rows = store.fetchall(
+        "SELECT json_extract(payload_json, '$.reviewer_model') AS model,"
+        " SUM(type='AI_REVIEW_FALLBACK') AS failed, SUM(type<>'AI_REVIEW_FALLBACK') AS answered FROM job_events"
+        " WHERE type IN ('AI_REVIEW_FALLBACK', 'AI_REVIEW_APPROVED', 'AI_REVIEW_FINDINGS', 'AI_REVIEW_WEAK')"
+        " AND created_at>=? AND COALESCE(json_extract(payload_json, '$.reason'), '')<>'OSError' GROUP BY model",
+        (epoch_to_iso(time.time() - 86400),),
+    )
+    return {str(r["model"]) for r in rows if r["failed"] >= REVIEWER_FAILS_MIN and r["failed"] > r["answered"]}
 
 
 def _native_id(route: Any) -> str:
@@ -205,7 +244,8 @@ def rank_reviewer_routes(
     verified = [r for r in candidates if is_verified_ok(r)]
     unknown = [r for r in candidates if not is_verified_ok(r)]
     ordered = verified + unknown
-    ordered.sort(key=lambda route: not is_strong_reviewer(route))
+    failing = failing_reviewers(curator.store)
+    ordered.sort(key=lambda route: (not is_strong_reviewer(route), _native_id(route) in failing))
 
     # Exclude the author model when other candidates exist.
     result: list[dict[str, Any]] = []
@@ -526,9 +566,10 @@ def _sort_findings_by_severity(issues: list[dict[str, Any]]) -> list[dict[str, A
 def build_fixup_brief(job: dict[str, Any], reviewer_model: str, verdict: dict[str, Any]) -> str:
     """Write a crisp ASCII markdown fixup brief citing the original brief and every issue.
 
-    Findings are step-split: when there are more than 3, only the 3 most serious
-    are presented in the current round; the rest are noted as coming next step.
-    No finding may be dropped: all are documented, but only 3 are actioned per round.
+    Findings are written as numbered points, most serious first, all of them.
+    The step loop hands them over three at a time in one session; no finding is
+    dropped. The numbered points come before "## Original brief" so the step
+    splitter counts only the findings, not the original brief's old numbers.
     """
     issues = verdict.get("issues") or []
     sorted_issues = _sort_findings_by_severity(issues)
@@ -539,6 +580,20 @@ def build_fixup_brief(job: dict[str, Any], reviewer_model: str, verdict: dict[st
     lines.append(f"Verdict: {verdict.get('verdict')}")
     lines.append(f"Summary: {verdict.get('summary')}")
     lines.append("")
+
+    if not issues:
+        lines.append("## Issues to fix")
+        lines.append("No issues were noted.")
+        lines.append("")
+    else:
+        # All findings as numbered points, most serious first. The step loop
+        # does three at a time in one session; none is dropped.
+        for index, issue in enumerate(sorted_issues, start=1):
+            lines.append(
+                f"{index}. [{issue.get('severity')}] {issue.get('file')}: {issue.get('detail')}"
+            )
+        lines.append("")
+
     lines.append("## Original brief")
     brief = job.get("brief") or ""
     if not brief:
@@ -550,30 +605,9 @@ def build_fixup_brief(job: dict[str, Any], reviewer_model: str, verdict: dict[st
                 brief = ""
     lines.append(brief[:BRIEF_MAX_CHARS])
     lines.append("")
-    lines.append("## Issues to fix")
-    if not issues:
-        lines.append("No issues were noted.")
-    else:
-        # Step-split findings: show only the 3 most serious per round
-        if len(sorted_issues) > 3:
-            top3 = sorted_issues[:3]
-            remaining = sorted_issues[3:]
-            for issue in top3:
-                lines.append(f"- [{issue.get('severity')}] {issue.get('file')}: {issue.get('detail')}")
-            lines.append(f"- ... and {len(remaining)} more {'finding' if len(remaining) == 1 else 'findings'} come next step.")
-            # Document all findings but only action the top 3
-            all_lines = [f"- [{i.get('severity')}] {i.get('file')}: {i.get('detail')}" for i in sorted_issues]
-            lines.append("")
-            lines.append("## All issues documented")
-            lines.append("(The full list of issues detected is recorded below; only the top 3 are actioned per round.)")
-            lines.extend(all_lines)
-        else:
-            for issue in sorted_issues:
-                lines.append(f"- [{issue.get('severity')}] {issue.get('file')}: {issue.get('detail')}")
-    lines.append("")
     lines.append("## Instructions")
     lines.append("- Keep all prior commits; do not rewrite history.")
-    lines.append("- Fix ONLY the issues listed above (the most serious 3, or all if 3 or fewer).")
+    lines.append("- Fix ONLY the issues listed above.")
     lines.append("- Re-run the project's tests after each fix.")
     lines.append("- Commit the fixes on this worktree and push to its branch.")
     lines.append("")

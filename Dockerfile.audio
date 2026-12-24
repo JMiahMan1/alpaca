@@ -15,33 +15,48 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+# Every version is fixed, together with the PyTorch of the base image: a rebuild with "at least" versions
+# fetched a transformers that refuses this PyTorch, and the assistant lost its voice.
 RUN pip install --no-cache-dir \
-    fastapi==0.115.* \
-    "uvicorn[standard]==0.34.*" \
-    kokoro>=0.9.4 \
-    soundfile \
-    "transformers>=4.48" \
-    accelerate \
-    httpx
+    fastapi==0.115.14 \
+    "uvicorn[standard]==0.34.3" \
+    kokoro==0.9.4 \
+    misaki==0.9.4 \
+    soundfile==0.14.0 \
+    transformers==5.17.0 \
+    tokenizers==0.23.2 \
+    huggingface_hub==1.33.0 \
+    accelerate==1.15.0 \
+    spacy==3.8.16 \
+    httpx==0.28.1 \
+    torch==2.5.1+cu121 torchaudio==2.5.1+cu121 torchvision==0.20.1+cu121 numpy==2.1.2 \
+    --extra-index-url https://download.pytorch.org/whl/cu121
 
 # OpenVoice V2 tone-color converter for custom voices. Its setup.py pins
 # numpy 1.22 / gradio / whisper, which would break Kokoro, so install it
 # without deps and add only what the converter path imports.
 RUN pip install --no-cache-dir \
-    librosa \
+    librosa==0.11.0 \
+    numba==0.67.0 \
+    scipy==1.17.1 \
+    numpy==2.1.2 \
     wavmark==0.0.3 \
-    inflect \
-    unidecode \
-    eng_to_ipa \
-    pypinyin \
-    cn2an \
-    jieba \
+    inflect==7.5.0 \
+    unidecode==1.4.0 \
+    eng_to_ipa==0.0.2 \
+    pypinyin==0.55.0 \
+    cn2an==0.5.24 \
+    jieba==0.42.1 \
     && pip install --no-cache-dir --no-deps \
     "MyShell-OpenVoice @ https://github.com/myshell-ai/OpenVoice/archive/74a1d147b17a8c3092dd5430504bd83ef6c7eb23.zip"
 
 # Piper voices ("piper:<name>" on /api/tts): onnxruntime on the CPU, no CUDA
 # build; the voice files live in PIPER_VOICES_DIR (bind-mounted, see compose).
-RUN pip install --no-cache-dir piper-tts==1.8.0
+RUN pip install --no-cache-dir piper-tts==1.8.0 onnxruntime==1.32.0
+
+# A build whose speech engine cannot start must fail here, not on the assistant's next sentence.
+RUN python3 -c "import torch; from kokoro.model import KModel; from openvoice.api import ToneColorConverter; \
+from transformers import AlbertModel, MusicgenForConditionalGeneration; assert torch.version.cuda == '12.1', torch.version.cuda"
 
 COPY audio_server.py audio_loops.py music_song.py tts_text.py voice_clone.py /app/
 COPY audio/ /app/audio/

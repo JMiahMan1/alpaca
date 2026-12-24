@@ -12,6 +12,8 @@ from curator.scoring import (
     TrackRecord,
     job_track_record,
     rank_candidates,
+    review_points,
+    review_reference,
     track_key,
     track_points,
     track_reference,
@@ -126,3 +128,48 @@ def test_the_track_record_is_served(store, monkeypatch, tmp_path):
     assert body["window_days"] == 30
     assert body["models"][0]["model"] == "glm-5.3-flash"
     assert body["models"][0]["finished"] == 1
+
+
+def review(store: Store, job_id: str, round_number: int, decision: str, *, days_ago: float = 0.5) -> None:
+    store.execute(
+        "INSERT INTO reviews (job_id, round, reviewer_route_id, decision, created_at) VALUES (?, ?, 'judge', ?, ?)",
+        (job_id, round_number, decision, (NOW - timedelta(days=days_ago)).isoformat()),
+    )
+
+
+def test_a_verdict_counts_for_the_model_that_wrote_the_work(store):
+    seed_route(store, "first", native_id="nvidia/acme/quick-30b")
+    seed_route(store, "second", native_id="opencode/steady-free")
+    seed_route(store, "judge", native_id="nvidia/acme/judge-500b")
+    attempt(store, "j0", "judge", 5, "ok", days_ago=3)
+    attempt(store, "j1", "first", 10, "ok", days_ago=3)
+    review(store, "j1", 1, "ai_issues_found", days_ago=2.5)
+    attempt(store, "j1", "second", 10, "ok", days_ago=2)
+    attempt(store, "j1", "first", 1, "stalled", days_ago=1.9)  # handed nothing in: not its work
+    review(store, "j1", 2, "ai_reviewed_committed", days_ago=1.5)
+    review(store, "j1", 3, "rejected", days_ago=1)  # a person's decision has reasons of its own
+
+    track = job_track_record(store, now_epoch=NOW.timestamp())
+
+    assert (track["quick-30b"].judged, track["quick-30b"].passed) == (1, 0)
+    assert (track["steady"].judged, track["steady"].passed) == (1, 1)
+    assert track["judge-500b"].judged == 0
+
+
+def test_work_that_passes_review_outranks_work_that_is_handed_in_quickly():
+    routes = [route("quick", "nvidia/acme/quick-30b"), route("steady", "opencode/steady-free")]
+    track = {
+        "quick-30b": TrackRecord("quick-30b", minutes=50, jobs=20, finished=20, judged=10, passed=1),
+        "steady": TrackRecord("steady", minutes=600, jobs=20, finished=20, judged=10, passed=8),
+    }
+    ranked = rank_candidates(routes, {}, kind="backend_agentic", proven={"quick", "steady"}, track=track)
+    assert [c.route["id"] for c in ranked] == ["steady", "quick"]
+    assert "our reviews: 8 of 10 passed" in " ".join(ranked[0].reasons)
+
+
+def test_one_verdict_decides_little_and_none_decides_nothing():
+    track = {"a": TrackRecord("a", judged=20, passed=10), "b": TrackRecord("b", judged=1, passed=0)}
+    average = review_reference(track)
+    assert -10 < review_points(track["b"], average) < 0
+    assert review_points(TrackRecord("new"), average) == 0.0
+    assert review_reference({}) == 0.5

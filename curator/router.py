@@ -62,8 +62,12 @@ ROUTE_COOLDOWN_S = 120.0
 # Used when the provider names no reset time of its own.
 QUOTA_COOLDOWN_S = 1800.0
 ACCOUNT_COOLDOWN_S = 3600.0
-NO_MODEL_ACCESS = re.compile(r"does not have access to model", re.IGNORECASE)
+NO_MODEL_ACCESS = re.compile(r"does not have access to model|no longer available", re.IGNORECASE)
 NO_MODEL_ACCESS_COOLDOWN_S = 6 * 3600.0
+# NVIDIA takes a hosted model down and puts it back within the hour. Asked again every two minutes it
+# cost 57 attempts in one day.
+MODEL_AWAY = re.compile(r"not found for account", re.IGNORECASE)
+MODEL_AWAY_COOLDOWN_S = 1800.0
 # Never trust a stated reset further out than this without asking again.
 MAX_COOLDOWN_S = 24 * 3600.0
 
@@ -76,6 +80,8 @@ def cooldown_seconds(error_class: str, detail: str = "", now: float | None = Non
     """
     if error_class not in ROUTE_COOLDOWN_STATES:
         return 0.0
+    if MODEL_AWAY.search(detail):
+        return MODEL_AWAY_COOLDOWN_S
     if NO_MODEL_ACCESS.search(detail):
         # The key is fine, this one model is not part of it. Only a person
         # changes that, so do not ask again every two minutes.

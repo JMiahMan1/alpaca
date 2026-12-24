@@ -86,7 +86,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import __version__, self_recovery
+from . import __version__, leftovers, self_recovery
 from .api import (
     HARNESS_NAMES,
     LOG_TAIL_DEFAULT,
@@ -165,7 +165,7 @@ log = logging.getLogger("curator.server")
 JOB_FIELDS = {
     "brief", "brief_path", "worktree", "kind", "lane", "priority", "privacy", "model",
     "min_context", "needs_vision", "small_fix", "owner_scope", "requested_by", "harness",
-    "title",
+    "title", "plan_item",
 }
 PAID_FIELDS = {"free_only", "allow_paid", "max_cost_microusd"}
 PRIVACY_VALUES = ("private", "dev")
@@ -382,6 +382,9 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
     raw_title = body.get("title")
     if raw_title is not None and not isinstance(raw_title, str):
         raise HTTPException(status_code=422, detail="title must be a string")
+    raw_plan_item = body.get("plan_item")
+    if raw_plan_item is not None and not isinstance(raw_plan_item, str):
+        raise HTTPException(status_code=422, detail="plan_item must be a string")
     # Collapse every run of whitespace (newlines and tabs included) so a
     # multiline title cannot split the written "# {title}" line or store raw
     # newlines in jobs.title.
@@ -454,6 +457,7 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         requested_by=str(body.get("requested_by") or "http")[:64],
         harness=harness,
         title=stored_title,
+        plan_item=" ".join(raw_plan_item.split())[:500] if isinstance(raw_plan_item, str) else None,
     )
 
 
@@ -985,6 +989,13 @@ def create_app(
             threading.Thread(
                 target=watchdog_loop, args=(stop_sweep, watchdog_s), name="curator-watchdog", daemon=True
             ).start()
+        # Commands a job left running keep a processor core busy for days.
+        leftovers_s = float(os.environ.get("CURATOR_LEFTOVERS_S") or 30)
+        if leftovers_s > 0:
+            threading.Thread(
+                target=leftovers.sweep_loop, args=(stop_sweep, leftovers_once, leftovers_s),
+                name="curator-leftovers", daemon=True,
+            ).start()
         # Maintenance drain loop: its own thread (not the watchdog). At the
         # deadline it stops each running job through stop_for_maintenance.
         threading.Thread(
@@ -1236,7 +1247,7 @@ def create_app(
         )
         job_id = job["id"]
         curator.store.execute(
-            "UPDATE jobs SET brief_path=?, state='queued', updated_at=? WHERE id=?",
+            "UPDATE jobs SET brief_path=?, step=1, state='queued', updated_at=? WHERE id=?",
             (brief_path, utc_now_iso(), job_id),
         )
         is_local, group = classify_job(curator, fixup_run)
@@ -1366,6 +1377,15 @@ def create_app(
             curator.supervisor.emit(
                 job_id, "CANCELLED", {"job_id": job_id, "was": "cancelling", "reason": "the server restarted"}
             )
+        # Every other open attempt lost its process too. It ended with the last thing its job recorded before
+        # the next attempt began; left open, it would count as work until today.
+        curator.store.execute(
+            "UPDATE attempts SET exit_code=-1, error_class='maintenance_stop', result_class='maintenance_stop',"
+            " ended_at=MAX(started_at, COALESCE((SELECT MAX(e.created_at) FROM job_events e"
+            " WHERE e.job_id=attempts.job_id AND e.created_at < COALESCE((SELECT MIN(b.started_at) FROM attempts b"
+            " WHERE b.job_id=attempts.job_id AND b.started_at > attempts.started_at), '9')), started_at))"
+            " WHERE ended_at IS NULL"
+        )
         rows = curator.store.fetchall(
             f"SELECT {resume_columns}, m.job_id IS NOT NULL AS drained FROM jobs j"
             " LEFT JOIN maintenance_jobs m ON m.job_id=j.id"
@@ -1519,6 +1539,14 @@ def create_app(
                 backfill(limit=15)
         except Exception:
             log.exception("curator sweep token backfill failed")
+        # Best-effort work-stats backfill for jobs that finished before the
+        # saving existed; small steps here, never in a request.
+        try:
+            work_backfill = getattr(curator, "backfill_work_stats", None)
+            if callable(work_backfill):
+                work_backfill(limit=15)
+        except Exception:
+            log.exception("curator sweep work stats backfill failed")
         candidates: list[tuple[int, dict[str, Any]]] = []
         for route in curator.catalog.routes():
             native = str(route.get("native_id") or "")
@@ -1688,6 +1716,11 @@ def create_app(
                 log.exception("curator self-recovery failed")
             if stop.wait(interval):
                 return
+
+    def leftovers_once() -> list[dict[str, Any]]:
+        return leftovers.stop_leftovers(
+            [str(root) for root in worktree_roots()], leftovers.busy_folders(curator.store, TERMINAL_STATES)
+        )
 
     def maintenance_loop(stop: threading.Event, interval: float = 1.0) -> None:
         """Own thread: at drain deadline stop each running job for maintenance."""
@@ -2150,6 +2183,35 @@ def create_app(
         return {"window_days": TRACK_WINDOW_DAYS, "typical_minutes_per_finished_job": round(reference, 1),
                 "count": len(rows), "models": rows}
 
+    @app.get("/api/work", dependencies=auth)
+    def work_endpoint(
+        by: str = "day",
+        project: str | None = None,
+        tz: str = "UTC",
+        from_iso: str | None = Query(None, alias="from"),
+        to_iso: str | None = Query(None, alias="to"),
+    ) -> dict[str, Any]:
+        """The work-done tally: one row per hour, day, or week."""
+        try:
+            return curator.get_work(by=by, from_iso=from_iso, to_iso=to_iso, project=project, tz=tz)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/work/finished", dependencies=auth)
+    def work_finished_endpoint(
+        project: str | None = None,
+        limit: int = 100,
+        from_iso: str | None = Query(None, alias="from"),
+        to_iso: str | None = Query(None, alias="to"),
+    ) -> dict[str, Any]:
+        """The finished features, newest first."""
+        try:
+            return curator.get_work_finished(
+                from_iso=from_iso, to_iso=to_iso, project=project, limit=limit
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/curate", dependencies=auth)
     async def curate(request: Request) -> dict[str, Any]:
         try:
@@ -2200,6 +2262,8 @@ def create_app(
         # not executing yet. It turns 'running' atomically when a worker
         # starts it; until then it holds no leases and makes no attempts.
         curator.store.execute("UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
+        if run.plan_item:
+            curator.store.set_plan_item(job_id, run.plan_item)
         is_local, group = classify_job(curator, run)
         groups = eligible_groups(curator, run)
         # New job: its created_at is now (the create_job call just happened).

@@ -16,6 +16,7 @@ Two behaviours are easy to break and worth pinning hard:
 
 import base64
 import io
+import itertools
 import os
 from contextlib import contextmanager
 from unittest.mock import Mock, patch
@@ -453,32 +454,50 @@ def test_sd_edit_reports_500_when_unreachable(client):
 def test_qr_embedding_supports_every_advertised_position(position):
     from web.app import embed_qr_code_onto_image
 
-    out = embed_qr_code_onto_image(_png_b64(200, 300), "https://x.test", position=position, label="SCAN")
-    assert out != _png_b64(200, 300)
+    out = embed_qr_code_onto_image(_png_b64(832, 1216), "https://x.test", position=position, label="SCAN")
+    assert out != _png_b64(832, 1216)
 
     from PIL import Image
 
     img = Image.open(io.BytesIO(base64.b64decode(out)))
-    # The badge is pasted onto a card, so the result is a JPEG re-encode of the flyer.
-    assert img.format == "JPEG"
-    assert img.size == (200, 300)
+    assert img.format == "PNG", "sharp edges, and the panel saves it as a PNG"
+    assert img.size == (832, 1216)
 
 
-def test_qr_embedding_returns_the_input_untouched_on_undecodable_data():
-    """A bad base64 body must not blank the whole flyer."""
+def test_every_module_of_the_code_is_a_whole_number_of_pixels():
+    """A code squeezed to a fixed width had blurred modules, and a long address could not be scanned."""
+    from PIL import Image
+
     from web.app import embed_qr_code_onto_image
 
-    assert embed_qr_code_onto_image("not-base64!!", "https://x.test") == "not-base64!!"
+    address = "https://example.test/events/2026/winter-market?utm_source=flyer&utm_campaign=december&ref=qr"
+    out = embed_qr_code_onto_image(_png_b64(832, 1216, color=(0, 90, 0)), address, position="top_left", label="")
+    img = Image.open(io.BytesIO(base64.b64decode(out))).convert("RGB")
+    margin = round(832 * 0.035)
+    row = [img.getpixel((x, margin + 60)) for x in range(margin, 832)]
+    code = row[: row.index((0, 90, 0))]
+    assert set(code) == {(0, 0, 0), (255, 255, 255)}, "no grey between the modules"
+    runs, length = [], 1
+    for before, now in itertools.pairwise(code):
+        if before == now:
+            length += 1
+        else:
+            runs.append(length)
+            length = 1
+    module = min(runs)
+    assert module >= 4
+    assert all(run % module == 0 for run in runs)
 
 
-def test_qr_embedding_is_a_noop_when_qrcode_is_missing():
-    """The web image is slimmed down; without the qrcode package the flyer must
-    still come back, just without a badge."""
-    from web.app import embed_qr_code_onto_image
+@pytest.mark.parametrize("picture, text", [("not-base64!!", "https://x.test"), (None, "x" * 5000)])
+def test_a_code_that_cannot_be_added_keeps_the_picture_and_says_so(picture, text):
+    """The flyer used to come back without its code and without a word."""
+    from web.app import _with_qr_codes
 
-    original = _png_b64()
-    with patch.dict("sys.modules", {"qrcode": None}):
-        assert embed_qr_code_onto_image(original, "https://x.test") == original
+    picture = picture or _png_b64(832, 1216)
+    answer = _with_qr_codes({"data": [{"b64_json": picture}]}, text, "bottom_right", "SCAN ME")
+    assert answer["data"][0]["b64_json"] == picture
+    assert "could not be added" in answer["qr_error"]
 
 
 # --- GET /api/companions ------------------------------------------------------
@@ -578,3 +597,47 @@ def test_sd_status_reports_offline_rather_than_erroring(client):
 def test_sd_get_routes_reject_post(client):
     for route in ("/api/sd/models", "/api/sd/capabilities", "/api/sd/presets", "/api/sd/status"):
         assert client.post(route, json={}).status_code == 405
+
+
+def _b64(picture):
+    out = io.BytesIO()
+    picture.save(out, format="PNG")
+    return base64.b64encode(out.getvalue()).decode()
+
+
+def _with_code(picture, **options):
+    from PIL import Image
+
+    from web.app import embed_qr_code_onto_image
+
+    return Image.open(io.BytesIO(base64.b64decode(embed_qr_code_onto_image(_b64(picture), "https://x.test", **options))))
+
+
+def _written(places):
+    """A flyer with writing at the given places."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    flyer = Image.new("RGB", (832, 1216), (20, 20, 60))
+    for x, y in places:
+        ImageDraw.Draw(flyer).text((x, y), "DOORS OPEN\nSATURDAY\n10 AM", fill="white", font=ImageFont.load_default(size=44))
+    return flyer
+
+
+def test_the_code_goes_where_nothing_is_written():
+    from PIL import ImageChops
+
+    flyer = _written([(560, 1010), (560, 40), (40, 40)])
+    out = _with_code(flyer)
+    assert out.size == flyer.size
+    _left, top, right, _bottom = ImageChops.difference(out.convert("RGB"), flyer).getbbox()
+    assert right < 416 and top > 608, "bottom left is the only empty corner"
+
+
+def test_a_flyer_that_is_full_gets_a_strip_and_stays_whole():
+    from PIL import ImageChops
+
+    flyer = _written([(560, 1010), (560, 40), (40, 40), (40, 1010)])
+    out = _with_code(flyer).convert("RGB")
+    assert out.width == flyer.width and out.height > flyer.height
+    assert ImageChops.difference(out.crop((0, 0, *flyer.size)), flyer).getbbox() is None
+    assert out.getpixel((2, out.height - 2)) == (20, 20, 60), "the strip has the colour of the flyer"

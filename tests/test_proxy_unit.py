@@ -4136,6 +4136,7 @@ def home_model(monkeypatch):
     monkeypatch.setattr(alpaca_proxy, "_router_resident_ids", resident)
     monkeypatch.setattr(alpaca_proxy, "ensure_model", ensure)
     alpaca_proxy.note_inference_activity(now=1000.0, source="shared-llm/app")
+    monkeypatch.setattr(alpaca_proxy, "_last_shared_lane_at", 1000.0)
     return state
 
 
@@ -4233,6 +4234,7 @@ def keeper(monkeypatch):
     monkeypatch.setattr(alpaca_proxy, "_router_resident_ids", resident)
     monkeypatch.setattr(alpaca_proxy, "client_httpx", Client())
     alpaca_proxy.note_inference_activity(now=1000.0, source="shared-llm/app")
+    monkeypatch.setattr(alpaca_proxy, "_last_shared_lane_at", 1000.0)
     return state
 
 
@@ -5407,8 +5409,25 @@ async def test_preempt_aborts_low_when_no_benchmark_active(_benchmark_context, m
 
 
 @pytest.mark.asyncio
-async def test_admin_benchmark_active_toggle(_benchmark_context):
+async def test_a_benchmark_of_a_model_that_does_not_exist_closes_nothing(_benchmark_context, monkeypatch):
+    """A test run said it was measuring model "m", and the live proxy turned everybody away."""
+    unknown = AsyncMock(side_effect=alpaca_proxy.HTTPException(status_code=404, detail="Model m:latest not found"))
+    monkeypatch.setattr(alpaca_proxy, "resolve_router_model", unknown)
+    req = make_request("/admin/benchmark/active", payload={"active": True, "model": "m"})
+    with pytest.raises(alpaca_proxy.HTTPException) as refused:
+        await alpaca_proxy.admin_set_benchmark_active(req)
+    assert refused.value.status_code == 404
+    assert (await alpaca_proxy.admin_get_benchmark_active())["benchmark"]["active"] is False
+
+
+def test_the_suite_does_not_know_the_live_services():
+    assert os.environ["PROXY_URL"] == "http://127.0.0.1:9"
+
+
+@pytest.mark.asyncio
+async def test_admin_benchmark_active_toggle(_benchmark_context, monkeypatch):
     """POST/GET /admin/benchmark/active flip the exclusive flag."""
+    monkeypatch.setattr(alpaca_proxy, "resolve_router_model", AsyncMock(return_value={}))
     req = make_request(
         "/admin/benchmark/active",
         payload={"active": True, "model": "inkling", "run_id": "run-1", "eta_s": 300},
@@ -5738,3 +5757,26 @@ def test_cancelled_and_prompt_keeper_waiters_are_not_listed(_empty_queue):
     )
 
     assert alpaca_proxy.queued_request_details() == []
+
+
+@pytest.mark.asyncio
+async def test_chat_models_with_a_picture_encoder_are_listed_and_the_loaded_one_first(monkeypatch):
+    listings = {
+        alpaca_proxy.ENGINE_MAIN: [
+            {"id": "plain--8b", "status": {"value": "loaded"}},
+            {"id": "seeing--9b", "status": {"value": "loaded"}},
+        ],
+        alpaca_proxy.ENGINE_VISION: [
+            {"id": "small-vl--7b", "status": {"value": "unloaded"}},
+            {"id": "small-vl--7b@gpu", "status": {"value": "unloaded"}},
+        ],
+    }
+
+    async def listing(engine=None, **_):
+        return listings[engine]
+
+    monkeypatch.setattr(alpaca_proxy, "_fetch_router_models_best_effort", listing)
+    monkeypatch.setattr(alpaca_proxy, "_read_ini_model_setting",
+                        lambda model, key, default="", engine=None: "/m/eyes.gguf" if model == "seeing--9b" else default)
+    body = json.loads((await alpaca_proxy.list_vision_models()).body)
+    assert [(m["id"], m["loaded"]) for m in body["data"]] == [("seeing:9b", True), ("small-vl:7b", False)]
