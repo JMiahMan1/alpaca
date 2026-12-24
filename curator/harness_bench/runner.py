@@ -37,7 +37,6 @@ from xml.etree.ElementTree import ParseError
 
 from curator.harness import (
     message_parts,
-    newest_message,
     newest_session,
     session_id,
 )
@@ -313,6 +312,10 @@ def run_task(
             return record
 
         passed, failed, errors, skipped, parsed = _parse_junit(junit)
+        if not parsed:
+            record["reason"] = "junit output unreadable"
+            record["result"] = "no_result"
+            return record
 
         changed = _git_changed(worker)
         asked = _ASKED_FILES.get(task.name, set())

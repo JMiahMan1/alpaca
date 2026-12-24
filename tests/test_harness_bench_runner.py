@@ -6,8 +6,8 @@ contract and never touch a real harness, a socket or the network.
 
 from __future__ import annotations
 
-import subprocess
 import shutil
+import subprocess
 from pathlib import Path
 
 from curator.harness_bench.runner import run_task

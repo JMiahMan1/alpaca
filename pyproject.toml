@@ -25,6 +25,9 @@ ignore = ["E501"]
 "tests/test_manuscript_rubric.py" = ["RUF001", "RUF002", "RUF003"]
 # The party announcer's pronunciation lexicon is IPA for misaki, like tts_text's.
 "arcade/announcer.py" = ["RUF001", "RUF002", "RUF003"]
+# Generated widget-module fixtures for the codebase_question task: the
+# plain printf-style label is deliberate, not a lint issue.
+"curator/harness_bench/tasks/codebase_question/start/src/widget_*.py" = ["UP031"]
 "tests/test_party_announcer.py" = ["RUF001", "RUF002", "RUF003"]
 
 [tool.ruff.format]
