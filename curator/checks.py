@@ -8,6 +8,7 @@ reviewer.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -101,10 +102,10 @@ def fnmatch_to_regex(pattern: str) -> str:
     i = 0
     while i < len(pattern):
         # Check for ** pattern
-        if i + 1 < len(pattern) and pattern[i] == "*" and pattern[i+1] == "*":
+        if i + 1 < len(pattern) and pattern[i] == "*" and pattern[i + 1] == "*":
             # ** matches any number of path segments including zero
             # In regex: (.*/)? for **/ or .* for ** at end
-            if i + 2 < len(pattern) and pattern[i+2] == "/":
+            if i + 2 < len(pattern) and pattern[i + 2] == "/":
                 result += "(?:.*/)?"
                 i += 3
             else:
@@ -124,7 +125,7 @@ def fnmatch_to_regex(pattern: str) -> str:
             while j < len(pattern) and pattern[j] != "]":
                 j += 1
             if j < len(pattern):
-                result += pattern[i:j+1]
+                result += pattern[i : j + 1]
                 i = j + 1
             else:
                 result += "\\["
@@ -233,9 +234,7 @@ def read_checks_file(worktree: str, base_sha: str | None) -> ChecksFile | None:
         return None
 
 
-def match_checks(
-    checks: ChecksFile, changed_paths: list[str], worktree: str
-) -> list[tuple[CheckSpec, list[str]]]:
+def match_checks(checks: ChecksFile, changed_paths: list[str], worktree: str) -> list[tuple[CheckSpec, list[str]]]:
     """Return matching checks with their resolved {changed_specs} paths.
 
     Only spec files that are in changed_paths and match changed_specs are
@@ -297,10 +296,7 @@ def _collect_screenshots(worktree: str, cwd: Path, started_at: float) -> list[st
         root_resolved = root
     # Walk without descending into node_modules or .git.
     for dirpath, dirnames, filenames in os.walk(root_resolved):
-        dirnames[:] = [
-            d for d in dirnames
-            if d not in skip_dirs and not (d.startswith(".") and d == ".git")
-        ]
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs and not (d.startswith(".") and d == ".git")]
         # prune node_modules/.git explicitly
         dirnames[:] = [d for d in dirnames if d not in skip_dirs]
         for name in filenames:
@@ -397,19 +393,13 @@ def run_check(
                 pgid = os.getpgid(proc.pid)
                 os.killpg(pgid, signal.SIGTERM)
                 time.sleep(1)
-                try:
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                     os.killpg(pgid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError, OSError):
-                    pass
             except (ProcessLookupError, PermissionError, OSError):
-                try:
+                with contextlib.suppress(Exception):
                     proc.kill()
-                except Exception:
-                    pass
-            try:
+            with contextlib.suppress(Exception):
                 proc.wait(timeout=5.0)
-            except Exception:
-                pass
             reader.join(timeout=5.0)
             error = f"timeout after {timeout}s"
             passed = None
