@@ -6398,6 +6398,23 @@ def validate_sd_parameters(payload: dict[str, Any]) -> tuple[bool, str | None]:
 _FEW_STEP_MODEL = re.compile(r"rapid|turbo|lightning|distill|schnell|hyper", re.IGNORECASE)
 
 
+def default_image_model(edit: bool = False) -> str:
+    """The picture model for a caller that names none.
+
+    ``DEFAULT_IMAGE_MODEL`` when it is installed; otherwise a few-step model, which draws
+    in a fraction of the time, otherwise the first one there is. An edit needs a model that
+    reads the picture it is given.
+    """
+    names = [name for name, _blob, _meta in iter_all_sd_models() if not edit or _is_reference_model(name)]
+    wanted = public_model_name(os.getenv("DEFAULT_IMAGE_MODEL", "").strip()).lower()
+    names.sort(key=lambda name: (public_model_name(name).lower() != wanted, not _FEW_STEP_MODEL.search(name)))
+    if not names:
+        raise HTTPException(
+            status_code=404, detail=f"No {'picture editing' if edit else 'picture'} model is installed."
+        )
+    return names[0]
+
+
 def image_model_defaults(model_name: str) -> dict[str, Any]:
     """The step count and guidance that suit this model, for whatever a caller leaves open.
 
@@ -7874,9 +7891,7 @@ async def edit_images(request: Request) -> Response:
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid multipart form data.") from None
 
-    requested_model = str(form.get("model", ""))
-    if not requested_model:
-        raise HTTPException(status_code=400, detail="`model` field is required.")
+    requested_model = str(form.get("model") or "") or default_image_model(edit=True)
 
     data: dict[str, Any] = {}
     files: list[tuple[str, tuple[str, bytes, str]]] = []
@@ -7900,6 +7915,8 @@ async def edit_images(request: Request) -> Response:
                     ),
                 )
             )
+
+    data["model"] = requested_model
 
     if total_bytes > _MAX_EDIT_TOTAL_BYTES:
         raise HTTPException(status_code=413, detail="Image edit uploads exceed the 128 MiB limit.")
@@ -8078,7 +8095,8 @@ async def generate_images(request: Request) -> JSONResponse:
     if not is_valid:
         raise HTTPException(status_code=400, detail=err_msg)
 
-    requested_model = payload.get("model", "")
+    # Left out or null, as every tool of a workspace sends it: the household's own.
+    requested_model = payload["model"] = payload.get("model") or default_image_model()
     fill_image_defaults(payload, requested_model)
 
     # Claim the SD slot BEFORE ensure/load so unload_sd_model() cannot restart

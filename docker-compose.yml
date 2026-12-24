@@ -332,6 +332,8 @@ services:
       PXA_SERVER_URL: "${PXA_SERVER_URL:-}"
       ALPACA_EXTRA_ENGINES: "${ALPACA_EXTRA_ENGINES:-}"
       SD_SERVER_URL: "http://localhost:8081"
+      # The picture model for callers that name none; empty lets the proxy choose.
+      DEFAULT_IMAGE_MODEL: ${DEFAULT_IMAGE_MODEL:-}
       SD_CONTAINER_NAME: "sd-server"
       # Keep the assistant model resident. The card is an 8 GB RTX 4060, so only
       # one model fits (MAX_LOADED_MODELS=1) and the default 5m keep-alive unloads

@@ -33,6 +33,9 @@ instructions about light are ignored.
 
 An edit with the size `auto` keeps the shape and the framing of the photo.
 
+A request that names no model gets `DEFAULT_IMAGE_MODEL` when that is set and installed, otherwise a few-step
+model, otherwise any picture model there is; an edit gets one that reads the photo.
+
 ### Animations and text
 
 `POST /api/image/animate` takes form files or JSON with `artifact_b64` (one picture or a list).
