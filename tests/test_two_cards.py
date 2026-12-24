@@ -1,7 +1,9 @@
 """Two cards: models on different cards leave each other alone; a shared or unknown card swaps."""
 
+import json
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from tests.test_cpu_vision_engine import proxy, proxy_env, resident_entry  # noqa: F401
@@ -98,3 +100,61 @@ async def test_a_language_model_keeps_a_picture_model_on_another_card(two_cards,
     await proxy.ensure_sd_unloaded(engine)
 
     assert unload.await_count == unloads
+
+
+@pytest.fixture
+def vision_router(proxy_env, monkeypatch):  # noqa: F811
+    """A real client over a fake router that lists the processor copy and its ``@gpu`` twin."""
+    seen, state = [], {"eye": "unloaded", "eye@gpu": "unloaded"}
+
+    async def answer(request):
+        seen.append((request.method, str(request.url), request.content.decode()))
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": k, "status": {"value": v}} for k, v in state.items()]})
+        return httpx.Response(200, json={"success": True})
+
+    monkeypatch.setattr(proxy, "_vision_gpu_residents", set())
+    monkeypatch.setattr(proxy, "_vision_gpu_sections", {})
+    monkeypatch.setattr(proxy, "_vision_choice_made", True)
+    client = httpx.AsyncClient(transport=proxy.VisionVariantTransport(httpx.MockTransport(answer)))
+    return client, seen, state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_card, sent", [(True, "eye@gpu"), (False, "eye")])
+async def test_the_router_is_asked_for_the_copy_in_use(vision_router, on_card, sent):
+    client, seen, _ = vision_router
+    if on_card:
+        proxy._vision_gpu_residents.add("eye")
+    base = proxy.VISION_LLAMA_SERVER_URL
+
+    await client.post(f"{base}/models/load", json={"model": "eye", "n_ctx": 5})
+    await client.post(f"{base}/slots/0", params={"action": "save", "model": "eye"})
+    await client.post("http://other-router:1/v1/chat/completions", json={"model": "eye"})
+
+    assert json.loads(seen[0][2]) == {"model": sent, "n_ctx": 5}
+    assert httpx.URL(seen[1][1]).params["model"] == sent
+    assert json.loads(seen[2][2]) == {"model": "eye"}
+
+
+@pytest.mark.asyncio
+async def test_the_list_shows_one_model_with_the_state_of_the_copy_in_use(vision_router):
+    client, _, state = vision_router
+    state["eye@gpu"] = "loaded"
+    url = f"{proxy.VISION_LLAMA_SERVER_URL}/v1/models"
+
+    assert (await client.get(url)).json()["data"] == [{"id": "eye", "status": {"value": "unloaded"}}]
+    proxy._vision_gpu_residents.add("eye")
+    assert (await client.get(url)).json()["data"] == [{"id": "eye", "status": {"value": "loaded"}}]
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_proxy_finds_the_copy_on_the_card(vision_router, monkeypatch):
+    client, _, state = vision_router
+    monkeypatch.setattr(proxy, "_vision_choice_made", False)
+    state["eye@gpu"] = "loaded"
+
+    entries = (await client.get(f"{proxy.VISION_LLAMA_SERVER_URL}/v1/models")).json()["data"]
+
+    assert entries[0]["status"]["value"] == "loaded"
+    assert proxy.vision_variant_for("eye") == "gpu"
