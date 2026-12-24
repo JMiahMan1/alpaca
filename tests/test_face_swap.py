@@ -182,6 +182,15 @@ def test_both_heads_are_cut_out_alike(base, face):
     for mark in old:
         assert mask[int(mark.imag), int(mark.real)]
     assert 0.05 < mask.mean() < 0.6
+    # In the photo to edit there is no face left that the model could keep by mistake.
+    before, shown = pixels(swap.target), pixels(swap.shown)
+    x, y, r = int(sum(old).real / 3), int(sum(old).imag / 3), int(abs(old[1] - old[0]) * 0.6)
+
+    def detail(picture):
+        return np.abs(np.diff(picture[y - r:y + r, x - r:x + r], axis=1)).mean()
+
+    assert detail(shown) < 0.4 * detail(before)
+    assert np.abs(shown[mask == 0] - before[mask == 0]).mean() < 0.5
     # The model does not get to see the hair of the second photo, nor what is behind it.
     assert (np.asarray(pictures[1])[5, 5] == 128).all()
 
@@ -263,7 +272,7 @@ def test_the_page_gets_a_drawn_face_when_the_add_on_is_there(monkeypatch, tmp_pa
     assert order["prompt"] == "face swap. with a smile"
     assert (order["steps"], order["cfg_scale"], order["denoising_strength"]) == (8, 1.0, 1.0)
     assert [lora["path"] for lora in order["lora"]] == ["swap.safetensors", "fast.safetensors"]
-    assert len(order["extra_images"]) == 2 and order["extra_images"][1] == order["init_images"][0]
+    assert len(order["extra_images"]) == 2 and order["extra_images"][1] != order["init_images"][0]
     picture = Image.open(BytesIO(base64.b64decode(body["data"][0]["b64_json"])))
     assert picture.format == "JPEG" and picture.size == Image.open(BytesIO(photo("office"))).size
 

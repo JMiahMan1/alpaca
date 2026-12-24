@@ -6735,7 +6735,7 @@ def swap_order(swap: Any, data: dict[str, Any], loras: list[dict[str, Any]]) -> 
         "init_images": [text(swap.target)],
         "mask": text(swap.mask),
         # The order the LoRA was taught: the face, then the photo it goes into.
-        "extra_images": [text(swap.face), text(swap.target)],
+        "extra_images": [text(swap.face), text(swap.shown)],
         "denoising_strength": 1.0,
         "seed": _edit_seed(data.get("seed")),
         "batch_size": int(str(data.get("n") or 1)),

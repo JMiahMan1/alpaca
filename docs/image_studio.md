@@ -52,7 +52,8 @@ as large as the band allows and is broken into lines when needed; `erase=0` keep
   in the same spot, without its hair. The engine draws only inside a mask of the old face's skin
   (with ears and neck), so hair, clothes and background cannot change, and only that square is
   drawn, so a face in a large photo stays sharp. Without a mask the model mixed the two photos up:
-  two heads stacked, or the wrong photo kept. A wish in the prompt is added; words about which photo is
+  two heads stacked, or the wrong photo kept. In the photo it reads, the old face is blurred beyond
+  recognition, because with two faces to choose from it now and then kept the old one. A wish in the prompt is added; words about which photo is
   which are not, because the LoRA has them the other way round.
   A LoRA for this: `bfs_face_v1_qwen_image_edit` from `Alissonerdx/BFS-Best-Face-Swap` on
   Hugging Face, with an 8-step LoRA in its `with`.
