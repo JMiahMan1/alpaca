@@ -565,9 +565,6 @@ services:
       dockerfile: Dockerfile.curator
     container_name: alpaca-curator
     restart: always
-    # Its tests may use every idle core but give way at once: the model servers
-    # compute on the processor too, and the voice assistant waits for them.
-    cpu_shares: 128
     init: true
     # Clean stop: SIGTERM stops every running job for maintenance, in
     # parallel, bounded by CURATOR_DRAIN_TIMEOUT_S (default 30s).
