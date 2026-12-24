@@ -51,3 +51,19 @@ as large as the band allows and is broken into lines when needed; `erase=0` keep
   another model waits instead of restarting the server under it.
 - A QR code goes to an empty corner of the flyer (`qr_position: auto`, the default). When
   every corner holds something the flyer gets a strip underneath in its own colour.
+
+## Example
+
+A real flyer drawn by the studio, saved as [screenshots/studio-flyer-example.jpg](screenshots/studio-flyer-example.jpg):
+
+![Church garden day flyer example](screenshots/studio-flyer-example.jpg)
+
+The command, run from the job's folder:
+
+```
+bash /app/curator/curator-studio.sh picture --size 896x1152 --model "Qwen-Image-2.1-GGUF/qwen_image_2.1-Q4_K" "Flyer poster for a church garden day. At the top of the poster, large bold capital letters spelling exactly 'GARDEN DAY'. Below the title, a smaller line of text spelling exactly 'SATURDAY 9 AM'. Under the text, a rustic wooden table covered with fresh vegetables: orange carrots, red tomatoes, green lettuce heads, yellow corn and bell peppers. No people, no faces, no hands. Bright warm morning light, clean cheerful layout, simple flat illustration style with soft colors." .curator-reports/flyer-raw.png
+```
+
+The prompt names both lines of text in exact capitals; reading the result back gives
+"GARDEN DAY" and "SATURDAY 9 AM" spelled exactly. The drawing took about 5 minutes
+(297 seconds). The saved file was resized to 700x900 and kept below 200 KB.
