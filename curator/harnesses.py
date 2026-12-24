@@ -47,20 +47,23 @@ class HarnessInfo:
 
     def is_signed_in(self) -> str:
         # Never read or show secrets. Return "yes", "no", or "unknown".
-        # Sign-in can only be indicated by a config directory marker, never by
-        # the mere presence of the binary. A harness with no readable config
-        # marker is "unknown", never a fabricated "yes".
-        config_by_id: dict[str, Path] = {
-            "opencode": Path.home() / ".config" / "opencode",
-            "pi": Path.home() / ".pi",
-            "claude_code": Path.home() / ".claude",
-            "codex": Path.home() / ".codex",
-            "cline": Path.home() / ".cline",
-            "antigravity": Path.home() / ".gemini" / "antigravity-cli",
-        }
-        config_dir = config_by_id.get(self.id)
-        if config_dir is not None and config_dir.exists():
-            return "yes"
+        # Only harnesses with a job client can verify sign-in status.
+        # For others, return "unknown" since we cannot reliably determine it.
+        # For opencode and pi, check for specific marker files that prove auth.
+        if not self.can_run_job:
+            return "unknown"
+        # OpenCode stores an auth.json file when signed in
+        if self.id == "opencode":
+            auth_file = Path.home() / ".config" / "opencode" / "auth.json"
+            if auth_file.exists():
+                return "yes"
+            return "unknown"
+        # PI stores a credentials file when signed in
+        if self.id == "pi":
+            auth_file = Path.home() / ".pi" / "auth.json"
+            if auth_file.exists():
+                return "yes"
+            return "unknown"
         return "unknown"
 
     def as_dict(self) -> dict[str, Any]:
@@ -110,9 +113,9 @@ HARNESS_REGISTRY: dict[str, HarnessInfo] = {
         id="claude_code",
         display_name="Claude Code",
         cli_name="claude",
-        can_run_job=True,
-        can_continue_session=True,
-        can_compact=True,
+        can_run_job=False,  # No job client yet
+        can_continue_session=False,  # No job client yet
+        can_compact=False,  # No job client yet
         can_read_history=True,
         can_take_message_while_running=False,
         can_choose_model=True,
@@ -122,8 +125,8 @@ HARNESS_REGISTRY: dict[str, HarnessInfo] = {
         id="codex",
         display_name="Codex CLI",
         cli_name="codex",
-        can_run_job=True,
-        can_continue_session=True,
+        can_run_job=False,  # No job client yet
+        can_continue_session=False,  # No job client yet
         can_compact=False,
         can_read_history=True,
         can_take_message_while_running=False,
@@ -134,8 +137,8 @@ HARNESS_REGISTRY: dict[str, HarnessInfo] = {
         id="cline",
         display_name="Cline",
         cli_name="cline",
-        can_run_job=True,
-        can_continue_session=True,
+        can_run_job=False,  # No job client yet
+        can_continue_session=False,  # No job client yet
         can_compact=False,
         can_read_history=True,
         can_take_message_while_running=False,
@@ -146,11 +149,11 @@ HARNESS_REGISTRY: dict[str, HarnessInfo] = {
         id="antigravity",
         display_name="Antigravity",
         cli_name="agy",
-        can_run_job=True,
-        can_continue_session=True,
-        can_compact=True,
+        can_run_job=False,  # No job client yet
+        can_continue_session=False,  # No job client yet
+        can_compact=False,  # No job client yet
         can_read_history=True,
-        can_take_message_while_running=True,
+        can_take_message_while_running=False,  # No job client yet
         can_choose_model=True,
         pricing="free",
     ),
