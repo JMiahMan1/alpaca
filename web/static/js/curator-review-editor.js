@@ -495,6 +495,7 @@ async function saveEditorFile(reviewState) {
             files: changedFiles,
             message,
             head_sha: reviewState.headSha,
+            author: 'You',
             idempotency_key: reviewState.editorIdempotencyKey,
         });
         
@@ -595,6 +596,7 @@ async function saveEditorFile(reviewState) {
                         }],
                         message: 'Manual change from code review',
                         head_sha: reviewState.headSha,
+                        author: 'You',
                         idempotency_key: reviewState.editorIdempotencyKey,
                     });
                     if (retry.head_sha) reviewState.headSha = retry.head_sha;
@@ -704,6 +706,7 @@ async function handleBlobConflict(err, reviewState, textarea, statusEl, saveBtn)
                         }],
                         message: 'Manual change from code review (forced)',
                         head_sha: headShaForRetry,
+                        author: 'You',
                         idempotency_key: reviewState.editorIdempotencyKey,
                     });
                     // Update local state

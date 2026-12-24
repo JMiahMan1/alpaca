@@ -153,7 +153,9 @@
         const type = createElement('span', 'curator-comment-type', kind === 'ai' ? 'AI finding' : (kind === 'human' ? 'You' : 'Note'));
         if (comment.severity && kind === 'ai') type.textContent += ` - ${severityLabel(comment.severity)}`;
         header.appendChild(type);
-        if (comment.author) header.appendChild(createElement('span', 'curator-comment-author', comment.author));
+        // 'You' is already the header type for human comments; naming it twice
+        // would read as 'You You'.
+        if (comment.author && comment.author !== 'You') header.appendChild(createElement('span', 'curator-comment-author', comment.author));
         if (comment.created_at) {
             const then = new Date(comment.created_at).getTime();
             const secs = Math.max(0, Math.round((Date.now() - then) / 1000));
@@ -218,7 +220,7 @@
         const draft = state.drafts.get(lineKey);
         if (draft && draft.body) ta.value = draft.body;
         ta.addEventListener('input', () => {
-            const d = state.drafts.get(lineKey) || { path, side: 'new', line, start_line: line };
+            const d = state.drafts.get(lineKey) || { path, side, line, start_line: line };
             d.body = ta.value;
             state.drafts.set(lineKey, d);
             window.curatorReviewPage.saveDrafts();
@@ -245,7 +247,7 @@
             window.curatorReviewPage.setStatus('Posting your comment...', 'info');
             try {
                 await window.curatorReviewAPI.postJson(`jobs/${encodeURIComponent(state.jobId)}/comments`, {
-                    path, side: 'new', line, start_line: line, body, head_sha: state.headSha,
+                    path, side, line, start_line: line, body, head_sha: state.headSha, author: 'You',
                 });
                 state.drafts.delete(lineKey);
                 window.curatorReviewPage.saveDrafts();
@@ -343,6 +345,10 @@
             gutter.setAttribute('aria-expanded', String(wasHidden));
         };
         gutterSide.appendChild(gutter);
+        // Comments already on this line get their thread built once, right
+        // after the gutter, so a tap toggles this exact node and never adds
+        // a second copy under the row.
+        if (comments.length) gutterSide.appendChild(buildThread(lineKey, comments, state));
 
         const content = createElement('div', 'curator-diff-line-content');
         content.appendChild(createElement('span', 'curator-diff-line-prefix', type === 'add' ? '+' : (type === 'del' ? '-' : '')));
@@ -399,25 +405,29 @@
         const hunksBox = createElement('div', 'curator-diff-hunks');
         wrapper.appendChild(hunksBox);
 
-        // If this file has many changed lines, add a 'Show N lines' collapse
-        // right inside the file element (visible even before IntersectionObserver fires).
+        // If this file has many changed lines, start collapsed behind a
+        // 'Show N lines' button: the code stays out of the DOM until asked
+        // for, so the initial page stays light even on huge jobs.
         const totalChanges = (file.additions || 0) + (file.deletions || 0);
         if (totalChanges > 400) {
-            const collapseBtn = createElement('button', 'curator-diff-collapse btn btn-sm', null, {
-                attributes: { type: 'button', 'aria-label': `Show ${totalChanges - 20} fewer lines` },
+            wrapper.dataset.collapsed = 'true';
+            hunksBox.classList.add('d-none');
+            const collapseBtn = createElement('button', 'curator-diff-collapse btn btn-sm', `Show ${totalChanges} lines`, {
+                attributes: { type: 'button', 'aria-expanded': 'false', 'aria-label': `Show all ${totalChanges} changed lines` },
             });
             collapseBtn.onclick = () => {
-                const visible = wrapper.classList.toggle('curator-diff-collapsed');
-                collapseBtn.textContent = visible
-                    ? `Show ${totalChanges} lines`
-                    : `Show 20 fewer lines`;
-                // Toggle visibility of hunks beyond the first 20.
-                const hunks = hunksBox.querySelectorAll('.curator-diff-hunk');
-                hunks.forEach((h, i) => {
-                    h.classList.toggle('d-none', i >= 20 && visible);
-                });
+                const wasCollapsed = wrapper.dataset.collapsed === 'true';
+                wrapper.dataset.collapsed = wasCollapsed ? 'false' : 'true';
+                // Expanding for the first time builds the hunks now.
+                if (wasCollapsed && wrapper.dataset.loaded !== 'true') {
+                    wrapper.dataset.loaded = 'true';
+                    loadFileHunks(wrapper);
+                }
+                hunksBox.classList.toggle('d-none', !wasCollapsed);
+                collapseBtn.textContent = wasCollapsed ? 'Show fewer lines' : `Show ${totalChanges} lines`;
+                collapseBtn.setAttribute('aria-expanded', String(wasCollapsed));
             };
-            hunksBox.parentNode.insertBefore(collapseBtn, hunksBox);
+            wrapper.insertBefore(collapseBtn, hunksBox);
         }
 
         // Store context for lazy hunk loading by reference (state holds a Map
@@ -445,6 +455,8 @@
             entries.forEach(entry => {
                 if (entry.isIntersecting) {
                     const fileEl = entry.target;
+                    // A file collapsed behind 'Show N lines' waits for the tap.
+                    if (fileEl.dataset.collapsed === 'true') return;
                     if (fileEl.dataset.loaded !== 'true') {
                         fileEl.dataset.loaded = 'true';
                         loadFileHunks(fileEl);
@@ -500,11 +512,6 @@
                     }
                 }
                 row.append(delSide.side, addSide.side);
-                const anyKey = addLine ? addSide.lineKey : delSide.lineKey;
-                const comments = addLine ? addSide.comments : delSide.comments;
-                if (comments.length) {
-                    row.appendChild(buildThread(anyKey, comments, state));
-                }
                 return row;
             };
 
@@ -531,7 +538,6 @@
                     const row = createElement('div', 'curator-diff-line curator-diff-context');
                     const side = buildSide(file, line, 'context', commentsByLocation, state, handlers);
                     row.appendChild(side.side);
-                    if (side.comments.length) row.appendChild(buildThread(side.lineKey, side.comments, state));
                     contextRun.push({ node: row, folded: false });
                     i += 1;
                 }

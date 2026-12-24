@@ -2848,6 +2848,9 @@ def create_app(
                 "deletions": file_deletions,
                 "generated": False,
                 "too_large": total_lines > 5000,
+                # Binary files carry no hunks; the review page shows a notice
+                # instead of code, keyed on this flag.
+                "binary": bool(f.binary or f.status == "binary"),
                 "hunks": file_hunks,
             })
             total_additions += file_additions

@@ -521,6 +521,7 @@
                 verdict,
                 body: body || '',
                 head_sha: state.headSha,
+                author: 'You',
                 idempotency_key: state.verdictKeys[verdict],
             });
             delete state.verdictKeys[verdict];
