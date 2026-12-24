@@ -260,9 +260,10 @@ SETTLE_POLLS = 5
 #: Configurable via CURATOR_WRITER_SETTLE_S.
 WRITER_SETTLE_S = 120
 #: Maximum total time to wait for a writer to clear before failing the job.
-#: Default 30 seconds. Configurable via CURATOR_WRITER_MAX_WAIT_S.
+#: Nothing is held meanwhile, and a job with nine helper sessions needed over 30 seconds
+#: for them to stop (Dec 2026: it was marked failed). Configurable via CURATOR_WRITER_MAX_WAIT_S.
 #: Must be short so a cancel is seen within seconds and no provider slot is held.
-WRITER_MAX_WAIT_S = 30
+WRITER_MAX_WAIT_S = 300
 #: A worker that stopped on a context limit or a failed compaction. Matched
 #: precisely: a log that merely mentions compressing something is healthy.
 CONTEXT_LIMIT_RE = re.compile(
