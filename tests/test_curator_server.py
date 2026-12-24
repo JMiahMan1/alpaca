@@ -252,6 +252,35 @@ def test_a_brief_is_queued_and_run_on_free_models_only(api, tmp_path, worktree, 
     assert client.get(f"/api/jobs/{job_id}").json()["worktree"] == str(worktree.resolve())
 
 
+def test_plan_item_is_taken_at_submission(api, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    done = threading.Event()
+
+    def runner(curator, request, job_id):
+        done.set()
+
+    monkeypatch.chdir(tmp_path)
+    client = TestClient(create_app(api, job_runner=runner, brief_dir="data/curator/briefs"))
+    resp = client.post(
+        "/api/jobs",
+        json={"title": "Test job", "worktree": str(worktree), "brief": "Fix the tests.",
+              "plan_item": "Bug fixes"},
+    )
+    assert resp.status_code == 202
+    job_id = resp.json()["job_id"]
+    assert done.wait(5)
+    assert api.store.fetchone("SELECT plan_item FROM jobs WHERE id=?", (job_id,))[
+        "plan_item"] == "Bug fixes"
+    # A non-string plan_item is refused, the same as the other job fields.
+    bad = client.post(
+        "/api/jobs",
+        json={"title": "Test job", "worktree": str(worktree), "brief": "Fix it.",
+              "plan_item": 5},
+    )
+    assert bad.status_code == 422
+    assert "plan_item" in bad.json()["detail"]
+
+
 def test_a_brief_path_must_be_a_file_inside_the_worktree(api, tmp_path, worktree, monkeypatch):
     monkeypatch.delenv("CURATOR_TOKEN", raising=False)
     (worktree / "BRIEF.md").write_text("brief", encoding="utf-8")
