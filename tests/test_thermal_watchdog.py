@@ -130,6 +130,61 @@ def test_stats_shape():
     assert set(stats) == {"enabled", "peak_cpu_c", "peak_gpu_c", "throttled_s", "aborted", "abort_reason"}
 
 
+# ---------- _gpu_temp_c: the hottest of every card (fake nvidia-smi, no real GPU) ----------
+
+
+def _fake_smi(monkeypatch, stdout: str):
+    """Pretend nvidia-smi printed the given output (one line per card)."""
+
+    class FakeOut:
+        pass
+
+    def fake_run(*_args, **_kwargs):
+        out = FakeOut()
+        out.stdout = stdout
+        return out
+
+    monkeypatch.setattr(thermal.subprocess, "run", fake_run)
+
+
+def test_gpu_temp_one_card(monkeypatch):
+    _fake_smi(monkeypatch, "57\n")
+    assert thermal._gpu_temp_c() == 57
+
+
+def test_gpu_temp_two_cards_hottest_first(monkeypatch):
+    _fake_smi(monkeypatch, "81\n45\n")
+    assert thermal._gpu_temp_c() == 81
+
+
+def test_gpu_temp_two_cards_hottest_second(monkeypatch):
+    _fake_smi(monkeypatch, "45\n81\n")
+    assert thermal._gpu_temp_c() == 81
+
+
+def test_gpu_temp_skips_a_non_numeric_reading(monkeypatch):
+    _fake_smi(monkeypatch, "[N/A]\n63\n")
+    assert thermal._gpu_temp_c() == 63
+
+
+def test_gpu_temp_none_when_no_card_gives_a_number(monkeypatch):
+    _fake_smi(monkeypatch, "[N/A]\n")  # the only card reports nothing usable
+    assert thermal._gpu_temp_c() is None
+
+
+def test_gpu_temp_none_when_no_card_at_all(monkeypatch):
+    _fake_smi(monkeypatch, "")  # nvidia-smi ran but saw no card
+    assert thermal._gpu_temp_c() is None
+
+
+def test_gpu_temp_none_when_nvidia_smi_is_missing(monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise FileNotFoundError("nvidia-smi")
+
+    monkeypatch.setattr(thermal.subprocess, "run", boom)
+    assert thermal._gpu_temp_c() is None
+
+
 # ---------- stream reader integration ----------
 
 
