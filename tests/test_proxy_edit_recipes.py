@@ -79,7 +79,7 @@ def refuses(preset, needle, **kw):
 
 def test_the_catalogue_lists_four_changes_plus_keep_the_face():
     ids = [r["id"] for r in proxy._edit_recipe_summary()]
-    assert ids == ["edit.face", "edit.outfit", "edit.hair", "edit.background", "edit.identity"]
+    assert ids == ["edit.outfit", "edit.hair", "edit.background", "edit.identity", "edit.face"]
 
 
 def test_every_catalogue_entry_carries_what_a_panel_needs_to_render_it():

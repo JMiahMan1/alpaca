@@ -6697,28 +6697,6 @@ def _supports_reference_images(model_name: str) -> bool:
 # results and pinned by tests; new work uses edit.*.
 _LEGACY_IDENTITY_PRESETS = frozenset({"qwen_image_21.identity"})
 _EDIT_RECIPES: dict[str, dict[str, Any]] = {
-    "edit.face": {
-        # "Swap", not "change": a swap needs two people. This is the one recipe
-        # that is meaningless without a reference image -- with only <image1>
-        # there is nothing to swap *to*, and the model will invent a stranger's
-        # face and call it a result. Every other recipe here is a legitimate
-        # single-image operation described in words (new outfit, shorter hair,
-        # move them to a beach), so their references stay optional.
-        # Tried five times with both edit models (Dec 2026): the first photo's own face comes back.
-        "label": "Swap the face (often leaves the face as it was)",
-        "reference_noun": "face",
-        "change": "face",
-        "expects": "face",
-        "instruction": (
-            "Edit <image1>. Swap the face for the person in the face reference <image2>: match their "
-            "facial structure, skin tone, eye colour and age as closely as the medium allows. "
-            "<image1> is the person being edited; <image2> is the face being copied from. Keep "
-            "<image1>'s hair, clothing, body, pose, lighting, background and camera angle exactly as they "
-            "are. Blend the jawline and neck into the original head naturally, and keep the result "
-            "photorealistic."
-        ),
-        "needs_reference": True,
-    },
     "edit.outfit": {
         "label": "Change the outfit",
         "reference_noun": "outfit",
@@ -6770,6 +6748,28 @@ _EDIT_RECIPES: dict[str, dict[str, Any]] = {
             "skin tone and expression, and do not alter the pose or body unless asked."
         ),
         "needs_reference": False,
+    },
+    "edit.face": {
+        # "Swap", not "change": a swap needs two people. This is the one recipe
+        # that is meaningless without a reference image -- with only <image1>
+        # there is nothing to swap *to*, and the model will invent a stranger's
+        # face and call it a result. Every other recipe here is a legitimate
+        # single-image operation described in words (new outfit, shorter hair,
+        # move them to a beach), so their references stay optional.
+        # Tried five times with both edit models (Dec 2026): the first photo's own face comes back.
+        "label": "Swap the face (often leaves the face as it was)",
+        "reference_noun": "face",
+        "change": "face",
+        "expects": "face",
+        "instruction": (
+            "Edit <image1>. Swap the face for the person in the face reference <image2>: match their "
+            "facial structure, skin tone, eye colour and age as closely as the medium allows. "
+            "<image1> is the person being edited; <image2> is the face being copied from. Keep "
+            "<image1>'s hair, clothing, body, pose, lighting, background and camera angle exactly as they "
+            "are. Blend the jawline and neck into the original head naturally, and keep the result "
+            "photorealistic."
+        ),
+        "needs_reference": True,
     },
 }
 
