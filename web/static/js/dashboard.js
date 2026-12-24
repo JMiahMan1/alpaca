@@ -2262,7 +2262,12 @@ document.addEventListener('DOMContentLoaded', () => {
             // Multi-image uses image[] (sd-server preferred field); single uses image.
             const fd = new FormData();
             fd.append('model', model);
-            fd.append('prompt', prompt);
+            // A quick action with its own recipe (face swap) runs that recipe; words
+            // typed after its text go along as an extra wish.
+            const { quickPreset, quickText } = document.getElementById('sd-edit-prompt').dataset;
+            const byRecipe = !!quickPreset && files.length > 1 && prompt.startsWith(quickText);
+            if (byRecipe) fd.append('preset', quickPreset);
+            fd.append('prompt', byRecipe ? prompt.slice(quickText.length).trim() : prompt);
             fd.append('size', size);
             fd.append('n', n);
             if (strength && !strength.dataset.auto) fd.append('strength', strength.value);
@@ -2316,7 +2321,11 @@ document.addEventListener('DOMContentLoaded', () => {
     document.querySelectorAll('.sd-edit-quick').forEach(btn => {
         btn.addEventListener('click', () => {
             const promptEl = document.getElementById('sd-edit-prompt');
-            if (promptEl && btn.dataset.prompt) promptEl.value = btn.dataset.prompt;
+            if (promptEl && btn.dataset.prompt) {
+                promptEl.value = btn.dataset.prompt;
+                promptEl.dataset.quickPreset = btn.dataset.preset || '';
+                promptEl.dataset.quickText = btn.dataset.prompt;
+            }
             const fileInput = document.getElementById('sd-edit-image');
             const count = (fileInput && fileInput.files) ? fileInput.files.length : 0;
             const status = document.getElementById('sd-edit-status');

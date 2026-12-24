@@ -293,6 +293,7 @@ services:
       - ./benchmark-configs.py:/app/benchmark-configs.py:ro
       - ./analyzer.py:/app/analyzer.py:ro
       - ./online_providers.py:/app/online_providers.py:ro
+      - ./face_swap.py:/app/face_swap.py:ro
       - ./data:/app/data
     environment:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC

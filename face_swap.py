@@ -1,0 +1,170 @@
+"""Put the face from one photo in the place of the face in another.
+
+An edit model that gets two photos copies one of them whole, or leaves the first
+face as it was. So the face is placed here, turned and sized to match, and the
+model only has to blend the edge.
+"""
+import cmath
+import math
+from io import BytesIO
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageOps
+
+MODEL_FILE = Path(__file__).with_name("assets") / "face_detection_yunet_2023mar.onnx"
+# The finder is most reliable on pictures of about this size.
+_FINDER_SIDE = 1024
+# How far the placed face reaches, in distances between the eyes, measured from the
+# middle of the eyes: to each side, up, and down to just below the chin.
+_REACH_SIDE, _REACH_UP, _REACH_DOWN = 1.0, 0.75, 1.52
+# The chin lies this many times as far below the eyes as the mouth.
+_CHIN = 1.95
+# How much narrower the shape is at the chin.
+_JAW = 0.3
+_SOFT_EDGE = 0.09
+# Share of the photo's own skin tone in the placed face; the rest stays the new person's.
+_TONE = 0.6
+
+
+class NoFaceError(ValueError):
+    """A photo without a face that can be used."""
+
+
+def _open(data: bytes) -> Image.Image:
+    return ImageOps.exif_transpose(Image.open(BytesIO(data))).convert("RGB")
+
+
+def _marks_in(picture: Image.Image) -> tuple[complex, complex, complex] | None:
+    finder = cv2.FaceDetectorYN.create(str(MODEL_FILE), "", picture.size, 0.7)
+    _ok, faces = finder.detect(cv2.cvtColor(np.asarray(picture), cv2.COLOR_RGB2BGR))
+    if faces is None or not len(faces):
+        return None
+    face = max(faces, key=lambda f: f[2] * f[3])
+    left, right = sorted((complex(face[4], face[5]), complex(face[6], face[7])), key=lambda p: p.real)
+    mouth = (complex(face[10], face[11]) + complex(face[12], face[13])) / 2
+    # Too small, or seen from the side.
+    return None if abs(right - left) < 8 else (left, right, mouth)
+
+
+def find_face(picture: Image.Image) -> tuple[complex, complex, complex] | None:
+    """Left eye, right eye and the middle of the mouth of the largest face, as seen in the picture."""
+    scale = min(1.0, _FINDER_SIDE / max(picture.size))
+    small = picture.resize((max(1, round(picture.width * scale)), max(1, round(picture.height * scale))))
+    marks = _marks_in(small)
+    if marks is None:
+        return None
+    # The finder sees a tilted head as less tilted than it is. So the picture is
+    # straightened by what was found and measured again, until the eyes are level.
+    middle, turned = complex(small.width, small.height) / 2, 0.0
+    for _ in range(5):
+        left_over = cmath.phase(marks[1] - marks[0])
+        if abs(left_over) < math.radians(1):
+            break
+        turned += left_over
+        straight = _marks_in(small.rotate(math.degrees(turned), Image.Resampling.BICUBIC, fillcolor=(127, 127, 127)))
+        if straight is None:
+            turned -= left_over
+            break
+        marks = straight
+    back = cmath.exp(1j * turned)
+    left, right, mouth = (((mark - middle) * back + middle) / scale for mark in marks)
+    return left, right, mouth
+
+
+def place_face(photo: bytes, face: bytes, *, reach: float = 1.0, edge: float = _SOFT_EDGE, jaw: float = _JAW) -> bytes:
+    """The photo with the other person's face in place of its largest face, as PNG.
+
+    ``reach`` below 1 takes a smaller part of the face, ``edge`` is how soft it ends,
+    ``jaw`` how much narrower it is at the chin.
+    """
+    base, other = _open(photo), _open(face)
+    here, there = find_face(base), find_face(other)
+    if here is None:
+        raise NoFaceError("No face was found in the photo to edit. Use a photo where the face is seen from the front.")
+    if there is None:
+        raise NoFaceError("No face was found in the second photo. Use one where the face is seen from the front.")
+
+    # Turn, size and move the other photo onto the face here. The size follows the eyes and
+    # the way down to the mouth alike, so a long face is covered down to its chin.
+    eyes_here, eyes_there = (here[0] + here[1]) / 2, (there[0] + there[1]) / 2
+    down_here, down_there = abs(here[2] - eyes_here), abs(there[2] - eyes_there)
+    turn = (there[1] - there[0]) / (here[1] - here[0])
+    by_eyes = abs(turn)
+    if down_here > 1 and down_there > 1:
+        turn *= math.sqrt(by_eyes * min(max(down_there / down_here, by_eyes / 1.35), by_eyes * 1.35)) / by_eyes
+    move = eyes_there - turn * eyes_here
+    placed = other.transform(
+        base.size, Image.Transform.AFFINE,
+        (turn.real, -turn.imag, move.real, turn.imag, turn.real, move.imag), Image.Resampling.BICUBIC,
+    )
+    between = abs(here[1] - here[0])
+    middle = eyes_here
+    chin = max(_REACH_DOWN * between, _CHIN * down_here)
+    tilt = math.atan2((here[1] - here[0]).imag, (here[1] - here[0]).real)
+
+    rows, columns = np.mgrid[0:base.height, 0:base.width]
+    dx, dy = columns - middle.real, rows - middle.imag
+    along = dx * math.cos(tilt) + dy * math.sin(tilt)
+    down = -dx * math.sin(tilt) + dy * math.cos(tilt)
+    centre, half = (chin - _REACH_UP * between) / 2, (chin + _REACH_UP * between) / 2 * reach
+    # Like a face, narrower toward the chin: beside the jaw there is hair or neck.
+    side = _REACH_SIDE * reach * between * (1 - jaw * np.clip(down / chin, 0, 1) ** 2)
+    oval = ((along / side) ** 2 + ((down - centre) / half) ** 2) <= 1
+    # Never copy from outside the second photo: that would be a black patch.
+    source_x = turn.real * columns - turn.imag * rows + move.real
+    source_y = turn.imag * columns + turn.real * rows + move.imag
+    oval &= (source_x >= 1) & (source_x < other.width - 1) & (source_y >= 1) & (source_y < other.height - 1)
+
+    new, old = np.asarray(placed).astype(np.float32), np.asarray(base).astype(np.float32)
+    new_mean, old_mean = new[oval].mean(0), old[oval].mean(0)
+    contrast = 0.5 + 0.5 * old[oval].std(0) / np.maximum(new[oval].std(0), 1.0)
+    new = (new - new_mean) * contrast + (1 - _TONE) * new_mean + _TONE * old_mean
+
+    soft = cv2.GaussianBlur(oval.astype(np.float32), (0, 0), max(1.0, edge * between))[..., None]
+    result = np.clip(new * soft + old * (1 - soft), 0, 255).astype(np.uint8)
+    out = BytesIO()
+    Image.fromarray(result).save(out, "PNG")
+    return out.getvalue()
+
+
+def keep_the_photo(retouched: bytes, photo: bytes) -> bytes:
+    """The retouched face in the untouched photo: hair, clothes and background exactly as they were.
+
+    The model draws the whole picture again and gives a new face hair to match.
+    """
+    done, base = _open(retouched), _open(photo)
+    if base.size != done.size:
+        base = base.resize(done.size, Image.Resampling.LANCZOS)
+    here = find_face(base)
+    if here is None:
+        return retouched
+    middle, between, down = (here[0] + here[1]) / 2, abs(here[1] - here[0]), abs(here[2] - (here[0] + here[1]) / 2)
+    tilt = cmath.phase(here[1] - here[0])
+    rows, columns = np.mgrid[0:base.height, 0:base.width]
+    dx, dy = columns - middle.real, rows - middle.imag
+    along, below = dx * math.cos(tilt) + dy * math.sin(tilt), dy * math.cos(tilt) - dx * math.sin(tilt)
+    up, low = 1.15 * between, 2.4 * down
+    oval = (along / (1.25 * between)) ** 2 + ((below - (low - up) / 2) / ((low + up) / 2)) ** 2 <= 1
+    soft = cv2.GaussianBlur(oval.astype(np.float32), (0, 0), max(1.0, 0.22 * between))[..., None]
+    out = BytesIO()
+    Image.fromarray((np.asarray(done) * soft + np.asarray(base) * (1 - soft)).astype(np.uint8)).save(out, "PNG")
+    return out.getvalue()
+
+
+def finish_face(retouched: bytes, face: bytes, photo: bytes) -> bytes:
+    """The person's own face once more inside the edge the model has blended, and around it the photo as it was.
+
+    The model smooths skin: freckles, moles and lines were gone after its turn.
+    """
+    try:
+        done = keep_the_photo(place_face(retouched, face, reach=0.84, edge=0.16, jaw=0.42), photo)
+    except NoFaceError:
+        return retouched
+    kind = Image.open(BytesIO(retouched)).format or "PNG"
+    if kind == "PNG":
+        return done
+    out = BytesIO()
+    Image.open(BytesIO(done)).save(out, kind, quality=95)
+    return out.getvalue()

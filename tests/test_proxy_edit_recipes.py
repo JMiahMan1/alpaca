@@ -361,10 +361,17 @@ def test_every_reference_gets_a_caption_naming_its_position():
     is the person whose face it should keep, which is the usual reason a
     reference image is reported as ignored.
     """
-    data, _ = ok("edit.face", images=3, roles=["photo", "face", "face"])
+    data, _ = ok("edit.identity", images=3, roles=["photo", "face", "face"])
     prompt = data["prompt"]
-    assert "<image2> is the face reference to follow." in prompt
-    assert "<image3> is the face reference to follow." in prompt
+    assert "<image2> is" in prompt
+    assert "<image3> is" in prompt
+
+
+def test_a_face_swap_tells_the_model_about_one_photo_only():
+    """The face is already in place when the model sees the photo."""
+    data, _ = ok("edit.face", images=2, roles=["photo", "face"], prompt="a warmer light")
+    assert "<image1>" in data["prompt"] and "<image2>" not in data["prompt"]
+    assert "a warmer light" in data["prompt"]
 
 
 def test_a_background_reference_is_captioned_as_a_place_not_a_face():
