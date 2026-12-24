@@ -552,9 +552,11 @@ def test_curator_does_not_throw_the_households_model_off_the_cards(store, tmp_pa
     brief.write_text("fix the parser\n", encoding="utf-8")
     job_id = supervisor.create_job(
         worktree=worktree, brief_path=str(brief), kind="backend_agentic", requested_model=asked)
+    selection = selection_for([local])
+    selection.constraints = SimpleNamespace(requested_native_id=asked)
     result = {}
     with contextlib.suppress(RuntimeError):
-        result = supervisor.run(job_id, selection_for([local]))
+        result = supervisor.run(job_id, selection)
     assert bool(launched) is runs
     if not runs:
         assert result["status"] == "requeued" and result["retry_after_s"] > 0
