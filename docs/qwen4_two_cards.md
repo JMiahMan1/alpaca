@@ -18,18 +18,22 @@ running on the same cards. "Read" is a 20,000 token file read from scratch.
 | Patched engine, original file, cache 150 | 62.8 | 70.9 | 50.7 | not measured |
 | Stock engine, true Q4 file | 57.3 | 72.5 | 58.9 | not measured |
 | Patched engine, true Q4 file, no cache | 71.2 | 74.1 | 58.5 | 466 |
-| **Patched engine, true Q4 file, cache 200** | **70.4** | **79.8** | **59.4** | **415** |
+| Patched engine, our own true Q4 file, cache 200 | 70.4 | 79.8 | 59.4 | 415 |
+| **Patched engine, published 4 bit file (ISTA), cache 200** | **72.1** | **82.1** | **58.9** | **407** |
 
-The first 200 tokens on a new subject run at about 44 a second while the cache
-fills. Deep in a 20,000 token conversation it writes code at 64 and text at 61.
-Both files answered 16 of 16 short test questions correctly. That is a check for
+The first 200 tokens on a new subject run at about 43 a second while the cache
+fills. Deep in a 20,000 token conversation it writes code at 73 and text at 65.
+All files answered 16 of 16 short test questions correctly. That is a check for
 damage, not a full quality benchmark.
 
 ## What made the difference
 
 1. **The file was not really Q4.** The one called `UD-Q4_K_XL` keeps its
    attention at 8 bit and most experts at 5 or 6 bit. A copy with those parts at
-   4 bit gave the largest gain. No importance matrix was used.
+   4 bit gave the largest gain. No importance matrix was used for our copy. The
+   file in use now is a published one that is really 4 bit:
+   `Qwen4-35B-A3B-GSQ-RCO-Q4_K_S` by ISTA-DASLab, tuned after quantizing. Its
+   authors report no loss against the full model on their four benchmarks.
 2. **An engine built for the P100.** Stock builds leave the P100 on slow paths.
    53 public patches fix that and add an expert cache: the experts used most
    stay on the card, the others stay in main memory.
@@ -44,6 +48,14 @@ damage, not a full quality benchmark.
 
 ```sh
 scripts/build-p100-engine.sh
+```
+
+Download the first part of `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` (Q4_K_S). Its
+second part holds only the per-layer word table; ours is the 4 bit one that came
+with the original file. Both parts need links in the router folder that end in
+`-00001-of-00002.gguf` and `-00002-of-00002.gguf`. To make a 4 bit copy yourself:
+
+```sh
 scripts/make-true-q4.sh <first part> <second part> <empty folder>
 ```
 
@@ -54,7 +66,8 @@ LLAMA_MAIN_BASE_IMAGE=localhost/llama.cpp:server-cuda12-v1.1.0-p100
 LLAMA_MOE_CACHE=200
 ```
 
-and in the model's section of `models.ini`:
+and in the model's profile (`<model>--latest.profile.json`), because every new
+index of the models writes `models.ini` from it:
 
 ```ini
 ctx-size = 131072
@@ -73,7 +86,7 @@ ubatch-size = 1024
 override-tensor = per_layer_token_embd=CPU
 ```
 
-To go back, remove both lines from `.env`, restore the model's section and
+To go back, choose the original model again, remove both lines from `.env` and
 rebuild `llama-server`.
 
 ## The order of the work
@@ -93,6 +106,8 @@ rebuild `llama-server`.
    stayed at 55 to 58, so the custom engine stays.
 8. Compared answers, long conversations and batch sizes. Batch 1024 reads new
    text at 415 instead of 283 tokens a second and writes just as fast.
+9. Compared our copy with the published 4 bit file at the same settings. The
+   published one was slightly faster and is tuned by its authors, so it is used.
 
 ## What did not help
 
@@ -141,3 +156,4 @@ crashed the P100 and only a restart of the machine helped.
 - <https://github.com/shinbunbun/llama-cpp-p100-patches>
 - <https://github.com/ggml-org/llama.cpp>
 - <https://github.com/natkal-coder/p100-moe-llamacpp>
+- <https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF>
