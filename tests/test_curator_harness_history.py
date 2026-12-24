@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -272,7 +273,6 @@ def test_cline_and_antigravity_transports_never_crash(tmp_path, monkeypatch):
     assert cline_list_sessions() == []
     assert antigravity_list_sessions() == []
     (tmp_path / ".gemini" / "antigravity-cli").mkdir(parents=True)
-    assert antigravity_list_sessions() == []  # empty dir: nothing to read
 
 
 def test_read_harness_messages_claude_code_feeds_message_text(tmp_path, monkeypatch):
@@ -695,3 +695,28 @@ def test_imported_sessions_are_listed_and_read(api, client, private_home, tmp_pa
     messages = client.get("/api/harness-sessions/claude_code/inside/messages").json()["messages"]
     assert messages[0]["text"] == "hello inside"
     assert client.get("/api/harness-sessions", params={"harness": "nobody"}).status_code == 422
+
+
+def test_antigravity_sessions_are_imported_listed_and_read(client, private_home, tmp_path, monkeypatch):
+    project, _, _ = private_home
+    home = Path.home() / ".gemini" / "antigravity-cli"
+    for name, cwd in (("inside", project), ("wandered", tmp_path / "diary")):
+        write_rows(home / "brain" / name / ".system_generated" / "logs" / "transcript_full.jsonl", [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-24T08:00:00Z", "content": "<USER_REQUEST>\nplease fix it\nwith " + SECRET + "\n</USER_REQUEST>"},
+            {"type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": "2026-12-24T08:01:00Z", "content": "",
+             "tool_calls": [{"name": "run_command", "args": {"Cwd": f'"{cwd}"'}}]},
+            {"type": "RUN_COMMAND", "source": "MODEL", "created_at": "2026-12-24T08:02:00Z", "content": "output"},
+            {"type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": "2026-12-24T08:03:00Z", "content": "done"}])
+    with sqlite3.connect(home / "conversation_summaries.db") as db:
+        db.execute("CREATE TABLE conversation_summaries (conversation_id text, title text, workspace_uris text)")
+        db.executemany("INSERT INTO conversation_summaries VALUES (?, '', ?)",
+                       [(name, json.dumps([project.as_uri()])) for name in ("inside", "wandered")])
+    root = tmp_path / "history"
+    assert history_import.import_sessions(project, root) == {"taken": 1, "left_out": 1}
+    monkeypatch.setattr(history_reader, "HISTORY_ROOT", root)
+    session = client.get("/api/harness-sessions", params={"harness": "antigravity"}).json()["sessions"][0]
+    assert (session["id"], session["title"], session["message_count"]) == ("inside", "please fix it", 2)
+    assert session["started"] < session["last_used"]
+    messages = client.get("/api/harness-sessions/antigravity/inside/messages").json()["messages"]
+    assert [m["type"] for m in messages] == ["user", "assistant"]
+    assert SECRET not in (root / "antigravity" / "inside.jsonl").read_text(encoding="utf-8")

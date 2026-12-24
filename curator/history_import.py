@@ -19,15 +19,19 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sqlite3
 import sys
 from collections.abc import Iterable
+from contextlib import closing
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, unquote, urlsplit
 
 from .api import _redact_line
 
 HISTORY_ROOT = Path("data/curator/history")
 
+_ANTIGRAVITY_LOG = "*/.system_generated/logs/transcript_full.jsonl"
 _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _SECRET_NAME = re.compile(r"(?i)(api[_-]?key|secret|passw(or)?d|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|cookie|private[_-]?key)")
 
@@ -67,6 +71,33 @@ def _codex_session(path: Path) -> tuple[str, set[str]]:
     return session_id, folders
 
 
+def _antigravity_session(path: Path) -> tuple[str, set[str]]:
+    """(session id, its workspace folders and every folder it ran a command in)."""
+    session_id = path.parents[2].name
+    folders = set(_antigravity_workspaces().get(session_id, ("", []))[1])
+    for row in _rows(path):
+        for call in row.get("tool_calls") or []:
+            arguments = call.get("args") if isinstance(call, dict) else None
+            cwd = arguments.get("Cwd") if isinstance(arguments, dict) else None
+            if isinstance(cwd, str) and cwd.strip('" '):
+                folders.add(cwd.strip('" '))
+    return session_id, folders
+
+
+def _antigravity_workspaces() -> dict[str, tuple[str, list[str]]]:
+    """Title and workspace folders of each conversation; the transcripts do not carry them."""
+    database = Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+    known: dict[str, tuple[str, list[str]]] = {}
+    if not database.is_file():
+        return known
+    with closing(sqlite3.connect(f"file:{quote(str(database))}?mode=ro", uri=True)) as connection:
+        rows = connection.execute("SELECT conversation_id, title, workspace_uris FROM conversation_summaries").fetchall()
+    for session_id, title, raw in rows:
+        uris = _safe_json_loads(raw) or []
+        known[session_id] = (title, [unquote(urlsplit(uri).path) for uri in uris if str(uri).startswith("file://")])
+    return known
+
+
 def _rows(path: Path) -> Iterable[dict[str, Any]]:
     with path.open("r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
@@ -80,11 +111,13 @@ def _sources() -> Iterable[tuple[str, Path, str, set[str]]]:
     for harness, root, pattern, read in (
         ("claude_code", home / ".claude" / "projects", "*/*.jsonl", _claude_session),
         ("codex", home / ".codex" / "sessions", "**/rollout-*.jsonl", _codex_session),
+        ("antigravity", home / ".gemini" / "antigravity-cli" / "brain", _ANTIGRAVITY_LOG, _antigravity_session),
     ):
         for path in sorted(root.glob(pattern)) if root.is_dir() else ():
             try:
                 session_id, folders = read(path)
-            except OSError:
+            except (OSError, sqlite3.Error) as error:
+                print(f"could not read one {harness} session: {type(error).__name__}", file=sys.stderr)
                 session_id, folders = path.stem, set()
             yield harness, path, session_id, folders
 
@@ -124,6 +157,9 @@ def import_sessions(folder: Path, history_root: Path = HISTORY_ROOT) -> dict[str
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
             with source.open("r", encoding="utf-8", errors="replace") as inp, target.open("w", encoding="utf-8") as out:
+                if harness == "antigravity":
+                    header = {"type": "session_meta", "cwd": sorted(folders)[0], "title": _antigravity_workspaces().get(session_id, ("",))[0]}
+                    out.write(_redact_json_line(json.dumps(header)) + "\n")
                 for line in inp:
                     if line.strip():
                         out.write(_redact_json_line(line.rstrip("\n")) + "\n")
