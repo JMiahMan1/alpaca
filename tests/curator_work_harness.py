@@ -219,10 +219,10 @@ def build_relay(curator_port: int):
 
     async def api_relay(request: Request, sub: str):
         headers = {"Authorization": f"Bearer {TOKEN}"}
-        target = f"http://127.0.0.1:{curator_port}/health" if sub == "health" else f"http://127.0.0.1:{curator_port}/api/{sub}"
+        target_url = f"http://127.0.0.1:{curator_port}/health" if sub == "health" else f"http://127.0.0.1:{curator_port}/api/{sub}"
         answer = httpx.request(
-            request.method, target, headers=headers, params=dict(request.query_params),
-            json=(await request.json()) if request.method == "POST" else None,
+            request.method, target_url, headers=headers,
+            content=(await request.body()) if request.method in ("POST", "PUT", "PATCH") else None,
             timeout=30.0,
         )
         return JSONResponse(answer.json(), status_code=answer.status_code)
