@@ -393,18 +393,21 @@ class WorkTallyMixin:
     def _work_classify(
         self, data: dict[str, Any], project: str | None
     ) -> tuple[
-        dict[str, list[tuple[float, str]]], list[float], list[float], list[tuple[float, str, str]]
+        dict[str, list[tuple[float, str]]], list[float], list[float], list[float], dict[str, list[float]]
     ]:
         """Sort the loaded events into settles, sent-backs, stops, and commits.
 
         Settles are (epoch, decision) pairs per job; a job's finish is its
         earliest settle. Sent-backs and stops are the epochs of rejected
-        verdicts and cancellations. Commits are (epoch, job_id, sha).
+        verdicts and cancellations. Commits are the sorted epochs of the
+        counted ones.
         """
         settles: dict[str, list[tuple[float, str]]] = {}
         sent_back: list[float] = []
         stopped: list[float] = []
-        commits: list[tuple[float, str, str]] = []
+        commits: list[float] = []
+        seen_shas: set[str] = set()
+        excluded = data["excluded"]
         rejected_by_job: dict[str, list[float]] = {}
         approved_cache = data["approved_cache"]
         for event in data["events"]:
@@ -415,7 +418,14 @@ class WorkTallyMixin:
             event_type = str(event["type"])
             epoch = event["epoch"]
             if event_type == "COMMIT":
-                commits.append((epoch, job_id, str(event["sha"] or "")))
+                # Once by sha, however many events carry it; merge commits and
+                # commits that came in from the main branch never count.
+                sha = event["sha"]
+                if sha:
+                    if sha in seen_shas or sha in excluded.get(job_id, ()):
+                        continue
+                    seen_shas.add(sha)
+                commits.append(epoch)
                 continue
             try:
                 payload = json.loads(event["payload_json"] or "{}")
@@ -441,6 +451,7 @@ class WorkTallyMixin:
                 ):
                     # Only a new finish when no earlier decision was accepted.
                     settles.setdefault(job_id, []).append((epoch, "committed_and_pushed"))
+        commits.sort()
         return settles, sent_back, stopped, commits, rejected_by_job
 
     def _work_aggregate(
@@ -450,7 +461,7 @@ class WorkTallyMixin:
         project: str | None,
         tz_info: ZoneInfo,
         by: str,
-        classified: tuple[dict[str, Any], list[float], list[float], list[Any], dict[str, list[float]]] | None = None,
+        classified: tuple[dict[str, Any], list[float], list[float], list[float], dict[str, list[float]]] | None = None,
     ) -> list[dict[str, Any]]:
         """One metric row per (start, end) bound, from the loaded data."""
         if classified is None:
@@ -472,7 +483,6 @@ class WorkTallyMixin:
         rows: list[dict[str, Any]] = [_work_metrics_new() for _ in range(count)]
         model_seconds: list[dict[str, int]] = [{} for _ in range(count)]
         jobs = data["jobs"]
-        excluded = data["excluded"]
 
         # A feature counts once, in the period of its LAST accepting verdict,
         # and only when no job of it is open again: a later sent-back means
@@ -550,19 +560,8 @@ class WorkTallyMixin:
             index = period_index(epoch)
             if index is not None:
                 rows[index]["stopped"] += 1
-        # Commits: once by sha, however many events carry it; merge commits
-        # and commits that came in from the main branch never count.
-        seen_shas: set[str] = set()
-        for epoch, job_id, sha in commits:
-            if sha:
-                if sha in excluded.get(job_id, ()):
-                    continue
-                if sha in seen_shas:
-                    continue
-                seen_shas.add(sha)
-            index = period_index(epoch)
-            if index is not None:
-                rows[index]["commits"] += 1
+        for row, start, end in zip(rows, starts, ends, strict=True):
+            row["commits"] += bisect.bisect_left(commits, end) - bisect.bisect_left(commits, start)
         # Hours the models worked: attempt time clamped to each period.
         now_dt = data["now"]
         for attempt in data["attempts"]:
