@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
@@ -30,7 +31,7 @@ from . import self_recovery
 from .catalog import Catalog, RefreshReport
 from .compact import recheck_event_payload, selection_event_payload
 from .events import event_line
-from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient, session_created
+from .harness import OPENCODE_BIN, STRIP_ANSI, HarnessClient, OpenCodeClient, session_created
 from .harnesses import (  # noqa: F401 (HARNESS_NAMES re-exported for server.py)
     HARNESS_NAMES,
     HARNESS_REGISTRY,
@@ -63,6 +64,7 @@ from .probes import (
     RECOVERY_CADENCE_WAITING_S,
     ProbeRunner,
     RouteProbeState,
+    classify_output,
 )
 from .provider_status import ProviderRegistry, provider_vision_caveat
 from .reviewer import (
@@ -83,10 +85,10 @@ from .reviewer import (
     write_fixup_brief,
 )
 from .roster import ModelRoster, create_roster
-from .router import Router
+from .router import ROUTE_COOLDOWN_STATES, Router
 from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
-from .store import Store, env_flag, epoch_to_iso, iso_to_epoch, utc_now_iso
+from .store import Store, env_flag, epoch_to_iso, iso_to_epoch, record_route_failure, utc_now_iso
 from .supervisor import Supervisor, SupervisorConfig, worker_report_path
 from .turned_back import TurnedBackMixin, diagnosis_at, has_new_approach, stop_at, turned_back_counts
 from .work import (
@@ -240,6 +242,14 @@ def provider_from_model(model: str | None) -> str | None:
 #: Job states that mean a job occupies its worktree right now. Used to derive
 #: a wait reason for queued jobs when the dispatcher cannot answer directly.
 RUNNING_JOB_STATES = frozenset({"running", "cancelling", "paused_checking", "starting"})
+
+
+class ReviewerRefused(RuntimeError):
+    """The provider turned a reviewer away; ``state`` says how, in the words of the probes."""
+
+    def __init__(self, state: str, detail: str) -> None:
+        super().__init__(detail)
+        self.state = state
 
 
 class LocalProbeBusy(RuntimeError):
@@ -3412,7 +3422,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 taken = self.harness.probe(
                     reviewer_model, build_takeover_prompt(), cwd=worktree, timeout=timeout, session_id=session_id
                 )
-            return str(getattr(taken, "stdout", taken))
+            return self._reviewer_said(taken)
         # Default: run the reviewer route through the harness probe executor on a
         # one-shot review prompt. Respects the local:single-gpu lock via the
         # probe slot when the route is local.
@@ -3434,7 +3444,38 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             raise RuntimeError(f"the review does not fit into {room} tokens")
         with self._local_probe_guard(reviewer_route):
             result = probe(reviewer_model, prompt, timeout, worktree)
-        return getattr(result, "stdout", str(result)) if hasattr(result, "stdout") else str(result)
+        return self._reviewer_said(result)
+
+    @staticmethod
+    def _reviewer_said(result: Any) -> str:
+        """The answer, or ``ReviewerRefused`` when there is none because the provider said no.
+
+        The reason stands on the error output. It was dropped and every refusal noted as "empty answer", so
+        a provider that said "retry in 39 s" was asked again at once, and nobody could see why no review
+        came through (Dec 2026).
+        """
+        text = str(getattr(result, "stdout", result) or "")
+        told = STRIP_ANSI.sub("", str(getattr(result, "stderr", "") or "")).strip()
+        if STRIP_ANSI.sub("", text).strip() or not told:
+            return text
+        outcome = classify_output(told, int(getattr(result, "returncode", 0) or 0) or 1)
+        if outcome.state == "unknown" and "error" not in told.lower():
+            return text  # Only the name of the model and what it did: it has worked but not answered.
+        raise ReviewerRefused("refused" if outcome.state == "unknown" else outcome.state, outcome.sanitized_error)
+
+    def _rest_the_route(self, route: dict[str, Any], state: str, detail: str) -> None:
+        """Let no job ask this route again before its provider said."""
+        route_id = str(route.get("id") or "")
+        if state not in ROUTE_COOLDOWN_STATES or not self.store.fetchone("SELECT 1 FROM routes WHERE id=?", (route_id,)):
+            return
+        try:
+            record_route_failure(
+                self.store, route_id, str(route.get("model_id") or ""),
+                str(route.get("provider_id") or route.get("provider") or ""), route.get("account_id"),
+                state, time.time(), detail=detail,
+            )
+        except sqlite3.Error:
+            log.warning("could not note that %s rests", route_id, exc_info=True)
 
     def _review_size(self, session_id: str, cwd: str) -> int | None:
         size = getattr(self.harness, "session_tokens", None)
@@ -4002,6 +4043,11 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                     )
                     tried.append({"model": reviewer_model, "error": type(exc).__name__})
                     continue
+                except ReviewerRefused as exc:
+                    self._emit_ai_review_fallback(job_id, reviewer_model, exc.state, str(exc))
+                    self._rest_the_route(candidate, exc.state, str(exc))
+                    tried.append({"model": reviewer_model, "error": exc.state})
+                    continue
                 except (subprocess.TimeoutExpired, LocalProbeBusy, RuntimeError) as exc:
                     self._emit_ai_review_fallback(
                         job_id, reviewer_model, type(exc).__name__, str(exc)
@@ -4049,7 +4095,12 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             if prompt_too_large:
                 self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": tried, "reason": "prompt_too_large"})
                 return {"status": "prompt_too_large", "reviewer_model": None, "tried": tried}
-            self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": tried})
+            # Nobody looked at the work: this does not count as one of the tries a review has.
+            full = all(entry["error"] in ROUTE_COOLDOWN_STATES for entry in tried)
+            self.supervisor.emit(
+                job_id, "AI_REVIEW_EXHAUSTED",
+                {"job_id": job_id, "tried": tried, **({"reason": "reviewers full"} if full else {})},
+            )
             return {"status": "reviewer_failed", "reviewer_model": None, "tried": tried}
         finally:
             try:

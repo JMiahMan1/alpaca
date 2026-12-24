@@ -29,7 +29,7 @@ class ReviewHarness(FakeHarness):
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
-        return SimpleNamespace(stdout=answer)
+        return answer if isinstance(answer, SimpleNamespace) else SimpleNamespace(stdout=answer)
 
     def probe(self, model, prompt, *, cwd, timeout, session_id=None):
         if session_id:
@@ -109,3 +109,43 @@ def test_an_earlier_round_is_never_continued(review):
     result, harness, _events = review([subprocess.TimeoutExpired("opencode", 300), VERDICT], old_session=True)
     assert result["status"] == "approved"
     assert all(session != "ses_old" for _model, session, _ in harness.continued)
+
+
+@pytest.mark.parametrize(("told", "state"), [
+    ("! retrying (attempt 3): Rate limit exceeded for model x (limit: 16000 input tokens per minute). Please retry in 39s", "rate_limited"),
+    ("Error: `reasoning_format` is not supported with this model", "refused"),
+])
+def test_what_the_provider_said_is_kept_and_not_called_an_empty_answer(review, monkeypatch, told, state):
+    rested = []
+    monkeypatch.setattr(CuratorAPI, "_rest_the_route", lambda _s, route, why, _d: rested.append((route["id"], why)))
+    seen = []
+    keep = CuratorAPI._emit_ai_review_fallback
+    monkeypatch.setattr(CuratorAPI, "_emit_ai_review_fallback",
+                        lambda s, *a: (seen.append(a[1:]), keep(s, *a))[1])
+    refused = SimpleNamespace(stdout="\x1b[0m\n", stderr=f"\x1b[91m{told}\x1b[0m", returncode=1)
+    result, _harness, _events = review([refused, VERDICT], messages=[{"type": "user"}])
+    assert result["status"] == "approved"
+    assert rested == [("r0", state)]
+    assert seen[0][:2] == ("p/model-0", state) and seen[0][2] in told + " "
+
+
+def test_only_a_note_about_the_model_is_not_a_refusal():
+    worked = SimpleNamespace(stdout="", stderr="> build · some-model", returncode=0)
+    assert CuratorAPI._reviewer_said(worked) == ""
+
+
+def test_when_every_provider_is_full_the_job_only_waits(review, monkeypatch):
+    monkeypatch.setattr(CuratorAPI, "_rest_the_route", lambda *_a: None)
+    full = SimpleNamespace(stdout="", stderr="Rate limit exceeded. Please retry in 39s", returncode=1)
+    emitted = []
+    keep = CuratorAPI.ai_review_job
+
+    def watched(self, job_id):
+        emit = self.supervisor.emit
+        self.supervisor.emit = lambda job, kind, payload: (emitted.append((kind, payload)), emit(job, kind, payload))[1]
+        return keep(self, job_id)
+
+    monkeypatch.setattr(CuratorAPI, "ai_review_job", watched)
+    result, *_ = review([full, full], messages=[{"type": "user"}])
+    assert result["status"] == "reviewer_failed"
+    assert [p["reason"] for kind, p in emitted if kind == "AI_REVIEW_EXHAUSTED"] == ["reviewers full"]

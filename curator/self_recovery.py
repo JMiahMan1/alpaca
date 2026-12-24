@@ -37,6 +37,7 @@ RECOVERY_DELAYS_S = (60.0, 600.0, 1800.0, 7200.0)
 RETHINK_AFTER = 3
 REVIEW_RETRY_S = 1800.0
 REVIEW_FIRST_WAIT_S = 600.0
+# Only tries where a reviewer was reached count; when all were full, the job simply waits for the next one.
 MAX_REVIEW_RETRIES = 12
 _VERDICT_EVENTS = ("AI_REVIEW_APPROVED", "AI_REVIEW_FINDINGS", "REVIEWED")
 
@@ -308,7 +309,9 @@ def needs_review(store: Store, job: dict[str, Any], now: float) -> bool:
     if int(work["s"]) == 0 or int(last(_VERDICT_EVENTS)["s"]) > int(work["s"]):
         return False
     tried = store.fetchone(
-        "SELECT COUNT(*) AS n, MAX(created_at) AS at FROM job_events WHERE job_id=? AND type='AI_REVIEW_EXHAUSTED'"
+        "SELECT COALESCE(SUM(COALESCE(json_extract(payload_json, '$.reason'), '')"
+        " NOT IN ('reviewers full', 'no reviewer open')), 0) AS n,"
+        " MAX(created_at) AS at FROM job_events WHERE job_id=? AND type='AI_REVIEW_EXHAUSTED'"
         " AND sequence>?",
         (job_id, int(work["s"])),
     ) or {"n": 0, "at": None}
