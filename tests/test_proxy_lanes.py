@@ -1,6 +1,7 @@
 """A model with several lanes keeps one free for people, and nobody loses work while a lane is free."""
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -97,3 +98,67 @@ async def test_a_known_free_lane_is_given_without_asking_the_engine(lanes):
     lanes(2, [LOW])
     assert await _ask(HIGH) is True
     alpaca_proxy._fetch_model_slots.assert_not_awaited()
+
+
+@pytest.fixture
+def priority():
+    token = alpaca_proxy._CURRENT_REQUEST_PRIORITY.set(NORMAL)
+    yield alpaca_proxy._CURRENT_REQUEST_PRIORITY.set
+    alpaca_proxy._CURRENT_REQUEST_PRIORITY.reset(token)
+
+
+@pytest.mark.parametrize(
+    ("total", "who", "lane"),
+    [(2, LOW, 1), (2, NORMAL, None), (2, HIGH, None), (2, alpaca_proxy.PRIORITY_KEEPER, None), (1, LOW, None)],
+)
+def test_background_work_stays_out_of_the_voice_assistants_lane(lanes, priority, total, who, lane):
+    lanes(total, [])
+    priority(who)
+    chat = alpaca_proxy.build_chat_payload({"messages": [{"role": "user", "content": "hi"}]}, "m")
+    generate = alpaca_proxy.build_generate_payload({"prompt": "hi"}, "m")
+    assert chat.get("id_slot") == lane
+    assert generate.get("id_slot") == lane
+
+
+@pytest.mark.parametrize(
+    ("total", "busy", "may_warm"),
+    [
+        (2, [], True),
+        (2, [LOW], True),  # the other lane is free, so the long prompt is read beside it
+        (2, [NORMAL], False),
+        (2, [LOW, LOW], False),
+        (1, [LOW], False),
+    ],
+)
+def test_the_prompt_keeper_works_beside_background_work(lanes, total, busy, may_warm):
+    lanes(total, busy)
+    assert alpaca_proxy._only_background_work() is may_warm
+    assert alpaca_proxy._has_non_keeper_work("m") is not may_warm
+
+
+def test_somebody_waiting_goes_before_the_prompt_keeper(lanes):
+    lanes(2, [LOW])
+    alpaca_proxy._enqueue_slot_waiter("m", LOW)
+    assert alpaca_proxy._has_non_keeper_work("m") is False
+    alpaca_proxy._enqueue_slot_waiter("m", NORMAL)
+    assert alpaca_proxy._has_non_keeper_work("m") is True
+
+
+@pytest.mark.parametrize(("total", "who", "stale"), [(2, LOW, False), (2, NORMAL, True), (1, LOW, True)])
+def test_only_work_in_the_shared_lane_asks_for_a_new_warm_up(lanes, monkeypatch, total, who, stale):
+    lanes(total, [])
+    entry = {"stale": False}
+    monkeypatch.setattr(alpaca_proxy, "_kept_prompts", {"k": entry})
+    alpaca_proxy.note_shared_lane_used(SimpleNamespace(headers={}, state=SimpleNamespace(request_priority=who)))
+    assert entry["stale"] is stale
+
+
+@pytest.mark.parametrize(("who", "kept"), [(LOW, 0), (NORMAL, 1)])
+def test_a_coding_agents_prompt_never_replaces_the_kept_one(lanes, monkeypatch, who, kept):
+    lanes(2, [])
+    monkeypatch.setattr(alpaca_proxy, "PROMPT_KEEPER", True)
+    monkeypatch.setattr(alpaca_proxy, "_kept_prompts", alpaca_proxy.OrderedDict())
+    body = {"model": "m", "messages": [{"role": "system", "content": "x" * 9000}, {"role": "user", "content": "hi"}]}
+    request = SimpleNamespace(headers={}, state=SimpleNamespace(request_priority=who, request_source="x"))
+    alpaca_proxy.note_long_system_prompt("/api/chat", body, request)
+    assert len(alpaca_proxy._kept_prompts) == kept

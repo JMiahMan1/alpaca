@@ -1921,6 +1921,39 @@ def keeps_last_lane_free(total: int, free: int, priority: int, is_prompt_keeper:
     return free <= 1
 
 
+def background_lane(backend_model: str | None) -> int | None:
+    """The lane background work uses on a model with two of them: always the last one.
+
+    Left to itself the engine gives a new task the lane that was idle longest, which is the one that
+    remembers the voice assistant's long system prompt. Reading that again takes half a minute.
+    """
+    if _CURRENT_REQUEST_PRIORITY.get() != PRIORITY_LOW or _slot_capacity_cache.get(backend_model or "") != 2:
+        return None
+    return 1
+
+
+def use_background_lane(payload: dict, backend_model: str | None) -> dict:
+    lane = background_lane(backend_model)
+    if lane is not None:
+        payload["id_slot"] = lane
+    return payload
+
+
+def _only_background_work(own_queued: int = 0) -> bool:
+    """True when all that runs or waits is background work, and each busy model still has a free lane."""
+    for backend, running in active_requests.items():
+        if running <= 0:
+            continue
+        with _inflight_lock:
+            background = sum(e.priority == PRIORITY_LOW for e in _inflight_by_backend.get(backend, {}).values())
+        if background < running or running >= _slot_capacity_cache.get(backend, 1):
+            return False
+    waiting = [item for heap in _slot_waiters.values() for item in heap if not item[2] and not item[3]]
+    if any(-item[0] > PRIORITY_LOW for item in waiting):
+        return False
+    return _total_queued_count() <= own_queued + len(waiting)
+
+
 def priority_label(priority: int) -> str:
     """Human-readable tier name matching SharedLLM's PRIORITY_NAMES."""
     if priority >= PRIORITY_CRITICAL:
@@ -1985,6 +2018,8 @@ def resolve_request_priority(request: Request | None, body: dict | None = None) 
         if _benchmark_exclusive_active():
             resolved = max(resolved, PRIORITY_HIGH)
     _CURRENT_REQUEST_PRIORITY.set(resolved)
+    if request is not None:
+        request.state.request_priority = resolved
     return resolved
 
 
@@ -2137,7 +2172,12 @@ def _queued_blocking_swap(other_id: str, caller_priority: int) -> int:
 
 
 def _has_non_keeper_work(backend_model: str | None = None, *, own_queued: int = 0) -> bool:
-    """Return True when real (non-prompt-keeper) inference work is active or waiting."""
+    """Return True when real (non-prompt-keeper) inference work is active or waiting.
+
+    Background work with its own lane does not count: the keeper warms the other one beside it.
+    """
+    if _only_background_work(own_queued):
+        return False
     if any(v > 0 for v in active_requests.values()):
         return True
     keeper_in_heaps = 0
@@ -3671,7 +3711,7 @@ def build_generate_chat_payload(body, backend_model):
     if body.get("enable_thinking") is not None:
         payload["thinking"] = body["enable_thinking"]
     apply_thinking_override(payload, body)
-    return payload
+    return use_background_lane(payload, backend_model)
 
 
 def build_chat_payload(body, backend_model):
@@ -3692,7 +3732,7 @@ def build_chat_payload(body, backend_model):
     if body.get("enable_thinking") is not None:
         payload["thinking"] = body["enable_thinking"]
     apply_thinking_override(payload, body)
-    return payload
+    return use_background_lane(payload, backend_model)
 
 
 def build_generate_payload(body, backend_model):
@@ -3717,7 +3757,7 @@ def build_generate_payload(body, backend_model):
     if isinstance(body.get("context"), list) and body["context"]:
         payload["prompt"] = [*list(body["context"]), payload["prompt"]]
     apply_thinking_override(payload, body)
-    return payload
+    return use_background_lane(payload, backend_model)
 
 
 async def fetch_router_models(reload=False, engine: str = ENGINE_MAIN):
@@ -4516,8 +4556,7 @@ async def log_requests(request: Request, call_next):
     duration = time.time() - start_time
     if request.url.path in INFERENCE_PATHS:
         note_inference_activity(source=request_source)
-        if not is_prompt_keeper_request(request):
-            mark_kept_prompts_stale()
+        note_shared_lane_used(request)
 
     if DEBUG_LOGGING or response.status_code >= 400:
         log_func = logger.error if response.status_code >= 400 else logger.info
@@ -4999,7 +5038,6 @@ async def openai_chat_completions(request: Request):
     global client_httpx
     body = await request.json()
     apply_thinking_to_body(body, getattr(request.state, "request_source", None))
-    note_long_system_prompt("/v1/chat/completions", body, request)
     started_ns = now_ns()
     model_name = body.get("model", "")
     online_rejection = _online_model_rejection(model_name)
@@ -5014,6 +5052,7 @@ async def openai_chat_completions(request: Request):
         request_id = str(uuid.uuid4())[:8]
     is_keeper = is_prompt_keeper_request(request)
     priority = resolve_request_priority(request, body)
+    note_long_system_prompt("/v1/chat/completions", body, request)
     admit_ok, reject_reason = _check_queue_admission(priority, is_prompt_keeper=is_keeper)
     if not admit_ok:
         return _queue_rejected_response(reject_reason, openai_format=True)
@@ -5093,6 +5132,7 @@ async def openai_chat_completions(request: Request):
                             queued_backend = None
                         admitted = True
                         body["model"] = backend_model
+                        use_background_lane(body, backend_model)
                         inflight_entry = register_inflight_request(
                             backend_model,
                             request_id,
@@ -5616,6 +5656,7 @@ async def openai_completions(request: Request):
                             queued_backend = None
                         admitted = True
                         body["model"] = backend_model
+                        use_background_lane(body, backend_model)
                         inflight_entry = register_inflight_request(
                             backend_model,
                             request_id,
@@ -10183,6 +10224,8 @@ PROMPT_KEEPER_RETRY_MAX_S = 1800.0
 #: Max consecutive failures before forgetting.
 PROMPT_KEEPER_MAX_FAILURES = 5
 _kept_prompts: "OrderedDict[str, dict]" = OrderedDict()
+#: When a request last used a lane that a kept prompt may be in (background work has its own).
+_last_shared_lane_at = 0.0
 
 
 async def _get_loaded_model_ctx(engine: str = ENGINE_MAIN) -> int | None:
@@ -10237,9 +10280,25 @@ def mark_kept_prompts_stale() -> None:
         entry["stale"] = True
 
 
+def _ran_in_background_lane(request: Request) -> bool:
+    low = getattr(request.state, "request_priority", PRIORITY_NORMAL) == PRIORITY_LOW
+    return low and 2 in _slot_capacity_cache.values()
+
+
+def note_shared_lane_used(request: Request) -> None:
+    """After a request: the kept prompts need a new look, unless it ran in the background lane."""
+    global _last_shared_lane_at
+    if is_prompt_keeper_request(request):
+        return
+    if _ran_in_background_lane(request):
+        return
+    _last_shared_lane_at = time.time()
+    mark_kept_prompts_stale()
+
+
 def note_long_system_prompt(path: str, body: dict, request) -> None:
     """Remember a chat request's long system prompt (as sent, after the proxy's own changes)."""
-    if not PROMPT_KEEPER or is_prompt_keeper_request(request):
+    if not PROMPT_KEEPER or is_prompt_keeper_request(request) or _ran_in_background_lane(request):
         return
     messages = body.get("messages") or []
     first = messages[0] if messages and isinstance(messages[0], dict) else {}
@@ -10289,11 +10348,9 @@ async def prompt_keeper_once(now: float | None = None) -> str:
     if not PROMPT_KEEPER or not _kept_prompts:
         return "nothing"
     now = time.time() if now is None else now
-    if any(v > 0 for v in active_requests.values()) or _total_queued_count() > 0 or any(
-        any(not item[2] for item in heap) for heap in _slot_waiters.values()
-    ):
+    if not _only_background_work():
         return "busy"
-    if now - _last_inference_at < PROMPT_KEEPER_IDLE_S:
+    if now - _last_shared_lane_at < PROMPT_KEEPER_IDLE_S:
         return "recent"
     if sd_execution_lock.locked():
         return "image"
@@ -13596,7 +13653,6 @@ def _parse_sse_json_line(raw_line: str) -> dict | None:
 async def chat(request: Request):
     body = await request.json()
     apply_voice_thinking_default(body, request.state)
-    note_long_system_prompt("/api/chat", body, request)
     is_keeper = is_prompt_keeper_request(request)
     keep_conversation = not is_keeper
     model_name = body.get("model")
@@ -13604,6 +13660,7 @@ async def chat(request: Request):
     if online_rejection is not None:
         return online_rejection
     priority = resolve_request_priority(request, body)
+    note_long_system_prompt("/api/chat", body, request)
     admit_ok, reject_reason = _check_queue_admission(priority, is_prompt_keeper=is_keeper)
     if not admit_ok:
         return _queue_rejected_response(reject_reason, openai_format=False)
