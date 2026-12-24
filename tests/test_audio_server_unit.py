@@ -1175,3 +1175,45 @@ async def test_kokoro_unloads_after_its_own_idle_limit(monkeypatch):
     monkeypatch.setattr(audio.voice_clone, "loaded", lambda: False)
     await audio._idle_unload_once()
     assert unloaded == ["tts"]
+
+
+class _Kokoro:
+    """A speech pipeline whose card is full until the model is moved off it."""
+
+    def __init__(self):
+        self.model = self
+        self.device = types.SimpleNamespace(type="cuda")
+        self.tries = []
+
+    def to(self, where):
+        self.device = types.SimpleNamespace(type=where)
+
+    def __call__(self, text, **_):
+        self.tries.append(self.device.type)
+        if self.device.type == "cuda" and self.full:
+            raise RuntimeError("CUDA out of memory. Tried to allocate 20.00 MiB")
+        yield types.SimpleNamespace(audio=[0.1, 0.2])
+
+
+def test_speech_goes_on_when_the_card_is_full_and_returns_there_later(monkeypatch):
+    """Jarvis fell silent whenever the language model had taken the last of the card."""
+    pipe = _Kokoro()
+    pipe.full = True
+    free = [100]
+    monkeypatch.setattr(audio, "_device", lambda: "cuda")
+    monkeypatch.setattr(audio, "_free_vram_mb", lambda: (free[0], 16000))
+    assert len(audio._speak(pipe, "Hello")) == 1
+    assert pipe.tries == ["cuda", "cuda", "cpu"]
+    audio._speak(pipe, "Still no room")
+    assert pipe.tries[-1] == "cpu"
+    pipe.full, free[0] = False, 6000
+    audio._speak(pipe, "Room again")
+    assert pipe.tries[-1] == "cuda"
+
+
+def test_another_fault_of_the_speech_model_is_not_hidden():
+    def broken(text, **_):
+        raise RuntimeError("bad voice")
+
+    with pytest.raises(RuntimeError, match="bad voice"):
+        audio._speak(broken, "Hello")

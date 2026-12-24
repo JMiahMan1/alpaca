@@ -293,6 +293,49 @@ def _empty_cache() -> None:
         logger.debug(f"empty_cache failed: {e}")
 
 
+#: What Kokoro needs free on the card before it moves back there: its weights plus one long sentence.
+TTS_ROOM_MB = 1500
+
+
+def _card_is_full(error: BaseException) -> bool:
+    return "out of memory" in str(error).lower()
+
+
+def _speak(pipe, text: str, **options) -> list:
+    """The sound of `text`, one array per piece. A full card makes speech slower, never silent.
+
+    The language model shares the card and is loaded again while people talk. Without room there the voice
+    assistant said nothing at all; on the processor a sentence takes about as long as saying it.
+    """
+    import numpy as np
+
+    def run() -> list:
+        return [np.asarray(r.audio, dtype=np.float32) for r in pipe(text, **options)
+                if getattr(r, "audio", None) is not None]
+
+    model = getattr(pipe, "model", None)
+    if getattr(getattr(model, "device", None), "type", None) == "cpu" and _device() == "cuda":
+        free, _ = _free_vram_mb()
+        if free is not None and free >= TTS_ROOM_MB:
+            model.to("cuda")
+            logger.info("[audio] room on the card again, speech is back there")
+    try:
+        return run()
+    except RuntimeError as error:
+        if not _card_is_full(error):
+            raise
+    _empty_cache()
+    try:
+        return run()
+    except RuntimeError as error:
+        if model is None or not _card_is_full(error):
+            raise
+    logger.warning("[audio] no room on the card, this speech runs on the processor")
+    model.to("cpu")
+    _empty_cache()
+    return run()
+
+
 async def _unload_model(name: str) -> bool:
     """Drop a loaded model and release its CUDA memory. Returns True if it was loaded."""
     async with _lock:
@@ -338,7 +381,14 @@ async def _ensure_model(name: str):
             def _load_tts():
                 from kokoro import KPipeline
 
-                return KPipeline(lang_code="a", repo_id=TTS_MODEL_ID)  # 'a' = American English
+                try:
+                    return KPipeline(lang_code="a", repo_id=TTS_MODEL_ID)  # 'a' = American English
+                except RuntimeError as error:
+                    if not _card_is_full(error):
+                        raise
+                logger.warning("[audio] no room on the card, the speech model starts on the processor")
+                _empty_cache()
+                return KPipeline(lang_code="a", repo_id=TTS_MODEL_ID, device="cpu")
 
             _state["tts"] = await asyncio.to_thread(_load_tts)
             last_used3: dict[str, float] = _state["last_used"]  # type: ignore[assignment]
@@ -503,9 +553,7 @@ def _base_voice_renderer(pipe, sr: int):
     import numpy as np
 
     def render(script: str, in_voice: str):
-        chunks = [np.asarray(r.audio, dtype=np.float32) for r in pipe(script, voice=in_voice, speed=1.0)
-                  if getattr(r, "audio", None) is not None]
-        return np.concatenate(chunks), sr
+        return np.concatenate(_speak(pipe, script, voice=in_voice, speed=1.0)), sr
 
     return render
 
@@ -817,12 +865,7 @@ async def api_tts(request: Request):
         pairing: dict | None = None
 
         def _synth(sentence: str):
-            out = []
-            for result in pipe(sentence, voice=voice, speed=speed, split_pattern=None):
-                audio = getattr(result, "audio", None)
-                if audio is not None:
-                    out.append(np.asarray(audio, dtype=np.float32))
-            return out
+            return _speak(pipe, sentence, voice=voice, speed=speed, split_pattern=None)
 
         _render = _base_voice_renderer(pipe, sr)
         if clone_meta and not voice:
