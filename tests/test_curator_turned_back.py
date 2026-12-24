@@ -251,7 +251,7 @@ def test_diagnosis_fixup_queues_with_stronger_model(tmp_path, monkeypatch):
 
     assert result.get("diagnosis") is True, f"Third review should be a diagnosis, got {result}"
     assert queued, "The diagnosis should queue the fixup"
-    brief_path, fixup_round, model = queued[0]
+    brief_path, _fixup_round, model = queued[0]
     assert "diagnosis-round-3.md" in str(brief_path)
     assert model == "reviewer-1--q4_k_m", (
         f"Fixup should prefer the strong free non-author model, got {model!r}"
