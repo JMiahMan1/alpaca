@@ -8144,12 +8144,16 @@ async def edit_images(request: Request) -> Response:
 
         if client_sd_httpx:
             try:
-                resp = await client_sd_httpx.post(
-                    f"{sd_url}/v1/images/edits",
-                    data=data,
-                    files=files,
-                    headers=headers,
-                    timeout=httpx.Timeout(1800.0, connect=30.0),
+                resp = await make_on_the_cards(
+                    lambda: ensure_sd_model_loaded(requested_model),
+                    lambda: client_sd_httpx.post(
+                        f"{sd_url}/v1/images/edits",
+                        data=data,
+                        files=files,
+                        headers=headers,
+                        timeout=httpx.Timeout(1800.0, connect=30.0),
+                    ),
+                    _leave_picture_server,
                 )
                 if resp.status_code >= 400:
                     logger.error(f"sd-server edit error {resp.status_code}: {resp.text}")
@@ -8238,16 +8242,24 @@ async def make_music(request: Request) -> Response:
         ) as client:
             # Asked first: nobody's model is put aside for a server that is not there.
             (await client.get(f"{music_url}/health")).raise_for_status()
-            async with vram_monitoring_lock:
-                picture_model = active_sd_model
-            if not PROXY_CO_RESIDENT_SD:
-                async with router_model_lock:
-                    pass  # A model that is loading right now finishes first, see ensure_sd_model_loaded.
-            async with backend_swap_lock:
-                await _clear_the_cards_of_language_models()
-                if picture_model is not None:
-                    await _unload_sd_now()
-            answer = await client.post(f"{music_url}/song", content=body, headers={"Content-Type": "application/json"})
+
+            async def clear() -> None:
+                async with vram_monitoring_lock:
+                    picture_model = active_sd_model
+                if not PROXY_CO_RESIDENT_SD:
+                    async with router_model_lock:
+                        pass  # A model that is loading right now finishes first, see ensure_sd_model_loaded.
+                async with backend_swap_lock:
+                    await _clear_the_cards_of_language_models()
+                    if picture_model is not None:
+                        await _unload_sd_now()
+
+            await clear()
+            answer = await make_on_the_cards(
+                clear,
+                lambda: client.post(f"{music_url}/song", content=body, headers={"Content-Type": "application/json"}),
+                lambda: client.delete(f"{music_url}/song"),
+            )
     except httpx.HTTPError as exc:
         logger.error(f"music server: {exc!r}")
         raise HTTPException(status_code=503, detail="The music server does not answer.") from exc
@@ -8331,12 +8343,16 @@ async def generate_images(request: Request) -> JSONResponse:
 
         if client_sd_httpx:
             try:
-                resp = await client_sd_httpx.post(
-                    f"{sd_url}/v1/images/generations",
-                    json=payload,
-                    headers=headers,
-                    # Qwen on the 4060 can take 10+ min under VRAM pressure.
-                    timeout=httpx.Timeout(1800.0, connect=30.0),
+                resp = await make_on_the_cards(
+                    lambda: ensure_sd_model_loaded(requested_model),
+                    lambda: client_sd_httpx.post(
+                        f"{sd_url}/v1/images/generations",
+                        json=payload,
+                        headers=headers,
+                        # Qwen on the 4060 can take 10+ min under VRAM pressure.
+                        timeout=httpx.Timeout(1800.0, connect=30.0),
+                    ),
+                    _leave_picture_server,
                 )
                 if resp.status_code >= 400:
                     logger.error(f"sd-server error {resp.status_code}: {resp.text}")
@@ -11984,6 +12000,82 @@ PICTURE_KEEP_S = float(os.getenv("PROXY_PICTURE_KEEP_S", "60") or 0)
 _last_picture_at = 0.0
 
 
+#: Somebody who talks to the house does not wait minutes for a picture or a song. It stops, the cards go to
+#: the voice, and it is made again afterwards. After this many interruptions it is finished all the same.
+VOICE_BREAKS = 3
+#: How long after the last thing somebody said the picture starts again: time for the answer and the next question.
+VOICE_QUIET_S = float(os.getenv("VOICE_QUIET_S", "25"))
+_voices_waiting = 0
+_voice_heard = asyncio.Event()
+_last_voice_at = float("-inf")
+_cards_lent_to_voice = False
+
+
+class _SomebodySpeaks(Exception):
+    """A picture or song has to give the cards back for a moment."""
+
+
+def _is_voice(priority: int | None = None) -> bool:
+    return (_CURRENT_REQUEST_PRIORITY.get() if priority is None else priority) >= PRIORITY_HIGH
+
+
+def _pictures_hold_the_cards(priority: int | None = None) -> bool:
+    """Whether a request has to wait for a picture or song. While one steps aside, voices do not."""
+    return active_sd_requests > 0 and not (_cards_lent_to_voice and _is_voice(priority))
+
+
+async def _unless_somebody_speaks(making):
+    """The result of ``making``, or _SomebodySpeaks as soon as a voice needs the cards."""
+    work, ear = asyncio.ensure_future(making), asyncio.ensure_future(_voice_heard.wait())
+    try:
+        await asyncio.wait({work, ear}, return_when=asyncio.FIRST_COMPLETED)
+        if work.done():
+            return work.result()
+    finally:
+        ear.cancel()
+        if not work.done():
+            work.cancel()
+            await asyncio.wait({work})
+    raise _SomebodySpeaks
+
+
+async def _let_them_speak(leave) -> None:
+    """Give the cards to the voices until the house is quiet. The caller keeps its turn among the pictures."""
+    global _cards_lent_to_voice, _last_voice_at
+    async with backend_swap_lock:
+        await leave()
+    try:
+        async with active_sd_requests_lock:
+            _cards_lent_to_voice, _last_voice_at = True, time.monotonic()
+            active_sd_requests_lock.notify_all()
+        while _voices_waiting > 0 or time.monotonic() - _last_voice_at < VOICE_QUIET_S:
+            await asyncio.sleep(min(0.5, VOICE_QUIET_S))
+    finally:
+        _cards_lent_to_voice = False
+
+
+async def make_on_the_cards(prepare, make, leave):
+    """``make()`` with the cards to itself. A voice may interrupt it: ``leave()``, listen, ``prepare()``, again.
+
+    The caller has put its model on the cards for the first try.
+    """
+    for _break in range(VOICE_BREAKS):
+        try:
+            return await _unless_somebody_speaks(make())
+        except _SomebodySpeaks:
+            logger.info("Somebody speaks: the picture or song steps aside and is made again afterwards.")
+            await _let_them_speak(leave)
+            await prepare()
+    return await make()
+
+
+async def _leave_picture_server() -> None:
+    global active_sd_model
+    await _unload_sd_now()
+    async with vram_monitoring_lock:
+        active_sd_model = None
+
+
 def _picture_break_left() -> float:
     """Seconds this request should still leave the picture model alone; 0 for anyone a person waits for."""
     if active_sd_model is None or _CURRENT_REQUEST_PRIORITY.get() > PRIORITY_LOW:
@@ -12007,20 +12099,33 @@ async def ensure_sd_unloaded(engine: str | None = None, waiting_for: str | None 
         return
     if engine is not None and not await engines_share_a_card(engine, SD_ENGINE):
         return  # The picture model lives on another card and takes nothing from this one.
+    global _voices_waiting, _last_voice_at
+    if _is_voice():
+        _last_voice_at = time.monotonic()
     while True:
         while active_sd_requests == 0 and _picture_break_left() > 0:
             async with _not_blocking_a_swap(waiting_for):
                 await asyncio.sleep(min(1.0, _picture_break_left()))
-        if active_sd_requests > 0:
-            async with _not_blocking_a_swap(waiting_for), active_sd_requests_lock:
-                while active_sd_requests > 0:
-                    logger.info("Active Stable Diffusion requests in progress, waiting before LLM load...")
-                    await active_sd_requests_lock.wait()
+        if _pictures_hold_the_cards():
+            if _is_voice():
+                _voices_waiting += 1
+                _voice_heard.set()
+            try:
+                async with _not_blocking_a_swap(waiting_for), active_sd_requests_lock:
+                    while _pictures_hold_the_cards():
+                        logger.info("Active Stable Diffusion requests in progress, waiting before LLM load...")
+                        await active_sd_requests_lock.wait()
+            finally:
+                if _is_voice():
+                    _last_voice_at = time.monotonic()
+                    _voices_waiting -= 1
+                    if not _voices_waiting:
+                        _voice_heard.clear()
             continue  # The picture that just ended may have another one coming; look at the break again.
 
         async with backend_swap_lock:
             async with active_sd_requests_lock:
-                if active_sd_requests > 0:
+                if _pictures_hold_the_cards():
                     continue  # New image job slipped in; drop the lock and retry.
             async with vram_monitoring_lock:
                 sd_active = active_sd_model is not None
@@ -12183,7 +12288,7 @@ async def _load_in_turn(model_name, options, skip_swap, effective_priority, engi
             if _wait_backend:
                 _waiting_for_router_lock[_wait_backend] = max(0, _waiting_for_router_lock.get(_wait_backend, 0) - 1)
                 _wait_backend = None
-            in_the_way = active_sd_requests > 0 and not PROXY_CO_RESIDENT_SD
+            in_the_way = _pictures_hold_the_cards(effective_priority) and not PROXY_CO_RESIDENT_SD
             if in_the_way and (engine is None or await engines_share_a_card(engine, SD_ENGINE)):
                 raise _PictureCameFirst
             mark_model_loading(model_name)

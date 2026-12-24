@@ -257,6 +257,12 @@ a step: one calculates its layers and hands the result to the other. What went w
 **Queue.** A queued chat could get onto the language model at the moment it was being unloaded for a
 picture, and the engine loaded it again on top. Now nobody gets in once a model is told to leave.
 
+**Voice first.** A picture takes one to eight minutes, and until 24 December 2026 the voice assistant
+gave no answer in that time. Now a request of priority HIGH or above interrupts a picture or song: it
+gives up the cards, the voice gets them, and when nobody has said anything for `VOICE_QUIET_S` (25)
+seconds it is made again from the start. After three interruptions it is finished all the same. Chats
+and background work wait until it is done.
+
 **Music.** `patches/acestep-every-card.patch` puts whole layers of every step on each card.
 
 **Speech** is a small model. A text of several sentences is spoken by all cards that have room, each

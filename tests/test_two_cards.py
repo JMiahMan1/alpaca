@@ -347,6 +347,84 @@ async def test_nobody_leaves_the_cards_for_a_music_server_that_is_away(music):
     assert proxy.active_sd_requests == 0 and not proxy.sd_execution_lock.locked()
 
 
+@pytest.fixture
+def drawing(monkeypatch):
+    """A picture that is being drawn until ``finish`` is set, and what happened to it."""
+    monkeypatch.setattr(proxy, "VOICE_QUIET_S", 0.05)
+    monkeypatch.setattr(proxy, "PROXY_CO_RESIDENT_SD", False)
+    monkeypatch.setattr(proxy, "active_sd_model", None)
+    monkeypatch.setattr(proxy, "active_sd_requests", 1)
+    monkeypatch.setattr(proxy, "active_sd_requests_lock", asyncio.Condition())
+    monkeypatch.setattr(proxy, "backend_swap_lock", asyncio.Lock())
+    monkeypatch.setattr(proxy, "_voice_heard", asyncio.Event())
+    monkeypatch.setattr(proxy, "_voices_waiting", 0)
+    monkeypatch.setattr(proxy, "_last_voice_at", float("-inf"))
+    done, finish = [], asyncio.Event()
+
+    def step(name):
+        async def do():
+            done.append(name)
+            if name == "draw":
+                await finish.wait()
+            return name
+        return do
+
+    return done, finish, lambda: proxy.make_on_the_cards(step("prepare"), step("draw"), step("leave"))
+
+
+async def _ask_the_model(priority):
+    token = proxy._CURRENT_REQUEST_PRIORITY.set(priority)
+    try:
+        await proxy.ensure_sd_unloaded()
+    finally:
+        proxy._CURRENT_REQUEST_PRIORITY.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_a_voice_does_not_wait_for_a_picture_which_is_drawn_again(drawing):
+    done, finish, draw = drawing
+    picture = asyncio.create_task(draw())
+    await asyncio.sleep(0.01)
+    background = asyncio.create_task(_ask_the_model(proxy.PRIORITY_LOW))
+    await asyncio.sleep(0.01)
+    assert done == ["draw"] and not background.done(), "background work waits for the picture"
+
+    await asyncio.wait_for(_ask_the_model(proxy.PRIORITY_HIGH), timeout=2)
+
+    assert done == ["draw", "leave"] and not picture.done()
+    finish.set()
+    assert await asyncio.wait_for(picture, timeout=2) == "draw"
+    assert done == ["draw", "leave", "prepare", "draw"]
+    assert not background.done(), "it waits until the picture is finished"
+    background.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_picture_is_finished_after_a_few_interruptions(drawing):
+    done, finish, draw = drawing
+    picture = asyncio.create_task(draw())
+    for _ in range(proxy.VOICE_BREAKS):
+        await asyncio.wait_for(_ask_the_model(proxy.PRIORITY_VOICE), timeout=2)
+        while done[-1] != "draw":
+            await asyncio.sleep(0.01)
+    late = asyncio.create_task(_ask_the_model(proxy.PRIORITY_VOICE))
+    await asyncio.sleep(0.1)
+    assert not late.done() and done.count("leave") == proxy.VOICE_BREAKS
+    finish.set()
+    assert await asyncio.wait_for(picture, timeout=2) == "draw"
+    late.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_picture_nobody_waits_for_any_more_stops(drawing):
+    _done, _finish, draw = drawing
+    picture = asyncio.create_task(draw())
+    await asyncio.sleep(0.01)
+    picture.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await picture
+
+
 def test_every_graphics_service_gets_every_card_and_no_setting_changes_that() -> None:
     services = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
     asked = {
