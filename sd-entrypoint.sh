@@ -423,6 +423,36 @@ if [ -n "$OFFLOAD_ARGS" ]; then
     CMD+=($OFFLOAD_ARGS)
 fi
 
+# Use every card the container was given, unless the model's own extra arguments already say where it
+# goes. The engine fills the cards in the order given, so the order decides who works: drawing starts on
+# the card with the newest design (it is many times faster there), the text encoder and the final image
+# start on the other end. A part that does not fit on its first card runs on into the next one.
+# With one card nothing is added.
+all_cards_backend() {
+    local names
+    names=$("$1" --list-devices 2>&1 | awk -F'\t' '
+        match($0, /Device [0-9]+:.*compute capability [0-9.]+/) {
+            split($0, w, /Device |:/); n = w[2]; sub(/.*compute capability /, ""); sub(/[^0-9.].*/, ""); cap[n] = $0
+        }
+        NF == 2 && tolower($1) !~ /^(cpu|blas|rpc)/ { n = $1; gsub(/[^0-9]/, "", n); print cap[n] + 0 "\t" $1 }
+    ' | sort -s -t "$(printf '\t')" -k1,1rn | cut -f2)
+    [ "$(printf '%s\n' "$names" | grep -c .)" -gt 1 ] || return 0
+    local draw text
+    draw=$(printf '%s\n' "$names" | paste -sd '&' -)
+    text=$(printf '%s\n' "$names" | tac | paste -sd '&' -)
+    echo "diffusion=$draw,te=$text,vae=${text%%&*}"
+}
+case " $EXTRA_ARGS " in
+    *" --backend"*) echo "[sd-entrypoint] Card placement comes from the model's own settings." ;;
+    *)
+        ALL_CARDS=$(all_cards_backend "$BINARY_PATH")
+        if [ -n "$ALL_CARDS" ]; then
+            echo "[sd-entrypoint] Using every card: $ALL_CARDS"
+            CMD+=(--backend "$ALL_CARDS")
+        fi
+        ;;
+esac
+
 if [ -n "$EXTRA_ARGS" ]; then
     echo "[sd-entrypoint] Appending extra arguments: $EXTRA_ARGS"
     # Word splitting is intended here for extra flags

@@ -2,6 +2,7 @@
 
 import json
 import re
+import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -182,3 +183,32 @@ def test_no_client_skips_the_router_transport():
     calls = re.findall(r"httpx\.AsyncClient\((.*)", Path(proxy.__file__).read_text())
     single_line = [call for call in calls if call.strip()]
     assert single_line and all("transport=" in call for call in single_line)
+
+
+OLD_BIG = "  Device 0: Big card, compute capability 6.0, VMM: yes"
+NEW_SMALL = "  Device 1: Small card, compute capability 8.9, VMM: yes"
+
+
+@pytest.mark.parametrize("devices, expected", [
+    # The newest design draws, the other card reads the text and makes the final image.
+    (f"{OLD_BIG}\\n{NEW_SMALL}\\nCUDA0\\tBig card\\nCUDA1\\tSmall card\\nCPU\\tProcessor",
+     "diffusion=CUDA1&CUDA0,te=CUDA0&CUDA1,vae=CUDA0"),
+    # Nothing known about the designs: the engine's own order.
+    ("CUDA0\\tBig card\\nCUDA1\\tSmall card\\nCPU\\tProcessor", "diffusion=CUDA0&CUDA1,te=CUDA1&CUDA0,vae=CUDA1"),
+    ("CUDA0\\tOnly card\\nCPU\\tProcessor", ""),
+    ("", ""),
+])
+def test_the_image_server_uses_every_card(tmp_path, devices, expected):
+    script = (Path(proxy.__file__).parent / "sd-entrypoint.sh").read_text()
+    function = script[script.index("all_cards_backend() {"):]
+    function = function[: function.index("\n}\n") + 3]
+    server = tmp_path / "sd-server"
+    server.write_text(f"#!/bin/sh\nprintf '{devices}\\n'\n")
+    server.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", "-c", f'{function}\nall_cards_backend "$1"', "test", str(server)],
+        capture_output=True, text=True, timeout=10, check=True,
+    )
+
+    assert result.stdout.strip() == expected
