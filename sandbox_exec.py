@@ -32,6 +32,7 @@ import textwrap
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any, cast
 
 SANDBOX_IMAGE = "alpaca-sandbox:latest"
@@ -2021,7 +2022,7 @@ def _http_capture_shell(port: int, timeout: int) -> str:
     )
 
 
-_PLAY_PYGAME_PATH = os.path.join(os.path.dirname(__file__), "tools", "play_pygame.py")
+_PLAY_PYGAME_PATH = Path(os.path.join(os.path.dirname(__file__), "tools", "play_pygame.py"))
 
 
 def _is_pygame_code(ext: str, code: str) -> bool:
@@ -2112,6 +2113,10 @@ def _run_pygame_ui(
     t = threading.Thread(target=_exec, daemon=True)
     t.start()
     t.join(timeout + 5)
+    if t.is_alive():
+        result["exit_code"] = 124
+        result["error"] = "Pygame UI execution timed out"
+        result["timed_out"] = True
 
     raw_out = _read_file(container, "/tmp/ui_stdout.txt") or b""
     result["output"] = raw_out.decode("utf-8", "replace") if isinstance(raw_out, (bytes, bytearray)) else str(raw_out)
