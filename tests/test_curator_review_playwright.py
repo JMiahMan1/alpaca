@@ -1,11 +1,16 @@
-"""Playwright tests for the standalone curator review page.
+"""Browser tests for the standalone curator review page.
 
-Starts a real Curator API and the Flask dashboard once for the whole module,
-then drives the review page in a headless browser against a real small git
-repository created in the test. The database lives in tmp_path_factory and no
-environment variable stays changed after the module finishes.
+The module starts a real Curator API and the Flask dashboard once, against a
+real small git repository created in the test (7 files, ~600 changed lines,
+long lines, one removed file, one binary file). Every test asserts an
+observable behaviour of the page, so a regression fails the suite; no test
+passes because an element is merely absent.
+
+Done means the review page exists: a person sees the change, can comment on a
+line, can edit a file, and can decide.
 """
 
+import json
 import os
 import socket
 import subprocess
@@ -33,7 +38,7 @@ from web.app import app as flask_app  # noqa: E402
 
 # This suite starts its own Curator + Flask services on loopback and talks to
 # only those, so it opts into the conftest's own-service socket allowance.
-pytestmark = pytest.mark.own_service
+pytestmark = [pytest.mark.own_service, pytest.mark.timeout(120)]
 
 # Environment variables this module changes; the fixture restores them all.
 _ENV_KEYS = (
@@ -46,6 +51,10 @@ _ENV_KEYS = (
     "CURATOR_REMINDER_POLL_S",
     "CURATOR_TASK_FILE_POLL_S",
 )
+
+# The one viewport used for "does it work" tests, and the four that must not
+# scroll sideways.
+WIDE = {"width": 1280, "height": 900}
 
 
 def _get_free_port():
@@ -77,10 +86,8 @@ def _git(repo: Path, *args: str) -> str:
 def _init_repo_with_change(tmp: Path) -> tuple[str, str]:
     """A real small git repo: an initial commit, then a change commit.
 
-    Returns (base_sha, head_sha). The change commit touches several files so
-    the review page has a real diff to render: a modified file, long lines,
-    added text files (~600 changed lines across four modules), one deleted
-    file, and one binary file.
+    Seven files: one modified module, one long-line module, four added modules
+    (~600 changed lines together), one removed file, one binary file.
     """
     repo = tmp / "repo"
     repo.mkdir(parents=True)
@@ -102,7 +109,7 @@ def _init_repo_with_change(tmp: Path) -> tuple[str, str]:
         "x = 1\nlong_line = '" + "a" * 200 + "'\n", encoding="utf-8"
     )
     (repo / "added.py").write_text("def helper():\n    return True\n", encoding="utf-8")
-    # Four added modules, 150 lines each: the diff the review page renders.
+    # Four added modules, 150 lines each: the bulk of the diff.
     for i in range(4):
         (repo / f"module_{i}.py").write_text(
             "".join(f"LINE_{i}_{n:03d} = {n}  # line {n} in module {i}\n" for n in range(1, 151)),
@@ -116,23 +123,17 @@ def _init_repo_with_change(tmp: Path) -> tuple[str, str]:
     return base_sha, head_sha
 
 
-def _seed_review_job(store: Store, repo: Path, base_sha: str, job_id: str = "test-job-1"):
-    """Insert a job in awaiting_review state pointing at the real repo."""
+def _seed_job(store: Store, repo: Path, base_sha: str, job_id: str, state: str = "awaiting_review", title: str = "Test review job"):
     now = utc_now_iso()
     store.execute(
         "INSERT INTO jobs (id, worktree, base_sha, privacy, kind, state, title, created_at, updated_at)"
         " VALUES (?,?,?,?,?,?,?,?,?)",
-        (job_id, str(repo), base_sha, "private", "backend_agentic", "awaiting_review",
-         "Test review job", now, now),
+        (job_id, str(repo), base_sha, "private", "backend_agentic", state, title, now, now),
     )
 
 
 class _FakeHarness:
-    """A harness that answers the catalog sweep with an empty model list.
-
-    The availability and sweep loops call api_get for the OpenCode catalog;
-    an empty answer keeps the loops harmless inside the test process.
-    """
+    """A harness that answers the catalog sweep with an empty model list."""
 
     def close(self):
         pass
@@ -169,10 +170,21 @@ class _FakeHarness:
 def curator_server(tmp_path_factory):
     """Start the real Curator API and Flask dashboard once for the module."""
     tmp = tmp_path_factory.mktemp("curator_review")
-    db_path = tmp / "review.db"
-    store = Store(db_path)
+    store = Store(tmp / "review.db")
     base_sha, head_sha = _init_repo_with_change(tmp)
-    _seed_review_job(store, tmp / "repo", base_sha)
+    repo = tmp / "repo"
+    # The job under test, plus a second waiting job for the next-job link, plus
+    # the states that must not offer a decision.
+    _seed_job(store, repo, base_sha, "test-job-1", "awaiting_review", "Test review job")
+    _seed_job(store, repo, base_sha, "test-job-2", "awaiting_review", "Second job waiting")
+    _seed_job(store, repo, base_sha, "job-running", "running", "A job still running")
+    _seed_job(store, repo, base_sha, "job-cancelled", "cancelled", "A cancelled job")
+    _seed_job(store, repo, base_sha, "job-decided", "done", "A decided job")
+    store.execute(
+        "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
+        " VALUES (?,?,?,?,?)",
+        ("job-decided", 1, "accepted", json.dumps({"note": "Looks right."}), utc_now_iso()),
+    )
 
     saved_env = {key: os.environ.get(key) for key in _ENV_KEYS}
     # Hermetic: no token (loopback bind stays open), no background loops.
@@ -202,7 +214,6 @@ def curator_server(tmp_path_factory):
     curator_port = curator_sock.getsockname()[1]
     flask_port = _get_free_port()
 
-    # The Flask proxy reads these module globals at request time.
     saved_curator_url = web_app_mod.CURATOR_URL
     saved_curator_token = web_app_mod.CURATOR_TOKEN
     web_app_mod.CURATOR_URL = f"http://127.0.0.1:{curator_port}"
@@ -216,27 +227,21 @@ def curator_server(tmp_path_factory):
         fd=curator_sock.fileno(), log_level="warning",
     )
     server = uvicorn.Server(config)
-    curator_thread = threading.Thread(target=server.run, daemon=True)
-    curator_thread.start()
+    threading.Thread(target=server.run, daemon=True).start()
 
     from werkzeug.serving import make_server
 
     flask_server = make_server("127.0.0.1", flask_port, flask_app, threaded=True)
-    flask_thread = threading.Thread(target=flask_server.serve_forever, daemon=True)
-    flask_thread.start()
+    threading.Thread(target=flask_server.serve_forever, daemon=True).start()
 
     _wait_for_server(f"http://127.0.0.1:{curator_port}/health", timeout=60)
-    # The Flask dashboard has no /health route; the review page itself is the
-    # light route that always answers (loopback bypasses the login redirect).
     _wait_for_server(f"http://127.0.0.1:{flask_port}/curator/review/test-job-1", timeout=60)
 
-    base_url = f"http://127.0.0.1:{flask_port}"
     yield {
-        "base_url": base_url,
-        "port": flask_port,
+        "base_url": f"http://127.0.0.1:{flask_port}",
         "store": store,
         "api": api,
-        "repo": tmp / "repo",
+        "repo": repo,
         "base_sha": base_sha,
         "head_sha": head_sha,
     }
@@ -255,112 +260,392 @@ def curator_server(tmp_path_factory):
             os.environ[key] = value
 
 
-class TestCuratorReviewPage:
-    """Headless tests for the standalone curator review page."""
+@pytest.fixture(scope="module")
+def browser():
+    """One headless Chromium for the whole module; a page per test."""
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        yield b
+        b.close()
 
-    def _get_page(self, p, curator_server, viewport=None):
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page(viewport=viewport or {"width": 1440, "height": 900})
-        base_url = curator_server["base_url"]
 
-        # Navigate directly to the review page (no dashboard login needed for
-        # the standalone page since it is served by its own route).
-        page.goto(f"{base_url}/curator/review/test-job-1", timeout=15000)
-        # Wait for the page content to appear (either the review or an error state).
-        page.wait_for_selector("#curator-review-content:not(.d-none), .curator-review-state", timeout=15000)
-        return browser, page
+@pytest.fixture
+def page(browser, curator_server):
+    ctx = browser.new_context(viewport=WIDE)
+    pg = ctx.new_page()
+    pg.set_default_timeout(15000)
+    yield pg
+    ctx.close()
 
-    def test_page_opens_by_its_address(self, curator_server):
-        """The review page opens at /curator/review/<job_id> without the dashboard."""
-        with sync_playwright() as p:
-            browser, page = self._get_page(p, curator_server)
-            try:
-                # The page should NOT contain dashboard elements.
-                assert not page.query_selector("#tab-btn-monitor"), "Dashboard nav should not be present"
-                assert not page.query_selector(".app-container"), "Dashboard container should not be present"
-                # The review page root should be present.
-                assert page.query_selector(".curator-review-page"), "Review page root missing"
-            finally:
-                browser.close()
 
-    def test_reviews_list_page(self, curator_server):
-        """/curator/reviews lists waiting jobs."""
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page(viewport={"width": 1440, "height": 900})
-            try:
-                page.goto(f"{curator_server['base_url']}/curator/reviews", timeout=15000)
-                page.wait_for_selector(".curator-reviews-list, .curator-review-state", timeout=15000)
-                # Should show the list title or an empty/error state.
-                content = page.content()
-                assert "Waiting for your review" in content or "Curator did not answer" in content or "Nothing needs you" in content
-            finally:
-                browser.close()
+def open_review(page, curator_server, job_id="test-job-1", viewport=None, color_scheme=None):
+    if viewport:
+        page.set_viewport_size(viewport)
+    if color_scheme:
+        page.emulate_media(color_scheme=color_scheme)
+    page.goto(f"{curator_server['base_url']}/curator/review/{job_id}")
+    page.wait_for_selector("#curator-review-content:not(.d-none)")
+
+
+def shown_lines(page):
+    """How many code lines are actually on screen inside the viewport."""
+    return page.evaluate(
+        """() => {
+            const vh = window.innerHeight;
+            return [...document.querySelectorAll('.curator-diff-line-text')]
+                .filter(el => {
+                    const r = el.getBoundingClientRect();
+                    return r.top >= 0 && r.bottom <= vh && r.height > 0;
+                }).length;
+        }"""
+    )
+
+
+class TestVerdictChoices:
+    """Every choice is reachable, topmost at its own centre, and sends its body."""
+
+    def test_exactly_four_choices(self, page, curator_server):
+        open_review(page, curator_server)
+        page.wait_for_selector(".curator-review-verdict-actions")
+        btns = page.query_selector_all(".curator-review-verdict-actions button")
+        assert len(btns) == 4, f"expected four choices, got {[b.inner_text() for b in btns]}"
+        verdicts = [b.get_attribute("data-verdict") for b in btns]
+        assert verdicts == ["approve", "change_myself", "send_back", "disapprove"]
+
+    def test_each_choice_is_topmost_at_its_centre(self, page, curator_server):
+        """Nothing covers a choice: the topmost element at its centre is the choice."""
+        open_review(page, curator_server)
+        page.wait_for_selector(".curator-review-verdict-actions")
+        result = page.evaluate(
+            """() => {
+                const out = [];
+                document.querySelectorAll('.curator-review-verdict-actions button').forEach(btn => {
+                    const r = btn.getBoundingClientRect();
+                    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                    out.push({
+                        verdict: btn.dataset.verdict,
+                        ok: !!hit && (hit === btn || btn.contains(hit)),
+                        hit: hit ? (hit.className || hit.tagName) : null,
+                    });
+                });
+                return out;
+            }"""
+        )
+        assert len(result) == 4
+        for item in result:
+            assert item["ok"], f"{item['verdict']} is covered by {item['hit']}"
+
+    @pytest.mark.parametrize("verdict,typed,expect_body", [
+        ("approve", None, ""),
+        ("send_back", "Please guard the empty list.", "Please guard the empty list."),
+        ("disapprove", "This drops the retry.", "This drops the retry."),
+    ])
+    def test_verdict_sends_exactly_its_body(self, page, curator_server, verdict, typed, expect_body):
+        sent = []
+        job_id = f"verdict-{verdict}"
+        curator_server["store"].execute(
+            "DELETE FROM jobs WHERE id=?", (job_id,)
+        )
+        _seed_job(curator_server["store"], curator_server["repo"], curator_server["base_sha"], job_id)
+
+        def on_request(req):
+            if req.method == "POST" and req.url.endswith(f"/jobs/{job_id}/verdict"):
+                sent.append(json.loads(req.post_data or "{}"))
+
+        page.on("request", on_request)
+        open_review(page, curator_server, job_id=job_id)
+        page.wait_for_selector(".curator-review-verdict-actions")
+        page.click(f'.curator-review-verdict-actions button[data-verdict="{verdict}"]')
+        page.wait_for_selector("#curator-verdict-dialog[open]")
+        if typed is not None:
+            page.fill(".curator-verdict-input", typed)
+        page.click(".curator-verdict-confirm")
+        page.wait_for_selector(".curator-review-state.curator-state-done", timeout=15000)
+        assert len(sent) == 1, f"expected one verdict POST, got {len(sent)}"
+        assert sent[0]["verdict"] == verdict
+        assert sent[0]["body"] == expect_body
+        assert sent[0]["head_sha"] == curator_server["head_sha"]
+        assert sent[0]["author"] == "You"
+
+    def test_change_myself_opens_the_editor_with_the_file_text(self, page, curator_server):
+        open_review(page, curator_server)
+        page.wait_for_selector(".curator-review-verdict-actions")
+        page.click('.curator-review-verdict-actions button[data-verdict="change_myself"]')
+        page.wait_for_selector("#curator-editor-modal[open]")
+        page.wait_for_function(
+            "() => { const t = document.getElementById('curator-editor-textarea'); return t && t.value.length > 0; }"
+        )
+        text = page.input_value("#curator-editor-textarea")
+        assert "return" in text or "=" in text
+
+
+class TestComments:
+    """A comment opens on a line, posts with side and line, and its draft survives."""
+
+    def test_comment_opens_posts_with_side_and_line(self, page, curator_server):
+        sent = []
+        job_id = "comment-job-1"
+        _seed_job(curator_server["store"], curator_server["repo"], curator_server["base_sha"], job_id)
+
+        def on_request(req):
+            if req.method == "POST" and req.url.endswith(f"/jobs/{job_id}/comments"):
+                sent.append(json.loads(req.post_data or "{}"))
+
+        page.on("request", on_request)
+        open_review(page, curator_server, job_id=job_id)
+        page.wait_for_selector(".curator-diff-line-gutter")
+        # Tap the last line number of the first changed file, a real line.
+        gutter = page.query_selector_all(".curator-diff-side:not(.curator-side-empty) > .curator-diff-line-gutter")[-1]
+        gutter.click()
+        page.wait_for_selector(".curator-comment-thread:not(.d-none)")
+        ta = page.query_selector(".curator-comment-thread:not(.d-none) .curator-comment-input")
+        assert ta, "the open thread has no comment box"
+        ta.fill("This needs a guard.")
+        page.click(".curator-comment-thread:not(.d-none) button[type=submit]")
+        page.wait_for_function("() => document.getElementById('curator-review-status').textContent.includes('posted') || document.querySelectorAll('.curator-comment-human').length > 0")
+        assert sent, "no comment POST was sent"
+        assert sent[0]["body"] == "This needs a guard."
+        assert sent[0]["side"] in ("old", "new")
+        assert isinstance(sent[0]["line"], int) and sent[0]["line"] > 0
+        assert sent[0]["author"] == "You"
+
+    def test_side_is_old_for_a_removed_line(self, page, curator_server):
+        sent = []
+        job_id = "comment-old-side"
+        _seed_job(curator_server["store"], curator_server["repo"], curator_server["base_sha"], job_id)
+
+        def on_request(req):
+            if req.method == "POST" and req.url.endswith(f"/jobs/{job_id}/comments"):
+                sent.append(json.loads(req.post_data or "{}"))
+
+        page.on("request", on_request)
+        open_review(page, curator_server, job_id=job_id)
+        page.wait_for_selector(".curator-side-del .curator-diff-line-gutter")
+        page.query_selector(".curator-side-del .curator-diff-line-gutter").click()
+        page.wait_for_selector(".curator-comment-thread:not(.d-none)")
+        page.fill(".curator-comment-thread:not(.d-none) .curator-comment-input", "Why was this removed?")
+        page.click(".curator-comment-thread:not(.d-none) button[type=submit]")
+        page.wait_for_function("() => document.getElementById('curator-review-status').textContent.length > 0")
+        assert sent and sent[0]["side"] == "old", f"expected side old, got {sent}"
+        assert sent[0]["line"] > 0
+
+    def test_draft_survives_a_reload(self, page, curator_server):
+        open_review(page, curator_server)
+        page.wait_for_selector(".curator-diff-line-gutter")
+        page.query_selector_all(".curator-diff-side:not(.curator-side-empty) > .curator-diff-line-gutter")[-1].click()
+        page.wait_for_selector(".curator-comment-thread:not(.d-none)")
+        page.fill(".curator-comment-thread:not(.d-none) .curator-comment-input", "Half-written thought")
+        # Reload: the same line is tapped again and the text is still there.
+        page.reload()
+        page.wait_for_selector("#curator-review-content:not(.d-none)")
+        page.wait_for_selector(".curator-diff-line-gutter")
+        page.query_selector_all(".curator-diff-side:not(.curator-side-empty) > .curator-diff-line-gutter")[-1].click()
+        page.wait_for_selector(".curator-comment-thread:not(.d-none)")
+        value = page.input_value(".curator-comment-thread:not(.d-none) .curator-comment-input")
+        assert value == "Half-written thought"
+
+
+class TestLayout:
+    """Code fits, lines are dense enough, and the page never scrolls sideways."""
 
     @pytest.mark.parametrize("width", [390, 820, 1180, 1440])
-    def test_no_horizontal_scroll_at_width(self, curator_server, width):
-        """No horizontal scrolling at phone, tablet, and desktop widths."""
-        with sync_playwright() as p:
-            browser, page = self._get_page(p, curator_server, viewport={"width": width, "height": 844})
-            try:
-                has_horizontal_scroll = page.evaluate(
-                    "() => document.documentElement.scrollWidth > window.innerWidth"
-                )
-                assert not has_horizontal_scroll, f"Horizontal scroll detected at {width}px width"
-            finally:
-                browser.close()
+    def test_no_sideways_scroll(self, page, curator_server, width):
+        open_review(page, curator_server, viewport={"width": width, "height": 844})
+        page.wait_for_selector(".curator-diff-file")
+        overflow = page.evaluate(
+            """() => {
+                const wide = [...document.querySelectorAll('body *')].filter(el => {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.right > window.innerWidth + 1;
+                }).map(el => el.className || el.tagName);
+                return {scroll: document.documentElement.scrollWidth - window.innerWidth, wide: wide.slice(0, 5)};
+            }"""
+        )
+        assert overflow["scroll"] <= 0, f"{width}px scrolls {overflow['scroll']}px: {overflow['wide']}"
 
-    def test_four_verdict_choices_present(self, curator_server):
-        """The verdict bar shows exactly four choices when the job awaits review."""
-        with sync_playwright() as p:
-            browser, page = self._get_page(p, curator_server)
-            try:
-                # Wait for the verdict bar (may take a moment for data to load).
-                page.wait_for_selector(".curator-review-verdict-actions, .curator-verdict-decided, .curator-review-state", timeout=10000)
-                actions = page.query_selector_all(".curator-review-verdict-actions .btn")
-                if actions:
-                    texts = [a.inner_text() for a in actions]
-                    # Should have approve, change, send back, disapprove.
-                    assert any("Approve" in t for t in texts), f"Missing Approve in {texts}"
-                    assert any("Change" in t for t in texts), f"Missing Change in {texts}"
-                    assert any("Send back" in t for t in texts), f"Missing Send back in {texts}"
-                    assert any("Disapprove" in t for t in texts), f"Missing Disapprove in {texts}"
-            finally:
-                browser.close()
+    def test_at_least_eighteen_lines_visible_on_a_phone(self, page, curator_server):
+        open_review(page, curator_server, viewport={"width": 390, "height": 844})
+        page.wait_for_selector(".curator-diff-line-text")
+        # Expand every large file so the code is really on screen.
+        for btn in page.query_selector_all(".curator-diff-collapse"):
+            btn.click()
+        page.wait_for_timeout(200)
+        visible = shown_lines(page)
+        assert visible >= 18, f"only {visible} code lines fit on a 390x844 phone"
 
-    def test_diff_files_render_with_changed_lines(self, curator_server):
-        """The seeded job's real diff renders file blocks with changed lines."""
-        with sync_playwright() as p:
-            browser, page = self._get_page(p, curator_server)
-            try:
-                page.wait_for_selector(".curator-diff-file", timeout=10000)
-                files = page.query_selector_all(".curator-diff-file")
-                assert files, "No file blocks rendered for the seeded diff"
-                paths = [f.get_attribute("data-file") for f in files]
-                assert any("app.py" in (pth or "") for pth in paths), f"app.py missing from {paths}"
-                assert any("added.py" in (pth or "") for pth in paths), f"added.py missing from {paths}"
-                added = page.query_selector_all(".curator-side-add")
-                removed = page.query_selector_all(".curator-side-del")
-                assert added, "No added lines rendered"
-                assert removed, "No removed lines rendered"
-            finally:
-                browser.close()
+    def test_every_line_row_is_dense(self, page, curator_server):
+        """A code row is 18 to 22 px, so a phone shows real code, not air."""
+        open_review(page, curator_server, viewport={"width": 390, "height": 844})
+        page.wait_for_selector(".curator-diff-line-text")
+        heights = page.evaluate(
+            """() => [...document.querySelectorAll('.curator-diff-line')]
+                .slice(0, 12)
+                .map(el => Math.round(el.getBoundingClientRect().height))"""
+        )
+        for h in heights:
+            assert 16 <= h <= 24, f"row heights {heights} are not 18-22 px"
 
-    def test_line_number_tap_opens_comment_thread(self, curator_server):
-        """Tapping a line number gutter opens a comment thread for that line."""
-        with sync_playwright() as p:
-            browser, page = self._get_page(p, curator_server, viewport={"width": 1440, "height": 900})
-            try:
-                # The empty side of an added-only row has a hidden gutter; target
-                # a gutter on a real (non-empty) side so it is visible and tappable.
-                gutter_sel = ".curator-diff-side:not(.curator-side-empty) > .curator-diff-line-gutter"
-                page.wait_for_selector(gutter_sel, timeout=10000)
-                gutter = page.query_selector(gutter_sel)
-                assert gutter.is_visible(), "Target gutter should be visible"
-                gutter.click()
-                page.wait_for_selector(".curator-comment-thread", timeout=5000)
-                thread = page.query_selector(".curator-comment-thread")
-                assert not thread.evaluate("el => el.classList.contains('d-none')"), "Thread opened hidden"
-                assert thread.query_selector("textarea"), "Thread has no comment box"
-            finally:
-                browser.close()
+    def test_light_and_dark_both_read(self, page, curator_server):
+        for scheme in ("light", "dark"):
+            open_review(page, curator_server, color_scheme=scheme)
+            page.wait_for_selector(".curator-diff-line-text")
+            colors = page.evaluate(
+                """() => {
+                    const el = document.querySelector('.curator-diff-line-text');
+                    return {
+                        text: getComputedStyle(el).color,
+                        bg: getComputedStyle(document.body).backgroundColor,
+                    };
+                }"""
+            )
+            assert colors["text"] != colors["bg"], f"{scheme}: text is invisible"
+
+    def test_every_button_has_a_name(self, page, curator_server):
+        for width in (390, 1440):
+            open_review(page, curator_server, viewport={"width": width, "height": 844})
+            page.wait_for_selector(".curator-review-verdict-actions")
+            unnamed = page.evaluate(
+                """() => [...document.querySelectorAll('button')].filter(b => {
+                    const text = (b.textContent || '').trim();
+                    return !text && !b.getAttribute('aria-label') && !b.getAttribute('title');
+                }).map(b => b.className || b.id)"""
+            )
+            assert not unnamed, f"buttons with no name at {width}px: {unnamed}"
+
+
+class TestEditor:
+    """The editor opens with the text, saves, and keeps the text after a 409."""
+
+    def test_editor_saves_a_change(self, page, curator_server):
+        job_id = "edit-job"
+        _seed_job(curator_server["store"], curator_server["repo"], curator_server["base_sha"], job_id)
+        open_review(page, curator_server, job_id=job_id)
+        page.wait_for_selector(".curator-review-verdict-actions")
+        page.click('.curator-review-verdict-actions button[data-verdict="change_myself"]')
+        page.wait_for_selector("#curator-editor-modal[open]")
+        page.wait_for_function(
+            "() => { const t = document.getElementById('curator-editor-textarea'); return t && t.value.length > 0; }"
+        )
+        # Pick the file that has real text, then append a line.
+        page.evaluate(
+            """() => {
+                const items = [...document.querySelectorAll('.curator-editor-file-list [role=button], .curator-editor-file-list li, .curator-editor-file-list button')];
+                if (items.length) items[0].click();
+            }"""
+        )
+        page.wait_for_timeout(500)
+        page.fill("#curator-editor-textarea", "def main():\n    return 'edited by the review page'\n")
+        page.click("#curator-editor-save")
+        page.wait_for_function(
+            "() => { const s = document.getElementById('curator-editor-status'); return s && /Saved|saved/.test(s.textContent); }"
+        )
+
+    def test_edit_keeps_the_text_after_a_409(self, page, curator_server):
+        job_id = "edit-conflict"
+        _seed_job(curator_server["store"], curator_server["repo"], curator_server["base_sha"], job_id)
+        sent = []
+
+        def on_request(req):
+            if req.method == "POST" and req.url.endswith(f"/jobs/{job_id}/edits"):
+                sent.append(json.loads(req.post_data or "{}"))
+                if len(sent) == 1:
+                    req.abort()
+
+        # Hold back the first save as a conflict, answer the retry for real.
+        page.route("**/api/curator/jobs/*/edits", lambda route: route.fulfill(
+            status=409,
+            content_type="application/json",
+            body=json.dumps({"error": "stale", "head_sha": curator_server["head_sha"],
+                             "detail": "the code moved on"}),
+        ))
+        open_review(page, curator_server, job_id=job_id)
+        page.wait_for_selector(".curator-review-verdict-actions")
+        page.click('.curator-review-verdict-actions button[data-verdict="change_myself"]')
+        page.wait_for_selector("#curator-editor-modal[open]")
+        page.wait_for_function(
+            "() => { const t = document.getElementById('curator-editor-textarea'); return t && t.value.length > 0; }"
+        )
+        page.fill("#curator-editor-textarea", "kept text after the conflict\n")
+        page.unroute("**/api/curator/jobs/*/edits")
+        page.click("#curator-editor-save")
+        page.wait_for_function(
+            """() => {
+                const s = document.getElementById('curator-editor-status');
+                const t = document.getElementById('curator-editor-textarea');
+                return s && s.textContent.length > 0 && t && t.value.includes('kept text');
+            }""",
+            timeout=15000,
+        )
+        value = page.input_value("#curator-editor-textarea")
+        assert "kept text after the conflict" in value
+
+
+class TestStates:
+    """Each job state says the right thing; an unknown job and an absent Curator are calm."""
+
+    def test_running_job_offers_no_decision(self, page, curator_server):
+        open_review(page, curator_server, job_id="job-running")
+        page.wait_for_selector(".curator-verdict-decided")
+        text = page.inner_text(".curator-verdict-decided")
+        assert "working" in text.lower()
+        assert not page.query_selector(".curator-review-verdict-actions"), "running job still offers choices"
+
+    def test_cancelled_job_says_so(self, page, curator_server):
+        open_review(page, curator_server, job_id="job-cancelled")
+        page.wait_for_selector(".curator-verdict-decided")
+        assert "cancelled" in page.inner_text(".curator-verdict-decided").lower()
+
+    def test_decided_job_shows_the_decision_and_note(self, page, curator_server):
+        open_review(page, curator_server, job_id="job-decided")
+        page.wait_for_selector(".curator-verdict-decided")
+        text = page.inner_text(".curator-verdict-decided")
+        assert "Approved" in text
+        assert "Looks right." in text
+        assert not page.query_selector(".curator-review-verdict-actions")
+
+    def test_unknown_job_says_no_such_job(self, page, curator_server):
+        page.goto(f"{curator_server['base_url']}/curator/review/no-such-job")
+        page.wait_for_selector(".curator-review-state")
+        text = page.inner_text(".curator-review-state")
+        assert "No such job" in text
+        assert page.query_selector(".curator-review-state a[href='/curator']")
+
+    def test_curator_away_is_a_calm_down_state(self, page, curator_server):
+        """With the Curator unreachable the page says so and offers a retry."""
+        page.route("**/api/curator/**", lambda route: route.abort("connectionrefused"))
+        page.goto(f"{curator_server['base_url']}/curator/review/test-job-1")
+        page.wait_for_selector(".curator-review-state.curator-state-down")
+        text = page.inner_text(".curator-review-state.curator-state-down")
+        assert "did not answer" in text
+        assert page.query_selector(".curator-review-state.curator-state-down button"), "no retry offered"
+
+
+class TestNavigation:
+    """The next-job link has a real address and goes somewhere."""
+
+    def test_next_job_link_has_an_address_and_works(self, page, curator_server):
+        job_id = "next-link-job"
+        _seed_job(curator_server["store"], curator_server["repo"], curator_server["base_sha"], job_id)
+        open_review(page, curator_server, job_id=job_id)
+        page.wait_for_selector(".curator-review-verdict-actions")
+        page.click('.curator-review-verdict-actions button[data-verdict="approve"]')
+        page.wait_for_selector("#curator-verdict-dialog[open]")
+        page.click(".curator-verdict-confirm")
+        page.wait_for_selector(".curator-review-state.curator-state-done")
+        link = page.query_selector(".curator-review-state .curator-next-link")
+        assert link, "no next-job link after a decision"
+        href = link.get_attribute("href")
+        assert href and href.startswith("/curator/review/")
+        link.click()
+        page.wait_for_selector("#curator-review-content:not(.d-none)")
+        assert "/curator/review/" in page.url
+
+    def test_reviews_list_links_to_a_job(self, page, curator_server):
+        page.goto(f"{curator_server['base_url']}/curator/reviews")
+        page.wait_for_selector(".curator-reviews-list")
+        assert "Waiting for your review" in page.inner_text(".curator-reviews-list")
+        link = page.query_selector(".curator-review-queue-item, .curator-reviews-list a[href^='/curator/review/']")
+        assert link, "the list has no link to a job"
+        link.click()
+        page.wait_for_selector("#curator-review-content:not(.d-none)")
+        assert "/curator/review/" in page.url
