@@ -24,7 +24,7 @@ from .own_changes import comparison_point, own_commits
 from .policy import Constraints, bootstrap_scores, select
 from .probes import RouteProbeState
 from .scoring import STRENGTH_ORDER, family_of_route
-from .store import is_route_cooling
+from .store import get_cooling_routes, is_route_cooling
 
 log = logging.getLogger("curator.reviewer")
 
@@ -81,6 +81,7 @@ def _filter_independent_candidates(
     store: Any,
     *,
     exclude_authors: bool = True,
+    cooling_route_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Filter routes for independent reviewer candidates.
 
@@ -88,7 +89,14 @@ def _filter_independent_candidates(
     ``exclude_authors``) the author exclusion. The normal rank path keeps the
     author filter at the end so its "below-author" semantics are unchanged;
     the 30-minute takeover path wants the author excluded up front.
+
+    Cooling is checked in one pass: the caller may pass ``cooling_route_ids``
+    (a set of route ids already cooling) to avoid one query per route.
     """
+    if cooling_route_ids is None:
+        cooling = set(get_cooling_routes(store))
+    else:
+        cooling = cooling_route_ids
     candidates: list[dict[str, Any]] = []
     for route in routes:
         native = _native_id(route)
@@ -102,7 +110,7 @@ def _filter_independent_candidates(
             continue
         if not is_healthy_probe(route):
             continue
-        if is_route_cooling(store, str(route.get("id") or "")):
+        if str(route.get("id") or "") in cooling:
             continue
         candidates.append(route)
     return candidates
@@ -288,12 +296,21 @@ def rank_reviewer_routes(
         privacy=privacy,
     )
     routes = list(curator.catalog.routes())
+
+    # One probe-state pass for everything: the policy call, the health helpers,
+    # and the verified/unknown boost all read this single dict. A route without
+    # a state in it falls back to a default probe state, as before.
+    probe_states = curator._probe_states(routes) if hasattr(curator, "_probe_states") else {}
+
+    # One cooling query for the whole set, not one per route.
+    cooling_route_ids = set(get_cooling_routes(curator.store))
+
     try:
         selection = select(
             curator.store,
             constraints,
             routes,
-            curator._probe_states(routes),
+            probe_states,
             bootstrap_scores(curator.store, routes),
         )
     except Exception:
@@ -303,12 +320,9 @@ def rank_reviewer_routes(
     if selection is not None:
         ranked = [candidate.route for candidate in selection.ranked]
 
-    probes = getattr(curator, "probes", None)
-
     def probe_state(route_id: str) -> RouteProbeState:
-        if probes is None:
-            return RouteProbeState(route_id=route_id)
-        return probes.state_for(str(route_id))
+        state = probe_states.get(str(route_id))
+        return state if state is not None else RouteProbeState(route_id=route_id)
 
     def probe_state_name(route: dict[str, Any]) -> str:
         state = probe_state(str(route.get("id") or ""))
@@ -324,6 +338,7 @@ def rank_reviewer_routes(
     candidates: list[dict[str, Any]] = _filter_independent_candidates(
         ranked, authors, privacy, is_healthy_probe, curator.store,
         exclude_authors=False,
+        cooling_route_ids=cooling_route_ids,
     )
 
     # Last-resort scan so a test-only catalog still gets reviewers when the
@@ -419,9 +434,6 @@ def rank_reviewer_routes(
     # If no others, return empty (wait) - do not accept weaker reviewer
     # Point 8: After 30 minutes without a better model, take the best independent model
     # and note it in the job event, so the wait is not infinite.
-    # Use job's updated_at (when it entered awaiting_review) and curator's clock for now.
-    # Point 8: After 30 minutes without a better model, take the best independent model
-    # and note it in the job event, so the wait is not infinite.
     # Use the persisted job row's updated_at (when it entered awaiting_review) and curator's clock.
     # Restore any prior takeover event first: a restarted job keeps its recorded decision.
     prior_takeover = takeover_from_events(getattr(curator, "store", None), str(job.get("id") or ""))
@@ -465,7 +477,8 @@ def rank_reviewer_routes(
         # Use the same filtering logic as the normal path (Point 2)
         job_id = str(job.get("id") or "")
         independent_candidates = _filter_independent_candidates(
-            routes, authors, privacy, is_healthy_probe, curator.store
+            routes, authors, privacy, is_healthy_probe, curator.store,
+            cooling_route_ids=cooling_route_ids,
         )
 
         if independent_candidates:
