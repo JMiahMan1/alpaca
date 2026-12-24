@@ -118,7 +118,7 @@ from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route, write_fixup_brief
-from .scheduler import DISPATCH_RESCAN_S, JobDispatcher
+from .scheduler import DISPATCH_RESCAN_S, JobDispatcher, urgency
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
 from .shrink import shrink_pass
 from .store import (
@@ -1232,8 +1232,8 @@ def create_app(
             brief_path=brief_path,
             worktree=job.get("worktree") or "",
             kind=job.get("kind") or "backend_agentic",
-            lane=int(job.get("lane") or 3),
-            priority=int(job.get("priority") or 3),
+            lane=urgency(job.get("lane")),
+            priority=urgency(job.get("priority")),
             privacy=job.get("privacy") or "private",
             requested_by=requested_by or f"ai-fixup-round-{fixup_round}",
             free_only=True,

@@ -775,6 +775,29 @@ def _migration_023(conn: sqlite3.Connection) -> None:
             "(job_id TEXT PRIMARY KEY REFERENCES jobs(id), owner TEXT NOT NULL, acquired_at TEXT NOT NULL, expires_at TEXT NOT NULL)"
         )
 
+def _migration_024(conn: sqlite3.Connection) -> None:
+    # Waiting notes: persist per-job wait state for provider-group slot contention.
+    # lane: the job's lane priority (lower = more urgent)
+    # priority: the job's priority (lower = more urgent)
+    conn.executescript(
+        """
+        CREATE TABLE waiting_notes (
+            id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL,
+            group_id TEXT NOT NULL,
+            lane INTEGER NOT NULL,
+            priority INTEGER NOT NULL,
+            waited_at TEXT NOT NULL,
+            expired INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX waiting_notes_job ON waiting_notes(job_id);
+        CREATE INDEX waiting_notes_group_expired ON waiting_notes(group_id, expired, lane, priority);
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -799,6 +822,7 @@ _MIGRATIONS: Sequence = (
     _migration_021,
     _migration_022,
     _migration_023,
+    _migration_024,
 )
 # The harnesses a reminder or subscription may target. Mirrors
 # ``curator.api.HARNESS_NAMES``; the store validates without importing the API

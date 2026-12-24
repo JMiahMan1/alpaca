@@ -313,6 +313,24 @@ The router acquires a persistent lease before dispatch. Leases exist for a provi
 
 Initial per-provider caps are provisional and measured, not aspirational: NVIDIA NIM 2, the OpenCode shared allowance 2, OpenRouter 1, OrcaRouter 1, Google 1, and every other provider 1 until evidence supports more. That is about four strong concurrent jobs, which matches what the free tiers actually sustained. The first controlled comparison started at 2 concurrent jobs (one NVIDIA, one other provider) with everything else queued one at a time, after a baseline of 5 to 9 concurrent jobs on about 3 strong slots produced frequent 429s, constant model churn, and 1 to 2 hours to first commit. The scheduler records time to commit and model switches per concurrency setting and updates the default cap per provider and account group from that evidence.
 
+#### Priority and urgency
+
+Jobs are ordered by lane (lower lane number = higher priority) and within a lane by effective priority, which incorporates an age-based boost:
+
+- ``AGE_BOOST_S = 300`` (5 minutes per priority level). After a job has been waiting, its effective priority decreases by 1 for every 300 seconds of age. This means older jobs gradually rise in priority, preventing starvation.
+- The dispatcher sorts queued entries as: ``(1, lane, effective_priority, queued_at)``, so lower lane, then lower effective priority (better), then older submission time wins.
+- When a lease is released (via heartbeat expiry, job completion, or cancellation), the dispatcher immediately re-evaluates waiting jobs. A more urgent job will leapfrog less urgent ones. More urgent means a lower lane number and, within a lane, a lower effective priority: the dispatcher and the slot allocator both use that order, so older jobs that aged above a fresh arrival take the slot first.
+
+A job that waits for a slot of a provider group is noted in the database with its lane, priority, and the time it first waited (`waited_at`). The `acquire` method in ``curator/scheduler.py`` gives a fresh slot to a less urgent job only when no more urgent job that can use this group is waiting: inside the same transaction (``BEGIN IMMEDIATE``), ``acquire`` reads the unexpired `waiting_notes` rows for the group, and refuses the less urgent requester (returning nothing) whenever a strictly more urgent waiter is waiting. The requester's own note is also honored, so a waiting job is never refused by its own note and is promoted (its note is expired) when granted. Check and write happen in the same transaction; a slot a job already holds is never taken away, and no attempt is interrupted.
+
+Wait notes expire when the job ends, is cancelled, or has not been renewed for ``WAIT_NOTE_STALE_S`` (120 seconds). The wait survives a requeue, so the job does not start at the back again. A less urgent job that is refused tries its other eligible provider groups as today. No global job cap exists by default, and one job reserves at most one group.
+
+#### Slotted acquisition and priority
+
+The ``LeaseManager.acquire`` method in ``curator/scheduler.py`` acquires one slot of a group within a single durable transaction. It reads existing live leases, verifies the requesting owner does not already hold a slot of the same group, checks the waiting-note table for a strictly more urgent waiter (see above), and if capacity is available, creates a new lease with a fencing token and TTL. The method records a success event for capacity recovery tracking when the acquisition fills the last free slot. Because the read and write are atomic (``BEGIN IMMEDIATE``), two concurrent processes must not both take the last free slot.
+
+The dispatcher's ``_rescan_pass_locked`` iterates queued entries in priority order and attempts to start each one whose gates pass. If all of a job's eligible groups are at capacity, the job stays queued and later entries may still start (work-conserving scan), so one capacity-starved job cannot freeze the whole queue.
+
 ### 3.6 Free-tier accounts and the live availability loop
 
 `CURATOR_FREE_TIER_ACCOUNTS` is a comma-separated list of provider IDs (default
@@ -380,6 +398,7 @@ Use standard-library SQLite at `data/curator/curator.db`, in WAL mode with forei
 | `reviews` | `job_id`, `round`, `diff_sha`, `reviewer_route_id`, `findings_path`, `ci_evidence_json`, `decision`, `created_at`. |
 | `approvals` | `id`, `job_id`, `kind`, `bound_sha`, `route_id`, `max_cost_microusd`, `expires_at`, `used_at`. |
 | `leases` | `resource_id`, `owner_id`, `fencing_token`, `expires_at`, `heartbeat_at`. |
+| `waiting_notes` | `id`, `job_id`, `group_id`, `lane`, `priority`, `waited_at`, `expired`, `created_at`, `updated_at`. |
 
 Monetary values use integer micro-USD. Times are UTC ISO 8601. A selection stores task metadata and model reasons, not task text. Every automatic supervisor action (stall check, stall interrupt, fresh restart, fallback, pause, commit-a-correct-edit) is a `job_events` row with a `supervisor_action` type and an evidence payload: session ID, newest message ID, part types and sizes, ages, last sanitized error, and the rule that fired. A wrong decision must be reviewable after the fact without reconstructing it from logs. Briefs and findings are local mode-0600 files referenced by hash. Default retention is 90 days for probes, 30 days for verbose events, and 180 days for sanitized job metadata. Capability observations and aggregate scores persist longer. Deleting a job deletes its brief and findings without deleting unrelated benchmark history.
 
