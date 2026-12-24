@@ -69,7 +69,8 @@ def household_chat_models() -> set[str] | None:
     """The local chat models background work may use without taking the household's voice assistant away.
 
     That is the household's own model (``PROXY_HOME_MODEL`` of the proxy). Where none is named it is
-    whatever the cards hold right now. None when there is no proxy to ask or it is silent.
+    whatever the cards hold right now. While the proxy is silent it is no model at all, because every
+    local model is reached through it. None when no proxy is configured.
     """
     proxy = (os.environ.get("PROXY_URL") or "").rstrip("/")
     if not proxy or urllib is None:
@@ -82,8 +83,8 @@ def household_chat_models() -> set[str] | None:
         listed = runtime.get("loaded_models") or []
         return {str(m["name"]) for m in listed if isinstance(m, dict) and m.get("name") and m.get("engine") != "vision"}
     except Exception as exc:
-        log.debug("the proxy does not say which models are in memory: %s", exc)
-        return None
+        log.warning("the proxy does not say which local model may be used, so none is: %s", exc)
+        return set()
 
 
 def _get_lock_path() -> Path:

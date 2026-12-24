@@ -1,5 +1,5 @@
 diff --git a/src/core/layer_split_partition.cpp b/src/core/layer_split_partition.cpp
-index 6429c66..51162b4 100644
+index 6429c66..6f8ca09 100644
 --- a/src/core/layer_split_partition.cpp
 +++ b/src/core/layer_split_partition.cpp
 @@ -4,6 +4,7 @@
@@ -73,7 +73,7 @@ index 6429c66..51162b4 100644
      bool partition_graph_cut_layer_split(const char* desc,
                                           ggml_cgraph* gf,
                                           const sd::ggml_graph_cut::Plan& plan,
-@@ -180,7 +230,12 @@ namespace sd {
+@@ -180,11 +230,19 @@ namespace sd {
  
          std::vector<int64_t> backend_limits;
          if (!reuse_assignments) {
@@ -87,3 +87,31 @@ index 6429c66..51162b4 100644
              constexpr uint64_t unknown          = graph_cut_layer_split_unknown_capacity;
              std::vector<int64_t> configured_limits;
              std::vector<int64_t> total_capacities;
+             std::vector<int64_t> free_capacities;
++            // Weights of the picture before still count as used, although they make room when needed. What
++            // the cards hold once those are gone, without the part that calculating needs.
++            std::vector<int64_t> emptied_capacities;
+             for (size_t i = 0; i < split_backends.size(); ++i) {
+                 const auto limit      = graph_cut_layer_split_backend_vram_limit(backend_vram_limits, i, primary_backend_vram_limit);
+                 const auto configured = limit == 0 ? unknown : std::min<uint64_t>(limit, unknown);
+@@ -196,6 +254,7 @@ namespace sd {
+                 configured_limits.push_back(configured);
+                 const auto total = total_bytes == 0 ? configured : std::min<uint64_t>(total_bytes, configured);
+                 total_capacities.push_back(total);
++                emptied_capacities.push_back(total == unknown ? total : total - std::min<uint64_t>(total, compute_headroom));
+                 const auto free = free_bytes > 0 ? free_bytes - std::min<uint64_t>(free_bytes, compute_headroom) : total;
+                 free_capacities.push_back(std::min(free, total));
+             }
+@@ -207,9 +266,9 @@ namespace sd {
+             if (!graph_cut_layer_split_fits(segment_param_bytes, free_capacities, 1.0)) {
+                 LOG_WARN("%s graph-cut layer split cannot place all segments using reported free VRAM. Trying placement with capacity reclamation",
+                          desc);
+-                capacities = graph_cut_layer_split_fits(segment_param_bytes, total_capacities, 1.0)
+-                                 ? &total_capacities
+-                                 : &configured_limits;
++                capacities = graph_cut_layer_split_fits(segment_param_bytes, emptied_capacities, 1.0) ? &emptied_capacities
++                             : graph_cut_layer_split_fits(segment_param_bytes, total_capacities, 1.0) ? &total_capacities
++                                                                                                      : &configured_limits;
+             }
+             backend_limits = graph_cut_layer_split_fill_limits(segment_param_bytes, *capacities);
+         }
