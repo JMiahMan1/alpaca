@@ -4394,20 +4394,20 @@ class CuratorAPI:
             if (index, worktree) not in seen_features:
                 seen_features.add((index, worktree))
                 row["features_finished"] += 1
-            # Lines and files come from the stats saved at finish; a job whose
-            # numbers were never saved makes the period unknown, not zero.
+            # Lines and files come from the stats saved at finish. A job
+            # whose numbers were never saved does not poison the period:
+            # the sum carries the known jobs and the unknown count says how
+            # many jobs are missing a number ("+1,240 lines, 3 unknown").
             for metric, column in (
                 ("lines_added", "lines_added_on_finish"),
                 ("lines_removed", "lines_removed_on_finish"),
                 ("files_changed", "files_changed_on_finish"),
             ):
                 value = job.get(column)
-                if row[metric] is None:
-                    continue
                 if value is None:
-                    row[metric] = None
+                    row[f"{metric}_unknown"] += 1
                 else:
-                    row[metric] = int(row[metric]) + int(value)
+                    row[metric] += int(value)
         for epoch in sent_back:
             index = period_index(epoch)
             if index is not None:
@@ -4488,6 +4488,11 @@ _WORK_NUMERIC_FIELDS = (
     "lines_added",
     "lines_removed",
     "files_changed",
+    # How many finished jobs of the period have no saved number for the
+    # metric above; the sum carries the known jobs, the count the unknown.
+    "lines_added_unknown",
+    "lines_removed_unknown",
+    "files_changed_unknown",
     "model_work_seconds",
 )
 #: The model name shown for attempt time whose route is gone.
@@ -4529,17 +4534,19 @@ def _work_delta(current: Any, previous: Any) -> int | None:
 
 
 def _work_sum_periods(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Totals across period rows; any unknown number makes the total unknown."""
+    """Totals across period rows; every metric is a plain count or sum.
+
+    Unknown numbers live in the *_unknown counts, so the sums never poison
+    themselves: a period with three unknown jobs still totals the lines it
+    knows and reports the three.
+    """
     totals: dict[str, Any] = {name: 0 for name in _WORK_NUMERIC_FIELDS}
     for row in rows:
         for name in _WORK_NUMERIC_FIELDS:
             value = row.get(name)
-            if totals[name] is None:
-                continue
             if value is None:
-                totals[name] = None
-            else:
-                totals[name] = int(totals[name]) + int(value)
+                continue
+            totals[name] = int(totals[name]) + int(value)
     return totals
 
 

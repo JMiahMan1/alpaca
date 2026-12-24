@@ -373,13 +373,45 @@ def test_saved_finish_stats_survive_gone_worktree(store, api):
     assert row["files_changed"] == 3
 
 
-def test_job_without_saved_stats_is_unknown_not_zero(store, api):
-    # An older job whose stats were never backfilled: unknown stays unknown.
+def test_job_without_saved_stats_counts_as_unknown_not_zero(store, api):
+    # An older job whose stats were never backfilled: the period sums the
+    # jobs it knows and counts the unknown, instead of a false zero or a
+    # whole unknown period.
     add_job(store, "j1", WT_ALPHA, iso(2026, 6, 10, 9))
     settle_accepted(store, "j1", iso(2026, 6, 10, 11))
     result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11))
-    assert result["totals"]["lines_added"] is None
-    assert result["totals"]["files_changed"] is None
+    row = result["periods"][0]
+    assert row["lines_added"] == 0
+    assert row["lines_added_unknown"] == 1
+    assert row["lines_removed_unknown"] == 1
+    assert row["files_changed_unknown"] == 1
+    assert result["totals"]["lines_added"] == 0
+    assert result["totals"]["lines_added_unknown"] == 1
+
+
+def test_unknown_lines_sum_known_and_count_unknown(store, api):
+    # One job with saved numbers and one without: the period carries the
+    # known sum and says how many jobs are unknown ("+40 lines, 1 unknown").
+    add_job(
+        store,
+        "j1",
+        WT_ALPHA,
+        iso(2026, 6, 10, 9),
+        stats={"lines_added": 40, "lines_removed": 5, "files_changed": 3},
+    )
+    settle_accepted(store, "j1", iso(2026, 6, 10, 10))
+    add_job(store, "j2", WT_BETA, iso(2026, 6, 10, 9))
+    settle_accepted(store, "j2", iso(2026, 6, 10, 11))
+    result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 11))
+    row = result["periods"][0]
+    assert row["lines_added"] == 40
+    assert row["lines_removed"] == 5
+    assert row["files_changed"] == 3
+    assert row["lines_added_unknown"] == 1
+    assert row["lines_removed_unknown"] == 1
+    assert row["files_changed_unknown"] == 1
+    assert result["totals"]["lines_added"] == 40
+    assert result["totals"]["lines_added_unknown"] == 1
 
 
 def test_commits_by_period_come_from_stored_commit_events(store, api):
