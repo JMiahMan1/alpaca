@@ -133,6 +133,40 @@ def family_model_key(canonical: str) -> str:
         value = new_value
 
 
+# Words in a local file name that say how the file was packed, not which model it is.
+_PACKING_RE = re.compile(
+    r"^(?:gguf|ud|mtp|nl|latest|gpu|imatrix|i1|[iptx]?q\d+|[bf]?f(?:p)?(?:16|32)|bf16|nvfp4|fp8|int[48]|awq|gptq|mlx|[48]bit"
+    r"|k|xs|s|m|l|xl|xxs|\d)$"
+)
+_LOCAL_PREFIXES = ("alpaca-local/", "local/", "local-server/")
+
+
+@lru_cache(maxsize=16384)
+def base_model_key(native_id: str) -> str:
+    """The model a packed local file was made from, spelled so it compares with hosted names.
+
+    ``alpaca-local/Qwen4-35B-A3B-UD-Q4_K_XL`` and ``openrouter/qwen/qwen4-35b-a3b`` give the same key.
+    Only packing words after a quantization marker or a known tag are dropped, so ``qwen3.5-9b`` stays whole.
+    """
+    value = canonical_model_key(native_id).rsplit("/", 1)[-1].split("@", 1)[0]
+    words = [w for w in re.split(r"[^a-z0-9]+", value) if w]
+    while len(words) > 1 and _PACKING_RE.match(words[-1]):
+        # A bare number or size letter is packing only when a quantization marker stands before it (q4_k_m, pq2_0).
+        if re.match(r"^(?:k|xs|s|m|l|xl|xxs|\d)$", words[-1]):
+            before = [w for w in words[-4:-1] if re.match(r"^[iptx]?q\d+$", w)]
+            if not before:
+                break
+        words.pop()
+    return "-".join(words)
+
+
+def is_local_model(native_id: str, routes: Sequence[dict[str, Any]] = ()) -> bool:
+    """Whether the model runs on this household's own hardware."""
+    if str(native_id or "").lower().startswith(_LOCAL_PREFIXES):
+        return True
+    return any(r.get("provider_id") == "local_proxy" and r.get("native_id") == native_id for r in routes)
+
+
 def _to_int_or_none(value: Any) -> int | None:
     if value is None or isinstance(value, bool):
         return None
@@ -251,7 +285,8 @@ def resolve_commercial_rates(native_id: str, routes: Sequence[dict[str, Any]]) -
     """Resolve commercial paid-rate equivalents for a model across providers.
 
     Matches by canonical key first ("exact"), then by family key ("family") when
-    no exact paid match exists. Returns representative cheapest standard paid
+    no exact paid match exists, then, for a local model, by the hosted model its
+    file was made from ("base"). Returns representative cheapest standard paid
     rate, min/median/max, and per-provider lists.
     """
     canonical = canonical_model_key(native_id)
@@ -267,6 +302,13 @@ def resolve_commercial_rates(native_id: str, routes: Sequence[dict[str, Any]]) -
     paid_exact = [r for r in exact_matches if _is_paid_route(r)]
     paid_family = [r for r in family_matches if _is_paid_route(r)]
 
+    # A local file is named after its packing (UD-Q4_K_XL), so look for the model it was made from.
+    base_matches: list[dict[str, Any]] = []
+    if not paid_exact and not paid_family and is_local_model(native_id, routes):
+        base = base_model_key(native_id)
+        base_matches = [r for r in routes if base_model_key(str(r.get("native_id") or "")) == base]
+    paid_base = [r for r in base_matches if _is_paid_route(r)]
+
     if paid_exact:
         rate_kind = "exact"
         paid_source = paid_exact
@@ -277,6 +319,11 @@ def resolve_commercial_rates(native_id: str, routes: Sequence[dict[str, Any]]) -
         paid_source = paid_family
         free_source = [r for r in family_matches if _is_free_route(r)]
         match_scope = family_matches
+    elif paid_base:
+        rate_kind = "base"
+        paid_source = paid_base
+        free_source = [r for r in base_matches if _is_free_route(r)]
+        match_scope = base_matches
     else:
         # No paid match; still report free providers for the exact/family scope.
         if exact_matches:
@@ -305,7 +352,8 @@ def resolve_commercial_rates(native_id: str, routes: Sequence[dict[str, Any]]) -
 
     # Exclude specialty tiers when standard paid tiers exist for the same provider.
     standard_paid = [r for r in paid_source if not _is_specialty_tier(str(r.get("native_id") or ""))]
-    effective_paid = standard_paid if standard_paid else paid_source
+    # A local model is compared with the lowest price anyone charges, whatever the tier.
+    effective_paid = standard_paid if standard_paid and rate_kind != "base" else paid_source
 
     def _rate_dict(r: dict[str, Any]) -> dict[str, Any]:
         return {

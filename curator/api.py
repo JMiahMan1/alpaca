@@ -1246,7 +1246,8 @@ class CuratorAPI:
                         rate_source = f"{rep_prov}/{rep_native}"
                     else:
                         rate_source = rep_native or rep_prov or None
-                rate_kind = rate_kind or pricing.get("rate_kind")
+                # "unpriced" was saved before a price for this model was known.
+                rate_kind = pricing.get("rate_kind") if rate_kind in (None, "unpriced") else rate_kind
                 rate_per_1m = {
                     "input": representative.get("price_in_microusd"),
                     "output": representative.get("price_out_microusd"),
