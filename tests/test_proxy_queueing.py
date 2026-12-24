@@ -54,6 +54,8 @@ def _clean_proxy_state(tmp_path, monkeypatch):
     with alpaca_proxy.active_request_details_lock:
         alpaca_proxy.active_request_details.clear()
         alpaca_proxy.completed_requests.clear()
+    # A lock belongs to the event loop that first waited on it, and every test has its own loop.
+    monkeypatch.setattr(alpaca_proxy, "active_sd_requests_lock", asyncio.Condition())
     monkeypatch.setattr(alpaca_proxy, "_COMPLETED_REQUESTS_PATH", str(tmp_path / "completed.json"))
     monkeypatch.setattr(alpaca_proxy, "MODEL_ERRORS_FILE", str(tmp_path / "errors.jsonl"))
     monkeypatch.setattr(alpaca_proxy, "restart_llama_server", AsyncMock(return_value=True))
