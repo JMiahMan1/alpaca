@@ -166,6 +166,25 @@ def test_missing_jobs_are_404(client):
     assert client.get("/api/jobs/job_missing/events").status_code == 404
 
 
+def test_jobs_endpoints_expose_turned_back(client, api, tmp_path):
+    """GET /api/jobs and GET /api/jobs/{id} carry the worktree turned-back count."""
+    brief = tmp_path / "brief.md"
+    brief.write_text("fix it\n", encoding="utf-8")
+    job_id = api.supervisor.create_job(worktree=str(tmp_path), brief_path=str(brief))
+    row = api.store.fetchone("SELECT created_at FROM jobs WHERE id=?", (job_id,))
+    for i in range(4):
+        api.store.execute(
+            "INSERT INTO reviews (job_id, round, decision, created_at) VALUES (?, ?, ?, ?)",
+            (job_id, i + 1, "ai_issues_found", row["created_at"]),
+        )
+
+    listed = client.get("/api/jobs").json()["jobs"][0]
+    assert listed["id"] == job_id
+    assert listed["turned_back"] == 4, listed
+    single = client.get(f"/api/jobs/{job_id}").json()
+    assert single["turned_back"] == 4, single
+
+
 def test_a_configured_token_guards_everything_but_health(api, monkeypatch):
     monkeypatch.setenv("CURATOR_TOKEN", "s3cret")
     client = TestClient(create_app(api))
