@@ -396,7 +396,9 @@ class HarnessClient(Protocol):
 
     def delete_session(self, session_id: str, *, cwd: str) -> bool: ...
 
-    def probe(self, model: str, prompt: str, *, cwd: str, timeout: float) -> CommandResult: ...
+    def probe(
+        self, model: str, prompt: str, *, cwd: str, timeout: float, session_id: str | None = None
+    ) -> CommandResult: ...
 
     def run(
         self, model: str, prompt: str, *, cwd: str, log_path: str | None = None, session_id: str | None = None
@@ -730,9 +732,11 @@ class OpenCodeClient:
         result = self.runner([self.binary, "session", "delete", session_id], cwd=cwd, timeout=60.0)
         return result.returncode == 0
 
-    def probe(self, model: str, prompt: str, *, cwd: str, timeout: float) -> CommandResult:
+    def probe(
+        self, model: str, prompt: str, *, cwd: str, timeout: float, session_id: str | None = None
+    ) -> CommandResult:
         return self.runner(
-            [self.binary, "run", "--auto", "-m", model],
+            [self.binary, "run", "--auto", "-m", model, *(["-s", session_id] if session_id else [])],
             cwd=cwd,
             stdin_text=prompt,
             timeout=timeout,
