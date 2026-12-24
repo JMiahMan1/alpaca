@@ -6612,6 +6612,36 @@ def normalize_edit_image_parts(files: list, reference_roles: list[str] | None = 
     return rebuilt + others
 
 
+async def put_the_face_in_place(files: list) -> tuple[list, tuple[bytes, bytes]]:
+    """The first photo with the face of the second one in it, as the only picture to edit; and both photos."""
+    pictures = [part[1] for key, part in files if key in ("image", "image[]")]
+    rest = [(key, part) for key, part in files if key not in ("image", "image[]")]
+    try:
+        # Loaded on first use: only this change needs the picture libraries.
+        import face_swap
+    except ImportError as exc:
+        logger.error("face swap: %s", exc)
+        raise HTTPException(status_code=503, detail="Swapping a face needs the picture server to be rebuilt.") from exc
+    try:
+        placed = await asyncio.to_thread(face_swap.place_face, pictures[0], pictures[1])
+    except face_swap.NoFaceError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        logger.warning("face swap: unreadable photo: %r", exc)
+        raise HTTPException(status_code=400, detail="One of the two photos could not be read.") from exc
+    return [("image", ("photo.png", placed, "image/png")), *rest], (pictures[1], pictures[0])
+
+
+async def finish_the_face(result: Any, face: bytes, photo: bytes) -> None:
+    """Give every finished picture the person's own face back, and the photo around it."""
+    import face_swap
+
+    for item in (result.get("data") or []) if isinstance(result, dict) else []:
+        if item.get("b64_json"):
+            done = await asyncio.to_thread(face_swap.finish_face, base64.b64decode(item["b64_json"]), face, photo)
+            item["b64_json"] = base64.b64encode(done).decode()
+
+
 def count_edit_images(files: list) -> int:
     """Number of image parts in an edits multipart file list."""
     return sum(1 for key, _part in files if _edit_image_role(key) is not None)
@@ -6773,19 +6803,22 @@ _EDIT_RECIPES: dict[str, dict[str, Any]] = {
         # face and call it a result. Every other recipe here is a legitimate
         # single-image operation described in words (new outfit, shorter hair,
         # move them to a beach), so their references stay optional.
-        # Tried five times with both edit models (Dec 2026): the first photo's own face comes back.
-        "label": "Swap the face (often leaves the face as it was)",
+        # A model that reads both photos copies one of them whole or keeps the first
+        # face, whatever the wording (Dec 2026). So face_swap.py puts the face in
+        # place first ("place_face"), the model blends its edge, and the person's own
+        # face goes back inside that edge, because the model smooths the skin.
+        # Never name a beard or freckles in the instruction: the model then draws them.
+        "label": "Swap the face",
         "reference_noun": "face",
         "change": "face",
         "expects": "face",
         "instruction": (
-            "Edit <image1>. Swap the face for the person in the face reference <image2>: match their "
-            "facial structure, skin tone, eye colour and age as closely as the medium allows. "
-            "<image1> is the person being edited; <image2> is the face being copied from. Keep "
-            "<image1>'s hair, clothing, body, pose, lighting, background and camera angle exactly as they "
-            "are. Blend the jawline and neck into the original head naturally, and keep the result "
-            "photorealistic."
+            "Retouch <image1> so that it looks like one single real photo: blend the edge of the face "
+            "smoothly into the forehead, hairline, ears, jaw and neck, with even skin tone and the light of "
+            "the scene. The chin, cheeks and jaw line have the same skin as the middle of the face. Keep the "
+            "face, expression, hair, clothes and background exactly as they are."
         ),
+        "place_face": True,
         "needs_reference": True,
     },
 }
@@ -6835,7 +6868,9 @@ def _compose_edit_prompt(recipe: dict[str, Any], roles: list[str], user_prompt: 
     """
     parts = [str(recipe["instruction"]).strip()]
     expected = recipe.get("expects")
-    for index, role in enumerate(roles[1:], start=2):
+    # A placed face is already in the photo: the model gets one picture.
+    captioned = [] if recipe.get("place_face") else roles[1:]
+    for index, role in enumerate(captioned, start=2):
         if role == expected:
             parts.append(f"<image{index}> is the {recipe['reference_noun']} reference to follow.")
         else:
@@ -7941,6 +7976,10 @@ async def edit_images(request: Request) -> Response:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     files = normalize_edit_image_parts(files, reference_roles)
+    both_photos: tuple[bytes, ...] = ()
+    if (_EDIT_RECIPES.get(str(preset_metadata.get("preset"))) or {}).get("place_face"):
+        files, both_photos = await put_the_face_in_place(files)
+        image_count = 1
     if str(data.get("size") or "auto").strip().lower() == "auto":
         photo = next((part[1] for key, part in files if key in ("image", "image[]")), b"")
         data["size"] = size_like_the_photo(photo)
@@ -8021,6 +8060,8 @@ async def edit_images(request: Request) -> Response:
                     logger.error(f"sd-server edit error {resp.status_code}: {resp.text}")
                     raise HTTPException(status_code=502, detail=f"sd-server error: {resp.text}")
                 result_data = resp.json()
+                if both_photos:
+                    await finish_the_face(result_data, *both_photos)
                 if isinstance(result_data, dict):
                     result_data.setdefault("model", requested_model)
                     result_data.setdefault("output_format", str(data.get("output_format", "png")))
