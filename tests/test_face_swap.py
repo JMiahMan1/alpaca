@@ -122,3 +122,47 @@ def test_hair_clothes_and_background_stay_as_they_were():
     left, right, mouth = face_swap.find_face(Image.fromarray(before.astype(np.uint8)))
     x, y = int((left + right).real / 2), int((left + mouth).imag / 2)
     assert np.array_equal(after[y, x], 255 - pixels(placed)[y, x]), "the face itself is the retouched one"
+
+
+def drawn(name, colour, *spots):
+    """The photo with soft patches of a colour on the face, placed in distances between the eyes from their middle."""
+    from PIL import ImageDraw
+
+    picture = Image.open(BytesIO(photo(name))).convert("RGB")
+    left, right, mouth = face_swap.find_face(picture)
+    middle, between = (left + right) / 2, abs(right - left)
+    mask = Image.new("L", picture.size)
+    for across, below, wide, high in spots:
+        x, y = middle.real + across * between, middle.imag + below * between
+        ImageDraw.Draw(mask).ellipse([x - wide * between, y - high * between, x + wide * between, y + high * between], fill=255)
+    picture.paste(colour, (0, 0), mask.filter(ImageFilter.GaussianBlur(0.05 * between)))
+    out = BytesIO()
+    picture.save(out, "PNG")
+    return out.getvalue(), middle, between, abs(mouth - middle) / between
+
+
+def test_a_beard_is_seen_and_comes_along_whole():
+    _data, _middle, _between, down = drawn("office", (0, 0, 0))
+    bearded, *_ = drawn("office", (40, 30, 25), (0, 1.5 * down, 1.0, 0.45 * down))
+    picture = Image.open(BytesIO(bearded))
+    assert face_swap._has_beard(np.asarray(picture), face_swap.find_face(picture))
+    for name in ("office", "freckles"):
+        clean = Image.open(BytesIO(photo(name))).convert("RGB")
+        assert not face_swap._has_beard(np.asarray(clean), face_swap.find_face(clean)), name
+    base = Image.open(BytesIO(photo("freckles")))
+    left, right, mouth = face_swap.find_face(base)
+    after, middle = pixels(face_swap.place_face(photo("freckles"), bearded)), (left + right) / 2
+    side = middle + 1.6 * (mouth - middle) + 0.55 * (right - left)
+    assert after[round(side.imag), round(side.real)].mean() < 0.6 * pixels(photo("freckles"))[round(side.imag), round(side.real)].mean()
+
+
+@pytest.mark.parametrize("dimmer", [0.45, 0.7])
+def test_a_face_from_a_dim_photo_is_as_bright_as_the_photo_it_goes_into(dimmer):
+    dim = BytesIO()
+    Image.fromarray((pixels(photo("freckles")) * dimmer).astype(np.uint8)).save(dim, "PNG")
+    base = photo("office")
+    left, right, mouth = face_swap.find_face(Image.open(BytesIO(base)))
+    cheek = left + 0.5 * (mouth - (left + right) / 2)
+    x, y, size = round(cheek.real), round(cheek.imag), max(3, round(abs(right - left) / 8))
+    old, new = (pixels(p)[y - size:y + size, x - size:x + size].mean() for p in (base, face_swap.place_face(base, dim.getvalue())))
+    assert new == pytest.approx(old, rel=0.2)

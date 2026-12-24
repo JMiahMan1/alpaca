@@ -26,6 +26,10 @@ _JAW = 0.3
 _SOFT_EDGE = 0.09
 # Share of the photo's own skin tone in the placed face; the rest stays the new person's.
 _TONE = 0.6
+# So much of a difference in brightness, as a logarithm, is the person's own skin at most.
+_OWN_TONE = 0.1
+# How much farther the shape reaches down for a beard.
+_BEARD = 1.12
 
 
 class NoFaceError(ValueError):
@@ -73,6 +77,42 @@ def find_face(picture: Image.Image) -> tuple[complex, complex, complex] | None:
     return left, right, mouth
 
 
+def _light(picture: np.ndarray, skin: np.ndarray, across: np.ndarray, below: np.ndarray, between: float):
+    """How the light lies on a face, all as logarithms: brightness (in the middle, and its slope across and down),
+    the tint, and how uneven the tint is from place to place (blue shade, red sun).
+
+    ``skin`` marks forehead, nose and cheeks: a beard says nothing about the light, nor do brows and eyes.
+    """
+    colours = np.log(picture + 4)
+    bright = colours.mean(2)
+    keep = skin > 0
+    keep &= bright > np.quantile(bright[keep], 0.3)
+    spots = np.stack([np.ones(keep.sum()), across[keep], below[keep]], axis=1)
+    light = np.linalg.lstsq(spots, bright[keep], rcond=None)[0]
+    tints = colours - bright[..., None]
+    tint = tints[keep].mean(0)
+    wide = max(1.0, 0.2 * between)
+    share = cv2.GaussianBlur(keep.astype(np.float32), (0, 0), wide)[..., None]
+    uneven = cv2.GaussianBlur((tints - tint) * keep[..., None], (0, 0), wide) / np.maximum(share, 0.05)
+    return light, tint, uneven * cv2.GaussianBlur(skin, (0, 0), wide)[..., None]
+
+
+def _has_beard(picture: np.ndarray, marks: tuple[complex, complex, complex]) -> bool:
+    """Whether somewhere between lip and chin it is much darker than on the cheeks; lower down lies the shadow of the neck."""
+    left, right, mouth = marks
+    middle, between = (left + right) / 2, abs(right - left)
+    down = mouth - middle
+    size = max(2, round(0.12 * between))
+
+    def bright(spot: complex) -> float:
+        x, y = round(spot.real), round(spot.imag)
+        patch = picture[max(0, y - size):y + size, max(0, x - size):x + size]
+        return float(np.median(patch.mean(2))) if patch.size else 0.0
+
+    cheeks = min(bright(left + 0.5 * down), bright(right + 0.5 * down))
+    return min(bright(middle + step * down) for step in (1.35, 1.45, 1.55)) < 0.68 * cheeks
+
+
 def place_face(photo: bytes, face: bytes, *, reach: float = 1.0, edge: float = _SOFT_EDGE, jaw: float = _JAW) -> bytes:
     """The photo with the other person's face in place of its largest face, as PNG.
 
@@ -108,6 +148,10 @@ def place_face(photo: bytes, face: bytes, *, reach: float = 1.0, edge: float = _
     dx, dy = columns - middle.real, rows - middle.imag
     along = dx * math.cos(tilt) + dy * math.sin(tilt)
     down = -dx * math.sin(tilt) + dy * math.cos(tilt)
+    new, old = np.asarray(placed).astype(np.float32), np.asarray(base).astype(np.float32)
+    # A beard runs along the whole jaw and below the chin: the shape must take it all in.
+    if _has_beard(np.asarray(other), there):
+        chin, jaw = chin * _BEARD, 0.0
     centre, half = (chin - _REACH_UP * between) / 2, (chin + _REACH_UP * between) / 2 * reach
     # Like a face, narrower toward the chin: beside the jaw there is hair or neck.
     side = _REACH_SIDE * reach * between * (1 - jaw * np.clip(down / chin, 0, 1) ** 2)
@@ -117,10 +161,17 @@ def place_face(photo: bytes, face: bytes, *, reach: float = 1.0, edge: float = _
     source_y = turn.imag * columns + turn.real * rows + move.imag
     oval &= (source_x >= 1) & (source_x < other.width - 1) & (source_y >= 1) & (source_y < other.height - 1)
 
-    new, old = np.asarray(placed).astype(np.float32), np.asarray(base).astype(np.float32)
-    new_mean, old_mean = new[oval].mean(0), old[oval].mean(0)
-    contrast = 0.5 + 0.5 * old[oval].std(0) / np.maximum(new[oval].std(0), 1.0)
-    new = (new - new_mean) * contrast + (1 - _TONE) * new_mean + _TONE * old_mean
+    # The light of this photo on the new face: as bright, from the same side, and as even in tint.
+    skin = (oval & (down < 0.75 * down_here)).astype(np.float32)
+    (new_light, new_tint, new_uneven), (old_light, old_tint, old_uneven) = (
+        _light(picture, skin, along / between, down / between, between) for picture in (new, old))
+    # A little of a difference in brightness is the person's own; all beyond that is the light.
+    lighter = old_light - new_light
+    lighter[0] -= np.clip((1 - _TONE) * lighter[0], -_OWN_TONE, _OWN_TONE)
+    spots = np.stack([np.ones_like(along), np.clip(along / between, -1, 1), np.clip(down / between, -1, 1)], axis=-1)
+    change = (spots @ lighter)[..., None] + _TONE * (old_tint - new_tint)
+    evener = 1 - min(1.0, float(old_uneven.std() / max(new_uneven.std(), 1e-3)))
+    new = new * np.exp(np.clip(change - evener * new_uneven, -1.2, 1.2))
 
     soft = cv2.GaussianBlur(oval.astype(np.float32), (0, 0), max(1.0, edge * between))[..., None]
     result = np.clip(new * soft + old * (1 - soft), 0, 255).astype(np.uint8)
@@ -145,7 +196,9 @@ def keep_the_photo(retouched: bytes, photo: bytes) -> bytes:
     rows, columns = np.mgrid[0:base.height, 0:base.width]
     dx, dy = columns - middle.real, rows - middle.imag
     along, below = dx * math.cos(tilt) + dy * math.sin(tilt), dy * math.cos(tilt) - dx * math.sin(tilt)
-    up, low = 1.15 * between, 2.4 * down
+    now = find_face(done)
+    beard = _has_beard(np.asarray(base), here) or (now is not None and _has_beard(np.asarray(done), now))
+    up, low = 1.15 * between, (2.6 if beard else 2.4) * down
     oval = (along / (1.25 * between)) ** 2 + ((below - (low - up) / 2) / ((low + up) / 2)) ** 2 <= 1
     soft = cv2.GaussianBlur(oval.astype(np.float32), (0, 0), max(1.0, 0.22 * between))[..., None]
     out = BytesIO()
