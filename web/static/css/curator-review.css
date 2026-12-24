@@ -538,10 +538,11 @@ code, pre, .curator-diff-line-text, #curator-editor-textarea {
     white-space: nowrap;
 }
 
-/* A pair row: removed side, added side. One column below 1024px stacks the
-   sides; "Side by side" puts them next to each other. */
-.curator-diff-line { display: flex; flex-direction: column; border-bottom: 1px solid var(--cr-line-soft); }
-.curator-diff-line:last-child { border-bottom: none; }
+/* A pair row: removed side, then added side. One column below 1024px stacks
+   the sides; "Side by side" puts them next to each other. Rows are separated
+   by a hair of margin, not borders, so a code row stays as high as its text
+   (18 to 22 px) and a phone shows real code, not air. */
+.curator-diff-line { display: flex; flex-direction: column; }
 
 .curator-diff-side {
     display: flex;
@@ -554,8 +555,6 @@ code, pre, .curator-diff-line-text, #curator-editor-textarea {
 
 .curator-diff-side.curator-side-del { background: var(--cr-del-bg); }
 .curator-diff-side.curator-side-add { background: var(--cr-add-bg); }
-.curator-diff-side.curator-side-empty { background: transparent; min-height: 1.6em; }
-.curator-diff-side.curator-side-empty .curator-diff-line-gutter { visibility: hidden; }
 
 @media (min-width: 1024px) {
     .curator-diff-split .curator-diff-line.curator-diff-pair { display: grid; grid-template-columns: 1fr 1fr; }
@@ -577,18 +576,31 @@ code, pre, .curator-diff-line-text, #curator-editor-textarea {
     font-size: 0.7rem;
     cursor: pointer;
     user-select: none;
-    height: 22px;
+    height: 20px;
     position: relative;
     transition: background var(--cr-speed) ease, color var(--cr-speed) ease;
 }
 
+/* Placeholder on the empty side of a pair row: no number, no code, no
+   height, so an added or removed line alone takes ONE row. In split layout
+   the grid stretches the present side, so the columns stay aligned. */
+.curator-diff-side.curator-side-empty { background: transparent; min-height: 0; }
+
+/* Stacked sides of one pair row keep a hair of separation so a button's
+   44 px tap area (which overflows its 22 px row by 11 px top and bottom)
+   never covers the centre of the neighbouring row's own button: Playwright
+   and a finger both hit the button they aimed at. */
+.curator-diff-pair .curator-diff-side + .curator-diff-side { margin-top: 1px; }
+.curator-diff-line + .curator-diff-line { margin-top: 1px; }
+
+/* 44 px tap area that overflows the 20 px row without growing it. */
 .curator-diff-line-gutter::before {
     content: '';
     position: absolute;
     left: 0;
     right: 0;
-    top: 0;
-    bottom: 0;
+    top: -12px;
+    bottom: -12px;
     cursor: pointer;
 }
 
@@ -649,8 +661,11 @@ code, pre, .curator-diff-line-text, #curator-editor-textarea {
     flex: 1;
     min-width: 0;
     white-space: pre;
+    overflow: hidden;
+    text-overflow: clip;
     color: var(--cr-text);
-    padding: 0.05rem 0;
+    line-height: 20px;
+    padding: 0;
 }
 
 .curator-side-del .curator-diff-line-text { color: var(--cr-bad-text); }

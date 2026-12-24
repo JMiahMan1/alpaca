@@ -307,47 +307,59 @@
         const lineKey = `${file.path}:${lineSide}:${lineNum}`;
         const comments = commentsByLocation[lineKey] || [];
 
+        // The empty half of a pair row has no number, no code and no height,
+        // so an added or removed line alone takes ONE row. In split layout
+        // the grid stretches this side so the columns stay aligned.
+        if (type === 'empty') return { side: gutterSide, lineKey, comments };
+
         const gutter = createElement('button', 'curator-diff-line-gutter', null, {
-            attributes: {
-                type: 'button',
-                'aria-label': `Comment on ${file.path} line ${(line && (line.new || line.old)) || ''}`,
-                'aria-expanded': String(comments.some(c => c.author_kind === 'ai')),
-            },
-        });
-        gutter.appendChild(createElement('span', 'curator-diff-line-num', line && line.old != null ? String(line.old) : ''));
-        gutter.appendChild(createElement('span', 'curator-diff-line-num', line && line.new != null ? String(line.new) : ''));
-        const bubble = createElement('span', `curator-comment-toggle ${comments.length ? 'curator-comment-toggle-has' : ''}`);
-        bubble.appendChild(svgIcon('M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z', 13));
-        if (comments.length) bubble.setAttribute('data-count', String(comments.length));
-        gutter.appendChild(bubble);
-        // Always build the thread when the line number gutter is tapped,
-        // even if there are no existing comments yet. The thread is a sibling
-        // after the gutter, created once and toggled with d-none.
-        gutter.onclick = () => {
-            // Find the thread sibling (it is inserted right after the gutter).
-            let threadNode = null;
-            const sibling = gutter.nextElementSibling;
-            if (sibling && sibling.classList && sibling.classList.contains('curator-comment-thread')) {
-                threadNode = sibling;
-            }
-            // Create the thread only when absent, as a sibling after the gutter.
-            if (!threadNode) {
-                threadNode = buildThread(lineKey, commentsByLocation[lineKey] || [], state);
-                gutter.parentNode.insertBefore(threadNode, gutter.nextSibling);
-            }
-            // Toggle visibility.
-            const wasHidden = threadNode.classList.contains('d-none');
-            threadNode.classList.toggle('d-none', !wasHidden);
-            if (wasHidden) {
-                const ta = threadNode.querySelector('.curator-comment-input');
-                if (ta) ta.focus();
-            }
-            gutter.setAttribute('aria-expanded', String(wasHidden));
-        };
+                attributes: {
+                    type: 'button',
+                    'aria-label': `Comment on ${file.path} line ${(line && (line.new || line.old)) || ''}`,
+                    'aria-expanded': String(comments.some(c => c.author_kind === 'ai')),
+                },
+            });
+        if (type !== 'empty') {
+            gutter.appendChild(createElement('span', 'curator-diff-line-num', String(lineNum || '')));
+            const bubble = createElement('span', `curator-comment-toggle ${comments.length ? 'curator-comment-toggle-has' : ''}`);
+            bubble.appendChild(svgIcon('M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z', 13));
+            if (comments.length) bubble.setAttribute('data-count', String(comments.length));
+            gutter.appendChild(bubble);
+            // Always build the thread when the line number gutter is tapped,
+            // even if there are no existing comments yet. The thread is a sibling
+            // after the gutter, created once and toggled with d-none.
+            gutter.onclick = () => {
+                // Find the thread sibling (it is inserted right after the gutter).
+                let threadNode = null;
+                const sibling = gutter.nextElementSibling;
+                if (sibling && sibling.classList && sibling.classList.contains('curator-comment-thread')) {
+                    threadNode = sibling;
+                }
+                // Create the thread only when absent, as a sibling after the gutter.
+                if (!threadNode) {
+                    threadNode = buildThread(lineKey, commentsByLocation[lineKey] || [], state);
+                    gutter.parentNode.insertBefore(threadNode, gutter.nextSibling);
+                }
+                // Toggle visibility.
+                const wasHidden = threadNode.classList.contains('d-none');
+                threadNode.classList.toggle('d-none', !wasHidden);
+                if (wasHidden) {
+                    const ta = threadNode.querySelector('.curator-comment-input');
+                    if (ta) ta.focus();
+                }
+                gutter.setAttribute('aria-expanded', String(wasHidden));
+            };
+        } else {
+            // The empty half of a pair row has no number, no code and no
+            // height, so an added or removed line alone takes ONE row. In
+            // split layout the grid stretches the present side across.
+            return { side: gutterSide, lineKey, comments };
+        }
         gutterSide.appendChild(gutter);
         // Comments already on this line get their thread built once, right
         // after the gutter, so a tap toggles this exact node and never adds
-        // a second copy under the row.
+        // a second copy under the row. The code content comes last, so the
+        // thread really is the gutter's next sibling.
         if (comments.length) gutterSide.appendChild(buildThread(lineKey, comments, state));
 
         const content = createElement('div', 'curator-diff-line-content');

@@ -474,16 +474,23 @@ class TestLayout:
         assert visible >= 18, f"only {visible} code lines fit on a 390x844 phone"
 
     def test_every_line_row_is_dense(self, page, curator_server):
-        """A code row is 18 to 22 px, so a phone shows real code, not air."""
+        """A code row is 18 to 22 px, so a phone shows real code, not air.
+
+        The measured row is one side of a diff line (a removed half or an
+        added half): the thing whose height the brief pins to 18-22 px. A
+        stacked pair container is intentionally two of these plus a 1 px
+        separator.
+        """
         open_review(page, curator_server, viewport={"width": 390, "height": 844})
         page.wait_for_selector(".curator-diff-line-text")
         heights = page.evaluate(
-            """() => [...document.querySelectorAll('.curator-diff-line')]
+            """() => [...document.querySelectorAll('.curator-diff-side:not(.curator-side-empty)')]
                 .slice(0, 12)
                 .map(el => Math.round(el.getBoundingClientRect().height))"""
         )
+        assert heights, "no code rows rendered"
         for h in heights:
-            assert 16 <= h <= 24, f"row heights {heights} are not 18-22 px"
+            assert 18 <= h <= 22, f"code row heights {heights} are not 18-22 px"
 
     def test_light_and_dark_both_read(self, page, curator_server):
         for scheme in ("light", "dark"):
