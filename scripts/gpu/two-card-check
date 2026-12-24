@@ -1,0 +1,20 @@
+#!/bin/bash
+# After fitting the 4060: checks both cards, the P100's clock and limit, and which card each service uses
+ok(){ echo "OK    $*"; }; bad(){ echo "CHECK $*"; F=1; }; F=0
+lsmod | grep -qE '^nvidia ' && bad "NVIDIA's own driver is loaded" || ok "nvdriver only"
+n=$(lspci -n -d 10de: | grep -cE ' 03(00|02):'); s=$(nvidia-smi -L | wc -l); [ "$n" = "$s" ] && ok "$s of $n card(s) running" || bad "$n card(s) fitted but $s running"
+nvidia-smi --query-gpu=index,name,pci.bus_id,clocks.gr,power.draw,enforced.power.limit,temperature.gpu --format=csv,noheader
+for d in $(lspci -Dn -d 10de: | awk '$2 ~ /^030[02]:/{print $1}'); do echo "      $d link: $(cat /sys/bus/pci/devices/$d/current_link_speed), x$(cat /sys/bus/pci/devices/$d/current_link_width)"; done
+B=$(nvidia-smi --query-gpu=pci.bus_id,name --format=csv,noheader | awk -F', ' '/P100/{print $1; exit}')
+if [ -n "$B" ]; then for i in $(seq 25); do c=$(nvidia-smi -i $B --query-gpu=clocks.gr --format=csv,noheader,nounits); [ "$c" -ge 1100 ] && break; sleep 1; done
+ [ "$c" -ge 1000 ] && ok "P100 at $c MHz" || bad "P100 at only $c MHz (its recorded clock table was not used, or it is idle)"
+ l=$(nvidia-smi -i $B --query-gpu=enforced.power.limit --format=csv,noheader,nounits); [ "${l%%.*}" = 150 ] && ok "P100 limited to 150 W" || bad "P100 limit is $l W"; else bad "P100 not found"; fi
+for u in p100-power-limit nvdriver-cdi; do systemctl is-active -q $u && ok "$u" || bad "$u did not run"; done
+# Every service uses all the cards as one: it must see each of them and must not be tied to one.
+all=$(nvidia-smi --query-gpu=uuid --format=csv,noheader | wc -l)
+for c in llama-server llama-server-prism llama-server-vision sd-server audio-server; do
+  p=$(docker inspect -f '{{.State.Pid}}' $c 2>/dev/null); [ -n "$p" ] && [ "$p" != 0 ] || { bad "$c is not running"; continue; }
+  see=$(sudo -n ls "/proc/$p/root/dev" 2>/dev/null | grep -cE '^nvidia[0-9]+$'); pin=$(sudo -n cat /proc/$p/environ 2>/dev/null | tr '\0' '\n' | sed -n 's/^CUDA_VISIBLE_DEVICES=//p')
+  if [ -n "$pin" ] && [ "$(tr ',' '\n' <<<"$pin" | grep -c .)" -lt "$all" ]; then bad "$c is tied to $pin"; elif [ "$see" -ge "$all" ]; then ok "$c uses all $all cards"; else bad "$c sees $see of $all cards"; fi
+done
+[ $F = 0 ] && echo "All good" || echo "Something needs a look (lines marked CHECK)"; exit $F

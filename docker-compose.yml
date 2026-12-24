@@ -41,7 +41,8 @@ services:
       context: .
       dockerfile: Dockerfile.llama-server
       args:
-        LLAMA_BASE_IMAGE: ${LLAMA_BASE_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda12-b12211}
+        # LLAMA_MAIN_BASE_IMAGE: an engine for this service only (docs/qwen4_two_cards.md)
+        LLAMA_BASE_IMAGE: ${LLAMA_MAIN_BASE_IMAGE:-${LLAMA_BASE_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda12-b12211}}
     container_name: llama-server
     logging:
       driver: "local"
@@ -65,6 +66,8 @@ services:
     environment:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
       CUDA_DEVICE_ORDER: PCI_BUS_ID
+      # Experts kept on the first card per layer; only the engine from scripts/build-p100-engine.sh reads it.
+      LLAMA_MOE_CACHE: "${LLAMA_MOE_CACHE:-0}"
       # Use the host nvdriver-matched 580.196.07 userspace (libcuda/libnvidia-ml
       # from /opt/nvidia-580.196.07/lib64) instead of the container image's
       # CUDA 12.8 libcuda, which cannot init against the 580.196.07 kernel.
