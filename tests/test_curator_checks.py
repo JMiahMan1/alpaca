@@ -21,7 +21,7 @@ from curator.checks import (
     run_checks_concurrently,
 )
 from curator.supervisor import WorkerReport
-from tests.curator_fakes import Clock, FakeHarness, init_worktree
+from tests.curator_fakes import Clock, FakeHarness, commit_file, git_head, init_worktree
 
 
 def test_fnmatch_to_regex():
@@ -965,6 +965,139 @@ def test_get_job_shows_checks_and_reviewer_prompt_includes_them(tmp_path, monkey
     assert "## Project checks" in prompt
     assert "**unit tests**" in prompt
     assert "**lint**" in prompt
+
+
+# ------------------------------------------- integration: the real ai_review_job door
+
+
+def _ai_review_setup(tmp_path):
+    """A store + git worktree + awaiting_review job, with helpers ready to go."""
+    from tests.test_curator_reviewer import add_job, make_store
+
+    store = make_store(tmp_path)
+    wt = init_worktree(tmp_path / "wt")
+    base = git_head(wt)
+    commit_file(wt, "feature.txt", "feature\n", "add feature")
+    job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=wt)
+    store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
+    return store, wt, job_id
+
+
+def _rank_one_reviewer(monkeypatch):
+    from tests.test_curator_reviewer import FakeRoute
+
+    import curator.api as api_mod
+    from curator.reviewer import MAX_REVIEWER_ATTEMPTS
+
+    monkeypatch.setattr(
+        api_mod,
+        "rank_reviewer_routes",
+        lambda curator, job, *, limit=MAX_REVIEWER_ATTEMPTS: [
+            FakeRoute("reviewer-x--q4_k_m", rating=8.0)
+        ],
+    )
+
+
+def test_ai_review_job_passes_checks_from_job_row_to_reviewer_prompt(tmp_path, monkeypatch):
+    """The real ai_review_job door carries check_results_json into the prompt.
+
+    Runs ai_review_job with a mocked probe (no review_executor) and asserts the
+    prompt handed to the reviewer contains the project checks. Also proves the
+    store review lock is held while the review runs and released afterwards.
+    """
+    from curator.api import CuratorAPI
+
+    store, wt, job_id = _ai_review_setup(tmp_path)
+    check_results = [
+        {"name": "unit tests", "passed": True, "seconds": 1.5, "last_lines": ["ok"], "screenshots": [], "error": None},
+        {"name": "browser smoke", "passed": False, "seconds": 2.5, "last_lines": ["timeout"], "screenshots": [], "error": None},
+    ]
+    store.execute(
+        "UPDATE jobs SET check_results_json=? WHERE id=?", (json.dumps(check_results), job_id)
+    )
+    _rank_one_reviewer(monkeypatch)
+
+    prompts: list[str] = []
+    lock_during_review: list[bool] = []
+
+    def factory(harness, cwd):
+        def probe(native_id, prompt, timeout, _cwd):
+            prompts.append(prompt)
+            locked, _owner = store.is_review_locked(job_id)
+            lock_during_review.append(locked)
+
+            class Result:
+                stdout = '{"verdict": "approved", "summary": "ok", "issues": []}'
+
+            return Result()
+
+        return probe
+
+    monkeypatch.setattr("curator.probes.harness_executor", factory)
+
+    api = CuratorAPI(store, harness=FakeHarness(worktree=wt))
+    # No review_executor: the real probe path runs so checks reach the prompt.
+    assert api.review_executor is None
+    result = api.ai_review_job(job_id)
+
+    assert result["status"] == "approved"
+    assert len(prompts) == 1
+    prompt = prompts[0]
+    assert "## Project checks" in prompt
+    assert "**unit tests**" in prompt
+    assert "**browser smoke**" in prompt
+    # The review lock is held while the reviewer runs, then released.
+    assert lock_during_review == [True]
+    locked, owner = store.is_review_locked(job_id)
+    assert locked is False
+    assert owner is None
+
+
+def test_ai_review_job_returns_review_locked_when_lock_held(tmp_path, monkeypatch):
+    """A second review of the same job is refused while the store lock is held."""
+    from curator.api import CuratorAPI
+
+    store, wt, job_id = _ai_review_setup(tmp_path)
+    _rank_one_reviewer(monkeypatch)
+
+    # Another reviewer holds the lock.
+    assert store.acquire_review_lock(job_id, "other-reviewer") is True
+
+    api = CuratorAPI(store, harness=FakeHarness(worktree=wt))
+    result = api.ai_review_job(job_id)
+
+    assert result["status"] == "review_locked"
+    # The holder's lock is untouched and a review-skipped event was recorded.
+    locked, owner = store.is_review_locked(job_id)
+    assert locked is True
+    assert owner == "other-reviewer"
+    events = [e["type"] for e in store.events(job_id)]
+    assert "AI_REVIEW_SKIPPED" in events
+
+
+def test_ai_review_job_releases_lock_when_reviewer_fails(tmp_path, monkeypatch):
+    """The lock is released in the finally block even when the review fails."""
+    from curator.api import CuratorAPI
+
+    store, wt, job_id = _ai_review_setup(tmp_path)
+    _rank_one_reviewer(monkeypatch)
+
+    def factory(harness, cwd):
+        def probe(native_id, prompt, timeout, _cwd):
+            raise RuntimeError("reviewer exploded")
+
+        return probe
+
+    monkeypatch.setattr("curator.probes.harness_executor", factory)
+
+    api = CuratorAPI(store, harness=FakeHarness(worktree=wt))
+    result = api.ai_review_job(job_id)
+
+    assert result["status"] == "reviewer_failed"
+    # The finally block released the lock despite the failure.
+    locked, owner = store.is_review_locked(job_id)
+    assert locked is False
+    assert owner is None
 
 
 if __name__ == "__main__":
