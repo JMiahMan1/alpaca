@@ -399,6 +399,13 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         brief_text = brief
         if explicit_title and not brief.lstrip().startswith("# "):
             brief_text = f"# {explicit_title}\n\n{brief}"
+        confinement_note = (
+            "\n\nYou may write only inside this job's worktree folder. "
+            "Put packages in this folder's own .venv or node_modules; "
+            "a refused write outside the worktree is not fatal, so do not end the job because of it.\n"
+        )
+        if "You may write only inside this job's worktree folder." not in brief_text:
+            brief_text = brief_text.rstrip() + confinement_note
         brief_dir.mkdir(parents=True, exist_ok=True)
         # Absolute: OpenCode runs in the worktree, so a relative path would
         # point the agent at a file that is not there.

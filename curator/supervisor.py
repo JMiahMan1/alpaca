@@ -332,6 +332,8 @@ AUTONOMY_NOTE = (
     " options or to present a plan. When the instructions leave a choice open, take the option you would"
     " recommend, the one that fulfils most of the brief, note it in the report under \"decisions\", and go on."
     " Your turn is over only when the work is committed and the report is written."
+    "\nYou may write only inside this job's worktree folder. Put packages in this folder's own .venv or node_modules;"
+    " a refused write outside the worktree is not fatal, so do not end the job because of it."
 )
 
 _QUESTION_RE = re.compile(
