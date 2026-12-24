@@ -78,8 +78,9 @@ def _init_repo_with_change(tmp: Path) -> tuple[str, str]:
     """A real small git repo: an initial commit, then a change commit.
 
     Returns (base_sha, head_sha). The change commit touches several files so
-    the review page has a real diff to render: one modified file, one added
-    file, one deleted file, and a file with a long line.
+    the review page has a real diff to render: a modified file, long lines,
+    added text files (~600 changed lines across four modules), one deleted
+    file, and one binary file.
     """
     repo = tmp / "repo"
     repo.mkdir(parents=True)
@@ -101,6 +102,13 @@ def _init_repo_with_change(tmp: Path) -> tuple[str, str]:
         "x = 1\nlong_line = '" + "a" * 200 + "'\n", encoding="utf-8"
     )
     (repo / "added.py").write_text("def helper():\n    return True\n", encoding="utf-8")
+    # Four added modules, 150 lines each: the diff the review page renders.
+    for i in range(4):
+        (repo / f"module_{i}.py").write_text(
+            "".join(f"LINE_{i}_{n:03d} = {n}  # line {n} in module {i}\n" for n in range(1, 151)),
+            encoding="utf-8",
+        )
+    (repo / "binary.bin").write_bytes(b"\x00\x01\x02\x03" * 50)
     (repo / "gone.py").unlink()
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "Change some things")
