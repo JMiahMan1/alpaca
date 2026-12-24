@@ -390,13 +390,22 @@ def _latex_to_plain(text: str) -> str:
     \\text{PM}}$$` gave the right answer; the grader has to read it as
     "They meet at about 1:08:34 PM" instead of failing it on presentation.
     """
+    original = text
     text = _LATEX_SPACING_RE.sub("", text)
     while True:
         updated = _LATEX_WRAPPED_RE.sub(r"\1", text)
         if updated == text:
             break
         text = updated
-    return text.replace("{:}", ":")
+    text = text.replace("{:}", ":")
+    text = text.replace("$$", "")
+    if text == original:
+        return text
+    # Normalize whitespace after LaTeX unwrapping (removes double spaces left by
+    # removed wrappers) but preserve line-leading indentation so code is intact.
+    text = re.sub(r"(?<=\S)[^\S\n]+", " ", text)
+    text = re.sub(r"[^\S\n]+\n", "\n", text)
+    return text.strip()
 
 
 # ---------------------------------------------------------------------------
@@ -467,21 +476,36 @@ def _answer_windows(response: str) -> list[tuple[str, bool]]:
 
 
 def _extract_choice_letters(response: str) -> set[str] | None:
-    """Option letters named in the model's final-answer span, or None if it named none."""
+    """Option letters named in the model's final-answer span.
+
+    Returns a set with the chosen letter, an empty set when a window named
+    choices but they were all denied or ambiguous, or None when no choice was
+    found at all.
+    """
     text = _THINK_TAG_RE.sub("", response or "")
     negated = _negated_choice_letters(text)
+    saw_denied = False
     for window, _declared in _answer_windows(response):
         explicit = {m.group(1) for pattern in _CHOICE_PATTERNS for m in pattern.finditer(window)}
         bare = {m.group(1) for m in _BARE_CHOICE_RE.finditer(window)}
-        candidates = (explicit | bare) - negated
-        if not candidates:
+        raw = explicit | bare
+        if not raw:
             continue
-        # A letter the answer opens with is the choice. A denied letter was
-        # already removed, so "option D is incorrect" cannot win the window.
+        candidates = raw - negated
+        if not candidates:
+            # Choice letters were found but every one was denied.
+            saw_denied = True
+            continue
+        # A letter the answer opens with is the choice.
         opening = _opening_choice_letter(window)
         if opening is not None and opening not in negated:
             return {opening}
+        if len(candidates) > 1:
+            # Multiple distinct candidates with no clear opening: ambiguous.
+            return set()
         return candidates
+    if saw_denied:
+        return set()
     return None
 
 
@@ -509,7 +533,8 @@ def _opening_choice_letter(window: str) -> str | None:
 _NEGATED_CHOICE_RES = (
     re.compile(r"\boption\s+([A-J])\b[^.;\n]{0,40}?\b(?:is|are)\s+(?:incorrect|wrong|not\b)", re.IGNORECASE),
     re.compile(r"\b([A-J])\s+is\s+(?:incorrect|wrong)\b"),
-    re.compile(r"\bnot\s+([A-J])\b"),
+    # "not B" (denied) but not "A is not B" (A denied, B is the answer).
+    re.compile(r"(?<![A-J]\sis\s)\bnot\s+([A-J])\b"),
     re.compile(r"\b([A-J])\s+is\s+not\b"),
 )
 

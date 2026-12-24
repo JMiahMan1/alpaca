@@ -767,3 +767,17 @@ def test_math_problem_accepts_latex_and_plain_answers(benchmark, test_id, respon
 def test_choice_letters_follow_the_answer_and_never_a_denied_letter(benchmark, expected, response, correct):
     test = {"id": "gpqa_sn2_steric", "expected": expected}
     assert benchmark._verify_functional_response(test, response) is correct
+
+
+def test_denied_only_choice_is_not_accepted(benchmark):
+    # "Option D is incorrect" names D only as wrong; no choice remains.
+    test = {"id": "gpqa_sn2_steric", "expected": "D"}
+    assert benchmark._verify_functional_response(test, "Option D is incorrect.") is False
+
+
+def test_ambiguous_choice_letters_are_not_guessed(benchmark):
+    # "I pick B." contains I and B but no clear choice marker; do not accept either.
+    test_b = {"id": "gpqa_sn2_steric", "expected": "B"}
+    test_i = {"id": "gpqa_sn2_steric", "expected": "I"}
+    assert benchmark._verify_functional_response(test_b, "I pick B.") is False
+    assert benchmark._verify_functional_response(test_i, "I pick B.") is False
