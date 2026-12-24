@@ -1568,6 +1568,7 @@ if (typeof document !== 'undefined') {
                 ${tabBtn('models', 'Models & Pricing', modelsCount)}
                 ${tabBtn('providers', 'Providers & Routing', provCount)}
                 ${tabBtn('costs', 'Costs', costsCount)}
+                <button type="button" class="curator-subtab ${activeSubtab === 'work' ? 'active' : ''}" data-curator-subtab="work">Work done</button>
                 <button type="button" class="curator-subtab ${activeSubtab === 'lessons' ? 'active' : ''}" data-curator-subtab="lessons">Learned</button>
             </div>`;
         }
@@ -1576,10 +1577,17 @@ if (typeof document !== 'undefined') {
         function drawAll(root, payload) {
             const costs = root.querySelector('[data-curator-panel="costs"]');
             const learned = root.querySelector('[data-curator-panel="lessons"]');
+            const work = root.querySelector('[data-curator-panel="work"]');
             root.innerHTML = renderAll(payload);
             if (learned && learned.childElementCount) {
                 learned.classList.toggle('d-none', activeSubtab !== 'lessons');
                 root.querySelector('[data-curator-panel="lessons"]').replaceWith(learned);
+            }
+            if (work && work.childElementCount) {
+                work.classList.toggle('d-none', activeSubtab !== 'work');
+                root.querySelector('[data-curator-panel="work"]').replaceWith(work);
+            } else if (activeSubtab === 'work' && window.CuratorWork && typeof window.CuratorWork.load === 'function') {
+                window.CuratorWork.load(root.querySelector('[data-curator-panel="work"]'));
             }
             if (costs && costs.childElementCount) {
                 costs.classList.toggle('d-none', activeSubtab !== 'costs');
@@ -1627,6 +1635,7 @@ if (typeof document !== 'undefined') {
                     ${renderRoutes(health, routes, pricingSummary)}
                 </div>
                 <div class="curator-panel ${activeSubtab === 'costs' ? '' : 'd-none'}" data-curator-panel="costs"></div>
+                <div class="curator-panel ${activeSubtab === 'work' ? '' : 'd-none'}" data-curator-panel="work"></div>
                 <div class="curator-panel ${activeSubtab === 'lessons' ? '' : 'd-none'}" data-curator-panel="lessons"></div>`;
         }
 
@@ -1782,6 +1791,11 @@ if (typeof document !== 'undefined') {
                 parseCostsUrlParams();
                 showSubtab('costs');
                 loadCosts(true);
+            } else if (window.location.hash.startsWith('#work')) {
+                showSubtab('work');
+                if (window.CuratorWork && typeof window.CuratorWork.show === 'function') {
+                    window.CuratorWork.show(document.querySelector('[data-curator-panel="work"]'));
+                }
             }
         });
 
@@ -2437,6 +2451,13 @@ if (typeof document !== 'undefined') {
                 event.preventDefault();
                 showSubtab(subtabBtn.getAttribute('data-curator-subtab') || 'jobs');
                 if (activeSubtab === 'lessons') window.CuratorLessons.load(document.querySelector('[data-curator-panel="lessons"]'));
+                if (activeSubtab === 'work') {
+                    if (window.CuratorWork && typeof window.CuratorWork.show === 'function') {
+                        window.CuratorWork.show(document.querySelector('[data-curator-panel="work"]'));
+                    }
+                } else if (window.location.hash.startsWith('#work')) {
+                    history.replaceState(null, '', '#curator');
+                }
                 if (activeSubtab === 'costs') {
                     updateUrlFromCostsState();
                     loadCosts(true);
@@ -2640,6 +2661,8 @@ if (typeof document !== 'undefined') {
                 if (window.location.hash.startsWith('#costs')) {
                     parseCostsUrlParams();
                     showSubtab('costs');
+                } else if (window.location.hash.startsWith('#work')) {
+                    showSubtab('work');
                 }
                 load(true);
                 schedulePoll();

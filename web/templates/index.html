@@ -9,6 +9,7 @@
     <!-- Stylesheet -->
     <link rel="stylesheet" href="/static/css/style.css">
     <link rel="stylesheet" href="/static/css/curator-lessons.css">
+    <link rel="stylesheet" href="/static/css/curator-work.css">
     <!-- Chart.js CDN -->
     <!-- Vendored, not a CDN. This was the last line before </head> and therefore
          render-blocking: the browser refused to paint until jsdelivr answered, which
@@ -3942,6 +3943,7 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
     <script src="{{ url_for('static', filename='js/whats_new.js') }}"></script>
     {% endif %}
     <script src="{{ url_for('static', filename='js/curator-lessons.js', v='20261223c') }}"></script>
+    <script src="{{ url_for('static', filename='js/curator-work.js', v='20261224a') }}"></script>
     <script src="{{ url_for('static', filename='js/curator.js', v='20261223c') }}"></script>
     <script>
     // Responsive layout controller:
