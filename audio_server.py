@@ -359,7 +359,8 @@ def _helper_on(card: int):
 def _speakers(pipe, sentences: int) -> list:
     """The voices that share a text: the loaded one, and one on every other card with room for it."""
     helpers: dict = _state["tts_helpers"]  # type: ignore[assignment]
-    if sentences < 2 or _device() != "cuda" or getattr(getattr(pipe, "model", None), "device", None) is None:
+    on = getattr(getattr(getattr(pipe, "model", None), "device", None), "type", None)
+    if sentences < 2 or on != "cuda" or _device() != "cuda":
         return [pipe]
     cuda = _torch().cuda
     own = getattr(pipe.model.device, "index", None) or 0
