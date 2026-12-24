@@ -8,6 +8,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from curator.api import CuratorAPI, LocalProbeBusy
 from curator.reviewer import (
     DEFAULT_REVIEWER_TIMEOUT_S,
@@ -207,6 +209,19 @@ def test_run_reviewer_uses_positional_args(tmp_path, monkeypatch):
     assert "## Brief" in prompt and "## Git diff" in prompt
     assert timeout == DEFAULT_REVIEWER_TIMEOUT_S
     assert cwd == wt
+
+
+def test_a_review_that_does_not_fit_a_local_model_is_not_sent(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr("curator.probes.harness_executor", _recording_executor(calls))
+    wt = str(tmp_path / "wt")
+    api = CuratorAPI(make_store(tmp_path), harness=FakeHarness(worktree=wt))
+    small = {"id": "l", "native_id": "local-x", "privacy_class": "local", "context_tokens": 4096}
+    brief = tmp_path / "brief.md"
+    brief.write_text("word " * 3000, encoding="utf-8")
+    with pytest.raises(RuntimeError, match="does not fit into 4096"):
+        api._run_reviewer(small, wt, str(brief), None, "base")
+    assert calls == []
 
 
 def test_run_reviewer_local_guard_busy_when_lock_held(tmp_path, monkeypatch):
@@ -672,6 +687,24 @@ def test_reconcile_pushed_jobs_preserves_accepted_with_fixes(tmp_path, monkeypat
     # The existing review is kept: no new committed_and_pushed review added.
     reviews = store.fetchall("SELECT decision FROM reviews WHERE job_id=?", (job_id,))
     assert [row["decision"] for row in reviews] == ["accepted_with_fixes"]
+
+
+@pytest.mark.parametrize(("decisions", "state"), [
+    (["accepted_with_fixes"], "done"),
+    (["accepted", "send_back"], "failed"),
+    (["ai_issues_found"], "failed"),
+    ([], "failed"),
+])
+def test_a_failed_job_a_person_accepted_is_done_even_without_its_folder(tmp_path, decisions, state):
+    store = make_store(tmp_path)
+    job_id = add_job(store, state="failed", worktree=str(tmp_path / "cleaned-up"))
+    for number, decision in enumerate(decisions, 1):
+        store.execute(
+            "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at) VALUES (?, ?, ?, '{}', ?)",
+            (job_id, number, decision, utc_now_iso()),
+        )
+    CuratorAPI(store, harness=FakeHarness()).reconcile_pushed_jobs(fetch=False, search_roots=[])
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == state
 
 
 def test_reconcile_pushed_jobs_already_reviewed_accepted(tmp_path, monkeypatch):

@@ -15,6 +15,7 @@ import json
 import re
 import shlex
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,7 @@ from .own_changes import comparison_point, own_commits
 from .policy import Constraints, bootstrap_scores, select
 from .probes import RouteProbeState
 from .scoring import STRENGTH_ORDER, family_of_route
-from .store import is_route_cooling
+from .store import epoch_to_iso, is_route_cooling
 
 #: At most this many AI fixup rounds are queued for one job before escalating
 #: to human review. Keeps the automatic fixup loop bounded.
@@ -38,6 +39,14 @@ MAX_REVIEWER_ATTEMPTS = 5
 #: Default timeout (seconds) for one AI reviewer run. A large change takes a good
 #: model longer than the 7 minutes this used to be: it reads files on its own.
 DEFAULT_REVIEWER_TIMEOUT_S = 900.0
+#: A reviewer gets this many times what it usually needs (three of four of its
+#: finished reviews), within these bounds. Half of all reviews end in under a
+#: minute, yet a stuck one was waited for 15 minutes each time (Dec 2026).
+REVIEWER_PACE_FACTOR = 3.0
+REVIEWER_MIN_TIMEOUT_S = 300.0
+REVIEWER_PACE_MIN_COUNT = 5
+#: A reviewer that failed this often in a day, and more often than it answered, is asked last.
+REVIEWER_FAILS_MIN = 4
 #: Time for a reviewer to restate its prose review as JSON, and how much it gets.
 RESTATE_TIMEOUT_S = 120.0
 RESTATE_MAX_CHARS = 20_000
@@ -49,6 +58,36 @@ _UNHEALTHY_PROBE_STATES = frozenset(
 
 #: Event payload keys used by the fixup loop.
 FIXUP_ROUND_KEY = "fixup_round"
+
+
+def reviewer_timeout(store: Any, native_id: str) -> float:
+    """How long this reviewer may take, from its own finished reviews of the last two weeks."""
+    rows = store.fetchall(
+        "SELECT json_extract(payload_json, '$.seconds') AS s FROM job_events"
+        " WHERE type IN ('AI_REVIEW_APPROVED', 'AI_REVIEW_FINDINGS')"
+        " AND json_extract(payload_json, '$.reviewer_model')=? AND created_at>=? AND s IS NOT NULL",
+        (native_id, epoch_to_iso(time.time() - 14 * 86400)),
+    )
+    seconds = sorted(float(row["s"]) for row in rows)
+    if len(seconds) < REVIEWER_PACE_MIN_COUNT:
+        return DEFAULT_REVIEWER_TIMEOUT_S
+    usual = seconds[min(len(seconds) - 1, len(seconds) * 3 // 4)]
+    return min(DEFAULT_REVIEWER_TIMEOUT_S, max(REVIEWER_MIN_TIMEOUT_S, usual * REVIEWER_PACE_FACTOR))
+
+
+def failing_reviewers(store: Any) -> set[str]:
+    """Reviewers that gave no usable answer more often than one, over the last day.
+
+    They stay usable, behind the others. A launch fault (``OSError``) is ours, not the model's.
+    """
+    rows = store.fetchall(
+        "SELECT json_extract(payload_json, '$.reviewer_model') AS model,"
+        " SUM(type='AI_REVIEW_FALLBACK') AS failed, SUM(type<>'AI_REVIEW_FALLBACK') AS answered FROM job_events"
+        " WHERE type IN ('AI_REVIEW_FALLBACK', 'AI_REVIEW_APPROVED', 'AI_REVIEW_FINDINGS', 'AI_REVIEW_WEAK')"
+        " AND created_at>=? AND COALESCE(json_extract(payload_json, '$.reason'), '')<>'OSError' GROUP BY model",
+        (epoch_to_iso(time.time() - 86400),),
+    )
+    return {str(r["model"]) for r in rows if r["failed"] >= REVIEWER_FAILS_MIN and r["failed"] > r["answered"]}
 
 
 def _native_id(route: Any) -> str:
@@ -205,7 +244,8 @@ def rank_reviewer_routes(
     verified = [r for r in candidates if is_verified_ok(r)]
     unknown = [r for r in candidates if not is_verified_ok(r)]
     ordered = verified + unknown
-    ordered.sort(key=lambda route: not is_strong_reviewer(route))
+    failing = failing_reviewers(curator.store)
+    ordered.sort(key=lambda route: (not is_strong_reviewer(route), _native_id(route) in failing))
 
     # Exclude the author model when other candidates exist.
     result: list[dict[str, Any]] = []
@@ -419,6 +459,8 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
         f"## Git log\n{ctx.get('log', '')}\n\n"
         f"## Worker report\n{json.dumps(ctx.get('report', {}), sort_keys=True)}\n"
     )
+    # Before the brief: a long diff cuts the end of the prompt off.
+    prompt = prompt.replace("\n\n## Brief ", f"{ctx.get('lessons', '')}\n\n## Brief ", 1)
     raw = prompt.encode("utf-8")
     if len(raw) <= PROMPT_MAX_BYTES:
         return prompt
@@ -473,6 +515,7 @@ def parse_review_verdict(raw_output: str) -> dict[str, Any]:
     verdict = "unparseable"
     summary = ""
     issues: list[dict[str, Any]] = []
+    broken: Any = []
     try:
         data = json.loads(cleaned)
         if isinstance(data, dict):
@@ -480,6 +523,7 @@ def parse_review_verdict(raw_output: str) -> dict[str, Any]:
             if verdict not in {"approved", "needs_fixes", "rejected"}:
                 verdict = "unparseable"
             summary = str(data.get("summary") or "")
+            broken = data.get("lessons_broken")
             raw_issues = data.get("issues") or []
             if isinstance(raw_issues, list):
                 for item in raw_issues:
@@ -502,6 +546,7 @@ def parse_review_verdict(raw_output: str) -> dict[str, Any]:
         "verdict": verdict,
         "summary": summary,
         "issues": issues,
+        "lessons_broken": broken if isinstance(broken, list) else [],
     }
 
 

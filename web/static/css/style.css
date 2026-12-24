@@ -2266,6 +2266,14 @@ a.badge {
     box-shadow: 0 4px 14px rgba(59, 130, 246, 0.4);
 }
 
+/* The inline purple stays on a disabled button; its words must stay readable on it. */
+#sd-recipe-btn:disabled {
+    background: #334155 !important;
+    border-color: #475569 !important;
+    color: #e2e8f0 !important;
+    opacity: 1;
+}
+
 .sd-quick-chip {
     font-size: 0.7rem;
     padding: 0.2rem 0.55rem;

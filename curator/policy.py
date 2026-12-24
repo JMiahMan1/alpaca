@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from .compact import compact_selection_row
 from .probes import RouteProbeState
 from .provider_status import provider_vision_caveat
 from .scoring import (
@@ -233,6 +234,8 @@ PAID_DISPOSITIONS = (
 #: none gets no more substantive work until those tries have aged out.
 HOPELESS_MIN_JOBS = 4
 HOPELESS_WINDOW_DAYS = 7
+#: The same rest for a model whose work was reviewed this often and never passed once.
+HOPELESS_MIN_REVIEWS = 8
 
 APPROVAL_KINDS = ("paid_dispatch", "push", "merge", "deploy")
 
@@ -735,13 +738,17 @@ def select(
         # model was started on dozens of jobs and never finished a single one).
         recent = job_track_record(store, now_epoch=now_epoch, window_days=HOPELESS_WINDOW_DAYS)
 
-        def hopeless(route: dict[str, Any]) -> bool:
+        def hopeless(route: dict[str, Any]) -> str:
+            """Why this model gets no more substantive work for now; empty when it does."""
             native = str(route.get("native_id") or "")
             record = recent.get(track_key(native))
-            return (
-                native != requested and record is not None
-                and record.jobs >= HOPELESS_MIN_JOBS and record.finished == 0
-            )
+            if native == requested or record is None:
+                return ""
+            if record.jobs >= HOPELESS_MIN_JOBS and record.finished == 0:
+                return f"finished none of its jobs in the last {HOPELESS_WINDOW_DAYS} days"
+            if record.judged >= HOPELESS_MIN_REVIEWS and record.passed == 0:
+                return f"none of its {record.judged} reviewed results passed in the last {HOPELESS_WINDOW_DAYS} days"
+            return ""
 
         if any(not hopeless(route) and not is_local_route(route) for route in floor_eligible):
             for route in [route for route in floor_eligible if hopeless(route)]:
@@ -751,7 +758,7 @@ def select(
                     str(route.get("native_id") or ""),
                     str(route.get("provider_id") or route.get("provider") or ""),
                     "below_capability_floor",
-                    f"finished none of its jobs in the last {HOPELESS_WINDOW_DAYS} days",
+                    hopeless(route),
                 ))
         eligible = floor_eligible
 
@@ -759,9 +766,11 @@ def select(
     if not eligible:
         reasons = [f"no eligible route meets capability floor for {kind_for_floor}"]
         selection_id = new_id("sel")
+        stamp = utc_now_iso()
+        ranked_json, excluded_json = compact_selection_row([], [item.as_dict() for item in excluded])
         store.execute(
             "INSERT INTO selections (id, request_metadata_json, policy_version, scoring_version, ranked_json,"
-            " excluded_json, free_certificate_id, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            " excluded_json, free_certificate_id, created_at, shrunk_at) VALUES (?,?,?,?,?,?,?,?,?)",
             (
                 selection_id,
                 json.dumps(
@@ -778,10 +787,11 @@ def select(
                 ),
                 POLICY_VERSION,
                 SCORING_VERSION,
-                json.dumps([], sort_keys=True),
-                json.dumps([item.as_dict() for item in excluded], sort_keys=True),
+                ranked_json,
+                excluded_json,
                 None,
-                utc_now_iso(),
+                stamp,
+                stamp,
             ),
         )
         return Selection(
@@ -893,9 +903,13 @@ def select(
                 )
 
     selection_id = new_id("sel")
+    stamp = utc_now_iso()
+    ranked_json, excluded_json = compact_selection_row(
+        [candidate.as_dict() for candidate in ranked], [item.as_dict() for item in excluded]
+    )
     store.execute(
         "INSERT INTO selections (id, request_metadata_json, policy_version, scoring_version, ranked_json,"
-        " excluded_json, free_certificate_id, created_at) VALUES (?,?,?,?,?,?,?,?)",
+        " excluded_json, free_certificate_id, created_at, shrunk_at) VALUES (?,?,?,?,?,?,?,?,?)",
         (
             selection_id,
             json.dumps(
@@ -912,10 +926,11 @@ def select(
             ),
             POLICY_VERSION,
             SCORING_VERSION,
-            json.dumps([candidate.as_dict() for candidate in ranked], sort_keys=True),
-            json.dumps([item.as_dict() for item in excluded], sort_keys=True),
+            ranked_json,
+            excluded_json,
             certificate.job_id if certificate else None,
-            utc_now_iso(),
+            stamp,
+            stamp,
         ),
     )
     reasons.append(f"{len(eligible)} eligible, {len(excluded)} excluded")

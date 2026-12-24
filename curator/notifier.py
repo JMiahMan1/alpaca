@@ -44,6 +44,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from . import self_recovery
 from .store import (
     Store,
     bounded_digest_text,
@@ -62,6 +63,8 @@ ISSUE_EVENTS = frozenset(
         "STALLED",
         "FAILED",
         "NEEDS_HUMAN",
+        "JOB_NEEDS_HUMAN",
+        "RECOVERY_EXHAUSTED",
         "AI_REVIEW_FINDINGS",
         "NO_PROGRESS",
         "ROUTE_HEALTH_PERSIST_FAILED",
@@ -70,6 +73,9 @@ ISSUE_EVENTS = frozenset(
         "CANCEL_REQUESTED",
     }
 )
+# Stopped-but-maybe-not-for-a-person events: they ping a person only when the
+# job truly asks for one (see _asks_person); otherwise they join the digest.
+ASK_PERSON_EVENTS = frozenset({"JOB_NEEDS_HUMAN"})
 TERMINAL_EVENTS = frozenset(
     {
         "DONE",
@@ -334,6 +340,10 @@ class Notifier:
                 attempts = int(row.get("attempts") or 0)
                 if attempts >= 3:
                     self.store.mark_reminder_failed(str(row["id"]), f"session unavailable after 3 attempts: {exc}", None)
+                    # Nothing more is written for a session that is gone: a new one subscribes itself.
+                    ended = self.store.end_session_subscriptions(harness_name, str(row["session_id"]))
+                    if ended:
+                        log.warning("ended %d subscription(s) of the missing session %s", ended, row["session_id"])
                     log.warning("reminder %s parked permanently: session %s unavailable after 3 attempts", row["id"], exc.session_id)
                     return "failed"
             raise
@@ -419,10 +429,34 @@ class Notifier:
             if event_type in PROGRESS_EVENTS and event_type not in ISSUE_EVENTS:
                 enqueued += self._coalesce_progress(sub, job_id, event, now_epoch, now_iso)
                 continue
+            if event_type in ASK_PERSON_EVENTS and not self._asks_person(job_id, now_epoch):
+                # A stop with automatic tries left goes on by itself: it is
+                # part of the digest, never a ping for a person.
+                enqueued += self._coalesce_progress(sub, job_id, event, now_epoch, now_iso)
+                continue
             enqueued += self._enqueue_immediate(sub, job_id, event, now_iso)
         if max_rowid > cursor:
             self.store.advance_subscription_cursor(sub_id, max_rowid, now_iso)
         return enqueued
+
+    def _asks_person(self, job_id: str, now_epoch: float) -> bool:
+        """True only when this job truly waits for a person right now.
+
+        A stop whose automatic tries are not used up continues by itself, so
+        it must not look like it asks a person: it joins the digest instead.
+        The check is the same rule the self-recovery loop decides with, never
+        a second copy. The moment a person is genuinely asked (RECOVERY_
+        EXHAUSTED) is an issue event and delivers immediately regardless.
+        """
+        job = self.store.job(job_id)
+        if job is None:
+            return False
+        try:
+            status = self_recovery.stop_status(self.store, job, now_epoch, alive=lambda _job: False)
+        except Exception:  # a broken check must never fake an urgent ask
+            log.exception("asks-person check failed for job %s", job_id)
+            return False
+        return bool(status["asks_person"])
 
     def _enqueue_immediate(
         self, sub: dict[str, Any], job_id: str, event: dict[str, Any], now_iso: str

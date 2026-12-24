@@ -159,7 +159,10 @@ def test_run_supervises_a_brief_to_awaiting_review(tmp_path, store, env, monkeyp
     events = json_lines(out)
     assert events[0]["event"] == "SELECTION"
     selection = events[0]
-    assert selection["ranked"] == [route["native_id"]]
+    # Compact shape: the payload itself is the compact object
+    assert selection["v"] == 2
+    assert selection["plan_total"] == 1
+    assert selection["plan"][0][1] == route["native_id"]
     types = [event["event"] for event in events]
     assert types.index("JOB_STARTED") < types.index("ATTEMPT_STARTED") < types.index("DONE")
     # A private job runs on the local route and never leaves the box.
@@ -252,9 +255,17 @@ def test_a_private_job_never_selects_a_hosted_route(tmp_path, store, env, monkey
     assert code == 1
     events = json_lines(capsys.readouterr().out)
     selection = events[0]
-    assert selection["ranked"] == []
-    excluded = {item["native_id"]: item["reason"] for item in selection["excluded"]}
-    assert excluded["opencode/deepseek-v4.1-flash-free"] == "privacy_ineligible"
+    # Compact shape: the payload itself is the compact object
+    assert selection["v"] == 2
+    assert selection["plan_total"] == 0
+    assert selection["plan"] == []
+    # Compact shape: excluded is an object with by_reason map
+    assert selection["excluded"]["v"] == 2
+    assert selection["excluded"]["total"] == 1
+    reasons = selection["excluded"]["by_reason"]
+    assert "privacy_ineligible" in reasons
+    assert reasons["privacy_ineligible"]["count"] == 1
+    assert reasons["privacy_ineligible"]["examples"][0]["native_id"] == "opencode/deepseek-v4.1-flash-free"
 
 
 def test_the_sweep_command_runs_without_a_job(tmp_path, store, monkeypatch, capsys):

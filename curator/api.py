@@ -18,7 +18,7 @@ import subprocess
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -26,9 +26,13 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from . import self_recovery
 from .catalog import Catalog, RefreshReport
+from .compact import recheck_event_payload, selection_event_payload
 from .events import event_line
 from .harness import OPENCODE_BIN, HarnessClient, OpenCodeClient
+from .lessons import LessonBook
+from .own_changes import comparison_point, own_commits
 from .policy import (
     NOT_A_CHAT_MODEL,
     Constraints,
@@ -66,6 +70,7 @@ from .reviewer import (
     collect_review_context,
     parse_review_verdict,
     rank_reviewer_routes,
+    reviewer_timeout,
     write_fixup_brief,
 )
 from .router import Router
@@ -73,6 +78,12 @@ from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
 from .store import Store, env_flag, epoch_to_iso, iso_to_epoch, utc_now_iso
 from .supervisor import Supervisor, SupervisorConfig, worker_report_path
+from .work import (
+    WorkTallyMixin,
+    _parse_work_iso,
+    _project_from_worktree,
+    _project_of_removed_folder,
+)
 
 log = logging.getLogger("curator.api")
 
@@ -274,62 +285,6 @@ def _parse_date_in_service_tz(date_str: str) -> date:
     return dt.date()
 
 
-# Cache for worktree -> project name resolution
-_project_cache: dict[str, str] = {}
-
-
-def _project_from_worktree(worktree: str) -> str:
-    """Get the repository/project name from a worktree path.
-
-    Uses git's common directory to find the shared repository root.
-    Returns 'unknown' if the project cannot be determined.
-    """
-    if not worktree:
-        return "unknown"
-
-    # Check cache first
-    if worktree in _project_cache:
-        return _project_cache[worktree]
-
-    project = "unknown"
-    try:
-        # Try to get the git common directory (shared by all worktrees of a repo)
-        result = subprocess.run(
-            ["git", "-C", worktree, "rev-parse", "--git-common-dir"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode == 0:
-            common_dir = result.stdout.strip()
-            if common_dir:
-                # The common dir is typically <repo_root>/.git; git may print it
-                # relative to the worktree, so resolve it first.
-                common_path = Path(common_dir)
-                if not common_path.is_absolute():
-                    common_path = (Path(worktree) / common_path).resolve()
-                project = common_path.parent.name if common_path.name == ".git" else common_path.name
-    except Exception:
-        pass
-
-    _project_cache[worktree] = project
-    return project
-
-
-def _project_of_removed_folder(worktree: str, known: Iterable[str]) -> str:
-    """The project of a job whose folder was cleaned up after its work was merged.
-
-    Folders are named after the repository they came from (``<project>-<task>``),
-    so only a project that another folder proves to exist can match. The longest
-    name wins. 'unknown' when none does, or when the folder is still there.
-    """
-    if not worktree or Path(worktree).exists():
-        return "unknown"
-    folder = Path(worktree).name.lower()
-    matches = [name for name in known if name != "unknown" and (folder + "-").startswith(name.lower() + "-")]
-    return max(matches, key=len, default="unknown")
-
-
 def _brief_heading_and_fallback(brief_path: str) -> tuple[str | None, str | None]:
     """Return (heading_title, fallback_title) from a brief file.
 
@@ -426,6 +381,7 @@ class RunRequest:
     owner_scope: str = ""
     harness: str = "opencode"  # the harness this job runs on (see HARNESS_NAMES)
     title: str | None = None  # explicit job title; falls back to the brief heading
+    plan_item: str | None = None  # the plan-file heading this job works on
     routes: Sequence[dict[str, Any]] | None = None  # pre-discovered, for tests
     probe_states: dict[str, RouteProbeState] | None = None
     approvals: Sequence[dict[str, Any]] | None = None
@@ -511,7 +467,7 @@ def make_harness_launcher(
     return launcher
 
 
-class CuratorAPI:
+class CuratorAPI(WorkTallyMixin):
     """One facade over discovery, probing, policy, and supervision."""
 
     def __init__(
@@ -594,6 +550,7 @@ class CuratorAPI:
             probe_runner=self.probes,
             harness_for=self.harness_for,
         )
+        self.lessons = LessonBook(self.store, redact=_redact_line)
 
     def _quiesce_entry(self, entry: Any) -> None:
         """Router quiesce: interrupt the session a same-route retry left behind."""
@@ -1272,7 +1229,8 @@ class CuratorAPI:
                         rate_source = f"{rep_prov}/{rep_native}"
                     else:
                         rate_source = rep_native or rep_prov or None
-                rate_kind = rate_kind or pricing.get("rate_kind")
+                # "unpriced" was saved before a price for this model was known.
+                rate_kind = pricing.get("rate_kind") if rate_kind in (None, "unpriced") else rate_kind
                 rate_per_1m = {
                     "input": representative.get("price_in_microusd"),
                     "output": representative.get("price_out_microusd"),
@@ -2331,6 +2289,9 @@ class CuratorAPI:
             "attempts": job.get("attempts"),
             "commits": job.get("commits"),
             "last_commit": job.get("last_commit"),
+            "recovery_try": job.get("recovery_try", 0),
+            "continues_at": job.get("continues_at"),
+            "asks_person": job.get("asks_person", False),
             "report_exists": exists,
             "report_summary": self._report_summary(data),
             "is_local_model": is_local_model(job.get("model"), job.get("model_provider_id")),
@@ -2658,6 +2619,33 @@ class CuratorAPI:
                     "rejection": self._rejection_payload(row),
                 }
             )
+
+        # Recovery view: while automatic tries are left, a stopped job must
+        # not look like it asks a person. The fields come from the same rule
+        # the self-recovery loop decides with, never a second copy.
+        recovered = self.store.fetchall(
+            f"SELECT job_id, COUNT(*) AS n FROM job_events WHERE job_id IN ({marks})"
+            " AND type='JOB_RECOVERED' GROUP BY job_id",
+            job_ids,
+        )
+        try_counts = {str(r["job_id"]): int(r["n"]) for r in recovered}
+        now = self.clock()
+        for row in rows:
+            job_id = str(row["id"])
+            row["recovery_try"] = try_counts.get(job_id, 0)
+            row["continues_at"] = None
+            row["asks_person"] = False
+            if row.get("state") in self_recovery.STOPPED_STATES:
+                status = self_recovery.stop_status(
+                    self.store, row, now, alive=self.supervisor._cancel_observer_alive
+                )
+                row["recovery_try"] = status["recovery_try"]
+                row["continues_at"] = (
+                    datetime.fromtimestamp(status["continues_at"], tz=UTC).isoformat()
+                    if status["continues_at"]
+                    else None
+                )
+                row["asks_person"] = status["asks_person"]
         return rows
 
     def _rejection_payload(self, row: dict[str, Any]) -> dict[str, Any] | None:
@@ -2820,6 +2808,9 @@ class CuratorAPI:
                         " work_kept_json=NULL, follow_up_job_id=NULL WHERE id=?",
                         (job_id,),
                     )
+                    # An accepting verdict is a finish: save the numbers before the
+                    # worktree can be cleaned up (brief point 3).
+                    self._record_finish_stats(job_id)
         return {"job_id": job_id, "round": round_number, "decision": decision}
 
     def person_decided(self, job_id: str) -> bool:
@@ -2872,7 +2863,10 @@ class CuratorAPI:
         )
 
         jobs = self.store.fetchall(
-            "SELECT id, worktree, base_sha, privacy FROM jobs WHERE state IN ('awaiting_review','needs_human') ORDER BY created_at"
+            # A failed job whose latest verdict is a person's yes was finished by hand; its folder is often gone.
+            "SELECT id, worktree, base_sha, privacy FROM jobs WHERE state IN ('awaiting_review','needs_human')"
+            " OR (state='failed' AND (SELECT decision FROM reviews WHERE job_id=jobs.id ORDER BY round DESC LIMIT 1)"
+            " IN ('accepted','accepted_with_fixes')) ORDER BY created_at"
         )
 
         # --- discover candidate git repo directories ---------------------
@@ -2923,13 +2917,16 @@ class CuratorAPI:
                 with contextlib.suppress(
                     OSError, subprocess.SubprocessError, subprocess.TimeoutExpired
                 ):
-                    subprocess.run(
+                    fetched = subprocess.run(
                         ["git", "fetch", "--no-tags", "--quiet", "origin"],
                         cwd=str(repo),
                         capture_output=True,
                         text=True,
                         timeout=20,
                     )
+                    if fetched.returncode:
+                        # Unseen, this let new jobs start from code that was days old.
+                        log.warning("no new code for %s: %s", repo.name, (fetched.stderr or "").strip()[:200])
 
         # Base branches that count as "pushed" for reconciliation.
         BASE_REFS = ("origin/main", "origin/microservices")
@@ -3172,6 +3169,125 @@ class CuratorAPI:
         self.store.execute(
             "UPDATE jobs SET state='done', updated_at=? WHERE id=?", (utc_now_iso(), job_id)
         )
+        # Save the commit and line numbers now, while the worktree still exists;
+        # a cleanup that removes the folder must not lose them (brief point 3).
+        self._record_finish_stats(job_id)
+
+    def _compute_work_stats(self, worktree: str, base_sha: str) -> dict[str, Any]:
+        """The job's own git numbers, best-effort; unknown stays unknown.
+
+        Commits are the job's own (no merges, nothing merged in from the main
+        branch, see :mod:`curator.own_changes`). Lines and files are the diff
+        against the comparison point, so a job that merged main is not blamed
+        for main's work. Every value stays ``None`` when git cannot tell us, so
+        the tally shows unknown rather than a misleading zero.
+        """
+        stats: dict[str, Any] = {
+            "commits": None,
+            "lines_added": None,
+            "lines_removed": None,
+            "files_changed": None,
+            "excluded_shas": None,
+        }
+        if not worktree or not base_sha or not Path(worktree).is_dir():
+            return stats
+        folder = Path(worktree)
+
+        def git(*args: str) -> str | None:
+            try:
+                result = subprocess.run(
+                    ["git", *args],
+                    cwd=str(folder),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if result.returncode != 0:
+                return None
+            return result.stdout
+
+        # The base commit must exist here, or the worktree is not the repo we
+        # think it is and nothing below can be trusted.
+        if git("rev-parse", "--verify", "--quiet", f"{base_sha}^{{commit}}") is None:
+            return stats
+        own = own_commits(git, base_sha)
+        stats["commits"] = len(own)
+        merges = git("rev-list", "--merges", f"{base_sha}..HEAD")
+        if merges is not None:
+            stats["excluded_shas"] = merges.split()
+        point = comparison_point(git, base_sha)
+        numstat = git("diff", "--numstat", "-M", point, "HEAD")
+        if numstat is not None:
+            added = removed = files = 0
+            for line in numstat.splitlines():
+                parts = line.split("\t")
+                if len(parts) < 3:
+                    continue
+                files += 1
+                if parts[0] != "-":
+                    added += int(parts[0])
+                if parts[1] != "-":
+                    removed += int(parts[1])
+            stats["lines_added"] = added
+            stats["lines_removed"] = removed
+            stats["files_changed"] = files
+        return stats
+
+    def _work_seconds_for_job(self, job_id: str) -> int | None:
+        """Model seconds a job's attempts account for; None with no attempts."""
+        attempts = self.store.fetchall(
+            "SELECT started_at, ended_at FROM attempts WHERE job_id=?", (job_id,)
+        )
+        if not attempts:
+            return None
+        total = 0
+        for attempt in attempts:
+            started = _parse_work_iso(str(attempt["started_at"]))
+            ended = _parse_work_iso(str(attempt["ended_at"])) if attempt.get("ended_at") else None
+            if ended is None or ended < started:
+                continue
+            total += int((ended - started).total_seconds())
+        return total
+
+    def _record_finish_stats(self, job_id: str) -> None:
+        """Persist finish stats once; a reconfirm never overwrites them."""
+        job = self.store.fetchone(
+            "SELECT worktree, base_sha, commits_on_finish FROM jobs WHERE id=?", (job_id,)
+        )
+        if job is None or job.get("commits_on_finish") is not None:
+            return
+        stats = self._compute_work_stats(str(job.get("worktree") or ""), str(job.get("base_sha") or ""))
+        self.store.save_job_finish_stats(
+            job_id,
+            commits=stats["commits"],
+            lines_added=stats["lines_added"],
+            lines_removed=stats["lines_removed"],
+            files_changed=stats["files_changed"],
+            work_seconds=self._work_seconds_for_job(job_id),
+            excluded_shas=stats["excluded_shas"],
+        )
+
+    def backfill_work_stats(self, limit: int = 15) -> dict[str, int]:
+        """Fill finish stats for older done jobs, in small steps.
+
+        Jobs that finished before the saving existed have nothing to show.
+        The sweep walks a few of them per pass, asks the repository for
+        what it still knows, and marks each job done so it is only tried
+        once. A job whose worktree is gone stays unknown, and the tally
+        shows unknown rather than zero.
+        """
+        backfilled = 0
+        for row in self.store.jobs_needing_work_stats(limit):
+            job_id = str(row["id"])
+            try:
+                self._record_finish_stats(job_id)
+            except Exception:
+                log.exception("curator work stats backfill failed for %s", job_id)
+            self.store.mark_work_stats_backfilled(job_id)
+            backfilled += 1
+        return {"backfilled": backfilled}
 
     # ----------------------------------------------------------- AI review
 
@@ -3191,6 +3307,7 @@ class CuratorAPI:
         commit_sha: str | None = None,
         repo_dir: str | None = None,
         timeout: float = DEFAULT_REVIEWER_TIMEOUT_S,
+        lessons: str = "",
     ) -> str:
         """Run the selected reviewer route and return raw text output.
 
@@ -3214,16 +3331,19 @@ class CuratorAPI:
         from .probes import harness_executor
 
         probe = harness_executor(self.harness, worktree)
-        prompt = build_review_prompt(
-            collect_review_context(
-                worktree,
-                base_sha,
-                brief_path,
-                report_path,
-                commit_sha=commit_sha,
-                repo_dir=repo_dir,
-            )
+        context = collect_review_context(
+            worktree,
+            base_sha,
+            brief_path,
+            report_path,
+            commit_sha=commit_sha,
+            repo_dir=repo_dir,
         )
+        prompt = build_review_prompt({**context, "lessons": lessons})
+        room = int(reviewer_route.get("context_tokens") or 0)
+        if room and str(reviewer_route.get("privacy_class") or "") == "local" and len(prompt) // 3 + 2000 > room:
+            # About 3 characters a token for code, and room for the answer: the proxy would only refuse it.
+            raise RuntimeError(f"the review does not fit into {room} tokens")
         with self._local_probe_guard(reviewer_route):
             result = probe(reviewer_model, prompt, timeout, worktree)
         return getattr(result, "stdout", str(result)) if hasattr(result, "stdout") else str(result)
@@ -3242,6 +3362,38 @@ class CuratorAPI:
         except (OSError, subprocess.TimeoutExpired, LocalProbeBusy, RuntimeError):
             return parse_review_verdict("")
         return parse_review_verdict(str(getattr(result, "stdout", result)))
+
+    def learn_from_reviews(self, questions: int = 2) -> dict[str, Any]:
+        """Let a free online model turn the next reviews into lessons; never a local model."""
+        import tempfile
+
+        from .probes import harness_executor
+
+        def ask(prompt: str) -> str | None:
+            routes = rank_reviewer_routes(self, {"id": "", "privacy": "dev", "kind": "reasoning_planning"}, limit=5)
+            online = [route for route in routes if str(route.get("privacy_class") or "") != "local"]
+            for route in online[:2]:
+                with tempfile.TemporaryDirectory(prefix="curator-lessons-") as folder:
+                    try:
+                        result = harness_executor(self.harness, folder)(
+                            self._reviewer_route_model(route), prompt, RESTATE_TIMEOUT_S, folder
+                        )
+                    except (OSError, subprocess.TimeoutExpired, RuntimeError) as exc:
+                        log.info("lessons: %s did not answer: %s", route.get("native_id"), type(exc).__name__)
+                        continue
+                answer = str(getattr(result, "stdout", result) or "")
+                if answer.strip():
+                    return answer
+            return None
+
+        report: dict[str, Any] = {"retired": self.lessons.retire_old(), "learned": []}
+        for _ in range(questions):
+            step = self.lessons.learn(ask)
+            report["learned"].append(step)
+            if not step["reviews"]:
+                break
+        report["rewritten"] = self.lessons.rewrite_one(ask)
+        return report
 
     def _find_repo_dir_containing(self, commit_sha: str) -> str | None:
         """Resolve a repo dir from CURATOR_WORKTREE_ROOTS that contains commit_sha."""
@@ -3403,7 +3555,8 @@ class CuratorAPI:
             self.store.append_event(
                 job_id,
                 "AI_REVIEW_APPROVED",
-                {"reviewer_model": reviewer_model, "summary": summary, "commit_sha": commit_sha},
+                {"reviewer_model": reviewer_model, "summary": summary, "commit_sha": commit_sha,
+                 "seconds": verdict.get("seconds")},
             )
             self._set_state_done(job_id)
             return {
@@ -3413,118 +3566,10 @@ class CuratorAPI:
                 "commit_sha": commit_sha,
             }
 
-        if verdict["verdict"] == "rejected":
-            # AI reviewer rejected: record the reason, keep the work, and either
-            # continue automatically (like a fixup) or escalate to a person.
-            round_number = self._next_review_round(job_id)
-            reason = verdict.get("summary") or (verdict.get("issues") or [{}])[0].get("detail", "") or "rejected by AI"
-            issues = verdict.get("issues") or []
-
-            # Record the AI rejection in reviews table (reason always present).
-            note = f"[AI rejected by {reviewer_model}] {reason}"
-            self.store.execute(
-                "INSERT INTO reviews (job_id, round, decision, diff_sha, reviewer_route_id, ci_evidence_json, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (job_id, round_number, "rejected", commit_sha, reviewer_route_id,
-                 json.dumps({"note": note}), utc_now_iso()),
-            )
-            self.store.append_event(
-                job_id,
-                "AI_REVIEW_REJECTED",
-                {"reviewer_model": reviewer_model, "reason": reason, "issues": issues, "summary": verdict.get("summary") or ""},
-            )
-
-            # Persist rejection facts on the job row so the reason/work are never
-            # lost. The payload is only surfaced while state == 'rejected'.
-            now = utc_now_iso()
-            self.store.execute(
-                "UPDATE jobs SET rejection_reason=?, rejection_by=?, rejection_at=?, work_kept_json=?, updated_at=?"
-                " WHERE id=?",
-                (reason, f"ai:{reviewer_model}", now, self._work_snapshot_json(job_id), now, job_id),
-            )
-
-            # Count prior AI fixup rounds for this job.
-            prior_rounds = 0
-            for event in self.store.events(job_id):
-                if event["type"] == "AI_FIXUP_QUEUED" or event.get("payload", {}).get("fixup_round"):
-                    prior_rounds = max(prior_rounds, int((event.get("payload") or {}).get("fixup_round") or 0))
-
-            # Auto-continue with the rejection reason under the round limit.
-            if auto_fixup and prior_rounds < max_fixup_rounds and on_queue_fixup is not None and worktree:
-                # Keep uncommitted work before the next worker takes over.
-                try:
-                    status = subprocess.run(
-                        ["git", "-C", worktree, "status", "--porcelain"],
-                        capture_output=True, text=True, timeout=30,
-                    )
-                    if status.stdout.strip():
-                        subprocess.run(["git", "-C", worktree, "add", "-A", "."], capture_output=True, timeout=30)
-                        subprocess.run(
-                            ["git", "-C", worktree, "commit", "--allow-empty", "-m", "WIP: rejected by reviewer"],
-                            capture_output=True, text=True, timeout=60,
-                        )
-                except Exception:
-                    pass
-
-                fixup_round = prior_rounds + 1
-                # Follow-up brief: rejection reason first, then the concrete issues.
-                brief_path_out = str(Path(worktree) / ".curator-reports" / f"fixup-round-{fixup_round}.md")
-                lines = [
-                    "## AI-rejected job",
-                    "",
-                    f"Reason: {reason}",
-                    "",
-                ]
-                if issues:
-                    lines.append("**Issues:**")
-                    for i, issue in enumerate(issues, 1):
-                        sev = (issue or {}).get("severity", "medium")
-                        f = (issue or {}).get("file", "general")
-                        d = (issue or {}).get("detail", "")
-                        lines.append(f"{i}. [{sev}] {f}: {d}")
-                    lines.append("")
-                lines.append(f"**Reviewer:** {reviewer_model}")
-                lines.append("")
-                lines.append("Continue in this same worktree and session. Fix the issues above, then finish the original brief.")
-                lines.append("")
-                reject_verdict = {"verdict": "rejected", "summary": reason, "issues": issues}
-                write_fixup_brief(job, reviewer_model, reject_verdict, brief_path_out)
-                original = Path(brief_path_out).read_text(encoding="utf-8", errors="replace")
-                Path(brief_path_out).write_text("\n".join(lines) + "\n" + original, encoding="utf-8")
-
-                self.store.append_event(
-                    job_id,
-                    "AI_FIXUP_QUEUED",
-                    {
-                        "reviewer_model": reviewer_model,
-                        "fixup_round": fixup_round,
-                        "issues": issues,
-                        "brief": brief_path_out,
-                        "rejected": True,
-                    },
-                )
-                on_queue_fixup(job, brief_path_out, fixup_round)
-                return {
-                    "status": "fixup_queued",
-                    "round": fixup_round,
-                    "issues": issues,
-                    "reviewer_model": reviewer_model,
-                    "rejected": True,
-                }
-
-            # Escalate to human review: mark rejected with the reason kept.
-            self.store.execute(
-                "UPDATE jobs SET state='rejected', updated_at=? WHERE id=?",
-                (now, job_id),
-            )
-            return {
-                "status": "issues_noted",
-                "reviewer_model": reviewer_model,
-                "verdict": "rejected",
-                "issues": issues,
-                "summary": reason,
-            }
-
+        # Issues found (or an AI rejection, which is handled the same way):
+        # record the findings and queue a fixup when allowed. Only a person's
+        # verdict makes a job rejected; an AI rejection stays in awaiting_review
+        # for a stronger reviewer or a person when the fixup limit is reached.
         # Issues found: record ai_issues_found and emit findings.
         issues = verdict.get("issues") or []
         summary = verdict.get("summary") or ""
@@ -3541,7 +3586,8 @@ class CuratorAPI:
         self.store.append_event(
             job_id,
             "AI_REVIEW_FINDINGS",
-            {"reviewer_model": reviewer_model, "verdict": verdict["verdict"], "summary": summary, "issues": issues},
+            {"reviewer_model": reviewer_model, "verdict": verdict["verdict"], "summary": summary, "issues": issues,
+             "seconds": verdict.get("seconds")},
         )
 
         # Count prior AI fixup rounds for this job.
@@ -3554,6 +3600,10 @@ class CuratorAPI:
             fixup_round = prior_rounds + 1
             brief_path_out = str(Path(worktree) / ".curator-reports" / f"fixup-round-{fixup_round}.md")
             write_fixup_brief(job, reviewer_model, verdict, brief_path_out)
+            if verdict.get("verdict") == "rejected":
+                reason = (verdict.get("summary") or "").strip() or "rejected by AI reviewer"
+                original = Path(brief_path_out).read_text(encoding="utf-8", errors="replace")
+                Path(brief_path_out).write_text(f"Reason: {reason}\n\n{original}", encoding="utf-8")
             self.store.append_event(
                 job_id,
                 "AI_FIXUP_QUEUED",
@@ -3740,6 +3790,7 @@ class CuratorAPI:
                 reviewer_model = self._reviewer_route_model(candidate)
                 if not reviewer_model:
                     continue
+                review_started = time.monotonic()
                 try:
                     raw = self._run_reviewer(
                         candidate,
@@ -3749,7 +3800,8 @@ class CuratorAPI:
                         base_sha,
                         commit_sha=commit_sha,
                         repo_dir=effective_repo_dir,
-                        timeout=DEFAULT_REVIEWER_TIMEOUT_S,
+                        timeout=reviewer_timeout(self.store, reviewer_model),
+                        lessons=self.lessons.prompt_for_reviewer(job_id),
                     )
                 except OSError as exc:
                     # OSError at launch (e.g., errno 7 "Argument list too long") is a Curator
@@ -3791,6 +3843,8 @@ class CuratorAPI:
                     )
                     tried.append({"model": reviewer_model, "error": "unparseable"})
                     continue
+                self.lessons.record_broken(job_id, verdict.get("lessons_broken"))
+                verdict["seconds"] = round(time.monotonic() - review_started, 1)
                 # A valid verdict: proceed as before and stop trying candidates.
                 handled = self._handle_reviewer_verdict(
                     job,
@@ -3908,16 +3962,15 @@ class CuratorAPI:
         self.supervisor.emit(
             job_id,
             "CAPABLE_MODEL_RECHECK",
-            {
-                "job_id": job_id,
-                "reason": reason,
-                "catalog_refreshed": refreshed,
-                "refresh_throttled": cooldown_left > 0,
-                "capable_routes": [candidate.route.get("native_id") for candidate in selection.ranked],
-                "excluded": [item.as_dict() for item in selection.excluded],
-                "found": bool(selection.ranked),
-                "group_with_capacity": free_group,
-            },
+            recheck_event_payload(
+                job_id,
+                reason,
+                refreshed,
+                cooldown_left > 0,
+                [candidate.as_dict() for candidate in selection.ranked],
+                [item.as_dict() for item in selection.excluded],
+                free_group,
+            ),
         )
         return selection
 
@@ -3976,13 +4029,13 @@ class CuratorAPI:
         supervisor.emit(
             job_id,
             "SELECTION",
-            {
-                "selection_id": selection.selection_id,
-                "ranked": [candidate.route.get("native_id") for candidate in selection.ranked],
-                "excluded": [item.as_dict() for item in selection.excluded],
-                "paid_disposition": selection.paid_disposition,
-                "reasons": selection.reasons,
-            },
+            selection_event_payload(
+                selection.selection_id,
+                [candidate.as_dict() for candidate in selection.ranked],
+                [item.as_dict() for item in selection.excluded],
+                selection.paid_disposition,
+                selection.reasons,
+            ),
         )
         if not selection.ranked:
             # One final fresh recheck of all capable models before declaring
@@ -4116,3 +4169,9 @@ class CuratorAPI:
         from .scoring import KINDS
 
         return list(KINDS)
+
+    # ---------------------------------------------------------------- work done
+    # The tally is computed from the source of truth (jobs, job_events,
+    # attempts, reviews) on every read. Nothing is materialised, so a job that
+    # changes state can never leave a stale aggregate behind, and a number
+    # that was never saved stays None: unknown, not zero.

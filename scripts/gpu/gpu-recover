@@ -1,0 +1,16 @@
+#!/bin/bash
+# Reload nvdriver without restarting the machine. The desktop runs on the Ryzen graphics and is not touched.
+exec 8>/run/gpu-recover.lock; flock -n 8 || { echo "already running"; exit 0; }
+P100=$(lspci -D | awk '/P100/{print $1; exit}')
+docker inspect wide-test >/dev/null 2>&1 && { echo "a benchmark is running"; exit 1; }
+RUN=$(docker ps --format '{{.Names}}' | grep -xE 'llama-server|llama-server-vision|llama-server-prism|sd-server|audio-server|alpaca-telemetry|benchmark-runner')
+back(){ [ -z "$RUN" ] || docker start $RUN >/dev/null; }; trap back EXIT
+[ -z "$RUN" ] || docker stop -t 8 $RUN >/dev/null; sleep 2
+left=$(nvidia-smi --query-compute-apps=pid,name --format=csv,noheader 2>/dev/null); [ -z "$left" ] || { echo "the cards are still in use: $left"; exit 1; }
+sync; systemctl stop nvdriver-devnodes
+for m in nvidia_rs_drm nvidia_rs_modeset; do grep -q "^$m " /proc/modules && timeout 25 modprobe -r $m; done
+for d in /sys/bus/pci/drivers/nvidia_rs/0000:*; do [ -e "$d" ] && echo "${d##*/}" > /sys/bus/pci/drivers/nvidia_rs/unbind; done
+sleep 2; timeout 40 modprobe -r nvidia_rs || echo "the driver did not unload"
+timeout 40 modprobe nvidia_rs; systemctl restart nvdriver-devnodes nvdriver-cdi; systemctl restart p100-power-limit; sleep 6
+nvidia-smi --query-gpu=name,clocks.sm,power.limit --format=csv,noheader
+[[ "$(nvidia-smi -i "$P100" --query-gpu=clocks.sm --format=csv,noheader)" == *MHz ]] && echo "recovered" || { echo "NOT recovered"; exit 1; }

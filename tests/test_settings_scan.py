@@ -1,6 +1,7 @@
 """Unit tests for settings_scan.py (resource-guided smart-guess engine)."""
 
 import configparser
+import sys
 
 import pytest
 
@@ -690,3 +691,41 @@ def test_hill_neighbors_adds_layer_split_only_when_multi_gpu():
     splits = [n for n in dual if n.get("split-mode") == "layer"]
     assert [s["tensor-split"] for s in splits] == ["0.33,0.67", "0.40,0.60"]
     assert all(s["main-gpu"] == "0" for s in splits)
+
+
+# ---------- no readable GPU: the scan refuses to guess a VRAM size ----------
+
+
+def test_scan_stops_without_a_readable_gpu_before_touching_any_model(monkeypatch, tmp_path, capsys):
+    """No card can be read: main() exits non-zero with a clear message, before
+    isolation (which evicts other models) and before any model is changed or
+    tested."""
+    ini = tmp_path / "models.ini"
+    ini_text = "[demo-model--q4_k_m]\nctx-size = 65536\n"
+    ini.write_text(ini_text)
+    monkeypatch.setattr(settings_scan, "INI", ini)
+    monkeypatch.setattr(settings_scan, "SCAN_LOCK", tmp_path / ".settings-scan.lock")
+    monkeypatch.setattr(settings_scan, "OUT", tmp_path / "settings_scan.json")
+    monkeypatch.setattr(sys, "argv", ["settings_scan.py"])
+
+    class FakeOut:
+        stdout = ""  # nvidia-smi sees no card
+
+    monkeypatch.setattr(settings_scan.subprocess, "run", lambda *a, **k: FakeOut())
+
+    def _no_isolation(*_a, **_k):
+        raise AssertionError("isolation ran although no card could be read")
+
+    monkeypatch.setattr(settings_scan.httpx, "post", _no_isolation)
+
+    with pytest.raises(SystemExit) as excinfo:
+        settings_scan.main()
+
+    assert excinfo.value.code == 1
+    message = capsys.readouterr().out
+    assert "ERROR" in message and "VRAM" in message
+    # Nothing changed or tested: the ini is untouched, no results were written,
+    # and the scan lock was released on the way out.
+    assert ini.read_text() == ini_text
+    assert not (tmp_path / "settings_scan.json").exists()
+    assert not (tmp_path / ".settings-scan.lock").exists()

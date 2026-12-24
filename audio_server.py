@@ -229,6 +229,7 @@ _state: dict[str, object] = {
     "music_busy": False,  # a music job is running (the GPU model must stay)
 }
 _lock = asyncio.Lock()
+_pairing_tasks: set = set()  # keeps running background searches from being garbage collected
 
 app_start = time.time()
 app = FastAPI(title="alpaca-audio-server")
@@ -292,6 +293,49 @@ def _empty_cache() -> None:
         logger.debug(f"empty_cache failed: {e}")
 
 
+#: What Kokoro needs free on the card before it moves back there: its weights plus one long sentence.
+TTS_ROOM_MB = 1500
+
+
+def _card_is_full(error: BaseException) -> bool:
+    return "out of memory" in str(error).lower()
+
+
+def _speak(pipe, text: str, **options) -> list:
+    """The sound of `text`, one array per piece. A full card makes speech slower, never silent.
+
+    The language model shares the card and is loaded again while people talk. Without room there the voice
+    assistant said nothing at all; on the processor a sentence takes about as long as saying it.
+    """
+    import numpy as np
+
+    def run() -> list:
+        return [np.asarray(r.audio, dtype=np.float32) for r in pipe(text, **options)
+                if getattr(r, "audio", None) is not None]
+
+    model = getattr(pipe, "model", None)
+    if getattr(getattr(model, "device", None), "type", None) == "cpu" and _device() == "cuda":
+        free, _ = _free_vram_mb()
+        if free is not None and free >= TTS_ROOM_MB:
+            model.to("cuda")
+            logger.info("[audio] room on the card again, speech is back there")
+    try:
+        return run()
+    except RuntimeError as error:
+        if not _card_is_full(error):
+            raise
+    _empty_cache()
+    try:
+        return run()
+    except RuntimeError as error:
+        if model is None or not _card_is_full(error):
+            raise
+    logger.warning("[audio] no room on the card, this speech runs on the processor")
+    model.to("cpu")
+    _empty_cache()
+    return run()
+
+
 async def _unload_model(name: str) -> bool:
     """Drop a loaded model and release its CUDA memory. Returns True if it was loaded."""
     async with _lock:
@@ -337,7 +381,14 @@ async def _ensure_model(name: str):
             def _load_tts():
                 from kokoro import KPipeline
 
-                return KPipeline(lang_code="a", repo_id=TTS_MODEL_ID)  # 'a' = American English
+                try:
+                    return KPipeline(lang_code="a", repo_id=TTS_MODEL_ID)  # 'a' = American English
+                except RuntimeError as error:
+                    if not _card_is_full(error):
+                        raise
+                logger.warning("[audio] no room on the card, the speech model starts on the processor")
+                _empty_cache()
+                return KPipeline(lang_code="a", repo_id=TTS_MODEL_ID, device="cpu")
 
             _state["tts"] = await asyncio.to_thread(_load_tts)
             last_used3: dict[str, float] = _state["last_used"]  # type: ignore[assignment]
@@ -498,6 +549,36 @@ async def api_voices_list():
     return {"voices": voice_clone.list_profiles()}
 
 
+def _base_voice_renderer(pipe, sr: int):
+    import numpy as np
+
+    def render(script: str, in_voice: str):
+        return np.concatenate(_speak(pipe, script, voice=in_voice, speed=1.0)), sr
+
+    return render
+
+
+async def _measure_base_voices(pid: str, tau: float) -> None:
+    """Try every base voice for a cloned speaker, letting other speech in between two of them.
+
+    The results are kept on disk, so `pair_base_voice` afterwards only reads and ranks them. Done under
+    one lock, this search kept the assistant from saying anything for more than three minutes.
+    """
+    for voice in KOKORO_VOICES:
+        try:
+            if voice_clone.get_profile(pid).get("pinned_base_voice"):
+                return
+            pipe = await _ensure_model("tts")
+            async with _lock:
+                await asyncio.to_thread(
+                    voice_clone.converted_voice_f0, pid, voice, _base_voice_renderer(pipe, 24000), tau
+                )
+        except KeyError:
+            return  # The voice was deleted in the meantime.
+        except Exception as exc:
+            logger.warning(f"[audio] could not try base voice {voice} for {pid}: {exc}")
+
+
 @app.post("/api/voices")
 async def api_voices_create(request: Request):
     """{name, consent: true, recordings: [{prompt_id, audio_b64}]} -> profile with quality report."""
@@ -524,6 +605,10 @@ async def api_voices_create(request: Request):
         return JSONResponse({"error": f"custom voice creation failed: {e}"}, status_code=500)
     finally:
         _empty_cache()
+    # Find the base voice that suits this speaker now, so the first narration does not wait for it.
+    search = asyncio.create_task(_measure_base_voices(meta["id"], voice_clone.DEFAULT_TAU))
+    _pairing_tasks.add(search)
+    search.add_done_callback(_pairing_tasks.discard)
     return {"voice": meta}
 
 
@@ -780,17 +865,11 @@ async def api_tts(request: Request):
         pairing: dict | None = None
 
         def _synth(sentence: str):
-            out = []
-            for result in pipe(sentence, voice=voice, speed=speed, split_pattern=None):
-                audio = getattr(result, "audio", None)
-                if audio is not None:
-                    out.append(np.asarray(audio, dtype=np.float32))
-            return out
+            return _speak(pipe, sentence, voice=voice, speed=speed, split_pattern=None)
 
-        def _render(script: str, in_voice: str):
-            chunks = [np.asarray(r.audio, dtype=np.float32) for r in pipe(script, voice=in_voice, speed=1.0)
-                      if getattr(r, "audio", None) is not None]
-            return np.concatenate(chunks), sr
+        _render = _base_voice_renderer(pipe, sr)
+        if clone_meta and not voice:
+            await _measure_base_voices(clone_id, clone_tau)
 
         # Synthesize sentence by sentence so Kokoro never splits mid-sentence at
         # its token limit, then join with controlled pauses and short fades.

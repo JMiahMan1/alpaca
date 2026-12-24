@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -376,11 +377,11 @@ PROXY_CO_RESIDENT_SD = os.getenv("PROXY_CO_RESIDENT_SD", "").strip().lower() in 
 ROUTER_MODELS_URL = f"{LLAMA_SERVER_URL}/models"
 ROUTER_MODELS_DIR = os.getenv("ROUTER_MODELS_DIR", "/router-models")
 LLAMA_SERVER_CONNECT_TIMEOUT_SECONDS = float(os.getenv("LLAMA_SERVER_CONNECT_TIMEOUT_SECONDS", "60"))
-LLAMA_SERVER_READ_TIMEOUT_SECONDS = os.getenv("LLAMA_SERVER_READ_TIMEOUT_SECONDS", "600").strip()  # Default to 600s
+LLAMA_SERVER_READ_TIMEOUT_SECONDS = os.getenv("LLAMA_SERVER_READ_TIMEOUT_SECONDS", "2400").strip()  # above the longest _first_answer_budget
 # First-response watchdog for proxied chat completions. An engine that accepts a
 # request but never answers (wedged generation, stalled decode) must fail the
 # caller within this budget instead of parking the slot and every queued request
-# behind it indefinitely. Mirrors LLAMA_SERVER_READ_TIMEOUT_SECONDS semantics:
+# behind it indefinitely. A long prompt gets more (_first_answer_budget). Mirrors LLAMA_SERVER_READ_TIMEOUT_SECONDS semantics:
 # '', 'none', or '0' disables it (a startup warning is logged, because the proxy
 # then has no bound at all on a wedged engine response).
 _upstream_watchdog_raw = os.getenv("PROXY_UPSTREAM_RESPONSE_TIMEOUT_S", "600").strip()
@@ -461,6 +462,7 @@ def vision_gpu_mode() -> str:
 # enters these sets, so it stays invisible to every GPU policy.
 _vision_gpu_residents: set[str] = set()
 _vision_gpu_sections: dict[str, str] = {}
+_vision_choice_made = False  # True once this process chose a variant itself
 
 
 def _vision_variant_key(model_id: str) -> str:
@@ -493,6 +495,91 @@ def forget_vision_variant(backend_model: str) -> None:
 def vision_variant_for(backend_model: str) -> str:
     """Whether a vision model is currently running from its hidden GPU preset."""
     return "gpu" if backend_model in _vision_gpu_residents else "cpu"
+
+
+class VisionVariantTransport(httpx.AsyncBaseTransport):
+    """Speaks to the vision router with the preset that is really in use.
+
+    The router lists a vision model twice: ``name`` (processor) and ``name@gpu``. Everything else
+    in the proxy uses the public ``name``. Requests to the vision router get the ``@gpu`` name while
+    that variant is chosen, and the model list shows one entry with the state of the copy in use.
+    """
+
+    def __init__(self, inner: httpx.AsyncBaseTransport):
+        self._inner = inner
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        target = httpx.URL(VISION_LLAMA_SERVER_URL)
+        if (request.url.host, request.url.port) != (target.host, target.port):
+            return await self._inner.handle_async_request(request)
+        listing = request.method == "GET" and request.url.path.rstrip("/").endswith("/models")
+        response = await self._inner.handle_async_request(await self._with_variant(request))
+        if not listing or response.status_code != 200:
+            return response
+        body = await response.aread()
+        await response.aclose()
+        with suppress(ValueError):
+            body = json.dumps(merge_vision_variants(json.loads(body))).encode()
+        headers = [
+            (k, v) for k, v in response.headers.items()
+            if k.lower() not in ("content-length", "content-encoding", "transfer-encoding")
+        ]
+        return httpx.Response(200, headers=headers, content=body, extensions=response.extensions)
+
+    async def _with_variant(self, request: httpx.Request) -> httpx.Request:
+        url, content = request.url, await request.aread()
+        name = url.params.get("model")
+        if name and vision_variant_for(name) == "gpu":
+            url = url.copy_set_param("model", name + GPU_VARIANT_SUFFIX)
+        if content:
+            with suppress(ValueError):
+                payload = json.loads(content)
+                name = payload.get("model") if isinstance(payload, dict) else None
+                if isinstance(name, str) and vision_variant_for(name) == "gpu":
+                    payload["model"] = name + GPU_VARIANT_SUFFIX
+                    content = json.dumps(payload).encode()
+        headers = [(k, v) for k, v in request.headers.multi_items() if k.lower() != "content-length"]
+        return httpx.Request(request.method, url, headers=headers, content=content, extensions=request.extensions)
+
+
+def merge_vision_variants(listing: Any) -> Any:
+    """One entry per vision model, carrying the state of the copy in use."""
+    entries = listing.get("data") if isinstance(listing, dict) else None
+    if not isinstance(entries, list):
+        return listing
+    twins = {str(e.get("id"))[: -len(GPU_VARIANT_SUFFIX)]: e for e in entries
+             if str(e.get("id")).endswith(GPU_VARIANT_SUFFIX)}
+    merged = []
+    for entry in entries:
+        name = str(entry.get("id"))
+        if name.endswith(GPU_VARIANT_SUFFIX) and any(e.get("id") == name[: -len(GPU_VARIANT_SUFFIX)] for e in entries):
+            continue
+        twin = twins.get(name)
+        if twin is not None:
+            loaded = (twin.get("status") or {}).get("value") in ("loaded", "loading")
+            # After a proxy restart the choice is forgotten while the copy still runs: take it up again.
+            if loaded and not _vision_choice_made:
+                _vision_gpu_residents.add(name)
+                _vision_gpu_sections[name] = GPU_VARIANT_SUFFIX
+            if vision_variant_for(name) == "gpu":
+                entry = dict(entry, status=twin.get("status"), **({"meta": twin["meta"]} if "meta" in twin else {}))
+        merged.append(entry)
+    return dict(listing, data=merged)
+
+
+def router_transport(**options: Any) -> httpx.AsyncBaseTransport:
+    """How every request to a router leaves the proxy, from the shared client and short-lived ones."""
+    return VisionVariantTransport(httpx.AsyncHTTPTransport(**options))
+
+
+def new_router_client() -> httpx.AsyncClient:
+    """The shared HTTP client for the llama.cpp routers."""
+    limits = httpx.Limits(max_connections=64, max_keepalive_connections=16)
+    return httpx.AsyncClient(timeout=upstream_timeout(), transport=router_transport(limits=limits))
+
 
 # Each spec names module globals rather than snapshotting their values: tests
 # (and runtime config) patch LLAMA_SERVER_URL / ROUTER_MODELS_DIR / the Prism
@@ -652,6 +739,79 @@ def gpu_engines() -> tuple[str, ...]:
     return tuple(e for e in VALID_ENGINES if engine_uses_gpu(e))
 
 
+# --------------------------------------------------------------------------- which card an engine uses
+# With two cards, "one resident model" is a rule per card, not per machine. Each container is told
+# its cards through CUDA_VISIBLE_DEVICES when it starts, so that is where the answer is read; nothing
+# here names a card or a size. An unreadable answer means "shares with everyone": the old, safe rule.
+SD_ENGINE = "sd"
+CARDS_CACHE_TTL_S = float(os.getenv("PROXY_CARDS_CACHE_TTL_S", "60"))
+_container_cards_cache: dict[str, tuple[float, frozenset[str] | None]] = {}
+# Driver installs that keep nvidia-smi outside the usual path are found as well.
+_NVIDIA_SMI = 'PATH="$PATH:$(echo /opt/nvidia*/bin | tr " " ":")"; exec nvidia-smi "$@"'
+
+
+def nvidia_smi_command(container: str, *args: str) -> list[str]:
+    """The command that runs nvidia-smi inside a container."""
+    return ["docker", "exec", container, "sh", "-c", _NVIDIA_SMI, "nvidia-smi", *args]
+
+
+def parse_visible_cards(environ: str) -> frozenset[str] | None:
+    """Card ids from a process environment; None when they cannot be compared safely."""
+    for item in environ.split("\0"):
+        name, _, value = item.partition("=")
+        if name == "CUDA_VISIBLE_DEVICES":
+            cards = [card.strip() for card in value.split(",") if card.strip()]
+            if all(card.startswith("GPU-") for card in cards):
+                return frozenset(cards)
+            return None
+    return None
+
+
+async def _read_container_environ(container: str) -> str | None:
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "docker", "exec", container, "cat", "/proc/1/environ",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        return stdout.decode(errors="replace") if proc.returncode == 0 else None
+    except Exception as exc:
+        logger.debug(f"Cards of {container} unreadable: {exc}")
+        return None
+
+
+async def engine_cards(engine: str) -> frozenset[str] | None:
+    """The cards an engine (or the image server) uses, or None when unknown."""
+    container = _SD_CONTAINER if engine == SD_ENGINE else container_for_engine(engine)
+    cached = _container_cards_cache.get(container)
+    now = time.monotonic()
+    if cached and now - cached[0] < CARDS_CACHE_TTL_S:
+        return cached[1]
+    environ = await _read_container_environ(container)
+    cards = parse_visible_cards(environ) if environ is not None else None
+    if cards is None:
+        _container_cards_cache.pop(container, None)
+        return None
+    _container_cards_cache[container] = (now, cards)
+    return cards
+
+
+async def engines_share_a_card(first: str, second: str) -> bool:
+    """Whether two engines can compete for the same graphics memory."""
+    one, two = await engine_cards(first), await engine_cards(second)
+    return one is None or two is None or bool(one & two)
+
+
+def _sum_for_cards(output: str, cards: frozenset[str] | None) -> int | None:
+    """Sum the values of ``uuid, MiB`` lines for these cards (all of them when unknown)."""
+    rows = [[part.strip() for part in line.split(",")] for line in output.splitlines() if line.strip()]
+    values = [int(row[1]) for row in rows if len(row) == 2 and (cards is None or row[0] in cards)]
+    return sum(values) if values else None
+
+
 # --------------------------------------------------------------------------- shared CPU sampling
 # /admin/system and the auto-mode vision decision must see the SAME CPU reading.
 # psutil.cpu_percent(interval=None) measures since its previous call, so a lone
@@ -809,9 +969,13 @@ async def _choose_vision_variant(backend_model: str, engine: str, entry: dict | 
     if backend_model in _vision_gpu_residents:
         return "gpu", "already loaded on GPU"
 
-    residents = await _gpu_engine_residents()
+    residents = [
+        entry
+        for entry in await _gpu_engine_residents()
+        if await engines_share_a_card(engine, entry.get("_engine") or ENGINE_MAIN)
+    ]
     if not residents:
-        free_mib = await _get_available_vram_mib()
+        free_mib = await _get_available_vram_mib(engine)
         needed_mib = _vision_model_file_mib(backend_model, engine, entry)
         free_budget = int(free_mib * 0.90) if free_mib is not None else None
         if free_budget is not None and needed_mib + _VRAM_OVERHEAD_MIB <= free_budget:
@@ -1400,6 +1564,7 @@ PRIORITY_KEEPER = -10     # Prompt-keeper warmups (yields immediately to all rea
 PRIORITY_LOW = 0          # Background Raven missions, trainer, benchmarks, coding agents
 PRIORITY_NORMAL = 50      # Standard interactive chat, librarian queries
 PRIORITY_HIGH = 100       # Voice commands, home automation, quick control
+PRIORITY_VOICE = 110      # Somebody is talking to the house: ahead of everything but an emergency
 PRIORITY_CRITICAL = 200   # Emergency (SOS, security alerts)
 
 PRIORITY_NAMES = {
@@ -1415,6 +1580,8 @@ HIGH_PRIORITY_QUEUE_RESERVE = max(1, int(os.getenv("PROXY_HIGH_PRIORITY_QUEUE_RE
 
 _CRITICAL_PRIORITY_SOURCES = ("emergency", "/sos", "shared-llm/critical", "security-alert")
 _HIGH_PRIORITY_SOURCES = ("voice/", "shared-llm/voice", "homehub/voice", "alexa", "echo")
+# Readers of the Bible, a devotional or a study: behind the voice assistant, ahead of the rest.
+_BIBLE_PRIORITY_SOURCES = ("shared-llm/bible", "shared-llm/devotional", "shared-llm/beloved")
 _LOW_PRIORITY_SOURCES = (
     "shared-llm/raven",
     "shared-llm/trainer",
@@ -1433,6 +1600,7 @@ _LOW_PRIORITY_SOURCES = (
 
 _slot_waiter_seq = itertools.count()
 # Per-task request priority inherited by ensure_model / swap drain without changing call signatures.
+_CURRENT_INFLIGHT: contextvars.ContextVar[Any] = contextvars.ContextVar("alpaca_inflight", default=None)
 _CURRENT_REQUEST_PRIORITY: contextvars.ContextVar[int] = contextvars.ContextVar(
     "_CURRENT_REQUEST_PRIORITY", default=PRIORITY_NORMAL
 )
@@ -1456,7 +1624,23 @@ _last_slot_admit_ts: dict[str, float] = {}
 # Count of requests blocked waiting to acquire router_model_lock, keyed by backend_model.
 # Subtracted from queued_requests in _ensure_model_impl's swap drain wait so a request
 # waiting for router_model_lock cannot deadlock the holder waiting for queued_requests == 0.
+# A request waiting for a picture to finish is counted here too: the picture waits for the
+# model's own requests first, so counting it as queued would make the two wait for each other.
 _waiting_for_router_lock: dict[str, int] = {}
+
+
+@asynccontextmanager
+async def _not_blocking_a_swap(backend_model: str | None):
+    """While inside, this queued request does not hold up a swap of ``backend_model``."""
+    if not backend_model:
+        yield
+        return
+    _waiting_for_router_lock[backend_model] = _waiting_for_router_lock.get(backend_model, 0) + 1
+    try:
+        await _notify_active_lock_safe()
+        yield
+    finally:
+        _waiting_for_router_lock[backend_model] = max(0, _waiting_for_router_lock.get(backend_model, 0) - 1)
 
 # Pre-emption: when a HIGH/CRITICAL request needs a slot, abort in-flight LOW requests on
 # the same backend so voice/automation traffic is not stuck behind background work.
@@ -1675,6 +1859,7 @@ def register_inflight_request(
     )
     with _inflight_lock:
         _inflight_by_backend.setdefault(backend_model, {})[request_id] = entry
+    _CURRENT_INFLIGHT.set(entry)
     return entry
 
 
@@ -1746,6 +1931,63 @@ def preempt_low_requests(
     return aborted
 
 
+def keeps_last_lane_free(total: int, free: int, priority: int, is_prompt_keeper: bool = False) -> bool:
+    """True when background work must wait because it would take a model's last free lane.
+
+    A model with several lanes keeps one for people: a question to the voice assistant then
+    starts at once instead of waiting for, or cancelling, a long coding task. A benchmark
+    that has the model to itself may use them all.
+    """
+    if is_prompt_keeper or priority > PRIORITY_LOW or total < 2 or _benchmark_exclusive_active():
+        return False
+    return free <= 1
+
+
+def _is_bible_source(source: str) -> bool:
+    return any(tok in source.lower() for tok in _BIBLE_PRIORITY_SOURCES)
+
+
+def lane_for_request(backend_model: str | None) -> int | None:
+    """The lane this request asks for on a model with two of them; None leaves it to the engine.
+
+    Left to itself the engine gives a new task the lane that was idle longest, which can be the one that
+    remembers the voice assistant's long system prompt. Reading that again takes half a minute. So
+    background work always has the last lane, and everyone else the first one while it is free.
+    """
+    if _slot_capacity_cache.get(backend_model or "") != 2:
+        return None
+    if _CURRENT_REQUEST_PRIORITY.get() == PRIORITY_LOW:
+        return 1
+    own = _CURRENT_INFLIGHT.get()
+    with _inflight_lock:
+        others = [e for e in _inflight_by_backend.get(backend_model, {}).values() if e is not own]
+    if not others and _is_bible_source(_CURRENT_REQUEST_SOURCE.get()):
+        return 1  # its own long prompt, so the voice assistant's stays where it is
+    return None if any(e.priority != PRIORITY_LOW for e in others) else 0
+
+
+def use_own_lane(payload: dict, backend_model: str | None) -> dict:
+    lane = lane_for_request(backend_model)
+    if lane is not None:
+        payload["id_slot"] = lane
+    return payload
+
+
+def _only_background_work(own_queued: int = 0) -> bool:
+    """True when all that runs or waits is background work, and each busy model still has a free lane."""
+    for backend, running in active_requests.items():
+        if running <= 0:
+            continue
+        with _inflight_lock:
+            background = sum(e.priority == PRIORITY_LOW for e in _inflight_by_backend.get(backend, {}).values())
+        if background < running or running >= _slot_capacity_cache.get(backend, 1):
+            return False
+    waiting = [item for heap in _slot_waiters.values() for item in heap if not item[2] and not item[3]]
+    if any(-item[0] > PRIORITY_LOW for item in waiting):
+        return False
+    return _total_queued_count() <= own_queued + len(waiting)
+
+
 def priority_label(priority: int) -> str:
     """Human-readable tier name matching SharedLLM's PRIORITY_NAMES."""
     if priority >= PRIORITY_CRITICAL:
@@ -1801,15 +2043,19 @@ def resolve_request_priority(request: Request | None, body: dict | None = None) 
     if not explicit_resolved:
         if any(tok in source for tok in _CRITICAL_PRIORITY_SOURCES):
             resolved = PRIORITY_CRITICAL
-        elif any(tok in source for tok in _HIGH_PRIORITY_SOURCES):
+        elif any(tok in source for tok in _HIGH_PRIORITY_SOURCES + _BIBLE_PRIORITY_SOURCES):
             resolved = PRIORITY_HIGH
         elif any(tok in source for tok in _LOW_PRIORITY_SOURCES):
             resolved = PRIORITY_LOW
+    if resolved == PRIORITY_HIGH and any(tok in source for tok in _HIGH_PRIORITY_SOURCES):
+        resolved = PRIORITY_VOICE
     if _is_benchmark_source(source):
         _touch_benchmark_activity()
         if _benchmark_exclusive_active():
             resolved = max(resolved, PRIORITY_HIGH)
     _CURRENT_REQUEST_PRIORITY.set(resolved)
+    if request is not None:
+        request.state.request_priority = resolved
     return resolved
 
 
@@ -1962,7 +2208,12 @@ def _queued_blocking_swap(other_id: str, caller_priority: int) -> int:
 
 
 def _has_non_keeper_work(backend_model: str | None = None, *, own_queued: int = 0) -> bool:
-    """Return True when real (non-prompt-keeper) inference work is active or waiting."""
+    """Return True when real (non-prompt-keeper) inference work is active or waiting.
+
+    Background work with its own lane does not count: the keeper warms the other one beside it.
+    """
+    if _only_background_work(own_queued):
+        return False
     if any(v > 0 for v in active_requests.values()):
         return True
     keeper_in_heaps = 0
@@ -2366,6 +2617,30 @@ def log_model_error(
                 fh.write(json.dumps(record) + "\n")
         except Exception as write_err:
             logger.debug(f"Failed to write model error log: {write_err}")
+
+
+async def log_request_model_error(
+    request: Request,
+    model: str,
+    message: str,
+    http_status: int | None = None,
+    upstream_type: str | None = None,
+    extra: dict | None = None,
+) -> None:
+    """Write a model error record, unless the request is a prompt-keeper request.
+
+    Prompt-keeper replays are not real user failures; they are silently dropped
+    so they never appear in the Requests page count or model_errors.jsonl.
+    """
+    if is_prompt_keeper_request(request):
+        return
+    log_model_error(
+        model=model,
+        message=message,
+        http_status=http_status,
+        upstream_type=upstream_type,
+        extra=extra,
+    )
 
 
 def sanitize_prompt(text: str) -> str:
@@ -3472,7 +3747,7 @@ def build_generate_chat_payload(body, backend_model):
     if body.get("enable_thinking") is not None:
         payload["thinking"] = body["enable_thinking"]
     apply_thinking_override(payload, body)
-    return payload
+    return use_own_lane(payload, backend_model)
 
 
 def build_chat_payload(body, backend_model):
@@ -3493,7 +3768,7 @@ def build_chat_payload(body, backend_model):
     if body.get("enable_thinking") is not None:
         payload["thinking"] = body["enable_thinking"]
     apply_thinking_override(payload, body)
-    return payload
+    return use_own_lane(payload, backend_model)
 
 
 def build_generate_payload(body, backend_model):
@@ -3518,7 +3793,7 @@ def build_generate_payload(body, backend_model):
     if isinstance(body.get("context"), list) and body["context"]:
         payload["prompt"] = [*list(body["context"]), payload["prompt"]]
     apply_thinking_override(payload, body)
-    return payload
+    return use_own_lane(payload, backend_model)
 
 
 async def fetch_router_models(reload=False, engine: str = ENGINE_MAIN):
@@ -4073,10 +4348,7 @@ def get_model_info(model_name):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global client_httpx, client_sd_httpx
-    client_httpx = httpx.AsyncClient(
-        timeout=upstream_timeout(),
-        limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
-    )
+    client_httpx = new_router_client()
     if UPSTREAM_RESPONSE_WATCHDOG_DISABLED or LLAMA_SERVER_READ_TIMEOUT_SECONDS in ("", "none", "None", "0", "0.0"):
         logger.warning(
             "Upstream response bounding is disabled (PROXY_UPSTREAM_RESPONSE_TIMEOUT_S / "
@@ -4120,6 +4392,67 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+#: Requests that keep a model busy. When their caller hangs up, the work ends too.
+_ENDS_WITH_CALLER = {"/v1/chat/completions", "/v1/completions", "/api/chat", "/api/generate"}
+
+
+class EndWithCaller:
+    """Cancel a request when its caller closes the connection before the answer is complete.
+
+    Without it the engine keeps a lane busy for an answer nobody reads, up to ten minutes for a long
+    prompt. A plain ASGI wrapper outside every other middleware, because ``request.is_disconnected()``
+    does not see the caller leave behind ``@app.middleware("http")``. The cancelled handler closes its
+    engine connection and releases its lane in its own ``finally`` blocks.
+    """
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope.get("method") != "POST" or scope["path"] not in _ENDS_WITH_CALLER:
+            await self.app(scope, receive, send)
+            return
+        messages: asyncio.Queue[dict] = asyncio.Queue()
+        left, answered = asyncio.Event(), False
+
+        async def pump() -> None:
+            while True:
+                message = await receive()
+                messages.put_nowait(message)
+                if message["type"] == "http.disconnect":
+                    left.set()
+                    return
+
+        async def pass_on() -> dict:
+            message = await messages.get()
+            if message["type"] == "http.disconnect":
+                messages.put_nowait(message)  # whoever asks again gets the same answer
+            return message
+
+        async def reply(message: dict) -> None:
+            nonlocal answered
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                answered = True
+
+        work = asyncio.create_task(self.app(scope, pass_on, reply))
+        reading, gone = asyncio.create_task(pump()), asyncio.create_task(left.wait())
+        try:
+            await asyncio.wait({work, gone}, return_when=asyncio.FIRST_COMPLETED)
+            if not work.done() and not answered:
+                request_id = scope.get("state", {}).get("request_id", "N/A")
+                logger.info(f"[caller-left] {scope['path']} ended: nobody waits for it", extra={"request_id": request_id})
+                work.cancel()
+                with suppress(asyncio.CancelledError):
+                    await work
+                return
+            await work
+        finally:
+            for task in (work, reading, gone):
+                task.cancel()
+            await asyncio.gather(work, reading, gone, return_exceptions=True)
 
 
 @app.middleware("http")
@@ -4259,8 +4592,7 @@ async def log_requests(request: Request, call_next):
     duration = time.time() - start_time
     if request.url.path in INFERENCE_PATHS:
         note_inference_activity(source=request_source)
-        if not is_prompt_keeper_request(request):
-            mark_kept_prompts_stale()
+        note_shared_lane_used(request)
 
     if DEBUG_LOGGING or response.status_code >= 400:
         log_func = logger.error if response.status_code >= 400 else logger.info
@@ -4318,6 +4650,10 @@ _ensure_registry_dirs()
 def _registry_path(registry_dir, name):
     sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")
     return os.path.join(registry_dir, f"{sanitized}.json")
+
+
+# Added last, so it is the outermost.
+app.add_middleware(EndWithCaller)
 
 
 @app.get("/admin/grammars")
@@ -4702,6 +5038,28 @@ async def openai_models():
     return {"object": "list", "data": models}
 
 
+async def _first_of(tasks: set[asyncio.Task]) -> set[asyncio.Task]:
+    """The tasks that are done first. When this request is cancelled, all of them end with it."""
+    try:
+        done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError:
+        # Not awaited: the middleware's task group cancels again, and that would reach them while they close.
+        for task in tasks:
+            task.cancel()
+        raise
+    return done
+
+
+def _first_answer_budget(body: dict) -> float:
+    """Seconds the engine may take for its first word: longer for a long prompt, which it has to read first.
+
+    A full context of 262,144 tokens takes about eleven minutes to read, more than the fixed budget.
+    Four characters a token and 200 tokens a second are both on the careful side.
+    """
+    letters = sum(len(str(m.get("content") or "")) for m in body.get("messages") or [] if isinstance(m, dict))
+    return UPSTREAM_RESPONSE_TIMEOUT_S + letters / 4 / 200
+
+
 async def _first_stream_line(aiter: AsyncIterator[str]) -> str | None:
     """First line of an async SSE line iterator, or None when the stream ends empty."""
     try:
@@ -4716,7 +5074,6 @@ async def openai_chat_completions(request: Request):
     global client_httpx
     body = await request.json()
     apply_thinking_to_body(body, getattr(request.state, "request_source", None))
-    note_long_system_prompt("/v1/chat/completions", body, request)
     started_ns = now_ns()
     model_name = body.get("model", "")
     online_rejection = _online_model_rejection(model_name)
@@ -4731,6 +5088,7 @@ async def openai_chat_completions(request: Request):
         request_id = str(uuid.uuid4())[:8]
     is_keeper = is_prompt_keeper_request(request)
     priority = resolve_request_priority(request, body)
+    note_long_system_prompt("/v1/chat/completions", body, request)
     admit_ok, reject_reason = _check_queue_admission(priority, is_prompt_keeper=is_keeper)
     if not admit_ok:
         return _queue_rejected_response(reject_reason, openai_format=True)
@@ -4810,6 +5168,7 @@ async def openai_chat_completions(request: Request):
                             queued_backend = None
                         admitted = True
                         body["model"] = backend_model
+                        use_own_lane(body, backend_model)
                         inflight_entry = register_inflight_request(
                             backend_model,
                             request_id,
@@ -4908,7 +5267,7 @@ async def openai_chat_completions(request: Request):
                                             # the normal per-line abort checks and mid-stream crash
                                             # handling take over, unchanged.
                                             first_task = asyncio.create_task(_first_stream_line(aiter))
-                                            watch_task = asyncio.create_task(asyncio.sleep(UPSTREAM_RESPONSE_TIMEOUT_S))
+                                            watch_task = asyncio.create_task(asyncio.sleep(_first_answer_budget(body)))
                                             try:
                                                 _done, _pending = await asyncio.wait(
                                                     {first_task, watch_task}, return_when=asyncio.FIRST_COMPLETED
@@ -4926,13 +5285,13 @@ async def openai_chat_completions(request: Request):
                                                 if s_attempt < max_retries - 1:
                                                     logger.warning(
                                                         "Upstream stream sent no first chunk within "
-                                                        f"{UPSTREAM_RESPONSE_TIMEOUT_S:.0f}s. Retrying recovery/load..."
+                                                        f"{_first_answer_budget(body):.0f}s. Retrying recovery/load..."
                                                     )
                                                     await ensure_model(model_name)
                                                     continue
                                                 stall_msg = (
                                                     "Upstream llama-server sent no first stream chunk within "
-                                                    f"{UPSTREAM_RESPONSE_TIMEOUT_S:.0f}s (first-response watchdog); "
+                                                    f"{_first_answer_budget(body):.0f}s (first-response watchdog); "
                                                     "the engine may be wedged"
                                                 )
                                                 logger.warning(f"{stall_msg}. Triggering background server recovery...")
@@ -5054,14 +5413,14 @@ async def openai_chat_completions(request: Request):
                             # First-response watchdog: the engine accepted the request but never
                             # answered. Cancel the POST and fail (or retry) within the budget
                             # instead of parking the slot and the whole queue behind it forever.
-                            watch_task = asyncio.create_task(asyncio.sleep(UPSTREAM_RESPONSE_TIMEOUT_S))
+                            watch_task = asyncio.create_task(asyncio.sleep(_first_answer_budget(body)))
                         wait_set: set[asyncio.Task] = {post_task}
                         if watch_task is not None:
                             wait_set.add(watch_task)
                         if inflight_entry is not None:
                             abort_task = asyncio.create_task(inflight_entry.abort_event.wait())
                             wait_set.add(abort_task)
-                        done, _pending = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+                        done = await _first_of(wait_set)
                         if abort_task is not None and abort_task in done and not post_task.done():
                             if watch_task is not None:
                                 watch_task.cancel()
@@ -5096,7 +5455,7 @@ async def openai_chat_completions(request: Request):
                                     await watch_task
                                 stall_msg = (
                                     f"Upstream llama-server sent no response within "
-                                    f"{UPSTREAM_RESPONSE_TIMEOUT_S:.0f}s (first-response watchdog); "
+                                    f"{_first_answer_budget(body):.0f}s (first-response watchdog); "
                                     "the engine may be wedged"
                                 )
                                 if attempt < max_retries - 1:
@@ -5150,7 +5509,8 @@ async def openai_chat_completions(request: Request):
                                             extra_fields[field] = err_obj[field]
                             except Exception:
                                 pass
-                            log_model_error(
+                            await log_request_model_error(
+                                request,
                                 model=model_name,
                                 message=err_msg,
                                 http_status=resp.status_code,
@@ -5220,10 +5580,7 @@ async def openai_chat_completions(request: Request):
                 )
                 if not any(v > 0 for v in active_requests.values()):
                     old_client = client_httpx
-                    client_httpx = httpx.AsyncClient(
-                        timeout=upstream_timeout(),
-                        limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
-                    )
+                    client_httpx = new_router_client()
                     task = asyncio.create_task(old_client.aclose())
                     task.set_name("close-old-client-chat")
                     task.add_done_callback(handle_background_task_result)
@@ -5335,6 +5692,7 @@ async def openai_completions(request: Request):
                             queued_backend = None
                         admitted = True
                         body["model"] = backend_model
+                        use_own_lane(body, backend_model)
                         inflight_entry = register_inflight_request(
                             backend_model,
                             request_id,
@@ -5496,9 +5854,7 @@ async def openai_completions(request: Request):
                         )
                         if inflight_entry is not None:
                             abort_task = asyncio.create_task(inflight_entry.abort_event.wait())
-                            done, _pending = await asyncio.wait(
-                                {post_task, abort_task}, return_when=asyncio.FIRST_COMPLETED
-                            )
+                            done = await _first_of({post_task, abort_task})
                             if abort_task in done and not post_task.done():
                                 post_task.cancel()
                                 with suppress(asyncio.CancelledError, Exception):
@@ -5596,10 +5952,7 @@ async def openai_completions(request: Request):
                 )
                 if not any(v > 0 for v in active_requests.values()):
                     old_client = client_httpx
-                    client_httpx = httpx.AsyncClient(
-                        timeout=upstream_timeout(),
-                        limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
-                    )
+                    client_httpx = new_router_client()
                     task = asyncio.create_task(old_client.aclose())
                     task.set_name("close-old-client-completions")
                     task.add_done_callback(handle_background_task_result)
@@ -6041,6 +6394,110 @@ def validate_sd_parameters(payload: dict[str, Any]) -> tuple[bool, str | None]:
     return True, None
 
 
+# Models trained to finish in a few steps, without the second calculation that guidance costs.
+_FEW_STEP_MODEL = re.compile(r"rapid|turbo|lightning|distill|schnell|hyper", re.IGNORECASE)
+
+
+def image_model_defaults(model_name: str) -> dict[str, Any]:
+    """The step count and guidance that suit this model, for whatever a caller leaves open.
+
+    A model's own profile (``image_defaults``) comes first. Otherwise the name tells whether it
+    needs a few steps or many: the engine's own answer (20 steps with strong guidance) takes a
+    few-step model several times longer and spoils its picture.
+    """
+    defaults: dict[str, Any] = (
+        {"steps": 6, "cfg_scale": 1.0} if _FEW_STEP_MODEL.search(model_name or "") else {"steps": 20, "cfg_scale": 2.5}
+    )
+    path = find_local_model_file(model_name)
+    own = get_model_profile(path).get("image_defaults") if path else None
+    if isinstance(own, dict):
+        defaults.update({key: value for key, value in own.items() if key in _SD_NATIVE_PARAM_PATHS})
+    return defaults
+
+
+def fill_image_defaults(data: dict[str, Any], model_name: str, as_text: bool = False) -> None:
+    """Fill in what the caller left open. Two names for the same setting count as one."""
+    given = {_SD_NATIVE_PARAM_PATHS[k] for k, v in data.items() if k in _SD_NATIVE_PARAM_PATHS and v not in (None, "")}
+    if "<sd_cpp_extra_args>" in str(data.get("prompt") or ""):
+        return  # The caller speaks the engine's own language and has said it all.
+    for key, value in image_model_defaults(model_name).items():
+        if _SD_NATIVE_PARAM_PATHS[key] not in given:
+            data[key] = str(value) if as_text else value
+
+
+def start_edit_from_scratch(data: dict[str, Any], model_name: str) -> None:
+    """Let an instruction model draw the edit new instead of painting over the photo.
+
+    The engine always uses the first photo as the starting picture and leaves a
+    quarter of it standing unless told otherwise. A model that reads the photo as a
+    reference does not need that, and it kept the old light, faces and shapes in
+    place: "make it night" stayed day. A strength the caller chose is respected.
+    """
+    if not _is_reference_model(model_name) or "<sd_cpp_extra_args>" in str(data.get("prompt") or ""):
+        return
+    if data.get("strength") in (None, ""):
+        data["strength"] = "1.0"
+
+
+_PICTURE_NAME_RE = re.compile(r"<image ?([1-9])>|\b(?:image|photo) ([1-9])\b", re.IGNORECASE)
+
+
+def name_pictures_like_the_model(prompt: str, model_name: str, count: int) -> str:
+    """Call the photos what the model was taught to call them: "Picture 1", "Picture 2"."""
+    if _model_family(model_name) != "qwen-image" or not _is_reference_model(model_name):
+        return prompt
+
+    def named(match: re.Match[str]) -> str:
+        number = int(match.group(1) or match.group(2))
+        return f"Picture {number}" if number <= count else match.group(0)
+
+    return _PICTURE_NAME_RE.sub(named, prompt)
+
+
+def picture_dimensions(content: bytes) -> tuple[int, int] | None:
+    """Width and height from the first bytes of a PNG, JPEG or WebP file."""
+    if content[:8] == b"\x89PNG\r\n\x1a\n" and len(content) >= 24:
+        return int.from_bytes(content[16:20], "big"), int.from_bytes(content[20:24], "big")
+    if content[:4] == b"RIFF" and content[8:12] == b"WEBP" and len(content) >= 30:
+        kind = content[12:16]
+        if kind == b"VP8X":
+            return int.from_bytes(content[24:27], "little") + 1, int.from_bytes(content[27:30], "little") + 1
+        if kind == b"VP8L":
+            bits = int.from_bytes(content[21:25], "little")
+            return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+        return int.from_bytes(content[26:28], "little") & 0x3FFF, int.from_bytes(content[28:30], "little") & 0x3FFF
+    if content[:2] == b"\xff\xd8":
+        at = 2
+        while at + 9 < len(content) and content[at] == 0xFF:
+            marker = content[at + 1]
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                height, width = (int.from_bytes(content[at + i : at + i + 2], "big") for i in (5, 7))
+                return width, height
+            at += 2 + int.from_bytes(content[at + 2 : at + 4], "big")
+    return None
+
+
+def size_like_the_photo(data: bytes) -> str:
+    """About one megapixel in the photo's own shape; both sides multiples of 32.
+
+    The shape has to match closely: the engine crops and enlarges the photo to the size asked for, so
+    a small difference already moves everything in the picture, and the model then redraws it.
+    """
+    width, height = picture_dimensions(data) or (1024, 1024)
+    shape = min(4.0, max(0.25, width / height))
+    target = 1024 * 1024
+    best = (1024, 1024)
+    best_score = float("inf")
+    for w in range(512, 2049, 32):
+        for h in {int(w / shape // 32) * 32, int(w / shape // 32 + 1) * 32}:
+            if h <= 0 or not 0.8 * target <= w * h <= 1.15 * target:
+                continue
+            score = abs(math.log(w / h / shape)) + 0.02 * abs(math.log(w * h / target))
+            if score < best_score:
+                best, best_score = (w, h), score
+    return f"{best[0]}x{best[1]}"
+
+
 # sd-server prefers `image[]` for multi-image edits and still accepts legacy
 # `image` for a single file (examples/server/api.md).
 _MAX_EDIT_IMAGES = 4
@@ -6240,27 +6697,6 @@ def _supports_reference_images(model_name: str) -> bool:
 # results and pinned by tests; new work uses edit.*.
 _LEGACY_IDENTITY_PRESETS = frozenset({"qwen_image_21.identity"})
 _EDIT_RECIPES: dict[str, dict[str, Any]] = {
-    "edit.face": {
-        # "Swap", not "change": a swap needs two people. This is the one recipe
-        # that is meaningless without a reference image -- with only <image1>
-        # there is nothing to swap *to*, and the model will invent a stranger's
-        # face and call it a result. Every other recipe here is a legitimate
-        # single-image operation described in words (new outfit, shorter hair,
-        # move them to a beach), so their references stay optional.
-        "label": "Swap the face",
-        "reference_noun": "face",
-        "change": "face",
-        "expects": "face",
-        "instruction": (
-            "Edit <image1>. Swap the face for the person in the face reference <image2>: match their "
-            "facial structure, skin tone, eye colour and age as closely as the medium allows. "
-            "<image1> is the person being edited; <image2> is the face being copied from. Keep "
-            "<image1>'s hair, clothing, body, pose, lighting, background and camera angle exactly as they "
-            "are. Blend the jawline and neck into the original head naturally, and keep the result "
-            "photorealistic."
-        ),
-        "needs_reference": True,
-    },
     "edit.outfit": {
         "label": "Change the outfit",
         "reference_noun": "outfit",
@@ -6313,25 +6749,37 @@ _EDIT_RECIPES: dict[str, dict[str, Any]] = {
         ),
         "needs_reference": False,
     },
+    "edit.face": {
+        # "Swap", not "change": a swap needs two people. This is the one recipe
+        # that is meaningless without a reference image -- with only <image1>
+        # there is nothing to swap *to*, and the model will invent a stranger's
+        # face and call it a result. Every other recipe here is a legitimate
+        # single-image operation described in words (new outfit, shorter hair,
+        # move them to a beach), so their references stay optional.
+        # Tried five times with both edit models (Dec 2026): the first photo's own face comes back.
+        "label": "Swap the face (often leaves the face as it was)",
+        "reference_noun": "face",
+        "change": "face",
+        "expects": "face",
+        "instruction": (
+            "Edit <image1>. Swap the face for the person in the face reference <image2>: match their "
+            "facial structure, skin tone, eye colour and age as closely as the medium allows. "
+            "<image1> is the person being edited; <image2> is the face being copied from. Keep "
+            "<image1>'s hair, clothing, body, pose, lighting, background and camera angle exactly as they "
+            "are. Blend the jawline and neck into the original head naturally, and keep the result "
+            "photorealistic."
+        ),
+        "needs_reference": True,
+    },
 }
 
 _EDIT_RECIPE_DEFAULTS = {
-    # 640x768, measured on 192.168.2.43 with both reference models:
-    #   qwen-image-edit-rapid-aio:q4_k  640x768 -> 200, 708s, 832k chars
-    #   qwen-image-edit-rapid-aio:q4_k  768x768 -> 502 (transformer will not fit)
-    #   qwen-image-edit-2511:q3_k_s    640x768 -> 200, 820s, 477k chars
-    #   qwen-image-edit-2511:q3_k_s    768x768 -> 502
-    # 1024x1024 is worse still: the wan_vae encode of a 1024x1024 init image
-    # needs ~8315 MB, more than the 8188 MiB the card physically has.
-    # 640x768 is also the size the original Qwen identity preset shipped with,
-    # which is why that preset worked before this panel existed.
-    "size": "640x768",
+    # The size follows the photo, and the steps and guidance follow the model (see
+    # image_model_defaults), so the same recipe is right for every model.
+    "size": "auto",
     "n": "1",
-    "strength": "0.85",
-    "steps": "32",
     "sampler": "euler",
     "scheduler": "simple",
-    "cfg_scale": "1",
     "negative_prompt": "",
 }
 
@@ -6935,6 +7383,23 @@ async def _evict_llama_vram() -> None:
             logger.warning(f"{engine_label(engine)} restart during SD eviction failed: {exc}")
 
 
+async def _evict_models_sharing_sd_card() -> None:
+    """Unload only the models whose engine uses the image server's card."""
+    for entry in await _gpu_engine_residents():
+        engine, backend_model = entry.get("_engine") or ENGINE_MAIN, entry.get("id")
+        if not backend_model or not await engines_share_a_card(engine, SD_ENGINE):
+            continue
+        await _wait_for_requests_to_finish(backend_model, PRIORITY_NORMAL)
+        before = await _get_gpu_vram_used_mib(engine=engine)
+        logger.info(f"Evicting {backend_model} from the {engine} engine: it shares a card with the image server.")
+        try:
+            await post_router_model_action("unload", backend_model, engine=engine)
+            await record_model_unloaded_by_backend_id(backend_model)
+            await _wait_release_for_engine(engine, [backend_model], before)
+        except Exception as exc:
+            logger.warning(f"Could not unload {backend_model} before loading the image model: {exc}")
+
+
 async def _unload_sd_now() -> bool:
     """Tear down sd-server with an empty config. Caller must hold no wait on active_sd."""
     logger.info("Evicting Stable Diffusion model from VRAM to make room for LLM...")
@@ -6970,17 +7435,6 @@ async def _unload_sd_now() -> bool:
             logger.error("Failed to (re)start sd-server container.")
             return False
         logger.info("sd-server container restarted with idle (empty) config.")
-        for _ in range(30):
-            sd_url = os.getenv("SD_SERVER_URL", "http://localhost:8081")
-            try:
-                if client_sd_httpx:
-                    resp = await client_sd_httpx.get(f"{sd_url}/v1/models", timeout=1.0)
-                    if resp.status_code == 200 and not resp.json().get("data"):
-                        logger.info("SD model unload verified.")
-                        break
-            except Exception:
-                pass
-            await asyncio.sleep(0.5)
         return True
     except Exception as e:
         logger.error(f"Error restarting sd-server: {e}")
@@ -7067,9 +7521,18 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
     async with vram_monitoring_lock:
         llama_active = active_llama_model
 
+    # A language model that is loading right now is not listed as loaded yet, so nobody would ask it to
+    # leave. Let it finish; the next one sees this picture's claim and steps aside.
+    if not PROXY_CO_RESIDENT_SD:
+        async with router_model_lock:
+            pass
+
     # Use backend_swap_lock to atomicize model swaps and prevent concurrent swaps/evictions
     async with backend_swap_lock:
-        if llama_active is not None and not PROXY_CO_RESIDENT_SD:
+        sd_cards_known = await engine_cards(SD_ENGINE) is not None
+        if sd_cards_known and not PROXY_CO_RESIDENT_SD:
+            await _evict_models_sharing_sd_card()
+        elif llama_active is not None and not PROXY_CO_RESIDENT_SD:
             # Wait until there are no active OR queued LLM requests. Queued
             # requests have been admitted (and may be mid-load / mid-queue) but
             # are not yet in-flight; evicting their model now would force a
@@ -7209,6 +7672,7 @@ async def list_sd_models() -> JSONResponse:
                     "name": name,
                     "family": family,
                     "object": "model",
+                    "defaults": image_model_defaults(name),
                 }
             )
     except Exception as e:
@@ -7243,7 +7707,8 @@ async def load_sd_model_endpoint(request: Request) -> JSONResponse:
         )
 
     try:
-        target_path = await ensure_sd_model_loaded(requested_model)
+        async with sd_execution_lock:
+            target_path = await ensure_sd_model_loaded(requested_model)
     except HTTPException:
         raise
     except Exception as e:
@@ -7403,7 +7868,7 @@ async def get_image_edit_recipes(model: str = "") -> JSONResponse:
 async def edit_images(request: Request) -> Response:
     """OpenAI-compatible image edits endpoint. Auto-loads the requested SD model,
     then forwards the multipart request to the stable-diffusion.cpp server."""
-    global active_sd_requests
+    global active_sd_requests, _last_picture_at
     try:
         form = await request.form()
     except Exception:
@@ -7459,6 +7924,12 @@ async def edit_images(request: Request) -> Response:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     files = normalize_edit_image_parts(files, reference_roles)
+    if str(data.get("size") or "auto").strip().lower() == "auto":
+        photo = next((part[1] for key, part in files if key in ("image", "image[]")), b"")
+        data["size"] = size_like_the_photo(photo)
+    fill_image_defaults(data, requested_model, as_text=True)
+    start_edit_from_scratch(data, requested_model)
+    data["prompt"] = name_pictures_like_the_model(str(data.get("prompt") or ""), requested_model, image_count)
 
     try:
         n_val = int(str(data.get("n", "1")))
@@ -7484,7 +7955,11 @@ async def edit_images(request: Request) -> Response:
 
     result_data = None
     request_id = ""
+    my_turn = False
     try:
+        # The turn starts before the model is checked: a request for another model restarts
+        # the picture server, which killed the picture somebody else was waiting for.
+        my_turn = await sd_execution_lock.acquire()
         await ensure_sd_model_loaded(requested_model)
         request_id = str(uuid.uuid4())[:8]
         register_active_request(
@@ -7518,14 +7993,13 @@ async def edit_images(request: Request) -> Response:
 
         if client_sd_httpx:
             try:
-                async with sd_execution_lock:
-                    resp = await client_sd_httpx.post(
-                        f"{sd_url}/v1/images/edits",
-                        data=data,
-                        files=files,
-                        headers=headers,
-                        timeout=httpx.Timeout(1800.0, connect=30.0),
-                    )
+                resp = await client_sd_httpx.post(
+                    f"{sd_url}/v1/images/edits",
+                    data=data,
+                    files=files,
+                    headers=headers,
+                    timeout=httpx.Timeout(1800.0, connect=30.0),
+                )
                 if resp.status_code >= 400:
                     logger.error(f"sd-server edit error {resp.status_code}: {resp.text}")
                     raise HTTPException(status_code=502, detail=f"sd-server error: {resp.text}")
@@ -7553,6 +8027,9 @@ async def edit_images(request: Request) -> Response:
         else:
             raise HTTPException(status_code=503, detail="SD HTTP client is not initialized.")
     finally:
+        if my_turn:
+            sd_execution_lock.release()
+        _last_picture_at = time.monotonic()
         async with active_sd_requests_lock:
             active_sd_requests = max(0, active_sd_requests - 1)
             active_sd_requests_lock.notify_all()
@@ -7590,7 +8067,7 @@ async def edit_images(request: Request) -> Response:
 @app.post("/v1/images/generations")
 async def generate_images(request: Request) -> JSONResponse:
     """OpenAI-compatible image generations endpoint. Fully protected by O.O.D.A loop and queue."""
-    global active_sd_requests
+    global active_sd_requests, _last_picture_at
     try:
         payload = await request.json()
     except Exception:
@@ -7602,6 +8079,7 @@ async def generate_images(request: Request) -> JSONResponse:
         raise HTTPException(status_code=400, detail=err_msg)
 
     requested_model = payload.get("model", "")
+    fill_image_defaults(payload, requested_model)
 
     # Claim the SD slot BEFORE ensure/load so unload_sd_model() cannot restart
     # sd-server under us while shared-llm auto-load races the same VRAM.
@@ -7610,7 +8088,11 @@ async def generate_images(request: Request) -> JSONResponse:
 
     result_data = None
     request_id = ""
+    my_turn = False
     try:
+        # The turn starts before the model is checked: a request for another model restarts
+        # the picture server, which killed the picture somebody else was waiting for.
+        my_turn = await sd_execution_lock.acquire()
         await ensure_sd_model_loaded(requested_model)
 
         # Translate the OpenAI-shaped quality fields into the native block sd-server
@@ -7643,14 +8125,13 @@ async def generate_images(request: Request) -> JSONResponse:
 
         if client_sd_httpx:
             try:
-                async with sd_execution_lock:
-                    resp = await client_sd_httpx.post(
-                        f"{sd_url}/v1/images/generations",
-                        json=payload,
-                        headers=headers,
-                        # Qwen on the 4060 can take 10+ min under VRAM pressure.
-                        timeout=httpx.Timeout(1800.0, connect=30.0),
-                    )
+                resp = await client_sd_httpx.post(
+                    f"{sd_url}/v1/images/generations",
+                    json=payload,
+                    headers=headers,
+                    # Qwen on the 4060 can take 10+ min under VRAM pressure.
+                    timeout=httpx.Timeout(1800.0, connect=30.0),
+                )
                 if resp.status_code >= 400:
                     logger.error(f"sd-server error {resp.status_code}: {resp.text}")
                     raise HTTPException(status_code=502, detail=f"sd-server error: {resp.text}")
@@ -7667,6 +8148,9 @@ async def generate_images(request: Request) -> JSONResponse:
         else:
             raise HTTPException(status_code=503, detail="SD HTTP client is not initialized.")
     finally:
+        if my_turn:
+            sd_execution_lock.release()
+        _last_picture_at = time.monotonic()
         async with active_sd_requests_lock:
             active_sd_requests = max(0, active_sd_requests - 1)
             active_sd_requests_lock.notify_all()
@@ -7737,12 +8221,11 @@ async def _get_gpu_temp_c() -> int | None:
     """GPU temperature via nvidia-smi inside the llama-server container."""
     try:
         proc = await asyncio.create_subprocess_exec(
-            "docker",
-            "exec",
-            "llama-server",
-            "nvidia-smi",
-            "--query-gpu=temperature.gpu",
-            "--format=csv,noheader,nounits",
+            *nvidia_smi_command(
+                "llama-server",
+                "--query-gpu=temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -7767,12 +8250,11 @@ async def _get_gpu_vram_telemetry() -> tuple[int, int, int]:
     """Queries aggregated GPU VRAM metrics across visible GPUs from llama-server."""
     try:
         proc = await asyncio.create_subprocess_exec(
-            "docker",
-            "exec",
-            "llama-server",
-            "nvidia-smi",
-            "--query-gpu=memory.total,memory.used,memory.free",
-            "--format=csv,noheader,nounits",
+            *nvidia_smi_command(
+                "llama-server",
+                "--query-gpu=memory.total,memory.used,memory.free",
+                "--format=csv,noheader,nounits",
+            ),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -8033,12 +8515,11 @@ async def admin_system():
     # The proxy has no GPU device access itself - it uses the Docker socket it already mounts.
     try:
         proc = await asyncio.create_subprocess_exec(
-            "docker",
-            "exec",
-            "llama-server",
-            "nvidia-smi",
-            "--query-gpu=gpu_name,memory.total,memory.used,memory.free",
-            "--format=csv,noheader,nounits",
+            *nvidia_smi_command(
+                "llama-server",
+                "--query-gpu=gpu_name,memory.total,memory.used,memory.free",
+                "--format=csv,noheader,nounits",
+            ),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -8387,7 +8868,7 @@ async def admin_context(request: Request):
         if client_httpx is not None:
             resp = await client_httpx.get(
                 f"{engine_url_for_engine(engine)}/props",
-                params={"model": backend_model},
+                params=ask_without_loading(backend_model),
                 timeout=httpx.Timeout(3.0),
             )
             if resp.status_code == 200:
@@ -8671,6 +9152,15 @@ async def admin_set_benchmark_active(request: Request):
     except Exception:
         data = {}
     active = bool(data.get("active"))
+    model = str(data.get("model") or "")
+    if active and model and not _is_online_model(model):
+        # Exclusive mode turns everybody else away. A name that no engine knows cannot be measured.
+        try:
+            await resolve_router_model(model, reload=False)
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                logger.warning(f"[benchmark] exclusive mode refused: no model {model!r}")
+                raise
     state = set_benchmark_state(
         active,
         model=data.get("model"),
@@ -8824,14 +9314,14 @@ async def admin_slots(fail_on_no_slot: int = 0):
                 if engine == ENGINE_MAIN:
                     resp = await client_httpx.get(
                         f"{url}/slots",
-                        params={"model": backend_model},
+                        params=ask_without_loading(backend_model),
                         timeout=httpx.Timeout(5.0),
                     )
                 else:
                     resp = await asyncio.wait_for(
                         client_httpx.get(
                             f"{url}/slots",
-                            params={"model": backend_model},
+                            params=ask_without_loading(backend_model),
                             timeout=httpx.Timeout(3.0),
                         ),
                         timeout=4.0,
@@ -9202,7 +9692,8 @@ async def admin_model_switch(request: Request):
     # them directly (they have no Ollama manifest to satisfy the LLM checks below).
     if find_local_model_file(model):
         try:
-            await ensure_sd_model_loaded(model)
+            async with sd_execution_lock:
+                await ensure_sd_model_loaded(model)
         except HTTPException:
             raise
         except Exception as e:
@@ -9594,6 +10085,8 @@ MTP_INCOMPATIBLE_MODELS = set()
 
 SAFE_SETTINGS_FILE = os.path.join(ROUTER_MODELS_DIR, ".safe_settings_models.json")
 SAFE_SETTINGS_MODELS = set()
+# Marked models that were loaded with safe settings since the start: their next load is a normal one.
+SAFE_SETTINGS_CAP_APPLIED: set[str] = set()
 
 
 def load_mtp_incompatible_models():
@@ -9880,7 +10373,63 @@ PROMPT_KEEPER_POLL_S = 5.0
 PROMPT_KEEPER_MAX = 3
 #: Marks the keeper's own replays (not counted as work that needs a re-warm).
 PROMPT_KEEPER_HEADER = "x-alpaca-prompt-keeper"
+#: HTTP status codes that mean the prompt can never succeed - forget immediately.
+PROMPT_KEEPER_UNRECOVERABLE_CODES = {400, 404, 413, 422}
+#: Retry backoff: start at 1 min, double each time, max 30 min.
+PROMPT_KEEPER_RETRY_BASE_S = 60.0
+PROMPT_KEEPER_RETRY_MAX_S = 1800.0
+#: Max consecutive failures before forgetting.
+PROMPT_KEEPER_MAX_FAILURES = 5
 _kept_prompts: "OrderedDict[str, dict]" = OrderedDict()
+#: When a request last used a lane that a kept prompt may be in (background work has its own).
+_last_shared_lane_at = 0.0
+
+
+async def _get_loaded_model_ctx(engine: str = ENGINE_MAIN, backend_model: str | None = None) -> int | None:
+    """The context size the engine reports for the model it has loaded right now.
+
+    Same read as /admin/context: top-level n_ctx, else default_generation_settings.
+    The keeper only asks this for a model the router reports resident, and one GPU
+    holds one model, so the props describe that model. None when unreadable. An engine that
+    manages several models answers 0 for itself, which is "unknown" and not a size, so the
+    model is named in the question.
+    """
+    if client_httpx is None:
+        return None
+    try:
+        url = f"{engine_url_for_engine(engine)}/props"
+        if backend_model:
+            url += f"?model={quote(backend_model, safe='')}&autoload=false"
+        resp = await client_httpx.get(url, timeout=httpx.Timeout(3.0))
+        if resp.status_code != 200:
+            return None
+        props = resp.json() or {}
+    except Exception:
+        return None
+    n_ctx = props.get("n_ctx")
+    if n_ctx is None:
+        n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
+    try:
+        return int(n_ctx) or None if n_ctx is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+async def _prompt_fits_in_context(entry: dict, engine: str, backend_model: str | None = None) -> bool:
+    """Whether the entry's prompt could fit the context the model is loaded with now.
+
+    A rough token estimate (chars over 4 plus template overhead per message): when it
+    is too generous the replay is simply refused and the 400 forgets the entry, so the
+    estimate leans to "fits" rather than silently dropping a prompt that would work.
+    Unreadable context means "fits": the replay itself is the check.
+    """
+    current_ctx = await _get_loaded_model_ctx(engine, backend_model)
+    if current_ctx is None:
+        return True
+    messages = entry["body"].get("messages") or []
+    prompt_chars = sum(len(str(m.get("content") or "")) for m in messages if isinstance(m, dict))
+    estimated_tokens = prompt_chars // 4 + 16 * len(messages)
+    return estimated_tokens < current_ctx
 
 
 def is_prompt_keeper_request(request) -> bool:
@@ -9893,10 +10442,28 @@ def mark_kept_prompts_stale() -> None:
         entry["stale"] = True
 
 
+def _ran_in_background_lane(request: Request) -> bool:
+    low = getattr(request.state, "request_priority", PRIORITY_NORMAL) == PRIORITY_LOW
+    return low and 2 in _slot_capacity_cache.values()
+
+
+def note_shared_lane_used(request: Request) -> None:
+    """After a request: the kept prompts need a new look, unless it ran in the background lane."""
+    global _last_shared_lane_at
+    if is_prompt_keeper_request(request):
+        return
+    if _ran_in_background_lane(request):
+        return
+    _last_shared_lane_at = time.time()
+    mark_kept_prompts_stale()
+
+
 def note_long_system_prompt(path: str, body: dict, request) -> None:
     """Remember a chat request's long system prompt (as sent, after the proxy's own changes)."""
-    if not PROMPT_KEEPER or is_prompt_keeper_request(request):
+    if not PROMPT_KEEPER or is_prompt_keeper_request(request) or _ran_in_background_lane(request):
         return
+    if _is_bible_source(str(getattr(request.state, "request_source", "") or "")):
+        return  # one prompt is kept per model, and that is the voice assistant's
     messages = body.get("messages") or []
     first = messages[0] if messages and isinstance(messages[0], dict) else {}
     text = first.get("content") if first.get("role") == "system" else None
@@ -9910,6 +10477,10 @@ def note_long_system_prompt(path: str, body: dict, request) -> None:
     # older prompt undid the voice prompt's warm-up seconds after it was made).
     key = hashlib.sha256(model.encode()).hexdigest()[:16]
     if key in _kept_prompts and _kept_prompts[key]["text_hash"] == hashlib.sha256(text.encode()).hexdigest():
+        # A new real request with this prompt starts fresh: clear any failure backoff
+        # so the keeper tries again on its next quiet pass instead of waiting it out.
+        _kept_prompts[key]["failures"] = 0
+        _kept_prompts[key]["next_retry"] = 0.0
         _kept_prompts.move_to_end(key)
         return
     replay = {k: v for k, v in body.items() if k not in ("messages", "stream")}
@@ -9928,6 +10499,8 @@ def note_long_system_prompt(path: str, body: dict, request) -> None:
         "source": str(getattr(request.state, "request_source", "") or ""),
         "body": replay,
         "stale": True,
+        "failures": 0,
+        "next_retry": 0.0,
     }
     _kept_prompts.move_to_end(key)
     while len(_kept_prompts) > PROMPT_KEEPER_MAX:
@@ -9939,11 +10512,9 @@ async def prompt_keeper_once(now: float | None = None) -> str:
     if not PROMPT_KEEPER or not _kept_prompts:
         return "nothing"
     now = time.time() if now is None else now
-    if any(v > 0 for v in active_requests.values()) or _total_queued_count() > 0 or any(
-        any(not item[2] for item in heap) for heap in _slot_waiters.values()
-    ):
+    if not _only_background_work():
         return "busy"
-    if now - _last_inference_at < PROMPT_KEEPER_IDLE_S:
+    if now - _last_shared_lane_at < PROMPT_KEEPER_IDLE_S:
         return "recent"
     if sd_execution_lock.locked():
         return "image"
@@ -9953,29 +10524,75 @@ async def prompt_keeper_once(now: float | None = None) -> str:
     if not stale:
         return "warm"
     resident = await _router_resident_ids()
+    attempted = False
+    resident_seen = False
+    waiting = False
     for key in stale:
         entry = _kept_prompts[key]
+        # In a backoff window: not this pass, and silent (one log line per change, not per try).
+        if entry.get("next_retry", 0.0) > now:
+            waiting = True
+            continue
         backend = (await resolve_router_model(entry["model"], reload=False))["backend_model"]
         if backend not in resident:
             continue  # never load a model just to warm it; the next request marks it again
+        resident_seen = True
+        engine = engine_for_backend_model(backend)
+        # A prompt that cannot fit the context loaded right now would only be refused again, so
+        # it is not replayed. The entry is kept: if a clean load widens the context (see safe
+        # settings) a later pass warms it. Silent, because skipping is not a change to the entry.
+        if not await _prompt_fits_in_context(entry, engine, backend):
+            if not entry.get("too_long"):
+                entry["too_long"] = True
+                logger.warning(f"[prompt-keeper] the {entry['chars']}-character prompt does not fit {entry['model']}")
+            continue
+        entry["too_long"] = False
         headers = {PROMPT_KEEPER_HEADER: "1"}
         if entry["source"]:
             headers["x-request-source"] = entry["source"]
         started = time.time()
+        attempted = True
         resp = await client_httpx.post(
             f"http://127.0.0.1:11434{entry['path']}", json=entry["body"], headers=headers,
             timeout=httpx.Timeout(180.0),
         )
-        if resp.status_code != 200:
-            logger.warning(f"[prompt-keeper] replay for {entry['model']} answered HTTP {resp.status_code}")
-            return "failed"
-        entry["stale"] = False
-        logger.info(
-            f"[prompt-keeper] kept a {entry['chars']}-character system prompt warm for {entry['model']} "
-            f"({time.time() - started:.1f}s)"
+        if resp.status_code == 200:
+            entry["stale"] = False
+            entry["failures"] = 0
+            entry["next_retry"] = 0.0
+            logger.info(
+                f"[prompt-keeper] kept a {entry['chars']}-character system prompt warm for {entry['model']} "
+                f"({time.time() - started:.1f}s)"
+            )
+            return "warmed"
+        status = resp.status_code
+        if status in PROMPT_KEEPER_UNRECOVERABLE_CODES:
+            # The replay can never succeed for this prompt (for example it does not fit): forget it.
+            logger.warning(
+                f"[prompt-keeper] replay for {entry['model']} answered HTTP {status}; the prompt can never "
+                f"succeed, forgetting entry"
+            )
+            _kept_prompts.pop(key, None)
+            continue
+        # Recoverable failure (503 and friends): back off before the next try, one log line per failure.
+        failures = entry.get("failures", 0) + 1
+        entry["failures"] = failures
+        if failures >= PROMPT_KEEPER_MAX_FAILURES:
+            logger.warning(
+                f"[prompt-keeper] replay for {entry['model']} failed {failures} times in a row "
+                f"(last HTTP {status}); forgetting entry"
+            )
+            _kept_prompts.pop(key, None)
+            continue
+        delay = min(PROMPT_KEEPER_RETRY_BASE_S * (2 ** (failures - 1)), PROMPT_KEEPER_RETRY_MAX_S)
+        entry["next_retry"] = now + delay
+        logger.warning(
+            f"[prompt-keeper] replay for {entry['model']} answered HTTP {status} "
+            f"(failure {failures} of {PROMPT_KEEPER_MAX_FAILURES}); next try in {delay:.0f}s"
         )
-        return "warmed"
-    return "not-loaded"
+    if attempted:
+        return "failed"
+    return "waiting" if (waiting or resident_seen) else "not-loaded"
 
 
 async def prompt_keeper_loop() -> None:
@@ -10347,7 +10964,7 @@ _idle_vram_used_mib: int | None = None
 
 
 async def _get_gpu_vram_used_mib(engine: str = ENGINE_MAIN) -> int | None:
-    """GPU memory used (MiB, summed over GPUs) from nvidia-smi in an engine container, or None.
+    """GPU memory used (MiB, summed over the engine's own cards) from nvidia-smi, or None.
 
     Unlike ``_get_gpu_vram_telemetry`` this never invents a fallback: a swap must not take a
     made-up 0 MiB as proof that the card is free.
@@ -10356,20 +10973,15 @@ async def _get_gpu_vram_used_mib(engine: str = ENGINE_MAIN) -> int | None:
         return None
     try:
         proc = await asyncio.create_subprocess_exec(
-            "docker",
-            "exec",
-            container_for_engine(engine),
-            "nvidia-smi",
-            "--query-gpu=memory.used",
-            "--format=csv,noheader,nounits",
+            *nvidia_smi_command(
+                container_for_engine(engine), "--query-gpu=uuid,memory.used", "--format=csv,noheader,nounits"
+            ),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
         if proc.returncode == 0:
-            values = [int(line.strip()) for line in stdout.decode().splitlines() if line.strip()]
-            if values:
-                return sum(values)
+            return _sum_for_cards(stdout.decode(), await engine_cards(engine))
     except Exception as e:
         logger.debug(f"nvidia-smi memory.used failed: {e}")
     return None
@@ -10479,10 +11091,10 @@ async def is_child_model_healthy(backend_model: str, engine: str | None = None) 
                             return False
 
                         try:
-                            async with httpx.AsyncClient(timeout=5.0) as probe:
+                            async with httpx.AsyncClient(timeout=5.0, transport=router_transport()) as probe:
                                 health_resp = await probe.get(
                                     f"{base_url.rstrip('/')}/health",
-                                    params={"model": backend_model},
+                                    params=ask_without_loading(backend_model),
                                 )
                             if health_resp.status_code in (200, 503):
                                 try:
@@ -10666,26 +11278,24 @@ def _get_model_arch_meta(meta: dict) -> tuple:
     return arch, n_layers, n_embd
 
 
-async def _get_available_vram_mib() -> int | None:
-    """Query free GPU VRAM in MiB via nvidia-smi in the llama-server container."""
+async def _get_available_vram_mib(engine: str = ENGINE_MAIN) -> int | None:
+    """Free memory (MiB) on the cards this engine uses, or None when it cannot be read."""
     if os.getenv("PYTEST_CURRENT_TEST"):
         return None
     try:
         proc = await asyncio.create_subprocess_exec(
-            "docker",
-            "exec",
-            "llama-server",
-            "nvidia-smi",
-            "--query-gpu=memory.free",
-            "--format=csv,noheader,nounits",
+            *nvidia_smi_command(
+                container_for_engine(ENGINE_MAIN), "--query-gpu=uuid,memory.free", "--format=csv,noheader,nounits"
+            ),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         stdout, _ = await proc.communicate()
         if proc.returncode == 0:
-            lines = stdout.decode().strip().split("\n")
-            if lines:
-                return int(lines[0].strip())
+            lines = stdout.decode().strip().splitlines()
+            cards = await engine_cards(engine)
+            # Unknown cards: count only the first one, never memory the engine may not reach.
+            return _sum_for_cards("\n".join(lines if cards is not None else lines[:1]), cards)
     except Exception as e:
         logger.debug(f"nvidia-smi failed: {e}")
     return None
@@ -11152,8 +11762,24 @@ async def _ensure_model_skip_swap(model_name: str):
     await ensure_model(model_name, skip_swap=True)
 
 
-async def ensure_sd_unloaded():
+# People make pictures in a row: look, change a word, try again. Background work leaves the picture
+# model in place this long after the last one, because loading it again costs half a minute each time.
+PICTURE_KEEP_S = float(os.getenv("PROXY_PICTURE_KEEP_S", "60") or 0)
+_last_picture_at = 0.0
+
+
+def _picture_break_left() -> float:
+    """Seconds this request should still leave the picture model alone; 0 for anyone a person waits for."""
+    if active_sd_model is None or _CURRENT_REQUEST_PRIORITY.get() > PRIORITY_LOW:
+        return 0.0
+    return max(0.0, _last_picture_at + PICTURE_KEEP_S - time.monotonic())
+
+
+async def ensure_sd_unloaded(engine: str | None = None, waiting_for: str | None = None):
     """Unloads the Stable Diffusion model to free up VRAM for LLM usage.
+
+    ``waiting_for`` is the model the caller is queued for. A picture about to unload
+    that model must not wait for this caller, which is itself waiting for the picture.
 
     Waits for in-flight image jobs *before* taking ``backend_swap_lock`` so an
     active generation (which claimed ``active_sd_requests`` then awaits that
@@ -11163,11 +11789,18 @@ async def ensure_sd_unloaded():
     """
     if PROXY_CO_RESIDENT_SD:
         return
+    if engine is not None and not await engines_share_a_card(engine, SD_ENGINE):
+        return  # The picture model lives on another card and takes nothing from this one.
     while True:
-        async with active_sd_requests_lock:
-            while active_sd_requests > 0:
-                logger.info("Active Stable Diffusion requests in progress, waiting before LLM load...")
-                await active_sd_requests_lock.wait()
+        while active_sd_requests == 0 and _picture_break_left() > 0:
+            async with _not_blocking_a_swap(waiting_for):
+                await asyncio.sleep(min(1.0, _picture_break_left()))
+        if active_sd_requests > 0:
+            async with _not_blocking_a_swap(waiting_for), active_sd_requests_lock:
+                while active_sd_requests > 0:
+                    logger.info("Active Stable Diffusion requests in progress, waiting before LLM load...")
+                    await active_sd_requests_lock.wait()
+            continue  # The picture that just ended may have another one coming; look at the break again.
 
         async with backend_swap_lock:
             async with active_sd_requests_lock:
@@ -11256,6 +11889,8 @@ async def ensure_model(
         await _benchmark_gate()
 
     # Lock-free check for loaded/healthy or loading models to prevent lock starvation
+    engine: str | None = None
+    backend_model: str | None = None
     try:
         resolved = await resolve_router_model(model_name, reload=True)
         backend_model = resolved["backend_model"]
@@ -11264,9 +11899,9 @@ async def ensure_model(
         status = router_entry_status(entry)
 
         if status == "loaded" and await _is_healthy_for_engine(backend_model, engine):
-            # Free SD VRAM first - on the 8 GB 4060 LLM and diffusion models
-            # cannot be co-resident (VAE decode OOMs if the LLM stays loaded).
-            await ensure_sd_unloaded()
+            # A picture model on the same card must go first: the two do not fit
+            # together (its decode step runs out of memory beside a loaded LLM).
+            await ensure_sd_unloaded(engine, waiting_for=backend_model)
             mark_model_loaded(model_name)
             await record_model_loaded(model_name)
             return {
@@ -11299,7 +11934,20 @@ async def ensure_model(
     except Exception as e:
         logger.warning(f"Lock-free status check failed: {e}")
 
-    await ensure_sd_unloaded()
+    while True:
+        await ensure_sd_unloaded(engine, waiting_for=backend_model)
+        try:
+            return await _load_in_turn(model_name, options, skip_swap, effective_priority, engine)
+        except _PictureCameFirst:
+            logger.info(f"A picture was asked for just before {model_name} could load; the picture goes first.")
+
+
+class _PictureCameFirst(Exception):
+    """A picture claimed the cards between the check and the load."""
+
+
+async def _load_in_turn(model_name, options, skip_swap, effective_priority, engine):
+    """Load a model, one at a time, unless a picture claimed the cards in the meantime."""
     # Track that this request is waiting to acquire router_model_lock so a peer
     # currently holding router_model_lock for a model swap does not deadlock
     # waiting for our own queued_requests count to drop to zero.
@@ -11317,6 +11965,9 @@ async def ensure_model(
             if _wait_backend:
                 _waiting_for_router_lock[_wait_backend] = max(0, _waiting_for_router_lock.get(_wait_backend, 0) - 1)
                 _wait_backend = None
+            in_the_way = active_sd_requests > 0 and not PROXY_CO_RESIDENT_SD
+            if in_the_way and (engine is None or await engines_share_a_card(engine, SD_ENGINE)):
+                raise _PictureCameFirst
             mark_model_loading(model_name)
             resolved = await resolve_router_model(model_name, reload=True)
             backend_model = resolved["backend_model"]
@@ -11457,7 +12108,7 @@ async def _other_engine_loaded_models(engine: str) -> list:
     """
     if not engine_uses_gpu(engine) or client_httpx is None:
         return []
-    peers = tuple(e for e in gpu_engines() if e != engine)
+    peers = [e for e in gpu_engines() if e != engine and await engines_share_a_card(engine, e)]
     if not peers:
         return []
     result: list = []
@@ -11488,6 +12139,7 @@ async def _ensure_model_impl(
     *,
     priority: int = PRIORITY_NORMAL,
 ):
+    global _vision_choice_made
     engine = (resolved or {}).get("engine") or engine_for_backend_model(
         str((resolved or {}).get("backend_model") or model_name)
     )
@@ -11520,6 +12172,8 @@ async def _ensure_model_impl(
 
     # auto mode decides which preset to load THIS time. A model already on the
     # GPU keeps its variant; GPU engines always take priority for the card.
+    if engine == ENGINE_VISION:
+        _vision_choice_made = True
     if engine == ENGINE_VISION and vision_gpu_mode() == "auto":
         variant, reason = await _choose_vision_variant(backend_model, engine, entry)
         if variant == "gpu":
@@ -11827,14 +12481,23 @@ async def _ensure_model_impl(
             logger.info(f"Model {backend_model} is marked as MTP incompatible. Disabling speculative decoding.")
 
     if may_use_safe_settings and backend_model in SAFE_SETTINGS_MODELS:
-        load_payload["flash_attn"] = False
-        load_payload["n_ctx"] = 8192
-        # One slot: every extra slot is more compute and KV memory, so "safe" means one.
-        load_payload["n_parallel"] = 1
-        logger.info(
-            f"Model {backend_model} is marked for safe settings. Disabling flash attention, capping n_ctx to 8192, "
-            "one slot."
-        )
+        if backend_model in SAFE_SETTINGS_CAP_APPLIED:
+            # It ran with the small settings once: give it its own again. When it runs out of
+            # memory after all it is marked anew, and starts small anew.
+            SAFE_SETTINGS_CAP_APPLIED.discard(backend_model)
+            SAFE_SETTINGS_MODELS.discard(backend_model)
+            save_safe_settings_models()
+            logger.info(f"Model {backend_model} gets its normal settings back after one load with safe settings.")
+        else:
+            SAFE_SETTINGS_CAP_APPLIED.add(backend_model)
+            load_payload["flash_attn"] = False
+            load_payload["n_ctx"] = 8192
+            # One slot: every extra slot is more compute and KV memory, so "safe" means one.
+            load_payload["n_parallel"] = 1
+            logger.info(
+                f"Model {backend_model} is marked for safe settings. Disabling flash attention, capping n_ctx to 8192, "
+                "one slot; the next load tries its normal settings."
+            )
 
     # Cap concurrent inference slots to 2 for large models to prevent multiple
     # simultaneous full-context prefills from exhausting host DRAM. Small models
@@ -11890,7 +12553,7 @@ async def _ensure_model_impl(
                 f"Skipping VRAM budgeting for {backend_model}: benchmark-verified settings present in models.ini."
             )
         else:
-            available_vram = await _get_available_vram_mib()
+            available_vram = await _get_available_vram_mib(engine)
             if available_vram is not None:
                 eff_ctx = int(
                     load_payload.get("n_ctx")
@@ -12306,7 +12969,7 @@ async def _ensure_model_impl(
                         f"Skipping VRAM budgeting for {backend_model}: benchmark-verified settings present in models.ini."
                     )
                 else:
-                    available_vram = await _get_available_vram_mib()
+                    available_vram = await _get_available_vram_mib(engine)
                     if available_vram is not None:
                         eff_ctx = int(_read_ini_model_setting(backend_model, "ctx-size", "32768", engine=engine))
                         eff_cache = _read_ini_model_setting(backend_model, "cache-type-k", "f16", engine=engine)
@@ -12772,14 +13435,15 @@ async def wait_for_slot(
             # the queue.
             cached_cap = _slot_capacity_cache.get(current_backend)
             in_flight = active_requests.get(current_backend, 0)
-            if priority >= PRIORITY_HIGH and not is_prompt_keeper:
-                preempt_low_requests(
-                    current_backend,
-                    for_request_id=request_id or "unknown",
-                    for_source=request_source,
-                    for_priority=priority,
-                )
             if cached_cap is not None and in_flight >= cached_cap:
+                # Only a full model costs somebody their work: with a free lane both run side by side.
+                if priority >= PRIORITY_HIGH and not is_prompt_keeper:
+                    preempt_low_requests(
+                        current_backend,
+                        for_request_id=request_id or "unknown",
+                        for_source=request_source,
+                        for_priority=priority,
+                    )
                 now_loop = loop.time()
                 since_admit = time.monotonic() - _last_slot_admit_ts.get(current_backend, 0.0)
                 if (now_loop - last_reconcile) >= reconcile_interval and since_admit >= reconcile_grace:
@@ -12824,7 +13488,12 @@ async def wait_for_slot(
 
             state = await router_model_state(current_backend)
             if state in ("loaded", "unknown"):
-                slots = await _fetch_model_slots(current_backend)
+                if state == "loaded" and cached_cap is not None and cached_cap > 1 and not is_prompt_keeper:
+                    # The proxy admitted fewer requests than there are lanes. The engine answers /slots only
+                    # between two steps, so asking would cost up to 2.5 seconds while it reads a long prompt.
+                    slots = [{"is_processing": i < in_flight} for i in range(cached_cap)]
+                else:
+                    slots = await _fetch_model_slots(current_backend)
                 if slots:
                     server_total = len(slots)
                     _slot_capacity_cache[current_backend] = server_total
@@ -12837,6 +13506,15 @@ async def wait_for_slot(
                         continue
                     in_flight = active_requests.get(current_backend, 0)
                     effective_free = min(server_free, max(0, server_total - in_flight))
+                    if effective_free <= 0 and priority >= PRIORITY_HIGH and not is_prompt_keeper:
+                        preempt_low_requests(
+                            current_backend,
+                            for_request_id=request_id or "unknown",
+                            for_source=request_source,
+                            for_priority=priority,
+                        )
+                    if keeps_last_lane_free(server_total, effective_free, priority, is_prompt_keeper):
+                        effective_free = 0
                     if effective_free > 0:
                         if (
                             not is_prompt_keeper
@@ -12845,13 +13523,6 @@ async def wait_for_slot(
                         ):
                             effective_free = 0
                         else:
-                            if priority >= PRIORITY_HIGH and not is_prompt_keeper:
-                                preempt_low_requests(
-                                    current_backend,
-                                    for_request_id=request_id or "unknown",
-                                    for_source=request_source,
-                                    for_priority=priority,
-                                )
                             # ATOMIC reservation: no `await` between checking effective_free
                             # and claiming active_requests, eliminating the TOCTOU stampede.
                             if reservation is not None:
@@ -12993,10 +13664,10 @@ def get_prefix_hash(model_name: str, messages: list, options: dict | None = None
 
 async def find_idle_slot(backend_model: str) -> int:
     try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
+        async with httpx.AsyncClient(timeout=3.0, transport=router_transport()) as client:
             resp = await client.get(
                 f"{engine_url_for_backend_model(backend_model)}/slots",
-                params={"model": backend_model},
+                params=ask_without_loading(backend_model),
                 timeout=3.0,
             )
             if resp.status_code == 200:
@@ -13021,7 +13692,7 @@ async def restore_slot_cache(backend_model: str, prefix_hash: str) -> bool:
     try:
         target_slot_id = await find_idle_slot(backend_model)
         logger.info(f"Restoring KV Cache checkpoint {filename} into slot {target_slot_id}...")
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=10.0, transport=router_transport()) as client:
             resp = await client.post(
                 f"{engine_url_for_engine(engine)}/slots/{target_slot_id}",
                 params={"action": "restore"},
@@ -13040,10 +13711,10 @@ async def restore_slot_cache(backend_model: str, prefix_hash: str) -> bool:
 
 async def find_slot_for_request(backend_model: str, messages: list) -> int:
     try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
+        async with httpx.AsyncClient(timeout=3.0, transport=router_transport()) as client:
             resp = await client.get(
                 f"{engine_url_for_backend_model(backend_model)}/slots",
-                params={"model": backend_model},
+                params=ask_without_loading(backend_model),
                 timeout=3.0,
             )
             if resp.status_code == 200:
@@ -13096,7 +13767,7 @@ async def save_slot_cache(backend_model: str, new_prefix_hash: str, slot_id: int
             )
             return False
         logger.info(f"Saving KV Cache checkpoint {filename} from slot {slot_id}...")
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=10.0, transport=router_transport()) as client:
             resp = await client.post(
                 f"{engine_url_for_engine(engine)}/slots/{slot_id}",
                 params={"action": "save"},
@@ -13188,7 +13859,6 @@ def _parse_sse_json_line(raw_line: str) -> dict | None:
 async def chat(request: Request):
     body = await request.json()
     apply_voice_thinking_default(body, request.state)
-    note_long_system_prompt("/api/chat", body, request)
     is_keeper = is_prompt_keeper_request(request)
     keep_conversation = not is_keeper
     model_name = body.get("model")
@@ -13196,6 +13866,7 @@ async def chat(request: Request):
     if online_rejection is not None:
         return online_rejection
     priority = resolve_request_priority(request, body)
+    note_long_system_prompt("/api/chat", body, request)
     admit_ok, reject_reason = _check_queue_admission(priority, is_prompt_keeper=is_keeper)
     if not admit_ok:
         return _queue_rejected_response(reject_reason, openai_format=False)
@@ -13453,10 +14124,10 @@ async def chat(request: Request):
                         await asyncio.sleep(wait_seconds)
                         # Re-probe the child health to confirm the model is ready
                         try:
-                            async with httpx.AsyncClient(timeout=5.0) as probe:
+                            async with httpx.AsyncClient(timeout=5.0, transport=router_transport()) as probe:
                                 health = await probe.get(
                                     f"{engine_url_for_backend_model(resolved_backend)}/health",
-                                    params={"model": resolved_backend},
+                                    params=ask_without_loading(resolved_backend),
                                 )
                                 if health.status_code == 200:
                                     h = health.json()
@@ -13520,7 +14191,8 @@ async def chat(request: Request):
                     error_msg = f"Upstream error {e.response.status_code}: {raw_msg}"
             except Exception:
                 pass
-            log_model_error(
+            await log_request_model_error(
+                request,
                 model=model_name,
                 message=error_msg,
                 http_status=e.response.status_code,
@@ -13531,7 +14203,11 @@ async def chat(request: Request):
             yield json.dumps({"error": error_msg}) + "\n"
         except Exception as e:
             logger.error(f"Stream error: {e}")
-            log_model_error(model=model_name, message=str(e))
+            await log_request_model_error(
+                request,
+                model=model_name,
+                message=str(e),
+            )
             record_active_request_error(request_id, f"Stream failed: {e}")
             yield json.dumps({"error": str(e)}) + "\n"
         finally:
@@ -14134,6 +14810,33 @@ async def tags():
     return {"models": models}
 
 
+@app.get("/v1/vision/models")
+async def list_vision_models() -> JSONResponse:
+    """Models that can look at a picture, those already in memory first.
+
+    Two kinds: the models of the vision engine, and chat models that were given their picture encoder
+    (``mmproj``). While a chat model holds the cards the vision engine works on the processor and needs
+    minutes for a page, so a loaded chat model that can see is by far the quicker one to ask.
+    """
+    loaded: dict[str, bool] = {}
+    for engine in (ENGINE_MAIN, ENGINE_VISION):
+        try:
+            entries = await _fetch_router_models_best_effort(engine)
+        except Exception as exc:
+            logger.debug(f"No picture-reading models known from {engine}: {exc}")
+            continue
+        for entry in entries:
+            backend = str(entry.get("id") or "").partition("@")[0]
+            if engine == ENGINE_MAIN and not _read_ini_model_setting(backend, "mmproj", "", engine=engine):
+                continue
+            name = public_model_name(backend)
+            if name:
+                loaded[name] = loaded.get(name, False) or router_entry_status(entry) == "loaded"
+    names = sorted(loaded, key=lambda name: not loaded[name])
+    return JSONResponse(content={"object": "list", "data": [
+        {"id": name, "object": "model", "loaded": loaded[name]} for name in names]})
+
+
 async def loaded_models_from_router():
     """Loaded models from every engine, deduped by backend id."""
     # Main keeps its original call shape; optional engines are bounded so a
@@ -14181,6 +14884,15 @@ async def loaded_models_from_router():
     return loaded
 
 
+def ask_without_loading(backend_model: str) -> dict[str, str]:
+    """Query for a question about a model that must never start it.
+
+    The engine loads whichever model a question names unless told not to, even one that
+    is just being unloaded to make room (it is still listed as loaded for a moment).
+    """
+    return {"model": backend_model, "autoload": "false"}
+
+
 async def _fetch_model_slots(model_id: str, engine: str | None = None) -> list:
     """Return a normalized list of slot dicts for a single loaded model id.
 
@@ -14196,8 +14908,8 @@ async def _fetch_model_slots(model_id: str, engine: str | None = None) -> list:
         engine = engine_for_backend_model(model_id)
     url = engine_url_for_engine(engine)
     try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.get(f"{url}/slots", params={"model": model_id}, timeout=3.0)
+        async with httpx.AsyncClient(timeout=3.0, transport=router_transport()) as client:
+            resp = await client.get(f"{url}/slots", params=ask_without_loading(model_id), timeout=3.0)
         if resp.status_code != 200:
             return []
         slots_data = resp.json()
