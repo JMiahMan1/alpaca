@@ -274,6 +274,17 @@ def _round(size: float) -> np.ndarray:
     return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (int(size) | 1, int(size) | 1))
 
 
+def _beard(picture: np.ndarray, marks: tuple[complex, complex, complex]) -> np.ndarray:
+    """1 where a beard runs along the jaw, beside the face too; nothing on a face without one."""
+    if not _has_beard(picture, marks):
+        return np.zeros(picture.shape[:2], np.uint8)
+    along, below, between, down = _on_face(picture.shape, marks)
+    bright = cv2.GaussianBlur(picture, (0, 0), between / 40).astype(np.float32).mean(-1)
+    cheeks = np.median(bright[(abs(along) < 0.6 * between) & (below > 0.35 * between) & (below < 0.75 * down)])
+    jaw = (along / (1.4 * between)) ** 2 + ((below - 1.25 * down) / (1.25 * down)) ** 2 <= 1
+    return (jaw & (below > 0.55 * down) & (bright < 0.72 * cheeks)).astype(np.uint8)
+
+
 def _skin(picture: Image.Image, marks: tuple[complex, complex, complex], grow: bool) -> np.ndarray:
     """1 on the face, and on the ears, the neck and the forehead: all that hangs together with it and has its colour.
 
@@ -296,6 +307,7 @@ def _skin(picture: Image.Image, marks: tuple[complex, complex, complex], grow: b
     alike = (away[..., 1:].max(-1) < 13) & (away[..., 0] < 75)
     alike &= (abs(along) < 1.9 * between) & (below > -1.3 * between) & (below < 4.3 * down)
     skin = cv2.morphologyEx(alike.astype(np.uint8), cv2.MORPH_OPEN, _round(between / 10)) | oval.astype(np.uint8)
+    skin |= _beard(seen, marks)
     _count, parts = cv2.connectedComponents(skin)
     skin = (parts == parts[int(middle.imag), int(middle.real)]).astype(np.uint8)
     skin = cv2.morphologyEx(skin, cv2.MORPH_CLOSE, _round(between / 2.5))
@@ -364,6 +376,8 @@ def _roughly(target: Image.Image, here: tuple, new: Image.Image, there: tuple) -
     smooth = cv2.GaussianBlur(skin * bare[..., None], (0, 0), wide)
     smooth /= np.maximum(cv2.GaussianBlur(bare, (0, 0), wide), 1e-3)[..., None]
     gone = _oval(seen.shape, here, _has_beard(seen, here), 1.12)
+    beard = cv2.dilate(_beard(np.asarray(target), here), _round(between / 8)).astype(np.float32)
+    gone = np.maximum(gone, cv2.GaussianBlur(beard, (0, 0), between / 30)[..., None])
     laid = np.exp(smooth * gone + skin * (1 - gone)) - 4
     share = _oval(face.shape, there, _has_beard(face, there))
     laid = laid * (1 - share) + face * share

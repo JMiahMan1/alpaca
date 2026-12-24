@@ -302,3 +302,13 @@ def test_a_head_that_fills_the_photo_is_not_cut_off():
     same = pixels(face_swap.put_back(swap, swap.target))
     assert same.shape == np.asarray(near).shape
     assert np.abs(same - np.asarray(near).astype(np.float32)).mean() < 1.5
+
+
+def test_a_beard_is_found_only_on_a_face_that_has_one():
+    """Dark hairs of the old beard were left beside the new jaw."""
+    found = {}
+    for name in ("park", "office"):
+        picture = Image.open(BytesIO(photo(name))).convert("RGB")
+        marks = face_swap.find_face(picture)
+        found[name] = face_swap._beard(np.asarray(picture), marks).sum() / abs(marks[1] - marks[0]) ** 2
+    assert found["park"] > 0.3 and found["office"] == 0
