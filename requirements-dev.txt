@@ -28,6 +28,7 @@ pillow
 PyMuPDF
 qrcode
 numpy
+opencv-python-headless
 pyyaml
 # Frontend slice tests execute arcade/static/arcade.js and
 # web/static/js/dashboard.js in `node -e`; they skip when node is absent, so

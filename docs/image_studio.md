@@ -45,9 +45,14 @@ as large as the band allows and is broken into lines when needed; `erase=0` keep
   only reads the photo. The engine itself starts from the photo at strength 0.75, which kept
   the old light and faces whatever was asked. A `strength` in the request is respected and
   suits light retouching; the page sends one only when "Automatic" is switched off.
-- Swapping a face does not work with the installed models: five tries with both of them gave
-  back the first photo's own face. Clothes, hair, background, light, objects and placing a
-  person in another photo do work.
+- Swapping a face (`preset=edit.face`, first the photo to edit, then the photo with the
+  face) happens in three steps. `face_swap.py` finds the largest face in both photos, turns and
+  sizes the new one so that the eyes match, and puts it in place; the model blends the edge;
+  then the person's own face goes back inside that edge, because the model smooths freckles
+  and lines away, and everything around the face is the untouched photo again, because the model
+  also changed the hair. Words alone never worked: the model copied one of the two photos whole or gave
+  back the first face. Both faces must be seen from the front, otherwise the answer says which
+  photo has none. The face finder is YuNet (MIT, `assets/`, from the OpenCV model zoo).
 - Prompts may say `<image1>`, "image 1" or "photo 1"; the model gets "Picture 1", the name
   it was trained with.
 - A picture keeps its turn from the model check to the finished file, so a request for
