@@ -4131,7 +4131,7 @@ class CuratorAPI:
             to_dt.astimezone(UTC).isoformat(timespec="microseconds"),
             now_dt,
         )
-        settles_by_job, _, _, _ = self._work_classify(data, project)
+        settles_by_job, _, _, _, _ = self._work_classify(data, project)
         group_jobs: dict[str, list[str]] = {}
         for job_id in settles_by_job:
             job = data["jobs"].get(job_id) or {}
@@ -4298,6 +4298,14 @@ class CuratorAPI:
                     approved_cache[key] = self.store.job_approved_before(
                         str(event["job_id"]), str(event["created_at"])
                     )
+        # The last event time of each loaded job: a job whose attempt never
+        # ended (its process died) is counted up to this, not up to now.
+        last_event_epoch: dict[str, float] = {}
+        for event in events:
+            job_id = str(event["job_id"])
+            moment = _parse_work_iso(str(event["created_at"])).timestamp()
+            if job_id not in last_event_epoch or moment > last_event_epoch[job_id]:
+                last_event_epoch[job_id] = moment
         # The saved repositories of the loaded jobs, so a job whose folder was
         # cleaned up can still be matched to the project it belongs to.
         known_projects = {
@@ -4312,6 +4320,7 @@ class CuratorAPI:
             "excluded": excluded,
             "approved_cache": approved_cache,
             "known_projects": known_projects,
+            "last_event_epoch": last_event_epoch,
             "now": now_dt,
         }
 
@@ -4330,6 +4339,7 @@ class CuratorAPI:
         sent_back: list[float] = []
         stopped: list[float] = []
         commits: list[tuple[float, str, str]] = []
+        rejected_by_job: dict[str, list[float]] = {}
         approved_cache = data["approved_cache"]
         for event in data["events"]:
             job_id = str(event["job_id"])
@@ -4348,6 +4358,7 @@ class CuratorAPI:
                 decision = str(payload.get("decision") or "")
                 if decision == "rejected":
                     sent_back.append(epoch)
+                    rejected_by_job.setdefault(job_id, []).append(epoch)
                 elif decision in ("accepted", "accepted_with_fixes"):
                     settles.setdefault(job_id, []).append((epoch, decision))
             elif event_type == "AI_REVIEW_APPROVED":
@@ -4363,7 +4374,7 @@ class CuratorAPI:
                     settles.setdefault(job_id, []).append((epoch, "committed_and_pushed"))
             elif event_type == "COMMIT":
                 commits.append((epoch, job_id, str(payload.get("sha") or "")))
-        return settles, sent_back, stopped, commits
+        return settles, sent_back, stopped, commits, rejected_by_job
 
     def _work_aggregate(
         self,
@@ -4372,13 +4383,15 @@ class CuratorAPI:
         project: str | None,
         tz_info: ZoneInfo,
         by: str,
-        classified: tuple[dict[str, Any], list[float], list[float], list[Any]] | None = None,
+        classified: tuple[dict[str, Any], list[float], list[float], list[Any], dict[str, list[float]]] | None = None,
     ) -> list[dict[str, Any]]:
         """One metric row per (start, end) bound, from the loaded data."""
         if classified is None:
-            settles_by_job, sent_back, stopped, commits = self._work_classify(data, project)
+            settles_by_job, sent_back, stopped, commits, rejected_by_job = self._work_classify(
+                data, project
+            )
         else:
-            settles_by_job, sent_back, stopped, commits = classified
+            settles_by_job, sent_back, stopped, commits, rejected_by_job = classified
         starts = [b[0].timestamp() for b in bounds]
         ends = [b[1].timestamp() for b in bounds]
         count = len(bounds)
@@ -4394,12 +4407,23 @@ class CuratorAPI:
         jobs = data["jobs"]
         excluded = data["excluded"]
 
-        # Finishes: each job counts once, at its earliest settle. A feature is
-        # the worktree the job ran in, so the rounds of one task count once.
-        seen_features: set[tuple[int, str]] = set()
+        # A feature counts once, in the period of its LAST accepting verdict,
+        # and only when no job of it is open again: a later sent-back means
+        # the work was not finished then, so an earlier verdict does not
+        # count and a job accepted before the range and merely confirmed in
+        # it does not count twice.
+        latest_settle: dict[str, tuple[float, str]] = {}
         for job_id, entries in settles_by_job.items():
-            entries.sort()
-            epoch, decision = entries[0]
+            if entries:
+                latest_settle[job_id] = max(entries)
+        finishes: list[tuple[float, str, str, str]] = []
+        for job_id, (epoch, decision) in latest_settle.items():
+            job = jobs.get(job_id) or {}
+            worktree = str(job.get("worktree") or "") or f"job:{job_id}"
+            finishes.append((epoch, decision, job_id, worktree))
+        finishes.sort()
+        for epoch, decision, job_id, _worktree in finishes:
+            job = jobs.get(job_id) or {}
             index = period_index(epoch)
             if index is None:
                 continue
@@ -4411,11 +4435,6 @@ class CuratorAPI:
                 row["accepted_with_fixes"] += 1
             else:
                 row["committed_and_pushed"] += 1
-            job = jobs.get(job_id) or {}
-            worktree = str(job.get("worktree") or "") or f"job:{job_id}"
-            if (index, worktree) not in seen_features:
-                seen_features.add((index, worktree))
-                row["features_finished"] += 1
             # Lines and files come from the stats saved at finish. A job
             # whose numbers were never saved does not poison the period:
             # the sum carries the known jobs and the unknown count says how
@@ -4434,6 +4453,32 @@ class CuratorAPI:
             index = period_index(epoch)
             if index is not None:
                 rows[index]["sent_back"] += 1
+        # The feature itself counts once, in the period of its last
+        # accepting verdict, and only while no job of it is open again: a
+        # sent-back after that verdict reopens it, so its finish moves to
+        # the next accepting verdict; one that never comes leaves the
+        # feature unfinished and it is counted nowhere.
+        feature_accepts: dict[str, tuple[float, str]] = {}
+        for job_id, (epoch, decision) in latest_settle.items():
+            job = jobs.get(job_id) or {}
+            wt = str(job.get("worktree") or "") or f"job:{job_id}"
+            if wt not in feature_accepts or epoch > feature_accepts[wt][0]:
+                feature_accepts[wt] = (epoch, decision)
+        feature_rejects: dict[str, float] = {}
+        for job_id, rejects in rejected_by_job.items():
+            if not rejects:
+                continue
+            job = jobs.get(job_id) or {}
+            wt = str(job.get("worktree") or "") or f"job:{job_id}"
+            latest_reject = max(rejects)
+            if wt not in feature_rejects or latest_reject > feature_rejects[wt]:
+                feature_rejects[wt] = latest_reject
+        for wt, (epoch, _decision) in feature_accepts.items():
+            if feature_rejects.get(wt, 0.0) >= epoch:
+                continue
+            index = period_index(epoch)
+            if index is not None:
+                rows[index]["features_finished"] += 1
         for epoch in stopped:
             index = period_index(epoch)
             if index is not None:
@@ -4459,7 +4504,15 @@ class CuratorAPI:
                 continue
             start_epoch = _parse_work_iso(str(attempt["started_at"])).timestamp()
             ended = attempt.get("ended_at")
-            end_epoch = _parse_work_iso(str(ended)).timestamp() if ended else now_dt.timestamp()
+            if ended:
+                end_epoch = _parse_work_iso(str(ended)).timestamp()
+            else:
+                # A dead process writes no end: stop at the job's last
+                # event, and only at now when nothing else is known.
+                last_seen = (data.get("last_event_epoch") or {}).get(
+                    str(attempt["job_id"])
+                )
+                end_epoch = last_seen if last_seen is not None else now_dt.timestamp()
             if end_epoch < start_epoch:
                 end_epoch = start_epoch
             model = data["models"].get(str(attempt.get("route_id") or "")) or _WORK_UNKNOWN_MODEL

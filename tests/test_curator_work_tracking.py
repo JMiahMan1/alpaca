@@ -563,11 +563,13 @@ def test_attempt_clamped_across_periods(store, api):
 
 def test_totals_change_against_previous_window(store, api):
     # Two features in the equal window before, one inside: the change is -1.
+    # The features are on three different worktrees: a feature counts once,
+    # at its last verdict, so two rounds of one worktree are one feature.
     add_job(store, "j-before-1", WT_ALPHA, iso(2026, 6, 8, 9))
     settle_accepted(store, "j-before-1", iso(2026, 6, 8, 12))
     add_job(store, "j-before-2", WT_BETA, iso(2026, 6, 9, 9))
     settle_accepted(store, "j-before-2", iso(2026, 6, 9, 12))
-    add_job(store, "j-in", WT_ALPHA, iso(2026, 6, 11, 9))
+    add_job(store, "j-in", "/repos/gamma", iso(2026, 6, 11, 9))
     settle_accepted(store, "j-in", iso(2026, 6, 11, 12))
     result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 13))
     assert result["totals"]["features_finished"] == 1
@@ -590,6 +592,78 @@ def test_period_change_against_previous_period(store, api):
     assert second["change"]["jobs_finished"] == 0
     assert third["change"]["jobs_finished"] == 0
     assert fourth["change"]["jobs_finished"] == -1
+
+
+# ------------------------------------------------------------ feature counting
+
+
+def test_feature_counts_once_at_its_last_verdict(store, api):
+    # One task across three days: accepted, sent back, accepted again. The
+    # feature counts once, in the period of the LAST accepting verdict; the
+    # earlier verdict does not count, and the sent-back shows as sent back.
+    add_job(store, "j1", WT_ALPHA, iso(2026, 6, 10, 9))
+    settle_accepted(store, "j1", iso(2026, 6, 10, 10), sequence=0)
+    add_job(store, "j2", WT_ALPHA, iso(2026, 6, 11, 9))
+    add_event(store, "j2", 0, "REVIEWED", {"decision": "rejected"}, iso(2026, 6, 11, 10))
+    add_review(store, "j2", 1, "rejected", iso(2026, 6, 11, 10))
+    add_job(store, "j3", WT_ALPHA, iso(2026, 6, 12, 9))
+    settle_accepted(store, "j3", iso(2026, 6, 12, 10), sequence=0)
+    result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 13))
+    by_label = {row["label"]: row for row in result["periods"]}
+    assert by_label["2026-06-10"]["features_finished"] == 0
+    assert by_label["2026-06-12"]["features_finished"] == 1
+    assert result["totals"]["features_finished"] == 1
+    assert result["totals"]["sent_back"] == 1
+    # Both accepting jobs still finished once each at the job level.
+    assert result["totals"]["jobs_finished"] == 2
+
+
+def test_confirmed_push_after_earlier_accept_does_not_count_again(store, api):
+    # The reviewer approved before the range; the reconcile inside the range
+    # only confirms that decision, so nothing new finished inside the range.
+    add_job(store, "j1", WT_ALPHA, iso(2026, 6, 9, 8))
+    add_event(store, "j1", 0, "AI_REVIEW_APPROVED", {}, iso(2026, 6, 9, 10))
+    add_event(
+        store,
+        "j1",
+        1,
+        "PUSHED_RECONCILED",
+        {"decision": "already_reviewed", "commit": "sha-a"},
+        iso(2026, 6, 10, 10),
+    )
+    result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 13))
+    assert result["totals"]["jobs_finished"] == 0
+    assert result["totals"]["features_finished"] == 0
+
+
+def test_open_feature_counts_nowhere(store, api):
+    # Accepted, then sent back and never accepted again: the task is open,
+    # so the feature counts nowhere. The job that was accepted still
+    # finished once at the job level; only the feature waits.
+    add_job(store, "j1", WT_ALPHA, iso(2026, 6, 10, 9))
+    settle_accepted(store, "j1", iso(2026, 6, 10, 10), sequence=0)
+    add_job(store, "j2", WT_ALPHA, iso(2026, 6, 11, 9))
+    add_event(store, "j2", 0, "REVIEWED", {"decision": "rejected"}, iso(2026, 6, 11, 10))
+    add_review(store, "j2", 1, "rejected", iso(2026, 6, 11, 10))
+    result = api.get_work(by="day", from_iso=iso(2026, 6, 10), to_iso=iso(2026, 6, 13))
+    for row in result["periods"]:
+        assert row["features_finished"] == 0
+    assert result["totals"]["sent_back"] == 1
+    assert result["totals"]["jobs_finished"] == 1
+
+
+def test_attempt_without_end_stops_at_last_event(store, api):
+    # A dead process writes no attempt end. The hours stop at the job's last
+    # stored event, not at the moment of the query.
+    seed_model(store, "route-a", "local-model-a")
+    add_job(store, "j1", WT_ALPHA, iso(2026, 6, 10, 1))
+    add_attempt(store, "att-1", "j1", "route-a", iso(2026, 6, 10, 2), None)
+    add_event(store, "j1", 0, "COMMIT", {"sha": "sha-a"}, iso(2026, 6, 10, 3))
+    result = api.get_work(by="hour", from_iso=iso(2026, 6, 10, 2), to_iso=iso(2026, 6, 10, 5))
+    seconds = {row["label"]: row["model_work_seconds"] for row in result["periods"]}
+    assert seconds["2026-06-10 02:00"] == 3600
+    assert seconds["2026-06-10 03:00"] == 0
+    assert seconds["2026-06-10 04:00"] == 0
 
 
 # -------------------------------------------------------------- validation
