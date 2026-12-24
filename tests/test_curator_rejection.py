@@ -119,9 +119,8 @@ def test_a_rejected_accepted_job_is_not_read_as_rejected(store, api, worktree):
     """A review row says nothing once the job was later accepted."""
     job_id = make_job(api, worktree)
     api.record_review(job_id, "rejected", "wrong fix")
-    api.store.execute(
-        "UPDATE jobs SET state='awaiting_review', rejection_reason=NULL WHERE id=?", (job_id,)
-    )
+    # Accept it - the rejection data should be cleared automatically
+    api.store.execute("UPDATE jobs SET state='awaiting_review' WHERE id=?", (job_id,))
     api.record_review(job_id, "accepted", "fixed in a later round")
     assert api.job(job_id)["rejection"] is None
 

@@ -2670,9 +2670,11 @@ class CuratorAPI:
         commits, and uncommitted files.
         """
         state = str(row.get("state") or "")
-        reason = (row.get("rejection_reason") or "").strip()
-        if state != "rejected" and not reason:
+        # Only expose rejection block when the job is actually in 'rejected' state.
+        # Other states (done, accepted, etc.) should never report as rejected.
+        if state != "rejected":
             return None
+        reason = (row.get("rejection_reason") or "").strip()
         work_kept: dict[str, Any] | None = None
         raw = row.get("work_kept_json")
         if raw:
@@ -2789,12 +2791,12 @@ class CuratorAPI:
             # Settled now, not at the next reconcile: until then an AI review or
             # the self-recovery could start the decided work again.
             now = utc_now_iso()
+            # Only write rejection columns when actually settling to 'rejected'.
+            # When accepting a previously rejected job, clear all rejection data.
             if settled == "rejected":
-                # The reason travels with the review row even if the state guard
-                # below does not apply: a rejection is never silent.
                 self.store.execute(
                     "UPDATE jobs SET rejection_reason=?, rejection_by=?, rejection_at=?,"
-                    " work_kept_json=? WHERE id=?",
+                    " work_kept_json=?, follow_up_job_id=NULL WHERE id=?",
                     (
                         (note or "").strip(),
                         "person",
@@ -2802,6 +2804,13 @@ class CuratorAPI:
                         self._work_snapshot_json(job_id),
                         job_id,
                     ),
+                )
+            elif settled in ("done",) and decision in ("accepted", "accepted_with_fixes"):
+                # Clear rejection data when accepting a job that was previously rejected.
+                self.store.execute(
+                    "UPDATE jobs SET rejection_reason=NULL, rejection_by=NULL, rejection_at=NULL,"
+                    " work_kept_json=NULL, follow_up_job_id=NULL WHERE id=?",
+                    (job_id,),
                 )
             self.store.execute(
                 "UPDATE jobs SET state=?, updated_at=?"
@@ -3399,6 +3408,82 @@ class CuratorAPI:
                 "reviewer_model": reviewer_model,
                 "summary": summary,
                 "commit_sha": commit_sha,
+            }
+
+        if verdict["verdict"] == "rejected":
+            # AI reviewer rejected: record rejection, mark job rejected, auto-continue if rounds remain.
+            round_number = self._next_review_round(job_id)
+            reason = verdict.get("summary") or verdict.get("issues", [{}])[0].get("detail", "") or "rejected by AI"
+            issues = verdict.get("issues") or []
+            
+            # Record the AI rejection in reviews table
+            note = f"[AI rejected by {reviewer_model}] {reason}"
+            self.store.execute(
+                "INSERT INTO reviews (job_id, round, decision, diff_sha, reviewer_route_id, ci_evidence_json, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (job_id, round_number, "rejected", commit_sha, reviewer_route_id,
+                 json.dumps({"note": note}), utc_now_iso()),
+            )
+            self.store.append_event(
+                job_id,
+                "AI_REVIEW_REJECTED",
+                {"reviewer_model": reviewer_model, "reason": reason, "issues": issues, "summary": verdict.get("summary") or ""},
+            )
+            
+            # Count prior AI fixup rounds for this job.
+            prior_rounds = 0
+            for event in self.store.events(job_id):
+                if event["type"] == "AI_FIXUP_QUEUED" or event.get("payload", {}).get("fixup_round"):
+                    prior_rounds = max(prior_rounds, int((event.get("payload") or {}).get("fixup_round") or 0))
+            
+            # Auto-continue with the rejection reason under the round limit
+            if auto_fixup and prior_rounds < max_fixup_rounds and on_queue_fixup is not None and worktree:
+                fixup_round = prior_rounds + 1
+                # Build a rejection brief that includes the reason and issues
+                brief_path_out = str(Path(worktree) / ".curator-reports" / f"fixup-round-{fixup_round}.md")
+                rejection_note = f"## AI-rejected job\n\nReason: {reason}\n\n"
+                if issues:
+                    rejection_note += "**Issues:**\n"
+                    for i, issue in enumerate(issues, 1):
+                        sev = issue.get("severity", "medium")
+                        f = issue.get("file", "general")
+                        d = issue.get("detail", "")
+                        rejection_note += f"{i}. [{sev}] {f}: {d}\n"
+                    rejection_note += "\n"
+                rejection_note += f"**Reviewer:** {reviewer_model}\n"
+                reject_verdict = {"verdict": "rejected", "summary": reason, "issues": issues}
+                write_fixup_brief(job, reviewer_model, reject_verdict, brief_path_out)
+                # Prepend rejection reason to brief
+                Path(brief_path_out).write_text(rejection_note + Path(brief_path_out).read_text(encoding="utf-8"), encoding="utf-8")
+                
+                self.store.append_event(
+                    job_id,
+                    "AI_FIXUP_QUEUED",
+                    {
+                        "reviewer_model": reviewer_model,
+                        "fixup_round": fixup_round,
+                        "issues": issues,
+                        "brief": brief_path_out,
+                        "rejected": True,
+                    },
+                )
+                on_queue_fixup(job, brief_path_out, fixup_round)
+                return {
+                    "status": "fixup_queued",
+                    "round": fixup_round,
+                    "issues": issues,
+                    "reviewer_model": reviewer_model,
+                    "rejected": True,
+                }
+            
+            # Escalate to human review: set to awaiting_review
+            self.record_review(job_id, "rejected", reason)
+            return {
+                "status": "issues_noted",
+                "reviewer_model": reviewer_model,
+                "verdict": "rejected",
+                "issues": issues,
+                "summary": reason,
             }
 
         # Issues found: record ai_issues_found and emit findings.
