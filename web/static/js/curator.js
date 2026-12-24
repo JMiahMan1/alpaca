@@ -1637,6 +1637,28 @@ if (typeof document !== 'undefined') {
             root.querySelectorAll('[data-curator-panel]').forEach((p) => p.classList.toggle('d-none', p.getAttribute('data-curator-panel') !== id));
         }
 
+        // "Waiting for your review" at the top of the page: links to the review page.
+        async function loadAndRenderReviewQueue() {
+            const container = document.getElementById('curator-review-queue');
+            if (!container) return;
+            let reviews = [];
+            try {
+                reviews = (await getJson('reviews?state=waiting')).reviews || [];
+            } catch (_err) {
+                reviews = [];
+            }
+            container.classList.toggle('d-none', !reviews.length);
+            container.innerHTML = reviews.length ? `<div class="curator-review-queue-header">Waiting for your review (${reviews.length})</div>
+                <div class="curator-review-queue-list">${reviews.map((review) => {
+        const title = escapeHtml((review.title || '').trim() || review.job_id);
+        const size = `+${Number(review.additions) || 0} -${Number(review.deletions) || 0}`;
+        const age = review.updated_at ? ` | ${escapeHtml(relTime(review.updated_at))}` : '';
+        return `<a class="curator-review-queue-item" href="/curator/review/${encodeURIComponent(review.job_id)}">
+                        <span class="curator-review-queue-title">${title}</span>
+                        <span class="curator-review-queue-meta">${size}${age}</span></a>`;
+    }).join('')}</div>` : '';
+        }
+
         function renderAll(payload) {
             const jobs = (payload.jobs && payload.jobs.jobs) || [];
             const parts = splitJobs(jobs);
@@ -1650,6 +1672,7 @@ if (typeof document !== 'undefined') {
             const costsData = payload.costs || null;
             const providerOverview = payload.providerOverview || {};
             return renderBanner()
+                + `<div id="curator-review-queue" class="curator-review-queue d-none"></div>`
                 + renderKpiBar(jobs, health, costSummary, providerStatus)
                 + renderSubtabs(parts, providerStatus, trackRecord, costsData)
                 + renderModelInspector()
@@ -2676,6 +2699,8 @@ if (typeof document !== 'undefined') {
                 updateReviewBadge(health);
                 setStatus(`Updated ${new Date().toLocaleTimeString()}`);
                 ensureTick();
+                // Load review queue asynchronously
+                loadAndRenderReviewQueue();
             } catch (err) {
                 errorMessage = err.message;
                 if (lastPayload) {

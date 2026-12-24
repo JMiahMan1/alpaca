@@ -1544,6 +1544,13 @@
                          #view-curator .curator-review-badge { display:inline-flex; align-items:center; padding:0.2rem 0.62rem; border-radius:999px; font-size:0.72rem; font-weight:500; border:1px solid transparent; cursor:default; white-space:nowrap; }
                          #view-curator .curator-review-amber { background:rgba(245,158,11,0.12); color:#fbbf24; border-color:rgba(245,158,11,0.32); }
                          #view-curator .curator-review-red { background:rgba(239,68,68,0.12); color:#f87171; border-color:rgba(239,68,68,0.32); }
+                         #view-curator .curator-review-queue { margin-bottom:1rem; }
+                         #view-curator .curator-review-queue-header { display:flex; align-items:center; justify-content:space-between; padding:0.75rem 1rem; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.3); border-radius:10px; color:#fbbf24; font-weight:600; font-size:0.9rem; margin-bottom:0.75rem; }
+                         #view-curator .curator-review-queue-list { display:flex; flex-direction:column; gap:0.5rem; }
+                         #view-curator .curator-review-queue-item { display:flex; align-items:center; justify-content:space-between; gap:1rem; padding:0.75rem 1rem; background:rgba(15,23,42,0.7); border:1px solid rgba(148,163,184,0.12); border-radius:10px; text-decoration:none; transition:background 0.15s ease, border-color 0.15s ease; }
+                         #view-curator .curator-review-queue-item:hover { background:rgba(56,189,248,0.08); border-color:rgba(56,189,248,0.3); }
+                         #view-curator .curator-review-queue-title { color:#f8fafc; font-weight:500; }
+                         #view-curator .curator-review-queue-meta { color:#94a3b8; font-size:0.75rem; white-space:nowrap; }
                          #view-curator .curator-heartbeat-toggle { display:inline-flex; align-items:center; gap:0.35rem; font-size:0.78rem; cursor:pointer; white-space:nowrap; color:#cbd5e1; }
                          #view-curator .curator-heartbeat-toggle input { cursor:pointer; }
                          #view-curator .curator-review-note-input { width:100%; box-sizing:border-box; background:#0f172a; border:1px solid rgba(148,163,184,0.28); color:#e2e8f0; border-radius:8px; padding:0.5rem 0.75rem; font-size:0.8rem; margin-bottom:0.55rem; }
@@ -1638,6 +1645,9 @@
                              #view-curator .curator-table tr { padding:0.55rem 0.65rem; border-bottom:1px solid rgba(148,163,184,0.14); }
                              #view-curator .curator-table tr:last-child { border-bottom:none; }
                              #view-curator .curator-table td { padding:0.18rem 0; border:none; }
+                             #view-curator .curator-review-queue-header { flex-direction:column; align-items:flex-start; gap:0.5rem; }
+                             #view-curator .curator-review-queue-item { flex-direction:column; align-items:flex-start; gap:0.25rem; padding:0.65rem 0.85rem; }
+                             #view-curator .curator-review-queue-meta { white-space:normal; }
                          }
                          #view-curator .curator-costs-head { display:flex; align-items:center; justify-content:space-between; gap:0.75rem; margin-bottom:0.9rem; }
                          #view-curator .curator-costs-head .curator-card-title, #view-curator .curator-costs-chart .curator-card-title { margin:0; border:none; padding:0; }
