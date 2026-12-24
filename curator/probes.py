@@ -122,7 +122,7 @@ TOO_LARGE_PATTERNS = re.compile(
 TOOL_PATTERNS = re.compile(r"content[- ]type|tool call|tool_call|AiError|unsupported", re.IGNORECASE)
 UNAVAILABLE_PATTERNS = re.compile(
     r"model not found|model is unavailable|deprecated|does not exist|no such model|unavailable|not enabled|"
-    r"no longer available|does not have access to model",
+    r"no longer available|does not have access to model|not found for account",
     re.IGNORECASE,
 )
 
