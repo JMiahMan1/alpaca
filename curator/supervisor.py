@@ -203,6 +203,8 @@ def watchdog_config_from_env() -> dict[str, int]:
         "max_requeue_loops": _int("CURATOR_JOB_MAX_REQUEUE_LOOPS", 10, 1),
         "stuck_queued_s": _int("CURATOR_JOB_STUCK_QUEUED_S", 1800, 60),
     }
+
+
 #: An attempt that changes no file and makes no commit for this long while it
 #: keeps reading is told to stop exploring and write (Dec 2026: two Wander
 #: jobs spent 40+ minutes re-reading the same files between commits).
@@ -267,31 +269,28 @@ CONTEXT_LIMIT_RE = re.compile(
     r"compress(?:ion)? (?:failed|error)",
     re.IGNORECASE,
 )
+
+
 def resolve_step_size() -> int:
     """Resolve the brief step size from configuration.
 
-    Reads CURATOR_STEP_SIZE from the environment. Fails fast when absent or
-    invalid so a missing setting is never silently replaced by a hardcoded
-    fallback. Default value is 3 (set CURATOR_STEP_SIZE=3).
+    Reads CURATOR_STEP_SIZE from the environment. Default is 3.
+    Logs the resolution path so operators can verify the setting.
     """
+    DEFAULT_STEP_SIZE = 3
     raw = os.environ.get("CURATOR_STEP_SIZE", "").strip()
     if not raw:
-        raise RuntimeError(
-            "CURATOR_STEP_SIZE is not set. Set CURATOR_STEP_SIZE to a positive integer "
-            "(default 3) in the environment to control how many numbered brief points "
-            "are completed per step."
-        )
+        log.info("step_size using default %d (CURATOR_STEP_SIZE not set)", DEFAULT_STEP_SIZE)
+        return DEFAULT_STEP_SIZE
     try:
         value = int(raw)
     except ValueError as exc:
         raise RuntimeError(
-            f"CURATOR_STEP_SIZE={raw!r} is not a valid integer. "
-            "Set CURATOR_STEP_SIZE to a positive integer (default 3)."
+            f"CURATOR_STEP_SIZE={raw!r} is not a valid integer; "
+            f"expected a positive integer (default {DEFAULT_STEP_SIZE})."
         ) from exc
     if value <= 0:
-        raise RuntimeError(
-            f"CURATOR_STEP_SIZE={value!r} must be a positive integer (default 3)."
-        )
+        raise RuntimeError(f"CURATOR_STEP_SIZE={value!r} must be a positive integer (default {DEFAULT_STEP_SIZE}).")
     log.info("step_size resolved from env CURATOR_STEP_SIZE=%d", value)
     return value
 
@@ -309,13 +308,10 @@ def _resolve_job_step_size(job: dict[str, Any]) -> int:
         value = int(raw)
     except (TypeError, ValueError) as exc:
         raise RuntimeError(
-            f"job {job.get('id')!r} has invalid step_size={raw!r}; "
-            "step_size must be a positive integer."
+            f"job {job.get('id')!r} has invalid step_size={raw!r}; step_size must be a positive integer."
         ) from exc
     if value <= 0:
-        raise RuntimeError(
-            f"job {job.get('id')!r} has invalid step_size={value!r}; must be positive."
-        )
+        raise RuntimeError(f"job {job.get('id')!r} has invalid step_size={value!r}; must be positive.")
     return value
 
 
@@ -354,21 +350,16 @@ def _step_instruction(brief_path: str, job: dict[str, Any] | None) -> str:
     try:
         step = int(job.get("step") or 1)
     except (TypeError, ValueError) as exc:
-        raise RuntimeError(
-            f"job {job.get('id')!r} has invalid step={job.get('step')!r}"
-        ) from exc
+        raise RuntimeError(f"job {job.get('id')!r} has invalid step={job.get('step')!r}") from exc
     total = (num_points + step_size - 1) // step_size
     if total <= 1:
         return ""  # one step covers the whole brief: work as today
     step = max(1, min(step, total))
     step_start = (step - 1) * step_size + 1  # 1-based
     step_end = min(step * step_size, num_points)
-    current_points = points[step_start - 1:step_end]
+    current_points = points[step_start - 1 : step_end]
     remaining = points[step_end:]
-    lines = [
-        f"Do points {step_start} to {step_end} of {num_points} now, only these;"
-        " the rest comes next."
-    ]
+    lines = [f"Do points {step_start} to {step_end} of {num_points} now, only these; the rest comes next."]
     for index, point in enumerate(current_points, start=step_start):
         lines.append(f"  {index}. {point}")
     if remaining:
@@ -421,9 +412,9 @@ def fixup_prompt(brief_path: str, reasons: list[str], *, in_session: bool) -> st
         )
     return (
         f"{opening} Fix only these, then write the report again:\n{listed}\n"
-        "The report rules: ended_because is exactly \"complete\" (or \"checkpoint\" if work is left);"
-        " checklist is a list of objects, one per brief item, each with item, status (\"done\" or"
-        " \"not done\") and evidence; commit_sha is the output of git rev-parse HEAD; test_counts maps each"
+        'The report rules: ended_because is exactly "complete" (or "checkpoint" if work is left);'
+        ' checklist is a list of objects, one per brief item, each with item, status ("done" or'
+        ' "not done") and evidence; commit_sha is the output of git rev-parse HEAD; test_counts maps each'
         " command you ran to the number of tests that passed. Commit or remove every changed file, so git"
         " status is clean. Do not redo finished work."
     )
@@ -444,7 +435,7 @@ def _session_created(raw: dict[str, Any]) -> float | None:
 AUTONOMY_NOTE = (
     "\n\nYou work alone: nobody reads your messages and nobody can answer. Never stop to ask, to offer"
     " options or to present a plan. When the instructions leave a choice open, take the option you would"
-    " recommend, the one that fulfils most of the brief, note it in the report under \"decisions\", and go on."
+    ' recommend, the one that fulfils most of the brief, note it in the report under "decisions", and go on.'
     " Your turn is over only when the work is committed and the report is written."
 )
 
@@ -488,7 +479,7 @@ def go_on_prompt(brief_path: str, question: str) -> str:
         opening = (
             "Decided: go with the option you recommend. If you recommended none, take the one that fulfils"
             f" most of the brief{brief}. That is the final answer to your question, and it holds for every later"
-            " question too: decide yourself and note it in the report under \"decisions\"."
+            ' question too: decide yourself and note it in the report under "decisions".'
         )
     else:
         opening = f"You stopped before anything was committed. The brief{brief} is still open."
@@ -554,11 +545,7 @@ def _exclude_from_git(worktree: str, name: str) -> None:
         # Excludes are written before the worker creates the report folder, so
         # an absolute path that does not exist yet and has no suffix is a
         # directory (e.g. .curator-reports). A brief file has its suffix.
-        is_directory = (
-            str(name).endswith(("/", "\\"))
-            or target.is_dir()
-            or (not target.exists() and not target.suffix)
-        )
+        is_directory = str(name).endswith(("/", "\\")) or target.is_dir() or (not target.exists() and not target.suffix)
         pattern = f"/{rel_str}/" if is_directory else f"/{rel_str}"
         if pattern not in lines:
             exclude.parent.mkdir(parents=True, exist_ok=True)
@@ -630,10 +617,18 @@ class Diagnosis:
 #: A model may wait this long for its provider before the message it waits on is read.
 PROVIDER_WAIT_S = 60.0
 #: Limits that end an attempt while the harness would go on waiting.
-PROVIDER_WAIT_STATES = frozenset({
-    "rate_limited", "quota_exhausted", "capacity_limited", "credit_error", "auth_error", "paid_only", "unavailable",
-    "too_large",
-})
+PROVIDER_WAIT_STATES = frozenset(
+    {
+        "rate_limited",
+        "quota_exhausted",
+        "capacity_limited",
+        "credit_error",
+        "auth_error",
+        "paid_only",
+        "unavailable",
+        "too_large",
+    }
+)
 
 
 def provider_wait(message: dict[str, Any] | None, now: float) -> str:
@@ -837,9 +832,7 @@ class GitRepo:
             latest = mtime if latest is None else max(latest, mtime)
         return latest
 
-    def worktree_fingerprint(
-        self, *, max_file_bytes: int = 1_000_000, exclude: set[str] | None = None
-    ) -> str:
+    def worktree_fingerprint(self, *, max_file_bytes: int = 1_000_000, exclude: set[str] | None = None) -> str:
         """Deterministic hash of the worktree's current state.
 
         Includes HEAD, porcelain status, tracked diffs, and content hashes of
@@ -942,9 +935,11 @@ class GitRepo:
 
     def changed_paths(self, base_sha: str | None) -> list[str]:
         base_sha = self._compare_with(base_sha)
-        args = ["diff", "--name-only", "--diff-filter=ACMRTU", base_sha] if base_sha else [
-            "diff", "--name-only", "--diff-filter=ACMRTU", "HEAD"
-        ]
+        args = (
+            ["diff", "--name-only", "--diff-filter=ACMRTU", base_sha]
+            if base_sha
+            else ["diff", "--name-only", "--diff-filter=ACMRTU", "HEAD"]
+        )
         result = self._git(*args)
         paths = [line.strip() for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
         status = self._git("status", "--porcelain", "--untracked-files=all")
@@ -1103,7 +1098,8 @@ def files_open_fence(files: dict[str, tuple[str | None, str | None]]) -> list[st
     failed twice and the finished job was parked for a person).
     """
     return [
-        path for path, (old, new) in sorted(files.items())
+        path
+        for path, (old, new) in sorted(files.items())
         if path.lower().endswith((".md", ".mdx")) and _odd_fences(new) and not _odd_fences(old)
     ]
 
@@ -1141,8 +1137,9 @@ def _code_lines(text: str) -> list[str]:
     return [_STRING_OR_COMMENT.sub("", line) for line in text.splitlines()]
 
 
-def detect_weak_model_artifacts(diff_text: str, report: WorkerReport | None = None,
-                                files: dict[str, tuple[str | None, str | None]] | None = None) -> list[str]:
+def detect_weak_model_artifacts(
+    diff_text: str, report: WorkerReport | None = None, files: dict[str, tuple[str | None, str | None]] | None = None
+) -> list[str]:
     """Weak-model diff detectors, applied before any acceptance.
 
     ``files`` (path to text before and after) lets the bracket check judge
@@ -1168,8 +1165,9 @@ def detect_weak_model_artifacts(diff_text: str, report: WorkerReport | None = No
         if files_half_copied(files):
             findings.append("half_copied_block_unbalanced_brackets")
     else:
-        removed = [line for line in (diff_text or "").splitlines()
-                   if line.startswith("-") and not line.startswith("---")]
+        removed = [
+            line for line in (diff_text or "").splitlines() if line.startswith("-") and not line.startswith("---")
+        ]
         code_added = [line for line in added if not line.startswith("+++")]
         if _bracket_balance(code_added) != _bracket_balance(removed):
             findings.append("half_copied_block_unbalanced_brackets")
@@ -1449,7 +1447,9 @@ class Supervisor:
         return GitRepo(worktree, subprocess_runner)
 
     # ----------------------------------------------------------------- events
-    def emit(self, job_id: str, event_type: str, payload: dict[str, Any] | None = None, *, dedupe: str | None = None) -> None:
+    def emit(
+        self, job_id: str, event_type: str, payload: dict[str, Any] | None = None, *, dedupe: str | None = None
+    ) -> None:
         """Persist the event, then project its compatibility line.
 
         Structured events reach a consumer through ``on_event``, so the
@@ -1530,9 +1530,7 @@ class Supervisor:
         project = project_from_worktree(canonical(worktree))
         resolved_step_size = step_size if step_size is not None else resolve_step_size()
         if resolved_step_size <= 0:
-            raise RuntimeError(
-                f"step_size must be a positive integer, got {resolved_step_size!r}"
-            )
+            raise RuntimeError(f"step_size must be a positive integer, got {resolved_step_size!r}")
         self.store.execute(
             "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
             " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
@@ -1583,9 +1581,7 @@ class Supervisor:
         return self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
 
     def _set_state(self, job_id: str, state: str) -> None:
-        self.store.execute(
-            "UPDATE jobs SET state=?, updated_at=? WHERE id=?", (state, utc_now_iso(), job_id)
-        )
+        self.store.execute("UPDATE jobs SET state=?, updated_at=? WHERE id=?", (state, utc_now_iso(), job_id))
 
     def close_superseded_needs_human(self, job_id: str) -> int:
         """Close ``needs_human`` jobs on the same worktree superseded by a completed job.
@@ -1667,9 +1663,7 @@ class Supervisor:
         cfg = config or watchdog_config_from_env()
         now = self.clock()
         actions: list[dict[str, Any]] = []
-        rows = self.store.fetchall(
-            "SELECT * FROM jobs WHERE state IN ('running', 'queued') ORDER BY updated_at ASC"
-        )
+        rows = self.store.fetchall("SELECT * FROM jobs WHERE state IN ('running', 'queued') ORDER BY updated_at ASC")
         for job in rows:
             action = self._watchdog_check_job(job, now, cfg)
             if action:
@@ -1701,9 +1695,15 @@ class Supervisor:
             "SELECT id, started_at, ended_at, error_class FROM attempts WHERE job_id=? ORDER BY started_at ASC",
             (job_id,),
         )
-        attempt_count = len(attempts) if not since else len(self.store.fetchall(
-            "SELECT 1 FROM job_events WHERE job_id=? AND type='ATTEMPT_STARTED' AND sequence>?", (job_id, since)
-        ))
+        attempt_count = (
+            len(attempts)
+            if not since
+            else len(
+                self.store.fetchall(
+                    "SELECT 1 FROM job_events WHERE job_id=? AND type='ATTEMPT_STARTED' AND sequence>?", (job_id, since)
+                )
+            )
+        )
         fallthroughs = self.store.fetchall(
             "SELECT 1 FROM job_events WHERE job_id=? AND type='ROUTE_FALLTHROUGH' AND sequence>?", (job_id, since)
         )
@@ -1747,7 +1747,9 @@ class Supervisor:
             " ORDER BY sequence DESC LIMIT 1",
             (job_id,),
         )
-        progress_at = iso_to_epoch(progress_row["created_at"]) if progress_row and progress_row.get("created_at") else None
+        progress_at = (
+            iso_to_epoch(progress_row["created_at"]) if progress_row and progress_row.get("created_at") else None
+        )
         commit_row = self.store.fetchone(
             "SELECT created_at FROM job_events WHERE job_id=? AND type='COMMIT' ORDER BY sequence DESC LIMIT 1",
             (job_id,),
@@ -1765,9 +1767,11 @@ class Supervisor:
             "SELECT created_at FROM job_events WHERE job_id=? AND type='JOB_STARTED' ORDER BY sequence DESC LIMIT 1",
             (job_id,),
         )
-        started_at = (started_row or {}).get("created_at") or (
-            attempts[0]["started_at"] if attempts else None
-        ) or job.get("created_at")
+        started_at = (
+            (started_row or {}).get("created_at")
+            or (attempts[0]["started_at"] if attempts else None)
+            or job.get("created_at")
+        )
         runtime_s = max(0.0, now - (iso_to_epoch(started_at) or now))
 
         if state == "running":
@@ -2277,7 +2281,7 @@ class Supervisor:
         # If the first (strongest) route is at capacity, wait for it instead of
         # immediately falling back to weaker routes.
         strong_route_wait_s = self.config.strong_route_wait_s
-        is_high_priority = (job.get("lane", 4) <= 1 or job.get("priority", 3) <= 2)
+        is_high_priority = job.get("lane", 4) <= 1 or job.get("priority", 3) <= 2
         strong_route = remaining[0] if remaining else None
         strong_route_waited = False
 
@@ -2294,8 +2298,11 @@ class Supervisor:
                 self.emit(
                     job_id,
                     "ROUTE_SKIPPED_COOLDOWN",
-                    {"route_id": entry.route_id, "native_id": entry.native_id,
-                     "cooldown_remaining_s": round(cooldown_remaining, 1)},
+                    {
+                        "route_id": entry.route_id,
+                        "native_id": entry.native_id,
+                        "cooldown_remaining_s": round(cooldown_remaining, 1),
+                    },
                 )
                 if cooldown_remaining > cooldown_threshold_s:
                     exhausted_skips += 1
@@ -2316,8 +2323,11 @@ class Supervisor:
                 self.emit(
                     job_id,
                     "ROUTE_SKIPPED_COOLDOWN",
-                    {"route_id": entry.route_id, "native_id": entry.native_id,
-                     "cooldown_remaining_s": round(cooldown_remaining, 1)},
+                    {
+                        "route_id": entry.route_id,
+                        "native_id": entry.native_id,
+                        "cooldown_remaining_s": round(cooldown_remaining, 1),
+                    },
                 )
                 if cooldown_remaining > cooldown_threshold_s:
                     exhausted_skips += 1
@@ -2327,14 +2337,15 @@ class Supervisor:
                 continue
             # Check if this entry's route, quota group, or provider is throttled
             entry_quota_group = entry.route.get("quota_group") or entry.concurrency_group
-            if (entry.route_id in throttled_groups or
-                entry_quota_group in throttled_groups or
-                account_scope(entry) in throttled_groups):
+            if (
+                entry.route_id in throttled_groups
+                or entry_quota_group in throttled_groups
+                or account_scope(entry) in throttled_groups
+            ):
                 self.emit(
                     job_id,
                     "THROTTLE_COOLDOWN",
-                    {"native_id": entry.native_id, "group": entry.concurrency_group,
-                     "cooldown_s": THROTTLE_COOLDOWN_S},
+                    {"native_id": entry.native_id, "group": entry.concurrency_group, "cooldown_s": THROTTLE_COOLDOWN_S},
                 )
                 self.sleep(THROTTLE_COOLDOWN_S)
             if not self.router.acquire(entry, self.leases, job_id):
@@ -2408,9 +2419,14 @@ class Supervisor:
                     self.emit(
                         job_id,
                         "LOCAL_LAST_REQUEUE",
-                        {"job_id": job_id, "native_id": entry.native_id,
-                         "exhausted_skips": exhausted_skips, "busy_skips": busy_skips,
-                         "exhausted_fallthroughs": exhausted_fallthroughs, "busy_fallthroughs": busy_fallthroughs},
+                        {
+                            "job_id": job_id,
+                            "native_id": entry.native_id,
+                            "exhausted_skips": exhausted_skips,
+                            "busy_skips": busy_skips,
+                            "exhausted_fallthroughs": exhausted_fallthroughs,
+                            "busy_fallthroughs": busy_fallthroughs,
+                        },
                     )
                     # Nothing else is left but local routes: leave the loop and
                     # let the common requeue below wait for the busy ones.
@@ -2422,7 +2438,10 @@ class Supervisor:
                     self._raise_if_stopped(job_id)
                     attempts_before = entry.attempt_numbers
                     outcome = self._supervise_attempt(
-                        job, entry, continue_session=carry_session, fixup_reasons=carry_fixup,
+                        job,
+                        entry,
+                        continue_session=carry_session,
+                        fixup_reasons=carry_fixup,
                         continue_why=carry_why,
                     )
                     carry_session = ""
@@ -2454,9 +2473,7 @@ class Supervisor:
                                     "UPDATE jobs SET step=?, updated_at=? WHERE id=? AND step=?",
                                     (new_step, utc_now_iso(), job_id, current_step),
                                 )
-                                persisted = self.store.fetchone(
-                                    "SELECT step FROM jobs WHERE id=?", (job_id,)
-                                )
+                                persisted = self.store.fetchone("SELECT step FROM jobs WHERE id=?", (job_id,))
                                 persisted_step = int((persisted or {}).get("step") or current_step)
                                 if persisted_step != new_step:
                                     # Another worker advanced it or the row is unexpected; re-read.
@@ -2465,8 +2482,13 @@ class Supervisor:
                                 self.emit(
                                     job_id,
                                     "STEP_ADVANCED",
-                                    {"job_id": job_id, "new_step": persisted_step, "old_step": current_step,
-                                     "total_steps": total_steps, "commit_sha": commit_sha},
+                                    {
+                                        "job_id": job_id,
+                                        "new_step": persisted_step,
+                                        "old_step": current_step,
+                                        "total_steps": total_steps,
+                                        "commit_sha": commit_sha,
+                                    },
                                 )
                                 # The next step goes on in the same session on the
                                 # same route: this step's points are committed and
@@ -2516,9 +2538,12 @@ class Supervisor:
                         self.emit(
                             job_id,
                             "TRANSPORT_RETRY",
-                            {"native_id": entry.native_id, "retry": entry.transport_retries,
-                             "error_class": outcome.terminal.error_class,
-                             "forgiven": forgive},
+                            {
+                                "native_id": entry.native_id,
+                                "retry": entry.transport_retries,
+                                "error_class": outcome.terminal.error_class,
+                                "forgiven": forgive,
+                            },
                         )
                         carry_why = "the connection to the model broke"
                         self.router.quiesce(entry)
@@ -2557,9 +2582,7 @@ class Supervisor:
                     # provider-level) keep sibling routes available: one model
                     # failing never exhausts a whole provider or account.
                     entry.record_failure(classification, self.clock(), outcome.terminal.detail or "")
-                    self._persist_route_outcome(
-                        job_id, entry, outcome, ok=False, classification=classification
-                    )
+                    self._persist_route_outcome(job_id, entry, outcome, ok=False, classification=classification)
                     reasons = list(outcome.terminal.evidence.get("reasons") or [])
                     self.emit(
                         job_id,
@@ -2643,9 +2666,7 @@ class Supervisor:
                             fallthroughs.append(group_spent_evidence(item, entry, classification))
                             # The whole account is out, so later jobs must not
                             # each rediscover it on a sibling model.
-                            self._persist_route_outcome(
-                                job_id, item, outcome, ok=False, classification=classification
-                            )
+                            self._persist_route_outcome(job_id, item, outcome, ok=False, classification=classification)
                         carry_session = str(outcome.terminal.evidence.get("session_id") or "")
                         self.emit(
                             job_id,
@@ -2662,7 +2683,13 @@ class Supervisor:
                     # Track fallthrough classification for LOCAL_LAST
                     is_remote_route = str(entry.route.get("privacy_class") or "") != "local"
                     if is_remote_route:
-                        exhausted_classes = {"quota_exhausted", "unavailable", "paid_only", "too_large", "safety_blocked"}
+                        exhausted_classes = {
+                            "quota_exhausted",
+                            "unavailable",
+                            "paid_only",
+                            "too_large",
+                            "safety_blocked",
+                        }
                         busy_classes = {"capacity_limited", "rate_limited"}
                         if classification in exhausted_classes:
                             exhausted_fallthroughs += 1
@@ -2705,11 +2732,16 @@ class Supervisor:
             self.emit(
                 job_id,
                 "CAPACITY_REQUEUE",
-                {"job_id": job_id, "reason": reason,
-                 "exhausted_skips": exhausted_skips, "busy_skips": busy_skips,
-                 "exhausted_fallthroughs": exhausted_fallthroughs,
-                 "busy_fallthroughs": busy_fallthroughs,
-                 "attempts": attempts, "retry_after_s": retry_after_s},
+                {
+                    "job_id": job_id,
+                    "reason": reason,
+                    "exhausted_skips": exhausted_skips,
+                    "busy_skips": busy_skips,
+                    "exhausted_fallthroughs": exhausted_fallthroughs,
+                    "busy_fallthroughs": busy_fallthroughs,
+                    "attempts": attempts,
+                    "retry_after_s": retry_after_s,
+                },
             )
             return {
                 "status": "requeued",
@@ -2739,9 +2771,7 @@ class Supervisor:
         route frees. One it lost, new or after an earlier run, would sit there
         for ever, so it goes back in front. Never a needs_human escalation.
         """
-        job = self.store.fetchone(
-            "SELECT created_at, updated_at FROM jobs WHERE id=? AND state='queued'", (job_id,)
-        )
+        job = self.store.fetchone("SELECT created_at, updated_at FROM jobs WHERE id=? AND state='queued'", (job_id,))
         if job is None:
             return False
         queued_since = iso_to_epoch(job.get("updated_at")) or iso_to_epoch(job.get("created_at"))
@@ -2759,9 +2789,7 @@ class Supervisor:
             if bool(tracked(job_id)):
                 return False
         except Exception:
-            logging.getLogger(__name__).exception(
-                "dispatcher tracking check failed for job %s", job_id
-            )
+            logging.getLogger(__name__).exception("dispatcher tracking check failed for job %s", job_id)
             return False
         self.emit(
             job_id,
@@ -2885,10 +2913,9 @@ class Supervisor:
             if payload.get("native_id") and (finished or payload.get("classification") == "verification_failed"):
                 history.setdefault(str(payload["native_id"]), []).append(finished)
         return {
-            native_id for native_id, ends in history.items()
-            if len(ends) >= UNFINISHED_STREAK
-            and not any(ends[-UNFINISHED_STREAK:])
-            and sum(ends) * 2 < len(ends)
+            native_id
+            for native_id, ends in history.items()
+            if len(ends) >= UNFINISHED_STREAK and not any(ends[-UNFINISHED_STREAK:]) and sum(ends) * 2 < len(ends)
         }
 
     def _demote_silent_routes(self, job_id: str, plan: list[PlanEntry], keep: str | None = None) -> list[PlanEntry]:
@@ -2969,28 +2996,49 @@ class Supervisor:
             continue_session = ""
             notes = self._write_notes(job, carried)
             watchdog.baseline = message_fingerprint(watchdog.read_message(carried, job["worktree"])) if carried else ""
-            prompt = self._prompt(brief_path, resume=resume or had_attempts, continued=bool(carried), report_path=str(report_path),
-                                  fixup_reasons=fixup_reasons, fixup_in_session=bool(carried),
-                                  loop_steer=loop_steer, nudge=nudge, go_on=go_on, continued_why=continue_why,
-                                  follow_up=bool(carried) and not had_attempts, job=job)
+            prompt = self._prompt(
+                brief_path,
+                resume=resume or had_attempts,
+                continued=bool(carried),
+                report_path=str(report_path),
+                fixup_reasons=fixup_reasons,
+                fixup_in_session=bool(carried),
+                loop_steer=loop_steer,
+                nudge=nudge,
+                go_on=go_on,
+                continued_why=continue_why,
+                follow_up=bool(carried) and not had_attempts,
+                job=job,
+            )
             if notes:
                 prompt += notes_reminder(notes)
             if not carried:
                 # A session that goes on has read them already.
                 prompt += job_lessons(self.store, job, brief_path)
             if carried:
-                self.emit(job["id"], "SESSION_CARRIED",
-                          {"session_id": carried, "native_id": entry.native_id, "why": continue_why})
+                self.emit(
+                    job["id"],
+                    "SESSION_CARRIED",
+                    {"session_id": carried, "native_id": entry.native_id, "why": continue_why},
+                )
             elif had_attempts or notes:
-                self.emit(job["id"], "SESSION_NEW",
-                          {"native_id": entry.native_id, "reason": new_because, "notes": str(notes or "")})
+                self.emit(
+                    job["id"],
+                    "SESSION_NEW",
+                    {"native_id": entry.native_id, "reason": new_because, "notes": str(notes or "")},
+                )
             continue_why = ""
             fixup_reasons = None
             loop_steer = ""
             nudge = ""
             go_on = ""
-            state = AttemptState(attempt_id=new_id("att"), entry=entry, started_at=self.clock(), prompt=prompt,
-                                 continue_session_id=carried)
+            state = AttemptState(
+                attempt_id=new_id("att"),
+                entry=entry,
+                started_at=self.clock(),
+                prompt=prompt,
+                continue_session_id=carried,
+            )
             entry.attempt_numbers += 1
             # Parallel jobs each bind their own launcher (worktree log path);
             # the shared default serves inline runs that install none.
@@ -3043,8 +3091,9 @@ class Supervisor:
             self._close_attempt(job, state, exit_code, error_class)
             if restart and state.nudge_note:
                 entry.nudges += 1
-                self.emit(job["id"], "NUDGED",
-                          {"native_id": entry.native_id, "nudge": entry.nudges, "why": state.nudge_note})
+                self.emit(
+                    job["id"], "NUDGED", {"native_id": entry.native_id, "nudge": entry.nudges, "why": state.nudge_note}
+                )
                 continue_session = state.session_id
                 nudge = state.nudge_note
                 watchdog.reset()
@@ -3053,8 +3102,11 @@ class Supervisor:
                 if entry.loop_steers < MAX_LOOP_STEERS:
                     # Tell the same session what it keeps doing, and go on there.
                     entry.loop_steers += 1
-                    self.emit(job["id"], "LOOP_STEERED",
-                              {"native_id": entry.native_id, "steer": entry.loop_steers, "call": state.loop_note})
+                    self.emit(
+                        job["id"],
+                        "LOOP_STEERED",
+                        {"native_id": entry.native_id, "steer": entry.loop_steers, "call": state.loop_note},
+                    )
                     continue_session = state.session_id
                     loop_steer = state.loop_note
                     watchdog.reset()
@@ -3075,10 +3127,7 @@ class Supervisor:
                 continue
             reasons = list(outcome.terminal.evidence.get("reasons") or [])
             has_commits = bool(self.git(job["worktree"]).commits_since(job.get("base_sha")))
-            can_fixup = (
-                (has_commits and verify_fixups < MAX_VERIFY_FIXUPS)
-                or (not has_commits and clarify_fixups < 4)
-            )
+            can_fixup = (has_commits and verify_fixups < MAX_VERIFY_FIXUPS) or (not has_commits and clarify_fixups < 4)
             if (
                 not stall_exhausted
                 and outcome.terminal.error_class == "verification_failed"
@@ -3098,9 +3147,13 @@ class Supervisor:
                     question = closing_question(log_tail(state.log_path))
                     if question:
                         self.emit(
-                            job["id"], "QUESTION_ANSWERED",
-                            {"native_id": entry.native_id, "question": question,
-                             "answer": "go with your own recommendation"},
+                            job["id"],
+                            "QUESTION_ANSWERED",
+                            {
+                                "native_id": entry.native_id,
+                                "question": question,
+                                "answer": "go with your own recommendation",
+                            },
                         )
                     go_on = go_on_prompt(brief_path, question)
                 self.emit(
@@ -3207,6 +3260,7 @@ class Supervisor:
         last_worktree_edit_at: float | None = None
         last_log_at: float | None = None
         last_tool_at = 0.0
+
         # Seed with the attempt's starting state so oscillation back to it
         # is recognized as not-new progress.
         def _excludes() -> set[str]:
@@ -3324,8 +3378,12 @@ class Supervisor:
                         self.emit(
                             job_id,
                             "PROVIDER_LIMIT_SEEN",
-                            {"native_id": state.entry.native_id, "session_id": state.session_id,
-                             "quiet_s": now - watchdog.last_change, "message": sanitize_error(waiting)},
+                            {
+                                "native_id": state.entry.native_id,
+                                "session_id": state.session_id,
+                                "quiet_s": now - watchdog.last_change,
+                                "message": sanitize_error(waiting),
+                            },
                         )
                         if not self._halt_attempt(job, state, handle):
                             raise WriterSurvived(job_id)
@@ -3425,8 +3483,12 @@ class Supervisor:
                     self.emit(
                         job_id,
                         "LOOP_DETECTED",
-                        {"native_id": state.entry.native_id, "session_id": state.session_id,
-                         "call": call[:300], "count": count},
+                        {
+                            "native_id": state.entry.native_id,
+                            "session_id": state.session_id,
+                            "call": call[:300],
+                            "count": count,
+                        },
                     )
                     self.harness.interrupt_session(state.session_id, cwd=worktree)
                     if handle is not None:
@@ -3487,8 +3549,7 @@ class Supervisor:
                 and state.entry.nudges < MAX_NUDGES
                 and not self._busy_with_tool(job_id, state, now)
                 and not (
-                    self._streaming(state, now)
-                    and now - last_progress < no_progress_limit + NUDGE_STREAMING_GRACE_S
+                    self._streaming(state, now) and now - last_progress < no_progress_limit + NUDGE_STREAMING_GRACE_S
                 )
             ):
                 minutes = int((now - last_progress) // 60)
@@ -3501,7 +3562,9 @@ class Supervisor:
                         "minutes": minutes,
                         "job_kind": job_kind,
                         "is_exempt": is_exempt_kind,
-                        "limit_used": "exempt" if is_exempt_kind else ("first_edit_grace" if not has_first_novel_edit else "subsequent_gap"),
+                        "limit_used": "exempt"
+                        if is_exempt_kind
+                        else ("first_edit_grace" if not has_first_novel_edit else "subsequent_gap"),
                     },
                 )
                 self._emit_job_watchdog(
@@ -3564,7 +3627,7 @@ class Supervisor:
                 # Mark as no-progress terminated so _terminal_result can classify it
                 state.no_progress_terminated = True
                 state.nudge_note = ""  # Clear nudge note
-                state.loop_note = ""   # Clear loop note
+                state.loop_note = ""  # Clear loop note
                 return False, False  # Let the attempt end and be classified as no_progress
             if mtime is not None and (now - mtime) >= self.config.idle_s and not idle_emitted:
                 self.emit(
@@ -3583,9 +3646,13 @@ class Supervisor:
                 self.emit(
                     job_id,
                     "HEARTBEAT",
-                    {"job_id": job_id, "native_id": state.entry.native_id,
-                     "session_id": state.session_id, "worktree": worktree,
-                     "last_activity_at": epoch_to_iso(max(last_progress, last_tool_at, watchdog.last_change))},
+                    {
+                        "job_id": job_id,
+                        "native_id": state.entry.native_id,
+                        "session_id": state.session_id,
+                        "worktree": worktree,
+                        "last_activity_at": epoch_to_iso(max(last_progress, last_tool_at, watchdog.last_change)),
+                    },
                     dedupe=f"heartbeat:{job_id}:{int(now) // self.config.heartbeat_s}",
                 )
                 last_heartbeat = now
@@ -3717,7 +3784,7 @@ class Supervisor:
             return ""
         newest = max(
             candidates,
-            key=lambda session: (session.updated_epoch if session.updated_epoch is not None else 0.0),
+            key=lambda session: session.updated_epoch if session.updated_epoch is not None else 0.0,
         )
         return newest.id
 
@@ -3838,8 +3905,11 @@ class Supervisor:
                 ok=True,
                 # session_id lets a step advance carry this session to the next
                 # step of the same job (the brief's "same session, next step").
-                evidence={"report": report.as_dict() if report else {}, "worktree": job["worktree"],
-                          "session_id": state.session_id or ""},
+                evidence={
+                    "report": report.as_dict() if report else {},
+                    "worktree": job["worktree"],
+                    "session_id": state.session_id or "",
+                },
             ),
             log_tail=log_tail,
         )
@@ -3891,7 +3961,8 @@ class Supervisor:
                 reasons.append("worker report names no verification counts")
             if intermediate_step:
                 done_items = [
-                    item for item in (report.checklist or [])
+                    item
+                    for item in (report.checklist or [])
                     if isinstance(item, dict)
                     and str(item.get("status") or "").strip().lower() not in _NOT_DONE_STATUSES
                 ]
@@ -3923,8 +3994,7 @@ class Supervisor:
         if not verify_no_writer(self.harness, worktree, now=self.clock(), exclude=exclude):
             reasons.append("a harness session is still active in the worktree")
 
-        findings = detect_weak_model_artifacts(git.diff_text(base_sha), report,
-                                               files=git.changed_file_texts(base_sha))
+        findings = detect_weak_model_artifacts(git.diff_text(base_sha), report, files=git.changed_file_texts(base_sha))
         if findings:
             reasons.append(f"weak-model diff artifacts: {', '.join(findings)}")
         leaks = _task_brief_artifacts(
@@ -4059,7 +4129,9 @@ class Supervisor:
         if (
             len({row["route_id"] for row in newest}) == BROKEN_SESSION_TRIES
             and all(row["error_class"] in {"unknown", "transport_error"} for row in newest)
-            and all(iso_to_epoch(row["ended_at"]) - iso_to_epoch(row["started_at"]) < BROKEN_SESSION_S for row in newest)
+            and all(
+                iso_to_epoch(row["ended_at"]) - iso_to_epoch(row["started_at"]) < BROKEN_SESSION_S for row in newest
+            )
         ):
             return "", f"{BROKEN_SESSION_TRIES} models in a row could not work in the session"
         size = self._session_size(job, session)
@@ -4088,7 +4160,8 @@ class Supervisor:
         if not size:
             return plan
         movable = [
-            index for index, entry in enumerate(plan)
+            index
+            for index, entry in enumerate(plan)
             if entry.native_id != keep and str(entry.route.get("privacy_class") or "") != "local"
         ]
         ordered = sorted((plan[index] for index in movable), key=lambda entry: not self._holds(entry, size))
@@ -4097,17 +4170,18 @@ class Supervisor:
             result[index] = entry
         return result
 
-    def _smaller_copy(
-        self, job: dict[str, Any], entry: PlanEntry, session: str, size: int | None
-    ) -> tuple[str, str]:
+    def _smaller_copy(self, job: dict[str, Any], entry: PlanEntry, session: str, size: int | None) -> tuple[str, str]:
         """A compacted copy for a model with a small limit; the full session stays as it is."""
         compact = getattr(self.harness, "compacted_copy", None)
         if compact is None:
             return session, ""  # this harness makes room by itself
         now = self.clock()
         able = [
-            other for other in self._plans.get(str(job["id"]), [])
-            if self._holds(other, size) and not other.is_cooling(now) and other.route_id != entry.route_id
+            other
+            for other in self._plans.get(str(job["id"]), [])
+            if self._holds(other, size)
+            and not other.is_cooling(now)
+            and other.route_id != entry.route_id
             and str(other.route.get("privacy_class") or "") != "local"
         ]
         if self._holds(entry, size):
@@ -4119,9 +4193,17 @@ class Supervisor:
                 log.warning("compacting a copy of session %s failed: %s", session, exc)
                 continue
             if copy:
-                self.emit(job["id"], "SESSION_COMPACTED",
-                          {"session_id": copy, "full_session_id": session, "tokens_before": size,
-                           "by": helper.native_id, "native_id": entry.native_id})
+                self.emit(
+                    job["id"],
+                    "SESSION_COMPACTED",
+                    {
+                        "session_id": copy,
+                        "full_session_id": session,
+                        "tokens_before": size,
+                        "by": helper.native_id,
+                        "native_id": entry.native_id,
+                    },
+                )
                 return copy, ""
         return "", "the session is larger than this model's limit and no model could compact a copy"
 
@@ -4136,25 +4218,34 @@ class Supervisor:
         )
         sessions = []
         for row in rows:
-            last = self.store.fetchone(
-                "SELECT a.error_class, r.native_id FROM attempts a LEFT JOIN routes r ON r.id=a.route_id WHERE a.rowid=?",
-                (row["newest"],),
-            ) or {}
+            last = (
+                self.store.fetchone(
+                    "SELECT a.error_class, r.native_id FROM attempts a LEFT JOIN routes r ON r.id=a.route_id WHERE a.rowid=?",
+                    (row["newest"],),
+                )
+                or {}
+            )
             session = str(row["session_id"])
             # A session of the other harness is only readable through that one.
             client = (self.harness_for(row["harness"]) if self.harness_for else None) or self.harness
             reader = getattr(client, "all_messages", None)
             if reader is None:
                 continue
-            sessions.append({
-                "id": session, "model": last.get("native_id"), "started_at": row["started_at"],
-                "ended": last.get("error_class"), "ended_epoch": iso_to_epoch(row["ended_at"]),
-                "job": row["title"] or row["job_id"],
-                "messages": lambda session=session, reader=reader: reader(session, cwd=job["worktree"]),
-            })
+            sessions.append(
+                {
+                    "id": session,
+                    "model": last.get("native_id"),
+                    "started_at": row["started_at"],
+                    "ended": last.get("error_class"),
+                    "ended_epoch": iso_to_epoch(row["ended_at"]),
+                    "job": row["title"] or row["job_id"],
+                    "messages": lambda session=session, reader=reader: reader(session, cwd=job["worktree"]),
+                }
+            )
         try:
             return write_session_notes(
-                Path(job["worktree"]) / REPORT_DIR / NOTES_DIR, sessions,
+                Path(job["worktree"]) / REPORT_DIR / NOTES_DIR,
+                sessions,
                 self.git(job["worktree"]).log_oneline(20) if sessions else [],
             )
         except Exception as exc:  # notes help a job, they must never cost it
@@ -4182,8 +4273,7 @@ class Supervisor:
             return ""
         try:
             sessions = self.harness.list_sessions(cwd=job["worktree"])
-            alive = {raw_session_id(raw) for raw in sessions
-                     if session_directory(raw) == canonical(job["worktree"])}
+            alive = {raw_session_id(raw) for raw in sessions if session_directory(raw) == canonical(job["worktree"])}
         except Exception:  # a session we cannot see is one we cannot continue
             return ""
         return session if session in alive else ""

@@ -37,7 +37,7 @@ from .events import event_line, event_payload
 from .harness import OpenCodeClient
 from .pi_client import PiClient
 from .store import Store
-from .supervisor import TERMINAL_STATES
+from .supervisor import TERMINAL_STATES, resolve_step_size
 
 
 class RunInterrupted(Exception):
@@ -112,7 +112,12 @@ def build_parser() -> argparse.ArgumentParser:
     maintenance_drain = maintenance_sub.add_parser("drain", help="enter maintenance drain mode")
     maintenance_drain.add_argument("--minutes", type=int, default=10, help="minutes to wait for running jobs (1-1440)")
     maintenance_drain.add_argument("--reason", default="maintenance drain", help="reason for drain")
-    maintenance_drain.add_argument("--after-restart", choices=["resume", "stay"], default="resume", help="behavior after restart: resume (clear drain) or stay (keep draining)")
+    maintenance_drain.add_argument(
+        "--after-restart",
+        choices=["resume", "stay"],
+        default="resume",
+        help="behavior after restart: resume (clear drain) or stay (keep draining)",
+    )
     maintenance_sub.add_parser("status", help="show maintenance status")
     maintenance_sub.add_parser("cancel", help="cancel maintenance drain mode")
 
@@ -205,6 +210,13 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
     if harness is None:
         raise RuntimeError(f"unknown harness {args.harness!r}: not registered with the curator")
 
+    # Determine step info from the brief: resolve step_size from environment.
+    # This is shared logic that must also apply to the API/service path (server.py).
+    # Note: step=1 always, and step splitting is handled by step_size and the
+    # brief's numbered points count in _total_steps/_step_instruction.
+    step_size = resolve_step_size()
+    step = 1
+
     request = RunRequest(
         brief_path=args.brief,
         worktree=args.worktree,
@@ -236,6 +248,8 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
         small_fix=args.small_fix,
         owner_scope=args.owner_scope,
         harness=args.harness,
+        step=step,
+        step_size=step_size,
     )
     # This process runs one job: the supervisor drives the harness the job
     # names, and its launcher starts attempts through that same client.
@@ -327,8 +341,7 @@ def cmd_catalog(args: argparse.Namespace, store: Store) -> int:
                 "tombstoned": report.tombstoned,
                 "routes": report.routes,
                 "sources": [
-                    {"source": item.source, "count": item.count, "errors": item.errors}
-                    for item in report.sources
+                    {"source": item.source, "count": item.count, "errors": item.errors} for item in report.sources
                 ],
             }
         )
@@ -404,9 +417,7 @@ def cmd_sweep(args: argparse.Namespace, store: Store) -> int:
     if not harnesses and api.harness is not None:
         harnesses = {"opencode": api.harness}
     for name in sorted(harnesses):
-        result = cleanup_sweep(
-            harnesses[name], job_dirs=job_dirs, dry_run=args.dry_run, keep=store.sessions_in_use()
-        )
+        result = cleanup_sweep(harnesses[name], job_dirs=job_dirs, dry_run=args.dry_run, keep=store.sessions_in_use())
         # A standalone sweep has no job to attach to: it lands in sweep_log,
         # not in a job's event list.
         record_sweep(store, result, dry_run=args.dry_run)
