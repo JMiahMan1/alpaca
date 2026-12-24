@@ -13648,6 +13648,27 @@ function initAudioStudio() {
     }, 15000);
 }
 
+let songEngine = false;
+
+// A short piece is answered directly. A longer one is a job: asked for once, then looked at until it is done.
+async function makeMusic(body) {
+    const ask = async (path, options) => {
+        const resp = await fetch(path, options);
+        const data = await resp.json();
+        if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+        return data;
+    };
+    const post = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+    if (body.duration_s <= 30) return ask('/api/audio/music', post);
+    let job = await ask('/api/audio/music/jobs', post);
+    while (job.status === 'queued' || job.status === 'running') {
+        await new Promise(done => setTimeout(done, 2000));
+        job = await ask(`/api/audio/music/jobs/${encodeURIComponent(job.id)}`);
+    }
+    if (job.status !== 'done') throw new Error('The song was cancelled.');
+    return job;
+}
+
 function wireAudioStudio() {
     const ttsBtn = document.getElementById('btn-tts-run');
     const musicBtn = document.getElementById('btn-music-run');
@@ -13693,20 +13714,32 @@ function wireAudioStudio() {
             duration_s: parseInt(document.getElementById('music-duration').value, 10),
         };
         if (seedRaw) body.seed = parseInt(seedRaw, 10);
+        const voice = document.getElementById('music-voice').value;
+        const ownWords = document.getElementById('music-lyrics').value.trim();
+        if (voice === 'own' && !ownWords) { meta.textContent = 'Write the words to sing first.'; return; }
+        if (voice) body.lyrics = voice === 'own' ? ownWords : 'auto';
+        const words = document.getElementById('music-words');
+        words.hidden = true;
         musicBtn.disabled = true; musicBtn.textContent = '⏳ Composing…';
         meta.textContent = '';
+        const started = Date.now();
+        const clock = setInterval(() => { meta.textContent = `Making your music: ${Math.round((Date.now() - started) / 1000)} s`; }, 1000);
         try {
-            const resp = await fetch('/api/audio/music', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body),
-            });
-            const data = await resp.json();
-            if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+            const data = await makeMusic(body);
+            clearInterval(clock);
             showAudio(data.audio_b64, 'alpaca-music.wav');
-            meta.textContent = `✅ ${data.meta.duration_s}s clip · ${data.meta.elapsed_s}s to render · RTF ${data.meta.rtf}`;
+            const about = [`✅ ${Math.round(data.meta.duration_s)} s of music`, `made in ${Math.round(data.meta.elapsed_s)} s`];
+            if (data.meta.bpm) about.push(`${Math.round(data.meta.bpm)} BPM`);
+            if (data.meta.key) about.push(data.meta.key);
+            if (data.meta.engine === 'musicgen' && songEngine) about.push('made with the simple engine, the song engine was not there');
+            meta.textContent = about.join(' · ');
+            if (voice && data.meta.lyrics) {
+                words.querySelector('pre').textContent = data.meta.lyrics;
+                words.hidden = false;
+            }
             refreshAudioStatus();
         } catch (err) {
+            clearInterval(clock);
             meta.textContent = '❌ ' + err.message;
         } finally {
             musicBtn.disabled = false; musicBtn.textContent = '🎶 Generate Music';
@@ -13723,8 +13756,17 @@ function wireAudioStudio() {
         }
     });
 
+    document.getElementById('music-voice').addEventListener('change', (event) => {
+        document.getElementById('music-lyrics').hidden = event.target.value !== 'own';
+    });
+
     // Preset chips for music prompts
     fetch('/api/audio/status').then(r => r.json()).then(st => {
+        songEngine = !!(st.music && st.music.sings);
+        document.getElementById('music-engine').textContent = songEngine ? 'ACE-Step 1.5 · 48 kHz stereo' : 'MusicGen · 32 kHz';
+        const voice = document.getElementById('music-voice');
+        voice.disabled = !songEngine;
+        voice.title = songEngine ? '' : 'Singing needs the song engine, which is not set up here.';
         const presets = (st.music && st.music.presets) || [];
         const box = document.getElementById('music-presets');
         box.innerHTML = '';

@@ -45,6 +45,7 @@ Endpoints:
 import asyncio
 import base64
 import io
+import json
 import logging
 import os
 import re
@@ -68,6 +69,11 @@ TTS_IDLE_UNLOAD_S = int(os.getenv("AUDIO_TTS_IDLE_UNLOAD_S", str(IDLE_UNLOAD_S))
 DEVICE = os.getenv("AUDIO_DEVICE", "cuda")
 TTS_MODEL_ID = os.getenv("TTS_MODEL_ID", "hexgrad/Kokoro-82M")
 MUSIC_MODEL_ID = os.getenv("MUSIC_MODEL_ID", "facebook/musicgen-small")
+#: Where whole songs are made with ACE-Step (through the proxy, which clears the cards for it).
+#: Empty: MusicGen makes everything, as it does when that server is not there.
+SONG_ENGINE_URL = os.getenv("SONG_ENGINE_URL", "")
+#: The shortest piece that engine writes; a shorter request gets the start of one.
+SONG_ENGINE_MIN_S = 10.0
 MAX_MUSIC_SECONDS = float(os.getenv("AUDIO_MAX_MUSIC_S", "30"))
 MAX_TTS_CHARS = int(os.getenv("AUDIO_MAX_TTS_CHARS", "4000"))
 
@@ -250,7 +256,7 @@ def _device() -> str:
 
 
 def _wav_bytes(samples_f32, sample_rate: int, peak_normalize: bool = True) -> bytes:
-    """Encode a mono float32 numpy array (-1..1) as a 16-bit PCM WAV.
+    """Encode float32 samples (-1..1; mono, or one column per channel) as a 16-bit PCM WAV.
 
     Peak normalising scales every request by its own loudest sample, so two
     narrations of the same voice come out at different levels. A caller joining
@@ -265,7 +271,7 @@ def _wav_bytes(samples_f32, sample_rate: int, peak_normalize: bool = True) -> by
     pcm16 = (arr * 32767.0).astype(np.int16)
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
+        wf.setnchannels(1 if arr.ndim == 1 else arr.shape[1])
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
         wf.writeframes(pcm16.tobytes())
@@ -489,6 +495,7 @@ async def health():
             "max_duration_s": MAX_MUSIC_SECONDS,
             "max_song_s": MAX_SONG_SECONDS,
             "presets": MUSIC_PRESETS,
+            "sings": bool(SONG_ENGINE_URL),
             "queued": len(_music_order),
             "busy": bool(_state.get("music_busy")),
         },
@@ -1235,10 +1242,85 @@ def _music_job_view(job: dict, with_audio: bool = True) -> dict:
     return view
 
 
+class _SongEngineAway(RuntimeError):
+    """The song engine is not there right now; MusicGen can still do it."""
+
+
+def _ask_song_engine(req: dict):
+    """(samples as [frame, channel], rate, details) from the song engine."""
+    import urllib.error
+    import urllib.request
+
+    import numpy as np
+
+    caption = req["prompt"]
+    if req["kind"] == "song" and req.get("structure"):
+        caption += ". Structure: " + ", ".join(req["structure"])
+    order = {"caption": caption, "lyrics": req["lyrics"], "duration": max(req["duration_s"], SONG_ENGINE_MIN_S)}
+    for name in ("seed", "vocal_language", "bpm", "keyscale"):
+        if req.get(name) is not None:
+            order[name] = req[name]
+    call = urllib.request.Request(
+        f"{SONG_ENGINE_URL}/v1/audio/music", json.dumps(order).encode(), {"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(call, timeout=1800) as answer:
+            wav, details = answer.read(), json.loads(base64.b64decode(answer.headers.get("X-Song") or "e30="))
+    except urllib.error.HTTPError as error:
+        raise _SongEngineAway(f"{error.code}: {error.read().decode(errors='replace')[:300]}") from error
+    except OSError as error:
+        raise _SongEngineAway(str(error)) from error
+    with wave.open(io.BytesIO(wav), "rb") as sound:
+        rate, channels = sound.getframerate(), sound.getnchannels()
+        samples = np.frombuffer(sound.readframes(sound.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
+    samples = samples.reshape(-1, channels)
+    wanted = int(req["duration_s"] * rate)
+    if len(samples) > wanted and req["duration_s"] < SONG_ENGINE_MIN_S:
+        samples = samples[:wanted].copy()
+        if not req.get("loop"):
+            fade = min(rate, wanted // 4)
+            samples[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)[:, None]
+    return samples, rate, details
+
+
+async def _song_from_engine(job: dict) -> None:
+    req = job["request"]
+    started = time.perf_counter()
+    job["progress"] = {"done": 0, "total": 1, "section": "composing"}
+    samples, rate, details = await asyncio.to_thread(_ask_song_engine, req)
+    loop_meta: dict = {}
+    if req.get("loop"):
+        import audio_loops
+
+        samples, info = await asyncio.to_thread(audio_loops.loop_to_bars, samples, rate)
+        loop_meta = {"loop": True, **info.to_dict()}
+    wav = await asyncio.to_thread(_wav_bytes, samples, rate)
+    elapsed, duration = time.perf_counter() - started, len(samples) / rate
+    job["progress"] = {"done": 1, "total": 1, "section": "done"}
+    job["audio_b64"] = base64.b64encode(wav).decode("ascii")
+    job["meta"] = {
+        "engine": details.get("engine", "ace-step"), "model": details.get("synth_model") or "ACE-Step 1.5",
+        "prompt": req["prompt"][:200], "kind": req["kind"], "structure": req.get("structure"),
+        "requested_duration_s": req["duration_s"], "duration_s": round(duration, 2), "sample_rate": rate,
+        "channels": samples.shape[1], "seed": details.get("seed"), "lyrics": details.get("lyrics"),
+        "key": details.get("keyscale"), "device": " + ".join(details.get("cards") or []), "fell_back_to_cpu": False,
+        "elapsed_s": round(elapsed, 2), "rtf": round(elapsed / max(duration, 1e-6), 4),
+        **({"bpm": details["bpm"]} if details.get("bpm") else {}), **loop_meta,
+    }
+
+
 async def _run_music_job(job: dict) -> None:
     import music_song
 
     req = job["request"]
+    if SONG_ENGINE_URL:
+        try:
+            return await _song_from_engine(job)
+        except _SongEngineAway as error:
+            if req["lyrics"] != INSTRUMENTAL:
+                # MusicGen cannot sing: an instrumental piece would not be what was asked for.
+                raise RuntimeError(f"the song engine could not make this: {error}") from error
+            logger.warning(f"[audio] song engine: {error}; MusicGen makes this one")
     knobs = {k: req[k] for k in ("temperature", "guidance_scale", "top_k")}
     t0 = time.perf_counter()
     try:
@@ -1359,6 +1441,21 @@ def _ensure_music_worker() -> asyncio.Event:
     return _music_wakeup
 
 
+#: What the song engine reads as "no voice".
+INSTRUMENTAL = "[Instrumental]"
+MAX_LYRICS_CHARS = 6000
+
+
+def _parse_lyrics(value) -> str:
+    """The words to sing. Nothing: instrumental. "auto": the engine writes them."""
+    text = str(value or "").strip()
+    if len(text) > MAX_LYRICS_CHARS:
+        raise ValueError(f"lyrics may have at most {MAX_LYRICS_CHARS} characters")
+    if text and not SONG_ENGINE_URL:
+        raise ValueError("singing needs the song engine (SONG_ENGINE_URL), which is not set up here")
+    return "" if text.lower() == "auto" else text or INSTRUMENTAL
+
+
 def _parse_music_request(data: dict, song: bool) -> dict:
     prompt = str(data.get("prompt", data.get("tags", ""))).strip()
     if not prompt:
@@ -1375,6 +1472,10 @@ def _parse_music_request(data: dict, song: bool) -> dict:
         "guidance_scale": float(data.get("guidance_scale", 3.0)),
         "top_k": int(data.get("top_k", 250)),
         "seed": data.get("seed"),
+        "lyrics": _parse_lyrics(data.get("lyrics")),
+        "vocal_language": data.get("language") or None,
+        "bpm": int(data["bpm"]) if data.get("bpm") else None,
+        "keyscale": data.get("key") or None,
     }
     if not song and "loop" in data:
         if not isinstance(data["loop"], bool):
