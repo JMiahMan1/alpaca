@@ -454,60 +454,73 @@ A job is never left queued behind one provider group while any other eligible fr
 
 ## Job write confinement (Landlock)
 
-This section describes the job write confinement mechanism implemented in `curator/confine.py`. The confinement limits each worker process to its own job folder using kernel-level Landlock (ABI 11) when available, with a safe fallback when Landlock is unavailable.
+`curator/confine.py` is a small standalone program (standard library only, no
+imports from the rest of curator) that limits a command to its own job folder
+using Landlock when available.  It is intended to be used as the shell for job
+commands.
 
-**How confinement works**
+**How it works**
 
-1. The confine program (`python -m curator.confine`) determines its job folder by walking up from CWD looking for a `.alpaca-router` marker. The search is scoped to `CURATOR_WORKTREE_ROOTS` (os.pathsep-separated) and the reviewer's `/tmp/curator-review-*` prefix.
+1. The program finds the job folder by walking up from CWD looking for a
+   `.alpaca-router` marker.  The marker is the job signal: a marked directory
+   under `CURATOR_WORKTREE_ROOTS` (os.pathsep-separated) or under the reviewer
+   `/tmp/curator-review-*` prefix is confined.  A marked directory outside
+   those scopes is also confined (fail closed) so a real job is never silently
+   run without confinement.  A directory with no marker is not a job and runs
+   unconfined.
 
-2. Landlock restriction (verified working in-container, ABI 11):
-   - `landlock_create_ruleset(attr=struct.pack("Q", handled), size=8, flags=0)` creates a ruleset handling all write rights
-   - `landlock_add_rule(ruleset_fd, type=1, rule=struct.pack("=QI", access, dir_fd), flags=0)` adds a path_beneath rule for each writable path. The rule struct is a u64 access bitmask followed by an s32 O_PATH file descriptor, packed (12 bytes). The 4th syscall argument is flags (must be 0), not a size.
-   - `prctl(PR_SET_NO_NEW_PRIVS=38, 1)` sets no_new_privs so restrict_self works without CAP_SYS_ADMIN
-   - `landlock_restrict_self(ruleset_fd, 0, 0, 0)` enforces the ruleset
-   - The process then `os.execv`s the real bash with all arguments unchanged (never preexec_fn), and bash and its children inherit the restriction
+2. Landlock restriction (ABI 11, when available):
+   - `landlock_create_ruleset(attr=struct.pack("Q", handled), size=8, flags=0)`
+     creates a ruleset handling all write rights.
+   - For each writable path, `landlock_add_rule(ruleset_fd, 1, rule, 0)` adds a
+     path_beneath rule where `rule = struct.pack("=QI", access, dir_fd)` (u64
+     access bitmask + s32 O_PATH fd, 12 bytes).  The 4th syscall argument is
+     flags (0), not a size.
+   - `prctl(PR_SET_NO_NEW_PRIVS, 38, 1, 0, 0)` is set before restricting self.
+   - `landlock_restrict_self(ruleset_fd, 0, 0, 0)` enforces the ruleset.
+   - The program then `os.execv("/bin/bash", ["/bin/bash", *args])` so the real
+     bash receives the original arguments unchanged (never `preexec_fn`).  Bash
+     and its children inherit the restriction.
 
-3. Fallback when Landlock unavailable:
-   - One WARNING at start via `log.warning("confine health: ...")`
-   - The Curator `/health` endpoint reads the confinement status from the log
-   - Commands run as before without kernel-level confinement
+3. Fallback when Landlock is unavailable:
+   - `confine.py` logs one WARNING at start with
+     `confine health: {"confined": false, "job_folder": ...}` and runs the
+     command as before.
+   - The Curator `/health` endpoint includes `"confined"` (bool) and
+     `"confinement_reason"` from a Landlock availability probe.
 
-**Job folder detection**
+**Writable paths (path_beneath rules)**
 
-- Uses `CURATOR_WORKTREE_ROOTS` environment variable (os.pathsep-separated) to limit search scope
-- Marker `.alpaca-router` detected with `exists()` (works for both file and directory markers)
-- The worktree folder containing the marker is the job folder
-- Reviewer's `/tmp/curator-review-*` folder is always an accepted scope
-- Walking up from CWD stops at the first marker found under a configured root
+- The job folder itself.
+- The worktree's git dir (`git rev-parse --git-dir`) and the common git dir's
+  writable subdirectories (`objects`, `refs`, `logs`) when present.
+- A per-job temporary directory (set via `CURATOR_CONFINE_TMPDIR` / `TMPDIR`).
+- `/dev`.
+- Shared download caches when present: npm (`NPM_CONFIG_CACHE` / `~/.npm`),
+  pip (`PIP_CACHE_DIR` / `~/.cache/pip`), gradle (`GRADLE_USER_HOME`),
+  nuget (`NUGET_PACKAGES`), ms-playwright (`PLAYWRIGHT_BROWSERS_PATH`).
 
-**Access rights**
+Not writable (no rule): other worktrees, `/app/curator`, `curator.db`,
+site-packages, `~/.gitconfig`, `~/.ssh`, `/app/data/arcade`, other venvs.
+Read and execute rights are not handled, so they remain free.
 
-- All write rights are handled (denied by default outside rules): bits 1 (write_file), 4-12 (remove_dir, remove_file, make_char, make_dir, make_reg, make_sock, make_fifo, make_block, make_sym), 13 (refer, ABI 2), 14 (truncate, ABI 3) = `0x7FF2`
-- Read and execute rights are NOT handled, so they stay free
-- Each path_beneath rule grants all write rights on its path, so the job folder and its writable subdirectories are fully writable
+**Wiring**
 
-**Writable paths**
-
-The confinement adds path_beneath rules for:
-- The job folder itself
-- The worktree's git directory (`git rev-parse --git-dir`) and the common git directory's writable subdirectories (objects, refs, logs)
-- A per-job temporary directory (set via `TMPDIR` and `CURATOR_CONFINE_TMPDIR`)
-- `/dev` (for /dev/null, /dev/urandom, etc.)
-- Shared download caches: npm (`~/.npm` or `NPM_CONFIG_CACHE`), pip (`~/.cache/pip` or `PIP_CACHE_DIR`), gradle (`GRADLE_USER_HOME`), nuget (`NUGET_PACKAGES`), ms-playwright (`PLAYWRIGHT_BROWSERS_PATH`)
-
-NOT writable (not in the rules): other worktrees, `/app/curator`, `curator.db`, `~/.local/lib` (site-packages), `~/.gitconfig`, `~/.ssh`, `/app/data/arcade`, the venvs of others.
+- `curator/opencode_setup.py` installs a wrapper script at the configured
+  `CURATOR_CONFINE_SHELL` path (required; fails loudly when unset).  The
+  wrapper runs `python -m curator.confine "$@"`.  `opencode_setup.prepare()`
+  sets `SHELL` to that wrapper for the process it starts.
+- `curator/harness.py` routes subprocess commands through the configured
+  wrapper when `CURATOR_CONFINE_SHELL` points to an executable file.
+- `curator/opencode_setup.py` also sets `permission.external_directory` to deny
+  writes outside the project by default (keeping `/tmp` allowed) in the copied
+  OpenCode config.
 
 **--check mode**
 
-- Outputs a plain-language report of the job folder and writable paths
-- Does NOT apply the Landlock ruleset (restrict_self cannot be undone)
-- Exits 0 without executing any command
-
-**Health integration**
-
-- `_emit_health(confined, job_folder)` emits one WARNING at start with `{"confined": <bool>, "job_folder": <path or null>}`
-- When Landlock is active, `confined: true` reflects kernel-level write confinement
-- When Landlock is unavailable, `confined: false` and commands run unconfined
+`python -m curator.confine --check` prints a plain-language report of the job
+folder and the paths that would be writable.  It does not apply the ruleset
+(`restrict_self` cannot be undone) and exits 0.
 
 ## 7. API
 

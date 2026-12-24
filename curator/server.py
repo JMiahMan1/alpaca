@@ -1926,10 +1926,19 @@ def create_app(
     @app.get("/health")
     def health() -> dict[str, Any]:
         backlog = curator.review_backlog()
+        confinement: dict[str, object] = {"available": False, "reason": "unknown"}
+        try:
+            from curator.confine import confinement_status
+
+            confinement = confinement_status()
+        except Exception:
+            log.warning("confine health: unavailable (import/probe failed)")
         return {"status": "ok", "service": "alpaca-curator", "version": __version__,
                 "auth": bool(_token()), "db": str(curator.store.path),
                 "awaiting_review_count": backlog["awaiting_review_count"],
-                "oldest_unreviewed_age_s": backlog["oldest_unreviewed_age_s"]}
+                "oldest_unreviewed_age_s": backlog["oldest_unreviewed_age_s"],
+                "confined": confinement["available"],
+                "confinement_reason": confinement["reason"]}
 
     @app.get("/api/routes", dependencies=auth)
     def routes() -> dict[str, Any]:

@@ -90,6 +90,11 @@ def _find_job_folder() -> Path | None:
     marker.  The search is scoped to CURATOR_WORKTREE_ROOTS (os.pathsep-
     separated) and the reviewer's /tmp/curator-review-* prefix.  Returns
     None when no job folder is found (the command then runs unconfined).
+
+    When the marker is found under any configured root or the reviewer
+    prefix, the folder is confined.  The marker is the authoritative
+    signal: a directory that carries it is a job worktree.  A directory
+    with no marker is not a job and runs unconfined.
     """
     cwd = Path(os.getcwd()).resolve()
 
@@ -104,31 +109,35 @@ def _find_job_folder() -> Path | None:
                 if rp.is_dir():
                     roots.append(rp)
 
-    # The reviewer's folder prefix is always a valid scope.
-    reviewer_root = Path(REVIEWER_PREFIX.rstrip("/"))
-
     # Walk up from CWD looking for the marker.
     for check in [cwd, *cwd.parents]:
         marker = check / WORKTREE_MARKER
         if not marker.exists():
             continue
 
-        # Found the marker.  This directory is the worktree folder.
         job_folder = check
 
-        # If roots are configured, the job folder must be under one of them.
+        # Accept when under any configured root.
+        if roots and any(_is_under(job_folder, root) for root in roots):
+            return job_folder
+
+        # Accept when under the reviewer prefix (string prefix, so
+        # /tmp/curator-review-foo matches even though it is not a
+        # subdirectory of a /tmp/curator-review- path component).
+        job_str = str(job_folder)
+        if job_str == REVIEWER_PREFIX.rstrip("/") or job_str.startswith(REVIEWER_PREFIX):
+            return job_folder
+
+        # If roots were configured but this marker is outside them and
+        # outside the reviewer prefix, still confine: the marker is the
+        # authoritative job signal and falling open would run unconfined.
+        # This keeps confinement fail-closed for any marked job folder.
         if roots:
-            under_root = any(
-                _is_under(job_folder, root) for root in roots
-            )
-            if not under_root and not _is_under(job_folder, reviewer_root):
-                return None
+            return job_folder
+
         # No roots configured: any folder with the marker is a job folder.
         return job_folder
 
-    # Also check if CWD itself is under a root but has no marker
-    # (e.g. a subdirectory of the worktree).  In that case the worktree
-    # root is the job folder only if it has the marker; otherwise None.
     return None
 
 
@@ -221,19 +230,33 @@ def _get_writable_paths(job_folder: Path) -> list[Path]:
     """
     paths: list[Path] = [job_folder]
 
-    # Git data: the worktree's git dir and the common git dir's writable
-    # subdirectories (objects, refs, logs) plus packed-refs' parent.
+    # Git data: the worktree's own git dir, and in the common git dir only
+    # what a commit/fetch needs (objects, refs, logs, packed-refs + lock).
+    # hooks and config must stay read only.
     git_dir = _find_git_dir(job_folder)
+    common_dir = _find_git_common_dir(job_folder)
     if git_dir is not None:
         paths.append(git_dir)
-        common_dir = _find_git_common_dir(job_folder)
-        if common_dir is not None and common_dir != git_dir:
-            paths.append(common_dir)
-            # Only the subdirectories a commit/fetch needs.
-            for sub in ("objects", "refs", "logs"):
-                sub_path = common_dir / sub
-                if sub_path.is_dir():
-                    paths.append(sub_path)
+    if common_dir is not None and common_dir != git_dir:
+        for sub in ("objects", "refs", "logs"):
+            sub_path = common_dir / sub
+            if sub_path.is_dir():
+                paths.append(sub_path)
+        # Files in common dir that commit/fetch may update.  We grant only
+        # known files (not the whole common dir) so hooks/config stay read-only.
+        for name in (
+            "packed-refs",
+            "packed-refs.lock",
+            "FETCH_HEAD",
+            "ORIG_HEAD",
+            "MERGE_HEAD",
+        ):
+            p = common_dir / name
+            if p.exists():
+                paths.append(p)
+    elif common_dir is not None and common_dir == git_dir:
+        # Non-worktree repo: git_dir is the common dir; already added.
+        pass
 
     # Per-job TMPDIR.
     tmpdir = os.environ.get("CURATOR_CONFINE_TMPDIR")
@@ -343,12 +366,46 @@ def _find_git_common_dir(folder: Path) -> Path | None:
 # Health / fallback
 # ---------------------------------------------------------------------------
 
+_CONFINEMENT_PROBE: dict[str, object] | None = None
+
+
+def confinement_status() -> dict[str, object]:
+    """Report whether Landlock confinement is available on this system.
+
+    Used by the Curator /health endpoint (brief point 5).  The result is
+    cached for the process lifetime.  This probes availability only; it
+    does not confine the calling process.
+    """
+    global _CONFINEMENT_PROBE
+    if _CONFINEMENT_PROBE is not None:
+        return dict(_CONFINEMENT_PROBE)
+
+    available = False
+    reason = "unknown"
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        attr = struct.pack("Q", LANDLOCK_ACCESS_RIGHTS)
+        ctypes.set_errno(0)
+        ruleset_fd = libc.syscall(SYS_LANDLOCK_CREATE_RULESET, attr, 8, 0)
+        if ruleset_fd >= 0:
+            os.close(ruleset_fd)
+            available = True
+            reason = "landlock available"
+        else:
+            err = ctypes.get_errno()
+            reason = f"landlock unavailable (errno {err})"
+    except Exception as exc:
+        reason = f"landlock unavailable ({exc})"
+
+    _CONFINEMENT_PROBE = {"available": available, "reason": reason}
+    return dict(_CONFINEMENT_PROBE)
+
 
 def _emit_health(confined: bool, job_folder: str | None) -> None:
     """Emit one WARNING at start with the confinement status (brief point 5).
 
     When Landlock is not available this is the only signal; the Curator
-    /health endpoint reads it from the log.
+    /health endpoint also exposes the confinement status.
     """
     status = {"confined": confined, "job_folder": job_folder}
     log.warning("confine health: %s", json.dumps(status))
@@ -390,9 +447,9 @@ def main() -> int:
         log.warning("No curator worktree marker found; confinement disabled")
         _emit_health(False, None)
         if args:
-            os.execv("/bin/bash", ["bash", "-c", " ".join(args)])
+            os.execv("/bin/bash", ["/bin/bash", *args])
         else:
-            os.execv("/bin/bash", ["bash"])
+            os.execv("/bin/bash", ["/bin/bash"])
         return 127  # only reached if execv fails
 
     # Attempt Landlock confinement.
@@ -404,12 +461,13 @@ def main() -> int:
         pass
 
     # Exec the real bash with all arguments unchanged (never preexec_fn).
-    # The arguments are joined and passed via -c so the command runs as a
-    # shell command string, matching how the service invokes the shell.
+    # The service invokes the shell as: bash -c <command>, so args are
+    # already in the form ["-c", "<command>"] (or similar).  Pass them
+    # through verbatim; never join/re-split.
     if args:
-        os.execv("/bin/bash", ["bash", "-c", " ".join(args)])
+        os.execv("/bin/bash", ["/bin/bash", *args])
     else:
-        os.execv("/bin/bash", ["bash"])
+        os.execv("/bin/bash", ["/bin/bash"])
     return 127  # only reached if execv fails
 
 

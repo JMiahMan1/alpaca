@@ -59,6 +59,46 @@ def merged_auth(host_auth: dict[str, Any], zen_key: str) -> dict[str, Any]:
     return auth
 
 
+def _confine_shell_path() -> str:
+    """Return the configured confine wrapper path.
+
+    The path comes from CURATOR_CONFINE_SHELL.  Fail loudly when unset so a
+    missing deployment value is visible rather than silently disabling
+    confinement wiring.
+    """
+    value = os.environ.get("CURATOR_CONFINE_SHELL", "").strip()
+    if not value:
+        raise RuntimeError(
+            "CURATOR_CONFINE_SHELL is not set. Set it to the absolute path "
+            "where the confine shell wrapper should be installed (for example "
+            "/home/alpaca/.local/bin/curator-confine)."
+        )
+    return value
+
+
+def install_confine_shell(wrapper_path: str | Path | None = None) -> Path:
+    """Install a small wrapper script that runs curator.confine as a shell.
+
+    OpenCode runs commands as ``$SHELL -c <command>``.  The wrapper makes the
+    confine module act as that shell: it confines itself (Landlock) and then
+    execs the real bash with the arguments unchanged.
+    """
+    target = Path(wrapper_path) if wrapper_path else Path(_confine_shell_path())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Embed the app root so the module is importable regardless of CWD.
+    app_root = str(Path(__file__).resolve().parents[1])
+    python = os.environ.get("CURATOR_PYTHON", "") or shutil.which("python3") or "/usr/bin/python3"
+    script = f"""#!/bin/sh
+export PYTHONPATH="{app_root}${{PYTHONPATH:+:$PYTHONPATH}}"
+exec {python} -m curator.confine "$@"
+"""
+    staging = target.with_name("." + target.name + ".tmp")
+    staging.write_text(script)
+    staging.chmod(0o755)
+    os.replace(staging, target)
+    return target
+
+
 def prepare(home: Path, *, host_config: Path = HOST_CONFIG, host_auth: Path = HOST_AUTH, zen_key: str = "") -> Path:
     """Copy config, write auth.json (mode 600), and return the auth path."""
     config_dir = home / ".config" / "opencode"
@@ -82,63 +122,61 @@ def prepare(home: Path, *, host_config: Path = HOST_CONFIG, host_auth: Path = HO
     with os.fdopen(fd, "w") as handle:
         json.dump(auth, handle, indent=2)
     os.replace(staging, target)
-    # Configure OpenCode folder permissions (brief point 3): add external_directory
-    # deny rules so the shared service cannot write to other worktrees.
-    _configure_opencode_permissions(config_dir, host_config)
-    # Set SHELL variable so OpenCode uses confine as its shell (brief point 2)
-    os.environ["SHELL"] = "/usr/local/bin/confine"
+    # Configure OpenCode folder permissions (brief point 3): deny writes to
+    # paths outside the project so the shared service cannot edit other
+    # worktrees through its edit/write tools.
+    _configure_opencode_permissions(config_dir)
+    # Install the confine wrapper and point SHELL at it (brief point 2).
+    # The wrapper is a real executable script; OpenCode uses $SHELL -c ... for
+    # command execution.  Setting the env here affects this process and any
+    # child started from it; the Dockerfile/compose also set CURATOR_CONFINE_SHELL
+    # so the opencode service can be started with the same value.
+    confine_shell = str(install_confine_shell())
+    os.environ["SHELL"] = confine_shell
+    os.environ["CURATOR_CONFINE_SHELL"] = confine_shell
     return target
 
 
-def _configure_opencode_permissions(config_dir: Path, host_config: Path) -> None:
+def _configure_opencode_permissions(config_dir: Path) -> None:
     """Configure OpenCode external_directory permissions (brief point 3).
 
-    Add deny rules so the shared service cannot write to other worktrees.
-    The host config is read-only; we modify the copied config here.
+    Edits the copied config (never the read-only host mount) so that writes
+    outside the project are denied by default.  This blocks the shared
+    service's edit/write tools from modifying other worktrees while keeping
+    /tmp available.  The rule is nested under the real
+    permission.external_directory key.
     """
-    config_file = config_dir / "opencode.jsonc"
-    if not config_file.is_file():
-        # If no JSONC, try JSON
-        config_file = config_dir / "opencode.json"
+    config = _load_opencode_config(config_dir)
+    if not isinstance(config, dict):
+        config = {}
 
-    if not config_file.is_file():
-        return
+    permission = config.get("permission")
+    if not isinstance(permission, dict):
+        permission = {}
 
+    ext = permission.get("external_directory")
+    if not isinstance(ext, dict):
+        ext = {}
+
+    # Deny writes outside the project by default.  Keep /tmp allowed because
+    # tools and tests use it for scratch space.
+    ext["*"] = "deny"
+    ext.setdefault("/tmp/**", "allow")
+    ext.setdefault("/tmp", "allow")
+    permission["external_directory"] = ext
+    config["permission"] = permission
+
+    # Write back as JSON (valid JSONC).  Prefer the existing file name.
+    jsonc = config_dir / "opencode.jsonc"
+    json_file = config_dir / "opencode.json"
+    target = jsonc if jsonc.exists() else (json_file if json_file.exists() else jsonc)
     try:
-        text = config_file.read_text()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staging = target.with_name("." + target.name + ".tmp")
+        staging.write_text(json.dumps(config, indent=2) + "\n")
+        os.replace(staging, target)
     except OSError:
         return
-
-    # Add/overwrite external_directory section with deny rules for worktrees.
-    # Pattern matches job worktree folders under CURATOR_WORKTREE_ROOTS.
-    deny_pattern = '"/app/data/curator/worktrees/[^/]+/**": "deny"'
-    # If external_directory already exists, replace it; otherwise insert it.
-    if "external_directory" in text:
-        text = re.sub(
-            r'("external_directory"\s*:\s*)\{[^}]+\}',
-            r'\1' + deny_pattern,
-            text,
-        )
-    else:
-        # Insert external_directory before the first top-level key that isn't $schema
-        lines = text.split("\n")
-        inserted = False
-        for i, line in enumerate(lines):
-            if line.startswith('"') and not line.strip().startswith("$schema"):
-                # Insert after this line
-                lines.insert(i, '  "external_directory": {')
-                lines.insert(i + 2, '    ' + deny_pattern)
-                lines.insert(i + 3, "  }")
-                inserted = True
-                break
-        if not inserted:
-            # Fallback: append to end
-            lines.append('  "external_directory": {')
-            lines.append('    ' + deny_pattern)
-            lines.append("  }")
-        text = "\n".join(lines)
-
-    config_file.write_text(text)
 
 
 def prepare_ssh(home: Path, *, host_ssh: Path = HOST_SSH) -> Path | None:

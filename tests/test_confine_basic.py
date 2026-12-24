@@ -1,62 +1,401 @@
-"""Minimal tests for curator/confine.py -- no mocks, real program execution.
+"""Real-start tests for curator/confine.py (no mocks).
 
-These tests verify the confine program runs correctly in --check mode and
-normal mode. Landlock kernel confinement is not available in this container
-(returns EFAULT), but the program's fallback behaviour is tested.
+These tests run the confine module as a subprocess and assert observable side
+effects.  Landlock is available in this container (ABI 11), so confinement
+tests assert real EACCES/permission-denied outcomes.
 """
 from __future__ import annotations
 
+import json
 import os
+import shlex
+import signal
 import subprocess
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _run_confine(cwd: Path, args: list[str]) -> subprocess.CompletedProcess:
-    """Run confine as a module from the given cwd."""
+def _run(
+    cwd: Path,
+    argv: list[str],
+    *,
+    env_extra: dict[str, str] | None = None,
+    input_text: str | None = None,
+    timeout: int = 30,
+) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(REPO_ROOT)
-    env["CURATOR_WORKTREE_ROOTS"] = str(cwd.parent) if cwd.parent != cwd else ""
+    env["PYTHONPATH"] = str(REPO_ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    # Keep TMPDIR inside cwd by default so tests do not depend on host /tmp rules.
+    env.setdefault("TMPDIR", str(cwd))
+    if env_extra:
+        env.update(env_extra)
     return subprocess.run(
-        ["python", "-m", "curator.confine", *args],
+        [sys.executable, "-m", "curator.confine", *argv],
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        input=input_text,
         env=env,
+        timeout=timeout,
     )
 
 
-def test_confine_check_no_marker(tmp_path):
-    """--check with no .alpaca-router marker: reports unconfined."""
-    os.chdir(tmp_path)
-    result = _run_confine(tmp_path, ["--check", "echo", "hello"])
+def _make_job(root: Path, name: str) -> Path:
+    job = root / name
+    job.mkdir(parents=True, exist_ok=True)
+    (job / ".alpaca-router").mkdir(exist_ok=True)
+    return job
+
+
+def _write_probe(path: Path) -> list[str]:
+    # Use python to attempt the write so we get a clear exit code.
+    code = "open(" + repr(str(path)) + ", 'w').write('x')"
+    return ["-c", shlex.quote(sys.executable) + " -c " + shlex.quote(code)]
+
+
+def _rm_probe(path: Path) -> list[str]:
+    code = "import os; os.remove(" + repr(str(path)) + ")"
+    return ["-c", shlex.quote(sys.executable) + " -c " + shlex.quote(code)]
+
+
+def test_check_reports_unconfined_without_marker(tmp_path: Path) -> None:
+    result = _run(tmp_path, ["--check"], env_extra={"CURATOR_WORKTREE_ROOTS": str(tmp_path)})
     assert result.returncode == 0
-    assert "not confined" in result.stdout.lower()
+    out = result.stdout.lower()
+    assert "not confined" in out
+    assert "no .alpaca-router marker" in out.lower() or "marker" in out
 
 
-def test_confine_check_with_marker(tmp_path):
-    """--check with .alpaca-router marker: reports job folder."""
-    marker = tmp_path / ".alpaca-router"
-    marker.touch()
-    os.chdir(tmp_path)
-    result = _run_confine(tmp_path, ["--check", "echo", "hello"])
+def test_check_reports_confined_with_marker(tmp_path: Path) -> None:
+    job = _make_job(tmp_path, "job")
+    result = _run(job, ["--check"], env_extra={"CURATOR_WORKTREE_ROOTS": str(tmp_path)})
     assert result.returncode == 0
-    assert "confined" in result.stdout.lower()
+    out = result.stdout.lower()
+    assert "confined" in out
+    assert str(job) in result.stdout
+    assert "writable" in out
 
 
-def test_confine_normal_no_marker(tmp_path):
-    """Normal mode with no marker: runs command unbound."""
-    os.chdir(tmp_path)
-    result = _run_confine(tmp_path, ["echo", "hello"])
-    assert result.returncode in (0, 127)
+def test_own_folder_writable(tmp_path: Path) -> None:
+    job = _make_job(tmp_path, "job")
+    target = job / "ok.txt"
+    result = _run(job, _write_probe(target), env_extra={"CURATOR_WORKTREE_ROOTS": str(tmp_path)})
+    assert result.returncode == 0, result.stderr
+    assert target.read_text() == "x"
 
 
-def test_confine_normal_with_marker(tmp_path):
-    """Normal mode with marker: attempts Landlock then runs command."""
-    marker = tmp_path / ".alpaca-router"
-    marker.touch()
-    os.chdir(tmp_path)
-    result = _run_confine(tmp_path, ["echo", "hello"])
-    assert result.returncode in (0, 127)
+def test_other_worktree_write_denied(tmp_path: Path) -> None:
+    job = _make_job(tmp_path, "job-a")
+    other = _make_job(tmp_path, "job-b")
+    target = other / "should-not-exist.txt"
+    result = _run(job, _write_probe(target), env_extra={"CURATOR_WORKTREE_ROOTS": str(tmp_path)})
+    assert result.returncode != 0
+    assert not target.exists()
+    err = (result.stderr + result.stdout).lower()
+    assert "permission" in err or "denied" in err or "read-only" in err
 
+
+def test_symlink_escape_write_denied(tmp_path: Path) -> None:
+    job = _make_job(tmp_path, "job")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("original")
+    link = job / "escape"
+    link.symlink_to(outside)
+    result = _run(job, _write_probe(link / "pwned.txt"), env_extra={"CURATOR_WORKTREE_ROOTS": str(tmp_path)})
+    assert result.returncode != 0
+    assert not (outside / "pwned.txt").exists()
+    assert secret.read_text() == "original"
+
+
+def test_app_like_source_write_denied(tmp_path: Path) -> None:
+    # Simulate /app-like source tree outside the job root.
+    app = tmp_path / "app"
+    (app / "curator").mkdir(parents=True)
+    target = app / "curator" / "owned.py"
+    target.write_text("original")
+    job = _make_job(tmp_path / "worktrees", "job")
+    result = _run(
+        job,
+        _write_probe(target),
+        env_extra={"CURATOR_WORKTREE_ROOTS": str(tmp_path / "worktrees")},
+    )
+    assert result.returncode != 0
+    assert target.read_text() == "original"
+
+
+def test_site_packages_write_denied(tmp_path: Path) -> None:
+    # Create a fake site-packages outside the job.
+    site = tmp_path / "site-packages"
+    site.mkdir()
+    target = site / "pkg.py"
+    target.write_text("original")
+    job = _make_job(tmp_path / "worktrees", "job")
+    result = _run(
+        job,
+        _write_probe(target),
+        env_extra={"CURATOR_WORKTREE_ROOTS": str(tmp_path / "worktrees")},
+    )
+    assert result.returncode != 0
+    assert target.read_text() == "original"
+
+
+def test_rm_other_job_file_denied(tmp_path: Path) -> None:
+    job = _make_job(tmp_path, "job-a")
+    other = _make_job(tmp_path, "job-b")
+    victim = other / "victim.txt"
+    victim.write_text("keep me")
+    result = _run(job, _rm_probe(victim), env_extra={"CURATOR_WORKTREE_ROOTS": str(tmp_path)})
+    assert result.returncode != 0
+    assert victim.exists()
+    assert victim.read_text() == "keep me"
+
+
+def test_git_commit_in_own_folder(tmp_path: Path) -> None:
+    job = _make_job(tmp_path, "job")
+    env = {"CURATOR_WORKTREE_ROOTS": str(tmp_path)}
+    # init repo
+    r = subprocess.run(["git", "init"], cwd=job, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=job, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=job, check=True, capture_output=True)
+    (job / "f.txt").write_text("hello\n")
+    r = _run(job, ["-c", "git add f.txt && git commit -m 'init'"], env_extra=env)
+    assert r.returncode == 0, r.stderr + r.stdout
+    log = subprocess.run(["git", "log", "--oneline"], cwd=job, capture_output=True, text=True)
+    assert "init" in log.stdout
+
+
+def test_git_branch_in_own_folder(tmp_path: Path) -> None:
+    job = _make_job(tmp_path, "job")
+    env = {"CURATOR_WORKTREE_ROOTS": str(tmp_path)}
+    subprocess.run(["git", "init"], cwd=job, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=job, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=job, check=True, capture_output=True)
+    (job / "f.txt").write_text("hello\n")
+    subprocess.run(["git", "add", "f.txt"], cwd=job, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=job, check=True, capture_output=True)
+    r = _run(job, ["-c", "git branch feature && git branch --list"], env_extra=env)
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert "feature" in r.stdout
+
+def test_git_fetch_in_own_folder(tmp_path: Path) -> None:
+    # local bare "remote"
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    subprocess.run(["git", "init"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=seed, check=True, capture_output=True)
+    (seed / "f.txt").write_text("hello\n")
+    subprocess.run(["git", "add", "f.txt"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "remote", "add", "origin", str(remote)], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "push", "-u", "origin", "HEAD"], cwd=seed, check=True, capture_output=True)
+
+    job = tmp_path / "job"
+    subprocess.run(["git", "clone", str(remote), str(job)], check=True, capture_output=True)
+    (job / ".alpaca-router").mkdir(exist_ok=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=job, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=job, check=True, capture_output=True)
+    env = {"CURATOR_WORKTREE_ROOTS": str(tmp_path)}
+    r = _run(job, ["-c", "git fetch origin"], env_extra=env)
+    assert r.returncode == 0, r.stderr + r.stdout
+
+
+
+def test_pytest_runs_in_own_folder(tmp_path: Path) -> None:
+    job = _make_job(tmp_path, "job")
+    (job / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+    result = _run(
+        job,
+        ["-c", f"{shlex.quote(sys.executable)} -m pytest -q test_ok.py"],
+        env_extra={"CURATOR_WORKTREE_ROOTS": str(tmp_path)},
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed" in result.stdout
+
+
+def test_node_program_in_own_folder(tmp_path: Path) -> None:
+    job = _make_job(tmp_path, "job")
+    (job / "hello.js").write_text("console.log('node-ok')\n")
+    result = _run(job, ["-c", "node hello.js"], env_extra={"CURATOR_WORKTREE_ROOTS": str(tmp_path)})
+    assert result.returncode == 0, result.stderr
+    assert "node-ok" in result.stdout
+
+
+def test_argument_quoting_preserved(tmp_path: Path) -> None:
+    job = _make_job(tmp_path, "job")
+    # The command must see the quoted argument as a single arg with spaces.
+    result = _run(
+        job,
+        ["-c", "python3 -c \"import sys; print(sys.argv[1])\" 'a b  c'"],
+        env_extra={"CURATOR_WORKTREE_ROOTS": str(tmp_path)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "a b  c"
+
+
+def test_exit_code_passed_through(tmp_path: Path) -> None:
+    job = _make_job(tmp_path, "job")
+    result = _run(job, ["-c", "exit 42"], env_extra={"CURATOR_WORKTREE_ROOTS": str(tmp_path)})
+    assert result.returncode == 42
+
+
+def test_stdin_passed_through(tmp_path: Path) -> None:
+    job = _make_job(tmp_path, "job")
+    result = _run(
+        job,
+        ["-c", "cat"],
+        env_extra={"CURATOR_WORKTREE_ROOTS": str(tmp_path)},
+        input_text="hello-stdin",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "hello-stdin" in result.stdout
+
+
+def test_signal_exit_code_passed_through(tmp_path: Path) -> None:
+    job = _make_job(tmp_path, "job")
+    # Kill self with SIGTERM; bash reports 143 (128+15) or -15.
+    result = _run(job, ["-c", "kill -TERM $$"], env_extra={"CURATOR_WORKTREE_ROOTS": str(tmp_path)})
+    assert result.returncode in (143, -signal.SIGTERM)
+
+
+def test_two_jobs_concurrent(tmp_path: Path) -> None:
+    job_a = _make_job(tmp_path, "job-a")
+    job_b = _make_job(tmp_path, "job-b")
+    other = tmp_path / "outside.txt"
+    other.write_text("keep")
+    env = {"CURATOR_WORKTREE_ROOTS": str(tmp_path)}
+
+    script = (
+        "import os,sys,time,pathlib;"
+        "p=pathlib.Path(sys.argv[1]);"
+        "p.write_text('ok');"
+        "time.sleep(0.2);"
+        "print(p.read_text())"
+    )
+    pa = subprocess.Popen(
+        [sys.executable, "-m", "curator.confine", "-c", f"{shlex.quote(sys.executable)} -c {shlex.quote(script)} own.txt"],
+        cwd=str(job_a),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT), **env},
+    )
+    pb = subprocess.Popen(
+        [sys.executable, "-m", "curator.confine", "-c", f"{shlex.quote(sys.executable)} -c {shlex.quote(script)} own.txt"],
+        cwd=str(job_b),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT), **env},
+    )
+    _out_a, err_a = pa.communicate(timeout=30)
+    _out_b, err_b = pb.communicate(timeout=30)
+    assert pa.returncode == 0, err_a
+    assert pb.returncode == 0, err_b
+    assert (job_a / "own.txt").read_text() == "ok"
+    assert (job_b / "own.txt").read_text() == "ok"
+    # neither job could touch outside
+    ra = _run(job_a, _write_probe(other), env_extra=env)
+    rb = _run(job_b, _write_probe(other), env_extra=env)
+    assert ra.returncode != 0
+    assert rb.returncode != 0
+    assert other.read_text() == "keep"
+
+
+def test_working_folder_outside_every_root_no_marker_runs_unconfined(tmp_path: Path) -> None:
+    # No marker, and cwd is outside configured roots: this is not a job folder.
+    # The wrapper must run the command unconfined (non-job commands must work).
+    outside = tmp_path / "plain"
+    outside.mkdir()
+    roots = tmp_path / "roots"
+    roots.mkdir()
+    target = outside / "ok.txt"
+    result = _run(
+        outside,
+        ["-c", f"echo hello > {shlex.quote(str(target))}"],
+        env_extra={"CURATOR_WORKTREE_ROOTS": str(roots)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert target.read_text().strip() == "hello"
+
+
+def test_marked_folder_outside_configured_roots_is_still_confined(tmp_path: Path) -> None:
+    # A marker-bearing folder is a job signal; failing open would be unsafe.
+    roots = tmp_path / "roots"
+    roots.mkdir()
+    job = tmp_path / "rogue-job"
+    job.mkdir()
+    (job / ".alpaca-router").mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep")
+    result = _run(
+        job,
+        _write_probe(outside),
+        env_extra={"CURATOR_WORKTREE_ROOTS": str(roots)},
+    )
+    assert result.returncode != 0
+    assert outside.read_text() == "keep"
+
+
+def test_subprocess_runner_routes_through_confine_end_to_end(tmp_path: Path, monkeypatch) -> None:
+    """End-to-end: harness subprocess_runner uses the confine wrapper when configured."""
+    from curator.harness import subprocess_runner
+    from curator.opencode_setup import install_confine_shell
+
+    wrapper = install_confine_shell(tmp_path / "bin" / "curator-confine")
+    monkeypatch.setenv("CURATOR_CONFINE_SHELL", str(wrapper))
+    monkeypatch.setenv("CURATOR_WORKTREE_ROOTS", str(tmp_path))
+
+    job = _make_job(tmp_path, "job")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep")
+
+    # Inside write succeeds through the real subprocess_runner.
+    ok = subprocess_runner(
+        [sys.executable, "-c", f"open({str(job / 'ok.txt')!r}, 'w').write('ok')"],
+        cwd=str(job),
+        timeout=30,
+    )
+    assert ok.returncode == 0, ok.stderr
+    assert (job / "ok.txt").read_text() == "ok"
+
+    # Outside write is denied through the real subprocess_runner.
+    bad = subprocess_runner(
+        [sys.executable, "-c", f"open({str(outside)!r}, 'w').write('pwned')"],
+        cwd=str(job),
+        timeout=30,
+    )
+    assert bad.returncode != 0
+    assert outside.read_text() == "keep"
+
+
+def test_opencode_prepare_installs_wrapper_and_denies_external_directory(tmp_path: Path, monkeypatch) -> None:
+    """End-to-end: prepare() installs the confine wrapper and writes deny permission."""
+    from curator.opencode_setup import prepare
+
+    host_config = tmp_path / "host-config"
+    host_config.mkdir()
+    (host_config / "opencode.jsonc").write_text('{"permission": {"external_directory": {"*": "ask"}}}\n')
+    home = tmp_path / "home"
+    wrapper = tmp_path / "bin" / "curator-confine"
+    monkeypatch.setenv("CURATOR_CONFINE_SHELL", str(wrapper))
+
+    prepare(home, host_config=host_config, host_auth=tmp_path / "none.json", zen_key="k")
+
+    assert wrapper.is_file()
+    assert os.access(wrapper, os.X_OK)
+    text = wrapper.read_text()
+    assert "curator.confine" in text
+
+    config = json.loads((home / ".config" / "opencode" / "opencode.jsonc").read_text())
+    ext = config["permission"]["external_directory"]
+    assert ext["*"] == "deny"
+    assert ext["/tmp/**"] == "allow"

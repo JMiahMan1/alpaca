@@ -637,6 +637,10 @@ services:
       # baseURL (for example a local guard bridge). Comma-separated provider
       # IDs; default empty keeps the default rejection of private providers.
       CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS: "${CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS:-}"
+      # Path where opencode_setup installs the confine shell wrapper.  The
+      # shared opencode serve process must be started with SHELL set to this
+      # same path so job commands run through Landlock confinement.
+      CURATOR_CONFINE_SHELL: /home/alpaca/.local/bin/curator-confine
       PROXY_URL: "http://host.docker.internal:11434"
       # Auto AI review of finished jobs: on in live compose, off unless set in tests.
       CURATOR_AUTO_AI_REVIEW: "1"
