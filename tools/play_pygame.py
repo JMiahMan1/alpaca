@@ -253,7 +253,7 @@ def run(
     def _polled(real: Any) -> Any:
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
             nonlocal drawn
-            # Only step once per frame value; drawn tracks the last n we stepped for
+            # Track that we've seen frame n (before step() potentially increments it)
             if drawn != n:
                 step()
                 drawn = n
