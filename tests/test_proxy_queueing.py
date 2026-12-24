@@ -799,3 +799,41 @@ async def test_unloading_the_picture_model_does_not_wait_for_an_answer_from_an_i
     monkeypatch.setattr(alpaca_proxy, "_stop_container_gracefully", AsyncMock(return_value=True))
     monkeypatch.setattr(alpaca_proxy, "_start_container", AsyncMock(return_value=True))
     assert await asyncio.wait_for(alpaca_proxy._unload_sd_now(), 1) is True
+
+
+@pytest.mark.asyncio
+async def test_another_picture_model_waits_until_the_running_picture_is_done(monkeypatch):
+    """Loading a second model restarted the picture server and killed the first picture."""
+    happened = []
+    drawing = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def load(model):
+        happened.append(f"load {model}")
+
+    async def draw(url, json=None, **_kwargs):
+        happened.append(f"draw {json['model']}")
+        if json["model"] == "first":
+            drawing.set()
+            await finish.wait()
+        happened.append(f"done {json['model']}")
+        return httpx.Response(200, json={"data": []})
+
+    monkeypatch.setattr(alpaca_proxy, "sd_execution_lock", asyncio.Lock())
+    monkeypatch.setattr(alpaca_proxy, "ensure_sd_model_loaded", load)
+    monkeypatch.setattr(alpaca_proxy, "get_sd_capabilities", AsyncMock(return_value=None))
+    monkeypatch.setattr(alpaca_proxy, "client_sd_httpx", MagicMock(post=draw))
+
+    def ask(model):
+        request = MagicMock(json=AsyncMock(return_value={"model": model, "prompt": "p", "size": "512x512"}))
+        return asyncio.create_task(alpaca_proxy.generate_images(request))
+
+    first = ask("first")
+    await asyncio.wait_for(drawing.wait(), 2)
+    second = ask("second")
+    await asyncio.sleep(0.05)
+    assert happened == ["load first", "draw first"]
+    finish.set()
+    await asyncio.wait_for(asyncio.gather(first, second), 2)
+    assert happened == ["load first", "draw first", "done first", "load second", "draw second", "done second"]
+    assert not alpaca_proxy.sd_execution_lock.locked()

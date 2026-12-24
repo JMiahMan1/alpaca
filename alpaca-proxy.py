@@ -7706,7 +7706,8 @@ async def load_sd_model_endpoint(request: Request) -> JSONResponse:
         )
 
     try:
-        target_path = await ensure_sd_model_loaded(requested_model)
+        async with sd_execution_lock:
+            target_path = await ensure_sd_model_loaded(requested_model)
     except HTTPException:
         raise
     except Exception as e:
@@ -7953,7 +7954,11 @@ async def edit_images(request: Request) -> Response:
 
     result_data = None
     request_id = ""
+    my_turn = False
     try:
+        # The turn starts before the model is checked: a request for another model restarts
+        # the picture server, which killed the picture somebody else was waiting for.
+        my_turn = await sd_execution_lock.acquire()
         await ensure_sd_model_loaded(requested_model)
         request_id = str(uuid.uuid4())[:8]
         register_active_request(
@@ -7987,14 +7992,13 @@ async def edit_images(request: Request) -> Response:
 
         if client_sd_httpx:
             try:
-                async with sd_execution_lock:
-                    resp = await client_sd_httpx.post(
-                        f"{sd_url}/v1/images/edits",
-                        data=data,
-                        files=files,
-                        headers=headers,
-                        timeout=httpx.Timeout(1800.0, connect=30.0),
-                    )
+                resp = await client_sd_httpx.post(
+                    f"{sd_url}/v1/images/edits",
+                    data=data,
+                    files=files,
+                    headers=headers,
+                    timeout=httpx.Timeout(1800.0, connect=30.0),
+                )
                 if resp.status_code >= 400:
                     logger.error(f"sd-server edit error {resp.status_code}: {resp.text}")
                     raise HTTPException(status_code=502, detail=f"sd-server error: {resp.text}")
@@ -8022,6 +8026,8 @@ async def edit_images(request: Request) -> Response:
         else:
             raise HTTPException(status_code=503, detail="SD HTTP client is not initialized.")
     finally:
+        if my_turn:
+            sd_execution_lock.release()
         _last_picture_at = time.monotonic()
         async with active_sd_requests_lock:
             active_sd_requests = max(0, active_sd_requests - 1)
@@ -8081,7 +8087,11 @@ async def generate_images(request: Request) -> JSONResponse:
 
     result_data = None
     request_id = ""
+    my_turn = False
     try:
+        # The turn starts before the model is checked: a request for another model restarts
+        # the picture server, which killed the picture somebody else was waiting for.
+        my_turn = await sd_execution_lock.acquire()
         await ensure_sd_model_loaded(requested_model)
 
         # Translate the OpenAI-shaped quality fields into the native block sd-server
@@ -8114,14 +8124,13 @@ async def generate_images(request: Request) -> JSONResponse:
 
         if client_sd_httpx:
             try:
-                async with sd_execution_lock:
-                    resp = await client_sd_httpx.post(
-                        f"{sd_url}/v1/images/generations",
-                        json=payload,
-                        headers=headers,
-                        # Qwen on the 4060 can take 10+ min under VRAM pressure.
-                        timeout=httpx.Timeout(1800.0, connect=30.0),
-                    )
+                resp = await client_sd_httpx.post(
+                    f"{sd_url}/v1/images/generations",
+                    json=payload,
+                    headers=headers,
+                    # Qwen on the 4060 can take 10+ min under VRAM pressure.
+                    timeout=httpx.Timeout(1800.0, connect=30.0),
+                )
                 if resp.status_code >= 400:
                     logger.error(f"sd-server error {resp.status_code}: {resp.text}")
                     raise HTTPException(status_code=502, detail=f"sd-server error: {resp.text}")
@@ -8138,6 +8147,8 @@ async def generate_images(request: Request) -> JSONResponse:
         else:
             raise HTTPException(status_code=503, detail="SD HTTP client is not initialized.")
     finally:
+        if my_turn:
+            sd_execution_lock.release()
         _last_picture_at = time.monotonic()
         async with active_sd_requests_lock:
             active_sd_requests = max(0, active_sd_requests - 1)
@@ -9671,7 +9682,8 @@ async def admin_model_switch(request: Request):
     # them directly (they have no Ollama manifest to satisfy the LLM checks below).
     if find_local_model_file(model):
         try:
-            await ensure_sd_model_loaded(model)
+            async with sd_execution_lock:
+                await ensure_sd_model_loaded(model)
         except HTTPException:
             raise
         except Exception as e:

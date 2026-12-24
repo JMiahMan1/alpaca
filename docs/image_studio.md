@@ -38,3 +38,13 @@ An edit with the size `auto` keeps the shape and the framing of the photo.
 `POST /api/image/animate` takes form files or JSON with `artifact_b64` (one picture or a list).
 `POST /api/images/text_compose` writes text into a band of a picture (`band` is `y0:y1` in pixels). The text is
 as large as the band allows and is broken into lines when needed; `erase=0` keeps the picture behind it.
+- An edit with an instruction model (`-edit-` in its name) starts from an empty picture and
+  only reads the photo. The engine itself starts from the photo at strength 0.75, which kept
+  the old light and faces whatever was asked. A `strength` in the request is respected and
+  suits light retouching; the page sends one only when "Automatic" is switched off.
+- Prompts may say `<image1>`, "image 1" or "photo 1"; the model gets "Picture 1", the name
+  it was trained with.
+- A picture keeps its turn from the model check to the finished file, so a request for
+  another model waits instead of restarting the server under it.
+- A QR code goes to an empty corner of the flyer (`qr_position: auto`, the default). When
+  every corner holds something the flyer gets a strip underneath in its own colour.
