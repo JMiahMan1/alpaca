@@ -149,7 +149,7 @@ flowchart LR
    - **Strict Context Capping:** To prevent sub-9B models from accidentally inheriting large context values (like 128K) and crashing the GPU, the proxy strictly caps `n_ctx` for all escalated safe-settings models to **`8192`** tokens, completely overriding client-requested high-context values.
 
 ### Memory Infrastructure & Hardware Optimization
-* **Dedicated GPU MoE Offloading:** The system balances Host DRAM vs RTX 4060 VRAM by configuring `"--n-cpu-moe", "54"` inside `llama-server-flags.py`. This forces exactly **10 MoE experts** directly onto the GPU VRAM (~5.6 GB VRAM allocated), moving **~2.2 GB of weight data completely out of system RAM** to protect the host against iGPU and Brave browser memory pressure.
+* **Mixture-of-experts models fill the cards:** on the main engine a model without its own numbers gets `fit = on`: llama.cpp measures every card it finds, puts as much of the model there as fits and keeps the rest in memory. Nothing depends on a particular card; see [the two-card guide](docs/qwen4_two_cards.md#other-mixture-models).
 * **Unified KV Cache (`--kv-unified`):** Large models share a single global dynamic KV pool across concurrent slots (`--parallel 2`), completely eliminating static VRAM/DRAM partitioning overhead.
 
 ### Fail-Fast Model Mapping (SharedLLM Gateway)

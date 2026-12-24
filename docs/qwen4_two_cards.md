@@ -204,3 +204,18 @@ while it speaks, and it failed for lack of memory. So the setting is `n-cpu-moe 
 - If the card is full all the same, speech carries on with the processor and returns to the card later.
 
 Measure free memory while speech runs, never while it is idle.
+
+## Other mixture models
+
+Models of this kind do not need the work above. Without its own `n-cpu-moe` or `n-gpu-layers` a model gets
+`n-gpu-layers = auto` and `fit = on`: llama.cpp measures the cards it finds and fills them. Measured with speech
+loaded, on the two models whose saved numbers came from the time with one 8 GB card (24 December 2026):
+
+| Model | Saved numbers | Fitted | Reading a 9,357-token text |
+| --- | --- | --- | --- |
+| kat-coder v2.5 (35B), 64K context | 21.8 tokens a second, 7.5 of 24 GB used | 72.2, 21.3 GB used | 270 to 844 tokens a second |
+| Qwen 3.6 35B with its draft model, 128K context | 24.8 | 43.9 | 409 to 626 tokens a second |
+
+The fitting does not count the memory of a built-in draft model: Qwen 3.6 failed to load with the usual 1 GB
+left free, so such models leave 2 GB (`fit-target = 2048`). A profile with its own numbers is never changed;
+Qwen4 keeps the ones above, which were measured with speech and the picture encoder in use.
