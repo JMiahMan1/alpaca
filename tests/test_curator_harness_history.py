@@ -1,0 +1,510 @@
+"""Harness registry, history reader, subscription rule, and session API tests.
+
+Each test here fails on the code before the fixup round: the old registry
+claimed sign-in from binary presence alone, the old claude_code lister raised
+UnboundLocalError on a missing folder, the old pi lister always reported zero
+messages, the old messages endpoint 403ed every real harness session, and the
+old job gate accepted subscription harnesses without an opt-in.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from curator import history_reader
+from curator.api import CuratorAPI
+from curator.harnesses import (
+    HARNESS_NAMES,
+    HARNESS_REGISTRY,
+    REMINDER_HARNESSES,
+    subscription_harness_allowed,
+)
+from curator.history_reader import (
+    SessionSummary,
+    antigravity_list_sessions,
+    cline_list_sessions,
+    claude_code_list_sessions,
+    codex_list_sessions,
+    pi_list_sessions,
+    read_harness_messages,
+    write_history_notes,
+)
+from curator.server import create_app
+from curator.session_notes import message_text
+from curator.store import Store
+from tests.curator_fakes import FakeHarness
+
+#: The real transport table, captured before any test replaces it.
+REAL_TRANSPORTS = dict(history_reader.TRANSPORT_FNS)
+
+SECRET = "sk-" + "A1B2C3D4E5F6G7H8"  # 16 chars after the prefix: redaction bait
+
+
+@pytest.fixture
+def store(tmp_path):
+    store = Store(tmp_path / "curator.db")
+    yield store
+    store.close()
+
+
+@pytest.fixture
+def api(store, tmp_path):
+    return CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path)))
+
+
+@pytest.fixture
+def client(api, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    return TestClient(create_app(api))
+
+
+@pytest.fixture
+def worktree(tmp_path, monkeypatch):
+    root = tmp_path / "worktrees"
+    (root / "repo").mkdir(parents=True)
+    monkeypatch.setenv("CURATOR_WORKTREE_ROOTS", str(root))
+    return root / "repo"
+
+
+def summary(sid: str, directory: str, count: int = 1) -> SessionSummary:
+    return SessionSummary(
+        id=sid,
+        title=None,
+        started=None,
+        last_used=None,
+        model=None,
+        message_count=count,
+        token_count=None,
+        directory=directory,
+    )
+
+
+# --- registry: one source of truth, honest state ----------------------------
+
+
+def test_reminder_harnesses_are_derived_from_the_registry():
+    expected = {
+        name
+        for name, info in HARNESS_REGISTRY.items()
+        if info.pricing == "free" and info.can_take_message_while_running
+    }
+    assert set(REMINDER_HARNESSES) == expected
+    assert "opencode" in REMINDER_HARNESSES
+    assert "pi" in REMINDER_HARNESSES
+
+
+def test_harness_names_match_the_registry():
+    assert HARNESS_NAMES == tuple(HARNESS_REGISTRY)
+    assert HARNESS_NAMES == ("opencode", "pi", "claude_code", "codex", "cline", "antigravity")
+
+
+def test_subscription_harnesses_need_an_explicit_opt_in(monkeypatch):
+    monkeypatch.delenv("CURATOR_SUBSCRIPTION_HARNESSES", raising=False)
+    # Free harnesses are always allowed.
+    assert subscription_harness_allowed("opencode") is True
+    assert subscription_harness_allowed("pi") is True
+    assert subscription_harness_allowed("cline") is True
+    # Subscription harnesses are refused until the operator names them.
+    assert subscription_harness_allowed("claude_code") is False
+    assert subscription_harness_allowed("codex") is False
+    # An unknown harness is never allowed.
+    assert subscription_harness_allowed("no_such_harness") is False
+
+
+def test_subscription_rule_honours_the_env_setting(monkeypatch):
+    monkeypatch.setenv("CURATOR_SUBSCRIPTION_HARNESSES", " claude_code, codex ")
+    assert subscription_harness_allowed("claude_code") is True
+    assert subscription_harness_allowed("codex") is True
+    assert subscription_harness_allowed("opencode") is True  # free stays allowed
+
+
+def test_sign_in_is_unknown_without_a_config_marker(tmp_path, monkeypatch):
+    # The binary being installed says nothing about sign-in; only a config
+    # marker does. (Old code answered "yes" for opencode/pi from the binary.)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/local/bin/" + str(name))
+    for name in HARNESS_NAMES:
+        assert HARNESS_REGISTRY[name].is_signed_in() == "unknown", name
+
+
+def test_sign_in_is_yes_only_with_a_config_marker(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    assert HARNESS_REGISTRY["claude_code"].is_signed_in() == "yes"
+    assert HARNESS_REGISTRY["codex"].is_signed_in() == "unknown"
+
+
+def test_registry_reports_truthful_state_with_an_allowed_flag(api, monkeypatch):
+    monkeypatch.delenv("CURATOR_SUBSCRIPTION_HARNESSES", raising=False)
+    monkeypatch.setenv("HOME", str(Path(api.store.path).parent / "empty-home"))
+    registry = api.harness_registry()
+    assert set(registry) == set(HARNESS_NAMES)
+    for name, info in HARNESS_REGISTRY.items():
+        entry = registry[name]
+        # Truthful install and sign-in data, never fabricated.
+        assert entry["installed"] == info.is_installed()
+        assert entry["version"] == info.get_version()
+        assert entry["signed_in"] in ("yes", "no", "unknown")
+        assert entry["pricing"] == info.pricing
+        assert entry["allowed"] == subscription_harness_allowed(name)
+    assert registry["claude_code"]["allowed"] is False
+    assert registry["codex"]["allowed"] is False
+    assert registry["opencode"]["allowed"] is True
+
+
+# --- history reader: per-harness parsing, never a crash ----------------------
+
+
+def test_claude_code_missing_projects_dir_is_empty(tmp_path, monkeypatch):
+    # Old code returned before 'summaries' existed: UnboundLocalError, 500.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert claude_code_list_sessions() == []
+
+
+def test_claude_code_counts_only_message_records(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    project = tmp_path / ".claude" / "projects" / "-tmp-some-project"
+    project.mkdir(parents=True)
+    rows = [
+        {"type": "summary", "summary": "earlier work"},
+        {"type": "human", "timestamp": "2026-12-01T10:00:00Z", "cwd": str(tmp_path),
+         "message": {"role": "user", "content": "hi"}},
+        {"type": "assistant", "timestamp": "2026-12-01T10:05:00Z", "cwd": str(tmp_path),
+         "message": {"role": "assistant", "content": "hello"}},
+        {"type": "system", "content": "noise"},
+    ]
+    text = "\n".join(json.dumps(row) for row in rows) + "\nnot json at all\n"
+    (project / "sess-1.jsonl").write_text(text, encoding="utf-8")
+    sessions = claude_code_list_sessions()
+    assert len(sessions) == 1
+    session = sessions[0]
+    assert session.id == "sess-1"
+    assert session.message_count == 2  # human + assistant only
+    assert session.started is not None
+    assert session.last_used is not None
+    assert session.directory == str(tmp_path)  # cwd carried by the records
+
+
+def test_claude_code_directory_falls_back_to_folder_name(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    project = tmp_path / ".claude" / "projects" / "-tmp-legacy-project"
+    project.mkdir(parents=True)
+    (project / "s.jsonl").write_text(
+        json.dumps({"type": "human", "message": {"content": "x"}}) + "\n", encoding="utf-8"
+    )
+    sessions = claude_code_list_sessions()
+    assert sessions[0].directory == "-tmp-legacy-project"
+
+
+def test_pi_session_summary_counts_message_entries(tmp_path):
+    # Old code called json.load on a string: always raised, count stayed 0.
+    # The header line carries the id but is metadata, not a message.
+    sessions_dir = tmp_path / "agent" / "sessions"
+    sessions_dir.mkdir(parents=True)
+    rows = [
+        {"id": "pi-sess-1", "timestamp": "2026-12-02T08:00:00Z", "cwd": str(tmp_path), "model": "gpt-x"},
+        {"type": "message", "timestamp": "2026-12-02T08:01:00Z",
+         "message": {"role": "user", "content": "hi"}},
+        {"type": "message", "timestamp": "2026-12-02T08:02:00Z",
+         "message": {"role": "assistant", "content": "hello"}},
+    ]
+    (sessions_dir / "pi-sess-1.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
+    )
+    sessions = pi_list_sessions(sessions_dir)
+    assert len(sessions) == 1
+    session = sessions[0]
+    assert session.id == "pi-sess-1"
+    assert session.message_count == 2  # message entries only
+    assert session.started is not None
+    assert session.last_used is not None
+    assert session.model == "gpt-x"
+    assert session.directory == str(tmp_path)
+
+
+def test_codex_session_summary_filters_types_and_reads_cwd(tmp_path):
+    sessions_dir = tmp_path / "codex" / "sessions" / "2026" / "12" / "23"
+    sessions_dir.mkdir(parents=True)
+    rows = [
+        {"type": "session_meta", "payload": {"cwd": str(tmp_path), "model": "codex-mini"}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:00:00Z", "payload": {"content": "do thing"}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:01:00Z", "payload": {"content": "done"}},
+        {"type": "some_unknown_record"},
+    ]
+    (sessions_dir / "rollout-2026-12-23T09-00-00-abc123.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
+    )
+    sessions = codex_list_sessions(sessions_dir)
+    assert len(sessions) == 1
+    session = sessions[0]
+    assert session.message_count == 2  # response_item only
+    assert session.directory == str(tmp_path)  # cwd from the session_meta payload
+    assert session.started is not None
+    assert session.last_used is not None
+
+
+def test_cline_and_antigravity_transports_never_crash(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert cline_list_sessions() == []
+    assert antigravity_list_sessions() == []
+    (tmp_path / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    assert antigravity_list_sessions() == []  # empty dir: nothing to read
+
+
+def test_read_harness_messages_claude_code_feeds_message_text(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    project = tmp_path / ".claude" / "projects" / "-tmp-p"
+    project.mkdir(parents=True)
+    rows = [
+        {"type": "human", "message": {"role": "user", "content": "first prompt"}},
+        {"type": "assistant", "message": {"role": "assistant", "content": "first reply"}},
+        {"type": "summary", "summary": "noise that must not leak"},
+    ]
+    (project / "sess-9.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
+    )
+    messages = read_harness_messages("claude_code", "sess-9")
+    assert len(messages) == 2
+    text = "\n".join(message_text(message) for message in messages)
+    assert "first prompt" in text
+    assert "first reply" in text
+    assert "noise" not in text
+
+
+def test_read_harness_messages_unknown_harness_is_empty():
+    assert read_harness_messages("no_such_harness", "x") == []
+
+
+# --- cross-harness moves: notes for the next worker --------------------------
+
+
+def _seed_claude_recording(home: Path, sid: str, prompt: str) -> None:
+    project = home / ".claude" / "projects" / "-tmp-p"
+    project.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {"type": "human", "timestamp": "2026-12-01T10:00:00Z", "cwd": str(home),
+         "message": {"role": "user", "content": prompt}},
+        {"type": "assistant", "timestamp": "2026-12-01T10:05:00Z", "cwd": str(home),
+         "message": {"role": "assistant", "content": "reply to " + prompt}},
+    ]
+    (project / f"{sid}.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
+    )
+
+
+def _seed_pi_recording(agent_dir: Path, sid: str, prompt: str) -> None:
+    sessions_dir = agent_dir / "sessions" / "2026"
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {"id": sid, "timestamp": "2026-12-02T08:00:00Z", "cwd": str(agent_dir), "model": "pi-model"},
+        {"type": "message", "timestamp": "2026-12-02T08:01:00Z",
+         "message": {"role": "user", "content": prompt}},
+        {"type": "message", "timestamp": "2026-12-02T08:02:00Z",
+         "message": {"role": "assistant", "content": "reply to " + prompt}},
+    ]
+    (sessions_dir / f"{sid}.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
+    )
+
+
+def test_write_history_notes_covers_a_move_between_harnesses(tmp_path, monkeypatch):
+    """A job moving claude_code -> pi -> opencode keeps its history readable."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    _seed_claude_recording(home, "sess-claude", "claude prompt")
+
+    agent_dir = home / ".pi" / "agent"
+    monkeypatch.setenv("CURATOR_PI_HOME", str(agent_dir))
+    _seed_pi_recording(agent_dir, "pi-sess-1", "pi prompt")
+
+    # OpenCode speaks its API; fake the client the reader imports.
+    class FakeOpenCodeClient:
+        def recent_messages(self, session_id, cwd=None, limit=40):
+            return [{"type": "user", "text": "opencode prompt"}]
+
+    monkeypatch.setattr("curator.api.OpenCodeClient", FakeOpenCodeClient)
+    monkeypatch.setattr(
+        history_reader, "TRANSPORT_FNS",
+        {**REAL_TRANSPORTS, "opencode": lambda cwd=None: [summary("oc-sess-1", str(tmp_path))]},
+    )
+
+    folder = tmp_path / "notes"
+    assert write_history_notes(folder, [], ["abc123 first"], "claude_code") is not None
+    assert write_history_notes(folder, [], ["def456 second"], "pi") is not None
+    assert write_history_notes(folder, [], [], "opencode", cwd=str(tmp_path)) is not None
+
+    files = {path.name: path.read_text(encoding="utf-8") for path in folder.glob("*.md")}
+    assert "sess-claude.md" in files
+    assert "pi-sess-1.md" in files
+    assert "oc-sess-1.md" in files
+    assert "claude prompt" in files["sess-claude.md"]
+    assert "pi prompt" in files["pi-sess-1.md"]
+    assert "opencode prompt" in files["oc-sess-1.md"]
+    index = files["INDEX.md"]
+    assert "claude_code" in index
+    assert "pi" in index
+    assert "abc123 first" in index
+
+
+def test_write_history_notes_skips_harnesses_without_a_verified_format(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    folder = tmp_path / "notes"
+    # Cline's task storage is not verified; nothing may be written, and the
+    # caller must be able to tell (None) instead of getting an empty file.
+    assert write_history_notes(folder, [], [], "cline") is None
+    assert not folder.exists() or not any(folder.iterdir())
+
+
+def test_write_history_notes_unknown_harness_is_none(tmp_path):
+    assert write_history_notes(tmp_path / "notes", [], [], "no_such_harness") is None
+
+
+# --- session API endpoints: filtering, redaction, paging ---------------------
+
+
+def test_harness_sessions_endpoint_filters_to_roots_and_opt_in_folders(
+    api, client, worktree, tmp_path, monkeypatch
+):
+    monkeypatch.delenv("CURATOR_HISTORY_FOLDERS", raising=False)
+    inside = str(worktree.resolve())
+    elsewhere = str((tmp_path / "private").resolve())
+    monkeypatch.setattr(
+        history_reader, "TRANSPORT_FNS",
+        {**REAL_TRANSPORTS, "claude_code": lambda: [
+            summary("in-root", inside),
+            summary("outside", elsewhere),
+        ]},
+    )
+    resp = client.get("/api/harness-sessions", params={"harness": "claude_code"})
+    assert resp.status_code == 200
+    assert [s["id"] for s in resp.json()["sessions"]] == ["in-root"]
+
+    # The operator may add folders outside the worktree roots.
+    monkeypatch.setenv("CURATOR_HISTORY_FOLDERS", elsewhere)
+    resp = client.get("/api/harness-sessions", params={"harness": "claude_code"})
+    assert resp.status_code == 200
+    assert {s["id"] for s in resp.json()["sessions"]} == {"in-root", "outside"}
+
+
+def test_harness_sessions_endpoint_pages_with_after_cursor(api, client, worktree, monkeypatch):
+    inside = str(worktree.resolve())
+    monkeypatch.setattr(
+        history_reader, "TRANSPORT_FNS",
+        {**REAL_TRANSPORTS, "claude_code": lambda: [
+            summary("s1", inside), summary("s2", inside), summary("s3", inside),
+        ]},
+    )
+    page = client.get("/api/harness-sessions", params={"harness": "claude_code", "limit": 2})
+    assert [s["id"] for s in page.json()["sessions"]] == ["s1", "s2"]
+    rest = client.get(
+        "/api/harness-sessions",
+        params={"harness": "claude_code", "limit": 2, "after": "s2"},
+    )
+    assert [s["id"] for s in rest.json()["sessions"]] == ["s3"]
+
+
+def test_harness_session_messages_endpoint_reads_inside_worktree(api, client, worktree, monkeypatch):
+    # Old code checked the "worktree" key harness sessions never carry:
+    # every real session 403ed here.
+    inside = str(worktree.resolve())
+    monkeypatch.setattr(
+        history_reader, "TRANSPORT_FNS",
+        {**REAL_TRANSPORTS, "claude_code": lambda: [summary("s1", inside, count=2)]},
+    )
+    monkeypatch.setattr(
+        history_reader, "_claude_code_read_messages",
+        lambda sid: [
+            {"type": "human", "text": "hello " + SECRET, "parts": []},
+            {"type": "assistant", "text": "reply", "parts": []},
+        ],
+    )
+    resp = client.get("/api/harness-sessions/claude_code/s1/messages")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["session_id"] == "s1"
+    assert len(body["messages"]) == 2
+    joined = json.dumps(body["messages"])
+    assert SECRET not in joined  # redacted
+    assert "[redacted]" in joined
+
+
+def test_harness_session_messages_endpoint_refuses_outside_worktree(api, client, worktree, tmp_path, monkeypatch):
+    outside = str((tmp_path / "private").resolve())
+    monkeypatch.setattr(
+        history_reader, "TRANSPORT_FNS",
+        {**REAL_TRANSPORTS, "claude_code": lambda: [summary("s1", outside)]},
+    )
+    resp = client.get("/api/harness-sessions/claude_code/s1/messages")
+    assert resp.status_code == 403
+
+
+def test_harness_session_messages_endpoint_unknown_session_is_404(api, client, worktree, monkeypatch):
+    monkeypatch.setattr(history_reader, "TRANSPORT_FNS", {**REAL_TRANSPORTS, "claude_code": lambda: []})
+    resp = client.get("/api/harness-sessions/claude_code/nope/messages")
+    assert resp.status_code == 404
+
+
+def test_harnesses_endpoint_reports_the_full_registry(api, client, monkeypatch):
+    monkeypatch.delenv("CURATOR_SUBSCRIPTION_HARNESSES", raising=False)
+    resp = client.get("/api/harnesses")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert set(body) == set(HARNESS_NAMES)
+    assert body["claude_code"]["allowed"] is False
+    assert body["codex"]["allowed"] is False
+    assert body["opencode"]["allowed"] is True
+
+
+# --- money rule at the job gate ----------------------------------------------
+
+
+def job_client(api, tmp_path, runner):
+    return TestClient(create_app(api, job_runner=runner, brief_dir=tmp_path / "briefs"))
+
+
+def test_post_jobs_rejects_a_subscription_harness_by_default(api, tmp_path, worktree, monkeypatch):
+    # Old code accepted claude_code/codex here; the job then died at launch.
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    monkeypatch.delenv("CURATOR_SUBSCRIPTION_HARNESSES", raising=False)
+    client = job_client(api, tmp_path, lambda *_a: None)
+    resp = client.post(
+        "/api/jobs",
+        json={"title": "Paid job", "worktree": str(worktree), "brief": "x", "harness": "claude_code"},
+    )
+    assert resp.status_code == 422
+    assert "CURATOR_SUBSCRIPTION_HARNESSES" in resp.json()["detail"]
+    # A free harness is still accepted without any opt-in.
+    ok = client.post(
+        "/api/jobs",
+        json={"title": "Free job", "worktree": str(worktree), "brief": "x", "harness": "opencode"},
+    )
+    assert ok.status_code == 202
+
+
+def test_post_jobs_allows_a_subscription_harness_when_named(api, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    monkeypatch.setenv("CURATOR_SUBSCRIPTION_HARNESSES", "claude_code")
+    client = job_client(api, tmp_path, lambda *_a: None)
+    resp = client.post(
+        "/api/jobs",
+        json={"title": "Paid job", "worktree": str(worktree), "brief": "x", "harness": "claude_code"},
+    )
+    assert resp.status_code == 202
+
+
+def test_post_jobs_rejects_an_unknown_harness(api, tmp_path, worktree, monkeypatch):
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    monkeypatch.delenv("CURATOR_SUBSCRIPTION_HARNESSES", raising=False)
+    client = job_client(api, tmp_path, lambda *_a: None)
+    resp = client.post(
+        "/api/jobs",
+        json={"title": "Bad job", "worktree": str(worktree), "brief": "x", "harness": "nope"},
+    )
+    assert resp.status_code == 422

@@ -3934,11 +3934,14 @@ def create_app(
                 # Redact sensitive text
                 s = {k: (_redact_line(v) if isinstance(v, str) else v) for k, v in s.items()}
                 filtered.append(s)
-        # Simple paging: return all if limit not set, otherwise slice
+        # Simple paging: return all if limit not set, otherwise slice.
+        # The cursor is exclusive: the page after "s2" starts at the session
+        # following it, never at the cursor itself.
         if limit > 0:
             start = 0
             if after:
-                start = next((i for i, s in enumerate(filtered) if s.get("id") == after), 0)
+                idx = next((i for i, s in enumerate(filtered) if s.get("id") == after), None)
+                start = 0 if idx is None else idx + 1
             filtered = filtered[start:start + limit]
         return {
             "harness": harness,

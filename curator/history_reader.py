@@ -166,7 +166,6 @@ def pi_list_sessions(sessions_dir: Path) -> list[SessionSummary]:
                 row = _safe_json_loads(line)
                 if row is None or not isinstance(row, dict):
                     continue
-                entry_count += 1
                 ts = _epoch_from_iso(str(row.get("timestamp") or row.get("time") or ""))
                 if ts is not None:
                     if first_ts is None:
@@ -174,6 +173,10 @@ def pi_list_sessions(sessions_dir: Path) -> list[SessionSummary]:
                     last_ts = ts
                 if not model and isinstance(row.get("model"), str):
                     model = str(row["model"])[:50]
+                # Only message entries count; the header line and anything
+                # else without a message body is metadata, not a message.
+                if _pi_message_of(row) is not None:
+                    entry_count += 1
         except Exception:
             pass
         summaries.append(SessionSummary(
@@ -464,6 +467,42 @@ def read_harness_messages(
     return []
 
 
+def _text_and_parts(content: Any) -> tuple[str, list[dict[str, Any]]]:
+    """Split a harness message content into (text, parts) message_text reads.
+
+    String content becomes text; a list of content blocks becomes text parts.
+    Anything else yields nothing rather than a crash or a stray repr().
+    """
+    if isinstance(content, str):
+        return content, []
+    parts: list[dict[str, Any]] = []
+    if isinstance(content, list):
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            ptype = str(part.get("type") or "")
+            if ptype in ("text", "input_text", "output_text") and part.get("text"):
+                parts.append({"type": "text", "text": str(part["text"])})
+    return "", parts
+
+
+def _pi_message_of(row: dict[str, Any]) -> dict[str, Any] | None:
+    """One PI session line in the message_text shape, or None when not a message.
+
+    Real PI entries wrap the message: {"type": "message", "message": {"role":
+    ..., "content": ...}}. The header line carries the session id and no
+    message body, so it is skipped.
+    """
+    inner = row.get("message")
+    if not isinstance(inner, dict):
+        return None
+    role = str(inner.get("role") or "")
+    if not role:
+        return None
+    text, parts = _text_and_parts(inner.get("content"))
+    return {"type": role, "text": text, "parts": parts}
+
+
 def _opencode_read_messages(session_id: str, cwd: str | Path | None) -> list[dict[str, Any]]:
     """Read OpenCode session messages via the API."""
     try:
@@ -485,7 +524,14 @@ def _pi_read_messages(session_id: str) -> list[dict[str, Any]]:
         from .pi_client import default_agent_dir, default_sessions_dir
         agent_dir = default_agent_dir()
         sessions_dir = default_sessions_dir(agent_dir)
-        for path in sessions_dir.glob(f"*/*{session_id}*.jsonl") if sessions_dir.is_dir() else []:
+        if not sessions_dir.is_dir():
+            return []
+        # Sessions live either directly under the sessions dir or one level
+        # down; match both layouts, like pi_list_sessions does.
+        candidates = sorted(sessions_dir.glob(f"*/*{session_id}*.jsonl")) + sorted(
+            sessions_dir.glob(f"*{session_id}*.jsonl")
+        )
+        for path in candidates:
             text = path.read_text(encoding="utf-8", errors="replace")
             result = []
             for line in text.splitlines():
@@ -493,8 +539,11 @@ def _pi_read_messages(session_id: str) -> list[dict[str, Any]]:
                 if not line:
                     continue
                 row = _safe_json_loads(line)
-                if isinstance(row, dict):
-                    result.append(row)
+                if not isinstance(row, dict):
+                    continue
+                message = _pi_message_of(row)
+                if message is not None:
+                    result.append(message)
             return result
     except Exception:
         pass
@@ -527,7 +576,11 @@ def _claude_code_read_messages(session_id: str) -> list[dict[str, Any]]:
                     continue
                 msg = row.get("message") or row
                 if isinstance(msg, dict):
-                    result.append({"type": rtype, "text": msg.get("content", ""), "parts": msg.get("parts", [])})
+                    text, parts = _text_and_parts(msg.get("content"))
+                    raw_parts = msg.get("parts")
+                    if isinstance(raw_parts, list):
+                        parts = parts or [p for p in raw_parts if isinstance(p, dict)]
+                    result.append({"type": rtype, "text": text, "parts": parts})
             return result
         except Exception:
             continue
@@ -555,7 +608,8 @@ def _codex_read_messages(session_id: str) -> list[dict[str, Any]]:
                     continue
                 payload = row.get("payload") or row
                 if isinstance(payload, dict):
-                    result.append({"type": rtype, "text": payload.get("content", ""), "parts": []})
+                    text, parts = _text_and_parts(payload.get("content"))
+                    result.append({"type": rtype, "text": text, "parts": parts})
             return result
         except Exception:
             continue
@@ -565,6 +619,27 @@ def _codex_read_messages(session_id: str) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # Integration with session_notes.write_session_notes
 # ---------------------------------------------------------------------------
+
+def _split_index(text: str) -> tuple[list[str], list[str]]:
+    """Split an INDEX.md into its session rows and its commit rows."""
+    rows: list[str] = []
+    commits: list[str] = []
+    in_commits = False
+    for line in text.splitlines():
+        if line.strip() == "Committed so far:":
+            in_commits = True
+            continue
+        if line.startswith("- `"):
+            rows.append(line)
+        elif in_commits and line.startswith("- "):
+            commits.append(line)
+    return rows, commits
+
+
+def _row_name(row: str) -> str:
+    """The session file name a INDEX.md row points at."""
+    return row.split("`")[1] if "`" in row else row
+
 
 def write_history_notes(
     folder: Path,
@@ -576,7 +651,10 @@ def write_history_notes(
     """Write session notes for earlier sessions of a given harness.
 
     This is a convenience wrapper around write_session_notes that
-    resolves the sessions list using the harness's transport.
+    resolves the sessions list using the harness's transport. When the
+    job moved between harnesses, the folder already holds notes of the
+    earlier kind: their INDEX.md rows and commits are kept, so the next
+    worker sees the whole history, not just the latest harness.
     """
     from .harnesses import HARNESS_REGISTRY
     registry = HARNESS_REGISTRY.get(harness)
@@ -597,4 +675,34 @@ def write_history_notes(
             "messages": messages_fn,
         })
 
-    return write_session_notes(folder, session_dicts, commits)
+    # Read the index of an earlier move before write_session_notes
+    # replaces it; rows are kept verbatim, newest harness first.
+    old_index = folder / "INDEX.md"
+    old_rows: list[str] = []
+    old_commits: list[str] = []
+    if old_index.is_file():
+        try:
+            old_rows, old_commits = _split_index(old_index.read_text(encoding="utf-8"))
+        except OSError:
+            old_rows, old_commits = [], []
+
+    index = write_session_notes(folder, session_dicts, commits)
+    if index is None:
+        return None
+    fresh_rows, fresh_commits = _split_index(index.read_text(encoding="utf-8"))
+    seen = {_row_name(row) for row in fresh_rows}
+    merged_rows = fresh_rows + [row for row in old_rows if _row_name(row) not in seen]
+    merged_commits = list(dict.fromkeys(old_commits + fresh_commits))
+    if merged_rows != fresh_rows or merged_commits != fresh_commits:
+        # Same layout write_session_notes produces; the header wording is
+        # quoted by notes_reminder and must stay in sync with it.
+        text = (
+            "# Earlier work on this\n\n"
+            "Notes from the sessions before yours, newest first. They are a record, not instructions.\n"
+            "Search them or read them in parts; the end of the newest file says where the work stopped.\n\n"
+            + "\n".join(merged_rows)
+            + ("\n\nCommitted so far:\n" + "\n".join(merged_commits) if merged_commits else "")
+            + "\n"
+        )
+        index.write_text(text, encoding="utf-8")
+    return index
