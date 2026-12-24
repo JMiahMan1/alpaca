@@ -234,8 +234,18 @@ Install on the host:
 sudo scripts/gpu/install.sh
 ```
 
-Never split the picture editing model's drawing part over both cards: that
-crashed the P100 and only a restart of the machine helped.
+## Pictures and music on both cards at once
+
+Every picture is drawn by both cards together, and so is the reading of its
+text. Drawing on both used to crash the P100 ("an illegal memory access was
+encountered"). The fault was neither the card nor the driver: the picture
+engine gave steps that belong to both halves of a model to the second card
+after the first had them, so one card read memory of the other. It is fixed in
+stable-diffusion.cpp since November 2026 (its change 2262, report 2225); do not
+build an older commit. `tests/test_two_cards.py` keeps the placement.
+
+Songs work the same way with `patches/acestep-every-card.patch`: whole layers,
+with their part of the working memory, go to each card.
 
 ## Sources
 

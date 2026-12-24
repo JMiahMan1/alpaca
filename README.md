@@ -486,9 +486,10 @@ The CI coverage is focused on:
 ## Two graphics cards
 
 Every service uses every card by default: language, vision and image models are spread over all of
-them. The image server draws on the card with the newest design and gives the text encoder and the
-final image to the other one; a part that does not fit runs on into the next card. An image model
-with `--backend`, `--max-vram` or `--offload-to-cpu` in its own extra arguments keeps those limits. To keep a service on one card, name it in `.env` (`GPU_PRIMARY`, `GPU_SECONDARY`,
+them. Pictures and songs are made by all cards at once: the engine gives every card its layers, sized
+to its free memory. A model's own extra arguments cannot put a picture on fewer cards; such options
+are left out and the log says so. Only the short last step of a picture runs on one card, the one with
+the most memory, because the engine cannot divide it. To keep a service on one card, name it in `.env` (`GPU_PRIMARY`, `GPU_SECONDARY`,
 `GPU_PRISM`); to keep one language model on one card, set `device = CUDA0` in its section of
 `models.ini`.
 
