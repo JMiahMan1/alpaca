@@ -2406,6 +2406,10 @@ class Store:
         )
         return cur.rowcount > 0
 
+    def release_all_review_locks(self) -> int:
+        """At a start of the service nobody reviews yet: every lock belongs to a run that ended."""
+        return self.execute("DELETE FROM review_locks").rowcount
+
     def is_review_locked(self, job_id: str) -> tuple[bool, str | None]:
         """Check if a job has an active review lock.
 

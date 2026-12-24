@@ -985,6 +985,8 @@ def create_app(
     async def lifespan(_app: FastAPI):
         if shrunk := reclaim_at_start(curator.store):
             log.info("curator start shrank the database: %s", shrunk)
+        if left := curator.store.release_all_review_locks():
+            log.info("curator start: %d reviews were cut off and can begin again", left)
         # Handle maintenance drain on startup: if a drain was active, complete it
         maintenance_startup(curator.store)
 

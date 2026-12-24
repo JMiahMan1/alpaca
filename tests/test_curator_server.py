@@ -2302,3 +2302,13 @@ def test_a_restart_closes_the_attempts_whose_process_died(api, store, tmp_path, 
     rows = store.fetchall("SELECT ended_at, result_class FROM attempts WHERE job_id=? ORDER BY attempt_number", (job_id,))
     assert [row["ended_at"][11:16] for row in rows] == ["10:40", "12:05"]
     assert {row["result_class"] for row in rows} == {"maintenance_stop"}
+
+
+def test_a_start_frees_the_reviews_of_the_run_before_it(store, tmp_path):
+    """Two finished jobs waited up to an hour for a reviewer that died with the restart (Dec 2026)."""
+    now = "2026-12-24T10:00:00+00:00"
+    store.execute("INSERT INTO jobs (id, state, created_at, updated_at) VALUES ('j','awaiting_review',?,?)", (now, now))
+    assert store.acquire_review_lock("j", "review:of-the-old-process")
+    api = CuratorAPI(store, harness=FakeHarness())
+    with TestClient(create_app(api, brief_dir=tmp_path / "briefs")):
+        assert store.is_review_locked("j") == (False, None)
