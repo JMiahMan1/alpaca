@@ -32,7 +32,7 @@ logger = logging.getLogger("music_server")
 
 MODELS_DIR = os.getenv("MUSIC_MODELS_DIR", "/models")
 ENGINE = os.getenv("MUSIC_ENGINE_BIN", "ace-server")
-PORT = int(os.getenv("MUSIC_PORT", "8083"))
+PORT = int(os.getenv("MUSIC_PORT", "8086"))
 STEP_TIMEOUT_S = float(os.getenv("MUSIC_STEP_TIMEOUT_S", "900"))
 MIN_SECONDS, MAX_SECONDS = 10.0, 600.0
 

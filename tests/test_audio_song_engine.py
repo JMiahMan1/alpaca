@@ -24,15 +24,15 @@ RATE = 8000
 
 @pytest.fixture
 def engine(monkeypatch):
-    asked, answer = [], {"status": 200}
+    asked, answer = [], {"status": 200, "level": 0.5}
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             order = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             asked.append((self.path, order))
             frames = int(order["duration"] * RATE)
-            beat = np.sin(np.arange(frames) / RATE * 2 * np.pi * 220) * 0.5
-            wav = audio._wav_bytes(np.stack([beat, -beat], axis=1), RATE)
+            beat = np.sin(np.arange(frames) / RATE * 2 * np.pi * 220) * answer["level"]
+            wav = audio._wav_bytes(np.stack([beat, -beat], axis=1), RATE, False)
             details = {"engine": "ace-step-1.5", "bpm": 100, "lyrics": "[Verse]\nla la", "cards": ["Big", "Small"], "seed": 7}
             self.send_response(answer["status"])
             self.send_header("X-Song", base64.b64encode(json.dumps(details).encode()).decode())
@@ -62,6 +62,16 @@ def test_a_clip_is_stereo_and_as_long_as_asked(engine):
     assert sound(answer) == (2, RATE, 4 * RATE)
     assert asked == [("/v1/audio/music", {"caption": "calm piano", "lyrics": "[Instrumental]", "duration": 10.0, "seed": 7})]
     assert answer["meta"]["engine"] == "ace-step-1.5" and answer["meta"]["device"] == "Big + Small"
+
+
+@pytest.mark.parametrize(("level", "peak"), [(1.0, 0.84), (0.5, 0.5)])
+def test_a_song_filled_to_the_top_gets_headroom_and_a_quieter_one_is_left_alone(engine, level, peak):
+    engine[1]["level"] = level
+    with TestClient(audio.app) as client:
+        answer = client.post("/api/music", json={"prompt": "calm piano", "duration_s": 12}).json()
+    with wave.open(io.BytesIO(base64.b64decode(answer["audio_b64"]))) as wav:
+        samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
+    assert np.abs(samples / 32768).max() == pytest.approx(peak, abs=0.01)
 
 
 def test_words_are_sung_or_written(engine):

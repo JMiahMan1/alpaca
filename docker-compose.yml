@@ -333,7 +333,7 @@ services:
       PXA_SERVER_URL: "${PXA_SERVER_URL:-}"
       ALPACA_EXTRA_ENGINES: "${ALPACA_EXTRA_ENGINES:-}"
       SD_SERVER_URL: "http://localhost:8081"
-      MUSIC_SERVER_URL: "http://localhost:8083"
+      MUSIC_SERVER_URL: "http://localhost:8086"
       # The picture model for callers that name none; empty lets the proxy choose.
       DEFAULT_IMAGE_MODEL: ${DEFAULT_IMAGE_MODEL:-}
       SD_CONTAINER_NAME: "sd-server"
@@ -771,7 +771,7 @@ services:
         max-file: "3"
     restart: always
     ports:
-      - "127.0.0.1:8083:8083"
+      - "127.0.0.1:8086:8086"
     environment:
       - TZ=${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
       - CUDA_DEVICE_ORDER=PCI_BUS_ID

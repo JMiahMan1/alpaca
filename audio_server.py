@@ -1274,6 +1274,8 @@ def _ask_song_engine(req: dict):
         rate, channels = sound.getframerate(), sound.getnchannels()
         samples = np.frombuffer(sound.readframes(sound.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
     samples = samples.reshape(-1, channels)
+    # The engine fills the scale to the top; between two samples a speaker or an MP3 would go over it.
+    samples = samples * min(1.0, 0.84 / max(float(np.abs(samples).max(initial=0.0)), 1e-6))
     wanted = int(req["duration_s"] * rate)
     if len(samples) > wanted and req["duration_s"] < SONG_ENGINE_MIN_S:
         samples = samples[:wanted].copy()
@@ -1294,7 +1296,7 @@ async def _song_from_engine(job: dict) -> None:
 
         samples, info = await asyncio.to_thread(audio_loops.loop_to_bars, samples, rate)
         loop_meta = {"loop": True, **info.to_dict()}
-    wav = await asyncio.to_thread(_wav_bytes, samples, rate)
+    wav = await asyncio.to_thread(_wav_bytes, samples, rate, False)
     elapsed, duration = time.perf_counter() - started, len(samples) / rate
     job["progress"] = {"done": 1, "total": 1, "section": "done"}
     job["audio_b64"] = base64.b64encode(wav).decode("ascii")
