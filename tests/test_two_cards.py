@@ -8,9 +8,11 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+import yaml
 
 from tests.test_cpu_vision_engine import proxy, proxy_env, resident_entry  # noqa: F401
 
+ROOT = Path(__file__).resolve().parent.parent
 BIG, SMALL = "GPU-big", "GPU-small"
 
 
@@ -292,3 +294,18 @@ async def test_nobody_leaves_the_cards_for_a_music_server_that_is_away(music):
     answer = await _ask_for_a_song()
     assert answer.status_code == 503 and music.done == []
     assert proxy.active_sd_requests == 0 and not proxy.sd_execution_lock.locked()
+
+
+def test_every_graphics_service_gets_every_card_and_no_setting_changes_that() -> None:
+    services = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
+    asked = {
+        name: [
+            device
+            for wish in service.get("deploy", {}).get("resources", {}).get("reservations", {}).get("devices", [])
+            for device in wish.get("device_ids", [])
+        ]
+        for name, service in services.items()
+    }
+    asked = {name: devices for name, devices in asked.items() if devices}
+    assert {"llama-server", "llama-server-vision", "sd-server", "music-server", "audio-server"} <= set(asked)
+    assert all(devices == ["nvidia.com/gpu=all"] for devices in asked.values()), asked

@@ -489,9 +489,10 @@ Every service uses every card by default: language, vision and image models are 
 them. Pictures and songs are made by all cards at once: the engine gives every card its layers, sized
 to its free memory. A model's own extra arguments cannot put a picture on fewer cards; such options
 are left out and the log says so. Only the short last step of a picture runs on one card, the one with
-the most memory, because the engine cannot divide it. To keep a service on one card, name it in `.env` (`GPU_PRIMARY`, `GPU_SECONDARY`,
-`GPU_PRISM`); to keep one language model on one card, set `device = CUDA0` in its section of
-`models.ini`.
+the most memory, because the engine cannot divide it.
+
+There is no setting that puts a service on fewer cards. Tasks take turns instead: one runs on all
+cards, the others wait, and the more important one goes next.
 
 The proxy keeps one resident model per card, not per machine. It reads which cards each engine
 uses from the container (`CUDA_VISIBLE_DEVICES`):
