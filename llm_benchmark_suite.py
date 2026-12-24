@@ -4168,7 +4168,7 @@ class LLMModelBenchmark:
                 original_result["repaired"] = False
                 continue
 
-            lang = repair_test.get("lang") or self._fence_lang(repaired_resp) or self._infer_lang(repaired_resp)
+            lang = repair_test.get("lang") or repair_test.get("language") or self._fence_lang(repaired_resp) or self._infer_lang(repaired_resp)
             is_ui = (test.get("type") == "ui") or test.get("framework") == "lvgl" or any(
                 k in repaired_resp.lower()
                 for k in (
@@ -5771,7 +5771,7 @@ class LLMModelBenchmark:
                             "from ursina import",
                         )
                     )
-                    lang = test.get("lang") or self._fence_lang(resp_text) or self._infer_lang(resp_text)
+                    lang = test.get("lang") or test.get("language") or self._fence_lang(resp_text) or self._infer_lang(resp_text)
                     if lang in self.EXEC_LANGS or is_ui:
                         expected_out = test.get("expected_output")
                         try:
