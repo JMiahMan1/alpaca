@@ -101,6 +101,15 @@ function continuesBadge(job) {
     return `<span class="curator-pill curator-queued" title="this job goes on by itself">Goes on at ${escapeHtml(time)} (try ${tryNo})</span>`;
 }
 
+// A worktree whose same work keeps coming back from review. The count spans
+// every job of the worktree since the last accepted review (three-strikes
+// rule), so repeat offenders are visible at a glance.
+function turnedBackBadge(job) {
+    const count = Number(job && job.turned_back) || 0;
+    if (count <= 0) return '';
+    return `<span class="curator-pill curator-bad" title="same work sent back this many times since the last accepted review">turned back ${count} times</span>`;
+}
+
 // Splits the Now card's jobs into running vs queued so the header count never
 // counts a queued job as running.
 function nowCounts(jobs) {
@@ -511,6 +520,7 @@ function renderNowItem(job, options) {
         lanePriority ? `<span class="curator-muted">${escapeHtml(lanePriority)}</span>` : '',
         worktree ? `<span class="curator-muted curator-worktree" title="${escapeHtml(String(job.worktree || ''))}">${escapeHtml(worktree)}</span>` : '',
         queuedPill,
+        turnedBackBadge(job),
         `<span class="curator-muted">elapsed <span class="curator-elapsed" data-started-at="${escapeHtml(started)}">${elapsed}</span></span>`,
         `<span class="curator-muted">attempts ${attempts}</span>`,
         commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : '',
@@ -534,6 +544,7 @@ function renderNowItem(job, options) {
                 job.kind ? `<span class="curator-muted">${escapeHtml(String(job.kind))}</span>` : '',
                 lanePriority ? `<span class="curator-muted">${escapeHtml(lanePriority)}</span>` : '',
                 worktree ? `<span class="curator-muted curator-worktree" title="${escapeHtml(String(job.worktree || ''))}">${escapeHtml(worktree)}</span>` : '',
+                turnedBackBadge(job),
                 `<span class="curator-muted">elapsed <span class="curator-elapsed" data-started-at="${escapeHtml(started)}">${elapsed}</span></span>`,
                 `<span class="curator-muted">attempts ${attempts}</span>`,
                 costPill,
@@ -576,13 +587,14 @@ function renderRecentItem(job) {
         `<span class="curator-muted">${escapeHtml(runTime)}</span>`,
         `<span class="curator-muted">attempts ${attempts}</span>`,
         costPill,
+        turnedBackBadge(job),
         continuesBadge(job),
     ].filter(Boolean).join('<span class="curator-dot">·</span>');
     return `<div role="button" tabindex="0" class="curator-job" data-job="${id}" title="${escapeHtml(fullModel)}">
             <div class="curator-job-line1">
                 <span class="curator-pill ${jobStateClass(job.state)}">${escapeHtml(jobStateLabel(job.state))}</span>
                 <span class="curator-job-title">${title}</span>
-                <span class="curator-job-badges">${commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : ''}${fixupPill}${reviewPill}${reviewBadge}</span>
+                <span class="curator-job-badges">${commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : ''}${turnedBackBadge(job)}${fixupPill}${reviewPill}${reviewBadge}</span>
             </div>
             <div class="curator-job-line2">${recentMeta}</div>
         </div>
@@ -752,6 +764,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {
     resetCountdown,
     splitJobs,
     nextPollDelay,
+    turnedBackBadge,
     escapeHtml,
     reviewPillClass,
     renderAiIssues,

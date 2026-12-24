@@ -163,6 +163,25 @@ assert.ok(out.recent.every(j => !['requested','queued','running','cancelling'].i
     )
 
 
+def test_turned_back_badge():
+    run_node(
+        """
+const badge = c.turnedBackBadge({turned_back: 4});
+assert.ok(badge.includes('turned back 4 times'), badge);
+assert.ok(badge.includes('curator-bad'), badge);
+assert.equal(c.turnedBackBadge({turned_back: 0}), '');
+assert.equal(c.turnedBackBadge({}), '');
+assert.equal(c.turnedBackBadge(null), '');
+const recent = c.renderRecentItem({id: 'j1', state: 'awaiting_review', turned_back: 4, worktree: '/wt'});
+assert.match(recent, /turned back 4 times/);
+const now = c.renderNowItem({id: 'j1', state: 'running', turned_back: 2, worktree: '/wt'});
+assert.match(now, /turned back 2 times/);
+const none = c.renderRecentItem({id: 'j1', state: 'awaiting_review', turned_back: 0, worktree: '/wt'});
+assert.ok(!none.includes('turned back'), none);
+"""
+    )
+
+
 def test_next_poll_delay():
     run_node(
         """
