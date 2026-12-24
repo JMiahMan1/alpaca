@@ -646,6 +646,8 @@ services:
       # baseURL (for example a local guard bridge). Comma-separated provider
       # IDs; default empty keeps the default rejection of private providers.
       CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS: "${CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS:-}"
+      # The shell of the agents' commands: it can only write in the job's own folder (curator/confine.py).
+      CURATOR_CONFINE_SHELL: /home/alpaca/.local/bin/curator-confine
       PROXY_URL: "http://host.docker.internal:11434"
       # Auto AI review of finished jobs: on in live compose, off unless set in tests.
       CURATOR_AUTO_AI_REVIEW: "1"
