@@ -10,6 +10,9 @@ ARG CUDA_ARCHS=60;61;75;86;89
 ARG BUILD_JOBS=4
 RUN git clone https://github.com/ServeurpersoCom/acestep.cpp.git /src && cd /src \
     && git checkout -q "${ACESTEP_COMMIT}" && git submodule update --init --recursive --depth 1
+# One song uses every card at once: whole layers, with their part of the KV cache, go to each card.
+COPY patches/acestep-every-card.patch /tmp/
+RUN cd /src && git apply /tmp/acestep-every-card.patch
 RUN cd /src && cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON \
       -DGGML_F16C=ON -DBUILD_SHARED_LIBS=OFF -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
     && cmake --build build --target ace-server -j "${BUILD_JOBS}" && strip build/ace-server

@@ -30,6 +30,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
+import image_loras
+
 # Precise logging setup with memory buffer
 LOG_BUFFER = deque(maxlen=1000)
 
@@ -3997,6 +3999,8 @@ async def post_router_model_action(action, payload, engine: str | None = None):
         # residency directly and do not expose llama.cpp /models/{load,unload}.
         return {"status": "ok", "protocol": "openai", "action": action}
     url = f"{router_models_url_for_engine(engine)}/{action}"
+    if action == "load":
+        _leaving_the_cards.pop(str(payload.get("model") if isinstance(payload, dict) else payload), None)
 
     # If payload is just a string, wrap it. If it's a dict, use it as is.
     json_body = {"model": payload} if isinstance(payload, str) else payload
@@ -6442,6 +6446,49 @@ def fill_image_defaults(data: dict[str, Any], model_name: str, as_text: bool = F
             data[key] = str(value) if as_text else value
 
 
+def image_model_loras(model_name: str) -> list[str]:
+    """The names of the LoRAs a model always draws with."""
+    path = find_local_model_file(model_name)
+    own = get_model_profile(path).get("image_loras") if path else None
+    return [str(name).partition(":")[0] for name in own or []]
+
+
+def lora_folder() -> Path:
+    return Path(ROUTER_MODELS_DIR) / "companions" / "lora"
+
+
+def settle_loras(data: dict[str, Any], model_name: str, as_text: bool = False) -> list[dict[str, Any]]:
+    """Take ``lora`` out of a request and return it in the engine's words.
+
+    The model's own ones (``image_loras`` in its profile) join in, unless the request says
+    ``none``. What a LoRA needs, such as fewer steps, fills in what the caller left open, so
+    call this before ``fill_image_defaults``.
+    """
+    asked = data.pop("lora", None)
+    if isinstance(asked, str) and asked.strip().lower() == "none":
+        return []
+    path = find_local_model_file(model_name)
+    own = get_model_profile(path).get("image_loras") if path else None
+    there = {lora["name"] for lora in image_loras.installed(lora_folder())} if own else set()
+    chosen = {
+        lora["name"]: lora
+        for wish in ([name for name in own or [] if str(name).partition(":")[0] in there], asked)
+        for lora in image_loras.choose(wish, lora_folder(), model_name)
+    }
+    for lora in chosen.values():
+        words = lora["words"].strip()
+        prompt = str(data.get("prompt") or "")
+        if words and not prompt.lower().startswith(words.lower()):
+            data["prompt"] = f"{words} {prompt}".strip()
+        given = {
+            _SD_NATIVE_PARAM_PATHS[k] for k, v in data.items() if k in _SD_NATIVE_PARAM_PATHS and v not in (None, "")
+        }
+        for key, value in lora["image_defaults"].items():
+            if key in _SD_NATIVE_PARAM_PATHS and _SD_NATIVE_PARAM_PATHS[key] not in given:
+                data[key] = str(value) if as_text else value
+    return image_loras.for_the_engine([lora for lora in chosen.values() if lora["strength"]])
+
+
 def start_edit_from_scratch(data: dict[str, Any], model_name: str) -> None:
     """Let an instruction model draw the edit new instead of painting over the photo.
 
@@ -7436,20 +7483,29 @@ async def _evict_llama_vram() -> None:
 
 
 async def _evict_models_sharing_sd_card() -> None:
-    """Unload only the models whose engine uses the image server's card."""
-    for entry in await _gpu_engine_residents():
-        engine, backend_model = entry.get("_engine") or ENGINE_MAIN, entry.get("id")
-        if not backend_model or not await engines_share_a_card(engine, SD_ENGINE):
-            continue
-        await _wait_for_requests_to_finish(backend_model, PRIORITY_NORMAL)
-        before = await _get_gpu_vram_used_mib(engine=engine)
-        logger.info(f"Evicting {backend_model} from the {engine} engine: it shares a card with the image server.")
-        try:
-            await post_router_model_action("unload", backend_model, engine=engine)
-            await record_model_unloaded_by_backend_id(backend_model)
-            await _wait_release_for_engine(engine, [backend_model], before)
-        except Exception as exc:
-            logger.warning(f"Could not unload {backend_model} before loading the image model: {exc}")
+    """Unload the models whose engine uses the image server's cards, until none is left there."""
+    for _attempt in range(3):
+        found = False
+        for entry in await _gpu_engine_residents():
+            engine, backend_model = entry.get("_engine") or ENGINE_MAIN, entry.get("id")
+            if not backend_model or not await engines_share_a_card(engine, SD_ENGINE):
+                continue
+            found = True
+            await _wait_for_requests_to_finish(backend_model, PRIORITY_NORMAL)
+            before = await _get_gpu_vram_used_mib(engine=engine)
+            logger.info(f"Evicting {backend_model} from the {engine} engine: it shares a card with the image server.")
+            try:
+                await post_router_model_action("unload", backend_model, engine=engine)
+                await record_model_unloaded_by_backend_id(backend_model)
+                await _wait_release_for_engine(engine, [backend_model], before)
+            except Exception as exc:
+                logger.warning(f"Could not unload {backend_model} before loading the image model: {exc}")
+        if not found:
+            return
+    left = [entry.get("_engine") or ENGINE_MAIN for entry in await _gpu_engine_residents()]
+    if any([await engines_share_a_card(engine, SD_ENGINE) for engine in left]):
+        logger.warning("A language model does not leave the cards when told to; its engine is restarted.")
+        await _evict_llama_vram()
 
 
 async def _unload_sd_now() -> bool:
@@ -7538,41 +7594,14 @@ def _maybe_return_image_file(result_data, response_format):
     )
 
 
-async def _clear_the_cards_of_language_models(llama_active: str | None) -> None:
-    """Make room for a picture or a song. The caller holds ``backend_swap_lock``."""
-    sd_cards_known = await engine_cards(SD_ENGINE) is not None
-    if sd_cards_known and not PROXY_CO_RESIDENT_SD:
+async def _clear_the_cards_of_language_models() -> None:
+    """Make room for a picture or a song. The caller holds ``backend_swap_lock``.
+
+    There is one way only. An older one waited for every queued chat, also for those that were
+    waiting for this very picture, and then nothing moved any more.
+    """
+    if not PROXY_CO_RESIDENT_SD:
         await _evict_models_sharing_sd_card()
-    elif llama_active is not None and not PROXY_CO_RESIDENT_SD:
-        # Wait until there are no active OR queued LLM requests. Queued
-        # requests have been admitted (and may be mid-load / mid-queue) but
-        # are not yet in-flight; evicting their model now would force a
-        # thrash reload when they proceed.
-        async with active_requests_lock:
-            while any(count > 0 for count in active_requests.values()) or any(
-                count > 0 for count in queued_requests.values()
-            ):
-                logger.info("Active or queued LLM requests in progress, waiting before clearing LLM VRAM...")
-                await active_requests_lock.wait()
-
-        # Recheck active LLM model after wait to ensure it hasn't self-evicted
-        async with vram_monitoring_lock:
-            llama_active_now = active_llama_model
-
-        if llama_active_now is not None:
-            logger.info(f"Evicting LLM model '{llama_active_now}' from VRAM before loading Stable Diffusion model.")
-            try:
-                await _evict_llama_vram()
-                # Wait for VRAM to be freed by verifying loaded count is 0
-                for _ in range(30):
-                    router_models = await fetch_router_models(reload=True)
-                    loaded = [m for m in router_models if router_entry_status(m) == "loaded"]
-                    if not loaded:
-                        logger.info("llama-server VRAM successfully cleared.")
-                        break
-                    await asyncio.sleep(0.5)
-            except Exception as e:
-                logger.error(f"Error clearing llama-server VRAM: {e}")
 
 
 async def ensure_sd_model_loaded(requested_model: str) -> str:
@@ -7606,10 +7635,6 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
     gpu_layers = profile.get("n-gpu-layers") or profile.get("n_gpu_layers") or profile.get("gpu_layers")
     threads = profile.get("n-cpu-moe") or profile.get("n_cpu_moe") or profile.get("threads")
 
-    # Observe active LLM model state
-    async with vram_monitoring_lock:
-        llama_active = active_llama_model
-
     # A language model that is loading right now is not listed as loaded yet, so nobody would ask it to
     # leave. Let it finish; the next one sees this picture's claim and steps aside.
     if not PROXY_CO_RESIDENT_SD:
@@ -7618,7 +7643,7 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
 
     # Use backend_swap_lock to atomicize model swaps and prevent concurrent swaps/evictions
     async with backend_swap_lock:
-        await _clear_the_cards_of_language_models(llama_active)
+        await _clear_the_cards_of_language_models()
 
         # Check SD health dynamically after potential LLM eviction delay
         sd_healthy = await check_sd_server_health()
@@ -7887,6 +7912,65 @@ async def get_image_capabilities() -> JSONResponse:
     return JSONResponse(content={**caps, "native": True})
 
 
+@app.get("/v1/images/loras")
+async def list_image_loras(model: str = "") -> JSONResponse:
+    """The installed LoRAs and what each is for; with ``model``, whether it works with that one."""
+    found = await asyncio.to_thread(image_loras.installed, lora_folder())
+    own = image_model_loras(model) if model else []
+    return JSONResponse(
+        content={
+            "loras": [
+                {**lora, "fits": image_loras.fits(lora, model) if model else None, "always_on": lora["name"] in own}
+                for lora in found
+            ],
+            "most_at_once": image_loras.MOST_AT_ONCE,
+        }
+    )
+
+
+@app.post("/v1/images/loras")
+async def add_image_lora(request: Request) -> JSONResponse:
+    """Download a LoRA from Hugging Face: ``link`` to its file, and what is known about it."""
+    try:
+        body = await request.json()
+        link, name = image_loras.from_link(str(body.get("link") or ""), str(body.get("name") or ""))
+        notes = image_loras.notes_from(body)
+    except (AttributeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    folder = lora_folder()
+    folder.mkdir(parents=True, exist_ok=True)
+    if (folder / f"{name}.safetensors").exists():
+        raise HTTPException(status_code=409, detail=f"There already is a LoRA named {name}.")
+    part = folder / f".{name}.{uuid.uuid4().hex[:8]}.part"
+    try:
+        async with (
+            httpx.AsyncClient(transport=router_transport(), follow_redirects=True, timeout=60.0) as client,
+            client.stream("GET", link) as answer,
+        ):
+            if answer.status_code != 200:
+                raise HTTPException(
+                    status_code=502, detail=f"Hugging Face answered {answer.status_code} for this file."
+                )
+            size = 0
+            with open(part, "wb") as out:
+                async for piece in answer.aiter_bytes(1 << 20):
+                    size += len(piece)
+                    if size > image_loras.LARGEST or shutil.disk_usage(folder).free < image_loras.KEEP_FREE:
+                        raise HTTPException(status_code=413, detail="The file is too large for the space there is.")
+                    await asyncio.to_thread(out.write, piece)
+        with open(part, "rb") as file:
+            start = file.read(16 << 20)
+        if not image_loras.looks_like_a_lora(start, size):
+            raise HTTPException(status_code=400, detail="This file is not a LoRA.")
+        image_loras.write_notes(folder / f"{name}.json", notes)
+        os.replace(part, folder / f"{name}.safetensors")
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="The download from Hugging Face broke off.") from exc
+    finally:
+        part.unlink(missing_ok=True)
+    return JSONResponse(content={"name": name, "bytes": size}, status_code=201)
+
+
 @app.get("/v1/images/presets")
 async def get_image_presets() -> JSONResponse:
     """Returns curated presets for realistic photo editing and flyer text generation."""
@@ -7988,6 +8072,10 @@ async def edit_images(request: Request) -> Response:
     if str(data.get("size") or "auto").strip().lower() == "auto":
         photo = next((part[1] for key, part in files if key in ("image", "image[]")), b"")
         data["size"] = size_like_the_photo(photo)
+    try:
+        loras = settle_loras(data, requested_model, as_text=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     fill_image_defaults(data, requested_model, as_text=True)
     start_edit_from_scratch(data, requested_model)
     data["prompt"] = name_pictures_like_the_model(str(data.get("prompt") or ""), requested_model, image_count)
@@ -8038,6 +8126,8 @@ async def edit_images(request: Request) -> Response:
             data["response_format"] = "b64_json"
 
         native_params = extract_sd_native_params(data)
+        if loras:
+            native_params["lora"] = loras
         if await get_sd_capabilities() is not None:
             data["prompt"] = apply_sd_native_params(str(data.get("prompt", "")), native_params)
         else:
@@ -8149,12 +8239,12 @@ async def make_music(request: Request) -> Response:
             # Asked first: nobody's model is put aside for a server that is not there.
             (await client.get(f"{music_url}/health")).raise_for_status()
             async with vram_monitoring_lock:
-                llama_active, picture_model = active_llama_model, active_sd_model
+                picture_model = active_sd_model
             if not PROXY_CO_RESIDENT_SD:
                 async with router_model_lock:
                     pass  # A model that is loading right now finishes first, see ensure_sd_model_loaded.
             async with backend_swap_lock:
-                await _clear_the_cards_of_language_models(llama_active)
+                await _clear_the_cards_of_language_models()
                 if picture_model is not None:
                     await _unload_sd_now()
             answer = await client.post(f"{music_url}/song", content=body, headers={"Content-Type": "application/json"})
@@ -8189,6 +8279,10 @@ async def generate_images(request: Request) -> JSONResponse:
 
     # Left out or null, as every tool of a workspace sends it: the household's own.
     requested_model = payload["model"] = payload.get("model") or default_image_model()
+    try:
+        loras = settle_loras(payload, requested_model)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     fill_image_defaults(payload, requested_model)
 
     # Claim the SD slot BEFORE ensure/load so unload_sd_model() cannot restart
@@ -8209,6 +8303,8 @@ async def generate_images(request: Request) -> JSONResponse:
         # actually reads (see extract_sd_native_params). Without this, steps, CFG,
         # seed, sampler and the negative prompt are accepted and then ignored.
         native_params = extract_sd_native_params(payload)
+        if loras:
+            native_params["lora"] = loras
         if native_params and await get_sd_capabilities() is not None:
             payload = {k: v for k, v in payload.items() if k not in _SD_NATIVE_PARAM_PATHS}
             payload["prompt"] = apply_sd_native_params(str(payload.get("prompt", "")), native_params)
@@ -8420,8 +8516,18 @@ async def admin_sd_health():
 @app.post("/admin/sd/unload")
 async def admin_sd_unload():
     """Manually request to unload the Stable Diffusion model."""
-    async with backend_swap_lock:
-        success = await unload_sd_model()
+    while True:
+        # Wait before taking the lock: a picture whose turn comes needs that lock to load its
+        # model, and with both waiting for each other nothing worked any more (Dec 2026).
+        async with active_sd_requests_lock:
+            while active_sd_requests > 0:
+                await active_sd_requests_lock.wait()
+        async with backend_swap_lock:
+            async with active_sd_requests_lock:
+                if active_sd_requests > 0:
+                    continue
+            success = await _unload_sd_now()
+        break
     if success:
         return {"status": "success", "message": "Stable Diffusion model evicted."}
     else:
@@ -12069,8 +12175,10 @@ async def _load_in_turn(model_name, options, skip_swap, effective_priority, engi
         _wait_backend = None
     if _wait_backend:
         _waiting_for_router_lock[_wait_backend] = _waiting_for_router_lock.get(_wait_backend, 0) + 1
-        await _notify_active_lock_safe()
     try:
+        # Inside the try: a caller that hangs up right here must not leave the count one too high.
+        if _wait_backend:
+            await _notify_active_lock_safe()
         async with router_model_lock:
             if _wait_backend:
                 _waiting_for_router_lock[_wait_backend] = max(0, _waiting_for_router_lock.get(_wait_backend, 0) - 1)
@@ -12165,12 +12273,31 @@ async def _wait_release_for_engine(
     return await wait_for_models_released(backend_models, before_used_mib, timeout=timeout, engine=engine)
 
 
+#: Models about to leave the cards, and until when that is believed. From the moment their last
+#: request is done nobody else is let in: a queued request that slipped through made the engine
+#: load the model again, on top of the picture the cards were cleared for (2026-12-24).
+_leaving_the_cards: dict[str, float] = {}
+LEAVING_BELIEVED_S = 60.0
+
+
+def _is_leaving_the_cards(backend_model: str) -> bool:
+    return _leaving_the_cards.get(backend_model, 0.0) > time.monotonic()
+
+
 async def _wait_for_requests_to_finish(other_id: str, priority: int) -> bool:
-    """Wait for active and blocking queued requests on a model about to be unloaded.
+    """Wait for active and blocking queued requests on a model about to be unloaded, then close its door.
 
     Returns False when the wait timed out; the caller still forces the unload,
     matching the original swap behaviour.
     """
+    try:
+        return await _requests_finished(other_id, priority)
+    finally:
+        # No await between the last request's end and this line.
+        _leaving_the_cards[other_id] = time.monotonic() + LEAVING_BELIEVED_S
+
+
+async def _requests_finished(other_id: str, priority: int) -> bool:
     if crashed_models.get(other_id, False):
         # A crashed model is dead; waiting on its requests would block forever.
         return True
@@ -13597,6 +13724,13 @@ async def wait_for_slot(
             drift_strikes = 0
 
             state = await router_model_state(current_backend)
+            if _is_leaving_the_cards(current_backend):
+                if state in ("loaded", "unknown"):
+                    # It still looks loaded, but its place is promised to other work.
+                    await asyncio.sleep(0.25)
+                    deadline += 0.25
+                    continue
+                _leaving_the_cards.pop(current_backend, None)
             if state in ("loaded", "unknown"):
                 if state == "loaded" and cached_cap is not None and cached_cap > 1 and not is_prompt_keeper:
                     # The proxy admitted fewer requests than there are lanes. The engine answers /slots only
@@ -13612,7 +13746,8 @@ async def wait_for_slot(
                         logger.info(f"[prompt-keeper] Yielding slot admission on {current_backend} to real traffic.")
                         return False
                     # If a higher-priority request arrived while we were querying /slots, let it go first!
-                    if not _is_head_waiter(current_backend, entry):
+                    # And if the model was told to leave meanwhile, nobody enters any more.
+                    if not _is_head_waiter(current_backend, entry) or _is_leaving_the_cards(current_backend):
                         continue
                     in_flight = active_requests.get(current_backend, 0)
                     effective_free = min(server_free, max(0, server_total - in_flight))

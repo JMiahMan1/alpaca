@@ -3075,6 +3075,23 @@ def sd_capabilities_api():
         return jsonify({"error": str(e), "native": False}), 503
 
 
+@app.route("/api/sd/loras", methods=["GET", "POST"])
+def sd_loras_api():
+    """The add-ons (LoRAs) there are for a picture model, or download one from Hugging Face."""
+    import httpx
+
+    url = f"{PROXY_URL}/v1/images/loras"
+    try:
+        with httpx.Client(timeout=httpx.Timeout(1800.0 if request.method == "POST" else 10.0, connect=10.0)) as client:
+            if request.method == "POST":
+                resp = client.post(url, json=request.get_json(silent=True) or {}, headers=get_proxy_headers())
+            else:
+                resp = client.get(url, params={"model": request.args.get("model", "")}, headers=get_proxy_headers())
+            return jsonify(resp.json()), resp.status_code
+    except Exception as e:
+        return jsonify({"error": str(e)}), 503
+
+
 @app.route("/api/sd/presets", methods=["GET"])
 def sd_presets_api():
     """Fetch presets for realistic photo editing and flyer text generation."""

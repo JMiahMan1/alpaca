@@ -49,8 +49,10 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -228,6 +230,7 @@ MUSIC_PRESETS = [
 
 _state: dict[str, object] = {
     "tts": None,  # KPipeline instance once loaded
+    "tts_helpers": {},  # the same on the other cards, by card number
     "music": None,  # {"model": ..., "processor": ...} once loaded
     "loading": set(),  # model names currently loading
     "last_used": {"tts": 0.0, "music": 0.0, "music_cpu": 0.0},
@@ -307,17 +310,21 @@ def _card_is_full(error: BaseException) -> bool:
     return "out of memory" in str(error).lower()
 
 
+def _sound(pipe, text: str, **options) -> list:
+    import numpy as np
+
+    return [np.asarray(r.audio, dtype=np.float32) for r in pipe(text, **options) if getattr(r, "audio", None) is not None]
+
+
 def _speak(pipe, text: str, **options) -> list:
     """The sound of `text`, one array per piece. A full card makes speech slower, never silent.
 
     The language model shares the card and is loaded again while people talk. Without room there the voice
     assistant said nothing at all; on the processor a sentence takes about as long as saying it.
     """
-    import numpy as np
 
     def run() -> list:
-        return [np.asarray(r.audio, dtype=np.float32) for r in pipe(text, **options)
-                if getattr(r, "audio", None) is not None]
+        return _sound(pipe, text, **options)
 
     model = getattr(pipe, "model", None)
     if getattr(getattr(model, "device", None), "type", None) == "cpu" and _device() == "cuda":
@@ -342,12 +349,77 @@ def _speak(pipe, text: str, **options) -> list:
     return run()
 
 
+def _helper_on(card: int):
+    """Kokoro once more, on another card, for texts of several sentences."""
+    from kokoro import KModel, KPipeline
+
+    return KPipeline(lang_code="a", repo_id=TTS_MODEL_ID, model=KModel(repo_id=TTS_MODEL_ID).to(f"cuda:{card}").eval())
+
+
+def _speakers(pipe, sentences: int) -> list:
+    """The voices that share a text: the loaded one, and one on every other card with room for it."""
+    helpers: dict = _state["tts_helpers"]  # type: ignore[assignment]
+    on = getattr(getattr(getattr(pipe, "model", None), "device", None), "type", None)
+    if sentences < 2 or on != "cuda" or _device() != "cuda":
+        return [pipe]
+    cuda = _torch().cuda
+    own = getattr(pipe.model.device, "index", None) or 0
+    for card in range(cuda.device_count()):
+        if card == own or card in helpers or cuda.mem_get_info(card)[0] < TTS_ROOM_MB * 1024 * 1024:
+            continue
+        try:
+            helpers[card] = _helper_on(card)
+            logger.info(f"[audio] card {card} helps with long texts")
+        except RuntimeError as error:
+            if not _card_is_full(error):
+                raise
+            _empty_cache()
+    return [pipe, *helpers.values()][:sentences]
+
+
+def _speak_all(pipe, sentences: list[str], **options) -> list[list]:
+    """The sound of every sentence, in order. Every card takes the next one as soon as it is free."""
+    speakers = _speakers(pipe, len(sentences))
+    spoken: list = [None] * len(sentences)
+    waiting = iter(range(len(sentences)))
+    counter = threading.Lock()
+
+    def work(speaker) -> None:
+        while True:
+            with counter:
+                number = next(waiting, None)
+            if number is None:
+                return
+            if speaker is pipe:
+                spoken[number] = _speak(pipe, sentences[number], **options)
+                continue
+            try:
+                spoken[number] = _sound(speaker, sentences[number], **options)
+            except RuntimeError as error:
+                if not _card_is_full(error):
+                    raise
+                # Something larger moved in there. The first voice says what is still missing.
+                helpers: dict = _state["tts_helpers"]  # type: ignore[assignment]
+                for card in [card for card, helper in helpers.items() if helper is speaker]:
+                    del helpers[card]
+                return
+
+    if len(speakers) == 1:
+        work(pipe)
+    else:
+        with ThreadPoolExecutor(len(speakers)) as pool:
+            for done in [pool.submit(work, speaker) for speaker in speakers]:
+                done.result()
+    return [_speak(pipe, text, **options) if sound is None else sound for text, sound in zip(sentences, spoken, strict=True)]
+
+
 async def _unload_model(name: str) -> bool:
     """Drop a loaded model and release its CUDA memory. Returns True if it was loaded."""
     async with _lock:
         if name == "tts" and (_state["tts"] is not None or voice_clone.loaded()):
             # The OpenVoice converter only runs alongside Kokoro, so it shares its lifetime.
             _state["tts"] = None
+            _state["tts_helpers"].clear()  # type: ignore[attr-defined]
             voice_clone.unload()
         elif name == "music" and _state["music"] is not None:
             if _state.get("music_busy"):
@@ -871,9 +943,6 @@ async def api_tts(request: Request):
         n_chunks = 0
         pairing: dict | None = None
 
-        def _synth(sentence: str):
-            return _speak(pipe, sentence, voice=voice, speed=speed, split_pattern=None)
-
         _render = _base_voice_renderer(pipe, sr)
         if clone_meta and not voice:
             await _measure_base_voices(clone_id, clone_tau)
@@ -906,16 +975,19 @@ async def api_tts(request: Request):
                     return voice_clone.convert(a, sr, src_se, tgt_se, clone_tau, clone_seed,
                                                clone_highband or None)
 
-            for paragraph in tts_text.paragraphs(text):
-                units = (
-                    tts_text.phrase_groups(paragraph, group_chars)
-                    if group_chars
-                    else tts_text.sentences(paragraph)
-                )
+            paragraphs = [
+                tts_text.phrase_groups(paragraph, group_chars) if group_chars else tts_text.sentences(paragraph)
+                for paragraph in tts_text.paragraphs(text)
+            ]
+            sounds = iter(await asyncio.to_thread(
+                _speak_all, pipe, [unit for units in paragraphs for unit in units],
+                voice=voice, speed=speed, split_pattern=None,
+            ))
+            for units in paragraphs:
                 whole = convert is not None and clone_unit == "paragraph"
                 spoken: list = []
-                for sentence in units:
-                    for audio in await asyncio.to_thread(_synth, sentence):
+                for _unit in units:
+                    for audio in next(sounds):
                         if convert is not None and not whole:
                             audio = await asyncio.to_thread(convert, audio)
                         audio = _trim_and_fade(audio, sr)

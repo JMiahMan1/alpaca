@@ -1,5 +1,6 @@
 """Two cards: models on different cards leave each other alone; a shared or unknown card swaps."""
 
+import asyncio
 import json
 import re
 import subprocess
@@ -8,9 +9,11 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+import yaml
 
 from tests.test_cpu_vision_engine import proxy, proxy_env, resident_entry  # noqa: F401
 
+ROOT = Path(__file__).resolve().parent.parent
 BIG, SMALL = "GPU-big", "GPU-small"
 
 
@@ -78,8 +81,9 @@ async def test_vision_uses_its_own_card_beside_a_loaded_model(two_cards, monkeyp
 @pytest.mark.asyncio
 async def test_a_picture_evicts_only_models_on_its_card(two_cards, monkeypatch):
     unload = AsyncMock()
-    monkeypatch.setattr(proxy, "_gpu_engine_residents", AsyncMock(return_value=[
-        resident_entry("big-model", "main"), resident_entry("eye", "vision"),
+    monkeypatch.setattr(proxy, "_gpu_engine_residents", AsyncMock(side_effect=[
+        [resident_entry("big-model", "main"), resident_entry("eye", "vision")],
+        [resident_entry("big-model", "main")],
     ]))
     monkeypatch.setattr(proxy, "post_router_model_action", unload)
     monkeypatch.setattr(proxy, "record_model_unloaded_by_backend_id", AsyncMock())
@@ -89,6 +93,55 @@ async def test_a_picture_evicts_only_models_on_its_card(two_cards, monkeypatch):
     await proxy._evict_models_sharing_sd_card()
 
     unload.assert_awaited_once_with("unload", "eye", engine="vision")
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_came_back_is_unloaded_again_before_the_picture(two_cards, monkeypatch):
+    unload = AsyncMock()
+    eye = [resident_entry("eye", "vision")]
+    monkeypatch.setattr(proxy, "_gpu_engine_residents", AsyncMock(side_effect=[eye, eye, []]))
+    monkeypatch.setattr(proxy, "post_router_model_action", unload)
+    monkeypatch.setattr(proxy, "record_model_unloaded_by_backend_id", AsyncMock())
+    monkeypatch.setattr(proxy, "_wait_for_requests_to_finish", AsyncMock())
+    monkeypatch.setattr(proxy, "_wait_release_for_engine", AsyncMock(return_value=True))
+
+    await proxy._evict_models_sharing_sd_card()
+
+    assert unload.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_song_and_the_chats_queued_behind_it_do_not_wait_for_each_other(monkeypatch):
+    """24 December 2026: the song waited for every queued chat, and those waited for the song."""
+    unload = AsyncMock()
+    monkeypatch.setattr(proxy, "PROXY_CO_RESIDENT_SD", False)
+    monkeypatch.setattr(proxy, "active_llama_model", "chat")
+    monkeypatch.setattr(proxy, "queued_requests", {"another-model": 2})
+    monkeypatch.setattr(proxy, "engine_cards", AsyncMock(return_value=None))  # cards unreadable at that moment
+    monkeypatch.setattr(proxy, "_gpu_engine_residents", AsyncMock(side_effect=[[resident_entry("chat", "main")], []]))
+    monkeypatch.setattr(proxy, "post_router_model_action", unload)
+    monkeypatch.setattr(proxy, "record_model_unloaded_by_backend_id", AsyncMock())
+    monkeypatch.setattr(proxy, "_wait_release_for_engine", AsyncMock(return_value=True))
+
+    await asyncio.wait_for(proxy._clear_the_cards_of_language_models(), timeout=5)
+
+    unload.assert_awaited_once_with("unload", "chat", engine="main")
+
+
+@pytest.mark.asyncio
+async def test_an_engine_that_keeps_its_model_is_restarted_before_the_picture(two_cards, monkeypatch):
+    restart = AsyncMock()
+    eye = [resident_entry("eye", "vision")]
+    monkeypatch.setattr(proxy, "_gpu_engine_residents", AsyncMock(return_value=eye))
+    monkeypatch.setattr(proxy, "post_router_model_action", AsyncMock())
+    monkeypatch.setattr(proxy, "record_model_unloaded_by_backend_id", AsyncMock())
+    monkeypatch.setattr(proxy, "_wait_for_requests_to_finish", AsyncMock())
+    monkeypatch.setattr(proxy, "_wait_release_for_engine", AsyncMock(return_value=True))
+    monkeypatch.setattr(proxy, "_evict_llama_vram", restart)
+
+    await proxy._evict_models_sharing_sd_card()
+
+    restart.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
@@ -188,43 +241,40 @@ def test_no_client_skips_the_router_transport():
 OLD_BIG = "  Device 0: Big card, compute capability 6.0, VMM: yes, VRAM: 1000 MiB"
 NEW_SMALL = "  Device 1: Small card, compute capability 8.9, VMM: yes, VRAM: 500 MiB"
 BOTH = f"{OLD_BIG}\\n{NEW_SMALL}\\nCUDA0\\tBig card\\nCUDA1\\tSmall card\\nCPU\\tProcessor"
-DRAWN_ON_THE_NEW_CARD = "--backend diffusion=CUDA1,te=CUDA0,vae=CUDA0"
 
 
-@pytest.mark.parametrize("devices, model_mib, text_mib, expected", [
-    # Fits on the drawing card.
-    (BOTH, 200, 300, f"{DRAWN_ON_THE_NEW_CARD} --params-backend diffusion=CUDA1,te=CUDA0,vae=CUDA0"),
-    # Too big for the drawing card: the big card holds it, with the text reader when that fits as well.
-    (BOTH, 400, 300, f"{DRAWN_ON_THE_NEW_CARD} --params-backend diffusion=CUDA0,te=CUDA0,vae=CUDA0"),
-    (BOTH, 800, 300, f"{DRAWN_ON_THE_NEW_CARD} --params-backend diffusion=CUDA0,te=cpu,vae=CUDA0"),
-    # Too big for either card, or no size known: the engine decides where the model waits.
-    (BOTH, 950, 300, DRAWN_ON_THE_NEW_CARD),
-    (BOTH, 0, 0, DRAWN_ON_THE_NEW_CARD),
-    ("CUDA0\\tBig card\\nCUDA1\\tSmall card\\nCPU\\tProcessor", 200, 100,
-     "--backend diffusion=CUDA0,te=CUDA1,vae=CUDA1"),
-    ("CUDA0\\tOnly card\\nCPU\\tProcessor", 200, 100, ""),
-    ("", 200, 100, ""),
-])
-def test_the_image_server_uses_every_card(tmp_path, devices, model_mib, text_mib, expected):
+def _from_the_start_script(name, *arguments):
     script = (Path(proxy.__file__).parent / "sd-entrypoint.sh").read_text()
-    function = script[script.index("all_cards_backend() {"):]
+    function = script[script.index(f"{name}() {{") :]
     function = function[: function.index("\n}\n") + 3]
+    return subprocess.run(
+        ["bash", "-c", f'{function}\n{name} "$@"', "test", *arguments],
+        capture_output=True, text=True, timeout=10, check=True,
+    ).stdout.strip()
+
+
+@pytest.mark.parametrize("devices, expected", [
+    (BOTH, "--backend diffusion=CUDA1&CUDA0,te=CUDA1&CUDA0,vae=CUDA0 --params-backend te=cpu"),
+    ("CUDA0\\tBig card\\nCUDA1\\tSmall card\\nCUDA2\\tThird\\nCPU\\tProcessor",
+     "--backend diffusion=CUDA0&CUDA1&CUDA2,te=CUDA0&CUDA1&CUDA2,vae=CUDA0 --params-backend te=cpu"),
+    ("CUDA0\\tOnly card\\nCPU\\tProcessor", ""),
+    ("", ""),
+])
+def test_every_picture_is_drawn_on_every_card_at_once(tmp_path, devices, expected):
     server = tmp_path / "sd-server"
     server.write_text(f"#!/bin/sh\nprintf '{devices}\\n'\n")
     server.chmod(0o755)
-    files = []
-    for name, size in (("model", model_mib), ("text", text_mib)):
-        files.append(tmp_path / name)
-        if size:
-            with files[-1].open("wb") as file:
-                file.truncate(size * 1024 * 1024)  # Takes no room on the disk.
+    assert _from_the_start_script("all_cards_backend", str(server)) == expected
 
-    result = subprocess.run(
-        ["bash", "-c", f'{function}\nall_cards_backend "$@"', "test", str(server), *map(str, files)],
-        capture_output=True, text=True, timeout=10, check=True,
-    )
 
-    assert result.stdout.strip() == expected
+@pytest.mark.parametrize("asked, kept", [
+    ("--vae-tiling --backend diffusion=CUDA1 --steps 8", "--vae-tiling --steps 8"),
+    ("--params-backend=diffusion=CUDA0 --offload-to-cpu --cfg-scale 1", "--cfg-scale 1"),
+    ("--split-mode row --main-gpu 0", ""),
+    ("--llm_vision /a.gguf --model-args qwen_image_zero_cond_t=true", "--llm_vision /a.gguf --model-args qwen_image_zero_cond_t=true"),
+])
+def test_a_model_cannot_ask_for_fewer_cards(asked, kept):
+    assert _from_the_start_script("without_card_options", asked) == kept
 
 
 @pytest.mark.parametrize("work", ["idle 10", "sleep 60 & SD_PID=$!; wait $SD_PID"])
@@ -258,7 +308,7 @@ class _MusicServer:
 def music(monkeypatch):
     done = []
 
-    async def clear(_active):
+    async def clear():
         done.append("language models")
 
     async def unload():
@@ -295,3 +345,18 @@ async def test_nobody_leaves_the_cards_for_a_music_server_that_is_away(music):
     answer = await _ask_for_a_song()
     assert answer.status_code == 503 and music.done == []
     assert proxy.active_sd_requests == 0 and not proxy.sd_execution_lock.locked()
+
+
+def test_every_graphics_service_gets_every_card_and_no_setting_changes_that() -> None:
+    services = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
+    asked = {
+        name: [
+            device
+            for wish in service.get("deploy", {}).get("resources", {}).get("reservations", {}).get("devices", [])
+            for device in wish.get("device_ids", [])
+        ]
+        for name, service in services.items()
+    }
+    asked = {name: devices for name, devices in asked.items() if devices}
+    assert {"llama-server", "llama-server-vision", "sd-server", "music-server", "audio-server"} <= set(asked)
+    assert all(devices == ["nvidia.com/gpu=all"] for devices in asked.values()), asked

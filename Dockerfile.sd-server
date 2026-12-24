@@ -24,7 +24,8 @@ RUN mkdir -p /etc/apt/keyrings && \
     rm -rf /var/lib/apt/lists/*
 
 # Clone the repository, pinned to one commit so a rebuild cannot change the version
-ARG SD_CPP_COMMIT=6dcb5bbd4278aa8f6d851f7515e87555f8e757b7
+# Not older than November 2026 (change 2262): before that, drawing on two cards at once crashed.
+ARG SD_CPP_COMMIT=9e162c72a1556fcfa98e91a4b4344b4a9def43d0
 WORKDIR /sd.cpp
 RUN git clone https://github.com/leejet/stable-diffusion.cpp.git . && git checkout "$SD_CPP_COMMIT" && git submodule update --init --recursive
 
@@ -44,7 +45,14 @@ RUN cmake . -B ./build \
     -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
     -DCMAKE_INSTALL_RPATH='$ORIGIN'
 
-RUN cmake --build ./build --config Release --parallel $(nproc)
+# Building with every core would stop the language model that answers the household.
+ARG BUILD_JOBS=6
+RUN cmake --build ./build --config Release --parallel "${BUILD_JOBS}"
+
+# Our own changes come after the long compile, so changing one takes minutes.
+# The fast card is filled first (SD_FIRST_CARD_FILL); the engine's own way leaves half of it empty.
+COPY patches/sdcpp-fill-the-fast-card.patch /tmp/
+RUN git apply /tmp/sdcpp-fill-the-fast-card.patch && cmake --build ./build --config Release --parallel "${BUILD_JOBS}"
 
 # Runtime stage
 FROM nvidia/cuda:12.2.0-runtime-ubuntu22.04

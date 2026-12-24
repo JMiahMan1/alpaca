@@ -35,3 +35,4 @@ pyyaml
 # this is only needed to actually exercise them.
 # Playwright itself is optional and NOT listed here: test_smoke_playwright and
 # test_dashboard_e2e are `live` and skip without it.
+python-multipart  # the proxy reads photo uploads with it (Dockerfile.proxy)

@@ -1,9 +1,9 @@
-"""Whole songs with ACE-Step 1.5: composed on one card, turned into sound on another.
+"""Whole songs with ACE-Step 1.5, every step on every card at once.
 
-A thin service around ``ace-server`` (acestep.cpp). The engine runs one half at a time on one
-card, so each song starts two of them: the composing language model on the card with the most
-memory, the sound model on the next one. With a single card both use that one. Both processes
-end with the song: an idle CUDA process keeps memory that the household's language model needs.
+A thin service around ``ace-server`` (acestep.cpp, with patches/acestep-every-card.patch). Each song
+starts it twice: the language model that composes, then the model that makes the sound. Both spread
+their layers over all the cards. The process ends with each step: an idle CUDA process keeps memory
+that the household's language model needs.
 
     POST /song    {caption, lyrics, duration, ...}  ->  audio/wav, details in the X-Song header
     GET  /health  ->  {status, busy, step, cards}
@@ -70,13 +70,6 @@ def find_cards() -> list[dict[str, Any]]:
     return sorted(cards, key=lambda card: -card["memory_mb"])
 
 
-def share_out(cards: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """(card that composes, card that makes the sound)."""
-    if not cards:
-        return None, None
-    return cards[0], cards[1 % len(cards)]
-
-
 def read_request(data: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError("the request must be a JSON object")
@@ -112,13 +105,12 @@ def first_audio(body: bytes, content_type: str) -> bytes:
 
 
 class Engine:
-    """One ace-server process on one card, for one step."""
+    """One ace-server process on every card at once, for one step."""
 
-    def __init__(self, card: dict[str, Any] | None, port: int):
+    def __init__(self, port: int):
         self.base = f"http://127.0.0.1:{port}"
-        env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID")
-        if card is not None:
-            env["CUDA_VISIBLE_DEVICES"] = str(card["index"])
+        # The engine spreads each model over all the cards it sees, so none may be hidden from it.
+        env = {name: value for name, value in os.environ.items() if name != "CUDA_VISIBLE_DEVICES"}
         self.process = subprocess.Popen([ENGINE, "--models", MODELS_DIR, "--port", str(port)], env=env)
 
     def __enter__(self) -> Engine:
@@ -172,21 +164,20 @@ class Engine:
 
 
 def make_song(song: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:
-    composer, sounder = share_out(find_cards())
     started = time.monotonic()
     _state["step"] = "composing"
-    with Engine(composer, PORT + 1) as engine:
+    with Engine(PORT + 1) as engine:
         written = json.loads(engine.run("lm", song)[0])
     score = written[0] if isinstance(written, list) else written
     composed = time.monotonic()
     _state["step"] = "making the sound"
-    with Engine(sounder, PORT + 2) as engine:
+    with Engine(PORT + 2) as engine:
         wav = first_audio(*engine.run("synth", score))
     done = time.monotonic()
     details = {name: score.get(name) for name in ("caption", "lyrics", "bpm", "duration", "keyscale", "timesignature",
                                                   "vocal_language", "seed", "lm_model", "synth_model")}
     details.update(engine="ace-step-1.5", compose_s=round(composed - started, 1), sound_s=round(done - composed, 1),
-                   cards=[card["name"] for card in (composer, sounder) if card])
+                   cards=[card["name"] for card in find_cards()])
     logger.info("song of %s s: composed in %s s, sound in %s s, on %s", details["duration"], details["compose_s"],
                 details["sound_s"], " and ".join(dict.fromkeys(details["cards"])) or "the processor")
     return wav, details
