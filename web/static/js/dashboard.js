@@ -1667,14 +1667,20 @@ document.addEventListener('DOMContentLoaded', () => {
                 + ';border-radius:16px;padding:0.3rem 0.7rem;font-size:0.75rem;cursor:pointer;';
             chip.addEventListener('click', () => {
                 sdRecipe.selected = recipe.id;
-                // References are captioned by the change they serve, so switching
-                // change has to drop them: a face photo offered as an outfit
-                // reference is worse than no reference at all.
-                if (recipe.expects && recipe.expects !== sdRecipe.references[0]?.role) {
+                // A photo given for one change must not serve another: a face photo offered
+                // as an outfit is worse than none. One that was added before any change
+                // was picked, as the form asks, belongs to the change picked now.
+                sdRecipe.picked = true;
+                const status = document.getElementById('sd-recipe-status');
+                if (status) status.textContent = '';
+                const given = sdRecipe.references[0]?.role;
+                if (given && recipe.expects && recipe.expects !== given) {
                     sdRecipe.references = [];
                     const input = document.getElementById('sd-recipe-reference');
                     if (input) input.value = '';
+                    if (status) status.textContent = `The second photo was given as the ${given}. Add one for this change.`;
                 }
+                sdRecipe.references.forEach(file => { file.role = recipe.expects; });
                 renderRecipeChips();
                 renderRecipeThumbs();
                 renderRecipePreview();
@@ -1866,6 +1872,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const files = Array.from(recipeRefInput.files || []).filter(f => f.type.startsWith('image/'));
             const kept = limit == null ? files : files.slice(0, limit);
             sdRecipe.references = kept;
+            kept.forEach(file => { file.role = sdRecipe.picked ? selectedRecipe()?.expects : undefined; });
             const status = document.getElementById('sd-recipe-status');
             if (status && kept.length < files.length) {
                 status.textContent = limit
