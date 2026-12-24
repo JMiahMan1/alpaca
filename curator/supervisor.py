@@ -267,20 +267,73 @@ CONTEXT_LIMIT_RE = re.compile(
     r"compress(?:ion)? (?:failed|error)",
     re.IGNORECASE,
 )
+def resolve_step_size() -> int:
+    """Resolve the brief step size from configuration.
+
+    Reads CURATOR_STEP_SIZE from the environment. Fails fast when absent or
+    invalid so a missing setting is never silently replaced by a hardcoded
+    fallback. Default value is 3 (set CURATOR_STEP_SIZE=3).
+    """
+    raw = os.environ.get("CURATOR_STEP_SIZE", "").strip()
+    if not raw:
+        raise RuntimeError(
+            "CURATOR_STEP_SIZE is not set. Set CURATOR_STEP_SIZE to a positive integer "
+            "(default 3) in the environment to control how many numbered brief points "
+            "are completed per step."
+        )
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"CURATOR_STEP_SIZE={raw!r} is not a valid integer. "
+            "Set CURATOR_STEP_SIZE to a positive integer (default 3)."
+        ) from exc
+    if value <= 0:
+        raise RuntimeError(
+            f"CURATOR_STEP_SIZE={value!r} must be a positive integer (default 3)."
+        )
+    log.info("step_size resolved from env CURATOR_STEP_SIZE=%d", value)
+    return value
+
+
+def _resolve_job_step_size(job: dict[str, Any]) -> int:
+    """Return a job's step size, failing fast when it is missing."""
+    raw = job.get("step_size")
+    if raw is None or raw == "":
+        raise RuntimeError(
+            f"job {job.get('id')!r} has no step_size. "
+            "Set CURATOR_STEP_SIZE (default 3) and create jobs through a path "
+            "that resolves and stores step_size."
+        )
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"job {job.get('id')!r} has invalid step_size={raw!r}; "
+            "step_size must be a positive integer."
+        ) from exc
+    if value <= 0:
+        raise RuntimeError(
+            f"job {job.get('id')!r} has invalid step_size={value!r}; must be positive."
+        )
+    return value
+
+
 def _total_steps(job: dict[str, Any], step_size: int | None = None) -> int:
     """Compute the total number of steps for a job based on its brief and step_size.
 
     Returns the ceiling of (number of numbered points / step_size).
     If the brief has no numbered points, returns 1.
     """
-    if step_size is None:
-        step_size = job.get("step_size", 3)
     brief_path = job.get("brief_path") or ""
     points = extract_numbered_points(brief_path) if brief_path else []
     num_points = len(points)
     if num_points == 0:
         return 1
-    return (num_points + step_size - 1) // step_size  # ceiling division
+    resolved = _resolve_job_step_size(job) if step_size is None else int(step_size)
+    if resolved <= 0:
+        raise RuntimeError(f"step_size must be positive, got {resolved!r}")
+    return (num_points + resolved - 1) // resolved  # ceiling division
 
 
 def _step_instruction(brief_path: str, job: dict[str, Any] | None) -> str:
@@ -293,17 +346,17 @@ def _step_instruction(brief_path: str, job: dict[str, Any] | None) -> str:
     """
     if job is None or not brief_path:
         return ""
-    try:
-        step = int(job.get("step") or 1)
-        step_size = int(job.get("step_size") or 3)
-    except (TypeError, ValueError):
-        return ""
-    if step_size <= 0:
-        step_size = 3
     points = extract_numbered_points(brief_path)
     num_points = len(points)
     if num_points == 0:
         return ""
+    step_size = _resolve_job_step_size(job)
+    try:
+        step = int(job.get("step") or 1)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"job {job.get('id')!r} has invalid step={job.get('step')!r}"
+        ) from exc
     total = (num_points + step_size - 1) // step_size
     if total <= 1:
         return ""  # one step covers the whole brief: work as today
@@ -1454,7 +1507,7 @@ class Supervisor:
         harness: str = "opencode",
         title: str | None = None,
         step: int = 1,
-        step_size: int = 3,
+        step_size: int | None = None,
     ) -> str:
         """Create a durable job row with its brief hash and supervisor identity.
 
@@ -1462,6 +1515,11 @@ class Supervisor:
         after a restart must ask for the same context, vision, scope, and fix
         size, not fall back to the defaults. The harness is persisted too: a
         resumed run runs on the harness the interrupted one did.
+
+        Step splitting is determined here (shared start path): step_size is
+        resolved from CURATOR_STEP_SIZE when not provided, and the job stores
+        the resolved step/step_size so every start path (CLI, API, service)
+        honours the same setting.
         """
         brief = Path(brief_path)
         brief_sha = hashlib.sha256(brief.read_bytes()).hexdigest() if brief.is_file() else ""
@@ -1470,6 +1528,11 @@ class Supervisor:
         # The repository this job belongs to, saved at creation so the work
         # tally can group by it even after the worktree folder is cleaned up.
         project = project_from_worktree(canonical(worktree))
+        resolved_step_size = step_size if step_size is not None else resolve_step_size()
+        if resolved_step_size <= 0:
+            raise RuntimeError(
+                f"step_size must be a positive integer, got {resolved_step_size!r}"
+            )
         self.store.execute(
             "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
             " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
@@ -1503,10 +1566,16 @@ class Supervisor:
                 owner_scope or None,
                 harness or "opencode",
                 (title or "").strip()[:120] or None,
-                step,
-                step_size,
+                int(step),
+                int(resolved_step_size),
                 project,
             ),
+        )
+        log.info(
+            "job step configured job_id=%s step=%s step_size=%s source=env:CURATOR_STEP_SIZE",
+            job_id,
+            int(step),
+            int(resolved_step_size),
         )
         return job_id
 
@@ -2372,20 +2441,32 @@ class Supervisor:
                         # Check if there are more steps to advance to
                         job = self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
                         if job is not None:
-                            current_step = job.get("step", 1)
-                            step_size = job.get("step_size", 3)
-                            if current_step < _total_steps(job, step_size):
-                                # More steps remain: increment step and continue in same session
+                            current_step = int(job.get("step") or 1)
+                            step_size = _resolve_job_step_size(job)
+                            total_steps = _total_steps(job, step_size)
+                            if current_step < total_steps:
+                                # More steps remain: increment step and continue in same session.
+                                # Persist the step before carrying the session forward so a crash
+                                # between the DB update and the next attempt resumes at this step.
                                 new_step = current_step + 1
+                                commit_sha = str(outcome.terminal.evidence.get("commit_sha") or "")
                                 self.store.execute(
-                                    "UPDATE jobs SET step=?, updated_at=? WHERE id=?",
-                                    (new_step, utc_now_iso(), job_id),
+                                    "UPDATE jobs SET step=?, updated_at=? WHERE id=? AND step=?",
+                                    (new_step, utc_now_iso(), job_id, current_step),
                                 )
+                                persisted = self.store.fetchone(
+                                    "SELECT step FROM jobs WHERE id=?", (job_id,)
+                                )
+                                persisted_step = int((persisted or {}).get("step") or current_step)
+                                if persisted_step != new_step:
+                                    # Another worker advanced it or the row is unexpected; re-read.
+                                    job = self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,)) or job
+                                    persisted_step = int(job.get("step") or current_step)
                                 self.emit(
                                     job_id,
                                     "STEP_ADVANCED",
-                                    {"job_id": job_id, "new_step": new_step, "old_step": current_step,
-                                     "total_steps": _total_steps(job, step_size)},
+                                    {"job_id": job_id, "new_step": persisted_step, "old_step": current_step,
+                                     "total_steps": total_steps, "commit_sha": commit_sha},
                                 )
                                 # The next step goes on in the same session on the
                                 # same route: this step's points are committed and
@@ -2396,10 +2477,12 @@ class Supervisor:
                                     last = self._last_session.get(entry.route_id)
                                     carry_session = str(last[0]) if last else ""
                                 carry_why = (
-                                    f"step {current_step} of {_total_steps(job, step_size)} is committed;"
-                                    f" continue with step {new_step}"
+                                    f"step {current_step} of {total_steps} is committed"
+                                    + (f" ({commit_sha[:12]})" if commit_sha else "")
+                                    + f"; continue with step {persisted_step}"
                                 )
-                                job["step"] = new_step
+                                job = self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,)) or job
+                                job["step"] = persisted_step
                                 continue
                             else:
                                 # This was the last step: job goes to review
