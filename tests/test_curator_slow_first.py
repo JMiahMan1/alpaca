@@ -1,15 +1,9 @@
 """Slow first word detection tests for the curator supervisor."""
 from __future__ import annotations
 
-from typing import Any
-
-import pytest
-
-from tests.curator_fakes import Clock
 from curator.supervisor import (
     first_word_wait_s,
     steps_slow_first_word,
-    SLOW_FIRST_WORD_S,
 )
 
 
@@ -64,7 +58,7 @@ def test_steps_slow_first_word_one_slow() -> None:
         {"type": "user", "text": "continue"},
         {"type": "assistant", "time": {"created": 5000.0, "firstToken": 8000.0}},  # wait only 3s
     ]
-    count, wait1, wait2 = steps_slow_first_word(messages, now, threshold)
+    count, _wait1, _wait2 = steps_slow_first_word(messages, now, threshold)
     assert count == 1  # Only first step exceeds 90s
 
 
@@ -75,7 +69,7 @@ def test_steps_slow_first_word_few_steps() -> None:
     messages = [
         {"type": "assistant", "time": {"created": 0.0, "firstToken": 200000.0}},  # wait 200s
     ]
-    count, wait1, wait2 = steps_slow_first_word(messages, now, threshold)
+    count, _wait1, _wait2 = steps_slow_first_word(messages, now, threshold)
     assert count == 0  # Fewer than 2 steps
 
 
@@ -87,5 +81,5 @@ def test_steps_slow_first_word_no_assistant() -> None:
         {"type": "user", "text": "test"},
         {"type": "user", "text": "more user"},
     ]
-    count, wait1, wait2 = steps_slow_first_word(messages, now, threshold)
+    count, _wait1, _wait2 = steps_slow_first_word(messages, now, threshold)
     assert count == 0  # No assistant steps
