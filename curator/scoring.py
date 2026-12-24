@@ -25,6 +25,11 @@ PRIOR_SCORE = 50.0
 SOURCE_WEIGHT_CAP = 0.5  # one source family may carry at most half the weight
 ESTABLISHED_CONFIDENCE = 0.5
 
+# Provider prefixes for extracting family from native_id
+# Shared by scoring.family_of_route and roster for stealth detection
+_PROVIDER_PREFIXES = ("opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/",
+                       "cohere/", "cline-pass/", "cloudflare-workers-ai/", "local/")
+
 # The seven public kinds. ``small_fix`` is a routing feature, not an eighth kind.
 KINDS = (
     "frontend_ui",
@@ -464,7 +469,7 @@ def family_of_route(route: dict[str, Any]) -> str:
     # Extract family from native_id by stripping known prefixes
     native = str(route.get("native_id") or "")
     family = native.split(":")[0] if ":" in native else native
-    for prefix in ("opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/", "cohere/", "cline-pass/", "cloudflare-workers-ai/", "local/"):
+    for prefix in _PROVIDER_PREFIXES:
         family = family.removeprefix(prefix)
     return family
 

@@ -35,6 +35,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .scoring import (
+    _PROVIDER_PREFIXES,
     STRENGTH_ORDER,
     family_of_route,
     job_track_record,
