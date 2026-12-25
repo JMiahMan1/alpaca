@@ -6,117 +6,123 @@ and an ended room, using a real browser with the own_service marker.
 
 from __future__ import annotations
 
-import json
-import re
 import threading
-import urllib.request
 
 import pytest
-from werkzeug.serving import make_server
+from playwright.sync_api import sync_playwright
 
 pytestmark = pytest.mark.own_service  # opens a local socket (the arcade under test)
 
 import arcade.app as arcade_app  # noqa: E402
+from arcade import jubilee  # noqa: E402
 
 
-def _get_tv_home_client():
-    """Create a test client for the arcade app."""
+@pytest.fixture
+def arcade_server():
+    from werkzeug.serving import make_server
+
     server = make_server("127.0.0.1", 0, arcade_app.app, threaded=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{server.server_port}"
-    return base, server
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    jubilee._clear_rooms()
 
 
-def _page_html(base: str) -> str:
-    """Fetch the /tv-home page and return the HTML body."""
-    resp = urllib.request.urlopen(f"{base}/tv-home")
-    return resp.read().decode("utf-8")
+@pytest.fixture(scope="module")
+def browser():
+    with sync_playwright() as p:
+        found = None
+        for kwargs in ({"channel": "chrome"}, {}):
+            try:
+                found = p.chromium.launch(headless=True, **kwargs)
+                break
+            except Exception:
+                continue
+        if found is None:
+            pytest.skip("No Chrome or Chromium for Playwright")
+        yield found
+        found.close()
 
 
-def _extract_rooms(html: str) -> list:
-    """Extract the room list from the injected JSON in the HTML."""
-    m = re.search(r'__ROOM_CODE__\s*=\s*(\[.*?\])', html)
-    if m:
-        return json.loads(m.group(1))
-    return []
+@pytest.fixture
+def page(arcade_server, browser):
+    context = browser.new_context()
+    pg = context.new_page()
+    yield pg
+    context.close()
 
 
-def _has_waiting_div(html: str) -> bool:
-    """Check if the waiting screen is shown (no rooms or ended)."""
-    return bool(re.search(r'id="waiting".*?<main', html, re.DOTALL))
-
-
-def test_tv_home_no_rooms():
+def test_tv_home_no_rooms(page, arcade_server):
     """With no active rooms, the waiting screen should be shown."""
-    base, server = _get_tv_home_client()
-    try:
-        html = _page_html(base)
-        rooms = _extract_rooms(html)
-        assert rooms == [], f"Expected no rooms, got {rooms}"
-        assert _has_waiting_div(html), "Expected waiting screen when no rooms active"
-    finally:
-        server.shutdown()
+    page.goto(arcade_server + "/tv-home")
+    page.wait_for_selector("#waiting")
+    assert page.locator("#waiting").is_visible()
+    assert page.locator("#game").is_hidden()
 
 
-def test_tv_home_with_party_room():
+def test_tv_home_with_party_room(page, arcade_server):
     """With one active Parable Party room, the room code should appear."""
     from arcade import party
 
-    base, server = _get_tv_home_client()
+    code = party.new_room("test-player", "TEST", "")
     try:
-        # Create a party room
-        code = party.new_room("test-player", "TEST", "")
-        html = _page_html(base)
-        rooms = _extract_rooms(html)
-        assert len(rooms) >= 1, f"Expected at least 1 room, got {rooms}"
-        # The room code should be in the list
-        code_clean = re.sub(r"[^A-Za-z0-9]", "", code).upper()[:8]
-        found = any(r.get("code") == code_clean for r in rooms)
-        assert found, f"Expected room code {code_clean} in {rooms}"
+        page.goto(arcade_server + "/tv-home")
+        page.wait_for_selector("#room-list li")
+        codes = page.locator("#room-list li").all_inner_texts()
+        code_clean = "".join(c for c in code if c.isalnum()).upper()[:8]
+        found = any(code_clean in c for c in codes)
+        assert found, f"Expected room code {code_clean} in {codes}"
     finally:
-        server.shutdown()
-        party._clear_rooms()
+        party.end_room(code, admin=True)
 
 
-def test_tv_home_with_jubilee_room():
+def test_tv_home_with_jubilee_room(page, arcade_server):
     """With one active Jubilee room, the room code should appear."""
-    from arcade import jubilee
-
-    base, server = _get_tv_home_client()
+    code = jubilee._pick_code_unlocked()
     try:
-        # Create a jubilee room
-        jubilee._pick_code_unlocked()
-        # Join the room to make it active
-        html = _page_html(base)
-        rooms = _extract_rooms(html)
-        assert len(rooms) >= 1, f"Expected at least 1 room, got {rooms}"
+        page.goto(arcade_server + "/tv-home")
+        page.wait_for_selector("#room-list li")
+        codes = page.locator("#room-list li").all_inner_texts()
+        assert code in codes or any(code in c for c in codes), f"Expected {code} in {codes}"
     finally:
-        server.shutdown()
         jubilee._clear_rooms()
 
 
-def test_tv_home_multiple_rooms():
+def test_tv_home_multiple_rooms(page, arcade_server):
     """With multiple active rooms, a list should be shown."""
-    from arcade import jubilee, party
+    from arcade import party
 
-    base, server = _get_tv_home_client()
+    party_code = party.new_room("p1", "P1", "")
+    jubilee_code = jubilee._pick_code_unlocked()
     try:
-        # Create a party room
-        party.new_room("p1", "P1", "")
-        # Create a jubilee room
-        jubilee_code = jubilee._pick_code_unlocked()
-        jubilee._new_player("j1", "J1", "ark", None)
-        jubilee._rooms[jubilee_code]["players"]["player1_id"] = jubilee._rooms[jubilee_code]["players"].popitem()[1] if jubilee._rooms[jubilee_code]["players"] else None
-
-        html = _page_html(base)
-        rooms = _extract_rooms(html)
-        assert len(rooms) >= 2, f"Expected at least 2 rooms, got {rooms}"
-
-        # Verify both room types are present
-        party_found = any(r.get("phase", "") == "lobby" for r in rooms[:3])
-        jubilee_found = any(r.get("status", "") == "lobby" for r in rooms[:3])
-        assert party_found or jubilee_found, "Expected at least one party or jubilee room"
+        page.goto(arcade_server + "/tv-home")
+        page.wait_for_selector("#room-list li")
+        lis = page.locator("#room-list li")
+        assert lis.count() >= 2, f"Expected at least 2 rooms, got {lis.count()}"
     finally:
-        server.shutdown()
-        party._clear_rooms()
+        party.end_room(party_code, admin=True)
         jubilee._clear_rooms()
+
+
+def test_tv_home_ended_room(page, arcade_server):
+    """With an ended room, the waiting screen should return."""
+    from arcade import party
+
+    code = party.new_room("test-player", "TEST", "")
+    try:
+        page.goto(arcade_server + "/tv-home")
+        page.wait_for_selector("#room-list li")
+
+        # End the room
+        party.end_room(code, admin=True)
+
+        # Refresh and check waiting screen returns
+        page.reload()
+        page.wait_for_selector("#waiting")
+        assert page.locator("#waiting").is_visible()
+        assert page.locator("#game").is_hidden()
+    finally:
+        try:
+            party.end_room(code, admin=True)
+        except Exception:
+            pass
