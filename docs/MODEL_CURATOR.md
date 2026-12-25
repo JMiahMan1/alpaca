@@ -507,8 +507,8 @@ The orchestrator's own card includes:
 - Privacy respected (private jobs → local routes only)
 - Free routes only
 - Healthy probe state
-- Drops models rated **below the author** for review
-- If none remains, returns empty (waits) — never accepts a weaker reviewer
+- Models rated at least like the author first
+- If none of them can be asked now: at once the household's own model, then the best of the rest. A review never waits for a better model
 
 The old boolean `is_strong_reviewer` (family in `STRONG_REVIEW_FAMILIES`) is no longer used for ranking; `approval_counts` retains its meaning for when a reviewer's approval may finish a job.
 
