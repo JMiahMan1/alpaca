@@ -683,8 +683,11 @@ _TEST_PATTERNS = [
 #: Current file being read while walking a unified diff: `diff --git a/X b/Y`.
 _DIFF_FILE_RE = re.compile(r'^diff --git a/(?P<old>\S+) b/(?P<new>\S+)$')
 
-#: A new CSS rule that hides a page part, with the selector that carries it.
-_CSS_HIDE_RE = re.compile(r"(?P<selector>[^{}\n]*?)\s*\{[^{}]*?(?:display\s*:\s*none|visibility\s*:\s*hidden)", re.IGNORECASE)
+#: A hide declaration inside a CSS rule.
+_CSS_HIDE_DECL_RE = re.compile(r"(?:display\s*:\s*none|visibility\s*:\s*hidden)", re.IGNORECASE)
+
+#: The hunk header `@@ -a,b +c,d @@ <context>`; the context names the enclosing rule.
+_HUNK_HINT_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@\s*(.*)$")
 
 
 def _diff_file_of(line: str) -> str | None:
@@ -706,8 +709,10 @@ def find_lost_tests(git_diff: str, base_sha: str = "", target: str = "", *, cwd:
       nowhere in it (Python ``def test_...``, JavaScript/TypeScript ``it(``/
       ``test(`` names). A test that only moved to another file is added again
       in the same diff, so it is not lost.
-    - ``hidden: <selector> (file)`` for a new ``display: none`` or
-      ``visibility: hidden`` rule in a CSS file.
+    - ``hidden: <selector> (file)`` for a ``display: none`` or
+      ``visibility: hidden`` rule in a CSS file that this diff added. Context
+      lines only supply the enclosing selector; a hide declaration that was
+      already there before the diff is never reported.
 
     Everything is read from the diff text itself, with no model and no extra
     git call, so a large diff costs well under a second. ``base_sha``,
@@ -716,49 +721,72 @@ def find_lost_tests(git_diff: str, base_sha: str = "", target: str = "", *, cwd:
     lost: set[str] = set()
     removed: set[str] = set()
     current_file: str | None = None
-    css_lines: list[str] = []
+    selector: str | None = None
+    added_hide = False
+    hunk_hint = ""
 
-    def flush_css(path: str) -> None:
-        """Read the CSS post-image (context + added lines) for one file."""
-        if not css_lines:
-            return
-        text = "\n".join(css_lines)
-        for match in _CSS_HIDE_RE.finditer(text):
-            selector = " ".join(match.group("selector").split()) or "(inline)"
-            lost.add(f"hidden: {selector} ({path})")
-        css_lines.clear()
+    def flush_rule() -> None:
+        """Emit the rule that just ended when this diff added its hide declaration."""
+        nonlocal selector, added_hide
+        if added_hide and selector:
+            lost.add(f"hidden: {selector} ({current_file or ''})")
+        selector = None
+        added_hide = False
 
     for line in git_diff.splitlines():
         if line.startswith("diff --git "):
-            flush_css(current_file or "")
-            css_lines.clear()
+            flush_rule()
+            hunk_hint = ""
             current_file = _diff_file_of(line)
             continue
-        if line.startswith(("index ", "@@", "--- ", "+++ ")):
+        if line.startswith("@@"):
+            flush_rule()
+            hint = _HUNK_HINT_RE.match(line)
+            hunk_hint = hint.group(1).strip() if hint else ""
+            continue
+        if line.startswith(("index ", "--- ", "+++ ")):
             continue
         path = current_file or ""
-        if line.startswith("-"):
+        if line.startswith("+"):
+            content = line[1:]
+            for pattern in _TEST_PATTERNS:
+                match = pattern.search(content)
+                if match:
+                    removed.discard(match.group(1))
+            if not _is_css(path):
+                continue
+            opening = re.match(r"(?:^|})\s*([^{]+?)\s*\{", content)
+            if opening:
+                flush_rule()
+                selector = " ".join(opening.group(1).split())
+                added_hide = bool(_CSS_HIDE_DECL_RE.search(content))
+            elif _CSS_HIDE_DECL_RE.search(content):
+                # A hide declaration added to the rule open in this hunk. The
+                # selector can sit on a context line, on an earlier added
+                # line, or above the hunk: the header hint names it then.
+                if selector is None:
+                    hint = hunk_hint.rstrip("{").strip()
+                    selector = " ".join(hint.split()) or "(rule above the hunk)"
+                added_hide = True
+            elif content.strip() == "}":
+                flush_rule()
+        elif line.startswith("-"):
             content = line[1:]
             for pattern in _TEST_PATTERNS:
                 match = pattern.search(content)
                 if match:
                     removed.add(match.group(1))
-        elif line.startswith("+"):
-            content = line[1:]
-            # A test added back anywhere in the diff (another file included)
-            # means it moved, not vanished.
-            for pattern in _TEST_PATTERNS:
-                match = pattern.search(content)
-                if match:
-                    removed.discard(match.group(1))
-            if _is_css(path):
-                css_lines.append(content)
         elif line.startswith(" ") and _is_css(path):
-            # Context line in a CSS hunk: carry the enclosing selector so a
-            # rule whose selector is unchanged is still reported when only the
-            # hide declaration is added inside it.
-            css_lines.append(line[1:])
-    flush_css(current_file or "")
+            content = line[1:]
+            opening = re.match(r"(?:^|})\s*([^{]+?)\s*\{", content)
+            if opening:
+                # Context opens the next rule: a hide declaration inside it
+                # predates this diff, so it is never reported on its own.
+                flush_rule()
+                selector = " ".join(opening.group(1).split())
+            elif content.strip() == "}":
+                flush_rule()
+    flush_rule()
 
     lost.update(f"test: {name}" for name in removed)
     return sorted(lost)

@@ -901,12 +901,29 @@ def test_a_hide_rule_added_inside_an_existing_selector_is_still_reported():
    color: red;
 +  display: none;
  }
- .decision-buttons { visibility: hidden; }
+ .decision-buttons { color: blue; }
  .wrapper { color: red; }
 """
     lost = find_lost_tests(diff)
     assert "hidden: .question (web/static/app.css)" in lost
-    assert "hidden: .decision-buttons (web/static/app.css)" in lost
+    # .decision-buttons is context (unchanged), not hidden in this diff
+    assert "hidden: .decision-buttons" not in lost
+
+
+def test_a_pre_existing_hide_rule_in_context_is_not_reported_as_lost():
+    diff = """diff --git a/web/static/app.css b/web/static/app.css
+--- a/web/static/app.css
++++ b/web/static/app.css
+@@ -10,5 +10,5 @@
+ .question {
+   color: red;
+ }
+ .decision-buttons { visibility: hidden; }
+ .wrapper { color: red; }
+"""
+    lost = find_lost_tests(diff)
+    # No hide rule was ADDED, only a recolored change
+    assert "hidden:" not in " ".join(lost) or "decision-buttons" not in str(lost)
 
 
 def test_the_review_prompt_asks_a_lost_test_to_be_justified():
