@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 from datetime import datetime
@@ -452,6 +453,40 @@ class ClineClient:
     Matches the ``HarnessClient`` protocol from ``curator/harness.py``.
     """
 
+    def __init__(self) -> None:
+        # Session id -> RunHandle for the runs this client started, so
+        # interrupt_session can end a real process group instead of guessing
+        # from a database row.
+        self._live_procs: dict[str, RunHandle] = {}
+        self._latest_handle: RunHandle | None = None
+
+    def _register_run(self, session_id: str | None, handle: RunHandle) -> None:
+        sid = str(session_id or "").strip()
+        key = sid or f"pid:{handle.proc.pid}"
+        self._live_procs[key] = handle
+        if not sid:
+            # A run Cline names itself; remember it so a later interrupt of the
+            # newest session id can still find the process (see _find_handle).
+            self._latest_handle = handle
+        self._prune_finished()
+
+    def _prune_finished(self) -> None:
+        for key, handle in list(self._live_procs.items()):
+            if handle.proc.poll() is not None:
+                del self._live_procs[key]
+
+    def _find_handle(self, session_id: str) -> RunHandle | None:
+        self._prune_finished()
+        sid = str(session_id or "").strip()
+        handle = self._live_procs.get(sid)
+        if handle is None and self._latest_handle is not None:
+            # The run was started without a known session id; Cline assigns its
+            # own. The newest process this client started is the only candidate.
+            handle = self._latest_handle
+            if handle.proc.poll() is not None:
+                return None
+        return handle
+
     # ------------------------------------------------------------------
     # Protocol methods
     # ------------------------------------------------------------------
@@ -599,15 +634,36 @@ class ClineClient:
         return []
 
     def interrupt_session(self, session_id: str, *, cwd: str) -> bool:
-        """Stop a running Cline process.
+        """End the process group of the run this client started for *session_id*.
 
-        Cline has no RPC abort channel for headless JSON mode. A session that
-        exists on disk means there may be a live writer; return True so the
-        supervisor can terminate the process group via the run handle.
-        Returns False only when no session file exists at all.
+        Cline has no RPC abort channel for headless JSON mode, so the stop is
+        the process group of the client process ``run()`` launched (kept here in
+        a session id -> process registry). True is returned only when the run's
+        process was still alive and a termination signal was really delivered to
+        its process group; False when this client never started that session's
+        process or the process had already exited (the caller then terminates
+        the RunHandle it holds).
         """
-        row = _load_session_row(session_id) or {}
-        return row.get("status") in ("running", "queued")
+        _ = cwd
+        handle = self._find_handle(session_id)
+        if handle is None:
+            return False
+        if handle.proc.poll() is not None:
+            return False
+        group = handle.pgid or handle.proc.pid
+        sent = False
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(group, sig)
+                sent = True
+            except (ProcessLookupError, PermissionError, OSError):
+                break
+            try:
+                handle.proc.wait(timeout=2.0)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        return sent
 
     def delete_session(self, session_id: str, *, cwd: str) -> bool:
         """Remove a Cline session from the registry and filesystem.
@@ -745,7 +801,9 @@ class ClineClient:
         # Close our copy of the log handle; the process keeps it open.
         with contextlib.suppress(OSError):
             lhs_open.close()
-        return RunHandle(proc=proc, log_path=str(lhs) if lhs else None)
+        handle = RunHandle(proc=proc, log_path=str(lhs) if lhs else None)
+        self._register_run(session_id, handle)
+        return handle
 
     def sessions_in_worktree(self, worktree: str, *, cwd: str | None = None) -> list[dict[str, Any]]:
         """List sessions whose canonical directory matches *worktree*."""

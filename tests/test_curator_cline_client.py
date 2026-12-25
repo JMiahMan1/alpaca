@@ -359,6 +359,48 @@ def test_stop_terminates_hanging_run(monkeypatch, tmp_path):
     assert handle.proc.poll() is not None
 
 
+def test_interrupt_session_ends_the_real_sleeping_child(monkeypatch, tmp_path):
+    _setup_fake(monkeypatch, tmp_path, "hang", session_id="sess_stop_1")
+    client = ClineClient()
+    log = tmp_path / "run.log"
+    handle = client.run(
+        "openrouter/test-model",
+        "hello",
+        cwd=str(tmp_path),
+        log_path=log,
+        session_id="sess_stop_1",
+    )
+    time.sleep(0.2)
+    assert handle.proc.poll() is None  # a real sleeping child is alive
+    assert client.interrupt_session("sess_stop_1", cwd=str(tmp_path)) is True
+    # The signal really reached the child.
+    assert handle.proc.wait(timeout=5) is not None
+    assert handle.proc.poll() is not None
+
+
+def test_interrupt_session_false_for_unknown_session(monkeypatch, tmp_path):
+    _setup_fake(monkeypatch, tmp_path, "good")
+    client = ClineClient()
+    # This client never started a process for that session id.
+    assert client.interrupt_session("no_such_session", cwd=str(tmp_path)) is False
+
+
+def test_interrupt_session_false_after_exit(monkeypatch, tmp_path):
+    _setup_fake(monkeypatch, tmp_path, "good", session_id="sess_done_1")
+    client = ClineClient()
+    log = tmp_path / "run.log"
+    handle = client.run(
+        "openrouter/test-model",
+        "hello",
+        cwd=str(tmp_path),
+        log_path=log,
+        session_id="sess_done_1",
+    )
+    handle.proc.wait(timeout=5)
+    # The run already exited: nothing to signal, no false success.
+    assert client.interrupt_session("sess_done_1", cwd=str(tmp_path)) is False
+
+
 def test_session_history_messages_and_tokens(monkeypatch, tmp_path):
     _setup_fake(monkeypatch, tmp_path, "good", session_id="sess_hist_1")
     client = ClineClient()
