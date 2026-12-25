@@ -75,6 +75,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, fields
 from datetime import UTC, datetime
@@ -122,7 +123,9 @@ from .history_reader import IMPORTED_HARNESSES, find_harness_session
 from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
+from .probes import DIRECT_PROBE_MAX_CONCURRENT
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route, write_fixup_brief
+from .router import MAX_COOLDOWN_S
 from .scheduler import DISPATCH_RESCAN_S, JobDispatcher, urgency
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
 from .sessions import interrupt_leftovers
@@ -1063,11 +1066,8 @@ def create_app(
         threading.Thread(
             target=maintenance_loop, args=(stop_sweep, 1.0), name="curator-maintenance", daemon=True
         ).start()
-        # Background availability loop (section 7 of brief): keeps live availability
-        # table for EVERY free or free-tier model of EVERY provider.
-        # Off unless set: its checks are not yet limited by an account's daily
-        # allowance, so on small free accounts they would use up what jobs need.
-        avail_s = int(os.environ.get("CURATOR_AVAILABILITY_S") or 0)
+        # Asks closed free models again, so that no guessed cooldown keeps one out.
+        avail_s = int(os.environ.get("CURATOR_AVAILABILITY_S", "60") or 0)
         if avail_s > 0:
             threading.Thread(
                 target=availability_loop, args=(stop_sweep, avail_s), name="curator-availability", daemon=True
@@ -1917,16 +1917,14 @@ def create_app(
         *,
         now: float | None = None,
     ) -> float:
-        """One pass of the availability loop. Returns the new catalog stamp.
+        """One pass of asking the closed free models again. Returns the new catalog stamp.
 
-        Split out from ``availability_loop`` so a test can run exactly one pass
-        with injected route state and prove a waiting job is woken when a route
-        comes back. Never blocks the request path: it only probes providers and
-        touches the dispatcher's queue.
+        Most cooldowns are guesses and even a stated one can end early, so a model that is
+        cooling down is asked one short question after 1, 2, 4 and 8 minutes. An answer ends
+        its cooldown and wakes the jobs that can use it. Open models are not asked: that would
+        only spend what jobs need. Models never asked before are asked once.
         """
         now = time.time() if now is None else now
-
-        # Every 6 hours: refresh provider model lists
         if now - last_catalog_refresh >= 6 * 3600:
             try:
                 curator.refresh_catalog()
@@ -1934,147 +1932,61 @@ def create_app(
             except Exception:
                 log.exception("availability loop catalog refresh failed")
 
-        # Check if any jobs are waiting (affects check cadence)
-        waiting_jobs = curator.store.fetchone("SELECT 1 FROM jobs WHERE state='queued' LIMIT 1") is not None
-        check_cadence = 5 * 60 if waiting_jobs else 15 * 60  # 5 min if jobs waiting, else 15 min
-
-        # Get all free and free-tier routes (not local_proxy, not tombstoned)
-        routes = curator.catalog.routes()
-        free_routes = [
-            r for r in routes
-            if (r.get("free") or r.get("free_tier"))
-            and r.get("provider_id") != "local_proxy"
-            and not r.get("tombstoned")
-        ]
-
-        # Track how many checks we've done per provider this tick (max 3 to avoid burst)
-        provider_checks_this_tick: dict[str, int] = {}
-        # Track which quota_groups (accounts) we've checked this cycle
-        checked_quota_groups: set[str] = set()
-
-        # Group routes by quota_group and find the one checked longest ago (oldest next_check)
-        routes_by_quota: dict[str, list[dict[str, Any]]] = {}
-        for route in free_routes:
-            quota_group = route.get("quota_group") or f"quota:{route.get('provider_id') or ''}"
-            routes_by_quota.setdefault(quota_group, []).append(route)
-
-        # For each quota_group, pick the route with the oldest next_check time
-        routes_to_check: list[dict[str, Any]] = []
-        for group_routes in routes_by_quota.values():
-            # Filter to only routes that are due (now >= next_check)
-            due_routes = [
-                r for r in group_routes
-                if now >= route_next_check.get(str(r.get("id")), 0)
-            ]
-            if not due_routes:
+        due: list[dict[str, Any]] = []
+        by_hand: set[str] = set()  # Accounts asked through their program: one model each pass.
+        cooling = {
+            str(row["route_id"]): iso_to_epoch(row["cooldown_until"]) or 0.0
+            for row in curator.store.fetchall("SELECT route_id, cooldown_until FROM route_health WHERE cooldown_until IS NOT NULL")
+        }
+        for route in curator.catalog.routes():
+            route_id = str(route["id"])
+            if not (route.get("free") or route.get("free_tier")) or route.get("tombstoned"):
                 continue
-            # Pick the one checked longest ago (smallest next_check)
-            oldest_route = min(due_routes, key=lambda r: route_next_check.get(str(r.get("id")), 0))
-            routes_to_check.append(oldest_route)
-
-        for route in routes_to_check:
-            # Check if it's time to check this route (redundant but safe)
-            route_id = str(route.get("id"))
-            next_check = route_next_check.get(route_id, 0)
-            if now < next_check:
+            if route.get("provider_id") == "local_proxy" or route.get("privacy_class") == "local":
                 continue
-
-            # Cap per-provider checks per tick to avoid burst
-            provider = str(route.get("provider_id") or "")
-            if provider_checks_this_tick.get(provider, 0) >= 3:
-                # Schedule this route for later in the cycle
-                route_next_check[route_id] = now + random.uniform(0, check_cadence)
+            if cooling.get(route_id, 0.0) <= now and route.get("direct_probe_at"):
+                route_next_check.pop(route_id, None)
+                route_next_check.pop("gap:" + route_id, None)
                 continue
-
-            # One check per quota_group (account) per cycle
-            quota_group = route.get("quota_group") or f"quota:{provider}"
-            if quota_group in checked_quota_groups:
-                route_next_check[route_id] = now + check_cadence + random.uniform(0, 30)
+            if now < route_next_check.get(route_id, 0.0):
                 continue
+            if curator.probes._get_provider_endpoint_and_key(str(route.get("provider_id") or "")) is None:
+                group = str(route.get("quota_group") or route.get("provider_id"))
+                if group in by_hand:
+                    continue
+                by_hand.add(group)
+            due.append(route)
 
-            # Skip if free_tier_paid_only_at is fresh (within 24h)
-            paid_only_at = route.get("free_tier_paid_only_at")
-            if route.get("free_tier") and paid_only_at:
-                try:
-                    marked = datetime.fromisoformat(str(paid_only_at).replace("Z", "+00:00")).timestamp()
-                    if now - marked < 86400:
-                        route_next_check[route_id] = marked + 86400 + random.uniform(0, 60)
-                        continue
-                except ValueError:
-                    pass
-
-            # Run probe: direct if endpoint configured, else harness probe
+        def ask(route: dict[str, Any]) -> tuple[dict[str, Any], str]:
             try:
-                route_row = curator.store.fetchone("SELECT * FROM routes WHERE id=?", (route_id,))
-                if route_row:
-                    provider = str(route_row.get("provider_id") or "")
-                    has_endpoint = curator.probes._get_provider_endpoint_and_key(provider) is not None
-                    if has_endpoint:
-                        outcome = curator.probes.probe_direct_text(route_row)
-                    else:
-                        # No endpoint configured (e.g., freepi, duckai) - use harness probe
-                        outcome = curator.probes.probe_text(route_row)
-                    state = outcome.state
-
-                    # If closed model just opened, wake up waiting jobs that may use this route
-                    if state == "ok":
-                        # The route's capacity group(s)
-                        route_quota_group = route_row.get("quota_group") or f"quota:{route_row.get('provider_id')}"
-                        route_account_group = f"account:{route_row.get('provider_id')}" if route_row.get("provider_id") else ""
-                        route_groups = {g for g in (route_quota_group, route_account_group) if g}
-
-                        # Check all queued jobs, not just those with matching requested_model
-                        queued_jobs = curator.store.fetchall(
-                            "SELECT id FROM jobs WHERE state='queued'"
-                        )
-                        for job in queued_jobs:
-                            job_row = curator.store.fetchone("SELECT * FROM jobs WHERE id=?", (job["id"],))
-                            if not job_row:
-                                continue
-                            # Compute eligible groups for this job
-                            job_groups = set(eligible_groups(curator, request_from_row(job_row)))
-                            # If any of the route's groups is in the job's eligible groups, wake it
-                            if route_groups & job_groups:
-                                jobs_pool.update_groups(
-                                    job["id"],
-                                    list(job_groups)
-                                )
-
-                    # Schedule next check based on state
-                    if state in {"quota_exhausted", "capacity_limited", "rate_limited"} and outcome.reset_at:
-                        route_next_check[route_id] = outcome.reset_at + random.uniform(0, 60)
-                    else:
-                        route_next_check[route_id] = now + check_cadence + random.uniform(0, 30)
-
-                    # Track provider check count and quota_group
-                    provider_checks_this_tick[provider] = provider_checks_this_tick.get(provider, 0) + 1
-                    checked_quota_groups.add(quota_group)
-
+                if curator.probes._get_provider_endpoint_and_key(str(route.get("provider_id") or "")) is not None:
+                    return route, str(curator.probes.probe_direct_text(route).state)
+                outcome = curator.probes.probe_text(route)
+                curator.probes.record_direct(str(route["id"]), "text", outcome)
+                return route, str(outcome.state)
             except Exception:
-                log.exception("availability loop probe failed for route %s", route_id)
-                # On error, schedule retry with backoff
-                route_next_check[route_id] = now + 60
+                log.exception("asking model %s again failed", route["id"])
+                return route, "probe_failed"
 
+        opened: set[str] = set()
+        with ThreadPoolExecutor(max_workers=DIRECT_PROBE_MAX_CONCURRENT) as pool:
+            for route, state in pool.map(ask, due):
+                route_id = str(route["id"])
+                gap = min(route_next_check.get("gap:" + route_id, 30.0) * 2, MAX_COOLDOWN_S)
+                route_next_check["gap:" + route_id] = gap
+                route_next_check[route_id] = now + gap
+                if state == "ok":
+                    provider = str(route.get("provider_id") or "")
+                    opened |= {str(route.get("quota_group") or f"quota:{provider}"), f"account:{provider}"}
+        if opened:
+            for job in curator.store.fetchall("SELECT * FROM jobs WHERE state='queued'"):
+                groups = eligible_groups(curator, request_from_row(job))
+                if opened & set(groups):
+                    jobs_pool.update_groups(job["id"], list(groups))
         return last_catalog_refresh
 
     def availability_loop(stop: threading.Event, interval: int) -> None:
-        """Background availability loop (section 7 of brief).
-
-        Keeps a live availability table for EVERY free or free-tier model of EVERY provider:
-        - Direct check of open models every 15 minutes, closed ones at reset time, else 15 min (5 min while job waits)
-        - Spread out so no provider gets a burst
-        - Use cheapest request, count checks against small daily quotas (one check per account, not per model, when account-wide limit)
-        - Real job results update at once: success = open, 429 = closed until reset
-        - Every 6 hours read each provider's model list: new models added and checked, removed ones tombstoned
-        - Two slow or missing answers in a row = "slow", ranked below models that answer, not removed
-        - Router picks only from this table. Record older than 30 min = unknown and checked before use.
-        - When a closed model opens, waiting jobs are started at once.
-
-        The loop wakes every 60 seconds (or the configured interval if smaller) and lets
-        the per-route due times in route_next_check decide which routes to probe. This
-        ensures the 5-minute cadence while jobs wait is respected regardless of the
-        configured CURATOR_AVAILABILITY_S.
-        """
+        """Ask the closed free models again, once a minute (or ``interval`` if shorter)."""
 
         # Initial staggered start: spread first checks over first 60 seconds
         wake_interval = min(interval, 60)

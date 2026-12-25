@@ -87,8 +87,8 @@ class TestDirectProbeWithFakeServer:
                 "status": 200,
                 "body": '{"choices": [{"message": {"content": "OK"}}]}',
             }
-            monkeypatch.setenv("GOOGLE_BASE_URL", fake_server)
-            monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+            monkeypatch.setenv("GEMINI_BASE_URL", fake_server)
+            monkeypatch.setenv("GEMINI_API_KEY", "test-key")
             runner = ProbeRunner(store)
             outcome = runner.probe_direct_text(route)
             assert outcome.state == "ok"
@@ -150,8 +150,8 @@ class TestDirectProbeWithFakeServer:
                 "status": 429,
                 "body": '{"error": {"message": "retry in 9h51m"}}',
             }
-            monkeypatch.setenv("GOOGLE_BASE_URL", fake_server)
-            monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+            monkeypatch.setenv("GEMINI_BASE_URL", fake_server)
+            monkeypatch.setenv("GEMINI_API_KEY", "test-key")
             runner = ProbeRunner(store)
             outcome = runner.probe_direct_text(route)
             assert outcome.state == "quota_exhausted"
@@ -169,8 +169,8 @@ class TestDirectProbeWithFakeServer:
                 "status": 503,
                 "body": '{"error": {"message": "high demand, please retry later"}}',
             }
-            monkeypatch.setenv("GOOGLE_BASE_URL", fake_server)
-            monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+            monkeypatch.setenv("GEMINI_BASE_URL", fake_server)
+            monkeypatch.setenv("GEMINI_API_KEY", "test-key")
             runner = ProbeRunner(store)
             outcome = runner.probe_direct_text(route)
             assert outcome.state == "capacity_limited"
@@ -211,8 +211,8 @@ class TestDirectProbeWithFakeServer:
                 "status": 404,
                 "body": '{"error": {"message": "model no longer available"}}',
             }
-            monkeypatch.setenv("GOOGLE_BASE_URL", fake_server)
-            monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+            monkeypatch.setenv("GEMINI_BASE_URL", fake_server)
+            monkeypatch.setenv("GEMINI_API_KEY", "test-key")
             runner = ProbeRunner(store)
             outcome = runner.probe_direct_text(route)
             assert outcome.state == "unavailable"
@@ -229,8 +229,8 @@ class TestDirectProbeWithFakeServer:
                 "status": 402,
                 "body": '{"error": {"message": "billing is required for this model"}}',
             }
-            monkeypatch.setenv("GOOGLE_BASE_URL", fake_server)
-            monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+            monkeypatch.setenv("GEMINI_BASE_URL", fake_server)
+            monkeypatch.setenv("GEMINI_API_KEY", "test-key")
             runner = ProbeRunner(store)
             outcome = runner.probe_direct_text(route)
             assert outcome.state == "paid_only"
@@ -241,8 +241,8 @@ class TestDirectProbeWithFakeServer:
             thread.join(timeout=2)
 
     def test_direct_probe_connection_error(self, store, route, monkeypatch):
-        monkeypatch.setenv("GOOGLE_BASE_URL", "http://127.0.0.1:9999")
-        monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+        monkeypatch.setenv("GEMINI_BASE_URL", "http://127.0.0.1:9999")
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
         runner = ProbeRunner(store)
         outcome = runner.probe_direct_text(route)
         assert outcome.state == "probe_failed"
@@ -257,8 +257,8 @@ class TestDirectProbeWithFakeServer:
                 "delay": 1.0,
             }
             monkeypatch.setattr("curator.probes.DIRECT_PROBE_TIMEOUT_S", 0.3)
-            monkeypatch.setenv("GOOGLE_BASE_URL", fake_server)
-            monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+            monkeypatch.setenv("GEMINI_BASE_URL", fake_server)
+            monkeypatch.setenv("GEMINI_API_KEY", "test-key")
             runner = ProbeRunner(store)
             outcome = runner.probe_direct_text(route)
             assert outcome.state == "probe_failed"
@@ -269,8 +269,8 @@ class TestDirectProbeWithFakeServer:
             thread.join(timeout=2)
 
     def test_probe_failed_does_not_demote_route(self, store, route, monkeypatch):
-        monkeypatch.setenv("GOOGLE_BASE_URL", "http://127.0.0.1:9999")
-        monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+        monkeypatch.setenv("GEMINI_BASE_URL", "http://127.0.0.1:9999")
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
         runner = ProbeRunner(store)
         outcome = runner.probe_direct_text(route)
         assert outcome.state == "probe_failed"
@@ -289,8 +289,8 @@ class TestDirectProbeWithFakeServer:
                 "status": 200,
                 "body": '{"choices": [{"message": {"content": "OK"}}]}',
             }
-            monkeypatch.setenv("GOOGLE_BASE_URL", fake_server)
-            monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+            monkeypatch.setenv("GEMINI_BASE_URL", fake_server)
+            monkeypatch.setenv("GEMINI_API_KEY", "test-key")
             runner = ProbeRunner(store)
             outcome = runner.probe_direct_text(route)
             assert outcome.state == "ok"
