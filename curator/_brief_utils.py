@@ -4,8 +4,8 @@ import re
 
 from .self_recovery import CONTINUE_MARK
 
-# Documented default step size (points per step). Configured via settings store
-# key `curator.step_size` or CURATOR_STEP_SIZE env; not a silent fallback.
+# Points per step when neither the settings store key `curator.step_size` nor
+# CURATOR_STEP_SIZE says otherwise.
 DEFAULT_STEP_SIZE = 3
 STEP_SIZE_SETTING_KEY = "curator.step_size"
 STEP_SIZE_ENV = "CURATOR_STEP_SIZE"

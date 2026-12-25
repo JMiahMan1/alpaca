@@ -299,50 +299,27 @@ CONTEXT_LIMIT_RE = re.compile(
 
 
 def resolve_step_size(store: Any = None) -> int:
-    """Resolve the brief step size from configuration.
+    """How many points of a brief one step holds.
 
-    Resolution order: settings/config store (maintenance_state key
-    ``curator.step_size``) then CURATOR_STEP_SIZE environment variable.
-    Logs the source it used. Fails fast when unavailable; the documented
-    default is DEFAULT_STEP_SIZE and belongs in configuration, not as an
-    inline fallback.
+    The settings store (``curator.step_size``) first, then ``CURATOR_STEP_SIZE``, then
+    DEFAULT_STEP_SIZE. A missing or unusable setting never stops a job: on December 25, 2026
+    every job started after an update ended with "Step size is not configured".
     """
-    source = None
-    raw = ""
+    found: list[tuple[str, Any]] = []
     if store is not None:
         try:
-            stored = store.maintenance_get(STEP_SIZE_SETTING_KEY)
+            found.append((f"settings store key {STEP_SIZE_SETTING_KEY}", store.maintenance_get(STEP_SIZE_SETTING_KEY)))
         except Exception as exc:
-            raise RuntimeError(
-                f"Could not read step size setting {STEP_SIZE_SETTING_KEY!r} from the settings store: {exc}"
-            ) from exc
-        if stored is not None and str(stored).strip():
-            raw = str(stored).strip()
-            source = f"settings store key {STEP_SIZE_SETTING_KEY}"
-    if not raw:
-        env_raw = os.environ.get(STEP_SIZE_ENV, "").strip()
-        if env_raw:
-            raw = env_raw
-            source = f"env {STEP_SIZE_ENV}"
-    if not raw or source is None:
-        raise RuntimeError(
-            f"Step size is not configured. Set settings store key {STEP_SIZE_SETTING_KEY!r} "
-            f"or env {STEP_SIZE_ENV} to a positive integer (documented default {DEFAULT_STEP_SIZE})."
-        )
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise RuntimeError(
-            f"Step size from {source} is not a valid integer: {raw!r}; "
-            f"expected a positive integer (documented default {DEFAULT_STEP_SIZE})."
-        ) from exc
-    if value <= 0:
-        raise RuntimeError(
-            f"Step size from {source} must be a positive integer, got {value!r} "
-            f"(documented default {DEFAULT_STEP_SIZE})."
-        )
-    log.info("step_size resolved from %s value=%d", source, value)
-    return value
+            log.warning("step size setting could not be read: %s", exc)
+    found.append((f"env {STEP_SIZE_ENV}", os.environ.get(STEP_SIZE_ENV)))
+    for source, raw in found:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        if text.isascii() and text.isdigit() and int(text) > 0:
+            return int(text)
+        log.warning("step size from %s is no positive whole number: %r; not used", source, text)
+    return DEFAULT_STEP_SIZE
 
 
 def _resolve_job_step_size(job: dict[str, Any], store: Any = None) -> int:
@@ -364,11 +341,7 @@ def _resolve_job_step_size(job: dict[str, Any], store: Any = None) -> int:
                 job["step_size"] = int(resolved)
                 log.info("job step_size backfilled job_id=%s step_size=%s", job_id, int(resolved))
             return int(resolved)
-        raise RuntimeError(
-            f"job {job.get('id')!r} has no step_size. "
-            f"Set {STEP_SIZE_ENV} (documented default {DEFAULT_STEP_SIZE}) or settings store key "
-            f"{STEP_SIZE_SETTING_KEY!r} and create jobs through a path that resolves and stores step_size."
-        )
+        return resolve_step_size()
     try:
         value = int(raw)
     except (TypeError, ValueError) as exc:

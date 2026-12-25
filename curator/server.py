@@ -239,6 +239,9 @@ class JobQueue:
                 log.exception("curator job crashed")
 
 
+# How often a job may end through the curator's own fault before it stays failed.
+CRASHED_TRIES = 3
+
 JobRunner = Callable[[CuratorAPI, RunRequest, str], Any]
 
 # Body of POST /api/jobs/{job_id}/review. Pydantic refuses other decisions and
@@ -1436,6 +1439,36 @@ def create_app(
         )
         return True
 
+    def reopen_crashed() -> None:
+        """Queue again what ended in the last day only because the curator itself broke.
+
+        An update once needed a setting nobody had: two jobs with good work ended as failed and
+        stayed so after the repair. A start is when a repaired version arrives. Not more than
+        CRASHED_TRIES times, and not when another job has the worktree by now.
+        """
+        since = epoch_to_iso(time.time() - 86400.0)
+        for row in curator.store.fetchall(
+            "SELECT id, worktree FROM jobs WHERE state='failed' AND updated_at>=? ORDER BY created_at", (since,)
+        ):
+            job_id = str(row["id"])
+            ends = curator.store.fetchall(
+                "SELECT payload_json FROM job_events WHERE job_id=? AND type='FAILED' ORDER BY rowid DESC", (job_id,)
+            )
+            crashed = [json.loads(end["payload_json"] or "{}").get("reason") == "crashed" for end in ends]
+            if not crashed or not crashed[0] or sum(crashed) >= CRASHED_TRIES:
+                continue
+            taken = curator.store.fetchone(
+                "SELECT id FROM jobs WHERE worktree=? AND id<>? AND created_at>"
+                "(SELECT created_at FROM jobs WHERE id=?) LIMIT 1",
+                (row["worktree"], job_id, job_id),
+            )
+            if taken is not None:
+                continue
+            curator.store.execute(
+                "UPDATE jobs SET state='queued', updated_at=? WHERE id=? AND state='failed'", (utc_now_iso(), job_id)
+            )
+            curator.supervisor.emit(job_id, "CRASHED_JOB_REOPENED", {"job_id": job_id, "crashes": sum(crashed)})
+
     def resume_interrupted() -> list[str]:
         """Queue again the jobs a restart cut off.
 
@@ -1466,6 +1499,7 @@ def create_app(
             " WHERE b.job_id=attempts.job_id AND b.started_at > attempts.started_at), '9')), started_at))"
             " WHERE ended_at IS NULL"
         )
+        reopen_crashed()
         rows = curator.store.fetchall(
             f"SELECT {resume_columns}, m.job_id IS NOT NULL AS drained FROM jobs j"
             " LEFT JOIN maintenance_jobs m ON m.job_id=j.id"
