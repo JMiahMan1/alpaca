@@ -335,6 +335,9 @@ AUTONOMY_NOTE = (
     " Your turn is over only when the work is committed and the report is written."
     "\nYou may write only inside this job's worktree folder. Put packages in this folder's own .venv or node_modules;"
     " a refused write outside the worktree is not fatal, so do not end the job because of it."
+    # Dec 2026: a job of some 300 lines came back as 2,000, because whole files had gone through a formatter.
+    "\nChange only lines the task needs. Never run a formatter (ruff format, black, prettier) over a file that was"
+    " there before: it hides the real change and conflicts with everybody else's work."
 )
 
 _QUESTION_RE = re.compile(
