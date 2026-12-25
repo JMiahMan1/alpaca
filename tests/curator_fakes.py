@@ -170,8 +170,7 @@ class FakeHarness:
             loc = session.get("location") or {}
             if loc.get("directory") == cwd:
                 result.append(session)
-        # Fallback: tests may not know the exact detached review worktree path.
-        return result if result else list(self.sessions)
+        return result
 
     def all_messages(self, session_id: str, *, cwd: str) -> list[dict[str, Any]]:
         """Return stored chat history as message dicts with type/content/outcome."""

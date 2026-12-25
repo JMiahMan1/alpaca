@@ -4060,12 +4060,14 @@ class CuratorAPI(WorkTallyMixin):
                     )
                     tried.append({"model": reviewer_model, "error": "unparseable"})
                     continue
+                # Capture the review session after the verdict is parsed so a
+                # normal first review can be re-asked in that same session.
+                if not session_id:
+                    session_id, _failed = self._unfinished_review(effective_worktree, review_began)
                 # An approval that leaves a lost test or a hidden page part unmentioned
                 # is not accepted: the same reviewer is asked once more with that list.
                 lost = list(ctx.get("lost") or [])
                 if verdict["verdict"] == "approved" and lost and verdict_mentions_lost(verdict, lost):
-                    if not session_id:
-                        session_id, _failed = self._unfinished_review(effective_worktree, review_began)
                     self.store.append_event(
                         job_id, "AI_REVIEW_ASKED_AGAIN", {"reviewer_model": reviewer_model, "lost": lost}
                     )

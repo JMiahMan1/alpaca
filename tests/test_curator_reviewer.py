@@ -1054,21 +1054,22 @@ def test_a_normal_review_reasks_in_the_same_session_when_lost_entries_are_ignore
         api_mod, "rank_reviewer_routes", lambda curator, job, *, limit=MAX_REVIEWER_ATTEMPTS: [route]
     )
 
-    # The normal review runs through harness_executor (no session_id). The re-ask
-    # must reuse the same review session via harness.probe(session_id=...).
-    def executor(harness, worktree):
+    harness = FakeHarness(worktree=wt)
+    review_session = "review-session-1"
+
+    # The normal review runs through harness_executor (no session_id). The session
+    # appears during that review, not pre-registered before the job starts.
+    def executor(client, worktree):
         def run(model, prompt, timeout, cwd):
+            if not any(s["id"] == review_session for s in client.sessions):
+                client.add_session(review_session, directory=cwd, updated_epoch=time.time() + 30)
+                client.chat_history[review_session] = [
+                    {"type": "assistant", "content": "I reviewed the diff.", "outcome": "completed"}
+                ]
             return '{"verdict": "approved", "summary": "all good", "issues": []}'
         return run
 
     monkeypatch.setattr(probes, "harness_executor", executor)
-
-    harness = FakeHarness(worktree=wt)
-    review_session = "review-session-1"
-    harness.add_session(review_session, directory=wt, updated_epoch=time.time() + 30)
-    harness.chat_history[review_session] = [
-        {"type": "assistant", "content": "I reviewed the diff.", "outcome": "completed"}
-    ]
     harness.probe_responses = [
         CommandResult(
             ["probe"],
@@ -1082,6 +1083,7 @@ def test_a_normal_review_reasks_in_the_same_session_when_lost_entries_are_ignore
     curator = CuratorAPI(store, harness=harness)
     result = curator.ai_review_job(job_id, auto_fixup=False)
 
+    # The re-ask must reuse the review session captured after the normal review.
     assert len(harness.probes) == 1
     _model, prompt, session_id = harness.probes[0]
     assert session_id == review_session
