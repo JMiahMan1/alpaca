@@ -768,7 +768,6 @@ def _migration_023(conn: sqlite3.Connection) -> None:
     # check_results_json column on the jobs table (used by supervisor.verify_completion).
     import contextlib as _cl
     import sqlite3 as _sq
-
     with _cl.suppress(_sq.OperationalError):
         conn.execute("ALTER TABLE jobs ADD COLUMN check_results_json TEXT")
     # review_locks table (used by acquire_review_lock, release_review_lock, is_review_locked).
