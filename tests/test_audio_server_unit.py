@@ -1217,3 +1217,75 @@ def test_another_fault_of_the_speech_model_is_not_hidden():
 
     with pytest.raises(RuntimeError, match="bad voice"):
         audio._speak(broken, "Hello")
+
+
+class _CardPipe:
+    """A voice on one card: every sentence becomes one array holding its number."""
+
+    def __init__(self, card: int):
+        self.model = types.SimpleNamespace(device=types.SimpleNamespace(type="cuda", index=card))
+        self.said: list[int] = []
+
+    def __call__(self, text, **_options):
+        time.sleep(0.01)
+        self.said.append(int(text))
+        return [_Result(np.array([int(text)], dtype=np.float32))]
+
+
+class _HelperStub:
+    """The other card's process, without a process."""
+
+    def __init__(self, card: int, full: bool = False):
+        self.card, self.said, self.full, self.stopped = card, [], full, False
+
+    def alive(self):
+        return not self.stopped
+
+    def wait_ready(self, wanted):
+        return wanted()
+
+    def say(self, text, _options):
+        time.sleep(0.01)
+        if self.full:
+            raise audio.tts_helper.HelperGone("CUDA out of memory")
+        self.said.append(int(text))
+        return [np.array([int(text)], dtype=np.float32)]
+
+    def stop(self):
+        self.stopped = True
+
+
+def _two_cards(monkeypatch, second, free_mb=8000):
+    cuda = types.SimpleNamespace(is_available=lambda: True, device_count=lambda: 2, empty_cache=lambda: None)
+    monkeypatch.setattr(audio, "_torch", lambda: types.SimpleNamespace(cuda=cuda))
+    monkeypatch.setattr(audio, "DEVICE", "cuda")
+    monkeypatch.setitem(audio._state, "tts_helpers", {})
+    monkeypatch.setattr(audio.tts_helper, "free_mb", lambda card: free_mb)
+    monkeypatch.setattr(audio.tts_helper, "Helper", lambda card, model: second)
+
+
+def test_every_card_speaks_part_of_a_long_text_and_the_order_stays(monkeypatch):
+    first, second = _CardPipe(0), _HelperStub(1)
+    _two_cards(monkeypatch, second)
+    sounds = audio._speak_all(first, [str(n) for n in range(12)])
+    assert [int(sound[0][0]) for sound in sounds] == list(range(12))
+    assert first.said and second.said and sorted(first.said + second.said) == list(range(12))
+
+
+def test_one_sentence_or_a_full_second_card_needs_one_voice(monkeypatch):
+    first, second = _CardPipe(0), _HelperStub(1)
+    _two_cards(monkeypatch, second)
+    audio._speak_all(first, ["1"])
+    _two_cards(monkeypatch, second, free_mb=300)
+    audio._speak_all(first, ["2", "3"])
+    assert first.said == [1, 2, 3] and not second.said
+
+
+def test_a_helper_whose_card_fills_up_loses_no_sentence(monkeypatch):
+    first = _CardPipe(0)
+    second = _HelperStub(1, full=True)
+    _two_cards(monkeypatch, second)
+    sounds = audio._speak_all(first, [str(n) for n in range(6)])
+    assert [int(sound[0][0]) for sound in sounds] == list(range(6))
+    assert second.stopped, "its process ends, so the card is free again"
+    assert audio._speakers(first, 1) == [first] and audio._state["tts_helpers"] == {}

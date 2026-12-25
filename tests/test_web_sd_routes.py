@@ -641,3 +641,27 @@ def test_a_flyer_that_is_full_gets_a_strip_and_stays_whole():
     assert out.width == flyer.width and out.height > flyer.height
     assert ImageChops.difference(out.crop((0, 0, *flyer.size)), flyer).getbbox() is None
     assert out.getpixel((2, out.height - 2)) == (20, 20, 60), "the strip has the colour of the flyer"
+
+
+# --- /api/sd/loras ------------------------------------------------------------
+
+
+def test_the_loras_of_a_model_are_asked_for_by_its_name(client):
+    http = _upstream({"loras": [], "most_at_once": 4})
+    with _patched(http):
+        resp = client.get("/api/sd/loras?model=qwen-image-edit-2511")
+    assert resp.status_code == 200 and resp.get_json()["most_at_once"] == 4
+    assert http.get.call_args.kwargs["params"] == {"model": "qwen-image-edit-2511"}
+
+
+def test_adding_a_lora_passes_the_refusal_on_and_waits_for_large_files(client):
+    http = _upstream({"detail": "This file is not a LoRA."}, 400)
+    with _patched(http) as asked:
+        resp = client.post("/api/sd/loras", json={"link": "https://huggingface.co/a/b/resolve/main/x.safetensors"})
+    assert resp.status_code == 400 and resp.get_json()["detail"] == "This file is not a LoRA."
+    assert asked.timeout.read >= 1800
+
+
+def test_loras_unreachable_is_a_503(client):
+    with _patched(_dead(RuntimeError("gone"))):
+        assert client.get("/api/sd/loras").status_code == 503

@@ -86,19 +86,23 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import __version__, leftovers, self_recovery
+from . import __version__, landing, leftovers, self_recovery
 from .api import (
     HARNESS_NAMES,
+    HARNESS_REGISTRY,
     LOG_TAIL_DEFAULT,
     OVERVIEW_DEFAULT_LIMIT,
     PROBE_TIERS,
     TITLE_MAX_CHARS,
     CuratorAPI,
     LocalProbeBusy,
+    RejectionReasonRequired,
     RunRequest,
+    _redact_line,
     default_probe_executor,
     job_artifact_dir,
     make_harness_launcher,
+    subscription_harness_allowed,
 )
 from .catalog import LOCAL_OPENCODE_PROVIDER, LOCAL_PRIVACY_CLASS, _strip_local_prefix
 from .chat import (
@@ -114,13 +118,15 @@ from .chat import (
     sanitize_messages,
 )
 from .harness import OpenCodeClient
+from .history_reader import IMPORTED_HARNESSES, find_harness_session
 from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route, write_fixup_brief
-from .scheduler import DISPATCH_RESCAN_S, JobDispatcher
+from .scheduler import DISPATCH_RESCAN_S, JobDispatcher, urgency
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
-from .shrink import shrink_pass
+from .sessions import interrupt_leftovers
+from .shrink import reclaim_at_start, shrink_pass
 from .store import (
     MAX_REMINDER_METADATA_BYTES,
     MAX_REMINDER_TEXT_CHARS,
@@ -238,6 +244,12 @@ class ReviewRequest(BaseModel):
     note: str = Field(default="", max_length=500)
 
 
+# Body of POST /api/jobs/{job_id}/continue: optional extra instructions for
+# the follow-up job that goes on in the rejected job's worktree.
+class ContinueRequest(BaseModel):
+    instructions: str = Field(default="", max_length=4000)
+
+
 class LessonRequest(BaseModel):
     problem: str | None = Field(default=None, max_length=300)
     advice: str | None = Field(default=None, max_length=300)
@@ -319,6 +331,19 @@ def worktree_roots() -> list[Path]:
     return [Path(part).expanduser().resolve() for part in raw.split(os.pathsep) if part.strip()]
 
 
+def history_roots() -> list[Path]:
+    """Directories whose harness sessions may be listed and read.
+
+    Worktree roots always qualify; the operator may add extra folders
+    (for example a shared project checkout) with CURATOR_HISTORY_FOLDERS,
+    a pathsep-separated list. Both come from the environment only.
+    """
+    roots = worktree_roots()
+    raw = os.environ.get("CURATOR_HISTORY_FOLDERS", "")
+    roots.extend(Path(part).expanduser().resolve() for part in raw.split(os.pathsep) if part.strip())
+    return roots
+
+
 def _inside(path: Path, roots: list[Path]) -> bool:
     return any(path == root or root in path.parents for root in roots)
 
@@ -378,6 +403,27 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         raise HTTPException(
             status_code=422, detail=f"harness must be one of: {', '.join(HARNESS_NAMES)}"
         )
+    # Free models first: a subscription or paid harness is never chosen unless
+    # the operator named it in CURATOR_SUBSCRIPTION_HARNESSES. Refuse at the
+    # gate so a job can never be queued onto a paid harness by accident.
+    if not subscription_harness_allowed(harness):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"harness {harness!r} uses a subscription or paid key; set "
+                "CURATOR_SUBSCRIPTION_HARNESSES to allow it"
+            ),
+        )
+    # Only harnesses with a job client can run jobs.
+    info = HARNESS_REGISTRY.get(harness)
+    if info is not None and not info.can_run_job:
+        allowed = ", ".join(n for n, i in HARNESS_REGISTRY.items() if i.can_run_job)
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"harness {harness!r} cannot run jobs; only {allowed} are job-capable"
+            ),
+        )
 
     raw_title = body.get("title")
     if raw_title is not None and not isinstance(raw_title, str):
@@ -410,6 +456,13 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         brief_text = brief
         if explicit_title and not brief.lstrip().startswith("# "):
             brief_text = f"# {explicit_title}\n\n{brief}"
+        confinement_note = (
+            "\n\nYou may write only inside this job's worktree folder. "
+            "Put packages in this folder's own .venv or node_modules; "
+            "a refused write outside the worktree is not fatal, so do not end the job because of it.\n"
+        )
+        if "You may write only inside this job's worktree folder." not in brief_text:
+            brief_text = brief_text.rstrip() + confinement_note
         brief_dir.mkdir(parents=True, exist_ok=True)
         # Absolute: OpenCode runs in the worktree, so a relative path would
         # point the agent at a file that is not there.
@@ -969,11 +1022,16 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if shrunk := reclaim_at_start(curator.store):
+            log.info("curator start shrank the database: %s", shrunk)
+        if left := curator.store.release_all_review_locks():
+            log.info("curator start: %d reviews were cut off and can begin again", left)
         # Handle maintenance drain on startup: if a drain was active, complete it
         maintenance_startup(curator.store)
 
         resume_interrupted()
         stop_sweep = threading.Event()
+        threading.Thread(target=end_leftover_sessions, name="curator-leftover-sessions", daemon=True).start()
 
         interval = int(os.environ.get("CURATOR_SWEEP_S") or 0)
         if interval > 0:
@@ -995,6 +1053,10 @@ def create_app(
             threading.Thread(
                 target=leftovers.sweep_loop, args=(stop_sweep, leftovers_once, leftovers_s),
                 name="curator-leftovers", daemon=True,
+            ).start()
+        if landing.repositories():
+            threading.Thread(
+                target=landing_loop, args=(stop_sweep, 30.0), name="curator-landing", daemon=True
             ).start()
         # Maintenance drain loop: its own thread (not the watchdog). At the
         # deadline it stops each running job through stop_for_maintenance.
@@ -1110,6 +1172,8 @@ def create_app(
     curator.supervisor.dispatcher_tracks = jobs_pool.tracks
     pending: set[str] = set()
     pending_lock = threading.Lock()
+    # One continuation per rejected job, even when two presses race.
+    continue_lock = threading.Lock()
     # Auto AI review of finished/pushed jobs (CURATOR_AUTO_AI_REVIEW).
     auto_ai_review = os.environ.get("CURATOR_AUTO_AI_REVIEW", "").strip().lower() in {"1", "true", "yes"}
     ai_review_lock = threading.Lock()
@@ -1219,7 +1283,7 @@ def create_app(
             else:
                 requeue_submitted(request, job_id)
 
-    def queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int, requested_by: str = "") -> None:
+    def queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int, requested_by: str = "", model: str | None = None) -> None:
         """Re-queue an AI fixup run on the job's worktree through the priority queue.
 
         A fixup re-runs an existing job, so refresh its brief and re-request it
@@ -1232,8 +1296,8 @@ def create_app(
             brief_path=brief_path,
             worktree=job.get("worktree") or "",
             kind=job.get("kind") or "backend_agentic",
-            lane=int(job.get("lane") or 3),
-            priority=int(job.get("priority") or 3),
+            lane=urgency(job.get("lane")),
+            priority=urgency(job.get("priority")),
             privacy=job.get("privacy") or "private",
             requested_by=requested_by or f"ai-fixup-round-{fixup_round}",
             free_only=True,
@@ -1244,6 +1308,8 @@ def create_app(
             owner_scope=job.get("owner_scope") or "",
             # A fixup re-runs the job on the harness the job itself uses.
             harness=str(job.get("harness") or "opencode"),
+            # Named only after a diagnosis: the model that found the cause goes first.
+            model=model,
         )
         job_id = job["id"]
         curator.store.execute(
@@ -1427,6 +1493,25 @@ def create_app(
             curator.store.maintenance_job_clear(job_id)
 
     app.state.resume_interrupted = resume_interrupted
+
+    started = time.time()
+
+    def end_leftover_sessions() -> list[str]:
+        """See ``sessions.interrupt_leftovers``. Best effort: a start must not hang on it."""
+        try:
+            ended = interrupt_leftovers(
+                curator.harness, begun=started, keep=curator.store.sessions_in_use(), cwd=str(Path.home())
+            )
+        except FileNotFoundError:  # no OpenCode on this machine, so nothing it could have left
+            return []
+        except Exception:
+            log.warning("curator start: could not look for abandoned sessions", exc_info=True)
+            return []
+        if ended:
+            log.info("curator start: ended %d sessions nobody waits for: %s", len(ended), ", ".join(ended))
+        return ended
+
+    app.state.end_leftover_sessions = end_leftover_sessions
 
     def resubmit_queued(job_id: str) -> bool:
         """Put a queued job the dispatcher lost back in front of it.
@@ -1642,6 +1727,35 @@ def create_app(
 
         return {"routes": report.routes, "probed": probed, "waiting": max(0, len(candidates) - max_probes)}
 
+    def send_back_from_landing(job: dict[str, Any], why: str, points: list[str]) -> None:
+        """The same job goes on with what stopped its work from landing."""
+        job_id = str(job["id"])
+        issues = [{"severity": "high", "file": "(landing)", "detail": point} for point in points]
+        curator.store.execute(
+            "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at) VALUES (?,?,?,?,?)",
+            (job_id, curator._next_review_round(job_id), "ai_issues_found",
+             json.dumps({"note": f"[landing] {why}", "issues": issues}), utc_now_iso()),
+        )
+        verdict = {"verdict": "needs_fixes", "summary": f"Approved, but it did not land: {why}", "issues": issues}
+        path = write_fixup_brief(job, "landing", verdict, briefs / f"landing_{job_id}_{int(time.time())}.md")
+        queue_fixup(job, str(path), 1, requested_by="landing")
+
+    def landing_needs_person(job_id: str, reason: str) -> None:
+        curator.store.execute("UPDATE jobs SET state='needs_human', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
+        curator.supervisor.emit(job_id, "JOB_NEEDS_HUMAN", {"job_id": job_id, "reason": reason, "source": "landing"})
+
+    lander = landing.Landing(curator.store, send_back_from_landing, landing_needs_person)
+    app.state.lander = lander
+
+    def landing_loop(stop: threading.Event, interval: float) -> None:
+        while not stop.wait(interval):
+            if is_drain_active():
+                continue
+            try:
+                lander.tick()
+            except Exception:
+                log.exception("curator landing failed")
+
     def is_drain_active() -> bool:
         """Check if maintenance drain is currently active."""
         return curator.store.maintenance_get("drain_active") == "1"
@@ -1755,6 +1869,8 @@ def create_app(
         if env_disabled("CURATOR_SELF_RECOVERY"):
             return done
         now = curator.clock()
+        for job_id in self_recovery.close_finished_by_another(curator.store):
+            log.info("job %s is closed: a later job finished the same task", job_id)
         for job in curator.store.fetchall(
             "SELECT * FROM jobs WHERE state IN ('needs_human', 'failed') ORDER BY priority, updated_at"
         ):
@@ -1770,7 +1886,7 @@ def create_app(
                     job_id, "RECOVERY_EXHAUSTED",
                     {"job_id": job_id, "tries": decision.tries, "reason": decision.reason,
                      "question": "It stopped again after every automatic try. Change the brief, split it, or drop it?"},
-                    dedupe=f"recovery_exhausted:{job_id}:{decision.tries}",
+                    dedupe=f"recovery_exhausted:{job_id}:{self_recovery.round_start(curator.store, job_id)}:{decision.tries}",
                 )
                 done["asked"].append(job_id)
             elif decision.action == "continue":
@@ -1784,11 +1900,13 @@ def create_app(
                 queue_fixup(job, str(path), 0, "self-recovery")
                 done["continued"].append(job_id)
         if auto_ai_review:
+            with ai_review_lock:
+                running = set(ai_review_in_progress)
             for job in curator.store.fetchall("SELECT * FROM jobs WHERE state='awaiting_review' ORDER BY updated_at"):
-                if self_recovery.needs_review(curator.store, job, now):
+                if str(job["id"]) not in running and self_recovery.needs_review(curator.store, job, now):
                     trigger_auto_ai_review(str(job["id"]))
                     done["reviews"].append(str(job["id"]))
-                    break  # one at a time: a review holds a provider slot
+                    break  # one more each pass: a slow review holds up no other, and they do not all ask at once
         return done
 
     app.state.self_recovery_once = self_recovery_once
@@ -1984,11 +2102,20 @@ def create_app(
     @app.get("/health")
     def health() -> dict[str, Any]:
         backlog = curator.review_backlog()
+        confinement: dict[str, object] = {"available": False, "reason": "unknown"}
+        try:
+            from curator.confine import confinement_status
+
+            confinement = confinement_status()
+        except Exception:
+            log.warning("confine health: unavailable (import/probe failed)")
         return {"status": "ok", "service": "alpaca-curator", "version": __version__,
                 "auth": bool(_token()), "db": str(curator.store.path),
                 "awaiting_review_count": backlog["awaiting_review_count"],
                 "oldest_unreviewed_age_s": backlog["oldest_unreviewed_age_s"],
-                "database": curator.store.database_size()}
+                "database": curator.store.database_size(),
+                "confined": confinement["available"],
+                "confinement_reason": confinement["reason"]}
 
     @app.get("/api/database", dependencies=auth)
     def database() -> dict[str, Any]:
@@ -2212,6 +2339,34 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.get("/api/roster", dependencies=auth)
+    def get_roster() -> dict[str, Any]:
+        """Model roster: orchestrator self-knowledge and available models.
+
+        Returns the orchestrator's own model card and a list of all models with
+        their ratings, capabilities, and availability. Includes a text form
+        that fits in 8k context for the orchestrator model to read.
+
+        Uses the shared cached roster (built at first use, kept for 60s,
+        rebuilt in a background thread) so no request waits on a fresh build.
+        """
+        roster = curator.roster
+        if roster is None:
+            return {
+                "orchestrator": None,
+                "models": {},
+                "text_form": "ORCHESTRATOR: unavailable (roster build failed)",
+                "updated_at": utc_now_iso(),
+                "available": False,
+            }
+        return {
+            "orchestrator": roster.get_orchestrator_card().as_dict() if roster.get_orchestrator_card() else None,
+            "models": {mid: card.as_dict() for mid, card in roster.get_all_cards().items()},
+            "text_form": roster.to_text_form(),
+            "updated_at": utc_now_iso(),
+            "available": True,
+        }
+
     @app.post("/api/curate", dependencies=auth)
     async def curate(request: Request) -> dict[str, Any]:
         try:
@@ -2384,7 +2539,11 @@ def create_app(
         used = curator.store.fetchone(
             "SELECT COUNT(DISTINCT session_id) AS n FROM attempts WHERE job_id=?", (job_id,)
         )
-        return {**row, "sessions_used": int(used["n"]) if used else 0}
+        checks = []
+        check_results = row.get("check_results_json")
+        if check_results:
+            checks = json.loads(check_results) if isinstance(check_results, str) else list(check_results)
+        return {**row, "sessions_used": int(used["n"]) if used else 0, "checks": checks}
 
     @app.get("/api/jobs/{job_id}/status", dependencies=auth)
     def job_status(job_id: str, log_lines: int = LOG_TAIL_DEFAULT) -> dict[str, Any]:
@@ -2443,6 +2602,178 @@ def create_app(
         if curator.job(job_id) is None:
             raise HTTPException(status_code=404, detail="no such job")
         return curator.record_review(job_id, body.decision, body.note)
+
+    def continue_job_payload(job_id: str, instructions: str) -> dict[str, Any]:
+        """Make the follow-up job that continues a rejected job's work.
+
+        One action does it all: the new job keeps the worktree's code and
+        session, its brief opens with the rejection reason and the open review
+        comments marked as what to correct, and the link is recorded both ways
+        (``follow_up_job_id`` on the old job, ``continues_job_id`` on the new
+        one). Twice gives one job. Refused in plain words while a job is still
+        open in that worktree: the follow-up starts only when the old worker
+        has really left it.
+        """
+        with continue_lock:
+            return _continue_job_payload_locked(job_id, instructions)
+
+    def _continue_job_payload_locked(job_id: str, instructions: str) -> dict[str, Any]:
+        old = curator.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+        if old is None:
+            raise HTTPException(status_code=404, detail="no such job")
+        if str(old["state"]) != "rejected":
+            raise HTTPException(
+                status_code=409,
+                detail=f"only a rejected job can be continued; job {job_id} is {old['state']}",
+            )
+
+        def linked() -> dict[str, Any] | None:
+            follow = str(old["follow_up_job_id"] or "")
+            if follow:
+                row = curator.store.fetchone("SELECT id, state FROM jobs WHERE id=?", (follow,))
+                if row is not None:
+                    return dict(row)
+            row = curator.store.fetchone(
+                "SELECT id, state FROM jobs WHERE continues_job_id=? ORDER BY created_at DESC LIMIT 1",
+                (job_id,),
+            )
+            return dict(row) if row else None
+
+        existing = linked()
+        if existing is not None:
+            # Idempotent: a second press points at the follow-up that exists.
+            return {
+                "job_id": str(existing["id"]),
+                "state": str(existing["state"]),
+                "continued_from": job_id,
+                "existing": True,
+            }
+
+        worktree = str(old["worktree"] or "")
+        branch = str(old.get("branch") or "")
+        worktree_path = Path(worktree) if worktree else None
+        if worktree_path is not None and not worktree_path.is_dir():
+            from . import worktree_cleanup
+
+            ok, recreate_reason = worktree_cleanup.recreate_worktree_from_branch(
+                worktree_path,
+                branch,
+                store=curator.store,
+                roots=worktree_roots(),
+            )
+            if not ok:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"worktree {worktree} is gone and could not be recreated: "
+                        f"{recreate_reason}. The rejected work was not deleted; "
+                        "restore the worktree or its branch, then continue again."
+                    ),
+                )
+        open_job = curator.store.fetchone(
+            "SELECT id, state FROM jobs WHERE worktree=? AND id<>?"
+            " AND state IN ('requested','queued','running','cancelling','starting','paused_checking')"
+            " ORDER BY created_at DESC LIMIT 1",
+            (worktree, job_id),
+        )
+        if open_job is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"worktree {worktree} still has an open job ({open_job['id']}, state"
+                    f" {open_job['state']}); wait until that worker has left the worktree,"
+                    " then continue again"
+                ),
+            )
+
+        rejection = curator._rejection_payload(dict(old)) or {}
+        reason = str(rejection.get("reason") or "")
+        comments = curator.store.list_review_comments(job_id, draft=False, limit=200)
+        comments = [c for c in comments if not c.get("resolved")]
+        kept = rejection.get("work_kept") or {}
+        brief_text = self_recovery.rejected_continue_brief(
+            dict(old), "" if reason == "No reason was recorded" else reason, comments, instructions
+        )
+        briefs.mkdir(parents=True, exist_ok=True)
+        brief_path = briefs / f"continue_{job_id}.md"
+        brief_path.write_text(brief_text, encoding="utf-8")
+
+        old_title = str(old.get("title") or "").strip()
+        follow_id = curator.supervisor.create_job(
+            worktree=worktree,
+            brief_path=str(brief_path),
+            kind=str(old["kind"] or "backend_agentic"),
+            lane=urgency(old["lane"]),
+            priority=urgency(old["priority"]),
+            privacy=str(old["privacy"] or "private"),
+            branch=str(old.get("branch") or "") or None,
+            base_sha=str(old.get("base_sha") or "") or None,
+            requested_by="fix-it-keep-the-work",
+            requested_model=str(old.get("requested_model") or "") or None,
+            min_context=old.get("min_context"),
+            needs_vision=bool(old.get("needs_vision")),
+            small_fix=bool(old.get("small_fix")),
+            owner_scope=str(old.get("owner_scope") or ""),
+            harness=str(old.get("harness") or "opencode"),
+            title=(f"Fix it, keep the work: {old_title}" if old_title else "Fix it, keep the work"),
+            continues_job_id=job_id,
+        )
+        now = utc_now_iso()
+        curator.store.execute(
+            "UPDATE jobs SET follow_up_job_id=?, updated_at=? WHERE id=?", (follow_id, now, job_id)
+        )
+        curator.store.append_event(job_id, "CONTINUED", {"follow_up_job_id": follow_id, "reason": reason})
+        curator.store.append_event(follow_id, "CONTINUED", {"continues_job_id": job_id})
+        # Explicit queued state, as a fresh submission gets; the dispatcher's
+        # one-job-per-worktree gate holds it until the old worker has left.
+        curator.store.execute(
+            "UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (now, follow_id)
+        )
+        run = request_from_row(curator.store.fetchone("SELECT * FROM jobs WHERE id=?", (follow_id,)) or {})
+        is_local, group = classify_job(curator, run)
+        groups = eligible_groups(curator, run)
+        row = curator.store.fetchone("SELECT created_at FROM jobs WHERE id=?", (follow_id,))
+        created_at = iso_to_epoch(row["created_at"]) if row and row.get("created_at") else time.time()
+        with pending_lock:
+            ahead = len(pending)
+            pending.add(follow_id)
+        jobs_pool.submit(
+            lambda _run=run, _job_id=follow_id: run_submitted(_run, _job_id),
+            lane=run.lane,
+            priority=run.priority,
+            job_id=follow_id,
+            worktree=run.worktree,
+            is_local=is_local,
+            group=group,
+            groups=groups,
+            created_at=created_at,
+        )
+        follow = curator.job(follow_id) or {}
+        return {
+            "job_id": follow_id,
+            "state": follow.get("state", "queued"),
+            "continued_from": job_id,
+            "existing": False,
+            "jobs_ahead": ahead,
+            "brief_path": str(brief_path),
+            "rejection_reason": reason,
+            "work_kept": kept,
+            "links": {"job": f"/api/jobs/{follow_id}", "events": f"/api/jobs/{follow_id}/events"},
+        }
+
+    @app.post("/api/jobs/{job_id}/continue", dependencies=auth, status_code=202)
+    async def continue_job(job_id: str, request: Request) -> dict[str, Any]:
+        """Continue a rejected job's work: one action, the code and session stay."""
+        body = await optional_json_body(request)
+        instructions = ""
+        if body:
+            if not isinstance(body, dict):
+                raise HTTPException(status_code=422, detail="body must be a JSON object")
+            raw = body.get("instructions", "")
+            if not isinstance(raw, str):
+                raise HTTPException(status_code=422, detail="instructions must be a string")
+            instructions = raw
+        return continue_job_payload(job_id, instructions)
 
     @app.post("/api/jobs/{job_id}/ai-review", dependencies=auth)
     async def ai_review_job_endpoint(job_id: str, request: Request) -> dict[str, Any]:
@@ -2732,6 +3063,44 @@ def create_app(
             return repo_dir
         return worktree or (repo_dir or "")
 
+    def _review_question(row: dict[str, Any]) -> tuple[str, str]:
+        """Why a person looks at this job, and what they are asked."""
+        if row.get("state") == "needs_human":
+            return (
+                "Job needs a human decision before it can continue.",
+                "Should this job be approved, sent back for fixes, or disapproved?",
+            )
+        return (
+            "Job finished and has committed changes waiting for review.",
+            "Should these changes be approved, sent back for fixes, or disapproved?",
+        )
+
+    def _review_facts(job: dict[str, Any]) -> dict[str, Any]:
+        """Whether a person can decide now; if not, what was decided, by whom and why."""
+        state = str(job.get("state") or "")
+        can_decide = state in ("awaiting_review", "needs_human")
+        why, question = _review_question(job) if can_decide else ("", "")
+        last = curator.store.fetchone(
+            "SELECT decision, reviewer_route_id, ci_evidence_json, created_at FROM reviews"
+            " WHERE job_id=? ORDER BY round DESC LIMIT 1",
+            (job["id"],),
+        ) or {}
+        try:
+            evidence = json.loads(last.get("ci_evidence_json") or "{}")
+        except ValueError:
+            evidence = {}
+        note = evidence.get("note") if isinstance(evidence, dict) else ""
+        return {
+            "state": state,
+            "can_decide": can_decide,
+            "why": why,
+            "question": question,
+            "decision": last.get("decision"),
+            "decided_by": ("AI" if last.get("reviewer_route_id") else "a person") if last else None,
+            "decided_at": last.get("created_at"),
+            "note": str(note or ""),
+        }
+
     @app.get("/api/reviews", dependencies=auth)
     def list_reviews(
         state: str | None = None,
@@ -2817,12 +3186,7 @@ def create_app(
             repo = row.get("repo_id") or ""
             if isinstance(repo, str) and ("/" in repo or "\\" in repo):
                 repo = Path(repo).name
-            if row.get("state") == "needs_human":
-                why = "Job needs a human decision before it can continue."
-                question = "Should this job be approved, sent back for fixes, or disapproved?"
-            else:
-                why = "Job finished and has committed changes waiting for review."
-                question = "Should these changes be approved, sent back for fixes, or disapproved?"
+            why, question = _review_question(row)
             reviews.append({
                 "job_id": job_id,
                 "title": row.get("title") or "",
@@ -2908,7 +3272,16 @@ def create_app(
         total_additions = total_deletions = 0
         for f in diff.files:
             file_additions = file_deletions = 0
+            file_hunks: list[dict[str, Any]] = []
             for h in f.hunks:
+                file_hunks.append({
+                    "header": f"@@ -{h.old_start},{h.old_count} +{h.new_start},{h.new_count} @@",
+                    "old_start": h.old_start,
+                    "old_count": h.old_count,
+                    "new_start": h.new_start,
+                    "new_count": h.new_count,
+                    "lines": h.lines,
+                })
                 for line in h.lines:
                     if line.startswith("+"):
                         file_additions += 1
@@ -2923,6 +3296,10 @@ def create_app(
                 "deletions": file_deletions,
                 "generated": False,
                 "too_large": total_lines > 5000,
+                # Binary files carry no hunks; the review page shows a notice
+                # instead of code, keyed on this flag.
+                "binary": bool(f.binary or f.status == "binary"),
+                "hunks": file_hunks,
             })
             total_additions += file_additions
             total_deletions += file_deletions
@@ -2936,6 +3313,7 @@ def create_app(
             "job_id": job_id,
             "title": job.get("title") or "",
             "brief": _job_brief(job),
+            "review": _review_facts(job),
             "base_sha": actual_base,
             "base_kind": base_kind,
             "head_sha": actual_head,
@@ -3372,6 +3750,8 @@ def create_app(
 
         if body.verdict == "approve":
             review = curator.record_review(job_id, "accepted", body.body)
+            if landing.repositories() and current_head:
+                lander.approve(job_id, current_head)
             curator.store.execute(
                 "UPDATE jobs SET state=?, updated_at=? WHERE id=?",
                 ("done", utc_now_iso(), job_id),
@@ -4055,6 +4435,116 @@ def create_app(
             "messages": messages,
         }
 
+    # ---------------------------------------------------------------
+    # Harness registry and session API endpoints
+    # ---------------------------------------------------------------
+
+    @app.get("/api/harnesses", dependencies=auth)
+    def harness_registry() -> dict[str, Any]:
+        """Return the full harness registry state.
+
+        Each harness entry contains: display name, truthful install status,
+        version, sign-in status, capability flags, pricing tier, and an
+        ``allowed`` flag. Subscription harnesses are always reported truthfully
+        but ``allowed`` is false unless named in CURATOR_SUBSCRIPTION_HARNESSES;
+        job submission rejects a disallowed harness with 422.
+        """
+        return curator.harness_registry()
+
+    @app.get("/api/harness-sessions", dependencies=auth)
+    def harness_sessions(
+        harness: str = Query(...),
+        cwd: str | None = Query(default=None),
+        limit: int = Query(default=50),
+        after: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """List sessions for a given harness.
+
+        ``harness`` must be one of the registered harness names.
+        Sessions are limited to worktree roots (``CURATOR_WORKTREE_ROOTS``)
+        plus any operator opt-in folders in ``CURATOR_HISTORY_FOLDERS``.
+        Results are paged with ``after`` cursor (session id).
+        Session text is redacted for chat safety.
+        Returns session summaries and a total count.
+        """
+        if harness not in HARNESS_NAMES:
+            raise HTTPException(status_code=422, detail=f"harness must be one of: {', '.join(HARNESS_NAMES)}")
+        roots = history_roots()
+        result = curator.harness_sessions(harness, cwd=cwd)
+        sessions = result.get("sessions", [])
+        # Filter to the roots a harness session may live in
+        filtered: list[dict[str, Any]] = []
+        for s in sessions:
+            sw = s.get("directory") or s.get("worktree") or ""
+            if harness in IMPORTED_HARNESSES or (sw and _inside(Path(sw), roots)):
+                # Redact sensitive text
+                s = {k: (_redact_line(v) if isinstance(v, str) else v) for k, v in s.items()}
+                filtered.append(s)
+        total = len(filtered)
+        # Simple paging: return all if limit not set, otherwise slice.
+        # The cursor is exclusive: the page after "s2" starts at the session
+        # following it, never at the cursor itself.
+        if limit > 0:
+            start_idx = 0
+            if after:
+                idx = next((i for i, s in enumerate(filtered) if s.get("id") == after), None)
+                start_idx = 0 if idx is None else idx + 1
+            filtered = filtered[start_idx:start_idx + limit]
+        return {
+            "harness": harness,
+            "sessions": filtered,
+            "count": total,
+        }
+
+    def _redact_value(value: Any) -> Any:
+        if isinstance(value, str):
+            return _redact_line(value)
+        if isinstance(value, list):
+            return [_redact_value(v) for v in value]
+        if isinstance(value, dict):
+            return {k: _redact_value(v) for k, v in value.items()}
+        return value
+
+    @app.get("/api/harness-sessions/{harness}/{session_id}/messages", dependencies=auth)
+    def harness_session_messages(
+        harness: str,
+        session_id: str,
+        limit: int = Query(default=40),
+        cwd: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """Read messages from a harness session.
+
+        Returns the newest messages (up to ``limit``) in the shape that
+        ``session_notes.message_text`` already understands, sanitised for
+        chat. Unknown records are skipped; big files are read in parts.
+
+        The ``cwd`` parameter is informational: the harness client resolves
+        a stable runtime directory at send time. Only sessions whose working
+        directory is inside a worktree root or an operator opt-in folder in
+        ``CURATOR_HISTORY_FOLDERS`` are accessible.
+        """
+        roots = history_roots()
+        # Resolve the session by id without listing all sessions.
+        session = find_harness_session(harness, session_id, cwd=cwd)
+        session_dir = ""
+        if session is not None:
+            session_dir = session.directory or ""
+        if session is None:
+            # Fall back to job lookup for backwards compatibility
+            job = curator.job(session_id)  # type: ignore[attr-defined]
+            if job is None or not _inside(Path(job.get("worktree", "")), roots):
+                raise HTTPException(status_code=404, detail="session not found or access denied")
+            session_dir = str(job.get("worktree") or "")
+        # Check access against the session's own working directory.
+        # An imported session was chosen by a person, and its folder is a path on another machine or outside the container.
+        if harness not in IMPORTED_HARNESSES and (not session_dir or not _inside(Path(session_dir), roots)):
+            raise HTTPException(status_code=403, detail="session outside allowed worktree roots")
+        result = curator.harness_session_messages(harness, session_id, cwd=cwd, limit=limit)
+        # Redact any sensitive text in returned messages (recursive).
+        messages = result.get("messages", [])
+        redacted = [_redact_value(m) for m in messages]
+        return {"harness": harness, "session_id": session_id, "messages": redacted, "note": result.get("note", "")}
+
     # Fields a chat message may set. ``harness`` disambiguates a session id
     # that matches several harnesses; it is a selector, not a reminder field.
     CHAT_MESSAGE_FIELDS = {
@@ -4431,6 +4921,12 @@ def create_app(
     @app.exception_handler(KeyError)
     async def missing(_request: Request, exc: KeyError) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": f"not found: {exc}"})
+
+    @app.exception_handler(RejectionReasonRequired)
+    async def rejection_needs_reason(_request: Request, exc: RejectionReasonRequired) -> JSONResponse:
+        # A rejection without a reason is refused where it was given, with the
+        # plain words the caller needs to fill it in.
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
 
     return app
 

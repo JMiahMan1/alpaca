@@ -239,3 +239,100 @@ def test_cleanup_endpoint_dry_run(tmp_path: Path, monkeypatch):
     assert any(r["path"] in {str(wt), str(wt.resolve())} for r in body["removed"])
     assert wt.exists()
     store.close()
+
+
+def test_cleanup_saves_uncommitted_rejected_work_on_a_keep_branch(tmp_path: Path):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt = add_worktree(repo, tmp_path / "repo-wt-keep", "curator/rejected-work")
+    commit_file(wt, "x.txt", "x\n", "rejected change")
+    (wt / "dirty.txt").write_text("never committed\n", encoding="utf-8")
+    job_id = make_job(store, worktree=str(wt), state="rejected", updated_at="2000-01-01T00:00:00+00:00")
+
+    result = cleanup_merged_worktrees(store, [tmp_path], grace_s=0)
+
+    # The uncommitted work is never deleted: it lives on a keep/ branch now.
+    keep_branch = f"keep/rejected-{job_id}"
+    branches = git(repo, "branch", "--list", keep_branch).stdout.strip()
+    assert keep_branch in branches
+    saved = git(repo, "show", f"{keep_branch}:dirty.txt").stdout
+    assert saved == "never committed\n"
+    # The worktree is back on its own branch, clean; the save is recorded.
+    assert not (wt / "dirty.txt").exists()
+    head_branch = git(wt, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    assert head_branch == "curator/rejected-work"
+    # The rejected job's worktree is never removed while the job stands.
+    assert any(
+        s["path"] in {str(wt), str(wt.resolve())} and "rejected" in s["reason"]
+        for s in result["skipped"]
+    )
+    events = [e["type"] for e in store.events(job_id)]
+    assert "KEEP_SAVED" in events
+    row = store.fetchone("SELECT work_kept_json FROM jobs WHERE id=?", (job_id,))
+    snapshot = json.loads(str(row["work_kept_json"]))
+    assert snapshot["saved_on"] == keep_branch
+    assert snapshot["uncommitted"] == []
+    store.close()
+
+
+def test_cleanup_dry_run_reports_the_keep_save_without_doing_it(tmp_path: Path):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt = add_worktree(repo, tmp_path / "repo-wt-keep-dry", "curator/rejected-dry")
+    commit_file(wt, "x.txt", "x\n", "rejected change")
+    (wt / "dirty.txt").write_text("never committed\n", encoding="utf-8")
+    job_id = make_job(store, worktree=str(wt), state="rejected", updated_at="2000-01-01T00:00:00+00:00")
+
+    result = cleanup_merged_worktrees(store, [tmp_path], grace_s=0, dry_run=True)
+
+    assert (wt / "dirty.txt").exists()
+    branches = git(repo, "branch", "--list", f"keep/rejected-{job_id}").stdout.strip()
+    assert branches == ""
+    assert any(
+        s["path"] in {str(wt), str(wt.resolve())} and "keep/ branch" in s["reason"]
+        for s in result["skipped"]
+    )
+    store.close()
+
+
+def test_cleanup_keeps_uncommitted_rejected_work_when_the_worktree_stays(tmp_path: Path):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt = add_worktree(repo, tmp_path / "repo-wt-keep-stays", "curator/rejected-stays")
+    commit_file(wt, "x.txt", "x\n", "unmerged rejected change")
+    (wt / "dirty.txt").write_text("never committed\n", encoding="utf-8")
+    job_id = make_job(store, worktree=str(wt), state="rejected", updated_at="2000-01-01T00:00:00+00:00")
+
+    result = cleanup_merged_worktrees(store, [tmp_path], grace_s=0)
+
+    # Unmerged: the worktree stays, but the uncommitted work is saved anyway.
+    assert wt.exists()
+    keep_branch = f"keep/rejected-{job_id}"
+    branches = git(repo, "branch", "--list", keep_branch).stdout.strip()
+    assert keep_branch in branches
+    saved = git(repo, "show", f"{keep_branch}:dirty.txt").stdout
+    assert saved == "never committed\n"
+    assert not (wt / "dirty.txt").exists()
+    assert any(
+        s["path"] in {str(wt), str(wt.resolve())} and "rejected" in s["reason"]
+        for s in result["skipped"]
+    )
+    store.close()
+
+
+def test_cleanup_does_not_save_for_a_non_rejected_dirty_worktree(tmp_path: Path):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt = add_worktree(repo, tmp_path / "repo-wt-nokeep", "curator/no-keep")
+    commit_file(wt, "x.txt", "x\n", "merged change")
+    git(repo, "merge", "--no-ff", "curator/no-keep", "-m", "merge no keep")
+    (wt / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+    make_job(store, worktree=str(wt), state="done", updated_at="2000-01-01T00:00:00+00:00")
+
+    result = cleanup_merged_worktrees(store, [tmp_path], grace_s=0)
+
+    assert (wt / "dirty.txt").exists()
+    keep_branches = git(repo, "branch", "--list", "keep/*").stdout.strip()
+    assert keep_branches == ""
+    assert any(s["path"] in {str(wt), str(wt.resolve())} and "dirty" in s["reason"] for s in result["skipped"])
+    store.close()

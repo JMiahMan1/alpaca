@@ -12,7 +12,7 @@ if [ -n "$B" ]; then for i in $(seq 25); do c=$(nvidia-smi -i $B --query-gpu=clo
 for u in p100-power-limit nvdriver-cdi; do systemctl is-active -q $u && ok "$u" || bad "$u did not run"; done
 # Every service uses all the cards as one: it must see each of them and must not be tied to one.
 all=$(nvidia-smi --query-gpu=uuid --format=csv,noheader | wc -l)
-for c in llama-server llama-server-prism llama-server-vision sd-server audio-server; do
+for c in llama-server llama-server-prism llama-server-vision sd-server audio-server music-server; do
   p=$(docker inspect -f '{{.State.Pid}}' $c 2>/dev/null); [ -n "$p" ] && [ "$p" != 0 ] || { bad "$c is not running"; continue; }
   see=$(sudo -n ls "/proc/$p/root/dev" 2>/dev/null | grep -cE '^nvidia[0-9]+$'); pin=$(sudo -n cat /proc/$p/environ 2>/dev/null | tr '\0' '\n' | sed -n 's/^CUDA_VISIBLE_DEVICES=//p')
   if [ -n "$pin" ] && [ "$(tr ',' '\n' <<<"$pin" | grep -c .)" -lt "$all" ]; then bad "$c is tied to $pin"; elif [ "$see" -ge "$all" ]; then ok "$c uses all $all cards"; else bad "$c sees $see of $all cards"; fi

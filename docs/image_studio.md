@@ -33,6 +33,9 @@ instructions about light are ignored.
 
 An edit with the size `auto` keeps the shape and the framing of the photo.
 
+A request that names no model gets `DEFAULT_IMAGE_MODEL` when that is set and installed, otherwise a few-step
+model, otherwise any picture model there is; an edit gets one that reads the photo.
+
 ### Animations and text
 
 `POST /api/image/animate` takes form files or JSON with `artifact_b64` (one picture or a list).
@@ -42,9 +45,62 @@ as large as the band allows and is broken into lines when needed; `erase=0` keep
   only reads the photo. The engine itself starts from the photo at strength 0.75, which kept
   the old light and faces whatever was asked. A `strength` in the request is respected and
   suits light retouching; the page sends one only when "Automatic" is switched off.
+- Swapping a face (`preset=edit.face`, first the photo to edit, then the photo with the
+  face) is drawn anew when a LoRA with `"change": "edit.face"` in its notes and a model it fits
+  are installed; that model is then used whichever one is chosen, and the answer names it.
+  `face_swap.py` cuts both heads out as the same square, the new face as large as the old one and
+  in the same spot, without its hair. The engine draws only inside a mask of the old face's skin
+  (with ears and neck), so hair, clothes and background cannot change, and only that square is
+  drawn, so a face in a large photo stays sharp. Without a mask the model mixed the two photos up:
+  two heads stacked, or the wrong photo kept. In the photo it reads, the new
+  face already lies roughly over the old one: with the old face in it the model now and then kept that
+  one, and from a blurred one it guessed the same person again. A wish in the prompt is added; words
+  about which photo is which are not, because the LoRA has them the other way round.
+  A LoRA for this: `bfs_face_v1_qwen_image_edit` from `Alissonerdx/BFS-Best-Face-Swap` on
+  Hugging Face, with an 8-step LoRA in its `with`.
+- Without such a LoRA the face is pasted: `face_swap.py` turns and sizes the new face so that the
+  eyes match, the model blends the edge, and the person's own face goes back inside it. This looks
+  pasted when the two faces differ much in light, skin or shape. In both ways the faces must be seen
+  from the front, otherwise the answer says which photo has none. The face finder is YuNet (MIT,
+  `assets/`, from the OpenCV model zoo).
+- Never put a picture into `<sd_cpp_extra_args>`: the engine searches the prompt with a regex and
+  crashes on long ones. `/sdapi/v1/img2img` takes the base picture, a mask, more pictures and LoRAs.
 - Prompts may say `<image1>`, "image 1" or "photo 1"; the model gets "Picture 1", the name
   it was trained with.
 - A picture keeps its turn from the model check to the finished file, so a request for
   another model waits instead of restarting the server under it.
 - A QR code goes to an empty corner of the flyer (`qr_position: auto`, the default). When
   every corner holds something the flyer gets a strip underneath in its own colour.
+
+## LoRAs (`image_loras.py`)
+
+A LoRA is a small file that teaches a picture model one more thing. They lie in
+`.alpaca-router/companions/lora/` as `<name>.safetensors`; `<name>.json` beside it says what people
+and programs need to know: `label`, `about`, `models` (parts of the names of the models it fits),
+`strength`, `words` (what the prompt must begin with), `with` (others that come along) and
+`image_defaults` (such as `steps`).
+
+- In the Image Studio: "Add-ons (LoRA)" in the create, change-one-thing and edit panels. Only those
+  that fit the chosen model are shown. "Add one from Hugging Face" downloads another.
+- `GET /v1/images/loras?model=...` lists them, `POST /v1/images/loras` with `link` downloads one
+  (web: `/api/sd/loras`). The file is checked before it is kept.
+- Requests to `/v1/images/generations` and `/v1/images/edits` take `lora`: `"name:0.8, other"` or
+  `[{"name": "...", "strength": 0.8}]`, at most four. `"none"` switches a model's own ones off.
+- `image_loras` in a model's profile lists the ones it always draws with.
+- The picture engine wants the full path as its container sees it; a bare name is refused.
+
+## Example
+
+A real flyer drawn by the studio, saved as [screenshots/studio-flyer-example.jpg](screenshots/studio-flyer-example.jpg):
+
+![Church garden day flyer example](screenshots/studio-flyer-example.jpg)
+
+The command, run from the job's folder:
+
+```
+bash /app/curator/curator-studio.sh picture --size 896x1152 --model "Qwen-Image-2.1-GGUF/qwen_image_2.1-Q4_K" "Flyer poster for a church garden day. At the top of the poster, large bold capital letters spelling exactly 'GARDEN DAY'. Below the title, a smaller line of text spelling exactly 'SATURDAY 9 AM'. Under the text, a rustic wooden table covered with fresh vegetables: orange carrots, red tomatoes, green lettuce heads, yellow corn and bell peppers. No people, no faces, no hands. Bright warm morning light, clean cheerful layout, simple flat illustration style with soft colors." .curator-reports/flyer-raw.png
+```
+
+The prompt names both lines of text in exact capitals; reading the result back gives
+"GARDEN DAY" and "SATURDAY 9 AM" spelled exactly. The drawing took about 5 minutes
+(297 seconds). The saved file was resized to 700x900 and kept below 200 KB.

@@ -27,7 +27,7 @@ from curator.compact import (
     shrink_ranked_json,
 )
 from curator.policy import Constraints, bootstrap_scores, select
-from curator.store import Store, utc_now_iso
+from curator.store import _MIGRATIONS, Store, utc_now_iso
 from tests.curator_fakes import probe_states_for, route_row, seed_catalog
 
 
@@ -38,7 +38,7 @@ def _routes(count: int) -> list[dict]:
 def test_migration_019_adds_the_shrink_markers(tmp_path):
     store = Store(tmp_path / "curator.db")
     try:
-        assert store.schema_version == 22
+        assert store.schema_version == len(_MIGRATIONS)
         sel_cols = {row["name"] for row in store.fetchall("PRAGMA table_info(selections)")}
         assert "shrunk_at" in sel_cols
         ev_cols = {row["name"] for row in store.fetchall("PRAGMA table_info(job_events)")}

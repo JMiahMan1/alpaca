@@ -149,7 +149,7 @@ flowchart LR
    - **Strict Context Capping:** To prevent sub-9B models from accidentally inheriting large context values (like 128K) and crashing the GPU, the proxy strictly caps `n_ctx` for all escalated safe-settings models to **`8192`** tokens, completely overriding client-requested high-context values.
 
 ### Memory Infrastructure & Hardware Optimization
-* **Dedicated GPU MoE Offloading:** The system balances Host DRAM vs RTX 4060 VRAM by configuring `"--n-cpu-moe", "54"` inside `llama-server-flags.py`. This forces exactly **10 MoE experts** directly onto the GPU VRAM (~5.6 GB VRAM allocated), moving **~2.2 GB of weight data completely out of system RAM** to protect the host against iGPU and Brave browser memory pressure.
+* **Mixture-of-experts models fill the cards:** on the main engine a model without its own numbers gets `fit = on`: llama.cpp measures every card it finds, puts as much of the model there as fits and keeps the rest in memory. Nothing depends on a particular card; see [the two-card guide](docs/qwen4_two_cards.md#other-mixture-models).
 * **Unified KV Cache (`--kv-unified`):** Large models share a single global dynamic KV pool across concurrent slots (`--parallel 2`), completely eliminating static VRAM/DRAM partitioning overhead.
 
 ### Fail-Fast Model Mapping (SharedLLM Gateway)
@@ -486,11 +486,13 @@ The CI coverage is focused on:
 ## Two graphics cards
 
 Every service uses every card by default: language, vision and image models are spread over all of
-them. The image server draws on the card with the newest design and gives the text encoder and the
-final image to the other one; a part that does not fit runs on into the next card. An image model
-with `--backend`, `--max-vram` or `--offload-to-cpu` in its own extra arguments keeps those limits. To keep a service on one card, name it in `.env` (`GPU_PRIMARY`, `GPU_SECONDARY`,
-`GPU_PRISM`); to keep one language model on one card, set `device = CUDA0` in its section of
-`models.ini`.
+them. Pictures and songs are made by all cards at once: the engine gives every card its layers, sized
+to its free memory. A model's own extra arguments cannot put a picture on fewer cards; such options
+are left out and the log says so. Only the short last step of a picture runs on one card, the one with
+the most memory, because the engine cannot divide it.
+
+There is no setting that puts a service on fewer cards. Tasks take turns instead: one runs on all
+cards, the others wait, and the more important one goes next.
 
 The proxy keeps one resident model per card, not per machine. It reads which cards each engine
 uses from the container (`CUDA_VISIBLE_DEVICES`):

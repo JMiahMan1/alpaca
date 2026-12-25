@@ -313,6 +313,24 @@ The router acquires a persistent lease before dispatch. Leases exist for a provi
 
 Initial per-provider caps are provisional and measured, not aspirational: NVIDIA NIM 2, the OpenCode shared allowance 2, OpenRouter 1, OrcaRouter 1, Google 1, and every other provider 1 until evidence supports more. That is about four strong concurrent jobs, which matches what the free tiers actually sustained. The first controlled comparison started at 2 concurrent jobs (one NVIDIA, one other provider) with everything else queued one at a time, after a baseline of 5 to 9 concurrent jobs on about 3 strong slots produced frequent 429s, constant model churn, and 1 to 2 hours to first commit. The scheduler records time to commit and model switches per concurrency setting and updates the default cap per provider and account group from that evidence.
 
+#### Priority and urgency
+
+Jobs are ordered by lane (lower lane number = higher priority) and within a lane by effective priority, which incorporates an age-based boost:
+
+- ``AGE_BOOST_S = 300`` (5 minutes per priority level). After a job has been waiting, its effective priority decreases by 1 for every 300 seconds of age. This means older jobs gradually rise in priority, preventing starvation.
+- The dispatcher sorts queued entries as: ``(1, lane, effective_priority, queued_at)``, so lower lane, then lower effective priority (better), then older submission time wins.
+- When a lease is released (via heartbeat expiry, job completion, or cancellation), the dispatcher immediately re-evaluates waiting jobs. A more urgent job will leapfrog less urgent ones. More urgent means a lower lane number and, within a lane, a lower effective priority: the dispatcher and the slot allocator both use that order, so older jobs that aged above a fresh arrival take the slot first.
+
+A job that waits for a slot of a provider group is noted in the database with its lane, priority, and the time it first waited (`waited_at`). The `acquire` method in ``curator/scheduler.py`` gives a fresh slot to a less urgent job only when no more urgent job that can use this group is waiting: inside the same transaction (``BEGIN IMMEDIATE``), ``acquire`` reads the unexpired `waiting_notes` rows for the group, and refuses the less urgent requester (returning nothing) whenever a strictly more urgent waiter is waiting. The requester's own note is also honored, so a waiting job is never refused by its own note and is promoted (its note is expired) when granted. Check and write happen in the same transaction; a slot a job already holds is never taken away, and no attempt is interrupted.
+
+Wait notes expire when the job ends, is cancelled, or has not been renewed for ``WAIT_NOTE_STALE_S`` (120 seconds). The wait survives a requeue, so the job does not start at the back again. A less urgent job that is refused tries its other eligible provider groups as today. No global job cap exists by default, and one job reserves at most one group.
+
+#### Slotted acquisition and priority
+
+The ``LeaseManager.acquire`` method in ``curator/scheduler.py`` acquires one slot of a group within a single durable transaction. It reads existing live leases, verifies the requesting owner does not already hold a slot of the same group, checks the waiting-note table for a strictly more urgent waiter (see above), and if capacity is available, creates a new lease with a fencing token and TTL. The method records a success event for capacity recovery tracking when the acquisition fills the last free slot. Because the read and write are atomic (``BEGIN IMMEDIATE``), two concurrent processes must not both take the last free slot.
+
+The dispatcher's ``_rescan_pass_locked`` iterates queued entries in priority order and attempts to start each one whose gates pass. If all of a job's eligible groups are at capacity, the job stays queued and later entries may still start (work-conserving scan), so one capacity-starved job cannot freeze the whole queue.
+
 ### 3.6 Free-tier accounts and the live availability loop
 
 `CURATOR_FREE_TIER_ACCOUNTS` is a comma-separated list of provider IDs (default
@@ -380,6 +398,7 @@ Use standard-library SQLite at `data/curator/curator.db`, in WAL mode with forei
 | `reviews` | `job_id`, `round`, `diff_sha`, `reviewer_route_id`, `findings_path`, `ci_evidence_json`, `decision`, `created_at`. |
 | `approvals` | `id`, `job_id`, `kind`, `bound_sha`, `route_id`, `max_cost_microusd`, `expires_at`, `used_at`. |
 | `leases` | `resource_id`, `owner_id`, `fencing_token`, `expires_at`, `heartbeat_at`. |
+| `waiting_notes` | `id`, `job_id`, `group_id`, `lane`, `priority`, `waited_at`, `expired`, `created_at`, `updated_at`. |
 
 Monetary values use integer micro-USD. Times are UTC ISO 8601. A selection stores task metadata and model reasons, not task text. Every automatic supervisor action (stall check, stall interrupt, fresh restart, fallback, pause, commit-a-correct-edit) is a `job_events` row with a `supervisor_action` type and an evidence payload: session ID, newest message ID, part types and sizes, ages, last sanitized error, and the rule that fired. A wrong decision must be reviewable after the fact without reconstructing it from logs. Briefs and findings are local mode-0600 files referenced by hash. Default retention is 90 days for probes, 30 days for verbose events, and 180 days for sanitized job metadata. Capability observations and aggregate scores persist longer. Deleting a job deletes its brief and findings without deleting unrelated benchmark history.
 
@@ -423,6 +442,93 @@ Before combination, winsorize an individual job-outcome observation and cap each
 The ranker filters hard constraints first, then calculates a versioned utility from capability, confidence, recent verified success, and expected latency. Cost is a hard ceiling and paid routes are a separate lower-priority tier, not a small penalty that a strong model can overcome. Ties prefer the lower expected latency, then the newest snapshot at the same price, then stable route ID. The DeepSeek V4.1 Flash 1017 snapshot is preferred over V4 Pro under that rule while their observed prices remain equal.
 
 Every returned reason includes score, confidence, contributing source dates, expected cost, probe age, and policy filters. A score cannot explain away an exclusion.
+
+## 5.3 Model Roster
+
+The curator maintains a **Model Roster** so the orchestrator (the model that decides what runs next) knows its own capabilities and the models it can use. The roster is exposed at `GET /api/roster` and provides:
+
+### 5.3.1 Model Cards
+
+One card per **route** (not per model), built from real database columns (`routes` and `models` tables) and measured outcomes:
+
+| Field | Source |
+|---|---|
+| `model_id`, `route_id`, `provider_id`, `native_id`, `family` | `routes` table |
+| `context_tokens`, `context_provenance`, `output_tokens` | `routes` table |
+| `tool_support`, `vision`, `free`, `privacy_class`, `enabled` | `routes` table |
+| `price_in_microusd`, `price_out_microusd`, `price_observed_at` | `routes` table |
+| `modalities`, `structured_output`, `speed_tier`, `quota_info` | `routes.card_json` |
+| Measured results per kind | `scores`, `observations`, `attempts`, `reviews` tables |
+
+Each measured value includes its **source** (`scoring`, `observation`, `measured`, `track_record`) and **sample count**. Unknown values stay unknown—never invented. A model with multiple routes gets a separate card per route.
+
+### 5.3.2 Skill Ratings
+
+Five skills are rated 0–100: `coding`, `review`, `planning`, `long_context`, `vision`.
+
+Ratings use **Bayesian shrinkage** toward the model's family strength:
+- Family priors derive from `STRENGTH_ORDER` in `scoring.py` via `strength_rank(kind, route)` (rank in the ordered family list), not from public leaderboards
+- Measured scores (from `scores` table, normalized observations, job success rates, track record) pull the rating toward evidence
+- Formula: `(mean * samples + prior * 5) / (samples + 5)` where `mean` is the sample-weighted mean of all evidence
+- Few samples → rating stays near family prior; many samples → rating reflects measurements
+- Each rating includes a one-sentence explanation: source, sample count, and how much it was pulled toward the prior
+
+### 5.3.3 Orchestrator Self-Knowledge
+
+The orchestrator's own card includes:
+- Its `model_id`, `route_id`, context size (from `CURATOR_ORCHESTRATOR_ROUTE`; "not set" if absent—no fallback to first local model)
+- Its own skill ratings and weak points (from calibration)
+- A **text form** (≤ 6,000 chars) the orchestrator model can read in-context:
+  ```
+  ORCHESTRATOR: qwen3-30b--q4_k_m
+    Context: 131072 tokens
+    Ratings: coding=72, review=68, planning=70, long_context=75, vision=55
+
+  CODING:
+    model_opencode_flint-40b-free (opencode) [80] OPEN
+    model_opencode_kimi-k3-free (opencode) [75] OPEN
+    model_local_qwen3-30b--q4_k_m (local_proxy) [70] COOLING until 2026-12-23T10:00:00Z
+  ...
+  ```
+  Format: who am I, then per skill the best 5 open now, then best 5 cooling with time.
+
+### 5.3.4 Reviewer Selection
+
+`rank_reviewer_routes` (in `curator/reviewer.py`) sorts candidates by the roster's **review rating** (continuous 0–100), keeping all existing rules:
+- Never the author model (from HEARTBEAT/DONE events)
+- Privacy respected (private jobs → local routes only)
+- Free routes only
+- Healthy probe state
+- Drops models rated **below the author** for review
+- If none remains, returns empty (waits) — never accepts a weaker reviewer
+
+The old boolean `is_strong_reviewer` (family in `STRONG_REVIEW_FAMILIES`) is no longer used for ranking; `approval_counts` retains its meaning for when a reviewer's approval may finish a job.
+
+### 5.3.5 Worker Selection
+
+Worker selection is **the router's responsibility**, not the roster's. The roster provides ratings; `curator/policy.py` and `curator/router.py` choose workers based on capability floor, free-first, privacy, and capacity.
+
+### 5.3.6 API
+
+```
+GET /api/roster
+```
+
+Returns:
+```json
+{
+  "orchestrator": { ... },
+  "models": { "route_id": { ... ModelCard ... } },
+  "text_form": "ORCHESTRATOR: ...\nCODING: ...\nREVIEW: ...\n...",
+  "updated_at": "2026-12-23T06:49:49.632736+00:00"
+}
+```
+
+Requires normal token auth (`Authorization: Bearer <CURATOR_TOKEN>`).
+
+### 5.3.7 Performance
+
+Target: roster build **under 200 ms** with 1,200 routes and 50,000 attempts; text form **under 50 ms** within 6,000 chars. Measured in `test_performance_under_load` (currently 300 ms with 1,200 routes, no attempts inserted — target not yet met).
 
 ## 6. Routing policy and fallback
 
@@ -482,6 +588,32 @@ A job is never left queued behind one provider group while any other eligible fr
 - A run whose every eligible route was skipped for capacity returns to `queued` with a `CAPACITY_REQUEUE` event instead of a terminal failure. No lease and no attempt row leaks across the requeue.
 - Before queueing or failing a job that found no model, the curator runs one bounded capable-model recheck: a single catalog refresh pass, throttled by a 30 second cooldown so a burst of jobs cannot storm the providers with discovery passes, plus a full re-selection across every provider and the local models under the job's constraints. The outcome is observable as a `CAPABLE_MODEL_RECHECK` event carrying the capable routes, the exclusions, and whether any group has capacity.
 - The recheck never loosens a guard. Privacy (private means local only), free-only, the paid guard, and the capability floor apply to the recheck selection exactly as they apply to the first one.
+
+## A job writes only in its own folder
+
+`curator/confine.py` is the shell of the commands an OpenCode agent runs. It finds the job's folder, asks the
+Linux kernel (Landlock) to refuse every write outside a short list, and becomes the real `bash` with the arguments
+unchanged. What a command starts inherits the limit. Reading and running programs stay free.
+
+- **The job's folder**: the direct child of a folder in `CURATOR_WORKTREE_ROOTS` that contains the working folder;
+  otherwise the nearest folder with a `.alpaca-router` marker; otherwise a reviewer's `/tmp/curator-review-*` folder.
+  A command anywhere else is not a job's and is not limited.
+- **Writable**: that folder, its git data (its own git dir, and `objects`, `refs` and `logs` of the shared one),
+  `/tmp`, `/dev` and the download caches of npm, pip, Gradle, NuGet and Playwright. Hooks and settings of the shared
+  repository are not, nor are other jobs' folders, Curator's own code and database, or installed packages.
+- **Started by its path with `python3 -I`**: with `-m`, Python looks in the job's folder first, and an Alpaca job
+  would run its own copy of the program.
+- **Wiring**: `python -m curator.opencode_setup` installs the shell at `CURATOR_CONFINE_SHELL` (default
+  `~/.local/bin/curator-confine`) and `curator serve` points `SHELL` at it. The agent program itself is not limited,
+  because it saves its session in the home folder.
+- **OpenCode's own file tools** do not use the shell. They are refused outside the project by
+  `permission.external_directory` in Curator's copy of the OpenCode settings; `/tmp`, the job briefs and OpenCode's
+  saved tool output stay open. The last rule that fits wins, so `"*": "deny"` has to come first.
+- **PI** starts `/bin/bash` unless its settings name a shell. Those settings are the owner's file, which Curator does
+  not change, so PI jobs are not limited.
+
+`/health` reports `confined`. Where the kernel has no Landlock, commands run as before. To see what a folder may
+write: `cd <folder> && python3 -I /app/curator/confine.py --check`.
 
 ## 7. API
 
@@ -582,6 +714,33 @@ All examples use loopback by default. Remote access requires TLS, authentication
 
 Configuration generated by the dashboard includes the base URL, allowed model names, privacy scope, and tool schema, but never provider secrets. A connection test verifies route policy with a synthetic prompt before the harness is enabled.
 
+### Harness registry
+
+`curator/harnesses.py` is the one list of harnesses; `GET /api/harnesses` adds what is installed, its version and whether it is signed in.
+
+| Harness | Runs jobs | Past sessions readable | Price |
+| --- | --- | --- | --- |
+| OpenCode | yes | yes | free |
+| PI | yes | yes | free |
+| Claude Code | not yet | after an import | subscription |
+| Codex | not yet | after an import | subscription |
+| Cline | not yet | no | free |
+| Antigravity | not yet | after an import | free |
+
+A job on a harness without a job client is refused with 422. A subscription harness also needs its name in `CURATOR_SUBSCRIPTION_HARNESSES`; Curator never chooses one by itself.
+
+### Importing sessions of Claude Code, Codex and Antigravity
+
+Their history folders are not mounted into the container: the folder lock limits writing only, so any job could read every private conversation. A person copies the sessions of one project on the host:
+
+```bash
+python3 -m curator.history_import --folder /path/to/project
+```
+
+It takes only sessions that never worked outside that folder, replaces secrets in every value, writes to `data/curator/history/` and prints how many it took and left out. **Every job can read what was imported, also a job on an outside model.** Delete the file there to take a session back.
+
+`GET /api/harness-sessions?harness=...` lists sessions, `GET /api/harness-sessions/{harness}/{id}/messages` reads one. Sessions of OpenCode and PI are shown only when they worked inside a worktree root or a folder in `CURATOR_HISTORY_FOLDERS`.
+
 ## 9. Job supervisor: replacing the runner and watchers
 
 Phase 1 exposes `python -m curator run --brief <path> --worktree <path>` and `python -m curator watch <job-id>`. The run command is an API client, not a second database writer. It accepts an optional preferred free model but never a paid first model. A job also names its harness: `--harness opencode|pi` (default `opencode`, also `{"harness": "..."}` on `POST /api/jobs`, validated against the same two names and persisted in the `jobs.harness` column so a resumed run and its AI fixups re-run on the same harness). It emits structured JSON events and compatibility lines such as `COMMIT`, `IDLE15m`, `STALL_CHECK`, `STALLED`, `RESTARTED`, `DONE`, `FAILED`, and `HEARTBEAT` so existing monitoring habits can migrate without keeping the shell scripts. The compatibility lines are projections of persisted events, never the source of truth.
@@ -592,6 +751,7 @@ Phase 1 exposes `python -m curator run --brief <path> --worktree <path>` and `py
 - Before the first attempt, a retry, a fallback, a resume, and final verification, list all harness sessions from inside that project. Do not sort by assumed recency and never truncate with `head`.
 - Resolve each session's canonical directory and updated time. Interrupt every session in the job worktree active in the last 15 minutes by session ID. Killing `opencode run` alone is not sufficient. Verify the interrupt and the absence of a writer before releasing the next attempt.
 - Track child processes by process group and harness session ID. Cancellation interrupts the server session first, then terminates an orphaned client process group if needed. It never interrupts sessions in another worktree.
+- Stopping the client does not stop its session: the OpenCode service works on and resumes it after a restart. A review or probe that runs out of time therefore ends its session, and a start ends sessions in temporary folders that an earlier Curator left behind.
 - After every job and on a 30 minute timer, run the session cleanup sweep. It touches only sessions whose canonical directory is a job worktree or a probe directory. It deletes a session idle more than 45 minutes, keeps the newest session per worktree until it has been idle more than 3 hours (it holds the transcript for review), and never touches the owner's own sessions in home or repository roots. Each sweep logs counts deleted, kept, and skipped as user sessions.
 - Every attempt records the credential ID and organization it used. A quota success or failure on one credential is not evidence about another credential for the same integration, and the router does not pool them.
 - A supervisor package version and immutable content hash are recorded in each job. Updates wait for active jobs or run in a new immutable worker image. There is no running shell file to edit in place, avoiding partial reads and syntax breakage.
@@ -710,6 +870,11 @@ Lint and typecheck invocations pass file lists as separate arguments where the C
 Commands come from a reviewed per-repository command manifest derived from CI, not arbitrary model-generated shell. Each result records command, environment or image digest, start and end time, exit code, and sanitized JUnit or test IDs. Failures are compared with the base branch by exact test ID before being called regressions. Pre-existing failures remain visible but do not become false worker regressions.
 
 Review outcomes are `accepted`, `send_back`, or `rejected`. A send-back includes precise findings and failing test IDs. Bounded repair rounds preserve the worktree and history; exceeding the configured round limit requires human direction.
+
+**One review is one session.** A reviewer that has read the work and stops without a verdict is asked for it
+in its own session. When it was cut off (time limit, provider limit), the next reviewer goes on in that session
+instead of reading everything again (`AI_REVIEW_CONTINUED`), unless the session is too large for its model.
+Sessions of an earlier round are never continued: they judged other code.
 
 ### 11.2 Merge and deployment
 
@@ -1466,6 +1631,13 @@ recorded session ids. OpenCode session behavior is unchanged.
   that job to the item first.
 - `PATCH /api/task-files/{id}/items/{item_id}` with `status` and/or `job_id` corrects an item after work was
   integrated by hand. Such an item is not changed again by the feeder.
+- **Landing** (`curator/landing.py`): approved work merges itself. `CURATOR_LANDING="owner/name:base, ..."` in `.env`
+  switches it on per repository; empty means a person merges. It uses the SSH key Curator already pushes with, no token.
+  The reviewed commit is merged with the newest base in a folder of its own, pushed to `land/<job id>`, and CI checks
+  that exact commit. Green: it is pushed to the base, never by force. The base moved meanwhile: merged and checked again.
+  Red: one more run, then the same job gets the failing checks back. A conflict goes back to the same job too.
+  Changes to `.github/workflows` always wait for a person. One job at a time per repository. Work approved before landing
+  was switched on is left alone, and so is work a person finished (`accepted_with_fixes`). Deploying is not part of it.
 - **AI review** runs once per finished job, skips reviewers that are cooling down, and records
   `AI_REVIEW_EXHAUSTED` when no reviewer gave a usable verdict. It runs in a temporary detached
   checkout of the job's commit, never inside the job's own worktree, so a review is not a writer

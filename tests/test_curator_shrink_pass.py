@@ -103,3 +103,20 @@ def test_a_rebuild_keeps_each_subscriptions_place(store, monkeypatch):
     shrink.reclaim_space(store, min_reclaim_bytes=0)
     cursor = store.fetchone("SELECT last_event_rowid AS n FROM job_subscriptions")["n"]
     assert [event["type"] for event in store.events_since_rowid(cursor)] == ["E4", "E5"]
+
+
+def test_a_start_gives_the_space_back_whatever_the_job_rows_say(store):
+    add_job(store, "busy", "running")
+    add_old_choices(store, 60)
+    assert shrink.reclaim_at_start(store) is None  # the file is full: nothing to gain
+    while shrink.shrink_pending_selections(store):
+        pass
+    store.execute("CREATE TABLE filler (b BLOB)")
+    store.execute("INSERT INTO filler VALUES (zeroblob(?))", (shrink.VACUUM_MIN_RECLAIM_BYTES * 2,))
+    store.execute("DROP TABLE filler")
+
+    result = shrink.reclaim_at_start(store)
+
+    assert result is not None
+    assert store.fetchone("SELECT COUNT(*) AS n FROM selections")["n"] == 60
+    assert shrink.reclaim_at_start(store) is None

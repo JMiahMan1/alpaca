@@ -65,6 +65,28 @@ def _model_in_memory_that_sees() -> tuple[str, str] | None:
         return None
 
 
+def household_chat_models() -> set[str] | None:
+    """The local chat models background work may use without taking the household's voice assistant away.
+
+    That is the household's own model (``PROXY_HOME_MODEL`` of the proxy). Where none is named it is
+    whatever the cards hold right now. While the proxy is silent it is no model at all, because every
+    local model is reached through it. None when no proxy is configured.
+    """
+    proxy = (os.environ.get("PROXY_URL") or "").rstrip("/")
+    if not proxy or urllib is None:
+        return None
+    try:
+        with urllib.request.urlopen(f"{proxy}/admin/runtime", timeout=LOOK_HEALTH_TIMEOUT_S) as resp:
+            runtime = json.loads(resp.read())
+        if runtime.get("home_model"):
+            return {str(runtime["home_model"])}
+        listed = runtime.get("loaded_models") or []
+        return {str(m["name"]) for m in listed if isinstance(m, dict) and m.get("name") and m.get("engine") != "vision"}
+    except Exception as exc:
+        log.warning("the proxy does not say which local model may be used, so none is: %s", exc)
+        return set()
+
+
 def _get_lock_path() -> Path:
     """Get the absolute path for the look lock file, beside the Curator database."""
     # Use CURATOR_DB env var if set, otherwise default to data/curator/curator.db

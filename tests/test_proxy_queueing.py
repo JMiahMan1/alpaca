@@ -51,11 +51,14 @@ def _clean_proxy_state(tmp_path, monkeypatch):
     alpaca_proxy._slot_waiters.clear()
     alpaca_proxy._slot_capacity_cache.clear()
     alpaca_proxy._waiting_for_router_lock.clear()
+    alpaca_proxy._leaving_the_cards.clear()
+    alpaca_proxy.model_loading.clear()
     with alpaca_proxy.active_request_details_lock:
         alpaca_proxy.active_request_details.clear()
         alpaca_proxy.completed_requests.clear()
     # A lock belongs to the event loop that first waited on it, and every test has its own loop.
     monkeypatch.setattr(alpaca_proxy, "active_sd_requests_lock", asyncio.Condition())
+    monkeypatch.setattr(alpaca_proxy, "active_requests_lock", asyncio.Condition())
     monkeypatch.setattr(alpaca_proxy, "_COMPLETED_REQUESTS_PATH", str(tmp_path / "completed.json"))
     monkeypatch.setattr(alpaca_proxy, "MODEL_ERRORS_FILE", str(tmp_path / "errors.jsonl"))
     monkeypatch.setattr(alpaca_proxy, "restart_llama_server", AsyncMock(return_value=True))
@@ -71,6 +74,8 @@ def _clean_proxy_state(tmp_path, monkeypatch):
     alpaca_proxy._slot_waiters.clear()
     alpaca_proxy._slot_capacity_cache.clear()
     alpaca_proxy._waiting_for_router_lock.clear()
+    alpaca_proxy._leaving_the_cards.clear()
+    alpaca_proxy.model_loading.clear()
     with alpaca_proxy.active_request_details_lock:
         alpaca_proxy.active_request_details.clear()
 
@@ -837,3 +842,52 @@ async def test_another_picture_model_waits_until_the_running_picture_is_done(mon
     await asyncio.wait_for(asyncio.gather(first, second), 2)
     assert happened == ["load first", "draw first", "done first", "load second", "draw second", "done second"]
     assert not alpaca_proxy.sd_execution_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_nobody_slips_onto_a_model_that_is_leaving_the_cards(monkeypatch):
+    """The last request ends: the picture gets the cards, and the queued chat does not call the model back."""
+    backend = "kat--leaving"
+    status = {"now": "loaded"}
+    alpaca_proxy._slot_capacity_cache[backend] = 2
+    alpaca_proxy.active_requests[backend] = 2
+    alpaca_proxy.queued_requests[backend] = 1
+
+    async def state(_model):
+        return status["now"]
+
+    async def loaded_again(_name, options=None):
+        assert status["now"] == "unloaded"
+        status["now"] = "loaded"
+        alpaca_proxy._leaving_the_cards.pop(backend, None)
+        return {"backend_model": backend}
+
+    monkeypatch.setattr(alpaca_proxy, "router_model_state", state)
+    monkeypatch.setattr(alpaca_proxy, "ensure_model", loaded_again)
+    monkeypatch.setattr(
+        alpaca_proxy, "_fetch_model_slots", AsyncMock(return_value=[{"is_processing": False}, {"is_processing": False}])
+    )
+    reservation = {"activated": False, "backend_model": backend}
+    low = asyncio.create_task(
+        alpaca_proxy.wait_for_slot(
+            backend,
+            timeout=20.0,
+            model_name="kat",
+            priority=alpaca_proxy.PRIORITY_LOW,
+            queued_backend=backend,
+            reservation=reservation,
+        )
+    )
+    picture = asyncio.create_task(alpaca_proxy._wait_for_requests_to_finish(backend, alpaca_proxy.PRIORITY_HIGH))
+    await asyncio.sleep(0.05)
+    async with alpaca_proxy.active_requests_lock:
+        alpaca_proxy.active_requests[backend] = 0
+        alpaca_proxy.active_requests_lock.notify_all()
+    assert await asyncio.wait_for(picture, 2) is True
+    alpaca_proxy._notify_slot_waiters(backend)
+    await asyncio.sleep(0.6)  # still listed as loaded while it goes
+    assert not low.done() and not reservation["activated"]
+
+    status["now"] = "unloaded"
+    assert await asyncio.wait_for(low, 5) is True
+    assert reservation["activated"] and alpaca_proxy.active_requests[backend] == 1

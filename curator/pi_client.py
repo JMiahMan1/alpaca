@@ -753,9 +753,11 @@ class PiClient:
         raise RuntimeError("PI has no HTTP API; the curator reads PI session files on disk")
 
     # ------------------------------------------------------------------- runs
-    def probe(self, model: str, prompt: str, *, cwd: str, timeout: float) -> CommandResult:
+    def probe(
+        self, model: str, prompt: str, *, cwd: str, timeout: float, session_id: str | None = None
+    ) -> CommandResult:
         return self.runner(
-            [*pi_command(self.binary, model), prompt],
+            [*pi_command(self.binary, model, session_id), prompt],
             cwd=cwd,
             stdin_text="",
             timeout=timeout,

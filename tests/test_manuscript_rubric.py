@@ -82,10 +82,20 @@ def test_the_source_text_is_the_kjv_and_not_a_summary():
     )
     assert rubric.JOHN_1_KJV[1] == "The same was in the beginning with God."
     assert rubric.JOHN_1_KJV[14] == (
-        "John bare witness of him, and cried, saying, Behold, the Lamb of God, "
-        "which taketh away the sin of the world."
+        "John bare witness of him, and cried, saying, This was he of whom I spake, "
+        "He that cometh after me is preferred before me: for he was before me."
     )
-    assert rubric.JOHN_1_KJV[16] == "For the law was given by Moses; but grace and truth came by Jesus Christ."
+    assert rubric.JOHN_1_KJV[16] == "For the law was given by Moses, but grace and truth came by Jesus Christ."
+    # Until December 2026 nine verses were a paraphrase that called itself King James.
+    assert rubric.JOHN_1_KJV[4] == "And the light shineth in darkness; and the darkness comprehended it not."
+    assert rubric.JOHN_1_KJV[8] == "That was the true Light, which lighteth every man that cometh into the world."
+
+
+def test_the_task_gives_the_same_words_the_grader_looks_for():
+    tests = json.loads((Path(__file__).parent.parent / "benchmark_tests.json").read_text(encoding="utf-8"))
+    text = json.dumps(tests, ensure_ascii=False)
+    for number, verse in enumerate(rubric.JOHN_1_KJV, 1):
+        assert f"{number}. {verse}" in text
 
 
 def test_verse_twelve_keeps_its_trailing_colon():

@@ -197,12 +197,16 @@ def loop_to_bars(
 
     Pass the clip unlooped, exactly once (see the module notes).
     """
-    beat = estimate_beat(x, rate)
-    cut = _bar_cut(x, rate, crossfade_s, beat)
+    mono = x.mean(axis=1) if x.ndim == 2 else x
+    beat = estimate_beat(mono, rate)
+    cut = _bar_cut(mono, rate, crossfade_s, beat)
     if cut is not None:
         s, length, bars = cut
         x = x[s : s + length + int(rate * crossfade_s)]
-    y = make_loop(x, rate, crossfade_s)
+    if x.ndim == 2:
+        y = np.stack([make_loop(channel, rate, crossfade_s) for channel in x.T], axis=1)
+    else:
+        y = make_loop(x, rate, crossfade_s)
     if cut is None or beat is None:
         return y, LoopInfo(bpm=None, bars=None, loop_s=len(y) / rate if rate > 0 else 0.0, confidence=None)
     return y, LoopInfo(bpm=beat.bpm, bars=bars, loop_s=len(y) / rate, confidence=beat.confidence)

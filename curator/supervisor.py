@@ -27,6 +27,12 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .checks import (
+    detect_test_failure_in_report,
+    match_checks,
+    read_checks_file,
+    run_checks_concurrently,
+)
 from .harness import (
     CommandResult,
     HarnessClient,
@@ -37,14 +43,15 @@ from .harness import (
     message_fingerprint,
     message_parts,
     running_shell_tool_secs,
+    session_created,
     session_directory,
 )
 from .harness import session_id as raw_session_id
 from .lessons import job_lessons
-from .look import add_ui_job_instructions
+from .look import add_ui_job_instructions, household_chat_models
 from .own_changes import comparison_point, own_commits, project_from_worktree
 from .pricing import calculate_cost_microusd, extract_session_tokens, resolve_commercial_rates
-from .probes import ProbeRunner, classify_output, parse_reset, sanitize_error
+from .probes import ProbeRunner, classify_output, parse_reset, provider_words, sanitize_error
 from .router import (
     THROTTLE_COOLDOWN_S,
     THROTTLE_SCOPE_STATES,
@@ -57,7 +64,7 @@ from .router import (
     group_spent_evidence,
     rotate_after_throttle,
 )
-from .scheduler import JobView, LaneScheduler, LeaseManager
+from .scheduler import JobView, LaneScheduler, LeaseManager, urgency
 from .self_recovery import restart_sequence
 from .session_notes import NOTES_DIR, notes_reminder, write_session_notes
 from .sessions import interrupt_active_in_worktree, list_sessions, verify_no_writer
@@ -254,9 +261,10 @@ SETTLE_POLLS = 5
 #: Configurable via CURATOR_WRITER_SETTLE_S.
 WRITER_SETTLE_S = 120
 #: Maximum total time to wait for a writer to clear before failing the job.
-#: Default 30 seconds. Configurable via CURATOR_WRITER_MAX_WAIT_S.
+#: Nothing is held meanwhile, and a job with nine helper sessions needed over 30 seconds
+#: for them to stop (Dec 2026: it was marked failed). Configurable via CURATOR_WRITER_MAX_WAIT_S.
 #: Must be short so a cancel is seen within seconds and no provider slot is held.
-WRITER_MAX_WAIT_S = 30
+WRITER_MAX_WAIT_S = 300
 #: A worker that stopped on a context limit or a failed compaction. Matched
 #: precisely: a log that merely mentions compressing something is healthy.
 CONTEXT_LIMIT_RE = re.compile(
@@ -317,15 +325,6 @@ def fixup_prompt(brief_path: str, reasons: list[str], *, in_session: bool) -> st
     )
 
 
-def _session_created(raw: dict[str, Any]) -> float | None:
-    """When a harness session was created, in epoch seconds, if it says."""
-    created = (raw.get("time") or {}).get("created")
-    try:
-        return float(created) / 1000.0 if created else None
-    except (TypeError, ValueError):
-        return None
-
-
 #: Said to every worker at the start. Without it some models stop at the first
 #: open choice and wait for an answer that never comes (Dec 2026: 223 runs on
 #: two free services ended in "one question before I write code").
@@ -334,6 +333,11 @@ AUTONOMY_NOTE = (
     " options or to present a plan. When the instructions leave a choice open, take the option you would"
     " recommend, the one that fulfils most of the brief, note it in the report under \"decisions\", and go on."
     " Your turn is over only when the work is committed and the report is written."
+    "\nYou may write only inside this job's worktree folder. Put packages in this folder's own .venv or node_modules;"
+    " a refused write outside the worktree is not fatal, so do not end the job because of it."
+    # Dec 2026: a job of some 300 lines came back as 2,000, because whole files had gone through a formatter.
+    "\nChange only lines the task needs. Never run a formatter (ruff format, black, prettier) over a file that was"
+    " there before: it hides the real change and conflicts with everybody else's work."
 )
 
 _QUESTION_RE = re.compile(
@@ -1015,18 +1019,35 @@ def files_half_copied(files: dict[str, tuple[str | None, str | None]]) -> list[s
             except SyntaxError:
                 broken.append(path)
             continue
-        if _bracket_balance(_code_lines(new)) != _bracket_balance(_code_lines(old or "")):
+        if all(_bracket_balance(read(new)) != _bracket_balance(read(old or "")) for read in _READINGS):
             broken.append(path)
     return broken
 
 
-#: Single-line string literals and line comments, whose brackets are text.
-_STRING_OR_COMMENT = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|//.*$')
+#: Single-line strings, regular expressions and line comments, whose brackets are text. A regular
+#: expression comes before the comment: the end of ``/\\/api\\//.test(x)`` is no comment (Dec 2026).
+_STRING_OR_COMMENT = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`'
+    r"|(?:(?<=[(,=:\[!&|?{;])\s*|(?<=\breturn)\s+|^\s*)/(?![/*>])(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\[])+/[a-z]*"
+    r"|//.*$"
+)
 
 
 def _code_lines(text: str) -> list[str]:
     """Lines with quoted strings and // comments blanked, so only code brackets count."""
     return [_STRING_OR_COMMENT.sub("", line) for line in text.splitlines()]
+
+
+_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+
+#: A line reader without a grammar is misled now and then: an apostrophe in a comment ("the user's")
+#: looks like the start of a string, a file pattern in a string like a comment. A block that really
+#: was half copied adds up in none of these readings, so a file is broken only when all agree.
+_READINGS: tuple[Callable[[str], list[str]], ...] = (
+    _code_lines,
+    str.splitlines,
+    lambda text: _code_lines(_BLOCK_COMMENT.sub(" ", text)),
+)
 
 
 def detect_weak_model_artifacts(diff_text: str, report: WorkerReport | None = None,
@@ -1053,8 +1074,9 @@ def detect_weak_model_artifacts(diff_text: str, report: WorkerReport | None = No
     # lines that do not balance on their own, though every file does. Counting
     # the added lines alone rejected all three Wander jobs (Dec 2026).
     if files is not None:
-        if files_half_copied(files):
-            findings.append("half_copied_block_unbalanced_brackets")
+        broken = files_half_copied(files)
+        if broken:
+            findings.append("half_copied_block_unbalanced_brackets: " + ", ".join(broken))
     else:
         removed = [line for line in (diff_text or "").splitlines()
                    if line.startswith("-") and not line.startswith("---")]
@@ -1223,8 +1245,8 @@ class MaintenanceStop(Exception):
 class WriterSurvived(Exception):
     """A writer is still active in the worktree after an interrupt.
 
-    Two models must never edit one worktree, so the job fails closed rather
-    than relaunching beside a live writer.
+    Two models must never edit one worktree, so the job goes back in line
+    rather than relaunching beside a live writer.
     """
 
 
@@ -1259,6 +1281,11 @@ class Supervisor:
         # recent, and verification then rejected finished work as having
         # "a harness session still active" (Dec 2026).
         self._preflight_stopped: dict[str, set[str]] = {}
+        # Job ids whose project checks are running right now (or waiting their
+        # turn on the check semaphore): while one runs the job is making
+        # progress, so the watchdog and the job's time limit hold off.
+        self._checks_running: set[str] = set()
+        self._checks_running_lock = threading.Lock()
         # The newest session each route's attempts used, for the router's
         # quiesce on a same-route retry: an interrupted session must not keep
         # writing while the retry starts beside it.
@@ -1394,6 +1421,7 @@ class Supervisor:
         owner_scope: str = "",
         harness: str = "opencode",
         title: str | None = None,
+        continues_job_id: str | None = None,
     ) -> str:
         """Create a durable job row with its brief hash and supervisor identity.
 
@@ -1401,8 +1429,46 @@ class Supervisor:
         after a restart must ask for the same context, vision, scope, and fix
         size, not fall back to the defaults. The harness is persisted too: a
         resumed run runs on the harness the interrupted one did.
+        ``continues_job_id`` links a follow-up job to the rejected job whose
+        worktree and session it goes on in.
         """
         brief = Path(brief_path)
+        # A rejected job in this worktree carries a reason the next worker must
+        # read. Only when the newest earlier job of that folder is the rejected
+        # one (not an older rejected job behind a newer non-rejected one) and
+        # this job is not already an explicit continue of that job: write the
+        # combined text to a new file in the briefs folder and point brief_path
+        # at it, so the caller's own brief file is never mutated.
+        if brief.is_file() and not continues_job_id:
+            try:
+                wt = canonical(worktree)
+                latest = self.store.fetchone(
+                    "SELECT state, rejection_reason FROM jobs WHERE worktree=?"
+                    " ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1",
+                    (wt,),
+                )
+                if latest and str(latest.get("state") or "") == "rejected":
+                    reason = ((latest or {}).get("rejection_reason") or "").strip()
+                    if reason:
+                        text = brief.read_text(encoding="utf-8", errors="replace")
+                        needle = " ".join(reason.lower().split())
+                        if needle and needle not in " ".join(text.lower().split()):
+                            carried = (
+                                "## Rejection reason carried forward\n\n"
+                                f"{reason}\n\n"
+                                "Fix this before the rest of the brief.\n\n"
+                            )
+                            # In the job's own report folder: the caller's folder is not Curator's.
+                            briefs_dir = Path(worktree) / REPORT_DIR
+                            briefs_dir.mkdir(parents=True, exist_ok=True)
+                            new_brief = briefs_dir / (
+                                f"{brief.stem}.carried-{new_id('brief')[:8]}{brief.suffix or '.md'}"
+                            )
+                            new_brief.write_text(carried + text, encoding="utf-8")
+                            brief = new_brief
+                            brief_path = str(new_brief)
+            except Exception:
+                log.exception("the reason of the rejected job in %s was not carried into the new brief", worktree)
         brief_sha = hashlib.sha256(brief.read_bytes()).hexdigest() if brief.is_file() else ""
         job_id = new_id("job")
         now = utc_now_iso()
@@ -1413,8 +1479,8 @@ class Supervisor:
             "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
             " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
             " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
-            " owner_scope, harness, title, project)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " owner_scope, harness, title, continues_job_id, project)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 job_id,
                 "local",
@@ -1442,6 +1508,7 @@ class Supervisor:
                 owner_scope or None,
                 harness or "opencode",
                 (title or "").strip()[:120] or None,
+                continues_job_id or None,
                 project,
             ),
         )
@@ -1454,6 +1521,37 @@ class Supervisor:
         self.store.execute(
             "UPDATE jobs SET state=?, updated_at=? WHERE id=?", (state, utc_now_iso(), job_id)
         )
+        # A job that reached a terminal state will never run again: its waiting
+        # notes must not keep protecting a provider slot.
+        if state in TERMINAL_STATES and self.leases is not None:
+            try:
+                self.leases.expire_job_notes(job_id)
+            except Exception:
+                log.exception("expiring waiting notes for terminal job %s failed", job_id)
+
+    def _note_wait(self, job_id: str, group: str, lane: int, priority: int,
+                   now_epoch: float | None = None) -> None:
+        """Record/renew this job's waiting note for ``group``; never fatal.
+
+        A strong-route wait is a job waiting for a slot of a provider group, so
+        it is noted with its lane, priority, and first-waited time. A failure to
+        write the note must not interrupt the wait or the attempt.
+        """
+        if self.leases is None or not job_id or not group:
+            return
+        try:
+            self.leases.note_wait(job_id, group, lane, priority, now_epoch=now_epoch)
+        except Exception:
+            log.exception("noting strong-route wait for job %s group %s failed", job_id, group)
+
+    def _clear_wait_note(self, job_id: str, group: str) -> None:
+        """Expire this job's waiting note for ``group``; never fatal."""
+        if self.leases is None or not job_id or not group:
+            return
+        try:
+            self.leases.expire_job_notes(job_id)
+        except Exception:
+            log.exception("clearing waiting note for job %s group %s failed", job_id, group)
 
     def close_superseded_needs_human(self, job_id: str) -> int:
         """Close ``needs_human`` jobs on the same worktree superseded by a completed job.
@@ -1561,6 +1659,11 @@ class Supervisor:
         job_id = str(job["id"])
         state = str(job["state"])
         reasons: list[str] = []
+        # A project check running inside verification is progress, not a
+        # stall: it may take longer than every limit here. Hold off until it
+        # ends (covers the wait for a slot on the check semaphore too).
+        if self.checks_running_for(job_id):
+            return None
         # A continued or sent-back job starts its counts again: with the old
         # ones it would be stopped at once for what the last run did.
         since = restart_sequence(self.store, job_id)
@@ -1576,6 +1679,14 @@ class Supervisor:
             "SELECT 1 FROM job_events WHERE job_id=? AND type='ROUTE_FALLTHROUGH' AND sequence>?", (job_id, since)
         )
         fallthrough_count = len(fallthroughs)
+        # A provider that was full and a restart of the curator say nothing about the job. The former have
+        # a limit of their own; a page that was nearly done was stopped for them (Dec 2026).
+        stopped = self.store.fetchone(
+            "SELECT COUNT(*) AS n FROM job_events WHERE job_id=? AND sequence>? AND (type='MAINTENANCE_INTERRUPTED'"
+            " OR (type='RESUMED' AND json_extract(payload_json, '$.reason')='curator restarted'))",
+            (job_id, since),
+        ) or {"n": 0}
+        attempt_count = max(0, attempt_count - fallthrough_count - int(stopped["n"]))
         requeue_count = self._requeues_after_attempts(job_id)
         verification_failures = self.store.fetchall(
             "SELECT payload_json, created_at FROM job_events WHERE job_id=? AND type='VERIFICATION_FAILED'"
@@ -1996,12 +2107,23 @@ class Supervisor:
             state = str(row["state"]) if row else "queued"
             return {"status": state, "maintenance_stop": True}
         except WriterSurvived:
-            self._set_state(job_id, "failed")
-            reason = "a writer is still active in the worktree after an interrupt"
-            self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
-            return {"status": "failed", "reason": reason}
+            return self._wait_for_the_old_writer(job_id, "a writer is still active in the worktree after an interrupt")
         finally:
             self._job_client.client = None
+
+    def _wait_for_the_old_writer(self, job_id: str, reason: str) -> dict[str, Any]:
+        """Back in line: a session that winds down is no fault of the job (61 jobs failed of it in Dec 2026).
+
+        Nothing starts beside a live writer; the next run looks again. The limit on
+        requeues stops a job whose writer never ends.
+        """
+        retry_after_s = min(REQUEUE_BACKOFF_MAX_S, REQUEUE_BACKOFF_S * 2 ** min(10, self._requeues_after_attempts(job_id)))
+        self._set_state(job_id, "queued")
+        self.emit(
+            job_id, "CAPACITY_REQUEUE",
+            {"job_id": job_id, "reason": reason, "attempts": 1, "retry_after_s": retry_after_s},
+        )
+        return {"status": "requeued", "reason": reason, "retry_after_s": retry_after_s}
 
     def _run(self, job_id: str, selection: Any) -> dict[str, Any]:
         job = self.job(job_id)
@@ -2079,11 +2201,9 @@ class Supervisor:
                     )
                     break
             else:
-                # Max wait exceeded - fail the job
-                self._set_state(job_id, "failed")
-                reason = f"a writer is still active in the worktree after {self.config.writer_max_wait_s}s wait"
-                self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
-                return {"status": "failed", "reason": reason}
+                return self._wait_for_the_old_writer(
+                    job_id, f"a writer is still active in the worktree after {self.config.writer_max_wait_s}s wait"
+                )
 
         # One job per worktree is a hard limit across processes, not just
         # inside the scheduler: a second run beside the first would have two
@@ -2135,6 +2255,7 @@ class Supervisor:
         exhausted_fallthroughs = 0
         busy_fallthroughs = 0
         soonest_cooldown_s = float("inf")
+        local_waits = 0  # local models left alone because another one is in memory
         attempted_routes = 0
         cooldown_threshold_s = local_last_cooldown_threshold_s()
         # Post-commit verification failures per commit. A model that commits but
@@ -2205,7 +2326,10 @@ class Supervisor:
                      "cooldown_s": THROTTLE_COOLDOWN_S},
                 )
                 self.sleep(THROTTLE_COOLDOWN_S)
-            if not self.router.acquire(entry, self.leases, job_id):
+            job_lane = urgency(job.get("lane"))
+            job_priority = urgency(job.get("priority"))
+            if not self.router.acquire(entry, self.leases, job_id,
+                                       requester_lane=job_lane, requester_priority=job_priority):
                 # Capacity limit is BUSY (temporary)
                 busy_skips += 1
                 self.emit(
@@ -2232,19 +2356,30 @@ class Supervisor:
                     wait_deadline = wait_start + strong_route_wait_s
                     poll_interval_s = 2.0
                     acquired = False
-                    while self.clock() < wait_deadline:
-                        self._raise_if_stopped(job_id)
-                        self.sleep(poll_interval_s)
-                        # Try to acquire the strong route again
-                        if self.router.acquire(strong_route, self.leases, job_id):
-                            self.emit(
-                                job_id,
-                                "STRONG_ROUTE_ACQUIRED",
-                                {"native_id": strong_route.native_id, "waited_s": round(self.clock() - wait_start, 1)},
-                            )
-                            entry = strong_route
-                            acquired = True
-                            break
+                    # Note the wait so acquire protects the strong route's group for
+                    # this job; renewed on every poll and cleared when the wait ends.
+                    strong_group = strong_route.concurrency_group
+                    self._note_wait(job_id, strong_group, job_lane, job_priority, wait_start)
+                    try:
+                        while self.clock() < wait_deadline:
+                            self._raise_if_stopped(job_id)
+                            self.sleep(poll_interval_s)
+                            # Renew the note while still waiting, then try again.
+                            self._note_wait(job_id, strong_group, job_lane, job_priority, self.clock())
+                            if self.router.acquire(strong_route, self.leases, job_id,
+                                                   requester_lane=job_lane, requester_priority=job_priority):
+                                self.emit(
+                                    job_id,
+                                    "STRONG_ROUTE_ACQUIRED",
+                                    {"native_id": strong_route.native_id, "waited_s": round(self.clock() - wait_start, 1)},
+                                )
+                                entry = strong_route
+                                acquired = True
+                                break
+                    finally:
+                        # The wait is over (acquired, expired, or cancelled): the job
+                        # is no longer waiting for this group, so its note goes.
+                        self._clear_wait_note(job_id, strong_group)
                     if acquired:
                         strong_route_waited = True
                         # Fall through to attempt logic below
@@ -2284,6 +2419,13 @@ class Supervisor:
                     # let the common requeue below wait for the busy ones.
                     self.router.release(entry)
                     break
+                # Loading another model would throw out the one the household talks to: its voice
+                # assistant then waits a minute for each answer. Only that one is used.
+                household = household_chat_models()
+                if household is not None and entry.native_id.split("/", 1)[-1] not in household:
+                    local_waits += 1
+                    self.router.release(entry)
+                    continue
             attempted_routes += 1
             try:
                 while True:
@@ -2494,7 +2636,7 @@ class Supervisor:
                 self.router.release(entry)
         # Check if any remote route was BUSY (temporary) - if so, requeue to wait
         # A long cooldown ends too: with nothing else left, wait for it as well.
-        if busy_skips > 0 or busy_fallthroughs > 0 or exhausted_skips > 0:
+        if busy_skips > 0 or busy_fallthroughs > 0 or exhausted_skips > 0 or local_waits > 0:
             # Some eligible routes were only busy or cooling down (short): they never
             # said no to this job, even when others it did try failed. That is
             # temporary, so this is NOT a terminal failure: the job returns to the waiting pool ('queued') and the
@@ -2502,7 +2644,7 @@ class Supervisor:
             # changes. No leases or pending entries leak: the router released
             # nothing it held, and the worker's finally clears the pending set.
             self._set_state(job_id, "queued")
-            if attempted_routes == 0 and soonest_cooldown_s == float("inf"):
+            if attempted_routes == 0 and soonest_cooldown_s == float("inf") and not local_waits:
                 # The dispatcher's capacity gate holds the job; no extra wait.
                 reason = "every eligible route was at capacity; requeued without an attempt"
                 retry_after_s = 0.0
@@ -2511,7 +2653,7 @@ class Supervisor:
                 # the job again at once. Back off instead of spinning.
                 reason = (
                     f"no route finished: {attempted_routes} tried, {exhausted_skips} exhausted,"
-                    f" {busy_skips} busy; requeued"
+                    f" {busy_skips} busy, {local_waits} local left alone; requeued"
                 )
                 if attempted_routes == 0:
                     # Nothing ran, so looking again is cheap: come back when the
@@ -3523,7 +3665,7 @@ class Supervisor:
             for session in candidates:
                 if session.id in known:
                     continue
-                created = _session_created(session.raw)
+                created = session_created(session.raw)
                 if created is None or created >= state.started_at - 2.0:
                     fresh.append(session)
             candidates = fresh
@@ -3622,7 +3764,7 @@ class Supervisor:
             report = WorkerReport.load(Path("data/curator/jobs") / job["id"] / REPORT_FILENAME)
         log_tail = self._log_tail(state)
         if exit_code != 0:
-            outcome = classify_output(log_tail, exit_code)
+            outcome = classify_output(provider_words(log_tail), exit_code)
             return AttemptOutcome(
                 exit_code=exit_code,
                 terminal=TerminalResult(
@@ -3668,6 +3810,21 @@ class Supervisor:
         except OSError:
             return ""
 
+    # ------------------------------------------------- project check registry
+    def _checks_running_begin(self, job_id: str) -> None:
+        """Mark a job's project checks as running (or waiting their turn)."""
+        with self._checks_running_lock:
+            self._checks_running.add(job_id)
+
+    def _checks_running_end(self, job_id: str) -> None:
+        with self._checks_running_lock:
+            self._checks_running.discard(job_id)
+
+    def checks_running_for(self, job_id: str) -> bool:
+        """Is a project check running (or waiting its turn) for this job?"""
+        with self._checks_running_lock:
+            return job_id in self._checks_running
+
     # ----------------------------------------------------------- verification
     def verify_completion(
         self,
@@ -3681,6 +3838,11 @@ class Supervisor:
         Rejects exit zero without a new commit, with a dirty tree, with
         background tests still running, with exhausted context, with an
         unaccounted checklist, or when the diff carries weak-model artifacts.
+
+        Also runs project-defined checks from .curator/checks.json at the BASE
+        commit. A failed check becomes a verification failure with the last
+        60 useful lines. A check that could not run becomes CHECK_UNAVAILABLE
+        and counts against nobody.
         """
         reasons: list[str] = []
         worktree = job["worktree"]
@@ -3703,11 +3865,22 @@ class Supervisor:
             if report.remaining_issues and not report.checklist_accounted():
                 reasons.append("remaining issues reported without per-item evidence")
 
+        if report is not None:
+            # Lines that say tests failed or did not run: they belong in the
+            # verification reasons (and so the needs_human reason) and in the
+            # AI review prompt.
+            for flag in detect_test_failure_in_report(report):
+                reasons.append(flag)
+
         commits = git.commits_since(base_sha)
         head = git.head()
         if not commits:
             reasons.append("no new commit since base_sha: exit zero without a commit is not done")
-        elif report is not None and report.commit_sha and report.commit_sha != head:
+        elif report is not None and report.commit_sha and not any(
+            sha.startswith(report.commit_sha) or report.commit_sha.startswith(sha) for sha in [str(head), *commits]
+        ):
+            # An earlier commit of this job is fine: Curator itself commits on top when it
+            # restarts, and HEAD is what gets checked and reviewed.
             reasons.append(f"reported commit {report.commit_sha[:12]} is not HEAD {str(head)[:12]}")
 
         dirty = git.status_porcelain()
@@ -3735,6 +3908,53 @@ class Supervisor:
         # something is not evidence of a context failure.
         if CONTEXT_LIMIT_RE.search(log_tail or ""):
             reasons.append("worker stopped on a context limit or compression")
+
+        # Run project-defined checks from .curator/checks.json at BASE commit
+        if not reasons:  # Only run checks if basic verification passed
+            checks_file = read_checks_file(worktree, base_sha)
+            if checks_file is not None:
+                changed_paths = git.changed_paths(base_sha)
+                matched = match_checks(checks_file, changed_paths, worktree)
+                if matched:
+                    # A check may run longer than the job's own time limit:
+                    # mark it so the watchdog holds off while it runs or waits
+                    # its turn on the check semaphore.
+                    self._checks_running_begin(job["id"])
+                    try:
+                        check_results = run_checks_concurrently(matched, worktree)
+                    finally:
+                        self._checks_running_end(job["id"])
+                    check_results_json = []
+                    for result in check_results:
+                        check_results_json.append(result.as_dict())
+                        if result.passed is True:
+                            self.emit(
+                                job["id"],
+                                "CHECK_PASSED",
+                                {"job_id": job["id"], "check": result.as_dict()},
+                            )
+                        elif result.passed is False:
+                            self.emit(
+                                job["id"],
+                                "CHECK_FAILED",
+                                {"job_id": job["id"], "check": result.as_dict()},
+                            )
+                            # Failed check becomes verification failure with last 60 lines
+                            reasons.append(
+                                f"check '{result.name}' failed: {'; '.join(result.last_lines[-60:])}"
+                            )
+                        else:  # None = unavailable
+                            self.emit(
+                                job["id"],
+                                "CHECK_UNAVAILABLE",
+                                {"job_id": job["id"], "check": result.as_dict()},
+                            )
+                    # Store check results on the job row
+                    self.store.execute(
+                        "UPDATE jobs SET check_results_json=? WHERE id=?",
+                        (json.dumps(check_results_json), job["id"]),
+                    )
+
         return (not reasons), reasons
 
     # ----------------------------------------------------------- correct edit

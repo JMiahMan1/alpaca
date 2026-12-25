@@ -93,7 +93,7 @@ services:
         reservations:
           devices:
             - driver: cdi
-              device_ids: ["${GPU_PRIMARY:-nvidia.com/gpu=all}"]
+              device_ids: ["nvidia.com/gpu=all"]
               capabilities: [gpu]
 
   llama-server-prism:
@@ -172,7 +172,7 @@ services:
           devices:
             - driver: cdi
               # Every card fitted: llama.cpp spreads the model over all it can see, by free memory.
-              device_ids: ["${GPU_PRISM:-nvidia.com/gpu=all}"]
+              device_ids: ["nvidia.com/gpu=all"]
               capabilities: [gpu]
 
   llama-server-vision:
@@ -258,7 +258,7 @@ services:
         reservations:
           devices:
             - driver: cdi
-              device_ids: ["${GPU_SECONDARY:-nvidia.com/gpu=all}"]
+              device_ids: ["nvidia.com/gpu=all"]
               capabilities: [gpu]
 
   alpaca-proxy:
@@ -293,6 +293,8 @@ services:
       - ./benchmark-configs.py:/app/benchmark-configs.py:ro
       - ./analyzer.py:/app/analyzer.py:ro
       - ./online_providers.py:/app/online_providers.py:ro
+      - ./face_swap.py:/app/face_swap.py:ro
+      - ./image_loras.py:/app/image_loras.py:ro
       - ./data:/app/data
     environment:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
@@ -332,6 +334,9 @@ services:
       PXA_SERVER_URL: "${PXA_SERVER_URL:-}"
       ALPACA_EXTRA_ENGINES: "${ALPACA_EXTRA_ENGINES:-}"
       SD_SERVER_URL: "http://localhost:8081"
+      MUSIC_SERVER_URL: "http://localhost:8086"
+      # The picture model for callers that name none; empty lets the proxy choose.
+      DEFAULT_IMAGE_MODEL: ${DEFAULT_IMAGE_MODEL:-}
       SD_CONTAINER_NAME: "sd-server"
       # Keep the assistant model resident. The card is an 8 GB RTX 4060, so only
       # one model fits (MAX_LOADED_MODELS=1) and the default 5m keep-alive unloads
@@ -348,6 +353,8 @@ services:
       # displaced it. Empty = off. See "home model" in alpaca-proxy.py.
       PROXY_HOME_MODEL: "${PROXY_HOME_MODEL:-}"
       PROXY_HOME_MODEL_RETURN_S: "${PROXY_HOME_MODEL_RETURN_S:-60}"
+      # Containers that may use the home model but not load another one instead.
+      PROXY_HOME_MODEL_ONLY_CLIENTS: "${PROXY_HOME_MODEL_ONLY_CLIENTS:-alpaca-curator}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -612,6 +619,11 @@ services:
       # the host's PI exactly as configured. curator/pi_setup.py syncs the
       # provider keys into it at start (never printing them).
       - /home/jeremiah/.pi:/home/alpaca/.pi:rw
+      # No host history mounts for Claude Code/Codex/Cline/Antigravity: the
+      # confine lock limits writes only, so mounting private histories would
+      # let any job read them. Use `python3 -m curator.history_import` on the
+      # host to copy only sessions from a project folder, redacted, into
+      # data/curator/history/ for the readers to use.
     env_file:
       - ./.env
     environment:
@@ -644,9 +656,14 @@ services:
       # baseURL (for example a local guard bridge). Comma-separated provider
       # IDs; default empty keeps the default rejection of private providers.
       CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS: "${CURATOR_OPENCODE_ALLOW_PRIVATE_PROVIDERS:-}"
+      # The shell of the agents' commands: it can only write in the job's own folder (curator/confine.py).
+      CURATOR_CONFINE_SHELL: /home/alpaca/.local/bin/curator-confine
       PROXY_URL: "http://host.docker.internal:11434"
       # Auto AI review of finished jobs: on in live compose, off unless set in tests.
       CURATOR_AUTO_AI_REVIEW: "1"
+      # Approved work merges itself once its checks are green: "owner/name:base, owner/name:base".
+      # Empty: a person merges (docs/MODEL_CURATOR.md, "Landing").
+      CURATOR_LANDING: "${CURATOR_LANDING:-}"
       LLAMA_SERVER_URL: "http://llama-server:8080"
       PRISM_LLAMA_SERVER_URL: "http://llama-server-prism:8082"
       VISION_LLAMA_SERVER_URL: "http://llama-server-vision:8084"
@@ -679,9 +696,6 @@ services:
       # Cap sd.cpp CPU threads so CPU-bound diffusion doesn't peg every core
       # and thermally shut down weak-cooled hosts. Tune to your thermals.
       - SD_CPU_THREADS=6
-      # GPU layer configuration (highly recommended for RTX 4060 8GB).
-      # Controls default layers offloaded to GPU for Qwen models.
-      - SD_GPU_LAYERS=40
       # Enable verbose diagnostic and hardware detection reporting on startup.
       - SD_DEBUG=true
     volumes:
@@ -724,7 +738,7 @@ services:
         reservations:
           devices:
             - driver: cdi
-              device_ids: ["${GPU_SECONDARY:-nvidia.com/gpu=all}"]
+              device_ids: ["nvidia.com/gpu=all"]
               capabilities: [gpu]
 
   alpaca-tls:
@@ -742,6 +756,41 @@ services:
       - alpaca-tls-data:/data
     depends_on:
       - alpaca-web
+
+  music-server:
+    # Whole songs with ACE-Step 1.5 on every card (music_server.py). It holds no card memory between
+    # songs. Requests come through the proxy, /v1/audio/music, which clears the cards first.
+    build:
+      context: .
+      dockerfile: Dockerfile.music-server
+    container_name: music-server
+    logging:
+      driver: "local"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: always
+    ports:
+      - "127.0.0.1:8086:8086"
+    environment:
+      - TZ=${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
+      - CUDA_DEVICE_ORDER=PCI_BUS_ID
+      - MUSIC_MODELS_DIR=/models
+      - LD_LIBRARY_PATH=/opt/nvidia-580.196.07/lib64:/usr/local/cuda/lib64
+    volumes:
+      - ./music_server.py:/app/music_server.py:ro
+      - /opt/nvidia-580.196.07:/opt/nvidia-580.196.07
+      # One composing model, one text encoder, one sound model and its decoder (docs/audio_voice_studio.md).
+      - "${MUSIC_MODELS_HOST_DIR:-./data/music-models}:/models:ro"
+    deploy:
+      resources:
+        limits:
+          memory: 16G
+        reservations:
+          devices:
+            - driver: cdi
+              device_ids: ["nvidia.com/gpu=all"]
+              capabilities: [gpu]
 
   audio-server:
     build:
@@ -772,10 +821,15 @@ services:
       - AUDIO_TTS_IDLE_UNLOAD_S=${AUDIO_TTS_IDLE_UNLOAD_S:-0}
       - AUDIO_DEVICE=cuda
       - TTS_MODEL_ID=hexgrad/Kokoro-82M
+      # Whole songs come from ACE-Step in music-server, asked for through the proxy, which clears
+      # the cards first. MusicGen stays for when that server is not there.
+      - SONG_ENGINE_URL=${SONG_ENGINE_URL-http://host.docker.internal:11434}
       - MUSIC_MODEL_ID=facebook/musicgen-small
       - HUGGING_FACE_TOKEN=${HUGGING_FACE_TOKEN:-}
       # Piper voices for "piper:<name>": <name>.onnx + <name>.onnx.json.
       - PIPER_VOICES_DIR=/data/voices/piper
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - audio-models:/cache/huggingface
       # Lexicon edits (or a git pull) apply on the next request, no rebuild.
@@ -784,6 +838,7 @@ services:
       - ./audio_server.py:/app/audio_server.py:ro
       - ./audio_loops.py:/app/audio_loops.py:ro
       - ./music_song.py:/app/music_song.py:ro
+      - ./tts_helper.py:/app/tts_helper.py:ro
       - ./tts_text.py:/app/tts_text.py:ro
       - ./voice_clone.py:/app/voice_clone.py:ro
       # Custom voice profiles (recordings + speaker embeddings).
@@ -798,7 +853,7 @@ services:
         reservations:
           devices:
             - driver: cdi
-              device_ids: ["${GPU_SECONDARY:-nvidia.com/gpu=all}"]
+              device_ids: ["nvidia.com/gpu=all"]
               capabilities: [gpu]
 
   whisper:

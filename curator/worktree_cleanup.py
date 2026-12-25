@@ -7,6 +7,7 @@ disturbed. Used by the periodic sweep and the manual cleanup endpoint.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import subprocess
@@ -414,6 +415,203 @@ def _delete_branch_if_safe(base_repo: Path, branch: str | None) -> tuple[bool, s
     return True, "deleted"
 
 
+def _candidate_base_repos(store: Store, roots: list[Path]) -> list[Path]:
+    """Base repos that may know a job branch: from live worktrees and roots."""
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    def add(path: Path | None) -> None:
+        if path is None:
+            return
+        try:
+            key = str(path.resolve())
+        except OSError:
+            key = str(path)
+        if key in seen or not path.is_dir():
+            return
+        seen.add(key)
+        found.append(path)
+
+    # From any job worktree that still exists.
+    rows = store.fetchall(
+        "SELECT worktree FROM jobs WHERE worktree IS NOT NULL AND worktree<>''"
+    )
+    for row in rows:
+        wt = Path(str(row["worktree"] or ""))
+        if wt.is_dir():
+            add(_base_repo_for_worktree(wt))
+
+    # From roots themselves (a root may be a base repo) and their children.
+    for root in roots:
+        try:
+            root = root.resolve()
+        except OSError:
+            continue
+        if _is_git_dir(root):
+            add(root)
+            add(_base_repo_for_worktree(root))
+        if not root.is_dir():
+            continue
+        try:
+            children = list(root.iterdir())
+        except OSError:
+            children = []
+        for child in children:
+            if not _is_git_dir(child):
+                continue
+            add(child)
+            add(_base_repo_for_worktree(child))
+    return found
+
+
+def recreate_worktree_from_branch(
+    worktree: Path,
+    branch: str,
+    *,
+    store: Store,
+    roots: list[Path],
+) -> tuple[bool, str]:
+    """Recreate a missing worktree from an existing local branch.
+
+    Returns (ok, reason). Never deletes anything. Refuses when the worktree
+    already exists, the branch is missing, or no base repo knows the branch.
+    """
+    worktree = Path(canonical(str(worktree)))
+    if worktree.is_dir():
+        return True, "worktree exists"
+    name = (branch or "").strip()
+    if not name:
+        return False, "no branch recorded for this job, so the worktree cannot be recreated"
+
+    for base in _candidate_base_repos(store, roots):
+        ref = _run_git(["rev-parse", "--verify", f"refs/heads/{name}"], cwd=base)
+        if ref.returncode != 0:
+            continue
+        # Clear stale worktree registrations (e.g. dir was removed by hand).
+        _run_git(["worktree", "prune"], cwd=base)
+        worktree.parent.mkdir(parents=True, exist_ok=True)
+        add = _run_git(["worktree", "add", str(worktree), name], cwd=base)
+        if add.returncode == 0 and worktree.is_dir():
+            return True, f"recreated worktree from branch {name}"
+        detail = (add.stderr or add.stdout or "").strip()
+        return False, (
+            f"branch {name} exists but the worktree could not be recreated: "
+            f"{detail or 'git worktree add failed'}"
+        )
+
+    return False, (
+        f"branch {name} was not found in any known repo, so the worktree cannot be recreated"
+    )
+
+
+#: Branches that hold rejected work cleanup must never delete.
+KEEP_BRANCH_PREFIX = "keep/"
+#: Author of the save commit, the same identity the maintenance WIP save uses.
+KEEP_COMMIT_AUTHOR = "Curator <curator@localhost>"
+
+
+def _free_keep_branch(base_repo: Path, job_id: str) -> str | None:
+    """A keep/ branch name for the saved work of one job that does not exist yet."""
+    name = f"{KEEP_BRANCH_PREFIX}rejected-{job_id}"
+    candidate = name
+    for n in range(2, 102):
+        res = _run_git(["-C", str(base_repo), "rev-parse", "--verify", f"refs/heads/{candidate}"])
+        if res.returncode != 0:
+            return candidate
+        candidate = f"{name}-{n}"
+    return None
+
+
+def _save_rejected_uncommitted(
+    store: Store, worktree: Path, rejected_jobs: list[dict[str, Any]]
+) -> tuple[bool, str]:
+    """Commit a rejected job's uncommitted work on a keep/ branch.
+
+    The only copy of rejected work is never deleted: before cleanup removes
+    anything from a dirty worktree that holds rejected work, the uncommitted
+    files are committed on a keep/ branch (which cleanup never deletes) and
+    the worktree returns to its committed state. The save is recorded as a
+    KEEP_SAVED event and in the job's work_kept snapshot, so the follow-up
+    job can find the code again.
+    """
+    newest = max(
+        rejected_jobs,
+        key=lambda j: str(j.get("updated_at") or j.get("created_at") or ""),
+    )
+    job_id = str(newest.get("id") or "")
+    base_repo = _base_repo_for_worktree(worktree)
+    if base_repo is None or not base_repo.exists():
+        return False, "base repo not found"
+    branch = _worktree_branch(worktree)
+    head = _head_sha(worktree)
+    name = _free_keep_branch(base_repo, job_id)
+    if name is None:
+        return False, "no free keep/ branch name"
+    res = _run_git(["-C", str(worktree), "checkout", "-b", name])
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout).strip() or "checkout -b failed"
+    res = _run_git(["-C", str(worktree), "add", "-A"])
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout).strip() or "git add failed"
+    name_part, _, email_part = KEEP_COMMIT_AUTHOR.partition("<")
+    res = _run_git(
+        [
+            "-C", str(worktree),
+            "-c", f"user.name={name_part.strip()}",
+            "-c", f"user.email={email_part.rstrip('> ')}",
+            "commit",
+            "-m", f"keep: uncommitted work of rejected job {job_id}",
+        ]
+    )
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout).strip() or "git commit failed"
+    saved_sha = _head_sha(worktree) or ""
+    # Return the worktree to the state the job left it in; the saved work now
+    # lives only on the keep/ branch.
+    restore_ref = branch or head
+    if restore_ref:
+        res = _run_git(["-C", str(worktree), "checkout", restore_ref])
+        if res.returncode != 0:
+            return False, (res.stderr or res.stdout).strip() or "restore checkout failed"
+    _record_keep_saved(store, job_id, name, saved_sha, branch, head)
+    return True, f"saved on branch {name}"
+
+
+def _record_keep_saved(
+    store: Store,
+    job_id: str,
+    keep_branch: str,
+    saved_sha: str,
+    branch: str | None,
+    head: str | None,
+) -> None:
+    """Record a keep/ save on the rejected job: an event and the work_kept row."""
+    store.append_event(
+        job_id,
+        "KEEP_SAVED",
+        {"keep_branch": keep_branch, "commit_sha": saved_sha, "branch": branch, "head_sha": head},
+    )
+    row = store.fetchone("SELECT worktree, work_kept_json FROM jobs WHERE id=?", (job_id,))
+    snapshot: dict[str, Any] = {}
+    if row is not None and row.get("work_kept_json"):
+        try:
+            parsed = json.loads(str(row["work_kept_json"]))
+            if isinstance(parsed, dict):
+                snapshot = parsed
+        except (TypeError, ValueError):
+            snapshot = {}
+    snapshot.setdefault("worktree", str((row or {}).get("worktree") or "") if row is not None else "")
+    snapshot.setdefault("branch", branch or "")
+    snapshot.setdefault("head_sha", head)
+    snapshot.setdefault("commits", [])
+    snapshot["uncommitted"] = []
+    snapshot["saved_on"] = keep_branch
+    snapshot["saved_commit"] = saved_sha
+    store.execute(
+        "UPDATE jobs SET work_kept_json=? WHERE id=?", (json.dumps(snapshot), job_id)
+    )
+
+
 def _is_locked_worktree(worktree: Path) -> bool:
     """True if the worktree is locked (git worktree lock)."""
     try:
@@ -513,10 +711,29 @@ def cleanup_merged_worktrees(
             if not _grace_elapsed(newest, grace, now=now):
                 skipped.append({"path": wt_path, "reason": "grace period not elapsed"})
                 continue
-            # 3. Clean working tree.
+            # 3. Clean working tree. Uncommitted work of a rejected job is
+            #    saved on a keep/ branch first, so the only copy of rejected
+            #    work is never deleted with the worktree.
             if _is_dirty(worktree):
-                skipped.append({"path": wt_path, "reason": "dirty working tree"})
-                continue
+                rejected = [j for j in jobs if str(j.get("state") or "") == "rejected"]
+                if rejected and dry_run:
+                    skipped.append(
+                        {
+                            "path": wt_path,
+                            "reason": "dirty working tree; uncommitted rejected work would be saved on a keep/ branch",
+                        }
+                    )
+                    continue
+                if rejected:
+                    ok, msg = _save_rejected_uncommitted(store, worktree, rejected)
+                    if not ok:
+                        skipped.append(
+                            {"path": wt_path, "reason": f"dirty working tree; saving rejected work failed: {msg}"}
+                        )
+                        continue
+                else:
+                    skipped.append({"path": wt_path, "reason": "dirty working tree"})
+                    continue
             # Resolve base repo (needed for checks 4,5 and removal).
             base_repo = _base_repo_for_worktree(worktree)
             if base_repo is None or not base_repo.exists():

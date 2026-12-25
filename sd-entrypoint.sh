@@ -52,7 +52,6 @@ if [ "${SD_DEBUG:-false}" = "true" ]; then
         echo "[sd-entrypoint][DEBUG]   nvidia-smi GPU   : $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null || echo 'unavailable')"
         echo "[sd-entrypoint][DEBUG]   CUDA version     : $(nvidia-smi | grep 'CUDA Version' | awk '{print $NF}' || echo 'unavailable')"
     fi
-    echo "[sd-entrypoint][DEBUG]   SD_GPU_LAYERS    : ${SD_GPU_LAYERS:-<not set, default=40 for Qwen>}"
     echo "[sd-entrypoint][DEBUG]   SD_CPU_THREADS   : ${SD_CPU_THREADS:-<not set, auto>}"
     echo "[sd-entrypoint][DEBUG] ──────────────────────────────────────────────"
 fi
@@ -118,8 +117,6 @@ MODEL_FAMILY=""
 LISTEN_IP="0.0.0.0"
 LISTEN_PORT="8081"
 EXTRA_ARGS=""
-OFFLOAD_ARGS=""
-GPU_LAYERS_CONF=""
 THREADS_CONF=""
 CONFIG_EXISTS=false
 INTENTIONAL_IDLE=false
@@ -198,7 +195,6 @@ if [ -f "$CONFIG_FILE" ]; then
     LISTEN_IP=$(python3 -c "import json; print(json.load(open('$CONFIG_FILE')).get('host') or '0.0.0.0')")
     LISTEN_PORT=$(python3 -c "import json; print(json.load(open('$CONFIG_FILE')).get('port') or '8081')")
     EXTRA_ARGS=$(python3 -c "import json; print(json.load(open('$CONFIG_FILE')).get('extra_args') or '')")
-    GPU_LAYERS_CONF=$(python3 -c "import json; print(json.load(open('$CONFIG_FILE')).get('gpu_layers') or '')")
     THREADS_CONF=$(python3 -c "import json; print(json.load(open('$CONFIG_FILE')).get('threads') or '')")
 
     if [ -z "$MODEL_PATH" ]; then
@@ -211,28 +207,6 @@ if [ -f "$CONFIG_FILE" ]; then
         MODEL_PATH=""
     fi
 
-    # Qwen-Image / qwen-image-edit models use a Qwen2.5-VL LLM text encoder and a
-    # separate diffusion model. They can be large (Q4_K_M ≈ 12 GB total), but the
-    # diffusion backbone itself is usually well under 8 GB so the RTX 4060's 8 GB
-    # VRAM can hold a significant portion.
-    #
-    # SD_GPU_LAYERS controls how many transformer layers are placed on the GPU:
-    #   - Higher value  → more VRAM used, faster generation
-    #   - Lower value   → less VRAM used, more CPU fallback
-    # Start with 40 on an RTX 4060 and increase if generation is slow and VRAM
-    # headroom permits (check with: docker exec sd-server nvidia-smi).
-    # To restore the old fully-automatic behaviour, set SD_GPU_LAYERS=0 and add
-    # --auto-fit via the model profile's extra_args key instead.
-    #
-    # If the user has configured profile-specific GPU layers (via models.ini/profile.json),
-    # use that; otherwise fall back to the Qwen heuristics / SD_GPU_LAYERS environment default.
-    if [ "$MODEL_FAMILY" = "qwen-image" ] || [ -n "$LLM_PATH" ] || echo "$MODEL_PATH" | grep -qi "qwen"; then
-        if [ -n "$GPU_LAYERS_CONF" ]; then
-            OFFLOAD_ARGS="--qwen-image-layers $GPU_LAYERS_CONF"
-        else
-            OFFLOAD_ARGS="--qwen-image-layers ${SD_GPU_LAYERS:-40}"
-        fi
-    fi
 else
     echo "[sd-entrypoint] No configuration file found at $CONFIG_FILE (first boot?) - will auto-discover an image model."
 fi
@@ -272,7 +246,6 @@ if [ "$INTENTIONAL_IDLE" = false ] && [ -z "$MODEL_PATH" ]; then
             fi
         fi
         [ -z "$LLM_PATH" ] && [ -n "${DISC[5]:-}" ] && LLM_PATH="${DISC[5]}"
-        [ -z "$GPU_LAYERS_CONF" ] && [ -n "${DISC[6]:-}" ] && GPU_LAYERS_CONF="${DISC[6]}"
         [ -z "$THREADS_CONF" ] && [ -n "${DISC[7]:-}" ] && THREADS_CONF="${DISC[7]}"
         [ -z "$EXTRA_ARGS" ] && [ -n "${DISC[8]:-}" ] && EXTRA_ARGS="${DISC[8]}"
         if [ -z "$LLM_VISION_PATH" ] && [ -n "${DISC[9]:-}" ]; then
@@ -284,13 +257,6 @@ if [ "$INTENTIONAL_IDLE" = false ] && [ -z "$MODEL_PATH" ]; then
                 LLM_VISION_PATH="/models/companions/${DISC[9]}"
             else
                 LLM_VISION_PATH="${DISC[9]}"
-            fi
-        fi
-        if [ "$MODEL_FAMILY" = "qwen-image" ] || [ -n "$LLM_PATH" ] || echo "$MODEL_PATH" | grep -qi "qwen"; then
-            if [ -n "$GPU_LAYERS_CONF" ]; then
-                OFFLOAD_ARGS="--qwen-image-layers $GPU_LAYERS_CONF"
-            else
-                OFFLOAD_ARGS="--qwen-image-layers ${SD_GPU_LAYERS:-40}"
             fi
         fi
         echo "[sd-entrypoint] Auto-discovered image model: $MODEL_PATH (family=${MODEL_FAMILY:-?})"
@@ -333,7 +299,6 @@ echo "[sd-entrypoint][check]   Family     : ${MODEL_FAMILY:-<undetected>}"
 if [ "$MODEL_FAMILY" = "qwen-image" ] || echo "$MODEL_PATH" | grep -qi "qwen"; then
     echo "[sd-entrypoint][check]   Qwen-Image load path:"
     echo "[sd-entrypoint][check]     - standalone diffusion model (--diffusion-model)"
-    echo "[sd-entrypoint][check]     - GPU layers (--qwen-image-layers): ${GPU_LAYERS_CONF:-${SD_GPU_LAYERS:-40}}"
     if [ -n "$LLM_PATH" ]; then
         if [ -f "$LLM_PATH" ]; then
             echo "[sd-entrypoint][check]     - LLM text encoder: $LLM_PATH (present)"
@@ -428,26 +393,14 @@ case " $EXTRA_ARGS " in
     *) CMD+=(--diffusion-fa) ;;
 esac
 
-if [ -n "$OFFLOAD_ARGS" ]; then
-    # Log whether we are using GPU layers or a CPU-offload fallback so it is
-    # immediately obvious in `docker logs` which path was chosen.
-    if echo "$OFFLOAD_ARGS" | grep -q "\-\-qwen-image-layers"; then
-        echo "[sd-entrypoint] GPU layer placement enabled: $OFFLOAD_ARGS  (RTX 4060: adjust SD_GPU_LAYERS to tune VRAM usage)"
-    else
-        echo "[sd-entrypoint] CPU offload mode: $OFFLOAD_ARGS"
-    fi
-    # shellcheck disable=SC2206
-    CMD+=($OFFLOAD_ARGS)
-fi
-
-# Use every card the container was given, unless the model's own extra arguments already say where it
-# goes. The card with the newest design does all the drawing: it is faster, and an older design can
-# calculate a large model wrongly and return a blank picture. The other card with the most memory reads
-# the text, makes the final image, and holds the model when it is too big for the drawing card, which
-# then fetches each piece from there instead of from slow system memory.
-# With one card nothing is added. Sizes come from the cards and the files, never from a fixed number.
+# Every picture is made on all cards at once: the model that draws and the one that reads the text both
+# run on every card, sized by the engine to the memory each card has. The newest card comes first, it
+# takes the parts that do not belong to a layer. The last step, turning the result into an image, can
+# only run on one card in this engine; it gets the one with the most memory. The text reader waits in
+# system memory while the picture is drawn, so its room is free for the drawing.
+# With one card nothing is added. Nothing here is a fixed card or a fixed size.
 all_cards_backend() {
-    local cards draw store draw_mib store_mib model_mib rest_mib
+    local cards all largest
     # "<design> <memory in MiB> <name>" for every card, newest design first.
     cards=$("$1" --list-devices 2>&1 | awk -F'\t' '
         match($0, /Device [0-9]+:.*compute capability [0-9.]+/) {
@@ -458,38 +411,45 @@ all_cards_backend() {
         NF == 2 && tolower($1) !~ /^(cpu|blas|rpc)/ { n = $1; gsub(/[^0-9]/, "", n); print cap[n] + 0, mem[n] + 0, $1 }
     ' | sort -s -k1,1rn)
     [ "$(printf '%s\n' "$cards" | grep -c .)" -gt 1 ] || return 0
-    read -r _ draw_mib draw <<<"$(printf '%s\n' "$cards" | head -n 1)"
-    read -r _ store_mib store <<<"$(printf '%s\n' "$cards" | tail -n +2 | sort -s -k2,2rn | head -n 1)"
-    local place="--backend diffusion=$draw,te=$store,vae=$store"
-    # The engine sorts it out by itself when a size is not known.
-    model_mib=$(( $(stat -Lc %s "$2" 2>/dev/null || echo 0) / 1048576 ))
-    if [ "$model_mib" -eq 0 ] || [ "$draw_mib" -eq 0 ] || [ "$store_mib" -eq 0 ]; then echo "$place"; return 0; fi
-    rest_mib=0
-    local file
-    for file in "${@:3}"; do rest_mib=$(( rest_mib + $(stat -Lc %s "$file" 2>/dev/null || echo 0) / 1048576 )); done
-    # Room to calculate in: two fifths of the drawing card, a fifth of the other one.
-    if [ "$model_mib" -le $(( draw_mib * 3 / 5 )) ]; then
-        [ "$rest_mib" -le $(( store_mib * 4 / 5 )) ] && echo "$place --params-backend diffusion=$draw,te=$store,vae=$store" && return 0
-        echo "$place --params-backend diffusion=$draw,te=cpu,vae=$store"
-    elif [ $(( model_mib + rest_mib )) -le $(( store_mib * 4 / 5 )) ]; then
-        echo "$place --params-backend diffusion=$store,te=$store,vae=$store"
-    elif [ "$model_mib" -le $(( store_mib * 9 / 10 )) ]; then
-        echo "$place --params-backend diffusion=$store,te=cpu,vae=$store"
-    else
-        echo "$place"
-    fi
+    all=$(printf '%s\n' "$cards" | awk '{ printf "%s%s", (NR > 1 ? "&" : ""), $3 }')
+    largest=$(printf '%s\n' "$cards" | sort -s -k2,2rn | awk 'NR == 1 { print $3 }')
+    echo "--backend diffusion=$all,te=$all,vae=$largest --params-backend te=cpu"
 }
-case " $EXTRA_ARGS " in
-    *" --backend"*) echo "[sd-entrypoint] Card placement comes from the model's own settings." ;;
-    *)
-        ALL_CARDS=$(all_cards_backend "$BINARY_PATH" "$MODEL_PATH" "$LLM_PATH" "$LLM_VISION_PATH" "$T5XXL_PATH" "$CLIP_L_PATH" "$VAE_PATH")
-        if [ -n "$ALL_CARDS" ]; then
-            echo "[sd-entrypoint] Using every card: $ALL_CARDS"
-            # shellcheck disable=SC2206
-            CMD+=($ALL_CARDS)
-        fi
-        ;;
-esac
+
+# A model's own settings may not put it on fewer cards: those options are taken out.
+without_card_options() {
+    local skip="" word
+    for word in $1; do
+        if [ -n "$skip" ]; then skip=""; continue; fi
+        case "$word" in
+            --backend|--params-backend|--split-mode|--main-gpu) skip=1 ;;
+            --backend=*|--params-backend=*|--split-mode=*|--main-gpu=*|--clip-on-cpu|--vae-on-cpu|--offload-to-cpu) ;;
+            *) printf '%s ' "$word" ;;
+        esac
+    done
+}
+# A card from before 2017 (compute capability below 7) multiplies compressed models in half precision.
+# The numbers in a picture model are too large for that and every picture came out white.
+needs_full_precision() {
+    "$1" --list-devices 2>&1 | grep -oE 'compute capability [0-9]+' | awk '$3 < 7 { found = 1 } END { exit !found }'
+}
+if needs_full_precision "$BINARY_PATH"; then
+    export GGML_CUDA_CUBLAS_COMPUTE_TYPE="${GGML_CUDA_CUBLAS_COMPUTE_TYPE:-f32}"
+    echo "[sd-entrypoint] An older card is fitted: it calculates in full precision."
+fi
+
+ALL_CARDS=$(all_cards_backend "$BINARY_PATH")
+if [ -n "$ALL_CARDS" ]; then
+    echo "[sd-entrypoint] Using every card at once: $ALL_CARDS"
+    # shellcheck disable=SC2206
+    CMD+=($ALL_CARDS)
+    # The newest card is the fastest: fill it, and give the others the rest of the model. A tenth of its
+    # room stays free on top of what the engine keeps for calculating.
+    export SD_FIRST_CARD_FILL="${SD_FIRST_CARD_FILL:-0.9}"
+    KEPT_ARGS=$(without_card_options "$EXTRA_ARGS")
+    [ "$(echo $KEPT_ARGS)" = "$(echo $EXTRA_ARGS)" ] || echo "[sd-entrypoint] Left out this model's own card settings: every picture uses every card."
+    EXTRA_ARGS=$KEPT_ARGS
+fi
 
 if [ -n "$EXTRA_ARGS" ]; then
     echo "[sd-entrypoint] Appending extra arguments: $EXTRA_ARGS"
@@ -502,7 +462,6 @@ fi
 echo "[sd-entrypoint] Executing: ${CMD[*]}"
 if [ "${SD_DEBUG:-false}" = "true" ]; then
     echo "[sd-entrypoint][DEBUG] CUDA enabled : $( [ "$HARDWARE" = 'CUDA' ] && echo yes || echo no )"
-    echo "[sd-entrypoint][DEBUG] GPU layers   : ${OFFLOAD_ARGS:-<none set>}"
 fi
 # Run sd-server in the foreground but trap its exit so a failed model load
 # (e.g. incompatible GGUF) drops the container into an idle loop instead of

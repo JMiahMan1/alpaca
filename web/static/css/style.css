@@ -5336,3 +5336,19 @@ a.badge {
         display: none;
     }
 }
+
+/* Image Studio: add-ons (LoRAs) */
+.sd-lora { background: #090d16; border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 8px; padding: 0.6rem 0.75rem; font-size: 0.8rem; color: #e2e8f0; }
+.sd-lora > summary { cursor: pointer; display: flex; flex-wrap: wrap; gap: 0.2rem 0.75rem; justify-content: space-between; min-height: 28px; align-items: center; }
+.sd-lora-count, .sd-lora-about { color: #94a3b8; font-size: 0.75rem; overflow-wrap: anywhere; }
+.sd-lora-about { display: block; margin: 0.15rem 0 0; line-height: 1.4; }
+.sd-lora-row { padding: 0.6rem 0; border-top: 1px solid rgba(255, 255, 255, 0.07); margin-top: 0.5rem; }
+.sd-lora-pick { display: flex; gap: 0.6rem; align-items: flex-start; cursor: pointer; margin: 0; }
+.sd-lora-pick input { width: 20px; height: 20px; flex: none; margin: 0; accent-color: #38bdf8; }
+.sd-lora-power { display: flex; flex-wrap: wrap; gap: 0.35rem 0.75rem; align-items: center; margin: 0.5rem 0 0 1.85rem; color: #cbd5e1; }
+.sd-lora-power input { flex: 1 1 140px; min-width: 0; accent-color: #38bdf8; }
+.sd-lora-note, .sd-lora-status { color: #7dd3fc; font-size: 0.75rem; }
+.sd-lora-add { margin-top: 0.6rem; border-top: 1px solid rgba(255, 255, 255, 0.07); padding-top: 0.6rem; }
+.sd-lora-add > summary { cursor: pointer; color: #7dd3fc; }
+.sd-lora-add form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 0.6rem; margin-top: 0.6rem; align-items: end; }
+.sd-lora-add form label { display: flex; flex-direction: column; gap: 0.25rem; margin: 0; color: #cbd5e1; font-size: 0.75rem; }

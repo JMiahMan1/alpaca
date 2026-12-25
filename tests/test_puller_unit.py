@@ -4,6 +4,8 @@ import os
 import pathlib
 import tempfile
 
+import pytest
+
 MODULE_PATH = pathlib.Path(__file__).resolve().parent.parent / "alpaca-puller.py"
 SPEC = importlib.util.spec_from_file_location("alpaca_puller", MODULE_PATH)
 alpaca_puller = importlib.util.module_from_spec(SPEC)
@@ -533,3 +535,22 @@ def test_import_local_gguf_refuses_a_file_that_is_not_gguf(monkeypatch):
         with pytest.raises(RuntimeError, match="GGUF magic"):
             alpaca_puller.import_local_gguf(str(bad), "x:latest")
         assert bad.exists()
+
+
+@pytest.mark.parametrize(
+    ("engine", "profile", "has_draft", "expected"),
+    [
+        ("main", {}, False, {"n-gpu-layers": "auto", "fit": "on"}),
+        ("main", {}, True, {"n-gpu-layers": "auto", "fit": "on", "fit-target": "2048"}),
+        ("main", {"n-gpu-layers": "auto"}, False, {"n-gpu-layers": "auto", "fit": "on"}),
+        # A profile's own numbers are kept, and nothing is fitted around them.
+        ("main", {"n-cpu-moe": "24", "n-gpu-layers": "99"}, True, {}),
+        ("main", {"n-gpu-layers": "40"}, False, {"cpu-moe": "true"}),
+        # The other engines may not know "fit", and an unknown key stops their server.
+        ("prism", {}, False, {"n-cpu-moe": "40"}),
+        ("vision", {}, False, {"n-cpu-moe": "40"}),
+    ],
+)
+def test_a_mixture_model_fills_the_cards_that_are_there(engine, profile, has_draft, expected):
+    """A fixed 40 layers on the processor left 16 of 24 GB empty: 22 tokens a second instead of 72."""
+    assert alpaca_puller._moe_placement(engine, profile, has_draft) == expected

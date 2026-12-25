@@ -8,6 +8,7 @@ and the Docker/compose/docs stay consistent with the code.
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -256,7 +257,7 @@ def test_cli_harness_names_match_the_api(store: Store):
     parser = curator_main.build_parser()
     args = parser.parse_args(["run", "--brief", "b", "--worktree", "w"])
     assert args.harness == "opencode"
-    assert HARNESS_NAMES == ("opencode", "pi")
+    assert HARNESS_NAMES == ("opencode", "pi", "claude_code", "codex", "cline", "antigravity")
     # argparse refuses anything else (exercised above); the tuple is the contract.
     assert "pi" in HARNESS_NAMES
 
@@ -319,6 +320,33 @@ def test_http_default_harness_is_opencode(store: Store, tmp_path: Path, worktree
     row = client.get(f"/api/jobs/{resp.json()['job_id']}").json()
     assert row["harness"] == "opencode"
 
+
+def test_http_jobs_returns_checks(store: Store, tmp_path: Path, worktree_root, monkeypatch):
+    """GET /api/jobs/{id} returns a 'checks' key parsed from check_results_json."""
+    api, _oc, _pi = two_harness_api(store, tmp_path)
+    seen: list[Any] = []
+    done = threading.Event()
+
+    def runner(curator, request, job_id):
+        seen.append(request)
+        done.set()
+
+    client = TestClient(create_app(api, job_runner=runner, brief_dir=tmp_path / "briefs"))
+    resp = client.post(
+        "/api/jobs", json={"title": "Test job", "worktree": str(worktree_root), "brief": "fix it", "harness": "pi"}
+    )
+    assert resp.status_code == 202
+    job_id = resp.json()["job_id"]
+    assert done.wait(5)
+    assert seen[0].harness == "pi"
+    # Set check_results_json on the job
+    store.execute(
+        "UPDATE jobs SET check_results_json=? WHERE id=?",
+        (json.dumps([{"name": "smoke_test", "passed": True, "seconds": 1.2}]), job_id),
+    )
+    row = client.get(f"/api/jobs/{job_id}").json()
+    assert "checks" in row
+    assert row["checks"] == [{"name": "smoke_test", "passed": True, "seconds": 1.2}]
 
 @pytest.mark.parametrize("bad", ["claude-code", "OPENCODE", "", 42, None, True])
 def test_http_rejects_an_invalid_harness(store: Store, tmp_path: Path, worktree_root, monkeypatch, bad):
@@ -399,7 +427,22 @@ def test_dockerfile_pins_pi_and_a_compatible_node():
 
 def test_compose_mounts_the_host_pi_directory_read_write():
     text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    # PI sessions mounted read-write (as brief requires: opencode/pi behaviour must not change)
     assert "/home/jeremiah/.pi:/home/alpaca/.pi:rw" in text
+    # The original PI comment must remain.
+    assert "PI's own config, credentials, and session files" in text
+
+
+def test_compose_has_no_private_history_mounts():
+    text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    # No host history mounts for other tools: confine limits writes only, so
+    # mounting histories would let any job read private conversations.
+    for bad in ("/.claude:", "/.codex:", "/.cline:", "/antigravity-cli:"):
+        assert bad not in text, bad
+    # PI mount remains read-write.
+    assert "/home/jeremiah/.pi:/home/alpaca/.pi:rw" in text
+    # No redundant second OpenCode config mount in alpaca-curator service.
+    assert "/home/jeremiah/.config/opencode:/opt/opencode-config:ro" in text
 
 
 def test_docs_describe_the_harness_option():

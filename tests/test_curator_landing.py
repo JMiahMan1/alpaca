@@ -1,0 +1,206 @@
+"""Approved work lands by itself, with real git repositories and a stand-in for GitHub's check results."""
+import subprocess
+
+import pytest
+
+from curator.landing import LOOK_S, NO_CHECKS_S, Landing, repositories
+from tests.test_curator_reviewer import add_job, make_store
+
+REPO = "someone/thing"
+
+
+def git(folder, *args):
+    return subprocess.run(["git", *args], cwd=folder, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def commit(folder, name, text, message="change"):
+    path = folder / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    git(folder, "add", "-A")
+    git(folder, "commit", "-qm", message)
+    return git(folder, "rev-parse", "HEAD")
+
+
+class World:
+    def __init__(self, tmp_path):
+        self.remote, self.other, self.work = (tmp_path / name for name in ("remote.git", "other", "work"))
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.remote)], check=True)
+        for folder in (self.other, self.work):
+            subprocess.run(["git", "clone", "-q", str(self.remote), str(folder)], check=True, capture_output=True)
+            git(folder, "config", "user.name", "T")
+            git(folder, "config", "user.email", "t@example.org")
+            if folder is self.other:
+                git(folder, "checkout", "-qb", "main")
+                commit(folder, "a.txt", "one\n", "start")
+                git(folder, "push", "-q", "origin", "main")
+        git(self.work, "checkout", "-qb", "job")
+        self.sha = commit(self.work, "b.txt", "new\n", "the work")
+        git(self.work, "remote", "set-url", "origin", f"https://github.com/{REPO}.git")
+        self.store = make_store(tmp_path)
+        self.job = add_job(self.store, state="done", worktree=str(self.work))
+        self.runs, self.base_runs, self.time = "success", "success", 1000.0
+        self.sent_back, self.stopped = [], []
+        self.landing = Landing(
+            self.store, lambda job, why, points: self.sent_back.append((job["id"], why, points)),
+            lambda job_id, why: self.stopped.append((job_id, why)),
+            fetch=self.github, address=lambda _repo: str(self.remote), now=lambda: self.time,
+        )
+        self.landing.tick()  # switched on: notes the time
+        self.approve()
+
+    def approve(self, decision="ai_reviewed_committed", number=1):
+        self.store.execute(
+            "INSERT INTO reviews (job_id, round, decision, diff_sha, created_at) VALUES (?,?,?,?,'9999-01-01')",
+            (self.job, number, decision, self.sha),
+        )
+
+    def github(self, path):
+        if path.endswith("/annotations"):
+            return [{"annotation_level": "failure", "path": "test_x.py", "start_line": 3, "message": "assert 1 == 2"}]
+        sha = path.split("/commits/")[1].split("/")[0]
+        landing = self.store.fetchone("SELECT merged_sha FROM landings") or {}
+        said = self.runs if sha == landing.get("merged_sha") else self.base_runs
+        if said is None:
+            return {"check_runs": []}
+        done = said != "running"
+        return {"check_runs": [{"id": 1, "name": "tests", "status": "completed" if done else "in_progress",
+                                "conclusion": said if done else None}]}
+
+    def later(self, seconds=LOOK_S + 1):
+        self.time += seconds
+        self.landing.tick()
+
+    @property
+    def state(self):
+        return self.store.fetchone("SELECT state FROM landings")["state"]
+
+    def main(self, *args):
+        return git(self.remote, *(args or ("log", "--format=%s", "main")))
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    monkeypatch.setenv("CURATOR_LANDING", f"{REPO}:main")
+    return World(tmp_path)
+
+
+def test_green_work_reaches_the_base_and_leaves_nothing_behind(world):
+    world.landing.tick()
+    assert world.state == "checks"
+    assert world.main("log", "-1", "--format=%s", "main") == "start", "nothing lands before the checks"
+    world.later()
+    assert world.state == "merged"
+    assert "the work" in world.main() and world.main("show", "main:b.txt") == "new"
+    assert world.main("for-each-ref", "--format=%(refname:short)") == "main"
+    assert git(world.work, "status", "--porcelain") == "" and git(world.work, "rev-parse", "HEAD") == world.sha
+    assert len(git(world.work, "worktree", "list").splitlines()) == 1
+    world.later()
+    assert world.state == "merged" and not world.sent_back
+
+
+def test_it_waits_for_running_checks(world):
+    world.runs = "running"
+    world.landing.tick()
+    world.later()
+    assert world.state == "checks"
+    world.runs, world.base_runs = "success", "running"
+    world.later()
+    assert world.state == "checks", "a push now would stop the checks of the base"
+    world.base_runs = "success"
+    world.later()
+    assert world.state == "merged"
+
+
+def test_a_base_that_moved_is_merged_and_checked_again(world):
+    world.landing.tick()
+    first = world.store.fetchone("SELECT merged_sha FROM landings")["merged_sha"]
+    commit(world.other, "c.txt", "somebody else\n", "faster")
+    git(world.other, "push", "-q", "origin", "main")
+    world.later()
+    assert world.state in ("waiting", "checks")
+    world.later()
+    world.later()
+    assert world.state == "merged"
+    assert world.store.fetchone("SELECT merged_sha FROM landings")["merged_sha"] != first
+    assert {"faster", "the work"} <= set(world.main().splitlines())
+
+
+def test_red_runs_once_more_and_then_goes_back_to_the_job(world):
+    world.runs = "failure"
+    world.landing.tick()
+    world.later()
+    assert world.state in ("waiting", "checks") and not world.sent_back
+    world.later()
+    world.later()
+    assert world.state == "sent back"
+    (job_id, why, points), = world.sent_back
+    assert job_id == world.job and "twice" in why
+    assert "test_x.py:3 assert 1 == 2" in points[0]
+    assert world.main() == "start" and world.main("for-each-ref", "--format=%(refname:short)") == "main"
+
+
+def test_a_conflict_goes_back_and_names_the_file(world):
+    commit(world.other, "b.txt", "theirs\n", "same file")
+    git(world.other, "push", "-q", "origin", "main")
+    world.landing.tick()
+    assert world.state == "sent back" and "b.txt" in world.sent_back[0][2][0]
+    assert git(world.work, "status", "--porcelain") == ""
+
+
+def test_changed_checks_wait_for_a_person(world):
+    world.sha = commit(world.work, ".github/workflows/test.yml", "on: push\n")
+    world.approve(number=2)
+    world.landing.tick()
+    assert world.state == "needs a person" and "workflows" in world.stopped[0][1]
+    assert world.main() == "start"
+
+
+def test_no_checks_never_counts_as_green(world):
+    world.runs = None
+    world.landing.tick()
+    world.later()
+    assert world.state == "checks"
+    world.later(NO_CHECKS_S)
+    assert world.state == "needs a person" and world.main() == "start"
+
+
+@pytest.mark.parametrize("decision", ["rejected", "ai_issues_found", "accepted_with_fixes"])
+def test_a_later_review_stops_it(world, decision):
+    world.landing.tick()
+    world.approve(decision, 2)
+    world.later()
+    assert world.state == "reviewed again" and world.main() == "start"
+
+
+def test_work_that_went_on_is_not_landed_unreviewed(world):
+    world.landing.tick()
+    commit(world.work, "b.txt", "not reviewed\n")
+    world.later()
+    assert world.state == "reviewed again" and world.main() == "start"
+
+
+def test_a_repository_that_is_not_named_is_left_alone(world, monkeypatch):
+    monkeypatch.setenv("CURATOR_LANDING", "someone/else:main")
+    world.landing.tick()
+    assert world.state == "not here"
+    monkeypatch.setenv("CURATOR_LANDING", "")
+    assert repositories() == {}
+
+
+def test_a_network_fault_is_tried_again(world):
+    fetch, world.landing.fetch = world.landing.fetch, lambda _path: (_ for _ in ()).throw(OSError("offline"))
+    world.landing.tick()
+    world.later()
+    assert world.state == "checks"
+    world.landing.fetch = fetch
+    world.later()
+    assert world.state == "merged"
+
+
+def test_older_approvals_are_not_landed(tmp_path, monkeypatch):
+    monkeypatch.setenv("CURATOR_LANDING", f"{REPO}:main")
+    world = World(tmp_path)
+    world.store.execute("UPDATE reviews SET created_at='2000-01-01'")
+    world.landing.tick()
+    assert world.store.fetchone("SELECT * FROM landings") is None

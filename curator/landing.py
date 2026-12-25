@@ -1,0 +1,282 @@
+r"""Approved work lands by itself: merged with the base branch, checked by CI, then pushed.
+
+    waiting -> checks -> merged
+                  \-> sent back (conflict, or red twice)  \-> needs a person
+
+It pushes with the SSH key that Curator already uses for branches; no token is needed. The work
+merged with the newest base goes to ``land/<job id>``, where CI checks exactly the commit that
+would become the base branch. Only that green commit is pushed there, and never by force: when
+the base moved on in the meantime, the merge and the checks start again. One job at a time per
+repository, because a push to the base stops the checks that still run there.
+
+Off unless ``CURATOR_LANDING`` names a repository and its base: ``owner/name:branch, ...``.
+Workflow files never land by themselves: they decide what "green" means.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import subprocess
+import tempfile
+import time
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from .store import Store, utc_now_iso
+
+log = logging.getLogger("curator.landing")
+
+#: Between two looks at the checks. Reading them without a token is limited to 60 calls an hour.
+LOOK_S = 180.0
+#: A workflow may appear a little after the push; green before this is not yet all.
+SETTLE_S = 90.0
+NO_CHECKS_S = 900.0
+TOO_LONG_S = 3 * 3600.0
+_RED = {"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"}
+_AGAINST = ("rejected", "ai_issues_found", "sent_back", "needs_fixes")
+_FINISHED = ("accepted_with_fixes", "committed_and_pushed")
+_PROTECTED = ".github/workflows/"
+
+Fetch = Callable[[str], Any]
+SendBack = Callable[[dict[str, Any], str, list[str]], None]
+
+
+def repositories() -> dict[str, str]:
+    """{"owner/name": base branch}, from the environment."""
+    found = {}
+    for entry in os.environ.get("CURATOR_LANDING", "").split(","):
+        name, _, base = entry.strip().partition(":")
+        if name.count("/") == 1 and base:
+            found[name] = base
+    return found
+
+
+def read_github(path: str) -> Any:
+    request = urllib.request.Request("https://api.github.com" + path, headers={"Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(request, timeout=30) as answer:
+        return json.load(answer)
+
+
+def push_address(repo: str) -> str:
+    return f"git@github.com:{repo}.git"
+
+
+def git(folder: str, *args: str) -> str:
+    done = subprocess.run(["git", *args], cwd=folder, capture_output=True, text=True, timeout=300)
+    if done.returncode:
+        raise GitError((done.stderr or done.stdout).strip()[-1500:])
+    return done.stdout.strip()
+
+
+class GitError(RuntimeError):
+    pass
+
+
+class Landing:
+    def __init__(self, store: Store, send_back: SendBack, needs_person: Callable[[str, str], None],
+                 *, fetch: Fetch = read_github, address: Callable[[str], str] = push_address,
+                 now: Callable[[], float] = time.time) -> None:
+        self.store, self.send_back, self.needs_person = store, send_back, needs_person
+        self.fetch, self.address, self.now = fetch, address, now
+
+    # What to land ---------------------------------------------------------
+
+    def approve(self, job_id: str, sha: str) -> None:
+        """Queue exactly this commit. The same commit is never queued twice."""
+        self.store.execute(
+            "INSERT INTO landings (job_id, sha, state, queued_at, updated_at) VALUES (?,?,'waiting',?,?)"
+            " ON CONFLICT(job_id) DO UPDATE SET sha=excluded.sha, state='waiting', detail='', tries=0,"
+            " queued_at=excluded.queued_at, updated_at=excluded.updated_at WHERE landings.sha<>excluded.sha",
+            (job_id, sha, utc_now_iso(), utc_now_iso()),
+        )
+
+    def _find_approved(self) -> None:
+        """Work that Curator's own review approved since landing was switched on."""
+        since = self.store.maintenance_get("landing_since")
+        if not since:
+            self.store.maintenance_set("landing_since", utc_now_iso())
+            return
+        for row in self.store.fetchall(
+            "SELECT r.job_id, r.diff_sha FROM reviews r WHERE r.decision='ai_reviewed_committed' AND r.created_at>?"
+            " AND r.diff_sha<>'' AND r.round=(SELECT MAX(x.round) FROM reviews x WHERE x.job_id=r.job_id)"
+            " ORDER BY r.created_at", (since,),
+        ):
+            self.approve(str(row["job_id"]), str(row["diff_sha"]))
+
+    # One pass ---------------------------------------------------------------
+
+    def tick(self) -> None:
+        repos = repositories()
+        if not repos:
+            return
+        self._find_approved()
+        busy = set()
+        for row in self.store.fetchall("SELECT * FROM landings WHERE state='checks'"):
+            busy.add(row["repo"])
+            self._guarded(row, self._look)
+        for row in self.store.fetchall("SELECT * FROM landings WHERE state='waiting' ORDER BY queued_at"):
+            folder = self._folder(row)
+            repo = _repository(folder) if folder else ""
+            if repo not in repos:
+                self._set(row, "not here", "the repository is not set up for landing" if folder else "the folder is gone")
+            elif repo not in busy:
+                busy.add(repo)
+                self._guarded({**row, "repo": repo, "base": repos[repo]}, self._merge)
+
+    def _guarded(self, row: dict[str, Any], step: Callable[[dict[str, Any]], None]) -> None:
+        try:
+            step(row)
+        except Exception as exc:  # the network or GitHub: looked at again on the next pass
+            log.warning("landing of %s: %s", row["job_id"], str(exc)[:300])
+
+    def _merge(self, row: dict[str, Any]) -> None:
+        folder, repo, base, sha = self._folder(row), row["repo"], row["base"], row["sha"]
+        if against := self._changed(row, folder):
+            return self._set(row, "reviewed again", against)
+        address, ref = self.address(repo), "refs/landing/" + base
+        git(folder, "fetch", "-q", "--no-tags", address, f"+refs/heads/{base}:{ref}")
+        base_sha = git(folder, "rev-parse", ref)
+        changed = git(folder, "diff", "--name-only", f"{base_sha}...{sha}").splitlines()
+        if not changed:
+            return self._done(row, base_sha, "it was already there")
+        if any(name.startswith(_PROTECTED) for name in changed):
+            return self._stop(row, "it changes the checks themselves (.github/workflows): please look at it and merge it")
+        with tempfile.TemporaryDirectory(prefix="landing-") as room:
+            place = str(Path(room) / "work")
+            git(folder, "worktree", "add", "-q", "--detach", place, base_sha)
+            try:
+                try:
+                    git(place, "merge", "-q", "--no-ff", "-m", self._message(row), sha)
+                except GitError:
+                    clashing = git(place, "diff", "--name-only", "--diff-filter=U").splitlines()
+                    if not clashing:
+                        raise
+                    points = [f"Merge the newest origin/{base} into this branch and resolve the conflicts in: "
+                              + ", ".join(clashing[:20]) + ". Keep what both sides do."]
+                    return self._back(row, f"it clashes with the newest {base}", points)
+                merged = git(place, "rev-parse", "HEAD")
+            finally:
+                git(folder, "worktree", "remove", "--force", place)
+        git(folder, "push", "-q", address, f"+{merged}:refs/heads/{self._branch(row)}")
+        self._set(row, "checks", "the checks are running", repo=repo, base=base, base_sha=base_sha, merged_sha=merged,
+                  pushed_at=self.now(), looked_at=self.now())
+
+    def _look(self, row: dict[str, Any]) -> None:
+        if self.now() - float(row["looked_at"] or 0) < LOOK_S:
+            return
+        self.store.execute("UPDATE landings SET looked_at=? WHERE job_id=?", (self.now(), row["job_id"]))
+        age, repo = self.now() - float(row["pushed_at"] or 0), row["repo"]
+        runs = self._runs(repo, row["merged_sha"])
+        red = [run for run in runs if run.get("conclusion") in _RED]
+        if red:
+            if not row["tries"]:
+                # Once more on the newest base: a test that fails now and then is not this work's fault.
+                self.store.execute("UPDATE landings SET tries=1 WHERE job_id=?", (row["job_id"],))
+                return self._set(row, "waiting", "the checks failed once and run again")
+            return self._back(row, "the checks failed twice", [self._why(repo, run) for run in red[:3]])
+        if not runs and age > NO_CHECKS_S:
+            return self._stop(row, "no checks started for it")
+        if not runs or any(run.get("status") != "completed" for run in runs):
+            return self._stop(row, "its checks do not finish") if age > TOO_LONG_S else None
+        if age < SETTLE_S:
+            return None
+        self._push(row)
+        return None
+
+    def _push(self, row: dict[str, Any]) -> None:
+        folder, base = self._folder(row), row["base"]
+        if against := self._changed(row, folder):
+            self._remove_branch(row, folder)
+            return self._set(row, "reviewed again", against)
+        address = self.address(row["repo"])
+        current = git(folder, "ls-remote", address, f"refs/heads/{base}").split("\t")[0]
+        if current != row["base_sha"]:
+            return self._set(row, "waiting", f"{base} moved on, merged and checked again")
+        if any(run.get("status") != "completed" for run in self._runs(row["repo"], current)):
+            return None  # A push now would stop the checks of the base branch.
+        # Without force: if somebody was faster, this is refused and the next pass starts again.
+        git(folder, "push", "-q", address, f"{row['merged_sha']}:refs/heads/{base}")
+        return self._done(row, row["merged_sha"], f"on {base}")
+
+    # Helpers ------------------------------------------------------------------
+
+    def _runs(self, repo: str, sha: str) -> list[dict[str, Any]]:
+        return list(self.fetch(f"/repos/{repo}/commits/{sha}/check-runs?per_page=100").get("check_runs") or [])
+
+    def _why(self, repo: str, run: dict[str, Any]) -> str:
+        lines = []
+        try:
+            for note in self.fetch(f"/repos/{repo}/check-runs/{run['id']}/annotations"):
+                if note.get("annotation_level") == "failure":
+                    lines.append(f"{note.get('path')}:{note.get('start_line')} {str(note.get('message'))[:600]}")
+        except Exception as exc:  # the name alone still helps
+            log.info("no details for a failed check: %s", str(exc)[:200])
+        return f"The check \"{run.get('name')}\" fails on this work merged with the newest base. Find out why with the" \
+               " project's own tests and repair the cause, not the test. " + " | ".join(lines[:6])
+
+    def _folder(self, row: dict[str, Any]) -> str:
+        job = self.store.fetchone("SELECT worktree FROM jobs WHERE id=?", (row["job_id"],)) or {}
+        folder = str(job.get("worktree") or "")
+        return folder if folder and Path(folder, ".git").exists() else ""
+
+    def _changed(self, row: dict[str, Any], folder: str) -> str:
+        """Why the approval no longer holds; empty when it does."""
+        latest = self.store.fetchone(
+            "SELECT decision FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1", (row["job_id"],)
+        )
+        if latest and latest["decision"] in _AGAINST:
+            return "a later review found something"
+        if latest and latest["decision"] in _FINISHED:
+            return "a person finished it"
+        if not folder:
+            return "the folder is gone"
+        return "" if git(folder, "rev-parse", "HEAD") == row["sha"] else "the work went on after the review"
+
+    def _message(self, row: dict[str, Any]) -> str:
+        job = self.store.fetchone("SELECT * FROM jobs WHERE id=?", (row["job_id"],)) or {}
+        title = re.sub(r"\s+", " ", str(job.get("title") or "approved work")).strip()[:100]
+        return f"Merge: {title}\n\nReviewed, checked and merged by Curator, {row['job_id']}."
+
+    def _branch(self, row: dict[str, Any]) -> str:
+        return f"land/{row['job_id']}"
+
+    def _remove_branch(self, row: dict[str, Any], folder: str) -> None:
+        try:
+            git(folder, "push", "-q", self.address(row["repo"]), f":refs/heads/{self._branch(row)}")
+        except GitError as exc:
+            log.info("land branch of %s stays: %s", row["job_id"], str(exc)[:200])
+
+    def _set(self, row: dict[str, Any], state: str, detail: str, **more: Any) -> None:
+        columns = {"state": state, "detail": detail, "updated_at": utc_now_iso(), **more}
+        self.store.execute(
+            f"UPDATE landings SET {', '.join(name + '=?' for name in columns)} WHERE job_id=?",
+            (*columns.values(), row["job_id"]),
+        )
+        self.store.append_event(row["job_id"], "LANDING", {"state": state, "detail": detail, "sha": row["sha"]})
+        log.info("landing of %s: %s, %s", row["job_id"], state, detail)
+
+    def _done(self, row: dict[str, Any], sha: str, detail: str) -> None:
+        if row.get("merged_sha"):
+            self._remove_branch(row, self._folder(row))
+        self._set(row, "merged", detail, merged_sha=sha)
+
+    def _back(self, row: dict[str, Any], why: str, points: list[str]) -> None:
+        if row.get("merged_sha"):
+            self._remove_branch(row, self._folder(row))
+        self._set(row, "sent back", why)
+        self.send_back(dict(self.store.fetchone("SELECT * FROM jobs WHERE id=?", (row["job_id"],)) or {}), why, points)
+
+    def _stop(self, row: dict[str, Any], why: str) -> None:
+        self._set(row, "needs a person", why)
+        self.needs_person(row["job_id"], f"Approved, but it cannot land by itself: {why}")
+
+
+def _repository(folder: str) -> str:
+    """owner/name of the folder's origin."""
+    found = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?/?$", git(folder, "remote", "get-url", "origin"))
+    return found.group(1) if found else ""
+

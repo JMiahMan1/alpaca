@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import shutil
 import socket
+import sys
 import time
 from pathlib import Path
 
@@ -37,6 +38,11 @@ for _name in ("PROXY_URL", "LLAMA_SERVER_URL", "PRISM_SERVER_URL", "SD_SERVER_UR
     if os.environ.get(_name):
         os.environ[_name] = "http://127.0.0.1:9"
 os.environ["PROXY_URL"] = "http://127.0.0.1:9"
+
+# The same for the OpenCode service. Curator's own jobs run this suite beside the live Curator, and
+# every test that starts a server ended "abandoned" sessions there: the reviews that were at work
+# (Dec 2026: 2,000 interrupts in an hour, and every reviewer seemed to refuse).
+os.environ["OPENCODE_BIN"] = "/nonexistent/opencode"
 
 # Facilities a test file can be skipped on, reported in the header so a skipped
 # count is never mistaken for coverage.
@@ -177,3 +183,14 @@ def no_network(request: pytest.FixtureRequest) -> None:
         yield
     finally:
         socket.socket = real_socket  # type: ignore[misc]
+
+
+@pytest.fixture(autouse=True)
+def every_local_model_may_be_used(monkeypatch):
+    """The proxy of the tests never answers, and then Curator uses no local model at all.
+
+    Tests about something else see every local route; test_curator_look.py asks the real question.
+    """
+    for name in ("curator.supervisor", "curator.reviewer"):
+        if name in sys.modules:
+            monkeypatch.setattr(sys.modules[name], "household_chat_models", lambda: None)

@@ -284,6 +284,12 @@ def subprocess_runner(
     ``TimeoutExpired`` the entire process group is killed (SIGTERM then
     SIGKILL) instead of leaving orphaned children holding a llama-server slot.
     Job subprocesses run at nice 10 (below API) with daemons disabled.
+
+    Note: subprocess_runner starts the agent program itself (OpenCode, PI).
+    It must NOT route commands through the confine wrapper: a confined agent
+    could not save its session under ~/.local/share/opencode or ~/.pi and
+    every job would stop.  Only the shell commands the agent runs are
+    confined, through SHELL (see opencode_setup.install_confine_shell).
     """
     job_env = _job_env(env)
     if to_file:
@@ -390,7 +396,9 @@ class HarnessClient(Protocol):
 
     def delete_session(self, session_id: str, *, cwd: str) -> bool: ...
 
-    def probe(self, model: str, prompt: str, *, cwd: str, timeout: float) -> CommandResult: ...
+    def probe(
+        self, model: str, prompt: str, *, cwd: str, timeout: float, session_id: str | None = None
+    ) -> CommandResult: ...
 
     def run(
         self, model: str, prompt: str, *, cwd: str, log_path: str | None = None, session_id: str | None = None
@@ -502,6 +510,8 @@ class EventActivity:
 # A summary by a free model can take minutes; giving up means a new session.
 COMPACT_TIMEOUT_S = 240.0
 COMPACT_POLL_S = 3.0
+#: Without a limit OpenCode answers with the newest 50 only, and older ones were never cleaned up.
+SESSION_LIST_LIMIT = 5000
 SESSION_LIST_TRIES = 3
 SESSION_LIST_WAIT_S = 1.0
 
@@ -599,7 +609,7 @@ class OpenCodeClient:
         for attempt in range(SESSION_LIST_TRIES):
             if attempt:
                 time.sleep(SESSION_LIST_WAIT_S)
-            data = self.api_get("/api/session", cwd=cwd)
+            data = self.api_get(f"/api/session?limit={SESSION_LIST_LIMIT}", cwd=cwd)
             if isinstance(data, dict):
                 data = data.get("data")
             if isinstance(data, list):
@@ -724,13 +734,32 @@ class OpenCodeClient:
         result = self.runner([self.binary, "session", "delete", session_id], cwd=cwd, timeout=60.0)
         return result.returncode == 0
 
-    def probe(self, model: str, prompt: str, *, cwd: str, timeout: float) -> CommandResult:
-        return self.runner(
-            [self.binary, "run", "--auto", "-m", model],
-            cwd=cwd,
-            stdin_text=prompt,
-            timeout=timeout,
-        )
+    def probe(
+        self, model: str, prompt: str, *, cwd: str, timeout: float, session_id: str | None = None
+    ) -> CommandResult:
+        begun = time.time()
+        try:
+            return self.runner(
+                [self.binary, "run", "--auto", "-m", model, *(["-s", session_id] if session_id else [])],
+                cwd=cwd,
+                stdin_text=prompt,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            # Only the client is gone. The service works on, asks its model again every few minutes
+            # and even goes on after a restart: five given-up reviews kept loading other local
+            # models in front of the household for hours (Dec 2026).
+            self._end_what_began(begun, session_id, cwd)
+            raise
+
+    def _end_what_began(self, begun: float, session_id: str | None, cwd: str) -> None:
+        with contextlib.suppress(Exception):
+            ended = [session_id] if session_id else [
+                str(row["id"]) for row in self.sessions_in_worktree(cwd)
+                if row.get("id") and (session_created(row) or 0.0) >= begun - 1.0
+            ]
+            for one in ended:
+                self.interrupt_session(one, cwd=cwd)
 
     def run(
         self, model: str, prompt: str, *, cwd: str, log_path: str | None = None, session_id: str | None = None
@@ -800,6 +829,15 @@ def session_updated(raw: dict[str, Any]) -> float | None:
     moment = raw.get("time") or {}
     updated = moment.get("updated") or moment.get("created") or 0
     return float(updated) / 1000.0 if updated else None
+
+
+def session_created(raw: dict[str, Any]) -> float | None:
+    """When a harness session was created, in epoch seconds, if it says."""
+    created = (raw.get("time") or {}).get("created")
+    try:
+        return float(created) / 1000.0 if created else None
+    except (TypeError, ValueError):
+        return None
 
 
 def session_id(raw: dict[str, Any]) -> str:

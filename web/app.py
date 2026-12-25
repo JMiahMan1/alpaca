@@ -1051,6 +1051,18 @@ def index():
     return render_template("index.html")
 
 
+@app.route("/curator/review/<job_id>")
+def curator_review_page(job_id: str):
+    """Serve the standalone curator review page for a specific job."""
+    return render_template("curator_review.html")
+
+
+@app.route("/curator/reviews")
+def curator_reviews_list():
+    """Serve the standalone curator reviews list page."""
+    return render_template("curator_review.html")
+
+
 @app.route("/ui/launcher/<container_id>")
 def ui_launcher_page(container_id: str):
     """Full-page launcher for a running UI sandbox container (opened by ⛶ Expand)."""
@@ -2428,6 +2440,23 @@ def audio_music_api():
         return jsonify({"error": str(e)}), 502
 
 
+@app.route("/api/audio/music/jobs", methods=["POST"])
+@app.route("/api/audio/music/jobs/<job_id>", methods=["GET", "DELETE"])
+def audio_music_jobs_api(job_id: str = ""):
+    """Songs too long to wait for in one request: ask, then look until it is done."""
+    if job_id and not job_id.isalnum():
+        return jsonify({"error": "no such music job"}), 404
+    try:
+        with httpx.Client(timeout=30.0) as client:
+            resp = client.request(
+                request.method, f"{AUDIO_SERVER_URL}/api/music/jobs" + (f"/{job_id}" if job_id else ""),
+                json=(request.get_json(silent=True) or {}) if request.method == "POST" else None,
+            )
+        return jsonify(resp.json()), resp.status_code
+    except (httpx.HTTPError, ValueError) as exc:
+        return jsonify({"error": f"audio-server unreachable: {exc}"}), 503
+
+
 @app.route("/api/audio/unload", methods=["POST"])
 def audio_unload_api():
     """Ask the audio-server to drop loaded models and free VRAM."""
@@ -3046,6 +3075,23 @@ def sd_capabilities_api():
         return jsonify({"error": str(e), "native": False}), 503
 
 
+@app.route("/api/sd/loras", methods=["GET", "POST"])
+def sd_loras_api():
+    """The add-ons (LoRAs) there are for a picture model, or download one from Hugging Face."""
+    import httpx
+
+    url = f"{PROXY_URL}/v1/images/loras"
+    try:
+        with httpx.Client(timeout=httpx.Timeout(1800.0 if request.method == "POST" else 10.0, connect=10.0)) as client:
+            if request.method == "POST":
+                resp = client.post(url, json=request.get_json(silent=True) or {}, headers=get_proxy_headers())
+            else:
+                resp = client.get(url, params={"model": request.args.get("model", "")}, headers=get_proxy_headers())
+            return jsonify(resp.json()), resp.status_code
+    except Exception as e:
+        return jsonify({"error": str(e)}), 503
+
+
 @app.route("/api/sd/presets", methods=["GET"])
 def sd_presets_api():
     """Fetch presets for realistic photo editing and flyer text generation."""
@@ -3405,26 +3451,31 @@ def vision_ocr_api():
                     {"type": "text", "text": prompt},
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{page}"}},
                 ]
+                order = {
+                    "model": proxy_model,
+                    "messages": [{"role": "user", "content": content}],
+                    "max_tokens": 4000,
+                    "temperature": 0.1,
+                    # Copying words needs no thinking first, and thinking would use up the room.
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    # The engine then writes nothing but these fields, properly quoted.
+                    "response_format": {"type": "json_schema", "json_schema": {
+                        "name": "page", "strict": True, "schema": _OCR_SCHEMA}},
+                }
                 try:
-                    resp = client.post(
-                        f"{PROXY_URL}/v1/chat/completions",
-                        json={
-                            "model": proxy_model,
-                            "messages": [{"role": "user", "content": content}],
-                            "max_tokens": 4000,
-                            "temperature": 0.1,
-                            # Copying words needs no thinking first, and thinking would use up the room.
-                            "chat_template_kwargs": {"enable_thinking": False},
-                            # The engine then writes nothing but these fields, properly quoted.
-                            "response_format": {"type": "json_schema", "json_schema": {
-                                "name": "page", "strict": True, "schema": _OCR_SCHEMA}},
-                        },
-                        headers=get_proxy_headers(),
-                    )
-                    if resp.status_code == 200:
-                        raw_text = resp.json()["choices"][0]["message"]["content"] or ""
-                    else:
-                        error_details = f"Vision proxy returned HTTP {resp.status_code}: {resp.text[:200]}"
+                    # Written until the room was full: it repeats itself (a poster of two words, Dec 2026).
+                    # Once more then, this time with a penalty on repeating whole phrases.
+                    for more in ({}, {"dry_multiplier": 0.8, "dry_allowed_length": 6, "temperature": 0.3}):
+                        resp = client.post(
+                            f"{PROXY_URL}/v1/chat/completions", json={**order, **more}, headers=get_proxy_headers(),
+                        )
+                        if resp.status_code != 200:
+                            error_details = f"Vision proxy returned HTTP {resp.status_code}: {resp.text[:200]}"
+                            break
+                        choice = resp.json()["choices"][0]
+                        raw_text = choice["message"]["content"] or ""
+                        if choice.get("finish_reason") != "length":
+                            break
                 except Exception as exc:
                     error_details = str(exc)
 
@@ -4000,6 +4051,7 @@ def get_vision_models():
 
     # The proxy knows which models have a picture encoder and which one is in memory; names do not tell.
     in_memory: set[str] = set()
+    home = ""
     try:
         import httpx
 
@@ -4011,10 +4063,13 @@ def get_vision_models():
                 vision_models.append(name)
             if entry.get("loaded"):
                 in_memory.add(name)
+            if entry.get("home"):
+                home = name
     except Exception as e:
         print(f"Warning: vision model list unavailable: {e}")
 
-    # The one in memory answers in seconds; after that by parameter count, largest first.
+    # The home model reads on both cards; right after a picture it is back in seconds, while the small
+    # reader on the processor needs minutes. Then the one in memory, then by parameter count, largest first.
     def _sort_key(name: str) -> int:
         name_lower = name.lower()
         if "70b" in name_lower:
@@ -4031,7 +4086,7 @@ def get_vision_models():
             return 2
         return 1
 
-    vision_models.sort(key=lambda name: (name in in_memory, _sort_key(name)), reverse=True)
+    vision_models.sort(key=lambda name: (name == home, name in in_memory, _sort_key(name)), reverse=True)
     return jsonify({"models": vision_models})
 
 
@@ -4089,12 +4144,23 @@ CURATOR_TOKEN = os.environ.get("CURATOR_TOKEN", "").strip()
 _CURATOR_GET = re.compile(
     r"^(health|routes|route-health|provider-status|provider-overview|track-record|pricing|models/detail|jobs"
     r"|jobs/[A-Za-z0-9_-]+|jobs/[A-Za-z0-9_-]+/events|jobs/[A-Za-z0-9_-]+/status"
-    r"|costs|costs\.csv|lessons|work|work/finished)$"
+    r"|costs|costs\.csv|lessons|work|work/finished"
+    r"|harnesses|harness-sessions|harness-sessions/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+/messages"
+    r"|jobs/[A-Za-z0-9_-]+/diff|jobs/[A-Za-z0-9_-]+/diff/file|jobs/[A-Za-z0-9_-]+/diff/lines"
+    r"|jobs/[A-Za-z0-9_-]+/comments|jobs/[A-Za-z0-9_-]+/file"
+    r"|reviews)$"
 )
 _CURATOR_MODEL_RE = re.compile(r"^[A-Za-z0-9/_.:\-@~+]{1,200}$")
 _CURATOR_POST = re.compile(
     r"^(curate|catalog/refresh|probes/run|worktrees/cleanup|jobs/[A-Za-z0-9_-]+/cancel|jobs/[A-Za-z0-9_-]+/review"
-    r"|jobs/[A-Za-z0-9_-]+/ai-review|jobs/reconcile-pushed|lessons|lessons/[A-Za-z0-9_-]+)$"
+    r"|jobs/[A-Za-z0-9_-]+/ai-review|jobs/[A-Za-z0-9_-]+/continue|jobs/reconcile-pushed|lessons|lessons/[A-Za-z0-9_-]+"
+    r"|jobs/[A-Za-z0-9_-]+/comments|jobs/[A-Za-z0-9_-]+/verdict|jobs/[A-Za-z0-9_-]+/edits)$"
+)
+_CURATOR_PATCH = re.compile(
+    r"^comments/[A-Za-z0-9_-]+$"
+)
+_CURATOR_DELETE = re.compile(
+    r"^comments/[A-Za-z0-9_-]+$"
 )
 #: A single-route probe. The id is one safe path segment (route ids are
 #: ``route_<hex>``), so a dot or a slash can never ride along as a traversal.
@@ -4103,22 +4169,32 @@ _CURATOR_ROUTE_PROBE = re.compile(r"^routes/([A-Za-z0-9_-]{1,128})/probe$")
 #: and ``hide_heartbeats`` must take to be forwarded at all. ``log_lines``
 #: rides to the per-job status endpoint and must be digits only.
 _CURATOR_EVENT_PARAMS = ("after", "limit", "hide_heartbeats", "log_lines")
+#: Query args for the new review endpoints, all strictly validated.
+_CURATOR_REVIEW_GET_PARAMS = {
+    "reviews": ("state", "limit"),
+    "jobs": ("base", "head", "context", "path", "side", "start", "end", "ref", "from_hunk"),
+}
 _CURATOR_BOOL_PARAMS = {"true", "false", "1", "0"}
 
 
-@app.route("/api/curator/<path:sub>", methods=["GET", "POST"])
+@app.route("/api/curator/<path:sub>", methods=["GET", "POST", "PATCH", "DELETE"])
 def curator_proxy_api(sub: str):
     """Relay the Curator tab's calls to the alpaca-curator service."""
     route_probe = None
     if request.method == "GET":
         if not _CURATOR_GET.match(sub):
             return jsonify({"error": "unknown curator endpoint"}), 404
-    else:
+    elif request.method == "POST":
         match = _CURATOR_ROUTE_PROBE.match(sub)
         if match:
             route_probe = match.group(1)
         elif not _CURATOR_POST.match(sub):
             return jsonify({"error": "unknown curator endpoint"}), 404
+    elif request.method == "PATCH":
+        if not _CURATOR_PATCH.match(sub):
+            return jsonify({"error": "unknown curator endpoint"}), 404
+    elif request.method == "DELETE" and not _CURATOR_DELETE.match(sub):
+        return jsonify({"error": "unknown curator endpoint"}), 404
     if route_probe is not None:
         target = f"{CURATOR_URL}/api/routes/{route_probe}/probe"
     elif sub == "health":
@@ -4165,9 +4241,70 @@ def curator_proxy_api(sub: str):
                 for key in ("by", "from", "to", "project", "tz", "limit"):
                     if key in request.args:
                         params[key] = request.args[key]
+            # Forward the harness selector and working-directory filter for the
+            # harness session reads. ``harness`` must be a known name and ``cwd``
+            # a plain path (no traversal); the curator service re-validates both.
+            if sub.startswith("harness-sessions") or sub == "harnesses":
+                harness = request.args.get("harness", "")
+                if harness and re.fullmatch(r"[a-z_]{1,64}", harness):
+                    params["harness"] = harness
+                cwd = request.args.get("cwd", "")
+                if cwd and ".." not in cwd and "\x00" not in cwd:
+                    params["cwd"] = cwd
+            # Forward query args for review endpoints with strict validation.
+            if sub == "reviews" and "state" in request.args:
+                state = request.args.get("state", "")
+                if state in ("waiting",):
+                    params["state"] = state
+            # For jobs/* diff and file endpoints
+            if sub.startswith("jobs/") and ("/diff" in sub or sub.endswith("/file")):
+                allowed = _CURATOR_REVIEW_GET_PARAMS.get("jobs", ())
+                for key in allowed:
+                    if key in request.args:
+                        val = request.args.get(key, "")
+                        if key in ("context", "start", "end", "limit", "from_hunk"):
+                            if val.isdigit():
+                                params[key] = val
+                        elif key == "side":
+                            if val in ("old", "new"):
+                                params[key] = val
+                        elif key == "path":
+                            # Path must be safe: no traversal, no absolute, no '..' as path part
+                            if val and not val.startswith("/") and "//" not in val:
+                                # Split on '/' and check no part is exactly '..'
+                                parts = val.split("/")
+                                if ".." not in parts:
+                                    params[key] = val
+                        elif key in ("base", "head", "ref") and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", val):
+                            # SHA or ref name: alphanumeric and dash/underscore only
+                            params[key] = val
             resp = httpx.get(target, headers=headers, params=params or None, timeout=timeout)
-        else:
-            resp = httpx.post(target, headers=headers, json=request.get_json(silent=True) or {}, timeout=timeout)
+        elif request.method == "POST":
+            # Validate JSON body is an object (not array, string, number, null)
+            raw_body = request.get_json(silent=True)
+            if raw_body is not None and not isinstance(raw_body, dict):
+                return jsonify({"error": "Request body must be a JSON object"}), 400
+            body = raw_body or {}
+            # Inject author from session (signed-in name) for comments and verdict.
+            # The server decides the author, not the browser. Drop any author the browser sent.
+            if sub.endswith("/comments") or sub.endswith("/verdict") or sub.endswith("/edits"):
+                # Use session username if available, else literal "dashboard"
+                author = session.get("username") or "dashboard"
+                body["author"] = author
+            resp = httpx.post(target, headers=headers, json=body, timeout=timeout)
+        elif request.method == "PATCH":
+            # Validate JSON body is an object
+            raw_body = request.get_json(silent=True)
+            if raw_body is not None and not isinstance(raw_body, dict):
+                return jsonify({"error": "Request body must be a JSON object"}), 400
+            body = raw_body or {}
+            if sub.startswith("comments/"):
+                author = session.get("username") or "dashboard"
+                body["author"] = author
+            resp = httpx.patch(target, headers=headers, json=body, timeout=timeout)
+        elif request.method == "DELETE":
+            # DELETE doesn't need a body
+            resp = httpx.delete(target, headers=headers, timeout=timeout)
     except httpx.TimeoutException:
         return jsonify({"error": "curator service timed out", "detail": "Timeout"}), 504
     except httpx.HTTPError as exc:

@@ -210,6 +210,22 @@ def classify_output(text: str, returncode: int = 0, *, tier: str = "text") -> Pr
     return ProbeOutcome("unknown", "unrecognized", error, None)
 
 
+#: How the harnesses mark what the provider told them.
+REFUSAL_LINE = re.compile(r"^(?:! |\W{0,3}(?:[A-Za-z_.]*Error|error|ERROR)\b\s*:)")
+
+
+def provider_words(log: str) -> str:
+    """The part of a worker's log that can be a provider's refusal, for :func:`classify_output`.
+
+    A log is mostly the model's own work. An "upgrade" in a program it had just printed made a free model
+    count as a paid one, and a "403" in a test as a wrong key (Dec 2026). What the harness marks as an
+    error near the end counts; without such a line only the very last ones do.
+    """
+    lines = [line.strip() for line in STRIP_ANSI.sub("", log or "").splitlines() if line.strip()]
+    marked = [line for line in lines[-12:] if REFUSAL_LINE.match(line)]
+    return "\n".join(marked or lines[-3:])
+
+
 def sanitize_error(text: str) -> str:
     """Bounded sanitized error tail: whitespace-collapsed and credential-redacted.
 

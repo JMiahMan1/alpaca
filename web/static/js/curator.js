@@ -101,6 +101,31 @@ function continuesBadge(job) {
     return `<span class="curator-pill curator-queued" title="this job goes on by itself">Goes on at ${escapeHtml(time)} (try ${tryNo})</span>`;
 }
 
+// A worktree whose same work keeps coming back from review. The count spans
+// every job of the worktree since the last accepted review (three-strikes
+// rule), so repeat offenders are visible at a glance.
+function turnedBackBadge(job) {
+    const count = Number(job && job.turned_back) || 0;
+    if (count <= 0) return '';
+    return `<span class="curator-pill curator-bad" title="same work sent back this many times since the last accepted review">turned back ${count} times</span>`;
+}
+
+// Where approved work is on its way into the main branch (curator/landing.py).
+function landingBadge(job) {
+    const landing = job && job.landing;
+    if (!landing || !landing.state || landing.state === 'not here') return '';
+    const words = {
+        waiting: ['Waiting to merge', 'curator-queued'],
+        checks: ['Merging: checks run', 'curator-queued'],
+        merged: ['Merged', 'curator-ok'],
+        'sent back': ['Did not merge, sent back', 'curator-bad'],
+        'reviewed again': ['Reviewed again before merging', 'curator-queued'],
+        'needs a person': ['Merge needs you', 'curator-bad'],
+    }[landing.state];
+    if (!words) return '';
+    return `<span class="curator-pill ${words[1]}" title="${escapeHtml(landing.detail || '')}">${words[0]}</span>`;
+}
+
 // Splits the Now card's jobs into running vs queued so the header count never
 // counts a queued job as running.
 function nowCounts(jobs) {
@@ -511,6 +536,8 @@ function renderNowItem(job, options) {
         lanePriority ? `<span class="curator-muted">${escapeHtml(lanePriority)}</span>` : '',
         worktree ? `<span class="curator-muted curator-worktree" title="${escapeHtml(String(job.worktree || ''))}">${escapeHtml(worktree)}</span>` : '',
         queuedPill,
+        turnedBackBadge(job),
+        landingBadge(job),
         `<span class="curator-muted">elapsed <span class="curator-elapsed" data-started-at="${escapeHtml(started)}">${elapsed}</span></span>`,
         `<span class="curator-muted">attempts ${attempts}</span>`,
         commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : '',
@@ -534,6 +561,8 @@ function renderNowItem(job, options) {
                 job.kind ? `<span class="curator-muted">${escapeHtml(String(job.kind))}</span>` : '',
                 lanePriority ? `<span class="curator-muted">${escapeHtml(lanePriority)}</span>` : '',
                 worktree ? `<span class="curator-muted curator-worktree" title="${escapeHtml(String(job.worktree || ''))}">${escapeHtml(worktree)}</span>` : '',
+                turnedBackBadge(job),
+                landingBadge(job),
                 `<span class="curator-muted">elapsed <span class="curator-elapsed" data-started-at="${escapeHtml(started)}">${elapsed}</span></span>`,
                 `<span class="curator-muted">attempts ${attempts}</span>`,
                 costPill,
@@ -549,9 +578,47 @@ function renderNowItem(job, options) {
     <div class="curator-events d-none" id="curator-events-${id}"></div>`;
 }
 
+// The rejection block of a rejected job's card: the reason in plain words with
+// its first lines visible without a click, who rejected it and when, what work
+// was kept, a link to the job that carried on, and the one-action
+// "Fix it, keep the work" button. Jobs rejected before reasons were required
+// show "No reason was recorded"; a reason is never invented here.
+function rejectionBlock(job) {
+    if (!job || job.state !== 'rejected') return '';
+    const id = escapeHtml(job.id || '');
+    const rejection = job.rejection || {};
+    const reason = String(rejection.reason || 'No reason was recorded');
+    const by = rejection.by == null ? '' : String(rejection.by);
+    const at = rejection.at == null ? '' : String(rejection.at);
+    const follow = rejection.follow_up_job_id == null ? '' : String(rejection.follow_up_job_id);
+    const workKept = rejection.work_kept || {};
+    const keptBits = [];
+    if (workKept.branch) keptBits.push(`branch ${workKept.branch}`);
+    if (workKept.head_sha) keptBits.push(`head ${String(workKept.head_sha).slice(0, 8)}`);
+    const uncommitted = Array.isArray(workKept.uncommitted) ? workKept.uncommitted : [];
+    if (uncommitted.length) keptBits.push(`${uncommitted.length} uncommitted file(s) kept`);
+    const kept = keptBits.length
+        ? `<span class="curator-muted">work kept: ${escapeHtml(keptBits.join(', '))}</span>`
+        : '';
+    const meta = [
+        by ? `<span class="curator-muted">by ${escapeHtml(by)}</span>` : '',
+        at ? `<span class="curator-muted" title="${escapeHtml(at)}">${escapeHtml(at)}</span>` : '',
+    ].filter(Boolean).join('<span class="curator-dot">·</span>');
+    const followLink = follow
+        ? `<span class="curator-muted curator-job-link" role="link" tabindex="0" data-job-link="${escapeHtml(follow)}">continued by job ${escapeHtml(follow)}</span>`
+        : '';
+    const button = `<button type="button" class="btn btn-secondary curator-continue-btn" data-continue-job="${id}">Fix it, keep the work</button>`;
+    return `<div class="curator-rejection">
+            <div class="curator-rejection-reason" title="${escapeHtml(reason)}">${escapeHtml(reason)}</div>
+            ${meta || kept || followLink ? `<div class="curator-job-line2">${[meta, kept, followLink].filter(Boolean).join('<span class="curator-dot">·</span>')}</div>` : ''}
+            <div class="curator-now-actions">${button}</div>
+        </div>`;
+}
+
 // One Recent jobs row: state pill, title, provider badge beside the model,
 // harness, worktree basename, duration, attempts, commits, fix-ups and review
-// pills, plus the hidden events box the toggle fills.
+// pills, the rejection block when the job was rejected, plus the hidden events
+// box the toggle fills.
 function renderRecentItem(job) {
     const id = escapeHtml(job.id || '');
     const title = escapeHtml((job.title || '').trim() || job.id || '');
@@ -576,15 +643,18 @@ function renderRecentItem(job) {
         `<span class="curator-muted">${escapeHtml(runTime)}</span>`,
         `<span class="curator-muted">attempts ${attempts}</span>`,
         costPill,
+        turnedBackBadge(job),
+        landingBadge(job),
         continuesBadge(job),
     ].filter(Boolean).join('<span class="curator-dot">·</span>');
     return `<div role="button" tabindex="0" class="curator-job" data-job="${id}" title="${escapeHtml(fullModel)}">
             <div class="curator-job-line1">
                 <span class="curator-pill ${jobStateClass(job.state)}">${escapeHtml(jobStateLabel(job.state))}</span>
                 <span class="curator-job-title">${title}</span>
-                <span class="curator-job-badges">${commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : ''}${fixupPill}${reviewPill}${reviewBadge}</span>
+                <span class="curator-job-badges">${commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : ''}${turnedBackBadge(job)}${fixupPill}${reviewPill}${reviewBadge}</span>
             </div>
             <div class="curator-job-line2">${recentMeta}</div>
+            ${rejectionBlock(job)}
         </div>
         <div class="curator-events d-none" id="curator-events-${id}"></div>`;
 }
@@ -752,6 +822,8 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {
     resetCountdown,
     splitJobs,
     nextPollDelay,
+    turnedBackBadge,
+    landingBadge,
     escapeHtml,
     reviewPillClass,
     renderAiIssues,
@@ -766,6 +838,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {
     renderNowItem,
     renderRecentItem,
     renderNowSummary,
+    rejectionBlock,
 };
 
 if (typeof document !== 'undefined') {
@@ -1610,6 +1683,28 @@ if (typeof document !== 'undefined') {
             root.querySelectorAll('[data-curator-panel]').forEach((p) => p.classList.toggle('d-none', p.getAttribute('data-curator-panel') !== id));
         }
 
+        // "Waiting for your review" at the top of the page: links to the review page.
+        async function loadAndRenderReviewQueue() {
+            const container = document.getElementById('curator-review-queue');
+            if (!container) return;
+            let reviews = [];
+            try {
+                reviews = (await getJson('reviews?state=waiting')).reviews || [];
+            } catch (_err) {
+                reviews = [];
+            }
+            container.classList.toggle('d-none', !reviews.length);
+            container.innerHTML = reviews.length ? `<div class="curator-review-queue-header">Waiting for your review (${reviews.length})</div>
+                <div class="curator-review-queue-list">${reviews.map((review) => {
+        const title = escapeHtml((review.title || '').trim() || review.job_id);
+        const size = `+${Number(review.additions) || 0} -${Number(review.deletions) || 0}`;
+        const age = review.updated_at ? ` | ${escapeHtml(relTime(review.updated_at))}` : '';
+        return `<a class="curator-review-queue-item" href="/curator/review/${encodeURIComponent(review.job_id)}">
+                        <span class="curator-review-queue-title">${title}</span>
+                        <span class="curator-review-queue-meta">${size}${age}</span></a>`;
+    }).join('')}</div>` : '';
+        }
+
         function renderAll(payload) {
             const jobs = (payload.jobs && payload.jobs.jobs) || [];
             const parts = splitJobs(jobs);
@@ -1623,6 +1718,7 @@ if (typeof document !== 'undefined') {
             const costsData = payload.costs || null;
             const providerOverview = payload.providerOverview || {};
             return renderBanner()
+                + `<div id="curator-review-queue" class="curator-review-queue d-none"></div>`
                 + renderKpiBar(jobs, health, costSummary, providerStatus)
                 + renderSubtabs(parts, providerStatus, trackRecord, costsData)
                 + renderModelInspector()
@@ -2195,6 +2291,45 @@ if (typeof document !== 'undefined') {
             if (failure) setStatus(failure);
         }
 
+        // "Fix it, keep the work": one action makes the follow-up job that
+        // goes on in the rejected job's worktree with its reason. Twice gives
+        // one job; the API says so and the status repeats it.
+        async function doContinue(jobId) {
+            let failure = '';
+            let status = '';
+            try {
+                const res = await getJson(`jobs/${encodeURIComponent(jobId)}/continue`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: '{}',
+                });
+                if (res && res.existing) {
+                    status = `Job ${res.job_id} already continues this work.`;
+                } else if (res && res.job_id) {
+                    status = `Follow-up job ${res.job_id} queued with the reason and the work kept.`;
+                }
+            } catch (err) {
+                failure = `Continue failed: ${err.message}`;
+            }
+            await load(true);
+            if (failure) setStatus(failure);
+            else if (status) setStatus(status);
+        }
+
+        // Jump to another job's row in the recent list (the follow-up link of
+        // a rejection). When the job is not in the loaded list, say so.
+        function jumpToJob(jobId) {
+            if (!jobId) return;
+            const row = document.querySelector(`[data-job="${CSS.escape(jobId)}"]`);
+            if (row && typeof row.scrollIntoView === 'function') {
+                row.scrollIntoView({ block: 'center' });
+                row.classList.add('curator-job-flash');
+                setTimeout(() => row.classList.remove('curator-job-flash'), 2000);
+            } else {
+                setStatus(`Job ${jobId} is not in the recent list.`);
+            }
+        }
+
         async function doReview(jobId, decision) {
             const noteInput = document.querySelector(`[data-review-note="${CSS.escape(jobId)}"]`);
             const note = noteInput ? noteInput.value : '';
@@ -2544,6 +2679,23 @@ if (typeof document !== 'undefined') {
                 armCancel(jobId, cancelBtn);
                 return;
             }
+            const continueBtn = target.closest('[data-continue-job]');
+            if (continueBtn) {
+                event.preventDefault();
+                event.stopPropagation();
+                const jobId = continueBtn.getAttribute('data-continue-job');
+                if (!jobId) return;
+                continueBtn.disabled = true;
+                await doContinue(jobId);
+                return;
+            }
+            const jobLink = target.closest('[data-job-link]');
+            if (jobLink) {
+                event.preventDefault();
+                event.stopPropagation();
+                jumpToJob(jobLink.getAttribute('data-job-link'));
+                return;
+            }
             const previewRun = target.closest('#curator-preview-run');
             if (previewRun) {
                 event.preventDefault();
@@ -2606,6 +2758,8 @@ if (typeof document !== 'undefined') {
                 updateReviewBadge(health);
                 setStatus(`Updated ${new Date().toLocaleTimeString()}`);
                 ensureTick();
+                // Load review queue asynchronously
+                loadAndRenderReviewQueue();
             } catch (err) {
                 errorMessage = err.message;
                 if (lastPayload) {

@@ -16,7 +16,9 @@ This document covers per-model engine routing, proxy internals, llama.cpp preset
 
 ## Home model (`PROXY_HOME_MODEL`)
 
-- The card holds one model, so a vision job (Guardian's image check) or a benchmark swaps the household's chat model out and the next question waits out a reload (24 s on 2026-11-15). With `PROXY_HOME_MODEL` set (in `.env`; empty = off), `home_model_return_loop` loads it back once the server has been quiet for `PROXY_HOME_MODEL_RETURN_S` (60) - or 30 min after benchmark traffic (`X-Request-Source` containing "benchmark"), so a run is not made to swap back and forth. It never loads into an empty card, over requests in flight, during an image generation or a settings scan.
+- The card holds one model, so a vision job (Guardian's image check) or a benchmark swaps the household's chat model out and the next question waits out a reload (24 s on 2026-11-15). With `PROXY_HOME_MODEL` set (in `.env`; empty = off), `home_model_return_loop` loads it back once the server has been quiet for `PROXY_HOME_MODEL_RETURN_S` (60) - or 30 min after benchmark traffic (`X-Request-Source` containing "benchmark"), so a run is not made to swap back and forth. It never loads into an empty card (unless a picture or song emptied it), over requests in flight, during an image generation or a settings scan.
+
+- Background work may use that model but not replace it: containers in `PROXY_HOME_MODEL_ONLY_CLIENTS` (`alpaca-curator`) get a 403 when they ask for another language model. Vision has its own engine and is not affected.
 
 ## Model swaps wait for the old model's VRAM (`PROXY_SWAP_RELEASE_TIMEOUT_S`)
 
@@ -38,6 +40,7 @@ This document covers per-model engine routing, proxy internals, llama.cpp preset
 
 - **Why:** kat-coder and the qwen3.5/3.6 MoEs are hybrid (recurrent layers), so llama-server cannot reuse an arbitrary cached prefix: it rolls a slot back only to a saved context checkpoint at or before the first token that differs, and it leaves one checkpoint near the end of each prompt. Jarvis's voice questions share a long fixed system prompt (persona + tool guide, ~3,800 tokens) but not the rest, so every spoken question re-read the whole prompt: 27 s on 2026-11-17 (4,700 tokens at 180 tok/s).
 - **What:** the chat handlers remember, per model, the latest system prompt of at least `PROXY_PROMPT_KEEPER_MIN_CHARS` (6000) characters, as sent (after the proxy's thinking defaults). Only one per model: two prompts take turns in the same slot, and warming one throws away the other's checkpoint. Any other inference marks them stale; once the server has been quiet for `PROXY_PROMPT_KEEPER_IDLE_S` (8 s) the keeper replays the caller's own request with the question "." and one token, through the proxy itself (header `x-alpaca-prompt-keeper`, the caller's request source). Its checkpoint lands just before the end of the system prompt, so the next question reads only its own part: measured 27 s -> about 7 s. It never loads a model, waits for work in flight, images and settings scans, and saves no conversation file for its replay.
+- **What was read survives a picture.** After a replay the lane is saved as `kept_<name>.bin` (one name per model, system prompt and tools; the newest 3 stay). When the model comes back to the cards, or the lane held another conversation, the first request with that beginning restores it: 0.6 s instead of 28 s for 9,800 tokens (2026-12-24). Voice and the keeper use lane 0, background work lane 1.
 - **Checkpoints live in the writing engine's mount, not one shared dir.** `save_slot_cache`, `restore_slot_cache` and `prune_slots_cache` resolve the directory from `engine_for_backend_model`: main = `SLOTS_CACHE_DIR` (`/slots-cache`, `./.slots-cache` on the host), Prism = `PRISM_SLOTS_CACHE_DIR` (`/slots-cache-prism`, `./.slots-cache-prism`). The proxy now mounts both read-write. `slot-save-path = /slots-cache` is no longer a `[*]` default: the puller writes it only into the per-model sections of the models that opt in (Qwen4, kat, qwen3.5, qwen3.6, bonsai), never into Inkling's section. (Before that, a fork inherited `slot-save-path = /slots-cache` from the puller's `[*]` defaults, so when it saved a checkpoint the file landed in *its* mount while the proxy looked in the main one: restore never found it (new save every request) and prune never deleted it.) In one benchmark run 95 files x ~600 MB filled 58 GB of a 476 GB disk.
 - **Both count and total bytes are bounded, per engine dir.** After every successful save, and once at proxy startup for every engine (`prune_all_slot_caches`), files older than the rest are deleted until the dir holds at most 15 files *and* at most `PROXY_SLOTS_CACHE_MAX_GB` (default 6) of bytes. The byte cap caught what the count cap could not: a handful of 64K checkpoints is already gigabytes.
 - **No save on a nearly full filesystem.** `save_slot_cache` calls `shutil.disk_usage` on the target engine dir first and skips with a warning when it has less than `PROXY_SLOTS_CACHE_MIN_FREE_GB` (default 10) free. A save that cannot be sized is skipped too; housekeeping must never be what fills the disk.
@@ -50,6 +53,16 @@ This document covers per-model engine routing, proxy internals, llama.cpp preset
 - **What:** each admitted request is registered with its priority (`register_inflight_request`). When a HIGH or CRITICAL request reaches the head of the queue or claims a slot, every LOW request in flight on that backend is aborted (`preempt_low_requests`): the upstream stream is closed, so llama-server cancels the task. The LOW client gets 503 + `Retry-After` (`PROXY_PREEMPT_RETRY_AFTER_S`, 30) and `{"error": {"type": "preempted"}}`, or that error as the last chunk when it was already streaming. While a HIGH request is queued or running, new LOW requests wait. NORMAL, HIGH and prompt-keeper requests are never aborted. The slot is released by the existing lease, once.
 - **LOW** means a source in `_LOW_PRIORITY_SOURCES` (opencode, cline, shared-llm/raven, benchmark...) or `X-Priority: low`. A client that sends no `x-request-source` is NORMAL, so local coding agents must send one (opencode: `"headers": {"x-request-source": "opencode"}` on the provider).
 - `GET /admin/context?model=` reports a model's live `n_ctx`, `n_ctx_per_slot` and `slots` without loading it (only asks `/props?model=` when `router_model_state` says loaded; 30 s cache). Raven sizes its context from it.
+
+## Pictures, songs and people take turns
+
+A picture or a song gets both cards for itself; everything else waits in line, by priority.
+
+- A voice (`HIGH` and above) interrupts it. It is made again afterwards, see `VOICE_QUIET_S`.
+- Somebody who writes (above `LOW`) lets it finish and goes before the next one, however many are in
+  line. The cards stay with the people until no request was seen for `VOICE_QUIET_S` seconds, at most
+  `PEOPLE_TURN_S` (600). Background work (`LOW`) waits until the line is empty.
+- `/admin/runtime` has `cards_busy_with`: `picture`, `song` or null.
 
 ## llama.cpp Preset Keys (models.ini)
 
@@ -85,7 +98,8 @@ Measured by `settings_scan.py` (decode tok/s on the long probe; peak VRAM incl. 
 | qwen3.8-27b (dense, hybrid attention) | unchanged: 32K f16, ngl 24, MTP (scan failed under the old KV over-estimate) | - | - | cut from the benchmark (too slow) |
 | qwen2.5-vl-7b (vision) | unchanged | - | - | vision 7/8 |
 
-- **The MoE layout that wins on this card:** every layer on the GPU, the experts of most layers in RAM (`n-cpu-moe`), and the spare VRAM as an expert cache. It took kat-coder from 13 to 32 tok/s.
+- **Outdated since two cards (Dec 2026):** the numbers above are from one 8 GB card. Mixture-of-experts models are now fitted by the engine; kat-coder writes 72 tok/s that way (22 with the numbers above).
+- **The MoE layout that won on the single card:** every layer on the GPU, the experts of most layers in RAM (`n-cpu-moe`), and the spare VRAM as an expert cache. It took kat-coder from 13 to 32 tok/s.
 - **Still to re-scan** with the fixed scanner (array parsing, hybrid KV estimate, every-layer-on-GPU candidate for configs that already offload experts): gemma-4, lfm2.5, qwen3.6, ornith-35b, qwen3.8-27b, ornith-9b.
 - **SharedLLM roles (2026-11-09):** assistant, coding, librarian and default = kat-coder (best thinking-off score, fastest, 35B-class, and one model for every text role means no swaps - `max_loaded_models` is 1); vision OCR stays qwen2.5-vl (Gemma 4 ties it at 7/8). Set through the identity settings API the SharedLLM UI uses, mirrored in its `.env`. Previous: assistant/coding qwen3-6-35b-a3b-ud-iq4-nl-mtp, librarian ornith-1-5-9b-q4-k-m, DEFAULT_MODEL ornith:9b-q4_K_M.
 

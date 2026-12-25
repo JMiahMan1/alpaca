@@ -24,12 +24,12 @@ from typing import Any
 from .store import Store, iso_to_epoch
 
 #: Events after which the watchdog's counters start again.
-RESTART_EVENTS = ("JOB_RECOVERED", "AI_FIXUP_QUEUED")
+RESTART_EVENTS = ("JOB_RECOVERED", "AI_FIXUP_QUEUED", "REVIEW_VERDICT")
 STOPPED_STATES = ("needs_human", "failed")
 #: Marks where the original brief ends, so briefs never nest.
 CONTINUE_MARK = "<!-- curator:continue -->"
 #: Reasons that a second run cannot change.
-FINAL_REASONS = ("worktree or brief gone",)
+FINAL_REASONS = ("worktree or brief gone", "sent back too often")
 #: Wait before try 1, 2, 3...: a short outage should pass in between.
 #: After those it goes on slowly: other models become free, limits reset.
 RECOVERY_DELAYS_S = (60.0, 600.0, 1800.0, 7200.0)
@@ -37,7 +37,13 @@ RECOVERY_DELAYS_S = (60.0, 600.0, 1800.0, 7200.0)
 RETHINK_AFTER = 3
 REVIEW_RETRY_S = 1800.0
 REVIEW_FIRST_WAIT_S = 600.0
+# Only tries where a reviewer was reached count; when all were full, the job simply waits for the next one.
 MAX_REVIEW_RETRIES = 12
+#: One of these after findings: somebody or something has taken them up.
+_FOLLOWS_FINDINGS = (
+    "AI_FIXUP_QUEUED", "AI_REVIEW_LEFT", "AI_REVIEW_APPROVED", "ATTEMPT_STARTED", "JOB_STARTED",
+    "JOB_NEEDS_HUMAN", "REVIEWED", "REVIEW_VERDICT", "CONTINUED",
+)
 _VERDICT_EVENTS = ("AI_REVIEW_APPROVED", "AI_REVIEW_FINDINGS", "REVIEWED")
 
 
@@ -124,9 +130,38 @@ def decide(store: Store, job: dict[str, Any], now: float, *, alive: Callable[[di
     return Decision("continue", stop["reason"], tries)
 
 
+def round_start(store: Store, job_id: str) -> int:
+    """Sequence of the last time a person sent the job on, or 0."""
+    row = store.fetchone(
+        "SELECT COALESCE(MAX(sequence), 0) AS s FROM job_events WHERE job_id=? AND type='REVIEW_VERDICT'", (job_id,)
+    )
+    return int(row["s"]) if row else 0
+
+
+def close_finished_by_another(store: Store) -> list[str]:
+    """A stopped job whose very task a later job in the same folder finished is over: it stops showing as failed."""
+    rows = store.fetchall(
+        "SELECT old.id AS id, new.id AS by_id FROM jobs old JOIN jobs new ON new.worktree=old.worktree"
+        " AND new.title=old.title AND new.id<>old.id AND new.created_at>old.created_at AND new.state='done'"
+        " WHERE old.state IN ('failed', 'needs_human') AND COALESCE(old.title,'')<>'' AND COALESCE(old.worktree,'')<>''"
+        " GROUP BY old.id"
+    )
+    for row in rows:
+        store.execute("UPDATE jobs SET state='cancelled' WHERE id=? AND state IN ('failed', 'needs_human')", (row["id"],))
+        store.append_event(row["id"], "FINISHED_BY_ANOTHER", {"job_id": row["id"], "by": row["by_id"]})
+    return [str(row["id"]) for row in rows]
+
+
 def recovery_try(store: Store, job_id: str) -> int:
-    """Automatic tries this job already used (JOB_RECOVERED events)."""
-    row = store.fetchone("SELECT COUNT(*) AS n FROM job_events WHERE job_id=? AND type='JOB_RECOVERED'", (job_id,))
+    """Automatic tries this job already used since a person last sent it on.
+
+    A new round is a new task: with the old tries counted, a job sent back and stopped by a leftover
+    session a minute later waited two hours for its next try.
+    """
+    row = store.fetchone(
+        "SELECT COUNT(*) AS n FROM job_events WHERE job_id=? AND type='JOB_RECOVERED' AND sequence>?",
+        (job_id, round_start(store, job_id)),
+    )
     return int(row["n"]) if row else 0
 
 
@@ -160,7 +195,8 @@ def stop_status(
     if str(job.get("state")) not in STOPPED_STATES:
         return {"recovery_try": tries, "continues_at": None, "asks_person": False}
     exhausted = store.fetchone(
-        "SELECT 1 FROM job_events WHERE job_id=? AND type='RECOVERY_EXHAUSTED' LIMIT 1", (job_id,)
+        "SELECT 1 FROM job_events WHERE job_id=? AND type='RECOVERY_EXHAUSTED' AND sequence>? LIMIT 1",
+        (job_id, round_start(store, job_id)),
     )
     decision = decide(store, job, now, alive=alive)
     if decision.action in ("wait", "continue"):
@@ -225,6 +261,97 @@ def continue_brief(job: dict[str, Any], reason: str, tries: int) -> str:
     ])
 
 
+def _reason_already_in_brief(brief_text: str, reason: str) -> bool:
+    """Whether the brief already names the reason, so it is not repeated."""
+    needle = " ".join((reason or "").lower().split())
+    if not needle:
+        return True
+    haystack = " ".join(brief_text.lower().split())
+    return needle in haystack
+
+
+def rejected_continue_brief(
+    job: dict[str, Any],
+    reason: str,
+    comments: list[dict[str, Any]],
+    instructions: str = "",
+) -> str:
+    """A follow-up brief for a rejected job: what to correct at the top, once.
+
+    The original brief is kept in full under the continue mark, so the worker
+    reads why the job was refused and what to fix before it re-reads the task.
+    The reason appears once: when the original brief already holds it, it is
+    not repeated. Open review comments ride along as concrete corrections.
+    """
+    worktree = str(job["worktree"])
+    base = str(job.get("base_sha") or "")
+    commits = _git(worktree, "log", "--oneline", "-20", f"{base}..HEAD") if base else ""
+    changed = _git(worktree, "status", "--short")
+    changed = "\n".join(changed.splitlines()[:40])
+    original = ""
+    brief_path = str(job.get("brief_path") or "")
+    if brief_path:
+        try:
+            original = original_brief(Path(brief_path).read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            original = ""
+    parts = [original, "", CONTINUE_MARK, "", "## Fix it, keep the work: what to correct", ""]
+    if reason and not _reason_already_in_brief(original, reason):
+        parts += [f"The reason this work was rejected: {reason}", ""]
+    corrections = []
+    for comment in comments:
+        where = str(comment.get("file_path") or "").strip()
+        line = int(comment.get("line") or 0)
+        at = f"{where}:{line}" if where and line else (where or "general")
+        corrections.append(f"- {at}: {str(comment.get('body') or '').strip()}")
+        suggestion = str(comment.get("suggestion") or "").strip()
+        if suggestion:
+            corrections.append(f"  suggested change: {suggestion}")
+    if corrections:
+        parts += ["Open review comments:", *corrections, ""]
+    if (instructions or "").strip():
+        parts += ["Extra instructions from the person who sent it back:", (instructions or "").strip(), ""]
+    parts += [
+        "Commits so far (kept, not thrown away):",
+        commits or "none",
+        "",
+        "Changed but not committed (your earlier work, still in the folder):",
+        changed or "nothing",
+        "",
+        "Go on from here, do not start over, and do not read the same file again and again. First commit the",
+        "uncommitted work that is right and undo what is not. Then correct every point above, run the tests",
+        "and commit. Commit at least every 20 minutes.",
+        "",
+    ]
+    return "\n".join(parts)
+
+
+def unanswered_findings(store: Store, job_id: str) -> dict[str, Any] | None:
+    """The last findings when nothing followed on them, e.g. because the curator restarted right then."""
+    row = store.fetchone(
+        "SELECT sequence, created_at, payload_json FROM job_events WHERE job_id=? AND type='AI_REVIEW_FINDINGS'"
+        " ORDER BY sequence DESC LIMIT 1",
+        (job_id,),
+    )
+    if row is None:
+        return None
+    marks = ",".join("?" for _ in _FOLLOWS_FINDINGS)
+    if store.fetchone(
+        f"SELECT 1 FROM job_events WHERE job_id=? AND sequence>? AND type IN ({marks}) LIMIT 1",
+        (job_id, row["sequence"], *_FOLLOWS_FINDINGS),
+    ):
+        return None
+    try:
+        payload = json.loads(row["payload_json"] or "{}")
+    except ValueError:
+        return None
+    again = store.fetchone(
+        "SELECT MAX(created_at) AS at FROM job_events WHERE job_id=? AND sequence>? AND type='AI_REVIEW_RESUMED'",
+        (job_id, row["sequence"]),
+    )
+    return {**payload, "at": iso_to_epoch((again or {}).get("at") or row["created_at"]) or 0.0}
+
+
 def needs_review(store: Store, job: dict[str, Any], now: float) -> bool:
     """A finished job whose latest work has no verdict, and whose next try is due."""
     job_id = str(job["id"])
@@ -239,11 +366,16 @@ def needs_review(store: Store, job: dict[str, Any], now: float) -> bool:
             (job_id, *types),
         ) or {"s": 0, "at": None, "n": 0}
 
+    left = unanswered_findings(store, job_id)
+    if left is not None:
+        return now - left["at"] >= REVIEW_FIRST_WAIT_S
     work = last(("ATTEMPT_STARTED",))
     if int(work["s"]) == 0 or int(last(_VERDICT_EVENTS)["s"]) > int(work["s"]):
         return False
     tried = store.fetchone(
-        "SELECT COUNT(*) AS n, MAX(created_at) AS at FROM job_events WHERE job_id=? AND type='AI_REVIEW_EXHAUSTED'"
+        "SELECT COALESCE(SUM(COALESCE(json_extract(payload_json, '$.reason'), '')"
+        " NOT IN ('reviewers full', 'no reviewer open')), 0) AS n,"
+        " MAX(created_at) AS at FROM job_events WHERE job_id=? AND type='AI_REVIEW_EXHAUSTED'"
         " AND sequence>?",
         (job_id, int(work["s"])),
     ) or {"n": 0, "at": None}

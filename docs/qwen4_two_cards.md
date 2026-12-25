@@ -26,6 +26,43 @@ fills. Deep in a 20,000 token conversation it writes code at 73 and text at 65.
 All files answered 16 of 16 short test questions correctly. That is a check for
 damage, not a full quality benchmark.
 
+## Long benchmark, 24 December 2026
+
+The 67 tests of Alpaca's own suite, new file (ISTA) against the file used
+before (UD-Q4_K_XL), both through the proxy with Jarvis reachable. One try per
+test.
+
+| Group | Tests | Score before | Score now | Tokens/s before | Tokens/s now |
+|---|---|---|---|---|---|
+| Instructions, home, life, logic, math | 22 | 95.5 | 100 | 34 | 65 |
+| Creative | 4 | 99.5 | 80 | 35 | 63 |
+| Code, database, shell | 5 | 96.4 | 96.4 | 35 | 65 |
+| Diagnostics and tools | 12 | 97.2 | 97.3 | 37 | 70 |
+| Games | 24 | 52.6 | 65.6 | 39 | 70 |
+| **All** | **67** | **80.7** | **85.7** | **36** | **67** |
+
+What the numbers hide:
+
+- **One try says little.** Second tries: a jump and run 20, then 98; a road
+  crossing game 45, then 98; a shooter 45, then 98; an illuminated page 20,
+  then 98 and 45; Space Invaders 56, then 0.
+- **The game scores are too kind and too strict.** Played for 16 seconds with
+  random keys, 12 of the 19 Python games of the old file ran without a crash,
+  and all 19 of the new one. Two of the old crashing games had 98 and 89 points.
+  A new game that scored 73 lost all lives in the first four seconds.
+- **Weak spots of the new file:** long programs in Go and C++ did not compile.
+  The Rust result does not count, it was checked with the wrong compiler.
+
+## The same coding job here and hosted
+
+One real job (9 hidden tests, all passed by all three, no lint errors):
+
+| Model | Time | Attempts |
+|---|---|---|
+| Qwen4 on these two cards | 30 min | 1 |
+| Hosted, iceman-free | 37 min | 2 |
+| Hosted, GLM 5.3 flash | 65 min | 6, because of rate limits |
+
 ## What made the difference
 
 1. **The file was not really Q4.** The one called `UD-Q4_K_XL` keeps its
@@ -41,7 +78,7 @@ damage, not a full quality benchmark.
    card. Now it covers the layers whose experts are in main memory and that run
    on the first card, and leaves the layers on the second card alone
    (`engine/p100/70-moe-cache-with-a-second-card.patch`).
-4. **Settings.** `n-cpu-moe 21`, `tensor-split 31,11`, batch 1024, two drafted
+4. **Settings.** `n-cpu-moe 24`, `tensor-split 31,11`, batch 1024, two drafted
    tokens, `q4_0` for the context, 150 cache places in each layer. Fewer expert
    layers in main memory with a smaller cache beat the other way round, and
    answers on a new subject start faster (50 instead of 43 a second).
@@ -84,7 +121,7 @@ flash-attn = on
 spec-type = draft-mtp
 spec-draft-n-max = 2
 spec-draft-n-ubatch = 64
-n-cpu-moe = 21
+n-cpu-moe = 24
 mmproj = /router-models/companions/mmproj-Qwen4-35B-A3B-BF16.gguf
 tensor-split = 31,11
 batch-size = 1024
@@ -158,12 +195,35 @@ The second must name the number of places, the number of layers and the card.
 
 ## When the P100 becomes slow
 
-The open source driver can lose its clock control for the P100. The card then
-reports no clock and no power and answers drop to about 19 tokens a second. A
-restart of the machine is not needed: `scripts/gpu/gpu-recover` stops the card's
-services, releases both cards, loads the driver again and starts the services,
-in under a minute. `gpu-watch` checks every minute and does this by itself, at
-most once every 15 minutes. Why the clock control stops is not known yet.
+This was a fault in the open source driver, and it is fixed there since
+24 December 2026 (local commit `251f9d1`, "a way back that misses goes one rung
+lower instead of ending the clock plan").
+
+What happened: the driver keeps the power limit by moving the clock up and down
+one point at a time, and accepts a clock that is at most 0.20 % off. A P100 that
+had been hot for hours came back 0.30 % low (2624 MHz where 2632 was asked).
+A step up did not arrive, the step back missed as well, and the driver ended its
+clock control for good (kernel log: note `4c4703d9` with outcome 1, then
+`4c4703ca` with reason 4). The card then reported no clock and no power, and
+answers dropped to about 19 tokens a second.
+
+What it does now: a step back that misses goes one point lower and tries again,
+at most four times. Clock and voltage only ever go down on that way. The point
+that failed is left out for ten minutes. The kernel log then says "the move up
+to ... did not arrive" and the card carries on.
+
+The repair without a restart stays as a safety net: `scripts/gpu/gpu-recover`
+stops the card's services, releases both cards, loads the driver again and
+starts the services, in under a minute. `gpu-watch` checks every minute and does
+this by itself, at most once every 15 minutes, and after a failed repair again
+after two hours.
+
+The proxy is frozen during the repair. Otherwise it sees the language model
+disappear, starts it again within three seconds and the driver cannot be
+released. Requests wait meanwhile instead of failing. First repair of a real
+fault: 24 December 2026, 40 seconds, from 29 back to about 70 tokens a second.
+The first answer after a reload is slower, because part of the model is read
+from disk again.
 
 The driver's display parts are switched off, because the desktop runs on the
 Ryzen graphics. With them loaded the driver could not be released.
@@ -174,8 +234,40 @@ Install on the host:
 sudo scripts/gpu/install.sh
 ```
 
-Never split the picture editing model's drawing part over both cards: that
-crashed the P100 and only a restart of the machine helped.
+## Pictures, music and speech on both cards at once
+
+Every task uses all cards; the others wait, the more important one goes next. No setting changes that.
+
+**Pictures.** The engine gives each card its layers of the drawing model. The cards take turns within
+a step: one calculates its layers and hands the result to the other. What went wrong on the way:
+
+1. Drawing on two cards crashed the P100 with an illegal memory access and left it stuck. This was a
+   fault in stable-diffusion.cpp (report 2225): a calculation was given to the second card after the
+   first had it. It is fixed since change 2262, so `SD_CPP_COMMIT` must not go back behind that.
+2. Then every picture came out white. The P100 has no fast whole-number products, so the engine
+   multiplied in half precision, and the numbers in a picture model are too large for that. Scaling
+   them down (`--linear-scale`, `--attn-scale`) did not help. `sd-entrypoint.sh` now sets
+   `GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32` when a card older than 2017 is fitted.
+3. The engine shares a model by memory, which left half of the faster RTX 4060 empty. Our patch
+   (`patches/sdcpp-fill-the-fast-card.patch`, `SD_FIRST_CARD_FILL`) fills it first: 8.1 instead of 9.0
+   seconds a step at 1216x832.
+4. A swap with two photos and two LoRAs then ran out of memory, because the engine always keeps 2 GB
+   free. The patch keeps free what the job really needs, measured from its own calculation.
+
+**Queue.** A queued chat could get onto the language model at the moment it was being unloaded for a
+picture, and the engine loaded it again on top. Now nobody gets in once a model is told to leave.
+
+**Voice first.** A picture takes one to eight minutes, and until 24 December 2026 the voice assistant
+gave no answer in that time. Now a request of priority HIGH or above interrupts a picture or song: it
+gives up the cards, the voice gets them, and when nobody has said anything for `VOICE_QUIET_S` (25)
+seconds it is made again from the start. After three interruptions it is finished all the same. Chats
+and background work wait until it is done.
+
+**Music.** `patches/acestep-every-card.patch` puts whole layers of every step on each card.
+
+**Speech** is a small model. A text of several sentences is spoken by all cards that have room, each
+taking the next sentence. Beside Qwen4 only the P100 has that room (a voice needs about 0.8 GB; the
+RTX 4060 has 0.5 GB left), so an answer of the voice assistant is spoken by one card.
 
 ## Sources
 
@@ -195,6 +287,27 @@ Qwen4 holds the cards.
 | Two-page PDF | gave up after 300 s | 21 s, every checked word right |
 | Poster | gave up after 300 s | 6 s |
 
-The encoder leaves the P100 almost full, so one more expert layer moved to normal memory (`n-cpu-moe` 20 to
-21). Measured with nothing else running, writing speed stayed the same: 58 tokens a second for code and 80
-on the repeat, with and without the encoder.
+The encoder leaves the P100 almost full. At `n-cpu-moe 21` writing was as fast as without it (58 tokens a second
+for code, 80 on the repeat), but that was measured while speech was idle. Speech rests at 1.0 GB and needs more
+while it speaks, and it failed for lack of memory. So the setting is `n-cpu-moe 24`:
+
+- Speaking a text of 1,200 characters takes 2.1 s with Qwen4 loaded, and at least 766 MB stay free meanwhile.
+- Code is written at 66 to 75 tokens a second, and at about 30 while speech runs at the same moment.
+- If the card is full all the same, speech carries on with the processor and returns to the card later.
+
+Measure free memory while speech runs, never while it is idle.
+
+## Other mixture models
+
+Models of this kind do not need the work above. Without its own `n-cpu-moe` or `n-gpu-layers` a model gets
+`n-gpu-layers = auto` and `fit = on`: llama.cpp measures the cards it finds and fills them. Measured with speech
+loaded, on the two models whose saved numbers came from the time with one 8 GB card (24 December 2026):
+
+| Model | Saved numbers | Fitted | Reading a 9,357-token text |
+| --- | --- | --- | --- |
+| kat-coder v2.5 (35B), 64K context | 21.8 tokens a second, 7.5 of 24 GB used | 72.2, 21.3 GB used | 270 to 844 tokens a second |
+| Qwen 3.6 35B with its draft model, 128K context | 24.8 | 43.9 | 409 to 626 tokens a second |
+
+The fitting does not count the memory of a built-in draft model: Qwen 3.6 failed to load with the usual 1 GB
+left free, so such models leave 2 GB (`fit-target = 2048`). A profile with its own numbers is never changed;
+Qwen4 keeps the ones above, which were measured with speech and the picture encoder in use.

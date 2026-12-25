@@ -2060,6 +2060,29 @@ process.stdout.write('visible');
 # --- switching change ------------------------------------------------------
 
 
+def test_a_second_photo_added_before_the_change_is_picked_stays():
+    """The form asks for both photos first; picking the face swap threw the second one away."""
+    out = _run_js_async(
+        _recipe_prelude(),
+        SLICE_RECIPE_A,
+        """
+await new Promise(r => setTimeout(r, 20));
+sdRecipe.photo = { name: 'me.png', type: 'image/png' };
+const input = byId['sd-recipe-reference'];
+input.files = [{ name: 'face.png', type: 'image/png' }];
+input.__handlers.change();
+assert.equal(sdRecipe.references.length, 1, 'the second photo was not taken');
+const swap = sdRecipe.recipes.findIndex(r => r.id === 'edit.face');
+byId['sd-recipe-chips'].children[swap].__handlers.click();
+assert.equal(sdRecipe.references.length, 1, 'picking the face swap dropped the second photo');
+assert.deepEqual(recipeEntries().map(e => e.role), ['scene', 'face']);
+assert.equal(byId['sd-recipe-btn'].disabled, false, 'the button stayed off');
+process.stdout.write('kept');
+""",
+    )
+    assert "kept" in out
+
+
 def test_switching_change_drops_references_that_no_longer_apply():
     """A face photo offered as an outfit reference is worse than no reference."""
     out = _run_js_async(

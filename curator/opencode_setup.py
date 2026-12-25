@@ -10,6 +10,11 @@ with: when OPENCODE_ZEN_API_KEY is set, it becomes the "opencode" provider's
 key, so the curator uses the same Zen key as the rest of Alpaca. OpenCode 2.x
 imports auth.json into its own credential store only once, so the key is also
 connected through OpenCode's API whenever the active Zen credential differs.
+
+Additionally, this module configures OpenCode's folder permissions and shell
+to enforce job write confinement (brief points 2 and 3):
+  - external_directory: deny rules prevent writing to other worktrees
+  - SHELL variable set so the shared service uses confine as its shell
 """
 
 from __future__ import annotations
@@ -54,6 +59,35 @@ def merged_auth(host_auth: dict[str, Any], zen_key: str) -> dict[str, Any]:
     return auth
 
 
+def confine_shell_path(home: Path | None = None) -> Path:
+    """Where the shell of the agents' commands is installed: CURATOR_CONFINE_SHELL, or below ``home``."""
+    configured = os.environ.get("CURATOR_CONFINE_SHELL", "").strip()
+    return Path(configured) if configured else (home or Path.home()) / ".local" / "bin" / "curator-confine"
+
+
+def install_confine_shell(wrapper_path: str | Path | None = None) -> Path:
+    """Install a small wrapper script that runs curator.confine as a shell.
+
+    OpenCode runs commands as ``$SHELL -c <command>``.  The wrapper makes the
+    confine module act as that shell: it confines itself (Landlock) and then
+    execs the real bash with the arguments unchanged.
+    """
+    target = Path(wrapper_path) if wrapper_path else confine_shell_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # By its path, and nothing added to the environment: PYTHONPATH would make every Alpaca
+    # job test the running Curator's code instead of its own.
+    program = Path(__file__).resolve().with_name("confine.py")
+    python = os.environ.get("CURATOR_PYTHON", "") or shutil.which("python3") or "/usr/bin/python3"
+    script = f"""#!/bin/sh
+exec {python} -I "{program}" "$@"
+"""
+    staging = target.with_name("." + target.name + ".tmp")
+    staging.write_text(script)
+    staging.chmod(0o755)
+    os.replace(staging, target)
+    return target
+
+
 def prepare(home: Path, *, host_config: Path = HOST_CONFIG, host_auth: Path = HOST_AUTH, zen_key: str = "") -> Path:
     """Copy config, write auth.json (mode 600), and return the auth path."""
     config_dir = home / ".config" / "opencode"
@@ -77,7 +111,59 @@ def prepare(home: Path, *, host_config: Path = HOST_CONFIG, host_auth: Path = HO
     with os.fdopen(fd, "w") as handle:
         json.dump(auth, handle, indent=2)
     os.replace(staging, target)
+    # Configure OpenCode folder permissions (brief point 3): deny writes to
+    # paths outside the project so the shared service cannot edit other
+    # worktrees through its edit/write tools.
+    _configure_opencode_permissions(config_dir)
+    # The shell of the agents' commands (``curator serve`` points SHELL at it).
+    install_confine_shell(confine_shell_path(home))
     return target
+
+
+def _configure_opencode_permissions(config_dir: Path) -> None:
+    """Configure OpenCode external_directory permissions (brief point 3).
+
+    Edits the copied config (never the read-only host mount) so that writes
+    outside the project are denied by default.  This blocks the shared
+    service's edit/write tools from modifying other worktrees while keeping
+    /tmp available.  The rule is nested under the real
+    permission.external_directory key.
+    """
+    config = _load_opencode_config(config_dir)
+    if not config and any((config_dir / name).exists() for name in ("opencode.jsonc", "opencode.json")):
+        # Written back it would hold nothing but this rule, without a single provider.
+        print("curator: the OpenCode settings could not be read; the folder rule was not added")
+        return
+
+    permission = config.get("permission")
+    if not isinstance(permission, dict):
+        permission = {}
+
+    ext = permission.get("external_directory")
+    if not isinstance(ext, dict):
+        ext = {}
+
+    # The last rule that fits wins, so "*" comes first: at the end it also refused /tmp,
+    # the job's brief and OpenCode's own saved tool output, and jobs lost their task.
+    briefs = Path(__file__).resolve().parents[1] / os.environ.get("CURATOR_BRIEF_DIR", "data/curator/briefs")
+    readable = ("/tmp", str(briefs), str(config_dir.parents[1] / ".local/share/opencode/tool-output"))
+    ext = {"*": "deny", **{k: v for k, v in ext.items() if k != "*"}}
+    for folder in readable:
+        ext[folder] = ext[f"{folder}/**"] = "allow"
+    permission["external_directory"] = ext
+    config["permission"] = permission
+
+    # Write back as JSON (valid JSONC).  Prefer the existing file name.
+    jsonc = config_dir / "opencode.jsonc"
+    json_file = config_dir / "opencode.json"
+    target = jsonc if jsonc.exists() else (json_file if json_file.exists() else jsonc)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staging = target.with_name("." + target.name + ".tmp")
+        staging.write_text(json.dumps(config, indent=2) + "\n")
+        os.replace(staging, target)
+    except OSError:
+        return
 
 
 def prepare_ssh(home: Path, *, host_ssh: Path = HOST_SSH) -> Path | None:
