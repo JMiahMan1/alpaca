@@ -222,7 +222,7 @@ def main():
             "type": "web",
             "main": "index.html",
             "title": "Family Games",
-            "icon": "icon.xpm",
+            "icon": "icons/icon.xpm",
             "handleRelaunch": True,
             "disableBackHistoryAPI": True,
             "resolution": "1920x1080",
