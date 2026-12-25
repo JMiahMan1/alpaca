@@ -56,20 +56,21 @@ MAX_ROUTE_CHANGES_PER_JOB = 10
 MAX_ATTEMPTS_PER_JOB = 20
 # Time budget per job in seconds before giving up.
 JOB_TIME_BUDGET_S = 900.0
+# The longest any model is left alone, whatever the reason and whatever time its provider
+# names: after this it is asked again, just in case.
+MAX_COOLDOWN_S = 15 * 60.0
 # Per-route cooldown seconds after a failure in ROUTE_COOLDOWN_STATES.
 ROUTE_COOLDOWN_S = 120.0
 # A spent quota or an account without credit does not come back in two minutes.
 # Used when the provider names no reset time of its own.
-QUOTA_COOLDOWN_S = 1800.0
-ACCOUNT_COOLDOWN_S = 3600.0
+QUOTA_COOLDOWN_S = MAX_COOLDOWN_S
+ACCOUNT_COOLDOWN_S = MAX_COOLDOWN_S
 NO_MODEL_ACCESS = re.compile(r"does not have access to model|no longer available", re.IGNORECASE)
-NO_MODEL_ACCESS_COOLDOWN_S = 6 * 3600.0
+NO_MODEL_ACCESS_COOLDOWN_S = MAX_COOLDOWN_S
 # NVIDIA takes a hosted model down and puts it back within the hour. Asked again every two minutes it
 # cost 57 attempts in one day.
 MODEL_AWAY = re.compile(r"not found for account", re.IGNORECASE)
-MODEL_AWAY_COOLDOWN_S = 1800.0
-# Never trust a stated reset further out than this without asking again.
-MAX_COOLDOWN_S = 24 * 3600.0
+MODEL_AWAY_COOLDOWN_S = MAX_COOLDOWN_S
 
 
 def cooldown_seconds(error_class: str, detail: str = "", now: float | None = None) -> float:

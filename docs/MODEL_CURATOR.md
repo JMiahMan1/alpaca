@@ -1076,7 +1076,7 @@ This section is the completeness check for the design. Every lesson from the ope
 | Capacity | Focus the strongest models on the most important jobs when capacity is short. | `scheduler.py` | Focus mode ranks and pauses lower lanes. | Priority takeover and safe pause test. |
 | Capacity | Lane gating matches exact job identity; a pattern also matched a round-2 job and blocked a lane. | `scheduler.py` | Immutable job ID, worktree, and branch generation. | A round-2 job does not block the lane waiting for round 1. |
 | Capacity | Paid is never automatic in a queue. | `policy.py`, `scheduler.py` | No scheduler path to paid dispatch. | Queue waits instead of escalating. |
-| Capacity | High-priority jobs (lane 0-1 or priority 1-2) prefer waiting up to M minutes (default 5, configurable) for a strong route over starting on a weak one. | `supervisor.py` | Strong route wait gate in dispatcher/supervisor. | Configurable via `CURATOR_STRONG_ROUTE_WAIT_S`. |
+| Capacity | A job never waits for a model: one that is full or cooling down is passed over, the next free one is tried at once, then those that rarely finish anything. Then every model passed over is asked once more, and only when none of them can take the job does a capable local model get it. | `supervisor.py`, `policy.py` | No in-place wait; `CURATOR_STRONG_ROUTE_WAIT_S` is 0. | `test_a_job_never_waits_for_a_remote_route`. |
 | Capacity | Weak models only for small, well-specified edits. | `policy.py`, `scoring.py` | `small_fix` gate and kind utility. | Large refactor is not routed to a weak route. |
 | Capacity | Model cascades are the biggest time sink; pick one strong model per job. | `scheduler.py`, `composer.py` | Family order and bounded cascade. | Fallthrough count is bounded and logged. |
 | Capacity | Fewer, larger jobs per area beat many small concurrent jobs; workers run targeted tests and commit each working step while the full suites run once at review. | `composer.py` | Phase sizing rule, brief test commands, checkpoint commits, and lane occupancy. | Brief validation rejects a fragmented phase; the review gate runs suites once. |
@@ -1656,6 +1656,8 @@ recorded session ids. OpenCode session behavior is unchanged.
   The reviewed commit is merged with the newest base in a folder of its own, pushed to `land/<job id>`, and CI checks
   that exact commit. Green: it is pushed to the base, never by force. The base moved meanwhile: merged and checked again.
   Red: one more run, then the same job gets the failing checks back. A conflict goes back to the same job too.
+  Sent back and finished again without a new commit counts as not done: it goes back with the same points, and after
+  the third time a person looks at it.
   Changes to `.github/workflows` always wait for a person. One job at a time per repository. Work approved before landing
   was switched on is left alone, and so is work a person finished (`accepted_with_fixes`). Deploying is not part of it.
 - **AI review** runs once per finished job, skips reviewers that are cooling down, and records

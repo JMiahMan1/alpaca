@@ -227,6 +227,7 @@
           <button class="jb-tab on" data-tab="prop">My Land</button>
           <button class="jb-tab" data-tab="trades">Trades <span class="dot" id="jb-trade-dot" style="display:none"></span></button>
           <button class="jb-tab" data-tab="log">Chronicle</button>
+          <button id="jb-react" aria-label="Send a reaction">😀</button>
         </div>
         <div id="jb-tabbody"></div>
       </div>
@@ -673,7 +674,6 @@
 
 <!-- reactions -->
 <div id="jb-react-layer" aria-hidden="true"></div>
-<button id="jb-react" aria-label="Send a reaction">😀</button>
 <div id="jb-react-tray" hidden></div>
 
 <style>
@@ -764,9 +764,9 @@
   .ju-tap { margin-top: 14px; font-size: 12px; font-weight: 900; letter-spacing: .14em; color: #78350f; }
 
   /* reactions */
-  #jb-react { position: fixed; right: calc(12px + var(--fk-safe-right)); bottom: calc(12px + var(--fk-safe-bottom)); z-index: 19; width: 50px; height: 50px;
-    border-radius: 50%; border: 2px solid rgba(255,200,61,.6); background: rgba(29,17,69,.9); font-size: 26px; cursor: pointer; display: none;
-    box-shadow: 0 6px 18px rgba(0,0,0,.45); }
+  /* It sits beside the tabs: floating in the corner it covered a tab, or the last deed, on every phone. */
+  #jb-react { flex: 0 0 auto; align-self: center; width: 44px; height: 40px; margin-right: 4px; padding: 0;
+    border-radius: 14px; border: 1.5px solid rgba(255,200,61,.6); background: rgba(29,17,69,.9); font-size: 22px; cursor: pointer; display: none; }
   body.jb-playing #jb-react { display: block; }
   body.jb-playing.jb-deciding #jb-react { display: none; }
   #jb-react:active { transform: scale(.9); }
@@ -1765,6 +1765,12 @@ $('jb-leave').innerHTML = ui('leave');
     }
     if ($('jb-players').innerHTML !== html) $('jb-players').innerHTML = html;
     $('jb-players').style.setProperty('--n', Math.min(room.players.length, 4));
+    // Many players scroll sideways on a phone: whoever's turn it is stays in view.
+    var rail = $('jb-players'), now = rail.querySelector('.jb-player.turn');
+    if (now && rail.dataset.turn !== now.dataset.seatCard) {
+      rail.dataset.turn = now.dataset.seatCard;
+      rail.scrollTo({ left: now.offsetLeft - (rail.clientWidth - now.offsetWidth) / 2, behavior: 'smooth' });
+    }
   }
 
   function house3dSvg(x, y) {
@@ -3416,6 +3422,41 @@ $('jb-leave').innerHTML = ui('leave');
   @media (max-width: 819px) and (orientation: portrait) and (max-height: 780px) {
     #jb-panel { min-height: 0; }
     .jb-tab { min-height: 40px; padding: 8px 4px; font-size: 12px; }
+  }
+  /* phones: whole names and amounts, and nothing under a thumb smaller than it can hit */
+  .jb-pname, .jb-player .st { white-space: normal; text-overflow: clip; overflow-wrap: anywhere; line-height: 1.15; }
+  #jb-action .jb-btn { min-height: 44px; }
+  @media (max-width: 480px) {
+    #jb-players { position: relative; grid-template-columns: none; grid-auto-columns: minmax(98px, 1fr); }
+    .jb-player { display: grid; grid-template-columns: 24px 1fr; align-content: start; gap: 1px 5px; padding: 5px 7px; }
+    .jb-player .pinfo { display: contents; }
+    .jb-player .jb-pname, .jb-player .st, .jb-player .pips { grid-column: 1 / -1; }
+    .jb-player .jb-pname { grid-row: 1; }
+    .jb-player .jb-face-sm { grid-area: 2 / 1; width: 22px; height: 22px; }
+    .jb-player .jb-pcash { grid-area: 2 / 2; }
+    #jb-top { gap: 4px; padding: 2px 0; }
+    .jb-chip { display: grid; gap: 1px 4px; grid-auto-flow: column; justify-items: center; border-radius: 12px; min-height: 40px; padding: 3px 8px;
+      font-size: 9px; line-height: 1.1; letter-spacing: .04em; }
+    .jb-chip b, .jb-chip .jb-chipx { grid-row: 2; font-size: 13px; margin: 0; }
+    .jb-icon { width: 40px; height: 40px; min-width: 40px; min-height: 40px; font-size: 16px; }
+  }
+  /* The land, trades and chronicle keep a usable height; what does not fit is scrolled to, not squeezed to nothing. */
+  @media (max-width: 819px) and (orientation: portrait) {
+    #jb-main { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; justify-content: flex-start; }
+    #jb-board-wrap { flex: 0 0 auto; }
+    #jb-side { flex: 1 0 auto; }
+    #jb-panel { flex: 1 0 170px; min-height: 170px; }
+    #jb-tabbody { flex: 1 1 0; }
+  }
+  @media (max-width: 819px) and (orientation: portrait) and (max-height: 860px) {
+    #jb-board-wrap { width: min(calc(100vw - 8px - var(--fk-safe-left) - var(--fk-safe-right)), calc(var(--jb-vh) * .44)); }
+  }
+  /* a phone held sideways: the drawn card lies on its side too, so its words are all there */
+  @media (orientation: landscape) and (max-height: 520px) {
+    .jb-card3d { width: min(560px, 82vw); aspect-ratio: auto; height: min(300px, calc(100dvh - 40px)); }
+    .jb-cardfront .kind { padding: 8px 0 7px; margin-bottom: 6px; }
+    .jb-cardfront .verse { font-size: 18px; line-height: 1.3; margin: 4px 2px; }
+    .jb-cardfront .ref { margin-bottom: 6px; } .jb-cardfront .effect { padding: 7px 12px; } .jb-cardfront .tap { margin-top: 6px; }
   }
   /* very large screens (TV browsers opening the phone view, 4K desktops) */
   @media (min-width: 1800px) and (min-height: 1000px) {

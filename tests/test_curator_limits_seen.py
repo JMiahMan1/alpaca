@@ -11,7 +11,7 @@ from curator.reviewer import (
     failing_reviewers,
     reviewer_timeout,
 )
-from curator.router import cooldown_seconds
+from curator.router import MAX_COOLDOWN_S, cooldown_seconds
 from curator.supervisor import provider_wait
 from tests.test_curator_supervisor import (
     MODEL,
@@ -47,7 +47,7 @@ def waiting(text: str, at: float) -> dict:
 def test_a_daily_limit_with_an_upgrade_offer_is_a_limit_not_a_paid_model():
     outcome = classify_output(DAY, 1)
     assert outcome.state == "rate_limited"
-    assert cooldown_seconds("rate_limited", DAY) == pytest.approx(8.35 * 3600, abs=120)
+    assert cooldown_seconds("rate_limited", DAY) == MAX_COOLDOWN_S
     assert classify_output("This model requires a paid plan", 1).state == "paid_only"
     assert classify_output("Rate limit: purchase credits, retry in 2h", 1).state != "rate_limited"
 
@@ -55,7 +55,7 @@ def test_a_daily_limit_with_an_upgrade_offer_is_a_limit_not_a_paid_model():
 def test_a_model_the_provider_retired_is_not_asked_every_two_minutes():
     text = "This model models/old is no longer available to new users."
     assert classify_output(text, 1).state == "unavailable"
-    assert cooldown_seconds("unavailable", text) >= 3600
+    assert cooldown_seconds("unavailable", text) == MAX_COOLDOWN_S
 
 
 def test_only_a_long_wait_for_a_limit_counts():

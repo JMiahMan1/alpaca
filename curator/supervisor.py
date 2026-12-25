@@ -164,7 +164,7 @@ REQUEUE_BACKOFF_S = 60.0
 REQUEUE_BACKOFF_MAX_S = 900.0
 #: Wait when no route could be tried at all.
 REQUEUE_IDLE_MIN_S = 15.0
-REQUEUE_IDLE_MAX_S = 120.0
+REQUEUE_IDLE_MAX_S = 30.0
 
 #: Cooldown threshold for LOCAL_LAST: a route cooling down for more than this
 #: many seconds is considered EXHAUSTED (quota/outage), not BUSY (temporary).
@@ -252,7 +252,7 @@ STREAMING_RECENT_S = 90
 #: For high-priority jobs (lane 0-1 or priority 1-2), wait up to this many
 #: minutes for a strong route before starting on a weaker one. Default 5 minutes.
 #: Configurable via CURATOR_STRONG_ROUTE_WAIT_S.
-STRONG_ROUTE_WAIT_S = 5 * 60
+STRONG_ROUTE_WAIT_S = 0
 #: Where in its worktree a worker writes its report: inside the worktree,
 #: because OpenCode asks before writing anywhere else and an unattended
 #: worker cannot answer. Kept out of git (``.git/info/exclude``).
@@ -583,15 +583,23 @@ def first_word_wait_s(message: dict[str, Any] | None, now: float) -> float:
     return max(0.0, now - created_s)
 
 
-def steps_slow_first_word(messages: list[dict[str, Any]], now: float, threshold_s: float) -> tuple[int, float, float]:
+def steps_slow_first_word(
+    messages: list[dict[str, Any]], now: float, threshold_s: float, since: float = 0.0
+) -> tuple[int, float, float]:
     """Check if the last two steps each waited longer than threshold for their first word.
 
     Returns (count, wait1, wait2) where count is the number of slow steps (0, 1, or 2),
     and wait1, wait2 are the wait times of the last two assistant steps in seconds.
     If there are fewer than 2 assistant steps, count will be less than 2.
+
+    ``since`` is when this model took over. One session goes from model to model, so steps
+    from before belong to another model and must never count against this one.
     """
-    # Filter for assistant messages (the model's steps)
-    assistant_steps = [m for m in messages if isinstance(m, dict) and m.get("type") == "assistant"]
+    def mine(message: dict[str, Any]) -> bool:
+        created = (message.get("time") or {}).get("created")
+        return since <= 0 or (isinstance(created, (int, float)) and created / 1000.0 >= since)
+
+    assistant_steps = [m for m in messages if isinstance(m, dict) and m.get("type") == "assistant" and mine(m)]
     if len(assistant_steps) < 2:
         return 0, 0.0, 0.0
     # Get the last two assistant steps
@@ -1371,6 +1379,8 @@ class Supervisor:
         # Hook wired by the server: True while the dispatcher still holds a
         # queued job. The watchdog only kicks jobs nobody holds any more.
         self.dispatcher_tracks: Callable[[str], bool] | None = None
+        #: Asks models that were passed over whether they answer now; gives back the ids of those worth a try.
+        self.answering_now: Callable[[list[dict[str, Any]]], set[str]] | None = None
         self.clock = clock
         self.sleep = sleep
         self.config = config or SupervisorConfig()
@@ -2314,8 +2324,8 @@ class Supervisor:
         # Capacity/exhaustion tracking for LOCAL_LAST:
         # - EXHAUSTED: quota_exhausted, unavailable, paid_only, too_large, safety_blocked, cooldown > threshold
         # - BUSY: capacity_limited, rate_limited, cooldown <= threshold
-        # A local model runs only when ALL remote routes are EXHAUSTED.
-        # If ANY remote route is BUSY, wait (requeue).
+        # A job never waits for a remote route: one that is cooling down or full cannot
+        # run it now, so the next one is tried, and the local model when none is left.
         exhausted_skips = 0
         busy_skips = 0
         exhausted_fallthroughs = 0
@@ -2336,7 +2346,18 @@ class Supervisor:
         strong_route = remaining[0] if remaining else None
         strong_route_waited = False
 
-        while remaining:
+        passed_over: list[PlanEntry] = []  # online models that could not take the job on the first round
+        rechecked = False
+
+        while True:
+            if not rechecked and passed_over and not self._has_a_model_before_the_local_one(job, remaining, requested):
+                # Every one of them is asked again before the local model gets the job.
+                rechecked = True
+                back = self._ask_again(job_id, passed_over)
+                remaining = [*back, *remaining]
+                throttled_groups.clear()
+            if not remaining:
+                break
             entry = remaining.pop(0)
             is_local_route = str(entry.route.get("privacy_class") or "") == "local"
             # Persisted and in-memory cooldowns are honored across jobs and
@@ -2357,6 +2378,7 @@ class Supervisor:
                 else:
                     busy_skips += 1
                 soonest_cooldown_s = min(soonest_cooldown_s, cooldown_remaining)
+                passed_over.append(entry)
                 continue
             if is_route_cooling(self.store, entry.route_id, now):
                 health = self.store.fetchone(
@@ -2379,19 +2401,23 @@ class Supervisor:
                 else:
                     busy_skips += 1
                 soonest_cooldown_s = min(soonest_cooldown_s, cooldown_remaining)
+                passed_over.append(entry)
                 continue
             # Check if this entry's route, quota group, or provider is throttled
             entry_quota_group = entry.route.get("quota_group") or entry.concurrency_group
             if (entry.route_id in throttled_groups or
                 entry_quota_group in throttled_groups or
                 account_scope(entry) in throttled_groups):
+                # The provider just said "not now": go on with the next model.
+                busy_skips += 1
+                soonest_cooldown_s = min(soonest_cooldown_s, THROTTLE_COOLDOWN_S)
                 self.emit(
                     job_id,
-                    "THROTTLE_COOLDOWN",
-                    {"native_id": entry.native_id, "group": entry.concurrency_group,
-                     "cooldown_s": THROTTLE_COOLDOWN_S},
+                    "ROUTE_SKIPPED_CAPACITY",
+                    {"native_id": entry.native_id, "group": entry.concurrency_group, "why": "throttled"},
                 )
-                self.sleep(THROTTLE_COOLDOWN_S)
+                passed_over.append(entry)
+                continue
             job_lane = urgency(job.get("lane"))
             job_priority = urgency(job.get("priority"))
             if not self.router.acquire(entry, self.leases, job_id,
@@ -2461,30 +2487,18 @@ class Supervisor:
                 else:
                     # Not a high-priority job waiting for strong route, or already waited:
                     # continue to next route
+                    if not is_local_route:
+                        passed_over.append(entry)
                     continue
-            # LOCAL_LAST: a local model runs only when every remote route is
-            # spent. One that is merely busy is waited for, one not tried yet
-            # goes first. Exceptions: a vision question for the local vision model,
-            # and the model the job asks for by name.
+            # LOCAL_LAST: a remote route not tried yet goes first. One that is busy or
+            # cooling down is not waited for. Exceptions: a vision question for the
+            # local vision model, and the model the job asks for by name.
             named = entry.native_id == requested
             if is_local_route and not named and not (job.get("needs_vision") and entry.route.get("vision")):
-                total_busy = busy_skips + busy_fallthroughs
                 if any(str(e.route.get("privacy_class") or "") != "local" for e in remaining):
                     self.router.release(entry)
                     remaining.append(entry)
                     continue
-                if total_busy > 0:
-                    self.emit(
-                        job_id,
-                        "LOCAL_LAST_REQUEUE",
-                        {"job_id": job_id, "native_id": entry.native_id,
-                         "exhausted_skips": exhausted_skips, "busy_skips": busy_skips,
-                         "exhausted_fallthroughs": exhausted_fallthroughs, "busy_fallthroughs": busy_fallthroughs},
-                    )
-                    # Nothing else is left but local routes: leave the loop and
-                    # let the common requeue below wait for the busy ones.
-                    self.router.release(entry)
-                    break
                 # Loading another model would throw out the one the household talks to: its voice
                 # assistant then waits a minute for each answer. Only that one is used.
                 household = household_chat_models()
@@ -2758,6 +2772,39 @@ class Supervisor:
         reason = "every eligible route recorded a terminal outcome"
         self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
         return {"status": "failed", "reason": reason, "attempts": attempts, "fallthroughs": fallthroughs}
+
+    @staticmethod
+    def _has_a_model_before_the_local_one(job: dict[str, Any], remaining: list[PlanEntry], requested: str | None) -> bool:
+        """True while something is left that goes before a local model picked as the last one."""
+        return any(
+            str(entry.route.get("privacy_class") or "") != "local"
+            or entry.native_id == requested
+            or (job.get("needs_vision") and entry.route.get("vision"))
+            for entry in remaining
+        )
+
+    def _ask_again(self, job_id: str, entries: list[PlanEntry]) -> list[PlanEntry]:
+        """The passed-over models that can take the job after all, in their old order.
+
+        One that was only full is tried again as it is. One that was cooling down is
+        asked: many a cooldown is a guess, and the provider is back long before it ends.
+        """
+        now = self.clock()
+        cooling = [e for e in entries if e.is_cooling(now) or is_route_cooling(self.store, e.route_id, now)]
+        answering: set[str] = set()
+        if cooling and self.answering_now is not None:
+            try:
+                answering = self.answering_now([{**e.route, "id": e.route_id} for e in cooling])
+            except Exception:
+                log.exception("job %s: the models passed over could not be asked again", job_id)
+        for entry in cooling:
+            if entry.route_id in answering:
+                entry.cooldown_until = 0.0
+                self.store.execute("UPDATE route_health SET cooldown_until=NULL WHERE route_id=?", (entry.route_id,))
+        waiting = {entry.route_id for entry in cooling} - answering
+        back = [entry for entry in entries if entry.route_id not in waiting]
+        self.emit(job_id, "ROUTES_ASKED_AGAIN", {"asked": len(entries), "back": [entry.native_id for entry in back]})
+        return back
 
     def _requeues_after_attempts(self, job_id: str) -> int:
         """Requeues of runs that tried a route. Waiting for a slot is not a loop."""
@@ -3377,7 +3424,8 @@ class Supervisor:
                     slow_first_word_threshold = self.config.slow_first_word_s
                     try:
                         messages = self.harness.recent_messages(state.session_id, cwd=worktree, limit=20)
-                        slow_count, wait1, wait2 = steps_slow_first_word(messages, now, slow_first_word_threshold)
+                        slow_count, wait1, wait2 = steps_slow_first_word(
+                            messages, now, slow_first_word_threshold, since=state.started_at)
                         state.queued_first_word = slow_count >= 2
                         if slow_count == 2:
                             plan = self._plans.get(job_id, [])
