@@ -85,20 +85,21 @@ def test_a_job_still_fails_when_every_route_really_failed(store, tmp_path, monke
 
 
 # --------------------------------------------------------------- cooldowns
-def test_daily_cap_is_a_spent_quota_until_its_stated_reset():
+def test_daily_cap_is_a_spent_quota_and_still_asked_again_soon():
     outcome = classify_output(CAP, 1)
     assert outcome.state == "quota_exhausted"
     now = 1_800_000_000.0
     reset = parse_reset(CAP, now)
     assert reset is not None and reset % 86400 == 0 and 0 < reset - now <= 86400
-    assert cooldown_seconds("quota_exhausted", CAP, now) == reset - now
+    assert cooldown_seconds("quota_exhausted", CAP, now) == MAX_COOLDOWN_S == 15 * 60
 
 
 def test_cooldown_lengths_follow_the_failure():
     assert cooldown_seconds("caller_error") == 0
     no_access = "Error: This API key does not have access to model a/b."
-    assert cooldown_seconds("unavailable", no_access) > cooldown_seconds("credit_error") > cooldown_seconds("unavailable")
-    assert cooldown_seconds("rate_limited") < cooldown_seconds("quota_exhausted") < cooldown_seconds("credit_error")
+    assert cooldown_seconds("unavailable", no_access) == cooldown_seconds("credit_error") == MAX_COOLDOWN_S
+    assert cooldown_seconds("rate_limited") < cooldown_seconds("quota_exhausted") <= MAX_COOLDOWN_S
+    assert cooldown_seconds("rate_limited", "retry in 5m", 1000.0) == 300
     assert cooldown_seconds("quota_exhausted", "retry in 900h", 1000.0) == MAX_COOLDOWN_S
 
 

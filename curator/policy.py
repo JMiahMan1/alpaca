@@ -18,6 +18,7 @@ from typing import Any
 from .compact import compact_selection_row
 from .probes import RouteProbeState
 from .provider_status import provider_vision_caveat
+from .router import MAX_COOLDOWN_S
 from .scoring import (
     KINDS,
     SCORING_VERSION,
@@ -443,6 +444,7 @@ def eligible_free_routes(
     constraints: Constraints,
     *,
     purpose: str = "agent_job",
+    now_epoch: float | None = None,
 ) -> tuple[list[dict[str, Any]], list[Excluded]]:
     """Hard filters, then a free/paid partition. Local routes are never off-box.
 
@@ -527,6 +529,11 @@ def eligible_free_routes(
                 Excluded(route_id, native, provider, "tool_incompatible", "text ok, tool-call payload rejected")
             )
             continue
+        checked_at = state.tool_at if required_tier == "tool_call" else state.text_at
+        if tier_state in {"quota_exhausted", "capacity_limited", "unavailable"} and (
+            checked_at is None or (time.time() if now_epoch is None else now_epoch) - checked_at > MAX_COOLDOWN_S
+        ):
+            tier_state = "unknown"  # Old news: such a refusal passes, so the model is tried again.
         if tier_state in {"quota_exhausted", "capacity_limited", "paid_only", "safety_blocked", "too_large", "unavailable"}:
             excluded.append(Excluded(route_id, native, provider, "not_healthy", tier_state))
             continue
@@ -693,7 +700,7 @@ def select(
     if constraints.privacy not in ("private", "dev"):
         raise ValueError(f"unknown privacy: {constraints.privacy}")
 
-    eligible, excluded = eligible_free_routes(routes, probe_states, constraints, purpose=purpose)
+    eligible, excluded = eligible_free_routes(routes, probe_states, constraints, purpose=purpose, now_epoch=now_epoch)
 
     # Capability floor: for substantive kinds, exclude weak/small/local models
     # unless small_fix is set. An explicitly requested model is allowed for the
