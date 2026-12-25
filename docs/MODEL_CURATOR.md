@@ -875,6 +875,10 @@ Review outcomes are `accepted`, `send_back`, or `rejected`. A send-back includes
 in its own session. When it was cut off (time limit, provider limit), the next reviewer goes on in that session
 instead of reading everything again (`AI_REVIEW_CONTINUED`), unless the session is too large for its model.
 Sessions of an earlier round are never continued: they judged other code.
+**Lost abilities detection:** The review prompt includes any "Lost tests" (test functions removed from the diff) or
+new `display:none` / `visibility:hidden` CSS rules with their selectors (a hide declaration added by the diff, not
+one already present). If an approval does not mention each such entry, the same reviewer is asked once more in its
+own session to justify or address it before acceptance.
 
 ### 11.2 Merge and deployment
 
