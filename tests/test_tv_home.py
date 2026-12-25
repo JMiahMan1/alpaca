@@ -136,3 +136,87 @@ def test_tv_home_ended_room(page, arcade_server):
             party.end_room(code, admin=True)
         except Exception:
             pass
+
+
+# ---- IPK build tests ----
+
+import hashlib
+import subprocess
+import tarfile
+import io
+from pathlib import Path
+
+
+def _run_build():
+    repo_root = Path(__file__).resolve().parent.parent
+    ipk_path = repo_root / "data" / "family-games.ipk"
+    result = subprocess.run(
+        ["python3", "scripts/build_webos_app.py", "http://localhost:5001/tv-home"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, f"Build failed: {result.stderr}"
+    assert ipk_path.exists(), "IPK file not created"
+    return ipk_path
+
+
+def _parse_ipk(ipk_path):
+    with open(ipk_path, "rb") as f:
+        data = f.read()
+    assert data[:8] == b"!<arch>\n", "Not a valid ar archive"
+    offset = 8
+    members = {}
+    while offset < len(data):
+        name = data[offset:offset + 16].decode("ascii").strip()
+        size = int(data[offset + 48:offset + 58].decode("ascii").strip())
+        member_data = data[offset + 60:offset + 60 + size]
+        members[name] = member_data
+        member_end = offset + 60 + size
+        if member_end % 2:
+            member_end += 1
+        offset = member_end
+    return members
+
+
+def test_ipk_unpacked_and_checked():
+    """The built .ipk can be unpacked and contains the expected files."""
+    ipk_path = _run_build()
+    members = _parse_ipk(ipk_path)
+    assert "debian-binary" in members
+    assert "control.tar.gz" in members
+    assert "data.tar.gz" in members
+
+    # Check data.tar.gz contents
+    data_tar = members["data.tar.gz"]
+    tf = tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:gz")
+    names = {m.name for m in tf.getmembers()}
+    assert "debian-binary" in names
+    assert "opt/alt/web/family-games/index.html" in names
+    assert "opt/alt/web/family-games/appinfo.json" in names
+    assert "opt/alt/web/family-games/icons/icon.xpm" in names
+
+    # Check appinfo.json
+    appinfo_data = tf.extractfile("opt/alt/web/family-games/appinfo.json").read()
+    import json as _json
+    appinfo = _json.loads(appinfo_data)
+    assert appinfo["type"] == "web"
+    assert appinfo["handleRelaunch"] is True
+    assert appinfo["disableBackHistoryAPI"] is True
+    assert appinfo["resolution"] == "1920x1080"
+
+
+def test_ipk_deterministic():
+    """Building twice from the same input yields byte-identical output."""
+    repo_root = Path(__file__).resolve().parent.parent
+    ipk_path = repo_root / "data" / "family-games.ipk"
+
+    _run_build()
+    with open(ipk_path, "rb") as f:
+        hash1 = hashlib.md5(f.read()).hexdigest()
+
+    _run_build()
+    with open(ipk_path, "rb") as f:
+        hash2 = hashlib.md5(f.read()).hexdigest()
+
+    assert hash1 == hash2, f"Build not deterministic: {hash1} != {hash2}"
