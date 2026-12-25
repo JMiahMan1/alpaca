@@ -1,6 +1,8 @@
 /* Family Games kit: shared shell for every touch-first family game.
  * Inlined into each game at serve time (see arcade/family.py), so a game is
  * one self-contained page with no network dependencies. */
+@font-face { font-family: "Baloo"; font-weight: 100 700; src: url("/static/fonts/baloo2-600.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Baloo"; font-weight: 800 900; src: url("/static/fonts/baloo2-800.woff2") format("woff2"); font-display: swap; }
 :root {
   --fk-accent: #7c5cff;
   --fk-accent-2: #ff7ab6;
@@ -8,7 +10,7 @@
   --fk-ink-soft: #5b5480;
   --fk-card: rgba(255, 255, 255, 0.94);
   --fk-hud-ink: #fff;
-  --fk-font: ui-rounded, "SF Pro Rounded", "Nunito", "Varela Round", system-ui, -apple-system, "Segoe UI", Roboto,
+  --fk-font: "Baloo", ui-rounded, "SF Pro Rounded", "Nunito", "Varela Round", system-ui, -apple-system, "Segoe UI", Roboto,
     sans-serif;
   --fk-safe-top: env(safe-area-inset-top, 0px);
   --fk-safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -210,4 +212,100 @@ body.fk { position: fixed; inset: 0; }
 html.fk-light *, html.fk-light *::before, html.fk-light *::after {
   -webkit-backdrop-filter: none !important; backdrop-filter: none !important; filter: none !important;
   text-shadow: none !important; animation-iteration-count: 1 !important;
+}
+
+/* ---- The title: the game itself fills the screen, its name on top, Play by the thumb. ---- */
+.fk-sign { width: 1.25em; height: 1.25em; flex: 0 0 auto; }
+.fk-icon-btn .fk-sign { width: 24px; height: 24px; }
+#fk-overlay.fk-title {
+  padding: 0; backdrop-filter: none; -webkit-backdrop-filter: none;
+  background: linear-gradient(180deg, rgba(14, 7, 44, 0.86) 0%, rgba(14, 7, 44, 0.8) 34%, rgba(14, 7, 44, 0.1) 50%, rgba(14, 7, 44, 0.16) 62%, rgba(14, 7, 44, 0.9) 82%);
+}
+#fk-overlay.fk-title .fk-card {
+  display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: auto minmax(16px, 1fr); grid-auto-rows: auto; gap: 0 10px; justify-items: center; align-items: center; width: 100%; max-width: 480px; height: 100%; max-height: none;
+  padding: calc(66px + var(--fk-safe-top)) 22px calc(20px + var(--fk-safe-bottom)); overflow-y: auto;
+  background: none; border-radius: 0; box-shadow: none; animation: none; color: #fff;
+}
+.fk-title .fk-card > * { grid-column: 1 / -1; }
+.fk-title .fk-logo { padding-top: 1vh; }
+.fk-title .fk-card .fk-emoji {
+  width: auto; height: auto; background: none; border: 0; margin: 0; font-size: clamp(76px, 25vw, 116px);
+  filter: drop-shadow(0 12px 14px rgba(0, 0, 0, 0.4)); animation: fk-bob 3.2s ease-in-out infinite;
+}
+@keyframes fk-bob { 0%, 100% { transform: translateY(0) rotate(-3deg); } 50% { transform: translateY(-12px) rotate(4deg); } }
+.fk-title .fk-card h1 {
+  margin-top: 6px; font-size: clamp(46px, 15vw, 70px); line-height: 0.92; letter-spacing: -0.01em; color: #fff;
+  text-shadow: 0 3px 0 var(--fk-accent), 0 6px 0 rgba(0, 0, 0, 0.35), 0 14px 30px rgba(0, 0, 0, 0.45);
+}
+.fk-title .fk-card h1 span { display: inline-block; animation: fk-drop 0.55s cubic-bezier(0.2, 1.5, 0.4, 1) backwards; }
+@keyframes fk-drop { from { transform: translateY(-46px) scale(0.6); opacity: 0; } to { transform: none; opacity: 1; } }
+.fk-title .fk-card .fk-tag { margin-top: 14px; font-size: 18px; color: #fff; text-shadow: 0 2px 6px rgba(0, 0, 0, 0.55); }
+.fk-title .fk-tip {
+  display: flex; align-items: center; gap: 10px; max-width: 400px; padding: 10px 16px; border-radius: 18px; text-align: left;
+  font-size: 16px; line-height: 1.25; font-weight: 600; color: #fff; background: rgba(14, 7, 44, 0.86); border: 1px solid rgba(255, 255, 255, 0.2);
+}
+.fk-title .fk-tip span { font-size: 24px; }
+.fk-title .fk-player, .fk-title .fk-best-line { display: flex; align-items: center; gap: 6px; margin: 6px 0 0; font-size: 16px; color: #fff; text-transform: none; letter-spacing: 0; text-shadow: 0 1px 4px rgba(0, 0, 0, 0.6); }
+.fk-title .fk-player b { color: #fff; }
+.fk-title .fk-best-line { color: #ffe08a; }
+.fk-title .fk-btn { max-width: 440px; }
+.fk-title .fk-card > .fk-btn.fk-ghost { grid-column: span 1; padding: 0 8px; font-size: 17px; min-height: 52px; line-height: 1.1; }
+.fk-title .fk-card > .fk-btn.fk-ghost:last-child:nth-of-type(even) { grid-column: 1 / -1; }
+.fk-title .fk-btn[data-fk="go"] {
+  min-height: 68px; font-size: 27px; border-radius: 24px; border: 3px solid rgba(255, 255, 255, 0.9);
+  box-shadow: 0 7px 0 rgba(0, 0, 0, 0.35), 0 16px 34px rgba(0, 0, 0, 0.4), inset 0 2px 0 rgba(255, 255, 255, 0.45);
+  text-shadow: 0 2px 3px rgba(0, 0, 0, 0.35); position: relative; overflow: hidden;
+}
+/* Light runs over Play now and then; the button itself stays put under the finger. */
+.fk-title .fk-btn[data-fk="go"]::after { content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 34%; background: linear-gradient(100deg, transparent, rgba(255, 255, 255, 0.55), transparent); transform: translateX(-120%); animation: fk-shine 3.4s ease-in-out infinite; }
+@keyframes fk-shine { 0%, 55% { transform: translateX(-120%); } 100% { transform: translateX(420%); } }
+.fk-title .fk-btn[data-fk="go"]:active { transform: translateY(5px); box-shadow: 0 2px 0 rgba(0, 0, 0, 0.35); }
+.fk-title .fk-btn.fk-ghost { background: rgba(34, 22, 84, 0.94); color: #fff; border: 1.5px solid rgba(255, 255, 255, 0.28); }
+/* Before the game there is no score to show. */
+.fk-at-title #fk-hud .fk-pill { display: none !important; }
+.fk-at-title #fk-hud .fk-icon-btn[data-fk="pause"] { display: none; }
+
+.fk-title .fk-emoji svg { display: block; width: 1.25em; height: 1.05em; }
+.fk-name {
+  box-sizing: border-box; width: 100%; max-width: 440px; min-height: 50px; padding: 8px 14px; border-radius: 16px; border: 2px solid rgba(255, 255, 255, 0.4);
+  background: rgba(255, 255, 255, 0.95); color: var(--fk-ink); font: 600 18px/1.2 var(--fk-font); text-align: center; user-select: text; -webkit-user-select: text;
+}
+
+/* The rules slide up from below. */
+.fk-sheet { position: absolute; inset: 0; z-index: 3; display: flex; align-items: flex-end; justify-content: center; background: rgba(10, 5, 34, 0.6); animation: fk-fade 0.18s ease-out; }
+.fk-sheet-in {
+  width: min(520px, 100%); max-height: 88%; overflow-y: auto; touch-action: pan-y; padding: 10px 20px calc(20px + var(--fk-safe-bottom));
+  background: #fff; color: var(--fk-ink); border-radius: 30px 30px 0 0; text-align: center; animation: fk-rise 0.32s cubic-bezier(0.2, 1.1, 0.35, 1);
+}
+@keyframes fk-rise { from { transform: translateY(70%); } to { transform: none; } }
+.fk-grab { display: block; width: 46px; height: 5px; margin: 0 auto 10px; border-radius: 9px; background: rgba(29, 22, 64, 0.2); }
+.fk-sheet h2 { margin: 0 0 12px; font-size: 26px; font-weight: 900; }
+.fk-sheet .fk-how { list-style: none; margin: 0; padding: 0; display: grid; gap: 9px; text-align: left; }
+.fk-sheet .fk-how li { display: flex; gap: 12px; align-items: center; padding: 11px 14px; border-radius: 16px; background: rgba(124, 92, 255, 0.09); font-size: 17px; line-height: 1.25; font-weight: 600; }
+.fk-sheet .fk-how .fk-i { font-size: 27px; line-height: 1; flex: 0 0 auto; }
+
+/* The result. */
+.fk-confetti { position: absolute; left: 0; right: 0; top: 0; height: 100%; overflow: hidden; pointer-events: none; }
+.fk-confetti i { position: absolute; top: -18px; width: 9px; height: 15px; border-radius: 2px; animation: fk-fall 2.6s linear infinite; }
+@keyframes fk-fall { from { transform: translateY(0) rotate(0); opacity: 1; } to { transform: translateY(560px) rotate(620deg); opacity: 0.2; } }
+.fk-result .fk-card { position: relative; }
+.fk-result .fk-big-score { font-size: 76px; }
+@media (max-height: 640px) {
+  #fk-overlay.fk-title .fk-card { padding-top: calc(52px + var(--fk-safe-top)); }
+  .fk-title .fk-card .fk-emoji { display: inline-flex; font-size: 58px; }
+  .fk-title .fk-card h1 { font-size: 42px; }
+  .fk-title .fk-btn[data-fk="go"] { min-height: 58px; font-size: 23px; }
+}
+/* A phone on its side: the name on the left, the buttons on the right. */
+@media (max-height: 480px) and (orientation: landscape) {
+  #fk-overlay.fk-title { background: linear-gradient(90deg, rgba(14, 7, 44, 0.86), rgba(14, 7, 44, 0.6)); }
+  #fk-overlay.fk-title .fk-card { max-width: 860px; grid-template-rows: none; align-content: center; column-gap: 26px; padding: 14px calc(66px + var(--fk-safe-right)) 14px calc(24px + var(--fk-safe-left)); }
+  .fk-title .fk-card > *, .fk-title .fk-card > .fk-btn.fk-ghost, .fk-title .fk-card > .fk-btn.fk-ghost:last-child:nth-of-type(even) { grid-column: 2; }
+  .fk-title .fk-card > .fk-logo { grid-column: 1; grid-row: 1 / span 9; padding: 0; }
+  .fk-title .fk-grow, .fk-title .fk-tip { display: none; }
+  .fk-title .fk-btn { margin-top: 8px; }
+  .fk-title .fk-card > .fk-btn.fk-ghost { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fk-title .fk-card .fk-emoji, .fk-title .fk-card h1 span, .fk-title .fk-btn::after, .fk-sheet-in { animation: none !important; }
 }

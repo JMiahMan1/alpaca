@@ -21,6 +21,62 @@
   const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3);
   const reducedMotion = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
 
+  /* Drawn signs for the buttons: an emoji looks different on every phone. */
+  const SIGNS = {
+    sound: '<path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/><path d="M16 8.5a5 5 0 0 1 0 7M18.6 6a8.5 8.5 0 0 1 0 12"/>',
+    muted: '<path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/><path d="M16.5 9.5l5 5M21.5 9.5l-5 5"/>',
+    pause: '<path d="M8.5 5.5v13M15.5 5.5v13" stroke-width="4"/>',
+    play: '<path d="M8 5.2v13.6L19 12 8 5.2z" fill="currentColor"/>',
+    again: '<path d="M19.5 12a7.5 7.5 0 1 1-2.4-5.5M19.5 3.5v4h-4"/>',
+    how: '<path d="M8.6 9a3.5 3.5 0 1 1 4.9 3.2c-1 .5-1.5 1.1-1.5 2.3M12 18.4v.1" stroke-width="3"/>',
+    home: '<path d="M4 11.5L12 4.5l8 7M6.5 10v9h11v-9"/>',
+    flag: '<path d="M6 21V4h11l-2.5 4L17 12H6"/>',
+    close: '<path d="M6 6l12 12M18 6L6 18" stroke-width="3"/>',
+    cup: '<path d="M8 4h8v5a4 4 0 0 1-8 0V4zM8 5.5H4.5C4.5 9 6 10.5 8 10.5M16 5.5h3.5C19.5 9 18 10.5 16 10.5M12 13v4M8.5 20h7M10 17h4"/>',
+  };
+  function sign(name) {
+    return `<svg class="fk-sign" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">${SIGNS[name]}</svg>`;
+  }
+
+  /* The screen stays on during a game: nobody touches it while others take their turn. */
+  let awake = false, lock = null;
+  function stayAwake(on) {
+    if (on !== undefined) awake = on;
+    if (!awake) {
+      if (lock) lock.release().catch(() => {});
+      lock = null;
+    } else if (navigator.wakeLock && !document.hidden && (!lock || lock.released)) {
+      navigator.wakeLock.request("screen").then((l) => { lock = l; if (!awake) stayAwake(); }).catch(() => {});
+    }
+  }
+  if (document.addEventListener) document.addEventListener("visibilitychange", () => stayAwake());
+
+  /* Invite somebody: the phone's own share sheet (chat, messages, mail...); where there is none, the link is
+     copied. Resolves to "shared", "copied", "" (closed again) or "failed". */
+  async function share(url, title) {
+    if (navigator.share) {
+      try {
+        await navigator.share({ title, url });
+        return "shared";
+      } catch (e) {
+        if (e && e.name === "AbortError") return "";
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(url);
+      return "copied";
+    } catch (_) {
+      const ta = document.createElement("textarea");
+      ta.value = url;
+      ta.style.cssText = "position:fixed;opacity:0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return ok ? "copied" : "failed";
+    }
+  }
+
   function store(key, value) {
     try {
       if (value === undefined) return window.localStorage.getItem(key);
@@ -399,13 +455,13 @@
     hud.id = "fk-hud";
     hud.innerHTML =
       // In the family app, leaving is always one tap away.
-      (inApp ? `<button class="fk-icon-btn fk-exit" type="button" data-fk="exit-hud" aria-label="Exit game">✕</button>` : "") +
+      (inApp ? `<button class="fk-icon-btn fk-exit" type="button" data-fk="exit-hud" aria-label="Exit game">${sign("close")}</button>` : "") +
       `<span class="fk-pill" data-fk="score"><small>${esc(cfg.scoreLabel || "Score")}</small><span>0</span></span>` +
       `<span class="fk-pill fk-extra" data-fk="extra"></span>` +
       `<span class="fk-spacer"></span>` +
       `<span class="fk-pill" data-fk="best"><small>Best</small><span>0</span></span>` +
       `<button class="fk-icon-btn" type="button" data-fk="sound" aria-label="Sound on or off"></button>` +
-      `<button class="fk-icon-btn" type="button" data-fk="pause" aria-label="Pause">⏸</button>`;
+      `<button class="fk-icon-btn" type="button" data-fk="pause" aria-label="Pause">${sign("pause")}</button>`;
     document.body.appendChild(hud);
     const overlay = el("div");
     overlay.id = "fk-overlay";
@@ -444,7 +500,7 @@
       bestEl.parentElement.style.display = b === null ? "none" : "";
     }
     function renderSound() {
-      soundBtn.textContent = sound.muted ? "🔇" : "🔊";
+      soundBtn.innerHTML = sign(sound.muted ? "muted" : "sound");
     }
     renderBest();
     renderSound();
@@ -512,19 +568,22 @@
       post({ type: "exit" });
     }
     const exitButton = () =>
-      inApp ? `<button class="fk-btn fk-ghost" type="button" data-fk="exit">Exit game</button>` : "";
+      inApp ? `<button class="fk-btn fk-ghost" type="button" data-fk="exit">${sign("home")} Exit game</button>` : "";
     function bindExit(root) {
       const node = root.querySelector('[data-fk="exit"]');
       if (node) onTap(node, exitGame);
     }
 
     function hideOverlay() {
-      overlay.classList.remove("fk-show");
+      overlay.className = "";
       overlay.innerHTML = "";
+      document.body.classList.remove("fk-at-title");
     }
-    function showCard(html, bind) {
+    /* ``kind``: "title" lies over the whole game, "pause" and "result" are cards. */
+    function showCard(html, bind, kind) {
       overlay.innerHTML = `<div class="fk-card">${html}</div>`;
-      overlay.classList.add("fk-show");
+      overlay.className = "fk-show" + (kind ? ` fk-${kind}` : "");
+      document.body.classList.toggle("fk-at-title", kind === "title");
       if (bind) bind(overlay);
     }
     function onTap(node, fn) {
@@ -562,22 +621,55 @@
 
     function showTitle() {
       state = "title";
+      stayAwake(false);
       pauseBtn.style.visibility = "hidden";
       const b = best();
+      const words = String(cfg.title).split(" ").map((w, i) => `<span style="animation-delay:${0.08 + i * 0.1}s">${esc(w)}</span>`).join(" ");
+      const first = (cfg.howTo || [])[0];
+      const tip = b === null && first ? (Array.isArray(first) ? first : ["", first]) : null;
       showCard(
-        `<div class="fk-emoji">${cfg.emoji || "🎮"}</div><h1>${esc(cfg.title)}</h1>` +
+        `<div class="fk-logo"><div class="fk-emoji">${cfg.hero || cfg.emoji || "🎮"}</div><h1>${words}</h1>` +
           (cfg.tagline ? `<p class="fk-tag">${esc(cfg.tagline)}</p>` : "") +
-          `<ul class="fk-how">${howToHtml()}</ul>` +
+          `</div><div class="fk-grow"></div>` +
+          (tip && !cfg.choices ? `<div class="fk-tip"><span>${tip[0]}</span>${esc(tip[1])}</div>` : "") +
           playingAs() +
-          `<button class="fk-btn" type="button" data-fk="go">▶ Play</button>` +
-          exitButton() +
-          (b !== null ? `<div class="fk-best-line">Your best: ${fmt(b)}</div>` : ""),
+          (b !== null ? `<div class="fk-best-line">${sign("cup")} Your best: ${fmt(b)}</div>` : "") +
+          (cfg.titleHtml ? cfg.titleHtml() : "") +
+          (cfg.choices || [["▶ Play"]]).map(([label], i) =>
+            i ? `<button class="fk-btn fk-ghost" type="button" data-fk="choice" data-i="${i}">${label}</button>`
+              : `<button class="fk-btn" type="button" data-fk="go">${label}</button>`).join("") +
+          ((cfg.howTo || []).length ? `<button class="fk-btn fk-ghost" type="button" data-fk="how">${sign("how")} How to play</button>` : "") +
+          exitButton(),
         (root) => {
-          const go = root.querySelector('[data-fk="go"]');
-          onTap(go, startRun);
+          const pick = (i) => {
+            const act = cfg.choices && cfg.choices[i][1];
+            if (act) act(root);
+            startRun();
+          };
+          onTap(root.querySelector('[data-fk="go"]'), () => pick(0));
+          root.querySelectorAll('[data-fk="choice"]').forEach((n) => onTap(n, () => pick(Number(n.dataset.i))));
+          const how = root.querySelector('[data-fk="how"]');
+          if (how) onTap(how, showHow);
           bindExit(root);
         },
+        "title",
       );
+    }
+
+    /* The rules, in a sheet that slides up over the title. */
+    function showHow() {
+      sound.play("tap");
+      const sheet = el("div", "fk-sheet");
+      sheet.setAttribute("role", "dialog");
+      sheet.setAttribute("aria-label", "How to play");
+      sheet.innerHTML =
+        `<div class="fk-sheet-in"><i class="fk-grab"></i><h2>How to play</h2><ul class="fk-how">${howToHtml()}</ul>` +
+        `<button class="fk-btn" type="button">Got it</button></div>`;
+      overlay.appendChild(sheet);
+      onTap(sheet.querySelector(".fk-btn"), () => sheet.remove());
+      sheet.addEventListener("pointerup", (e) => {
+        if (e.target === sheet) sheet.remove();
+      });
     }
 
     function startRun() {
@@ -590,6 +682,7 @@
       setScore(0, { quiet: true });
       setExtra("");
       state = "playing";
+      stayAwake(true);
       pauseBtn.style.visibility = "visible";
       if (cfg.onStart) cfg.onStart();
       post({ type: "start", run_id: runId });
@@ -601,10 +694,10 @@
       state = "paused";
       if (cfg.onPause) cfg.onPause();
       showCard(
-        `<div class="fk-emoji">⏸️</div><h2>Paused</h2><p class="fk-tag">Take a breather.</p>` +
+        `<h2>Paused</h2>` +
           `<div class="fk-stats"><div><b>${fmt(score)}</b><span>${esc(cfg.scoreLabel || "Score")}</span></div></div>` +
-          `<button class="fk-btn" type="button" data-fk="resume">▶ Keep playing</button>` +
-          `<button class="fk-btn fk-ghost" type="button" data-fk="quit">End this game</button>` +
+          `<button class="fk-btn" type="button" data-fk="resume">${sign("play")} Keep playing</button>` +
+          `<button class="fk-btn fk-ghost" type="button" data-fk="quit">${sign("flag")} End this game</button>` +
           exitButton(),
         (root) => {
           onTap(root.querySelector('[data-fk="resume"]'), resume);
@@ -612,9 +705,11 @@
           onTap(root.querySelector('[data-fk="quit"]'), () => {
             hideOverlay();
             state = "playing";
-            gameOver({ reason: "Ended early" });
+            if (cfg.onQuit) cfg.onQuit();  // a game on the server is left there, not just here
+            else gameOver({ reason: "Ended early" });
           });
         },
+        "pause",
       );
     }
     function resume() {
@@ -658,12 +753,13 @@
         `<div class="fk-emoji">${o.emoji || (o.win ? "🏆" : cfg.emoji || "🎮")}</div>` +
           `<h2>${esc(o.title || (o.win ? "You did it!" : "Game over"))}</h2>` +
           (o.reason ? `<p class="fk-tag">${esc(o.reason)}</p>` : "") +
+          (o.win || isBest ? confetti() : "") +
           `<div class="fk-big-score">${fmt(finalScore)}</div><div class="fk-sub">${esc(cfg.scoreLabel || "Score")}</div>` +
           (isBest && prev !== null ? `<div class="fk-newbest">⭐ New personal best!</div>` : "") +
           (stats ? `<div class="fk-stats">${stats}</div>` : "") +
           `<div class="fk-saved" data-fk="saved">${savedText}</div>` +
-          `<button class="fk-btn" type="button" data-fk="again">↻ Play again</button>` +
-          `<button class="fk-btn fk-ghost" type="button" data-fk="menu">How to play</button>` +
+          `<button class="fk-btn" type="button" data-fk="again">${sign("again")} Play again</button>` +
+          `<button class="fk-btn fk-ghost" type="button" data-fk="menu">${sign("home")} Main menu</button>` +
           exitButton(),
         (root) => {
           bindExit(root);
@@ -678,8 +774,28 @@
             if (!again.disabled) startRun();
           });
           onTap(root.querySelector('[data-fk="menu"]'), showTitle);
+          countUp(root.querySelector(".fk-big-score"), finalScore);
         },
+        "result",
       );
+    }
+    /* The score runs up to its number: a moment to look forward to. */
+    function countUp(node, to) {
+      if (reducedMotion || to < 5 || document.hidden) return;
+      const from = performance.now();
+      const step = (now) => {
+        if (!node.isConnected) return;
+        const k = Math.min(1, (now - from) / 900);
+        node.textContent = fmt(Math.round(to * (1 - (1 - k) ** 3)));
+        if (k < 1) requestAnimationFrame(step);
+      };
+      requestAnimationFrame(step);
+    }
+    function confetti() {
+      if (reducedMotion) return "";
+      const colors = ["#ffd166", "#ff7ab6", "#5ec8ff", "#7bd389", "#b388ff"];
+      return `<div class="fk-confetti" aria-hidden="true">${Array.from({ length: 26 }, (_, i) =>
+        `<i style="left:${(i * 37) % 100}%;background:${colors[i % 5]};animation-delay:${((i * 7) % 12) / 10}s;animation-duration:${2 + ((i * 5) % 9) / 6}s"></i>`).join("")}</div>`;
     }
 
     // The arcade page answers with the saved rank; show it on the card.
@@ -922,6 +1038,9 @@
     starPath,
     light,
     reducedMotion,
+    share,
+    stayAwake,
+    sign,
     rand: (lo, hi) => lo + Math.random() * (hi - lo),
     randInt: (lo, hi) => Math.floor(lo + Math.random() * (hi - lo + 1)),
     pick: (arr) => arr[Math.floor(Math.random() * arr.length)],

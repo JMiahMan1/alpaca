@@ -71,7 +71,7 @@
     accent2: "#7b6cff",
     scoreLabel: "Score",
     howTo: [
-      ["🕹️", "◀ ▶ roll, ⤒ jumps (arrows and Space)."],
+      ["🕹️", matchMedia("(pointer: coarse)").matches ? "◀ ▶ roll, ⤒ jumps." : "Arrow keys roll, Space jumps."],
       ["🌀", "🔌 at a hook: hold to swing, let go to fly."],
       ["🔌", "🔌 at a socket powers doors, lifts and fans."],
       ["🔋", "Get 3 🔋, then plug into the gold outlet."],
