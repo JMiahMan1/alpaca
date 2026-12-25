@@ -2009,6 +2009,36 @@ def party_tv_page(code: str = ""):
     return Response(html, mimetype="text/html", headers={"Cache-Control": "no-store"})
 
 
+@app.route("/tv-home", methods=["GET"])
+def tv_home_page():
+    """TV home page meant to be left open on a TV.
+
+    With no game running it shows a beautiful waiting screen: what can be played
+    and a code to scan with a phone. As soon as a room of Parable Party or Jubilee
+    is active it shows that game's TV page by itself in a full-screen frame, and
+    goes back to waiting when the game ends. More than one active room: a list to
+    choose from with the arrow keys and OK. It comes back by itself after the
+    network was away. Sizes as in party_tv.html (rem from the largest 16:9 frame);
+    plain JavaScript that a 2018 TV browser runs (no optional chaining, no :has).
+    """
+    clean_code = party._clean_code("")
+    # Gather active rooms from both party and jubilee
+    active_party = party.list_active_rooms()
+    active_jubilee = jubilee.list_open_rooms()
+    # Build room list: prefer active jubilee rooms, then party rooms
+    rooms = []
+    seen_codes = set()
+    for r in active_jubilee + active_party:
+        code = r.get("code", "")
+        if code and code not in seen_codes:
+            seen_codes.add(code)
+            rooms.append(r)
+    html = (Path(__file__).parent / "templates" / "tv_home.html").read_text(encoding="utf-8")
+    # Replace placeholder with JSON-encoded room list
+    html = html.replace("__ROOM_CODE__", json.dumps(rooms, ensure_ascii=False))
+    return Response(html, mimetype="text/html", headers={"Cache-Control": "no-store"})
+
+
 @app.route("/join/<code>", methods=["GET"])
 def party_join_page(code: str):
     """Where the TV's QR code points: straight into the room on a phone."""
