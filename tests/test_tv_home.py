@@ -307,3 +307,28 @@ def test_built_app_opens_tv_home_and_recovers(page, arcade_server, tmp_path):
     page.wait_for_selector("#tvframe:not([hidden])")
     src = page.locator("#tvframe").get_attribute("src") or ""
     assert src == arcade_server + "/tv-home", f"Expected /tv-home in the frame, got {src!r}"
+
+
+def test_the_app_opens_the_page_it_was_launched_with(page, arcade_server, tmp_path):
+    """A game's page from the launch parameters is shown as it is; any other server's page is not."""
+    index_path = tmp_path / "index.html"
+    index_path.write_bytes(_data_members(_run_build(arcade_server))[f"usr/palm/applications/{APP_ID}/index.html"])
+    game = arcade_server + "/tv/ZION?big=1"
+    page.add_init_script("window.webOSSystem = {launchParams: " + json.dumps(json.dumps({"contentTarget": game})) + "}")
+    page.goto(index_path.as_uri())
+    page.wait_for_selector("#tvframe:not([hidden])")
+    frame = page.locator("#tvframe")
+    assert frame.get_attribute("src") == game
+
+    # Back leads from the game to the TV home page.
+    page.evaluate("document.dispatchEvent(Object.assign(new Event('keydown'), {keyCode: 461}))")
+    page.wait_for_function("document.getElementById('tvframe').src.endsWith('/tv-home')")
+
+    # The app is opened again with foreign addresses: nothing changes.
+    for foreign in ("http://example.com/tv/ZION", "javascript://" + arcade_server.split("://")[1] + "/%0aalert(1)"):
+        page.evaluate(
+            "(url) => window.dispatchEvent(new CustomEvent('webOSRelaunch', {detail: {contentTarget: url}}))", foreign)
+        page.wait_for_timeout(300)
+        assert frame.get_attribute("src") == arcade_server + "/tv-home"
+    page.evaluate("(url) => window.dispatchEvent(new CustomEvent('webOSRelaunch', {detail: {contentTarget: url}}))", game)
+    page.wait_for_function("(url) => document.getElementById('tvframe').src === url", arg=game)

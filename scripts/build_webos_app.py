@@ -108,7 +108,6 @@ def main():
         print("Error: WEBOS_SERVER_ADDR not set and no build-time address given.", file=sys.stderr)
         sys.exit(1)
     server_addr = server_addr.rstrip("/")
-    configured_host = server_addr.split("://")[-1].split("/")[0]
 
     # Use a temp directory for all build artifacts so nothing touches the
     # arcade source tree.
@@ -150,7 +149,8 @@ def main():
     (function() {
       "use strict";
       var SERVER = """ + json.dumps(server_addr) + """;
-      var CONFIGURED_HOST = """ + json.dumps(configured_host) + """;
+      var HOME = SERVER + "/tv-home";
+      var target = HOME;  // the page to show; a launch parameter may name a game's page
       var frame = document.getElementById("tvframe");
       var message = document.getElementById("message");
       var retryLink = document.getElementById("retry");
@@ -168,10 +168,10 @@ def main():
       }
 
       function onReachable () {
-        // Open the TV home page in the frame as soon as the server answers.
+        // Open the wanted page in the frame as soon as the server answers.
         if (!opened) {
           opened = true;
-          frame.src = SERVER + "/tv-home";
+          frame.src = target;
         }
         frame.hidden = false;
         message.hidden = true;
@@ -200,21 +200,20 @@ def main():
       // Launch parameters: webOSSystem.launchParams (JSON text) at the start,
       // event.detail at webOSRelaunch. Only URLs of the configured server are
       // ever opened.
-      function hostOf (url) {
-        try { return new URL(url).host; } catch (e) { return ""; }
-      }
-
       function applyLaunchParams (raw) {
         if (!raw) return;
         var params = raw;
         if (typeof raw === "string") {
           try { params = JSON.parse(raw); } catch (e) { return; }
         }
-        var url = params && (params.url || params.target);
-        if (url && typeof url === "string" && hostOf(url) === CONFIGURED_HOST) {
-          SERVER = url;
-          opened = false;  // the launch param replaces the built-in target
-        }
+        var url = params && (params.contentTarget || params.url || params.target);
+        if (!url || typeof url !== "string") return;
+        var page;
+        try { page = new URL(url); } catch (e) { return; }
+        // Scheme, host and port must all be the server's own.
+        if (page.origin !== new URL(SERVER).origin) return;
+        target = page.href;
+        opened = false;
       }
 
       window.addEventListener("webOSRelaunch", function (event) {
@@ -230,13 +229,10 @@ def main():
 
       // Back key: keydown code 461, webOS back API if present
       function handleBack () {
-        if (opened) {
-          // Return to the app's own waiting screen instead of closing.
+        if (opened && target !== HOME) {
+          // From a game back to the TV home page.
+          target = HOME;
           opened = false;
-          frame.src = "";
-          frame.hidden = true;
-          message.hidden = false;
-          message.textContent = "Loading…";
           probeServer();
         } else {
           try { window.close(); } catch (e) {}
