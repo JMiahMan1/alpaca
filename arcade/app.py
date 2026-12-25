@@ -2021,21 +2021,21 @@ def tv_home_page():
     network was away. Sizes as in party_tv.html (rem from the largest 16:9 frame);
     plain JavaScript that a 2018 TV browser runs (no optional chaining, no :has).
     """
-    # Gather active rooms from both party and jubilee
-    active_party = party.list_active_rooms()
-    active_jubilee = jubilee.list_open_rooms()
-    # Build room list: prefer active jubilee rooms, then party rooms
+    html = (Path(__file__).parent / "templates" / "tv_home.html").read_text(encoding="utf-8")
+    return Response(html, mimetype="text/html", headers={"Cache-Control": "no-store"})
+
+
+@app.route("/api/tv-home/rooms", methods=["GET"])
+def api_tv_home_rooms():
+    """Return active rooms for the TV home page to poll."""
     rooms = []
     seen_codes = set()
-    for r in active_jubilee + active_party:
+    for r in jubilee.list_open_rooms() + party.list_active_rooms():
         code = r.get("code", "")
         if code and code not in seen_codes:
             seen_codes.add(code)
             rooms.append(r)
-    html = (Path(__file__).parent / "templates" / "tv_home.html").read_text(encoding="utf-8")
-    # Replace placeholder with JSON-encoded room list
-    html = html.replace("__ROOM_CODE__", json.dumps(rooms, ensure_ascii=False))
-    return Response(html, mimetype="text/html", headers={"Cache-Control": "no-store"})
+    return jsonify({"rooms": rooms})
 
 
 @app.route("/join/<code>", methods=["GET"])
