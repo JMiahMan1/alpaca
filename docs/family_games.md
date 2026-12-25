@@ -89,12 +89,13 @@ This document covers the family game hub, Checkers, Jubilee!, and the TV party g
 
 `GET /tv-home` in `arcade/app.py` serves a TV home page meant to be left open on a TV:
 
-- With no game running it shows a waiting screen: what can be played (Parable Party and Jubilee!) and a code to scan with a phone.
-- As soon as a room of Parable Party or Jubilee is active it shows that game's TV page by itself in a full-screen iframe, and goes back to waiting when the game ends.
-- More than one active room: a list to choose from with the arrow keys and OK.
-- It recovers by itself after the network was away (polls the server and reopens the frame).
-- Sizes as in `party_tv.html` (rem from the largest 16:9 frame); plain JavaScript that a 2018 TV browser runs (no optional chaining, no `:has`).
-- Template: `arcade/templates/tv_home.html`. Route: `tv_home_page()`.
+- With no game running it shows a waiting screen: what can be played (Parable Party and Jubilee!) and a code to scan with a phone - the QR at `/api/tv-home/join.svg` points at the arcade's own address (`_public_base_url()`, also returned as `join_url` by `GET /api/tv-home/rooms`). Only when no join URL can be resolved (or the QR cannot be served) does it fall back to the text "Code: unknown".
+- As soon as exactly one room is active the page opens that game's TV page by itself in a full-screen iframe - `/tv/<code>` for a Parable Party room, `/jubilee/tv/<code>` for a Jubilee room (each room carries a `game` field from the rooms endpoint) - and goes back to waiting when that game ends.
+- More than one active room while idle: a list to choose from with the arrow keys and OK (Enter).
+- A room that appears while a game is already open never hides the running game; the list is only shown once the game ends or the back key (461) returns to waiting. If the open room ends while exactly one other remains, that one opens by itself.
+- It recovers by itself after the network was away: a failed poll keeps whatever is on screen and the next poll re-syncs.
+- Sizes as in `party_tv.html`: the stage sits on a 17.778rem x 10rem 16:9 frame and the script sets the root font-size to a tenth of the largest 16:9 frame the screen holds (`sizeFrame`, on load and resize), so a 4:3 or portrait screen letterboxes instead of reflowing. Plain ES5 JavaScript (no optional chaining, no `:has`, no arrow functions).
+- Template: `arcade/templates/tv_home.html`. Route: `tv_home_page()`. Pinned by `tests/test_tv_home.py` (idle QR, auto-open, Jubilee page path, second room keeps the game open, ended room returns to waiting).
 
 ### Building and installing the webOS app
 
