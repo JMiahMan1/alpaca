@@ -119,7 +119,8 @@ AUTH_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 TOO_LARGE_PATTERNS = re.compile(
-    r"request too large|too large for|longer than the maximum|maximum context|context length|tokens exceed", re.IGNORECASE
+    r"request too large|too large for|longer than the maximum|maximum context|context length|tokens exceed|"
+    r"prompt is longer than", re.IGNORECASE
 )
 TOOL_PATTERNS = re.compile(r"content[- ]type|tool call|tool_call|AiError|unsupported", re.IGNORECASE)
 UNAVAILABLE_PATTERNS = re.compile(

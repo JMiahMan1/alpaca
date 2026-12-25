@@ -354,6 +354,9 @@ lists are read again every 6 hours.
 check, answer, next check time (all timestamps are Unix seconds), and route
 counts; `python -m curator probe --all` prints one line per model instead.
 
+A person's decision always wins: a review that is still running when a job is sent back is dropped, whatever it
+finds.
+
 A model that says nothing is not waited for either. When an online model has been asked and no first word has
 come within three minutes (`FIRST_WORD_S`), the run ends as `capacity_limited` and the next model starts, for
 workers and reviewers alike. Thinking, a running command and a compaction are not silence, and a local model is

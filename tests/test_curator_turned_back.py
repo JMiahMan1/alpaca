@@ -255,3 +255,19 @@ def test_reviews_side_by_side_ask_different_providers(work, monkeypatch):
     assert first_for("job_3") == "best", "every provider that counts is in use: the ranking decides"
     work.review()
     assert "job_x" not in work.curator._reviewing, "a finished review holds no provider"
+
+
+@pytest.mark.parametrize("said", [REVIEW, json.dumps({"verdict": "approved", "summary": "fine", "issues": []}), "no verdict"])
+def test_a_person_who_sends_the_job_back_meanwhile_is_not_overruled(work, said):
+    asked = []
+
+    def answer(route, _cwd, _path):
+        asked.append(route["native_id"])
+        work.store.execute("UPDATE jobs SET state='running' WHERE id='job_x'")
+        return said
+
+    work.curator.review_executor = answer
+    assert work.review()["status"] == "skipped_moved_on"
+    assert len(asked) == 1 and work.queued == []
+    assert work.store.fetchone("SELECT state FROM jobs WHERE id='job_x'")["state"] == "running"
+    assert work.store.fetchall("SELECT * FROM reviews WHERE job_id='job_x'") == []

@@ -3776,6 +3776,16 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             },
         )
 
+    def _moved_on(self, job: dict[str, Any]) -> bool:
+        """Whether the job went back to work since this review began.
+
+        A person sent a job back while a review of the older commit was running; its findings then
+        replaced the person's instructions, and a running job was marked as queued (Dec 2026).
+        """
+        now = self.store.fetchone("SELECT state FROM jobs WHERE id=?", (job["id"],))
+        before = str(job.get("state") or "")
+        return bool(now) and str(now["state"]) != before and str(now["state"]) in ("queued", "running", "cancelled")
+
     def _handle_reviewer_verdict(
         self,
         job: dict[str, Any],
@@ -3797,6 +3807,9 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             # Somebody decided while this review was running: that stands.
             self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "already_reviewed_by_person"})
             return {"status": "skipped_already_reviewed", "reviewer_model": None}
+        if self._moved_on(job):
+            self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "the job is being worked on again"})
+            return {"status": "skipped_moved_on", "reviewer_model": None}
 
         if verdict["verdict"] == "approved" and not approval_counts(self, job, reviewer_route or {}):
             self.store.append_event(
@@ -4155,6 +4168,9 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 asked.add(str(candidate.get("id") or ""))
                 if not reviewer_model:
                     continue
+                if tried and self._moved_on(job):
+                    self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "the job is being worked on again"})
+                    return {"status": "skipped_moved_on", "reviewer_model": None}
                 if tried:
                     session_id, _failed = self._unfinished_review(effective_worktree, review_began)
                     if session_id:
