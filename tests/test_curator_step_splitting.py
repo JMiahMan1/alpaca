@@ -802,3 +802,53 @@ class TestStepSplittingSupervisor:
         state = _json.loads(row["findings_json"])
         assert state == {"total": 5, "handled": 5}
         store.close()
+
+    def test_unnumbered_fixup_after_numbered_clears_stale_index(self, tmp_path, monkeypatch):
+        """A new unnumbered brief after a numbered one must not be treated as a
+        continuation of the old findings index."""
+        monkeypatch.chdir(tmp_path)
+        clock = Clock()
+        store = Store(tmp_path / "curator.db")
+        worktree = init_worktree(tmp_path / "wt")
+        # New brief has no numbered points.
+        brief = tmp_path / "fixup_unnumbered.md"
+        brief.write_text(
+            "# AI fixup brief\n\nNo numbered findings.\n\n## Original brief\n\nx\n",
+            encoding="utf-8",
+        )
+        job_id = "job_unnumbered_after_numbered"
+        store.execute(
+            "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
+            " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
+            " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
+            " owner_scope, harness, title, continues_job_id, project, step, step_size, findings_json)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                job_id, "local", worktree, "", 1, "", "private", "backend_agentic", 3, 3, 0,
+                "requested", str(brief), "", "cli", "t", "t", "0", "0", None, None, 0, 0,
+                "", "opencode", None, None, "", 1, 3, '{"total": 6, "handled": 6}',
+            ),
+        )
+        # Simulate queue_fixup reset for an unnumbered brief: clear stale index.
+        from curator._brief_utils import count_numbered_points
+        total_findings = count_numbered_points(str(brief))
+        assert total_findings == 0
+        store.execute(
+            "UPDATE jobs SET step=1, findings_json=?, updated_at=? WHERE id=?",
+            (None, "t", job_id),
+        )
+        report_dir = tmp_path / "data" / "curator" / "jobs" / job_id
+        harness = FakeHarness(worktree=worktree)
+        sup = make_supervisor(store, harness, clock, worktree, [
+            make_finishing_behavior(worktree, report_dir, step=1),
+        ])
+        result = sup.run(job_id, selection(local_route_row("qwen3-30b--q4_k_m")))
+        assert result["status"] == "awaiting_review"
+        assert len(sup.launcher.calls) == 1
+        prompt = sup.launcher.calls[0]["prompt"]
+        assert "Step 1 of" not in prompt
+        row = store.fetchone("SELECT findings_json FROM jobs WHERE id=?", (job_id,))
+        import json as _json
+        state = _json.loads(row["findings_json"])
+        assert state == {"total": 0, "handled": 0}
+        store.close()

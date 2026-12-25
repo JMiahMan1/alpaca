@@ -1318,9 +1318,16 @@ def create_app(
         from ._brief_utils import count_numbered_points
 
         total_findings = count_numbered_points(brief_path)
+        # Clear any stale index when the new brief carries no numbered points so
+        # the supervisor cannot treat it as a continuation of a previous brief.
+        findings_json = (
+            json.dumps({"total": total_findings, "handled": 0})
+            if total_findings > 0
+            else None
+        )
         curator.store.execute(
             "UPDATE jobs SET brief_path=?, state='queued', step=1, findings_json=?, updated_at=? WHERE id=?",
-            (brief_path, json.dumps({"total": total_findings, "handled": 0}), utc_now_iso(), job_id),
+            (brief_path, findings_json, utc_now_iso(), job_id),
         )
         is_local, group = classify_job(curator, fixup_run)
         groups = eligible_groups(curator, fixup_run)

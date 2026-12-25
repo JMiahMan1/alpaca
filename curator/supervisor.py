@@ -284,27 +284,35 @@ CONTEXT_LIMIT_RE = re.compile(
 )
 
 
+# Documented default step size (points per step). The active value comes from
+# CURATOR_STEP_SIZE; this constant is not used as a silent fallback.
+DEFAULT_STEP_SIZE = 3
+
+
 def resolve_step_size() -> int:
     """Resolve the brief step size from configuration.
 
-    Reads CURATOR_STEP_SIZE from the environment. Default is 3.
-    Logs the resolution path so operators can verify the setting.
+    Reads CURATOR_STEP_SIZE from the environment. Fails fast when absent so a
+    missing setting is never hidden by a silent default. The documented default
+    is DEFAULT_STEP_SIZE (3).
     """
-    default_step_size = 3
     raw = os.environ.get("CURATOR_STEP_SIZE", "").strip()
     if not raw:
-        log.info("step_size using default %d (CURATOR_STEP_SIZE not set)", default_step_size)
-        return default_step_size
+        raise RuntimeError(
+            "CURATOR_STEP_SIZE is not set; set it to a positive integer "
+            f"(documented default {DEFAULT_STEP_SIZE})."
+        )
     try:
         value = int(raw)
     except ValueError as exc:
         raise RuntimeError(
             f"CURATOR_STEP_SIZE={raw!r} is not a valid integer; "
-            f"expected a positive integer (default {default_step_size})."
+            f"expected a positive integer (documented default {DEFAULT_STEP_SIZE})."
         ) from exc
     if value <= 0:
         raise RuntimeError(
-            f"CURATOR_STEP_SIZE={value!r} must be a positive integer (default {default_step_size})."
+            f"CURATOR_STEP_SIZE={value!r} must be a positive integer "
+            f"(documented default {DEFAULT_STEP_SIZE})."
         )
     log.info("step_size resolved from env CURATOR_STEP_SIZE=%d", value)
     return value
@@ -2658,9 +2666,13 @@ class Supervisor:
                             total_steps = _total_steps(job_row, step_size)
                             # Persist findings progress together with the step
                             # so a re-review or restart resumes from the index
-                            # instead of renumbering the findings from 1.
+                            # instead of renumbering the findings from 1. Derive the
+                            # handled count from the completed step's actual window
+                            # (the same start/end _step_instruction issues).
                             total_findings = findings_total_for_brief(job_row)
-                            local_handled = min(current_step * step_size, total_findings)
+                            step_start = max((current_step - 1) * step_size, 0)
+                            step_end = min(step_start + step_size, total_findings)
+                            local_handled = step_end
                             existing_findings = findings_state_from_job(job_row)
                             if existing_findings is not None and existing_findings["total"] > total_findings:
                                 # Continuation round: this brief holds only remaining findings.

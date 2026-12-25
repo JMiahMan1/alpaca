@@ -852,7 +852,7 @@ def _migration_027(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
         ALTER TABLE jobs ADD COLUMN step INTEGER NOT NULL DEFAULT 1;
-        ALTER TABLE jobs ADD COLUMN step_size INTEGER NOT NULL DEFAULT 3;
+        ALTER TABLE jobs ADD COLUMN step_size INTEGER;
         """
     )
 
