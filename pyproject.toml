@@ -50,4 +50,5 @@ markers = [
     "slow: takes more than a few seconds",
     "own_service: starts its own service on this machine and may connect to 127.0.0.1 only",
     "party_gate: keeps Parable Party's screen gate (devices must report ready) instead of opening it",
+    "needs_pygame: needs pygame and a headless display driver (UI test)",
 ]

@@ -20,6 +20,7 @@ from sandbox_exec import (
     _AUDIO_PRESENT_RMS,
     _audio_rms,
     _find_web_js_error,
+    _is_pygame_code,
     _lint_code,
     _lint_html_js,
     _run_ui,
@@ -288,6 +289,18 @@ def test_run_ui_rendered_screenshot_is_a_passing_ui():
         assert result["screenshot"] is not None
         assert result["ui_rendered"] is True
         assert result["ran"] is True
+
+
+def test_is_pygame_code_requires_pygame_tokens():
+    # Non-pygame Python code must never divert to the headless pygame player.
+    assert _is_pygame_code("py", "print('hello')") is False
+    assert _is_pygame_code("py", "import tkinter\nroot = tkinter.Tk()\nroot.mainloop()") is False
+    # Setup-only pygame code without a game loop stays on the normal UI path.
+    assert _is_pygame_code("py", "import pygame\npygame.display.set_mode((640, 480))") is False
+    # A pygame program with a game loop is diverted to the headless player.
+    assert _is_pygame_code("py", "import pygame\nwhile True:\n    pygame.event.pump()\n") is True
+    # Non-Python languages never divert.
+    assert _is_pygame_code("js", "while(true){}") is False
 
 
 @pytest.mark.parametrize("lang", ["node", "js", "javascript"])

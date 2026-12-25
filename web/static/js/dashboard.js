@@ -8320,7 +8320,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 const tdScore = document.createElement('td');
                 tdScore.style.fontWeight = '600';
-                tdScore.textContent = (test.score !== undefined && test.score !== null) ? `${test.score}` : '-';
+                if (test.tries_results && test.tries_results.length > 1) {
+                    tdScore.textContent = (test.score !== undefined && test.score !== null) ? `${test.score}` : '-';
+                    const triesInfo = document.createElement('div');
+                    triesInfo.style.fontSize = '0.75rem';
+                    triesInfo.style.color = 'var(--text-muted)';
+                    triesInfo.style.fontWeight = '400';
+                    triesInfo.style.marginTop = '0.15rem';
+                    const median = test.code_score_median != null ? test.code_score_median.toFixed(0) : '-';
+                    const best = test.code_score_best != null ? test.code_score_best.toFixed(0) : '-';
+                    triesInfo.textContent = `tries: ${test.tries_results.length} | median: ${median} | best: ${best}`;
+                    tdScore.appendChild(triesInfo);
+                } else {
+                    tdScore.textContent = (test.score !== undefined && test.score !== null) ? `${test.score}` : '-';
+                }
 
                 const tdLastRun = document.createElement('td');
                 tdLastRun.style.color = 'var(--text-muted)';

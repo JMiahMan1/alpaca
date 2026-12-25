@@ -11,11 +11,13 @@ Divided into two distinct execution phases:
 import ast
 import asyncio
 import configparser
+import copy
 import hashlib
 import json
 import logging
 import os
 import re
+import statistics
 import sys
 import time
 import unicodedata
@@ -25,7 +27,6 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import httpx
-import psutil
 
 from context_awareness import estimate_prompt_tokens, resolve_context_window, turn_budget
 
@@ -4168,7 +4169,7 @@ class LLMModelBenchmark:
                 original_result["repaired"] = False
                 continue
 
-            lang = repair_test.get("lang") or self._fence_lang(repaired_resp) or self._infer_lang(repaired_resp)
+            lang = repair_test.get("lang") or repair_test.get("language") or self._fence_lang(repaired_resp) or self._infer_lang(repaired_resp)
             is_ui = (test.get("type") == "ui") or test.get("framework") == "lvgl" or any(
                 k in repaired_resp.lower()
                 for k in (
@@ -4365,6 +4366,7 @@ class LLMModelBenchmark:
 
         async def _sample_loop(self):
             while self.active:
+                import psutil
                 ram = psutil.virtual_memory().percent
                 if ram > self.peak_ram_pct:
                     self.peak_ram_pct = ram
@@ -5659,241 +5661,244 @@ class LLMModelBenchmark:
                 # even when it produces valid output on a second try. Online models
                 # already retry internally; this covers local/proxy models, which
                 # otherwise score a transient empty as a permanent false negative.
-                test_result: dict = {}
-                attempts = 1 if online_model_provider.is_online_model(model) else 3
-                for _attempt in range(attempts):
-                    try:
-                        run_test = test
-                        # Tool benchmarks (image/tts/music/composite) talk to the
-                        # sd-server/audio-server services directly, not to an LLM.
-                        if test.get("type") in self.TOOL_TEST_TYPES:
-                            test_result = await self.test_tool_service(model, run_test)
-                        elif use_proxy:
-                            # Code categories get a directive demanding runnable output,
-                            # which the sandbox-execution grading step then verifies.
-                            if test.get("category") in self.CODE_CATEGORIES:
-                                run_test = dict(test)
-                                run_test["prompt"] = (test.get("prompt") or "") + self.CODE_DIRECTIVE
-                            test_result = await self.test_model_proxy(model, run_test)
-                        else:
-                            if test.get("category") in self.CODE_CATEGORIES:
-                                run_test = dict(test)
-                                run_test["prompt"] = (test.get("prompt") or "") + self.CODE_DIRECTIVE
-                            test_result = await self.test_model_direct(model, run_test)
-                    except Exception as e:
-                        test_result = {
-                            "proxy": "online" if use_proxy else "direct",
-                            "success": False,
-                            "prompt": test.get("prompt"),
-                            "response": None,
-                            "tokens_generated": 0,
-                            "eval_duration": 0,
-                            "prompt_eval_duration": 0,
-                            "error": f"test execution error: {e}",
-                        }
-                    _resp = test_result.get("response") or ""
-                    _err = (test_result.get("error") or "").lower()
-                    _empty = (not _resp) and ("empty" in _err or test_result.get("tokens_generated", 0) == 0)
-                    if test_result.get("skipped"):
-                        break
-                    if test_result.get("success") or not _empty or _attempt >= attempts - 1:
-                        break
-                    print(f"[benchmark] empty result for {test['id']} (attempt {_attempt + 1}); retrying")
-                    await asyncio.sleep(2.0 * (_attempt + 1))
-
-                # Rate-limit handling: a 429 means the provider's quota window is
-                # exhausted. query_online_model already retried with backoff and
-                # honored the provider's retry hint, so if we still have a 429 the
-                # window simply hasn't reset yet. Do NOT abort the whole model run
-                # over a transient quota hit: record the test as failed, wait out
-                # the retry window, and continue with the next test.
-                if self._is_rate_limited_result(test_result):
-                    retry_after = test_result.get("retry_after")
-                    try:
-                        wait = float(retry_after) if retry_after else self._rate_limit_retry_floor
-                    except (TypeError, ValueError):
-                        wait = self._rate_limit_retry_floor
-                    wait = min(wait, 120.0)
-                    print(
-                        f"[benchmark] {model} hit a provider rate limit (429) on "
-                        f"{category}/{test['id']}; waiting {wait:.1f}s and continuing."
-                    )
-                    test_result["error"] = test_result.get("error") or "Provider rate limit (429)"
-                    await asyncio.sleep(wait)
-                    # Do NOT break - keep the failed result and proceed to the next
-                    # test once the quota window has had time to reset.
-
-                if test_result.get("response"):
-                    actual_correct = self._verify_functional_response(test, test_result.get("response", ""))
-                    test_result["functional_pass"] = bool(actual_correct)
-                    if test_result["success"] and not actual_correct:
-                        test_result["success"] = False
-                        test_result["error"] = "Failed correctness verification check"
-                    if test.get("id") == "creative_illuminated_manuscript_john1":
-                        # Name the specific missing property (and the missing
-                        # verse numbers) so a failed 16k-token run is
-                        # diagnosable without re-reading the model output.
-                        ok, reason = grade_illuminated_manuscript(
-                            extract_clean_code(test_result.get("response", "") or "", "web")
-                        )
-                        test_result["manuscript_rubric"] = manuscript_rubric(
-                            extract_clean_code(test_result.get("response", "") or "", "web")
-                        )
-                        if not ok and reason:
-                            test_result["error"] = reason
-
-                # Code-quality + AI-watermark scoring (always, when there is a response)
-                resp_text = test_result.get("response", "") or ""
-                if resp_text:
-                    test_result["code_quality"] = self._score_code_quality(resp_text, test)
-                    test_result["watermark"] = self._score_watermark(resp_text)
-
-                # Coding benchmarks: actually execute the extracted code in the
-                # sandbox so "runnable code" is verified, not assumed. The run
-                # outcome feeds the unified 0-100 score below. Only languages we
-                # can execute are run; others fall back to a structural check.
-                ttype = self._infer_type(test, resp_text)
-                if test.get("review_only"):
-                    test_result.update(lint_passed=True, code_ran=None, code_score=None)
-                elif ttype in ("code", "ui") and resp_text:
-                    is_ui = (ttype == "ui") or test.get("framework") == "lvgl" or any(
-                        k in resp_text.lower()
-                        for k in (
-                            "import pygame",
-                            "import tkinter",
-                            "from tkinter",
-                            "import kivy",
-                            "pygame.opengl",
-                            "from pygame.locals import opengl",
-                            "from opengl import",
-                            "import opengl",
-                            "import ursina",
-                            "from ursina import",
-                        )
-                    )
-                    lang = test.get("lang") or self._fence_lang(resp_text) or self._infer_lang(resp_text)
-                    if lang in self.EXEC_LANGS or is_ui:
-                        expected_out = test.get("expected_output")
+                # Tries handling: for models that support it, run the test multiple
+                # times and aggregate results (median/best).
+                num_tries = int(test.get("tries") or 1)
+                all_test_results = []
+                for _try in range(num_tries):
+                    test_result: dict = {}
+                    attempts = 1 if online_model_provider.is_online_model(model) else 3
+                    for _attempt in range(attempts):
                         try:
-                            gr = grade_code(
-                                resp_text, lang, expected_out, ui=is_ui,
-                                framework=test.get("framework"),
-                                test_id=test.get("id"),
+                            run_test = test
+                            # Tool benchmarks (image/tts/music/composite) talk to the
+                            # sd-server/audio-server services directly, not to an LLM.
+                            if test.get("type") in self.TOOL_TEST_TYPES:
+                                test_result = await self.test_tool_service(model, run_test)
+                            elif use_proxy:
+                                # Code categories get a directive demanding runnable output,
+                                # which the sandbox-execution grading step then verifies.
+                                if test.get("category") in self.CODE_CATEGORIES:
+                                    run_test = dict(test)
+                                    run_test["prompt"] = (test.get("prompt") or "") + self.CODE_DIRECTIVE
+                                test_result = await self.test_model_proxy(model, run_test)
+                            else:
+                                if test.get("category") in self.CODE_CATEGORIES:
+                                    run_test = dict(test)
+                                    run_test["prompt"] = (test.get("prompt") or "") + self.CODE_DIRECTIVE
+                                test_result = await self.test_model_direct(model, run_test)
+                        except Exception as e:
+                            test_result = {
+                                "proxy": "online" if use_proxy else "direct",
+                                "success": False,
+                                "prompt": test.get("prompt"),
+                                "response": None,
+                                "tokens_generated": 0,
+                                "eval_duration": 0,
+                                "prompt_eval_duration": 0,
+                                "error": f"test execution error: {e}",
+                            }
+                        _resp = test_result.get("response") or ""
+                        _err = (test_result.get("error") or "").lower()
+                        _empty = (not _resp) and ("empty" in _err or test_result.get("tokens_generated", 0) == 0)
+                        if test_result.get("skipped"):
+                            break
+                        if test_result.get("success") or not _empty or _attempt >= attempts - 1:
+                            break
+                        print(f"[benchmark] empty result for {test['id']} (attempt {_attempt + 1}); retrying")
+                        await asyncio.sleep(2.0 * (_attempt + 1))
+
+                    # Rate-limit handling: a 429 means the provider's quota window is
+                    # exhausted. query_online_model already retried with backoff and
+                    # honored the provider's retry hint, so if we still have a 429 the
+                    # window simply hasn't reset yet. Do NOT abort the whole model run
+                    # over a transient quota hit: record the test as failed, wait out
+                    # the retry window, and continue with the next test.
+                    if self._is_rate_limited_result(test_result):
+                        retry_after = test_result.get("retry_after")
+                        try:
+                            wait = float(retry_after) if retry_after else self._rate_limit_retry_floor
+                        except (TypeError, ValueError):
+                            wait = self._rate_limit_retry_floor
+                        wait = min(wait, 120.0)
+                        print(
+                            f"[benchmark] {model} hit a provider rate limit (429) on "
+                            f"{category}/{test['id']}; waiting {wait:.1f}s and continuing."
+                        )
+                        test_result["error"] = test_result.get("error") or "Provider rate limit (429)"
+                        await asyncio.sleep(wait)
+                        # Do NOT break - keep the failed result and proceed to the next
+                        # test once the quota window has had time to reset.
+
+                    if test_result.get("response"):
+                        actual_correct = self._verify_functional_response(test, test_result.get("response", ""))
+                        test_result["functional_pass"] = bool(actual_correct)
+                        if test_result["success"] and not actual_correct:
+                            test_result["success"] = False
+                            test_result["error"] = "Failed correctness verification check"
+                        if test.get("id") == "creative_illuminated_manuscript_john1":
+                            # Name the specific missing property (and the missing
+                            # verse numbers) so a failed 16k-token run is
+                            # diagnosable without re-reading the model output.
+                            ok, reason = grade_illuminated_manuscript(
+                                extract_clean_code(test_result.get("response", "") or "", "web")
                             )
-                            test_result["code_ran"] = gr["ran"]
-                            test_result["code_score"] = gr["score"]
-                            test_result["lint_passed"] = gr.get("lint_passed", gr["ran"] is not False)
-                            test_result["code_output"] = gr.get("output", "")
-                            test_result["code_error"] = gr.get("error", "")
-                            test_result["screenshot"] = gr.get("screenshot")
-                            if gr.get("static_issues"):
-                                test_result["static_issues"] = gr.get("static_issues")
-                            if gr.get("gameplay_crash"):
-                                test_result["gameplay_crash"] = True
-                            if gr.get("js_errors"):
-                                test_result["js_errors"] = gr.get("js_errors")
-                            if gr["ran"] is not None:
-                                # Execution actually happened. A runnable program
-                                # passes; a crash/timeout fails (score is already
-                                # 0). BUT if the functional verification against
-                                # the prompt's expectations already failed, that
-                                # takes precedence: running is not the same as
-                                # satisfying the task (e.g. a game that renders
-                                # but never implements the persistent scoreboard).
-                                ran_ok = bool(gr["ran"])
-                                fp = test_result.get("functional_pass")
-                                if not ran_ok:
-                                    test_result["success"] = False
+                            test_result["manuscript_rubric"] = manuscript_rubric(
+                                extract_clean_code(test_result.get("response", "") or "", "web")
+                            )
+                            if not ok and reason:
+                                test_result["error"] = reason
+
+                    # Code-quality + AI-watermark scoring (always, when there is a response)
+                    resp_text = test_result.get("response", "") or ""
+                    if resp_text:
+                        test_result["code_quality"] = self._score_code_quality(resp_text, test)
+                        test_result["watermark"] = self._score_watermark(resp_text)
+
+                    # Coding benchmarks: actually execute the extracted code in the
+                    # sandbox so "runnable code" is verified, not assumed. The run
+                    # outcome feeds the unified 0-100 score below. Only languages we
+                    # can execute are run; others fall back to a structural check.
+                    ttype = self._infer_type(test, resp_text)
+                    if test.get("review_only"):
+                        test_result.update(lint_passed=True, code_ran=None, code_score=None)
+                    elif ttype in ("code", "ui") and resp_text:
+                        is_ui = (ttype == "ui") or test.get("framework") == "lvgl" or any(
+                            k in resp_text.lower()
+                            for k in (
+                                "import pygame",
+                                "import tkinter",
+                                "from tkinter",
+                                "import kivy",
+                                "pygame.opengl",
+                                "from pygame.locals import opengl",
+                                "from opengl import",
+                                "import opengl",
+                                "import ursina",
+                                "from ursina import",
+                            )
+                        )
+                        lang = test.get("lang") or test.get("language") or self._fence_lang(resp_text) or self._infer_lang(resp_text)
+                        if lang in self.EXEC_LANGS or is_ui:
+                            expected_out = test.get("expected_output")
+                            try:
+                                gr = grade_code(
+                                    resp_text, lang, expected_out, ui=is_ui,
+                                    framework=test.get("framework"),
+                                    test_id=test.get("id"),
+                                )
+                                test_result["code_ran"] = gr["ran"]
+                                test_result["code_score"] = gr["score"]
+                                test_result["lint_passed"] = gr.get("lint_passed", gr["ran"] is not False)
+                                test_result["code_output"] = gr.get("output", "")
+                                test_result["code_error"] = gr.get("error", "")
+                                test_result["screenshot"] = gr.get("screenshot")
+                                if gr.get("static_issues"):
+                                    test_result["static_issues"] = gr.get("static_issues")
+                                if gr.get("gameplay_crash"):
+                                    test_result["gameplay_crash"] = True
+                                if gr.get("js_errors"):
+                                    test_result["js_errors"] = gr.get("js_errors")
+                                if gr["ran"] is not None:
+                                    # Execution actually happened. A runnable program
+                                    # passes; a crash/timeout fails (score is already
+                                    # 0). BUT if the functional verification against
+                                    # the prompt's expectations already failed, that
+                                    # takes precedence: running is not the same as
+                                    # satisfying the task (e.g. a game that renders
+                                    # but never implements the persistent scoreboard).
+                                    ran_ok = bool(gr["ran"])
+                                    fp = test_result.get("functional_pass")
+                                    if not ran_ok:
+                                        test_result["success"] = False
+                                        test_result["functional_pass"] = False
+                                        if not test_result.get("error"):
+                                            test_result["error"] = gr.get("error", "") or "Code execution failed"
+                                    elif fp is False:
+                                        test_result["success"] = False
+                                        test_result["error"] = (
+                                            test_result.get("error") or "Failed correctness verification check"
+                                        )
+                                    else:
+                                        test_result["success"] = True
+                                        test_result["error"] = ""
+                                if test_result.get("code_score") == 0 and test_result.get("code_ran") is False:
                                     test_result["functional_pass"] = False
-                                    if not test_result.get("error"):
-                                        test_result["error"] = gr.get("error", "") or "Code execution failed"
-                                elif fp is False:
                                     test_result["success"] = False
-                                    test_result["error"] = (
-                                        test_result.get("error") or "Failed correctness verification check"
-                                    )
-                                else:
-                                    test_result["success"] = True
-                                    test_result["error"] = ""
-                            if test_result.get("code_score") == 0 and test_result.get("code_ran") is False:
-                                test_result["functional_pass"] = False
-                                test_result["success"] = False
-                        except Exception as e:  # pragma: no cover - runtime dependent
-                            test_result["code_ran"] = None
-                            test_result["code_error"] = f"sandbox grading failed: {e}"
+                            except Exception as e:  # pragma: no cover - runtime dependent
+                                test_result["code_ran"] = None
+                                test_result["code_error"] = f"sandbox grading failed: {e}"
 
-                # ---- Post-generation repair opportunity ----
-                # If a code/UI test produced runnable code that failed execution,
-                # give the model one repair attempt. Deduct points when repaired.
-                repair_eligible = (
-                    ttype in ("code", "ui")
-                    and resp_text
-                    and test_result.get("code_ran") is False
-                    and (test_result.get("code_error", "") or "")
-                    and not test_result.get("repaired")
-                )
-                if repair_eligible:
-                    repair_error = test_result.get("code_error", "")
-                    await self._attempt_post_generation_repair(
-                        model, test, test_result, resp_text, repair_error, use_proxy
+                    # ---- Post-generation repair opportunity ----
+                    # If a code/UI test produced runnable code that failed execution,
+                    # give the model one repair attempt. Deduct points when repaired.
+                    repair_eligible = (
+                        ttype in ("code", "ui")
+                        and resp_text
+                        and test_result.get("code_ran") is False
+                        and (test_result.get("code_error", "") or "")
+                        and not test_result.get("repaired")
                     )
-                    if test_result.get("repaired") is True:
-                        test_result["repair_annotation"] = (
-                            "Post-generation repair applied: code needed fixing ("
-                            f"original error: {repair_error})"
+                    if repair_eligible:
+                        repair_error = test_result.get("code_error", "")
+                        await self._attempt_post_generation_repair(
+                            model, test, test_result, resp_text, repair_error, use_proxy
                         )
-                        test_result["repair_applied_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                        if test_result.get("repaired") is True:
+                            test_result["repair_annotation"] = (
+                                "Post-generation repair applied: code needed fixing ("
+                                f"original error: {repair_error})"
+                            )
+                            test_result["repair_applied_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
 
-                resp_text = test_result.get("response") or resp_text
-                if ttype in ("code", "ui") and resp_text:
-                    if test_result.get("repaired") and "original_code_quality" not in test_result:
-                        test_result["original_code_quality"] = test_result.get("code_quality")
-                        test_result["original_watermark"] = test_result.get("watermark")
-                    test_result["code_quality"] = self._score_code_quality(resp_text, test)
-                    test_result["watermark"] = self._score_watermark(resp_text)
-                if ttype in ("code", "ui"):
-                    self._normalize_code_result(test_result)
+                    resp_text = test_result.get("response") or resp_text
+                    if ttype in ("code", "ui") and resp_text:
+                        if test_result.get("repaired") and "original_code_quality" not in test_result:
+                            test_result["original_code_quality"] = test_result.get("code_quality")
+                            test_result["original_watermark"] = test_result.get("watermark")
+                        test_result["code_quality"] = self._score_code_quality(resp_text, test)
+                        test_result["watermark"] = self._score_watermark(resp_text)
+                    if ttype in ("code", "ui"):
+                        self._normalize_code_result(test_result)
 
-                # Rubric compliance: score the response against the benchmark's
-                # prompt-required, easily-checkable features (persistent high-score
-                # board, name entry, score reset, etc.) plus the default code rubric.
-                # The per-criterion results feed the dashboard breakdown so we can
-                # see exactly which requested features each model delivered or
-                # missed, and which categories models struggle with.
-                if ttype in ("code", "ui") and resp_text:
-                    try:
-                        extracted = (
-                            extract_clean_code(resp_text, (test.get("lang") or ""))
-                            if test.get("lang")
-                            else extract_clean_code(resp_text)
-                        )
-                    except Exception:  # pragma: no cover - extraction infra
-                        extracted = ""
-                    test_result["rubric"] = self._evaluate_rubric(test, resp_text, extracted)
-                else:
-                    test_result["rubric"] = {
-                        "score": 100,
-                        "fraction": 1.0,
-                        "total_points": 0,
-                        "earned_points": 0,
-                        "criteria": [],
-                    }
+                    # Rubric evaluation BEFORE scoring so per-try score reflects
+                    # prompt-required feature delivery.
+                    if ttype in ("code", "ui") and resp_text:
+                        try:
+                            extracted = (
+                                extract_clean_code(resp_text, (test.get("lang") or ""))
+                                if test.get("lang")
+                                else extract_clean_code(resp_text)
+                            )
+                        except Exception:  # pragma: no cover - extraction infra
+                            extracted = ""
+                        test_result["rubric"] = self._evaluate_rubric(test, resp_text, extracted)
+                    else:
+                        test_result["rubric"] = {
+                            "score": 100,
+                            "fraction": 1.0,
+                            "total_points": 0,
+                            "earned_points": 0,
+                            "criteria": [],
+                        }
 
-                # Non-code/non-UI tests have nothing to lint; only executed code
-                # can fail the syntax gate. Default to True so stats are consistent.
-                # BUT a code/UI test that produced NO output at all has nothing that
-                # passed a compile/syntax check - an empty generation must not be
-                # reported as a green lint, or the dashboard would show "Lint/Compile
-                # 'passed' for a model that generated zero tokens.
-                if ttype in ("code", "ui") and not resp_text and not test.get("review_only"):
-                    test_result["lint_passed"] = False
-                    test_result.setdefault("code_ran", False)
-                    test_result["code_error"] = test_result.get("code_error") or "No code generated (empty response)"
-                else:
-                    test_result.setdefault("lint_passed", True)
+                    # Lint/empty-response normalization BEFORE scoring so the
+                    # score reflects whether code actually ran.
+                    if ttype in ("code", "ui") and not resp_text and not test.get("review_only"):
+                        test_result["lint_passed"] = False
+                        test_result.setdefault("code_ran", False)
+                        test_result["code_error"] = test_result.get("code_error") or "No code generated (empty response)"
+                    else:
+                        test_result.setdefault("lint_passed", True)
 
-                # Unified 0-100 score across ALL benchmark types.
-                test_result["score"] = self._score_test(test, test_result)
+                    # Score every try with the unified 0-100 score AFTER rubric
+                    # and lint normalization so per-try results reflect the full
+                    # lifecycle before aggregation.
+                    test_result["score"] = self._score_test(test, test_result)
+
+                    all_test_results.append(test_result)
+
+                test_result = self._aggregate_tries(all_test_results, ttype) if num_tries > 1 else all_test_results[0]
 
                 # For review-type tests, "pass" means the model actually caught
                 # the issues; align the success flag with the review score so the
@@ -6395,6 +6400,45 @@ class LLMModelBenchmark:
         if test.get("expected") is not None:
             return "knowledge"
         return "open"
+
+    @staticmethod
+    def _aggregate_tries(all_test_results: list[dict], ttype: str = "") -> dict:
+        """Collapse per-try results into the reported record for a multi-try test.
+
+        Snapshots of every try's final score/rubric/code fields are taken
+        BEFORE the base record (try 0) is mutated, so each entry in
+        tries_results retains its own score and the structure stays
+        JSON-serializable (no self-reference). The reported score, success
+        and (when present) functional_pass are then derived from the
+        aggregate median; review tests keep the same score >= 50 rule.
+        code_score is kept as a secondary aggregated field.
+        """
+        scores = [float(r.get("score") or 0) for r in all_test_results]
+        code_scores = [float(r.get("code_score") or 0) for r in all_test_results]
+        median_score = float(statistics.median(scores)) if scores else 0.0
+        base = all_test_results[0]
+        base["tries_results"] = [
+            copy.deepcopy(
+                {
+                    k: v
+                    for k, v in r.items()
+                    if k not in ("tries_results", "code_score_median", "code_score_best", "response")
+                }
+            )
+            for r in all_test_results
+        ]
+        base["code_score_median"] = median_score
+        base["code_score_best"] = float(max(scores)) if scores else 0.0
+        base["score"] = int(median_score)
+        base["code_score"] = float(statistics.median(code_scores)) if code_scores else 0.0
+        base["success"] = base["score"] >= 50
+        # A crashed or timed-out run stays a failure in the aggregate
+        # whatever its score.
+        if any(r.get("timed_out") or r.get("gameplay_crash") for r in all_test_results):
+            base["success"] = False
+        if "functional_pass" in base:
+            base["functional_pass"] = base["success"]
+        return base
 
     def _score_test(self, test: dict, result: dict) -> int:
         """Return a unified 0-100 score for any test type.
