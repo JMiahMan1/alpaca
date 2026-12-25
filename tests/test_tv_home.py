@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import urllib.request
 
 import pytest
-from flask import Flask
 from werkzeug.serving import make_server
 
 pytestmark = pytest.mark.own_service  # opens a local socket (the arcade under test)
@@ -22,7 +23,6 @@ def _get_tv_home_client():
     """Create a test client for the arcade app."""
     server = make_server("127.0.0.1", 0, arcade_app.app, threaded=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    import urllib.request
     base = f"http://127.0.0.1:{server.server_port}"
     return base, server
 
@@ -85,7 +85,7 @@ def test_tv_home_with_jubilee_room():
     base, server = _get_tv_home_client()
     try:
         # Create a jubilee room
-        code = jubilee._pick_code_unlocked()
+        jubilee._pick_code_unlocked()
         # Join the room to make it active
         html = _page_html(base)
         rooms = _extract_rooms(html)
@@ -97,12 +97,12 @@ def test_tv_home_with_jubilee_room():
 
 def test_tv_home_multiple_rooms():
     """With multiple active rooms, a list should be shown."""
-    from arcade import party, jubilee
+    from arcade import jubilee, party
 
     base, server = _get_tv_home_client()
     try:
         # Create a party room
-        party_code = party.new_room("p1", "P1", "")
+        party.new_room("p1", "P1", "")
         # Create a jubilee room
         jubilee_code = jubilee._pick_code_unlocked()
         jubilee._new_player("j1", "J1", "ark", None)

@@ -2021,7 +2021,6 @@ def tv_home_page():
     network was away. Sizes as in party_tv.html (rem from the largest 16:9 frame);
     plain JavaScript that a 2018 TV browser runs (no optional chaining, no :has).
     """
-    clean_code = party._clean_code("")
     # Gather active rooms from both party and jubilee
     active_party = party.list_active_rooms()
     active_jubilee = jubilee.list_open_rooms()
