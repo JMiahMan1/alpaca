@@ -10,10 +10,12 @@
   play with the remote, against a phone or the computer. ES5 and flexbox, see tv_stage.js.
 -->
 <style>
+  @font-face { font-family: "Baloo"; font-weight: 100 700; src: url("/static/fonts/baloo2-600.woff2") format("woff2"); font-display: swap; }
+  @font-face { font-family: "Baloo"; font-weight: 800 900; src: url("/static/fonts/baloo2-800.woff2") format("woff2"); font-display: swap; }
   html { font-size: 10vh; }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; overflow: hidden; background: #1a100b; color: #fff6e8;
-    font-family: "Trebuchet MS", "LG Smart UI", Roboto, Arial, sans-serif; }
+    font-family: "Baloo", "Trebuchet MS", "LG Smart UI", Roboto, Arial, sans-serif; }
   body { font-size: .3rem; background: radial-gradient(ellipse at 62% 45%, #6b4630 0%, #3a2418 48%, #1a100b 100%); }
   [hidden] { display: none !important; }
   #frame { position: absolute; left: 50%; top: 50%; width: 17.778rem; height: 10rem; margin: -5rem 0 0 -8.889rem; }
@@ -87,7 +89,7 @@
   "use strict";
   var S = window.TVStage, $ = S.$, esc = S.esc;
   var CODE = "__ROOM_CODE__", ROOM = "/api/checkers/rooms/" + encodeURIComponent(CODE), SQ = 1.05;
-  var room = null, chips = {}, seen = -1, match = 0, queue = [], moving = false, S.playing(); fails = 0, gone = 0, sent = false;
+  var room = null, chips = {}, seen = -1, match = 0, queue = [], moving = false, fails = 0, gone = 0, sent = false;
   var pid = "", picked = -1, cursor = -1, leaving = false, over = "", shown = "";
   var board = $("board"), squares = [], cursorBox = document.createElement("div");
   S.volume = 0.8;
@@ -320,6 +322,7 @@
       again = false;
       if (d && d.success) {
         fails = gone = 0;
+        S.playing();
         $("away").hidden = true;
         // An answer that left before our own move must not take it back.
         if (!sent && (seen < 0 || d.room.match_no !== match || d.room.history_len >= seen)) take(d.room);

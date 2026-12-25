@@ -225,6 +225,9 @@ def main():
 
       frame.addEventListener("load", function () { frame.focus(); });
       window.addEventListener("focus", function () { if (!frame.hidden) frame.focus(); });
+      // A key that lands here was meant for the page in the frame.
+      document.addEventListener("keydown", function () { if (!frame.hidden) frame.focus(); });
+      document.addEventListener("visibilitychange", function () { if (!document.hidden && !frame.hidden) frame.focus(); });
       // Back on the page's first screen: the page itself cannot close the app.
       window.addEventListener("message", function (event) {
         if (event.origin !== new URL(SERVER).origin || !event.data) return;

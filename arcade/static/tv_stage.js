@@ -193,6 +193,12 @@
     if (onKey && onKey(name)) e.preventDefault();
     else if (name === "back" && S.inApp) { e.preventDefault(); S.leave(); }
   });
+  /* The remote's keys go to the page that has the focus, and in the TV's app this page sits in a frame of
+     the app's own page. When that one has the focus (after the screensaver, a TV that woke up, an app
+     that came back) nobody hears the remote: the game list stood there and could not be used. A page
+     without the focus takes it back; one whose own game frame has it still counts as having it. */
+  S.keepFocus = function () { if (!document.hidden && !document.hasFocus()) window.focus(); };
+  if (S.inApp && S.isTv) setInterval(S.keepFocus, 400);
   /* A game goes back to the TV home, the TV home asks the app to close. */
   /* A game is on the screen: keep it lit. The LG app hears it and answers the TV (build_webos_app.py);
      Samsung and other browsers have a call of their own. Every game page says it with each look at its room. */
