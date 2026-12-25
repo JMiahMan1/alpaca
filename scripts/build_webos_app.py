@@ -15,16 +15,17 @@ The app package:
 """
 
 import hashlib
+import json
 import os
 import sys
 import tarfile
+import tempfile
 from pathlib import Path
 
 
 def main():
     # Resolve paths relative to the repo root
     repo_root = Path(__file__).resolve().parent.parent
-    arcade_dir = repo_root / "arcade"
     data_dir = repo_root / "data"
 
     # Determine the server address: use build-time arg or environment
@@ -32,9 +33,16 @@ def main():
     if len(sys.argv) > 1:
         server_addr = sys.argv[1]
 
-    # Build index.html that opens /tv-home
-    tv_home_url = server_addr or "http://localhost:5001/tv-home"
-    index_html = f"""<!doctype html>
+    # Use a temp directory for all build artifacts so nothing touches the
+    # arcade source tree.
+    build_dir = Path(tempfile.mkdtemp(prefix="webos-build-"))
+    try:
+        tv_home_url = server_addr or "http://localhost:5001/tv-home"
+
+        # Build index.html that opens /tv-home at the build-time address,
+        # falls back to launch parameters, retries while unreachable,
+        # and quits on the back key (code 461).
+        index_html = f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -99,19 +107,32 @@ def main():
 </body>
 </html>"""
 
-    # Write index.html
-    index_path = arcade_dir / "templates" / "index.html"
-    index_path.write_text(index_html, encoding="utf-8")
-    print(f"Wrote {index_path}")
+        index_path = build_dir / "index.html"
+        index_path.write_text(index_html, encoding="utf-8")
+        print(f"Wrote {index_path}")
 
-    # Create icon (simple placeholder: 256x256 XPM or PNG-ish data)
-    # webOS expects icons in various sizes; we create a minimal PPM-based icon data
-    icon_dir = arcade_dir / "icons"
-    icon_dir.mkdir(exist_ok=True)
-    icon_path = icon_dir / "icon.xpm"
-    if not icon_path.exists():
-        # Create a simple 128x128 icon (XPM format webOS can use)
-        xpm_data = '''/* XPM */
+        # Create appinfo.json (webOS app metadata)
+        appinfo = {
+            "id": "com.alpaca.familygames",
+            "type": "web",
+            "main": "index.html",
+            "title": "Family Games",
+            "icon": "icon.xpm",
+            "handleRelaunch": True,
+            "disableBackHistoryAPI": True,
+            "resolution": "1920x1080",
+        }
+        appinfo_path = build_dir / "appinfo.json"
+        appinfo_path.write_text(json.dumps(appinfo, indent=2), encoding="utf-8")
+        print(f"Wrote {appinfo_path}")
+
+        # Create icons directory and icon file
+        icon_dir = build_dir / "icons"
+        icon_dir.mkdir(exist_ok=True)
+        icon_path = icon_dir / "icon.xpm"
+        if not icon_path.exists():
+            # Create a simple 32x32 icon (XPM format webOS can use)
+            xpm_data = '''/* XPM */
 static char * icon_xpm[] = {
 "32 32 3 1",
 ". c #FFFFFF",
@@ -190,18 +211,17 @@ static char * icon_xpm[] = {
 "                                                                  ................",
 "                                                                  ................,
 "}};'''
-        icon_path.write_text(xpm_data, encoding="utf-8")
-        print(f"Wrote {icon_path} (placeholder XPM icon)")
+            icon_path.write_text(xpm_data, encoding="utf-8")
+            print(f"Wrote {icon_path} (placeholder XPM icon)")
 
-    # Build data.tar.gz contents
-    # We need: debian-binary (version string), control.tar.gz (meta), data.tar.gz (app files)
-    debian_binary = "2.0\n"
-    debian_path = arcade_dir / "debian-binary"
-    debian_path.write_text(debian_binary, encoding="utf-8")
+        # debian-binary
+        debian_binary = "2.0\n"
+        debian_path = build_dir / "debian-binary"
+        debian_path.write_text(debian_binary, encoding="utf-8")
 
-    # Create control.tar.gz with simple control file
-    control_path = arcade_dir / "control"
-    control_content = """Package: family-games
+        # control.tar.gz
+        control_path = build_dir / "control"
+        control_content = """Package: com.alpaca.familygames
 Version: 1.0
 Section: games/published
 Priority: optional
@@ -209,47 +229,44 @@ Architecture: mips64el
 Maintainer: Alpaca <alpaca@example.com>
 Description: Family Games TV - Parable Party and Jubilee!
 """
-    control_path.write_text(control_content, encoding="utf-8")
+        control_path.write_text(control_content, encoding="utf-8")
 
-    # Create control.tar.gz
-    control_tar_gz_path = arcade_dir / "control.tar.gz"
-    with tarfile.open(control_tar_gz_path, "w:gz") as tar:
-        tar.add(control_path, arcname="control")
+        control_tar_gz_path = build_dir / "control.tar.gz"
+        with tarfile.open(control_tar_gz_path, "w:gz") as tar:
+            tar.add(control_path, arcname="control")
 
-    # Create data.tar.gz with the app files
-    data_tar_gz_path = arcade_dir / "data.tar.gz"
-    with tarfile.open(data_tar_gz_path, "w:gz") as tar:
-        # Add debian-binary
-        tar.add(debian_path, arcname="debian-binary")
-        # Add control.tar.gz (we add it as control.tar but the ipk expects data.tar.gz)
-        # Actually in ipk format: debian-binary + control.tar.gz + data.tar.gz
-        # We already have control.tar.gz separate; data.tar.gz contains the app
-        tar.add(index_path, arcname="opt/alt/web/family-games/index.html")
-        tar.add(icon_path, arcname="opt/alt/web/family-games/icon.xpm")
+        # data.tar.gz
+        data_tar_gz_path = build_dir / "data.tar.gz"
+        with tarfile.open(data_tar_gz_path, "w:gz") as tar:
+            tar.add(debian_path, arcname="debian-binary")
+            tar.add(index_path, arcname="opt/alt/web/family-games/index.html")
+            tar.add(appinfo_path, arcname="opt/alt/web/family-games/appinfo.json")
+            tar.add(icon_path, arcname="opt/alt/web/family-games/icons/icon.xpm")
 
-    # Build the .ipk: ar archive with debian-binary, control.tar.gz, data.tar.gz
-    ipk_path = data_dir / "family-games.ipk"
-    with open(ipk_path, "wb") as ipk_file:
-        # Add debian-binary
-        with open(debian_path, "rb") as db:
-            ipk_file.write(db.read())
-        # Add control.tar.gz
-        with open(control_tar_gz_path, "rb") as ct:
-            ipk_file.write(ct.read())
-        # Add data.tar.gz
-        with open(data_tar_gz_path, "rb") as dt:
-            ipk_file.write(dt.read())
+        # Build the .ipk: ar archive with debian-binary, control.tar.gz, data.tar.gz
+        ipk_path = data_dir / "family-games.ipk"
+        with open(ipk_path, "wb") as ipk_file:
+            with open(debian_path, "rb") as db:
+                ipk_file.write(db.read())
+            with open(control_tar_gz_path, "rb") as ct:
+                ipk_file.write(ct.read())
+            with open(data_tar_gz_path, "rb") as dt:
+                ipk_file.write(dt.read())
 
-    # Calculate checksums
-    with open(ipk_path, "rb") as f:
-        content_md5 = hashlib.md5(f.read()).hexdigest()
+        # Calculate checksums
+        with open(ipk_path, "rb") as f:
+            content_md5 = hashlib.md5(f.read()).hexdigest()
 
-    print(f"Built {ipk_path}")
-    print(f"IPK MD5: {content_md5}")
-    print()
-    print("To install on webOS Developer Mode (port 9922):")
-    print("  ipk install family-games.ipk")
-    print("Developer Mode time must be extended or LG removes the app.")
+        print(f"Built {ipk_path}")
+        print(f"IPK MD5: {content_md5}")
+        print()
+        print("To install on webOS Developer Mode (port 9922):")
+        print("  ipk install family-games.ipk")
+        print("Developer Mode time must be extended or LG removes the app.")
+    finally:
+        import shutil
+
+        shutil.rmtree(build_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
