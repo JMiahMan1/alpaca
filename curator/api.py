@@ -3758,9 +3758,28 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             job_id,
             "AI_REVIEW_FINDINGS",
             {"reviewer_model": reviewer_model, "verdict": verdict["verdict"], "summary": summary, "issues": issues,
-             "seconds": verdict.get("seconds")},
+             "seconds": verdict.get("seconds"), "commit_sha": commit_sha},
+        )
+        return self._after_findings(
+            job, reviewer_model, {**verdict, "issues": issues, "summary": summary}, commit_sha,
+            auto_fixup=auto_fixup, max_fixup_rounds=max_fixup_rounds, on_queue_fixup=on_queue_fixup, review_dir=review_dir,
         )
 
+    def _after_findings(
+        self,
+        job: dict[str, Any],
+        reviewer_model: str,
+        verdict: dict[str, Any],
+        commit_sha: str,
+        *,
+        auto_fixup: bool,
+        max_fixup_rounds: int,
+        on_queue_fixup: Callable[..., Any] | None,
+        review_dir: str,
+    ) -> dict[str, Any]:
+        """What follows on record findings: a correction, a new approach, or a person."""
+        job_id, worktree = str(job["id"]), str(job.get("worktree") or "")
+        issues, summary = verdict.get("issues") or [], verdict.get("summary") or ""
         turned_back = turned_back_counts(self.store, worktree).get(worktree, 0)
         if auto_fixup and turned_back >= stop_at():
             return self._stop_going_round(job, reviewer_model, turned_back, issues)
@@ -3805,6 +3824,8 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             }
 
         # Escalate to human review: leave in awaiting_review with issues attached.
+        if auto_fixup:
+            self.store.append_event(job_id, "AI_REVIEW_LEFT", {"job_id": job_id, "rounds": prior_rounds})
         return {
             "status": "issues_noted",
             "reviewer_model": reviewer_model,
@@ -3978,6 +3999,16 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             )
             if not ctx["diff"] and not has_worktree_commit:
                 return {"status": "no_diff_available", "reviewer_model": None}
+
+            left = self_recovery.unanswered_findings(self.store, job_id) if auto_fixup else None
+            if left is not None and str(left.get("commit_sha") or commit_sha) == commit_sha:
+                # A restart came between the findings and what follows on them: the review itself is done.
+                reviewer_model = str(left.get("reviewer_model") or "")
+                self.store.append_event(job_id, "AI_REVIEW_RESUMED", {"job_id": job_id, "reviewer_model": reviewer_model})
+                return self._after_findings(
+                    job, reviewer_model, left, commit_sha, auto_fixup=auto_fixup, max_fixup_rounds=max_fixup_rounds,
+                    on_queue_fixup=on_queue_fixup, review_dir=effective_worktree,
+                )
 
             # Parse project-defined check results from the job row (if present).
             checks: list[dict[str, Any]] = []

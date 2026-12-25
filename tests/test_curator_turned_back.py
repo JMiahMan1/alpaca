@@ -218,3 +218,24 @@ def test_the_question_asks_for_the_cause_and_not_for_another_review():
 def test_reading_the_answer(raw, points):
     found = parse_diagnosis(raw)
     assert (found["next_work"] if found else None) == points
+
+
+def test_a_restart_while_the_cause_is_looked_for_loses_nothing(work, monkeypatch):
+    """The curator restarted between the findings and the next step: the job then waited for ever."""
+    from curator import self_recovery
+
+    class Restart(BaseException):
+        pass
+
+    def stopped(*_args, **_kwargs):
+        raise Restart
+
+    work.review(2)
+    with monkeypatch.context() as gone, pytest.raises(Restart):
+        gone.setattr(CuratorAPI, "_change_the_approach", stopped)
+        work.review()
+    assert self_recovery.unanswered_findings(work.store, "job_x") is not None
+    reviews = work.store.fetchone("SELECT COUNT(*) AS n FROM reviews")["n"]
+    assert work.review()["diagnosis"] is True
+    assert work.store.fetchone("SELECT COUNT(*) AS n FROM reviews")["n"] == reviews, "the review itself is not done twice"
+    assert self_recovery.unanswered_findings(work.store, "job_x") is None

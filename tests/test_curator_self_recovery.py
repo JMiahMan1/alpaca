@@ -139,6 +139,12 @@ def test_a_finished_job_is_reviewed_until_somebody_judged_it(world):
     assert not sr.needs_review(store, row, NOW)
     assert sr.needs_review(store, row, NOW + sr.REVIEW_RETRY_S)
     event("AI_REVIEW_FINDINGS", NOW - 10)
+    assert not sr.needs_review(store, row, NOW)
+    # Nothing followed on them: a restart came in between, so they are taken up again.
+    assert sr.needs_review(store, row, NOW + sr.REVIEW_FIRST_WAIT_S)
+    event("AI_REVIEW_RESUMED", NOW - 5)
+    assert not sr.needs_review(store, row, NOW)
+    event("AI_REVIEW_LEFT", NOW - 5)
     assert not sr.needs_review(store, row, NOW + sr.REVIEW_RETRY_S)
     event("ATTEMPT_STARTED", NOW - 5)
     assert sr.needs_review(store, row, NOW)
@@ -220,3 +226,17 @@ def test_full_reviewers_do_not_use_up_the_tries_of_a_review(world):
     for _ in range(sr.MAX_REVIEW_RETRIES):
         event("AI_REVIEW_EXHAUSTED", NOW - 70000)
     assert not sr.needs_review(store, row, NOW)
+
+
+def test_a_job_sent_on_by_a_person_starts_counting_anew(world):
+    """Three tries before the new round made it wait two hours for the first try after it."""
+    store, job, event, *_ = world
+    row = job(state="failed")
+    for _ in range(sr.max_recoveries()):
+        event("JOB_RECOVERED", NOW - 9000)
+    event("RECOVERY_EXHAUSTED", NOW - 8000)
+    event("REVIEW_VERDICT", NOW - 500, verdict="send_back")
+    event("FAILED", NOW - 120, reason="a writer is still active in the worktree after an interrupt")
+    found = decide(store, row)
+    assert (found.action, found.tries) == ("continue", 0)
+    assert not sr.stop_status(store, row, NOW, alive=lambda _job: False)["asks_person"]
