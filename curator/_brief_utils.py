@@ -69,20 +69,27 @@ def extract_numbered_points(brief_path: str) -> list[str]:
     return _iter_numbered_points(brief_path)
 
 
-def format_step_points(points: list[str], start_idx: int, end_idx: int) -> str:
-    """Format a subset of points for display to the worker.
+def format_step_points(
+    points: list[str],
+    *,
+    step: int,
+    total_steps: int,
+    step_start: int,
+    step_end: int,
+) -> str:
+    """Format the current step's points as the worker instruction.
 
-    Returns a string showing the points in the current step and a note
-    about remaining points.
+    This is the single formatter used by the supervisor so tests and the real
+    prompt stay in sync.
     """
-    current_points = points[start_idx:end_idx]
-    remaining = points[end_idx:] if end_idx < len(points) else []
-
-    lines = [f"Points {start_idx + 1} to {min(end_idx, len(points))} of {len(points)}:"]
-    for i, point in enumerate(current_points, start=start_idx + 1):
-        lines.append(f"  {i}. {point}")
-
+    num_points = len(points)
+    current_points = points[step_start - 1 : step_end]
+    remaining = points[step_end:]
+    lines = [f"Do points {step_start} to {step_end} of {num_points} now, only these; the rest comes next."]
+    for index, point in enumerate(current_points, start=step_start):
+        lines.append(f"  {index}. {point}")
     if remaining:
-        lines.append(f"\n{len(remaining)} more points come next step.")
-
-    return "\n".join(lines)
+        lines.append(f"{len(remaining)} more points come next step.")
+    else:
+        lines.append("This is the last step.")
+    return f" **Step {step} of {total_steps}:** " + " ".join(lines)

@@ -93,24 +93,27 @@ class TestFormatStepPoints:
         """3 points should format as one step with no remaining."""
         brief = _make_brief(tmp_path, ["point A", "point B", "point C"])
         points = extract_numbered_points(str(brief))
-        formatted = format_step_points(points, start_idx=0, end_idx=3)
-        assert "Points 1 to 3 of 3:" in formatted
-        assert "0 more points come next step" not in formatted
+        formatted = format_step_points(points, step=1, total_steps=1, step_start=1, step_end=3)
+        assert "Step 1 of 1" in formatted
+        assert "points 1 to 3 of 3" in formatted
+        assert "This is the last step." in formatted
 
     def test_eight_points_step1(self, tmp_path):
         """8 points step 1: points 1-3, 5 remaining."""
         brief = _make_brief(tmp_path, [f"point {i}" for i in range(8)])
         points = extract_numbered_points(str(brief))
-        formatted = format_step_points(points, start_idx=0, end_idx=3)
-        assert "Points 1 to 3 of 8:" in formatted
+        formatted = format_step_points(points, step=1, total_steps=3, step_start=1, step_end=3)
+        assert "Step 1 of 3" in formatted
+        assert "points 1 to 3 of 8" in formatted
         assert "5 more points come next step" in formatted
 
     def test_eight_points_step2(self, tmp_path):
         """8 points step 2: points 4-6, 2 remaining."""
         brief = _make_brief(tmp_path, [f"point {i}" for i in range(8)])
         points = extract_numbered_points(str(brief))
-        formatted = format_step_points(points, start_idx=3, end_idx=6)
-        assert "Points 4 to 6 of 8:" in formatted
+        formatted = format_step_points(points, step=2, total_steps=3, step_start=4, step_end=6)
+        assert "Step 2 of 3" in formatted
+        assert "points 4 to 6 of 8" in formatted
         assert "2 more points come next step" in formatted
 
 
@@ -223,13 +226,16 @@ class TestBuildFixupBriefFindingsStepSplitting:
         total_steps = (len(points) + step_size - 1) // step_size
         assert total_steps == 4
         # Worker is told points 1-3, 4-6, 7-9, 10-11
-        assert "issue 1" in format_step_points(points, 0, 3)
-        assert "issue 3" in format_step_points(points, 0, 3)
-        assert "issue 4" in format_step_points(points, 3, 6)
-        assert "issue 6" in format_step_points(points, 3, 6)
-        assert "issue 7" in format_step_points(points, 6, 9)
-        assert "issue 9" in format_step_points(points, 6, 9)
-        last = format_step_points(points, 9, 11)
+        step1 = format_step_points(points, step=1, total_steps=4, step_start=1, step_end=3)
+        step2 = format_step_points(points, step=2, total_steps=4, step_start=4, step_end=6)
+        step3 = format_step_points(points, step=3, total_steps=4, step_start=7, step_end=9)
+        last = format_step_points(points, step=4, total_steps=4, step_start=10, step_end=11)
+        assert "issue 1" in step1
+        assert "issue 3" in step1
+        assert "issue 4" in step2
+        assert "issue 6" in step2
+        assert "issue 7" in step3
+        assert "issue 9" in step3
         assert "issue 10" in last
         assert "issue 11" in last
         # The original brief's 6 numbered points are NOT counted
@@ -286,10 +292,10 @@ class TestBuildFixupBriefFindingsStepSplitting:
         assert total == 4
 
         # After reset to step 1, worker is told 1-3, 4-6, 7-9, 10-11
-        assert "Points 1 to 3 of 11:" in format_step_points(points, 0, 3)
-        assert "Points 4 to 6 of 11:" in format_step_points(points, 3, 6)
-        assert "Points 7 to 9 of 11:" in format_step_points(points, 6, 9)
-        assert "Points 10 to 11 of 11:" in format_step_points(points, 9, 11)
+        assert "points 1 to 3 of 11" in format_step_points(points, step=1, total_steps=4, step_start=1, step_end=3)
+        assert "points 4 to 6 of 11" in format_step_points(points, step=2, total_steps=4, step_start=4, step_end=6)
+        assert "points 7 to 9 of 11" in format_step_points(points, step=3, total_steps=4, step_start=7, step_end=9)
+        assert "points 10 to 11 of 11" in format_step_points(points, step=4, total_steps=4, step_start=10, step_end=11)
 
         # Simulate the job being reset to step 1 (as queue_fixup now does)
         # then step through: step 1 shows 1-3 etc.

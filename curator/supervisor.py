@@ -27,7 +27,13 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from ._brief_utils import DEFAULT_STEP_SIZE, STEP_SIZE_ENV, STEP_SIZE_SETTING_KEY, extract_numbered_points
+from ._brief_utils import (
+    DEFAULT_STEP_SIZE,
+    STEP_SIZE_ENV,
+    STEP_SIZE_SETTING_KEY,
+    extract_numbered_points,
+    format_step_points,
+)
 from .checks import (
     detect_test_failure_in_report,
     match_checks,
@@ -428,21 +434,13 @@ def _step_instruction(brief_path: str, job: dict[str, Any] | None, store: Any = 
     if window is None or window["total"] <= 1:
         return ""
     points = extract_numbered_points(brief_path)
-    step = window["step"]
-    total = window["total"]
-    step_start = window["step_start"]
-    step_end = window["step_end"]
-    num_points = window["num_points"]
-    current_points = points[step_start - 1 : step_end]
-    remaining = points[step_end:]
-    lines = [f"Do points {step_start} to {step_end} of {num_points} now, only these; the rest comes next."]
-    for index, point in enumerate(current_points, start=step_start):
-        lines.append(f"  {index}. {point}")
-    if remaining:
-        lines.append(f"{len(remaining)} more points come next step.")
-    else:
-        lines.append("This is the last step.")
-    return f" **Step {step} of {total}:** " + " ".join(lines)
+    return format_step_points(
+        points,
+        step=window["step"],
+        total_steps=window["total"],
+        step_start=window["step_start"],
+        step_end=window["step_end"],
+    )
 
 
 #: Checklist statuses that are the absence of evidence, not evidence.
