@@ -99,21 +99,24 @@ This document covers the family game hub, Checkers, Jubilee!, and the TV party g
 
 ### Building and installing the webOS app
 
-`scripts/build_webos_app.py` builds an installable `.ipk` file in plain Python, without LG's tools:
+`scripts/build_webos_app.py` builds an installable `.ipk` file in plain Python, without LG's tools. The argument is the arcade server's address (the page inside opens `/tv-home` on it):
 
 ```
 WEBOS_SERVER_ADDR=http://localhost:5001 python scripts/build_webos_app.py
 ```
 or:
 ```
-python scripts/build_webos_app.py http://localhost:5001/tv-home
+python scripts/build_webos_app.py http://localhost:5001
 ```
 
-The app package contains:
+The `.ipk` is a real ar archive (`!<arch>` magic, 60-byte headers: debian-binary, control.tar.gz, data.tar.gz), built deterministically (fixed mtimes, so building twice gives the same bytes). `control` says `Architecture: all` and `Version: 1.0.0`, the same version as `appinfo.json`.
 
-- `appinfo.json`: type `web`, resolution `1920x1080`, `handleRelaunch: true`, `disableBackHistoryAPI: true`
-- `index.html`: opens `/tv-home` at the address given at build time, or the address in its launch parameters (`webOSLaunch` and `webOSRelaunch` events). Shows "Try again" while the server cannot be reached (retries every 15 s). Only addresses of the configured server are opened.
-- `icons/icon.xpm`: app icon, made by the script
+`data.tar.gz` holds the webOS layout:
+
+- `usr/palm/applications/com.alpaca.familygames/appinfo.json`: type `web`, resolution `1920x1080`, `handlesRelaunch: true`, `disableBackHistoryAPI: true`, `version` and `vendor` set, `icon: icon.png` and `largeIcon: largeIcon.png`
+- `usr/palm/applications/com.alpaca.familygames/index.html`: opens the server's `/tv-home` in a full-screen frame as soon as a probe picture answers. The probe is an `<img>` of the arcade's join QR (`/api/tv-home/join.svg`), since an app page has no web origin and an XHR would be refused by CORS. While the server cannot be reached it shows "Cannot reach server." with a "Try again" link and retries by itself every 15 s. Launch parameters are read from `webOSSystem.launchParams` (JSON text) at start and from `event.detail` at `webOSRelaunch`; only addresses of the configured server are opened.
+- `usr/palm/applications/com.alpaca.familygames/icon.png` (80x80) and `largeIcon.png` (130x130): drawn by the script with Pillow (LG takes PNG only)
+- `usr/palm/packages/com.alpaca.familygames/packageinfo.json`: app id, `loc_name`, `package_type: app`, vendor, version
 
 Installing on webOS via Developer Mode:
 
