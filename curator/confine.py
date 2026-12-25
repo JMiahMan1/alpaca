@@ -380,6 +380,11 @@ def main() -> int:
     if job_folder is not None and not _landlock_confine(job_folder) and confinement_status()["available"]:
         print(f"curator: writing outside {job_folder} could not be blocked for this command", file=sys.stderr)
 
+    if job_folder is not None:
+        # A job on Curator runs Curator's tests, and those must never steer the service that runs the jobs:
+        # they interrupted every review at work (Dec 2026). Here for the folders whose tests do not know yet.
+        os.environ["OPENCODE_BIN"] = "/nonexistent/opencode"
+
     # The real bash with all arguments unchanged ("-c", "<command>"); never joined or split again.
     os.execv("/bin/bash", ["/bin/bash", *args])
 
