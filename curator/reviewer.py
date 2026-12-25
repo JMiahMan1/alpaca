@@ -295,7 +295,7 @@ def author_models(curator: Any, job: dict[str, Any]) -> set[str]:
     model approved its own work). What an earlier review has seen is no longer unread work: with every
     model of every round counted, a long job had no good reviewer left and waited for weak ones.
     """
-    models = {_author_model(curator, job)} - {""}
+    models: set[str] = set()
     store = getattr(curator, "store", None)
     if store is not None and job.get("id"):
         rows = store.fetchall(
@@ -304,8 +304,9 @@ def author_models(curator: Any, job: dict[str, Any]) -> set[str]:
             " FROM job_events WHERE job_id=? AND type='AI_REVIEW_FINDINGS'), 0)",
             (job["id"], job["id"]),
         )
-        models |= {str(row["native_id"]) for row in rows if row["native_id"]}
-    return models
+        models = {str(row["native_id"]) for row in rows if row["native_id"]}
+    # The job's main model is the one with the most tries, also when none of them led to anything.
+    return models or {_author_model(curator, job)} - {""}
 
 
 def takeover_from_events(store: Any, job_id: str) -> dict[str, Any] | None:
