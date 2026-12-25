@@ -111,7 +111,7 @@ def test_interrupted_and_provider_attempts_never_count(store):
     attempt(store, "j1", "r", 30, "ok", tokens_out=300)  # finished
     attempt(store, "j2", "r", 99, None, running=True)  # interrupted: not counted
     attempt(store, "j3", "r", 5, "rate_limited")  # provider limit: not counted
-    attempt(store, "j4", "r", 70, "ok", days_ago=40)  # outside 30-day default? period all: counts
+    attempt(store, "j4", "r", 70, "ok", days_ago=40)  # period=all includes j4 at 40 days ago
     attempt(store, "j5", "r", 40, "stalled")  # not finished: not counted
 
     stats = model_stats(store, period="all", now_epoch=NOW.timestamp())
@@ -119,6 +119,7 @@ def test_interrupted_and_provider_attempts_never_count(store):
     # j1 and j4 are finished (period=all includes j4 at 40 days ago). j4 has no
     # tokens, so only j1's 300 tokens count across 30+70 minutes = 6000s.
     assert r.finished_jobs == 2.0
+    assert r.jobs_worked == 2
     assert r.tokens_per_second == round(300 / (30 * 60 + 70 * 60), 4)
 
 
@@ -185,6 +186,49 @@ def test_min_jobs_to_win_is_a_named_constant():
     assert MIN_JOBS_TO_WIN >= 1
 
 
+def test_jobs_worked_not_fractional_share_controls_eligibility(store):
+    seed_route(store, "a", native_id="nvidia/acme/quick-30b")
+    seed_route(store, "b", native_id="opencode/steady-free")
+    seed_route(store, "c", native_id="opencode/tiny-free")
+    # Model a works on 3 jobs but owns only a small share of each (1 token vs 9).
+    # Its fractional finished_jobs is 0.3, but it worked on 3 jobs: eligible.
+    for index in range(3):
+        attempt(store, f"j{index}", "a", 10, "ok", tokens_out=1)
+        attempt(store, f"j{index}", "b", 50, "ok", tokens_out=9)
+        review(store, f"j{index}", 1, REVIEW_PASSED, "b", days_ago=0.3)
+    # Model c worked on only 1 job but had full share: not eligible.
+    attempt(store, "j3", "c", 5, "ok", tokens_out=100)
+    review(store, "j3", 1, REVIEW_PASSED, "b", days_ago=0.3)
+
+    stats = model_stats(store, period="all", now_epoch=NOW.timestamp())
+    quick = stats["quick-30b"]
+    tiny = stats["tiny"]
+    assert quick.jobs_worked == 3
+    assert quick.finished_jobs == pytest.approx(0.3)
+    assert tiny.jobs_worked == 1
+    assert tiny.finished_jobs == pytest.approx(1.0)
+
+    result = winners(stats)
+    # quick-30b is eligible by jobs_worked (3) despite small share; tiny is not.
+    assert result["writer"]["model"] == "quick-30b"
+    assert result["writer"]["jobs"] == 3
+
+
+def test_confirmed_findings_deduped_per_job(store):
+    seed_route(store, "writer", native_id="nvidia/acme/quick-30b")
+    seed_route(store, "reviewer", native_id="opencode/steady-free")
+    attempt(store, "j0", "reviewer", 30, "ok", tokens_out=100)
+    # Same reviewer posts the same issue in two rounds on the same job, and the
+    # job is still not accepted: confirmed once, not twice.
+    attempt(store, "j1", "writer", 30, "ok")
+    review(store, "j1", 1, REVIEW_FAILED, "reviewer", days_ago=0.6)
+    review(store, "j1", 2, REVIEW_FAILED, "reviewer", days_ago=0.5)
+
+    stats = model_stats(store, period="all", now_epoch=NOW.timestamp())
+    r = stats["steady"]
+    assert r.findings_confirmed == 1
+
+
 def test_too_few_jobs_listed_but_cannot_win(store):
     seed_route(store, "a", native_id="nvidia/acme/quick-30b")
     seed_route(store, "b", native_id="opencode/steady-free")
@@ -220,7 +264,7 @@ def test_a_tie_picks_deterministically(store):
     assert result["writer"] is not None
     assert result["writer"]["model"] in ("quick-30b", "steady")
     assert result["writer"]["accuracy"] == 1.0
-    assert result["writer"]["jobs"] == 3.0
+    assert result["writer"]["jobs"] == 3
 
 
 def test_unknown_never_zero(store):

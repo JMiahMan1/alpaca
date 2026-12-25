@@ -123,6 +123,7 @@ def test_interrupted_and_provider_attempts_never_count(store, tmp_path):
     body = client(store, tmp_path).get("/api/models/ratings?period=all").json()
     models = {m["model"]: m for m in body["models"]}
     assert models["quick-30b"]["finished_jobs"] == 1.0
+    assert models["quick-30b"]["jobs_worked"] == 1
 
 
 def test_too_few_jobs_listed_but_cannot_win(store, tmp_path):
@@ -151,7 +152,7 @@ def test_a_tie_picks_deterministically(store, tmp_path):
     assert w is not None
     assert w["model"] in ("quick-30b", "steady")
     assert w["accuracy"] == 1.0
-    assert w["jobs"] == 3.0
+    assert w["jobs"] == 3
 
 
 def test_kind_filters_to_one_winner(store, tmp_path):

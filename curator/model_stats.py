@@ -60,6 +60,7 @@ class ModelStats:
     accuracy: float | str
     completeness: float | str
     findings_confirmed: int
+    jobs_worked: int = 0
     all_round_score: float | str = UNKNOWN
 
     def as_dict(self) -> dict[str, Any]:
@@ -69,6 +70,7 @@ class ModelStats:
             "median_time_to_finish_s": self.median_time_to_finish_s,
             "finished_jobs": round(self.finished_jobs, 4),
             "jobs": self.jobs,
+            "jobs_worked": self.jobs_worked,
             "accuracy": self.accuracy,
             "completeness": self.completeness,
             "findings_confirmed": self.findings_confirmed,
@@ -171,6 +173,7 @@ def model_stats(
     # for finished jobs, accuracy, and completeness.
     job_shares: dict[str, dict[str, float]] = {}
     model_finished_jobs: dict[str, float] = {}
+    model_jobs_worked: dict[str, int] = {}
     for job_id, by_model in job_model_tokens.items():
         total = sum(by_model.values())
         if total > 0:
@@ -181,6 +184,7 @@ def model_stats(
         job_shares[job_id] = shares
         for model, share in shares.items():
             model_finished_jobs[model] = model_finished_jobs.get(model, 0.0) + share
+            model_jobs_worked[model] = model_jobs_worked.get(model, 0) + 1
 
     stats: dict[str, ModelStats] = {}
     for model in set(base) | set(model_tokens):
@@ -191,6 +195,7 @@ def model_stats(
             median_time_to_finish_s=UNKNOWN,
             finished_jobs=model_finished_jobs.get(model, 0.0),
             jobs=record.jobs if record else 0,
+            jobs_worked=model_jobs_worked.get(model, 0),
             accuracy=UNKNOWN,
             completeness=UNKNOWN,
             findings_confirmed=0,
@@ -226,10 +231,9 @@ def model_stats(
     model_completeness_den: dict[str, float] = {}
     reviewer_issues: dict[str, int] = {}
     reviewer_confirmed: dict[str, int] = {}
-    for row in reviews:
-        reviewer = route_keys.get(str(row["reviewer_route_id"] or ""))
-        if reviewer is not None and row["decision"] == REVIEW_FAILED:
-            reviewer_issues[reviewer] = reviewer_issues.get(reviewer, 0) + 1
+    # Count issue findings per (reviewer, job) so a reviewer who re-posts the
+    # same finding in a later round is counted once for that job.
+    reviewer_issue_jobs: dict[str, set[str]] = {}
 
     for job_id, shares in job_shares.items():
         decision = job_latest_decision(job_id)
@@ -255,10 +259,13 @@ def model_stats(
         reviewer = route_keys.get(str(row["reviewer_route_id"] or ""))
         if reviewer is None:
             continue
-        # A finding is confirmed when the issue review is the final word on the
-        # job: no later review overturned it to accepted.
-        if job_latest_decision(str(row["job_id"])) == REVIEW_FAILED:
-            reviewer_confirmed[reviewer] = reviewer_confirmed.get(reviewer, 0) + 1
+        reviewer_issue_jobs.setdefault(reviewer, set()).add(str(row["job_id"]))
+
+    for reviewer, job_ids in reviewer_issue_jobs.items():
+        reviewer_issues[reviewer] = len(job_ids)
+        reviewer_confirmed[reviewer] = sum(
+            1 for job_id in job_ids if job_latest_decision(job_id) == REVIEW_FAILED
+        )
 
     for model, st in stats.items():
         den = model_accuracy_den.get(model, 0.0)
@@ -307,7 +314,7 @@ def _winner_entry(model: str | None, stats: dict[str, ModelStats], metric: str) 
     st = stats[model]
     return {
         "model": model,
-        "jobs": round(st.finished_jobs, 4),
+        "jobs": st.jobs_worked,
         metric: getattr(st, metric),
     }
 
@@ -324,7 +331,7 @@ def winners(
     model name, so the result is deterministic.
     """
     eligible = {
-        model: st for model, st in stats.items() if st.finished_jobs >= min_jobs
+        model: st for model, st in stats.items() if st.jobs_worked >= min_jobs
     }
 
     def accuracy_key(st: ModelStats) -> float | None:
@@ -342,18 +349,18 @@ def winners(
         return st.all_round_score if _known(st.all_round_score) else None
 
     def pick(key) -> str | None:
-        best: tuple[str, float, float] | None = None
+        best: tuple[str, float, int] | None = None
         for model in sorted(eligible):
             st = eligible[model]
             value = key(st)
             if value is None:
                 continue
             if best is None:
-                best = (model, value, st.finished_jobs)
+                best = (model, value, st.jobs_worked)
                 continue
             _, best_value, best_jobs = best
-            if value > best_value or (value == best_value and st.finished_jobs > best_jobs):
-                best = (model, value, st.finished_jobs)
+            if value > best_value or (value == best_value and st.jobs_worked > best_jobs):
+                best = (model, value, st.jobs_worked)
         return best[0] if best is not None else None
 
     return {

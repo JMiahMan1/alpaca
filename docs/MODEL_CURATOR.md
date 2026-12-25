@@ -544,7 +544,7 @@ Target: roster build **under 200 ms** with 1,200 routes and 50,000 attempts; tex
 
 A job that several models worked on counts for each by its share of the kept work (output tokens), not in full. Interrupted attempts and provider limits never count against a model. Unknown values are reported as `unknown`, never zero. The attempt counting is reused from `curator/scoring.py` (`job_track_record`) instead of being copied.
 
-Winners (best writer, best reviewer, fastest, best all round), each with the number of jobs behind it, are served by `GET /api/models/ratings?period=...&kind=...`. A model with fewer than `MIN_JOBS_TO_WIN` finished jobs is listed but cannot win. The all-round score is `0.5 * accuracy + 0.3 * speed + 0.2 * review`, each component 0-100: accuracy is finished work accepted without fixes, speed is faster-than-or-equal to the typical finish time, and review is the share of the model's issue findings that were confirmed. A model whose any component is unknown cannot win all round.
+Winners (best writer, best reviewer, fastest, best all round), each with the number of jobs behind it (jobs worked), are served by `GET /api/models/ratings?period=...&kind=...`. A model with fewer than `MIN_JOBS_TO_WIN` finished jobs is listed but cannot win; eligibility uses the number of jobs worked, not the share-weighted `finished_jobs` value. The all-round score is `0.5 * accuracy + 0.3 * speed + 0.2 * review`, each component 0-100: accuracy is finished work accepted without fixes, speed is faster-than-or-equal to the typical finish time, and review is the share of the model's issue findings that were confirmed. A model whose any component is unknown cannot win all round.
 
 ## 6. Routing policy and fallback
 
