@@ -33,6 +33,7 @@ from typing import Any
 
 from . import __version__
 from .api import HARNESS_NAMES, HARNESS_REGISTRY, CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
+from .cline_client import ClineClient
 from .events import event_line, event_payload
 from .harness import OpenCodeClient
 from .harnesses import REMINDER_HARNESSES
@@ -166,12 +167,12 @@ def build_api(
 ) -> CuratorAPI:
     store = store or Store(args.db)
     harness = OpenCodeClient()
-    # OpenCode stays the default harness; PI is registered for jobs that ask
-    # for it. Building a PiClient starts nothing: it only resolves paths.
+    # OpenCode stays the default harness; PI and Cline are registered for jobs
+    # that ask for them. Building a client starts nothing: it only resolves paths.
     return CuratorAPI(
         store,
         harness=harness,
-        harnesses={"opencode": harness, "pi": PiClient()},
+        harnesses={"opencode": harness, "pi": PiClient(), "cline": ClineClient()},
         printer=printer,
         on_event=on_event,
     )

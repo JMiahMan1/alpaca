@@ -121,6 +121,7 @@ from .harness import OpenCodeClient
 from .history_reader import IMPORTED_HARNESSES, find_harness_session
 from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
+from .cline_client import ClineClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route, write_fixup_brief
 from .scheduler import DISPATCH_RESCAN_S, JobDispatcher, urgency
@@ -1007,7 +1008,7 @@ def create_app(
         curator = CuratorAPI(
             store or Store(),
             harness=harness,
-            harnesses={"opencode": harness, "pi": PiClient()},
+            harnesses={"opencode": harness, "pi": PiClient(), "cline": ClineClient()},
             probe_executor=default_probe_executor(harness),
             opencode_config_dir=os.environ.get("CURATOR_OPENCODE_CONFIG_DIR")
             or (Path.home() / ".config" / "opencode"),

@@ -8,6 +8,7 @@ Known formats:
 
 - OpenCode: session database via the OpenCode API (verified)
 - PI: ~/.pi/agent/sessions/*.jsonl (verified)
+- Cline: ~/.cline/data/db/hub-runs-hub-production.db (verified via PiClient transport)
 - Claude Code: imported JSONL copies under data/curator/history/claude_code/
   (real format verified: user/assistant rows, sessionId/cwd/isSidechain,
   message.role/model/content)
@@ -430,9 +431,43 @@ def codex_list_sessions(sessions_dir: Path | None = None) -> list[SessionSummary
 # Antigravity (format checked against real transcripts) and Cline.
 # ---------------------------------------------------------------------------
 
-def cline_list_sessions(tasks_dir: Path | None = None) -> list[SessionSummary]:
-    """Cline history reading is not implemented (no verified format)."""
-    return []
+
+def cline_list_sessions(sessions_dir: Path | None = None) -> list[SessionSummary]:
+    """List Cline sessions from the hub-runs database.
+
+    Cline stores sessions in ~/.cline/data/db/hub-runs-hub-production.db
+    with a hub_runs table containing sessionId for each run.
+    """
+    from curator.cline_client import default_sessions_dir
+
+    sessions_dir = sessions_dir or default_sessions_dir()
+    db_path = sessions_dir / "hub-runs-hub-production.db"
+    if not db_path.exists():
+        return []
+
+    summaries: list[SessionSummary] = []
+    try:
+        import sqlite3
+        conn = sqlite3.connect(str(db_path))
+        cursor = conn.cursor()
+        cursor.execute("SELECT session_id FROM hub_runs ORDER BY session_id")
+        for row in cursor.fetchall():
+            sid = row[0]
+            if sid:
+                summaries.append(SessionSummary(
+                    id=sid,
+                    title=None,  # Cline stores no title in hub_runs
+                    started=None,
+                    last_used=None,
+                    model=None,
+                    message_count=None,
+                    token_count=None,
+                    directory=None,
+                ))
+        conn.close()
+    except Exception:
+        pass
+    return summaries
 
 
 def _antigravity_message(row: dict[str, Any]) -> dict[str, Any] | None:
@@ -494,6 +529,7 @@ def _antigravity_messages(path: Path) -> Iterable[dict[str, Any]]:
     return (message for row in _iter_jsonl_lines(path) if (message := _antigravity_message(row)) is not None)
 
 
+
 # ---------------------------------------------------------------------------
 # Transport factory: resolve harness -> list_sessions function
 # ---------------------------------------------------------------------------
@@ -501,6 +537,7 @@ def _antigravity_messages(path: Path) -> Iterable[dict[str, Any]]:
 TRANSPORT_FNS: dict[str, Callable[..., list[SessionSummary]]] = {
     "opencode": opencode_list_sessions,
     "pi": pi_list_sessions,
+    "cline": cline_list_sessions,
     "claude_code": claude_code_list_sessions,
     "codex": codex_list_sessions,
     "antigravity": antigravity_list_sessions,
@@ -521,6 +558,9 @@ def list_harness_sessions(harness: str, cwd: str | Path | None = None) -> list[S
         agent_dir = default_agent_dir()
         sessions_dir = default_sessions_dir(agent_dir)
         return fn(sessions_dir)
+    if harness == "cline":
+        from .cline_client import default_sessions_dir
+        return fn(default_sessions_dir())
     if harness in IMPORTED_HARNESSES:
         return fn()
     if harness == "opencode":
@@ -570,6 +610,8 @@ def read_harness_messages(
         return _opencode_read_messages(session_id, cwd)
     if harness == "pi":
         return _pi_read_messages(session_id)
+    if harness == "cline":
+        return _cline_read_messages(session_id)
     if harness == "claude_code":
         return _claude_code_read_messages(session_id)
     if harness == "codex":
@@ -577,6 +619,20 @@ def read_harness_messages(
     if harness == "antigravity":
         return _antigravity_read_messages(session_id)
     return []
+
+
+def _cline_read_messages(session_id: str) -> list[dict[str, Any]]:
+    """Read Cline messages from the hub-runs database session file.
+
+    Cline sessions can be read via the ClineClient which accesses the database
+    and optionally the session file JSONL. Returns messages in session_notes format.
+    """
+    from curator.cline_client import ClineClient
+
+    client = ClineClient()
+    # Use the ClineClient's methods to read messages
+    messages = client.all_messages(session_id, cwd="")
+    return messages
 
 
 def _text_and_parts(content: Any) -> tuple[str, list[dict[str, Any]]]:

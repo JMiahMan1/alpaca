@@ -82,6 +82,8 @@ def _harness_name(harness: Any) -> str:
         return "opencode"
     if cls.startswith("Pi"):
         return "pi"
+    if cls.startswith("Cline"):
+        return "cline"
     return cls
 
 
