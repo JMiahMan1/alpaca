@@ -209,3 +209,31 @@ def test_low_power_mode_on_webos_flat_card_and_the_loop_sleeps(arcade_server, br
     page.wait_for_timeout(1500)
     assert page.evaluate("() => window.__frames") > before
     ctx.close()
+
+
+def test_a_trade_and_the_winner_are_shown_big_enough_for_the_whole_room(arcade_server, browser):
+    _, base = arcade_server
+    code, _ = _room()
+    room = jubilee._rooms[code]
+    page = browser.new_page(viewport={"width": 1280, "height": 720})
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(f"{base}/jubilee/tv/{code}")
+    page.wait_for_selector(".tvZoom > svg text", timeout=8000)
+    page.wait_for_timeout(400)
+    with jubilee._lock:
+        room["props"][1]["owner"], room["props"][39]["owner"] = 0, 1
+        side = {"cash": 0, "spaces": [], "jail_cards": 0}
+        jubilee._execute_trade(room, {"from": 0, "to": 1, "offer": {**side, "cash": 150, "spaces": [1]}, "ask": {**side, "spaces": [39]}})
+    page.wait_for_selector(".tvDeal", timeout=8000)
+    told = page.inner_text(".tvDeal")
+    assert "$150" in told and jubilee.SPACES[1]["name"] in told and jubilee.SPACES[39]["name"] in told
+    with jubilee._lock:
+        room["players"][0]["name"] = "Christopher Alexander"
+        room["winner"], room["status"], room["result"] = 0, "finished", "kingdom"
+    page.wait_for_selector(".podium", timeout=8000)
+    page.evaluate("() => document.getAnimations().forEach(a => { if (a.effect.getComputedTiming().endTime < Infinity) a.finish() })")
+    wide = page.evaluate("() => [...document.querySelectorAll('.finish *')].filter(e => e.clientWidth && e.scrollWidth > e.clientWidth + 2).map(e => e.textContent)")
+    small = page.evaluate("() => [...document.querySelectorAll('.finish *')].filter(e => !e.children.length && e.textContent.trim() && parseFloat(getComputedStyle(e).fontSize) < innerHeight * .022).map(e => e.textContent)")
+    main = page.evaluate("() => { const m = document.querySelector('#tv-main'); return m.scrollHeight - m.clientHeight }")
+    assert (wide, small, errors) == ([], [], []) and main <= 1, (wide, small, errors, main)

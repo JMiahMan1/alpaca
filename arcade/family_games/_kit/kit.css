@@ -205,3 +205,9 @@ body.fk { position: fixed; inset: 0; }
   .fk-card ul.fk-how li:nth-child(n + 3) { display: none; }
   .fk-card .fk-emoji { display: none; }
 }
+
+/* A device that cannot keep up (kit.js, "Lighter pictures"): what costs most and matters least goes. */
+html.fk-light *, html.fk-light *::before, html.fk-light *::after {
+  -webkit-backdrop-filter: none !important; backdrop-filter: none !important; filter: none !important;
+  text-shadow: none !important; animation-iteration-count: 1 !important;
+}

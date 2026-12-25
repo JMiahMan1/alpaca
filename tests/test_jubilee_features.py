@@ -509,3 +509,20 @@ def test_an_award_for_one_reads_in_the_singular():
         details = {a["key"]: a["detail"] for a in jubilee._awards(room)}
     assert details["drill_right"] == "1 right answer"
     assert details["dungeon"] == "2 trips to the Dungeon"
+
+
+def test_a_deal_is_told_to_every_screen_with_what_each_side_gives():
+    """The TV shows a trade to everybody at the table, not only to the two phones."""
+    _code, _ids, room = _game(humans=3)
+    with jubilee._lock:
+        _own(room, 0, 1)
+        _own(room, 1, 39)
+        side = {"cash": 0, "spaces": [], "jail_cards": 0}
+        jubilee._execute_trade(room, {"from": 0, "to": 1, "offer": {**side, "cash": 150, "spaces": [1]},
+                                      "ask": {**side, "spaces": [39]}})
+        [told] = [e for e in jubilee._snapshot_unlocked(room, None)["events"] if e["kind"] == "deal"]
+    names = [p["name"] for p in room["players"]]
+    assert told["title"] == f"{names[0]} and {names[1]} strike a deal"
+    assert told["text"] == (f"{names[0]} gives $150 + {jubilee.SPACES[1]['name']}. "
+                            f"{names[1]} gives {jubilee.SPACES[39]['name']}.")
+    assert (told["deal"]["from"], told["deal"]["to"], told["deal"]["offer"]["spaces"]) == (0, 1, [1])
