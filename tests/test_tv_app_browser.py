@@ -82,3 +82,36 @@ def test_parable_party_fills_the_screen_and_counts_on_after_the_podium(base, pag
             b = document.querySelector('.fitbox').getBoundingClientRect(); return [b.top - m.top, m.bottom - b.bottom, b.width / m.width]; }""")
         assert top >= -1 and bottom >= -1 and wide > 0.97, (phase, count, top, bottom, wide)
     assert "4." in page.inner_text(".board .line") and page.problems == []
+
+
+# A TV as LG makes it: it remembers the name a page registered, also when that page is gone, and refuses it to the next.
+LG_TV = """() => {
+  window.asked = [];
+  window.PalmServiceBridge = function () {};
+  window.PalmServiceBridge.prototype.call = function (uri, text) {
+    const what = JSON.parse(text), names = JSON.parse(localStorage.getItem("names") || "[]");
+    if (uri.endsWith("/registerScreenSaverRequest")) {
+      if (names.includes(what.clientName)) return this.onservicecallback('{"returnValue":false,"errorCode":"-3"}');
+      localStorage.setItem("names", JSON.stringify(names.concat(what.clientName)));
+      this.onservicecallback('{"returnValue":true,"subscribed":true}');
+      window.startScreensaver = () => this.onservicecallback('{"state":"Active","timestamp":"7"}');
+    } else window.asked.push(what);
+  };
+}"""
+
+
+def test_the_screensaver_stays_away_during_a_game_also_when_the_app_is_opened_again(base, page):
+    from test_tv_home import APP_ID, _data_members, _run_build
+
+    app = _data_members(_run_build(f"{base}/tv-home"))[f"usr/palm/applications/{APP_ID}/index.html"].decode()
+    page.route("**/app", lambda r: r.fulfill(content_type="text/html", body=app))
+    page.add_init_script(f"({LG_TV})()")
+    for _start in range(2):
+        page.goto(base + "/app")
+        page.evaluate("window.startScreensaver()")
+        page.evaluate("window.postMessage({ familyGames: 'playing' }, '*')")
+        page.wait_for_timeout(200)
+        page.evaluate("window.startScreensaver()")
+        menu, game = page.evaluate("window.asked")
+        assert menu["ack"] is True and game["ack"] is False, "the menu may rest, a game may not"
+        assert game["timestamp"] == "7" and game["clientName"].startswith(APP_ID)

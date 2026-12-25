@@ -259,7 +259,7 @@ def test_ipk_unpacked_and_checked():
     assert appinfo["handlesRelaunch"] is True, "the key is handlesRelaunch"
     assert appinfo["disableBackHistoryAPI"] is True
     assert appinfo["resolution"] == "1920x1080"
-    assert appinfo["version"] == "1.1.0"
+    assert appinfo["version"] == "1.1.1"
     assert appinfo["vendor"]
     assert appinfo["icon"] == "icon.png"
     assert appinfo["largeIcon"] == "largeIcon.png"
@@ -270,14 +270,14 @@ def test_ipk_unpacked_and_checked():
     assert packageinfo["id"] == APP_ID
     assert packageinfo["loc_name"] == appinfo["title"]
     assert packageinfo["package_type"] == "app"
-    assert packageinfo["version"] == "1.1.0"
+    assert packageinfo["version"] == "1.1.1"
 
     # control: Architecture all, same version as appinfo.
     control_members = _parse_ipk(ipk_path)
     with tarfile.open(fileobj=io.BytesIO(control_members["control.tar.gz"]), mode="r:gz") as tf:
         control = tf.extractfile("control").read().decode("utf-8")
     assert "Architecture: all" in control
-    assert "Version: 1.1.0" in control
+    assert "Version: 1.1.1" in control
 
 
 def test_ipk_has_what_a_tv_insists_on():
