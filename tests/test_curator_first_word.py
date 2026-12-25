@@ -119,6 +119,7 @@ def test_whose_turn_it_is():
 
 
 def test_a_command_without_tests_is_no_failure():
-    assert detect_test_failure_in_report({"test_counts": {"git diff --check": 0, "ruff check .": 0, "npx tsc -b": 0}}) == []
+    assert detect_test_failure_in_report({"test_counts": {"git diff --check": 0, "ruff check .": 0, "npx tsc -b": 0,
+                                                           "python -m ruff check tools/play.py tests/test_play.py": 0}}) == []
     assert detect_test_failure_in_report({"test_counts": {"pytest tests": 0, "npx vitest run": 0}}) == [
         "test_counts.pytest tests: 0 passed", "test_counts.npx vitest run: 0 passed"]
