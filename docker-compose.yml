@@ -640,9 +640,8 @@ services:
       # Accounts with no billing set up: their models are free to use up to the
       # provider's own limit, whatever price is listed. Comma-separated provider IDs.
       CURATOR_FREE_TIER_ACCOUNTS: "${CURATOR_FREE_TIER_ACCOUNTS:-}"
-      # Seconds between background availability checks; 0 is off. Keep it off
-      # until the checks are limited by each account's daily allowance.
-      CURATOR_AVAILABILITY_S: "${CURATOR_AVAILABILITY_S:-0}"
+      # Seconds between passes that ask closed free models again; 0 is off.
+      CURATOR_AVAILABILITY_S: "${CURATOR_AVAILABILITY_S:-60}"
       # Every 6 hours: rediscover models and tool-probe the free ones not yet
       # tried, so new and stealth models are found and used without a person.
       CURATOR_SWEEP_S: "${CURATOR_SWEEP_S:-21600}"

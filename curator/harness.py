@@ -314,24 +314,64 @@ def subprocess_runner(
             handle.seek(0)
             stdout = handle.read()
         return CommandResult(list(argv), proc.returncode, stdout, stderr or "")
-    proc = subprocess.Popen(
-        argv,
-        cwd=cwd,
-        stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=job_env,
-        start_new_session=True,
-    )
-    _nice_process(proc)
-    try:
-        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_process_group(proc)
-        proc.communicate()
-        raise
-    return CommandResult(list(argv), proc.returncode, stdout or "", stderr or "")
+    with tempfile.TemporaryFile() as told:
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=told,
+            text=True,
+            env=job_env,
+            start_new_session=True,
+        )
+        _nice_process(proc)
+        if argv[1:2] == ["run"]:
+            _end_when_refused(proc, told.fileno(), lambda: _kill_process_group(proc))
+        try:
+            stdout, _unused_stderr = proc.communicate(input=stdin_text, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            proc.communicate()
+            raise
+        told.seek(0)
+        stderr = told.read().decode("utf-8", "replace")
+    return CommandResult(list(argv), proc.returncode, stdout or "", stderr)
+
+
+#: OpenCode asks a provider that refuses eleven times, for two minutes and more, and has no setting for it.
+#: 350 runs lost 25 hours that way in two days (Dec 2026). Twice again helps over a hiccup; after that the
+#: next model does the work.
+_REFUSED_AGAIN = re.compile(r"retrying \(attempt (\d+)\)")
+REFUSALS_BEFORE_NEXT = 3
+_REFUSAL_POLL_S = 1.0
+
+
+def refused_for_good(output: str) -> bool:
+    """True when the last thing a run said is that its provider refused once more."""
+    lines = [line for line in STRIP_ANSI.sub("", output).splitlines() if line.strip()]
+    said = _REFUSED_AGAIN.search(lines[-1]) if lines else None
+    return said is not None and int(said.group(1)) >= REFUSALS_BEFORE_NEXT
+
+
+def _end_when_refused(proc: subprocess.Popen[Any], output_fd: int, end: Callable[[], None]) -> None:
+    """Watch what a run writes to a file, and call ``end`` once its provider refuses for good."""
+    fd = os.dup(output_fd)
+    begun_at = os.fstat(fd).st_size
+
+    def watch() -> None:
+        try:
+            while proc.poll() is None:
+                size = os.fstat(fd).st_size
+                start = max(begun_at, size - 4096)
+                if size > start and refused_for_good(os.pread(fd, size - start, start).decode("utf-8", "replace")):
+                    end()
+                    return
+                time.sleep(_REFUSAL_POLL_S)
+        finally:
+            os.close(fd)
+
+    threading.Thread(target=watch, name="refusal-watch", daemon=True).start()
 
 
 class RunHandle:
@@ -424,6 +464,14 @@ def event_activity(event: dict[str, Any]) -> str | None:
     return str(sid) if sid else None
 
 
+#: A model that says nothing for this long is not going to: of 80,000 answers (Dec 2026) 99.5 % began
+#: within two minutes, while runs without a first word sat there until their time was over.
+FIRST_WORD_S = 180.0
+_FIRST_WORD_POLL_S = 5.0
+#: Reads as a provider without room (probes.classify_output), so the next model starts at once.
+SILENT_MODEL = f"Model capacity is limited: no word from it for {FIRST_WORD_S:.0f} seconds"
+
+
 class EventActivity:
     """When each session last streamed output, from ``opencode api GET /api/event``.
 
@@ -437,6 +485,9 @@ class EventActivity:
         self.binary = binary
         self.clock = clock
         self._seen: dict[str, float] = {}
+        #: Sessions whose model has been asked and has not said a word since, and since when.
+        self._asked: dict[str, float] = {}
+        self._tools: dict[str, int] = {}
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._proc: subprocess.Popen[str] | None = None
@@ -451,9 +502,45 @@ class EventActivity:
             return
         if isinstance(event, dict):
             sid = event_activity(event)
-            if sid:
-                with self._lock:
+            with self._lock:
+                if sid:
                     self._seen[sid] = self.clock()
+                self._follow(event)
+
+    def _follow(self, event: dict[str, Any]) -> None:
+        """Whose turn it is. ``step.started`` is only told with the first word, so it cannot start the clock."""
+        kind, data = str(event.get("type") or ""), event.get("data")
+        sid = str(data.get("sessionID") or "") if isinstance(data, dict) else ""
+        if not sid or not kind.startswith("session."):
+            return
+        what = kind.removeprefix("session.")
+        if what == "execution.started":
+            self._tools[sid] = 0
+            self._asked[sid] = self.clock()
+        elif what.startswith("execution."):
+            self._asked.pop(sid, None)
+            self._tools.pop(sid, None)
+        elif sid not in self._tools:
+            return  # its start was not seen: say nothing about it
+        elif what == "tool.called":
+            self._tools[sid] += 1
+            self._asked.pop(sid, None)
+        elif what in ("tool.success", "tool.failed"):
+            self._tools[sid] = max(0, self._tools[sid] - 1)
+            if not self._tools[sid]:
+                self._asked[sid] = self.clock()
+        elif what in ("step.ended", "compaction.ended"):
+            if not self._tools[sid]:
+                self._asked[sid] = self.clock()
+        elif what.startswith(("step.", "reasoning.", "text.", "tool.", "compaction.")):
+            self._asked.pop(sid, None)
+
+    def waiting(self, longer_than: float) -> set[str]:
+        """The sessions whose model has said nothing for longer than this."""
+        self._ensure_running()
+        with self._lock:
+            now = self.clock()
+            return {sid for sid, asked in self._asked.items() if now - asked > longer_than}
 
     def last(self, session_id: str) -> float | None:
         self._ensure_running()
@@ -503,6 +590,9 @@ class EventActivity:
         finally:
             with contextlib.suppress(Exception):
                 proc.kill()
+            with self._lock:  # what is said from now on is not heard: nobody is known to be silent
+                self._asked.clear()
+                self._tools.clear()
             self._stop.wait(5)  # the stream ended: do not spin while the server restarts
 
 
@@ -738,19 +828,60 @@ class OpenCodeClient:
         self, model: str, prompt: str, *, cwd: str, timeout: float, session_id: str | None = None
     ) -> CommandResult:
         begun = time.time()
+        over = threading.Event()
+        silent = self._end_when_silent(model, session_id, cwd, begun, over)
         try:
-            return self.runner(
+            result = self.runner(
                 [self.binary, "run", "--auto", "-m", model, *(["-s", session_id] if session_id else [])],
                 cwd=cwd,
                 stdin_text=prompt,
                 timeout=timeout,
             )
+            if silent.is_set():
+                return CommandResult(result.command, result.returncode or 1, result.stdout, SILENT_MODEL)
+            if result.returncode != 0 and refused_for_good(result.stderr):
+                self._end_what_began(begun, session_id, cwd)
+            return result
         except subprocess.TimeoutExpired:
             # Only the client is gone. The service works on, asks its model again every few minutes
             # and even goes on after a restart: five given-up reviews kept loading other local
             # models in front of the household for hours (Dec 2026).
             self._end_what_began(begun, session_id, cwd)
             raise
+        finally:
+            over.set()
+
+    def _end_when_silent(
+        self, model: str, session_id: str | None, cwd: str, begun: float, over: threading.Event,
+        ended: Callable[[], None] = lambda: None,
+    ) -> threading.Event:
+        """Stop the run once its model has not said a word for ``FIRST_WORD_S``; the event says so.
+
+        A local model may have to wait until a card is free, so it is left alone.
+        """
+        silent = threading.Event()
+        if model.startswith("alpaca-local/"):
+            return silent
+        self.events.waiting(0.0)  # listen from the start
+
+        def watch() -> None:
+            while not over.wait(_FIRST_WORD_POLL_S):
+                with contextlib.suppress(Exception):
+                    waiting = self.events.waiting(FIRST_WORD_S)
+                    if not session_id and waiting:
+                        waiting &= {
+                            str(row.get("id")) for row in self.sessions_in_worktree(cwd)
+                            if (session_created(row) or 0.0) >= begun - 1.0
+                        }
+                    ours = session_id if session_id in waiting else next(iter(waiting), None) if not session_id else None
+                    if ours and not over.is_set():
+                        silent.set()
+                        ended()
+                        self.interrupt_session(ours, cwd=cwd)  # the run ends with it
+                        return
+
+        threading.Thread(target=watch, name="first-word-watch", daemon=True).start()
+        return silent
 
     def _end_what_began(self, begun: float, session_id: str | None, cwd: str) -> None:
         with contextlib.suppress(Exception):
@@ -769,7 +900,9 @@ class OpenCodeClient:
             # Continue an existing session on this model (throttle rotation).
             argv += ["-s", session_id]
         job_env = _job_env()
-        with open(log_path, "ab") if log_path else contextlib.nullcontext(subprocess.DEVNULL) as handle:
+        begun = time.time()
+        # Readable too: the watch for refusals reads what the run says.
+        with open(log_path, "a+b") if log_path else contextlib.nullcontext(subprocess.DEVNULL) as handle:
             proc = subprocess.Popen(
                 argv,
                 cwd=cwd,
@@ -781,9 +914,27 @@ class OpenCodeClient:
                 env=job_env,
             )
             _nice_process(proc)  # below the API server
+            if not isinstance(handle, int):
+
+                def end() -> None:
+                    # The client alone is not enough: the service would go on asking.
+                    self._end_what_began(begun, session_id, cwd)
+                    _kill_process_group(proc)
+
+                _end_when_refused(proc, handle.fileno(), end)
             # Hand the prompt over beside the run: a worker that is slow to start
             # must neither lose part of a long prompt nor hold up the supervisor.
             threading.Thread(target=_feed_prompt, args=(proc, prompt), daemon=True).start()
+
+            over = threading.Event()
+
+            def said_nothing() -> None:
+                if log_path:
+                    with open(log_path, "a", encoding="utf-8") as log:
+                        log.write(f"\n{SILENT_MODEL}\n")
+
+            self._end_when_silent(model, session_id, cwd, begun, over, said_nothing)
+            threading.Thread(target=lambda: (proc.wait(), over.set()), name="run-over", daemon=True).start()
         return RunHandle(proc, log_path)
 
     def sessions_in_worktree(self, worktree: str, *, cwd: str | None = None) -> list[dict[str, Any]]:

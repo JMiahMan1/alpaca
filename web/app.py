@@ -1054,6 +1054,12 @@ def index():
     return render_template("index.html")
 
 
+@app.route("/curator")
+def curator_tab():
+    """The review pages link back here: the Curator tab of the dashboard."""
+    return redirect("/#curator")
+
+
 @app.route("/curator/review/<job_id>")
 def curator_review_page(job_id: str):
     """Serve the standalone curator review page for a specific job."""
@@ -4251,6 +4257,11 @@ def curator_proxy_api(sub: str):
             # Forward costs/costs.csv query parameters.
             if sub in ("costs", "costs.csv"):
                 for key in ("group", "from", "to", "model", "provider", "project"):
+                    if key in request.args:
+                        params[key] = request.args[key]
+            # Forward the work tally's query parameters.
+            if sub in ("work", "work/finished"):
+                for key in ("by", "from", "to", "project", "tz", "limit"):
                     if key in request.args:
                         params[key] = request.args[key]
             # Forward the harness selector and working-directory filter for the

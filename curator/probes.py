@@ -53,6 +53,8 @@ RECOVERABLE_STATES = frozenset({
 DIRECT_PROBE_TIMEOUT_S = 20.0
 DIRECT_PROBE_MAX_TOKENS = 16
 DIRECT_PROBE_MAX_CONCURRENT = 8
+# No refusal keeps a model out for longer, whatever its reason: then it is asked again.
+PAID_ONLY_AGAIN_S = 15 * 60.0
 
 TEXT_PROBE_PROMPT = "Reply with just the word OK."
 TOOL_PROBE_PROMPT = (
@@ -117,7 +119,8 @@ AUTH_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 TOO_LARGE_PATTERNS = re.compile(
-    r"request too large|too large for|longer than the maximum|maximum context|context length|tokens exceed", re.IGNORECASE
+    r"request too large|too large for|longer than the maximum|maximum context|context length|tokens exceed|"
+    r"prompt is longer than", re.IGNORECASE
 )
 TOOL_PATTERNS = re.compile(r"content[- ]type|tool call|tool_call|AiError|unsupported", re.IGNORECASE)
 UNAVAILABLE_PATTERNS = re.compile(
@@ -344,55 +347,58 @@ class ProbeRunner:
         return outcome
 
     # ------------------------------------------------------------- direct probes
-    # Providers that expect the bare model name (without provider/ prefix) in the
-    # request body. OpenRouter and OrcaRouter expect the full "provider/model" format.
-    _STRIP_PROVIDER_PREFIX: frozenset[str] = frozenset({
-        "google", "groq", "cloudflare", "cohere", "huggingface",
-        "nvidia", "opencode_zen", "freepi", "duckai", "cline_pass",
-    })
-
     def _get_provider_endpoint_and_key(self, provider: str) -> tuple[str, str] | None:
-        """Get the OpenAI-compatible base URL and API key for a provider from environment.
+        """Get the OpenAI-compatible base URL and API key for a provider.
 
-        Returns (base_url, api_key) or None if not configured.
-        Keys are read at runtime, never logged or stored.
+        The address is the provider's own unless its *_BASE_URL is set. Keys are read when needed,
+        never logged or stored.
         """
-        # Provider-specific environment variable patterns
+        provider_key = provider.lower()
+        if provider_key == "opencode":
+            provider_key = "opencode_zen"
         env_map = {
             "openrouter": ("OPENROUTER_BASE_URL", "OPENROUTER_API_KEY"),
-            "google": ("GOOGLE_BASE_URL", "GOOGLE_API_KEY"),
+            "google": ("GEMINI_BASE_URL", "GEMINI_API_KEY"),
             "groq": ("GROQ_BASE_URL", "GROQ_API_KEY"),
-            "cloudflare": ("CLOUDFLARE_BASE_URL", "CLOUDFLARE_API_KEY"),
             "cohere": ("COHERE_BASE_URL", "COHERE_API_KEY"),
-            "huggingface": ("HUGGINGFACE_BASE_URL", "HUGGINGFACE_API_KEY"),
             "nvidia": ("NVIDIA_BASE_URL", "NVIDIA_API_KEY"),
             "orcarouter": ("ORCAROUTER_BASE_URL", "ORCAROUTER_API_KEY"),
             "opencode_zen": ("OPENCODE_ZEN_BASE_URL", "OPENCODE_ZEN_API_KEY"),
-            "freepi": ("FREEPI_BASE_URL", "FREEPI_API_KEY"),
-            "duckai": ("DUCKAI_BASE_URL", "DUCKAI_API_KEY"),
-            "cline_pass": ("CLINE_PASS_BASE_URL", "CLINE_PASS_API_KEY"),
+            "cline_pass": ("CLINE_BASE_URL", "CLINE_API_KEY"),
+            "cloudflare": ("CLOUDFLARE_BASE_URL", "CLOUDFLARE_API_TOKEN"),
+            "huggingface": ("HUGGINGFACE_BASE_URL", "HUGGING_FACE_TOKEN"),
         }
-        base_url_env, key_env = env_map.get(provider.lower(), (f"{provider.upper()}_BASE_URL", f"{provider.upper()}_API_KEY"))
-        base_url = os.environ.get(base_url_env, "").rstrip("/")
+        key_env = env_map.get(provider_key, (None, f"{provider_key.upper()}_API_KEY"))[1]
         api_key = os.environ.get(key_env, "")
+        if not api_key:
+            return None
+
+        base_url_env = env_map.get(provider_key, (f"{provider_key.upper()}_BASE_URL", None))[0]
+        base_url = os.environ.get(base_url_env, "").rstrip("/")
+
+        defaults = {
+            "openrouter": "https://openrouter.ai/api/v1",
+            "google": "https://generativelanguage.googleapis.com/v1beta/openai",
+            "groq": "https://api.groq.com/openai/v1",
+            "cohere": "https://api.cohere.com/compatibility/v1",
+            "nvidia": "https://integrate.api.nvidia.com/v1",
+            "orcarouter": "https://api.orcarouter.ai/v1",
+            "opencode_zen": "https://opencode.ai/zen/v1",
+            "cline_pass": "https://api.cline.bot/v1",
+            "huggingface": "https://router.huggingface.co/v1",
+        }
+        if os.environ.get("CLOUDFLARE_ACCOUNT_ID"):
+            account = os.environ["CLOUDFLARE_ACCOUNT_ID"].strip()
+            defaults["cloudflare"] = f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1"
+        if not base_url:
+            base_url = defaults.get(provider_key, "")
         if base_url and api_key:
-            return base_url, api_key
+            return base_url.rstrip("/"), api_key
         return None
 
     def _model_for_provider(self, native_id: str, provider: str) -> str:
-        """Return the model identifier to send to the provider's API.
-
-        For providers in _STRIP_PROVIDER_PREFIX, strip the "provider/" prefix.
-        For OpenRouter and OrcaRouter, keep the full native_id.
-        """
-        provider_lower = provider.lower()
-        if provider_lower in self._STRIP_PROVIDER_PREFIX:
-            # native_id is "provider/model", return just "model"
-            prefix = f"{provider_lower}/"
-            if native_id.startswith(prefix):
-                return native_id[len(prefix):]
-        # OpenRouter, OrcaRouter, and unknown providers: use full native_id
-        return native_id
+        """The name the provider itself uses: ours starts with the provider, "openrouter/maker/model"."""
+        return native_id.partition("/")[2] or native_id
 
     def _direct_probe(
         self,
@@ -412,8 +418,7 @@ class ProbeRunner:
         route_id = _route_row_id(route)
         provider = str(route.get("provider_id") or "").lower()
 
-        # A free-tier route that answered billing-required is marked paid_only
-        # and is never retried more than once a day.
+        # A free-tier route that answered billing-required is left alone for PAID_ONLY_AGAIN_S.
         cached = self._free_tier_paid_only_cached(route)
         if cached is not None:
             self.record_direct(route_id, tier, cached, provider=provider)
@@ -479,9 +484,9 @@ class ProbeRunner:
             self._direct_probe_semaphore.release()
 
     def _free_tier_paid_only_cached(self, route: dict[str, Any] | Any) -> ProbeOutcome | None:
-        """A free-tier route marked paid_only today is not retried.
+        """A free-tier route marked paid_only a moment ago is not asked again.
 
-        Returns a cached paid_only outcome when the mark is within 24h of now,
+        Returns a cached paid_only outcome when the mark is younger than PAID_ONLY_AGAIN_S,
         else None so the route is probed again. The mark is set by
         record_direct when a free-tier route answers billing-required.
         """
@@ -497,9 +502,9 @@ class ProbeRunner:
             marked = datetime.fromisoformat(str(paid_only_at).replace("Z", "+00:00")).timestamp()
         except ValueError:
             return None
-        if self.clock() - marked >= 86400:
+        if self.clock() - marked >= PAID_ONLY_AGAIN_S:
             return None
-        return ProbeOutcome("paid_only", "billing_required", "free-tier route already marked paid_only today")
+        return ProbeOutcome("paid_only", "billing_required", "free-tier route already marked paid_only a moment ago")
 
     def probe_direct_text(self, route: dict[str, Any] | Any) -> ProbeOutcome:
         """Direct text probe to provider endpoint."""
@@ -569,9 +574,11 @@ class ProbeRunner:
                 route_id,
             ),
         )
+        if outcome.state == "ok":
+            self.store.execute("UPDATE route_health SET cooldown_until=NULL, updated_at=? WHERE route_id=?",
+                               (epoch_to_iso(self.clock()), route_id))
         # A free-tier route that answered billing-required is marked paid_only:
-        # it is never retried more than once a day. An existing mark older than
-        # 24h is refreshed; a fresh mark stays put so a check that re-marks it
+        # it is asked again after PAID_ONLY_AGAIN_S. An older mark is refreshed; a fresh mark stays put so a check that re-marks it
         # does not push the deadline forward forever.
         if outcome.state == "paid_only":
             row = self.store.fetchone("SELECT free_tier, free_tier_paid_only_at FROM routes WHERE id=?", (route_id,))
@@ -582,7 +589,7 @@ class ProbeRunner:
                     try:
                         from datetime import datetime
                         marked = datetime.fromisoformat(str(existing).replace("Z", "+00:00")).timestamp()
-                        already_fresh = self.clock() - marked < 86400
+                        already_fresh = self.clock() - marked < PAID_ONLY_AGAIN_S
                     except ValueError:
                         already_fresh = False
                 if not already_fresh:

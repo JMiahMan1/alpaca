@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+
 import pytest
 
 from curator.catalog import DiscoveredRoute, _free_tier_accounts, route_from_native
@@ -11,7 +13,7 @@ from curator.probes import (
     ProbeOutcome,
 )
 from curator.provider_status import classify_http_status
-from curator.store import Store
+from curator.store import Store, epoch_to_iso
 
 
 class TestFreeTierAccounts:
@@ -427,32 +429,32 @@ class TestModelNameStrippingForProvider:
         runner = ProbeRunner(store)
         assert runner._model_for_provider("freepi/some-model", "freepi") == "some-model"
 
-    def test_model_for_provider_keeps_full_id_for_openrouter(self):
+    def test_model_for_provider_keeps_the_maker_for_openrouter(self):
         from curator.probes import ProbeRunner
         from curator.store import Store
 
         store = Store(":memory:")
         runner = ProbeRunner(store)
         # OpenRouter expects full "provider/model" format
-        assert runner._model_for_provider("openrouter/google/gemini-pro", "openrouter") == "openrouter/google/gemini-pro"
-        assert runner._model_for_provider("openrouter/meta-llama/llama-3.1-8b", "openrouter") == "openrouter/meta-llama/llama-3.1-8b"
+        assert runner._model_for_provider("openrouter/google/gemini-pro", "openrouter") == "google/gemini-pro"
+        assert runner._model_for_provider("openrouter/meta-llama/llama-3.1-8b", "openrouter") == "meta-llama/llama-3.1-8b"
 
-    def test_model_for_provider_keeps_full_id_for_orcarouter(self):
+    def test_model_for_provider_strips_prefix_for_orcarouter(self):
         from curator.probes import ProbeRunner
         from curator.store import Store
 
         store = Store(":memory:")
         runner = ProbeRunner(store)
-        assert runner._model_for_provider("orcarouter/some-model", "orcarouter") == "orcarouter/some-model"
+        assert runner._model_for_provider("orcarouter/some-model", "orcarouter") == "some-model"
 
-    def test_model_for_provider_unknown_provider_keeps_full_id(self):
+    def test_model_for_provider_strips_prefix_for_any_provider(self):
         from curator.probes import ProbeRunner
         from curator.store import Store
 
         store = Store(":memory:")
         runner = ProbeRunner(store)
         # Unknown provider: keep full native_id as fallback
-        assert runner._model_for_provider("unknown/model", "unknown") == "unknown/model"
+        assert runner._model_for_provider("unknown/model", "unknown") == "model"
 
 
 class TestCatalogFreeTierIntegration:
@@ -677,127 +679,70 @@ class TestProbeAllDirect:
             store.close()
 
 
-class TestAvailabilityPassPerAccountScheduling:
-    """availability_pass probes the route checked longest ago per account."""
+class TestClosedModelsAreAskedAgain:
+    """A cooling model is asked after 1, 2, 4 ... minutes; an answer ends its cooldown."""
 
-    def test_three_routes_one_account_three_passes_all_probed(self, tmp_path, monkeypatch):
-        """Three routes in one account, three passes, all three probed in order."""
+    @pytest.fixture
+    def asked(self, tmp_path, monkeypatch):
         from curator.api import CuratorAPI
         from curator.catalog import Catalog
         from curator.probes import ProbeOutcome
         from curator.server import create_app
 
         store = Store(tmp_path / "curator.db")
-        try:
-            monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "google")
-            # Add three routes for the same provider/account
-            routes = [
-                route_from_native("google/gemini-1"),
-                route_from_native("google/gemini-2"),
-                route_from_native("google/gemini-3"),
-            ]
-            catalog = Catalog(store)
-            catalog.reconcile(routes)
-            api = CuratorAPI(store)
-            app = create_app(api, brief_dir=tmp_path / "briefs")
+        monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "google")
+        Catalog(store).reconcile([route_from_native(f"google/gemini-{n}") for n in (1, 2, 3)])
+        api = CuratorAPI(store)
+        app = create_app(api, brief_dir=tmp_path / "briefs")
+        seen: list[str] = []
+        state = {"answer": "rate_limited"}
 
-            probed_order: list[str] = []
+        def ask(runner, route):
+            seen.append(str(route["native_id"]))
+            outcome = ProbeOutcome(state["answer"], "", "")
+            runner.record_direct(str(route["id"]), "text", outcome)
+            return outcome
 
-            def fake_direct_text(self_runner, route_row):
-                probed_order.append(str(route_row["native_id"]))
-                return ProbeOutcome("ok", "", "")
+        monkeypatch.setattr(api.probes, "_get_provider_endpoint_and_key", lambda provider: ("http://test", "key"))
+        monkeypatch.setattr(type(api.probes), "probe_direct_text", ask)
+        waits: dict[str, float] = {}
 
-            def fake_probe_text(self_runner, route_row):
-                probed_order.append(str(route_row["native_id"]))
-                return ProbeOutcome("ok", "", "")
+        def one_pass(now: float) -> list[str]:
+            seen.clear()
+            app.state.availability_pass(waits, 0.0, now=now)
+            return sorted(seen)
 
-            # Mock endpoint check to return configured (so direct probe is used)
-            monkeypatch.setattr(api.probes, "_get_provider_endpoint_and_key", lambda provider: ("http://test", "key"))
-            monkeypatch.setattr(type(api.probes), "probe_direct_text", fake_direct_text)
-            monkeypatch.setattr(type(api.probes), "probe_text", fake_probe_text)
+        yield store, one_pass, state
+        store.close()
 
-            route_next_check: dict[str, float] = {}
-            # First pass: all three are due (next_check=0), should pick the first one
-            # (they all have next_check=0, so min returns the first in the list)
-            app.state.availability_pass(route_next_check, 0.0, now=1000.0)
-            assert len(probed_order) == 1
-            first = probed_order[0]
+    def cool(self, store, native_id, until):
+        route = store.fetchone("SELECT * FROM routes WHERE native_id=?", (native_id,))
+        store.execute("INSERT INTO route_health (id, route_id, model_id, provider_id, cooldown_until, created_at, updated_at)"
+                      " VALUES (?,?,?,?,?,?,?)", ("health-1", route["id"], route["model_id"], route["provider_id"],
+                                              epoch_to_iso(until), epoch_to_iso(until), epoch_to_iso(until)))
 
-            # Second pass: the first route now has next_check in the future,
-            # the other two still have next_check=0. Should pick one of the remaining.
-            probed_order.clear()
-            app.state.availability_pass(route_next_check, 0.0, now=1000.0)
-            assert len(probed_order) == 1
-            second = probed_order[0]
-            assert second != first
+    def test_new_models_are_asked_once_all_together_and_open_ones_not_again(self, asked):
+        _store, one_pass, state = asked
+        state["answer"] = "ok"
+        assert one_pass(1000.0) == ["google/gemini-1", "google/gemini-2", "google/gemini-3"]
+        assert one_pass(9000.0) == []
 
-            # Third pass: the first two have next_check in the future,
-            # the third still has next_check=0. Should pick the third.
-            probed_order.clear()
-            app.state.availability_pass(route_next_check, 0.0, now=1000.0)
-            assert len(probed_order) == 1
-            third = probed_order[0]
-            assert third != first and third != second
+    def test_a_cooling_model_is_asked_with_growing_gaps_although_a_time_was_given(self, asked):
+        store, one_pass, _state = asked
+        one_pass(0.0)
+        self.cool(store, "google/gemini-2", 1_000_000.0)
+        times = [t for t in range(60, 3700, 60) if one_pass(float(t)) == ["google/gemini-2"]]
+        gaps = [b - a for a, b in itertools.pairwise(times)]
+        assert gaps[:3] == [120, 240, 480] and max(gaps) == 15 * 60
 
-            # All three routes have been probed exactly once
-            probed_set = {first, second, third}
-            expected = {"google/gemini-1", "google/gemini-2", "google/gemini-3"}
-            assert probed_set == expected
-        finally:
-            store.close()
-
-    def test_availability_pass_respects_due_times_with_fake_clock(self, tmp_path, monkeypatch):
-        """availability_pass only probes routes whose next_check <= now (fake clock test)."""
-        from curator.api import CuratorAPI
-        from curator.catalog import Catalog
-        from curator.probes import ProbeOutcome
-        from curator.server import create_app
-
-        store = Store(tmp_path / "curator.db")
-        try:
-            monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "google")
-            routes = [route_from_native("google/gemini-flash-free")]
-            catalog = Catalog(store)
-            catalog.reconcile(routes)
-            api = CuratorAPI(store)
-            app = create_app(api, brief_dir=tmp_path / "briefs")
-
-            probed: list[str] = []
-
-            def fake_direct_text(self_runner, route_row):
-                probed.append(str(route_row["native_id"]))
-                return ProbeOutcome("ok", "", "")
-
-            def fake_probe_text(self_runner, route_row):
-                probed.append(str(route_row["native_id"]))
-                return ProbeOutcome("ok", "", "")
-
-            # Mock endpoint check to return configured (so direct probe is used)
-            monkeypatch.setattr(api.probes, "_get_provider_endpoint_and_key", lambda provider: ("http://test", "key"))
-            monkeypatch.setattr(type(api.probes), "probe_direct_text", fake_direct_text)
-            monkeypatch.setattr(type(api.probes), "probe_text", fake_probe_text)
-
-            route_next_check: dict[str, float] = {}
-            store.fetchone("SELECT id FROM routes WHERE native_id=?", ("google/gemini-flash-free",))["id"]
-
-            # At now=1000, route is due (next_check=0) -> should probe
-            app.state.availability_pass(route_next_check, 0.0, now=1000.0)
-            assert len(probed) == 1
-            assert probed[0] == "google/gemini-flash-free"
-
-            # No waiting jobs -> check_cadence = 15 min = 900s
-            # next_check is now + 900 + jitter (0-30) -> at least 1900
-            # At now=1100, route has next_check in future -> should NOT probe
-            probed.clear()
-            app.state.availability_pass(route_next_check, 0.0, now=1100.0)
-            assert len(probed) == 0
-
-            # At now=2000 (past next_check) -> should probe again
-            probed.clear()
-            app.state.availability_pass(route_next_check, 0.0, now=2000.0)
-            assert len(probed) == 1
-        finally:
-            store.close()
+    def test_an_answer_ends_the_cooldown(self, asked):
+        store, one_pass, state = asked
+        one_pass(0.0)
+        self.cool(store, "google/gemini-2", 1_000_000.0)
+        state["answer"] = "ok"
+        assert one_pass(60.0) == ["google/gemini-2"]
+        assert store.fetchone("SELECT COUNT(*) AS n FROM route_health WHERE cooldown_until IS NOT NULL")["n"] == 0
+        assert one_pass(120.0) == []
 
 
 class TestAvailabilityLoopWakesWaitingJob:

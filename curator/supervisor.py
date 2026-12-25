@@ -61,6 +61,7 @@ from .own_changes import comparison_point, own_commits, project_from_worktree
 from .pricing import calculate_cost_microusd, extract_session_tokens, resolve_commercial_rates
 from .probes import ProbeRunner, classify_output, parse_reset, provider_words, sanitize_error
 from .router import (
+    ROUTE_COOLDOWN_STATES,
     THROTTLE_COOLDOWN_S,
     THROTTLE_SCOPE_STATES,
     AttemptOutcome,
@@ -113,6 +114,10 @@ BROKEN_SESSION_S = 90.0
 COMPACT_TRIES = 2
 NOTES_MAX_SESSIONS = 12
 
+#: A model that said no before it did any work: its quota, its price, its provider or the
+#: size of the session. That tells nothing about the job, which goes on to the next model.
+REFUSED_STATES = ROUTE_COOLDOWN_STATES | frozenset({"too_large", "safety_blocked"})
+
 # Watchdog defaults from the reference runner: five minutes quiet is a check,
 # a running shell tool is exempt up to 45 minutes.
 STALL_SECS = 300
@@ -151,8 +156,9 @@ MAX_LOOP_STEERS = 2
 # Post-commit verification failures for the same commit before the job stops
 # routing to more models. A fix-up is only useful when the model can act on the
 # reason; repeating it across routes burns time (Dec 2026: 14 attempts, 44 min).
-# Configurable so operators can tighten or relax it without code changes.
-_DEFAULT_MAX_VERIFICATION_FAILURES = 2
+# Several models get their turn before a person is asked: with 2, one weak model
+# that forgot to commit a file stopped 15 jobs in four days.
+_DEFAULT_MAX_VERIFICATION_FAILURES = 5
 
 
 def max_verification_failures() -> int:
@@ -1931,9 +1937,14 @@ class Supervisor:
             "SELECT 1 FROM job_events WHERE job_id=? AND type='ATTEMPT_STARTED' AND sequence>?", (job_id, since)
         ))
         fallthroughs = self.store.fetchall(
-            "SELECT 1 FROM job_events WHERE job_id=? AND type='ROUTE_FALLTHROUGH' AND sequence>?", (job_id, since)
+            "SELECT json_extract(payload_json, '$.classification') AS classification FROM job_events"
+            " WHERE job_id=? AND type='ROUTE_FALLTHROUGH' AND sequence>?",
+            (job_id, since),
         )
         fallthrough_count = len(fallthroughs)
+        # Twenty models that were full are twenty reasons to ask the next one, not a reason to
+        # stop: eight jobs were handed to a person for it. Only models that did work count.
+        worked_count = sum(row["classification"] not in REFUSED_STATES for row in fallthroughs)
         # A provider that was full and a restart of the curator say nothing about the job. The former have
         # a limit of their own; a page that was nearly done was stopped for them (Dec 2026).
         stopped = self.store.fetchone(
@@ -2011,8 +2022,8 @@ class Supervisor:
                 reasons.append(f"running for {int(runtime_s)}s without a commit (limit {cfg['max_runtime_s']}s)")
             if attempt_count >= cfg["max_attempts"]:
                 reasons.append(f"{attempt_count} attempts recorded (limit {cfg['max_attempts']})")
-            if fallthrough_count >= cfg["max_fallthroughs"]:
-                reasons.append(f"{fallthrough_count} route fallthroughs (limit {cfg['max_fallthroughs']})")
+            if worked_count >= cfg["max_fallthroughs"]:
+                reasons.append(f"{worked_count} models worked on it and none finished (limit {cfg['max_fallthroughs']})")
             if repeated_identical_verification >= max_verification_failures():
                 reasons.append(
                     f"repeated identical verification failures ({repeated_identical_verification}, limit {max_verification_failures()})"
@@ -2032,7 +2043,7 @@ class Supervisor:
                     payload = json.loads(last_requeue["payload_json"] or "{}")
                 except ValueError:
                     payload = {}
-                only_waiting = last_requeue["type"] == "LOCAL_LAST_REQUEUE" or int(payload.get("attempts", 1)) == 0
+                only_waiting = last_requeue["type"] == "LOCAL_LAST_REQUEUE" or int(payload.get("worked", payload.get("attempts", 1))) == 0
             if not only_waiting and requeue_count >= cfg["max_requeue_loops"]:
                 reasons.append(f"requeued {requeue_count} times (limit {cfg['max_requeue_loops']})")
             if not reasons and self._check_stuck_queued(job_id, now, cfg):
@@ -3011,7 +3022,9 @@ class Supervisor:
                  "exhausted_skips": exhausted_skips, "busy_skips": busy_skips,
                  "exhausted_fallthroughs": exhausted_fallthroughs,
                  "busy_fallthroughs": busy_fallthroughs,
-                 "attempts": attempts, "retry_after_s": retry_after_s},
+                 "attempts": attempts,
+                 "worked": sum(item["classification"] not in REFUSED_STATES for item in fallthroughs),
+                 "retry_after_s": retry_after_s},
             )
             return {
                 "status": "requeued",
@@ -3059,10 +3072,10 @@ class Supervisor:
         return back
 
     def _requeues_after_attempts(self, job_id: str) -> int:
-        """Requeues of runs that tried a route. Waiting for a slot is not a loop."""
+        """Requeues of runs in which a model did work. Waiting, or being refused, is not a loop."""
         row = self.store.fetchone(
             "SELECT COUNT(*) AS n FROM job_events WHERE job_id=? AND type='CAPACITY_REQUEUE'"
-            " AND COALESCE(json_extract(payload_json, '$.attempts'), 1) > 0 AND sequence>?",
+            " AND COALESCE(json_extract(payload_json, '$.worked'), json_extract(payload_json, '$.attempts'), 1) > 0 AND sequence>?",
             (job_id, restart_sequence(self.store, job_id)),
         )
         return int(row["n"]) if row else 0
@@ -3992,7 +4005,15 @@ class Supervisor:
                     dedupe=f"heartbeat:{job_id}:{int(now) // self.config.heartbeat_s}",
                 )
                 last_heartbeat = now
+            self._until_next_look(handle)
+
+    def _until_next_look(self, handle: Any) -> None:
+        """Wait for the next look at a run, but no longer than it lasts: the next model starts at once."""
+        if handle is None or self.sleep is not time.sleep:
             self.sleep(self.config.poll_s)
+            return
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            handle.wait(timeout=self.config.poll_s)
 
     def _settle_interrupted(self, job: dict[str, Any], state: AttemptState, handle: Any) -> bool:
         """Wait until the interrupted session stops being a writer.
@@ -4272,6 +4293,17 @@ class Supervisor:
             return job_id in self._checks_running
 
     # ----------------------------------------------------------- verification
+    def _commit_sent_back(self, job_id: str) -> str:
+        """The commit the last review sent back with faults, or '' when there is none."""
+        row = self.store.fetchone(
+            "SELECT COALESCE(json_extract(payload_json, '$.commit_sha'), json_extract(payload_json, '$.head_sha')) AS sha"
+            " FROM job_events WHERE job_id=? AND (type='AI_REVIEW_FINDINGS'"
+            " OR (type='REVIEW_VERDICT' AND json_extract(payload_json, '$.verdict')='send_back'))"
+            " ORDER BY sequence DESC LIMIT 1",
+            (job_id,),
+        )
+        return str((row or {}).get("sha") or "")
+
     def verify_completion(
         self,
         job: dict[str, Any],
@@ -4328,6 +4360,14 @@ class Supervisor:
             # An earlier commit of this job is fine: Curator itself commits on top when it
             # restarts, and HEAD is what gets checked and reviewed.
             reasons.append(f"reported commit {report.commit_sha[:12]} is not HEAD {str(head)[:12]}")
+
+        judged = self._commit_sent_back(str(job["id"]))
+        if commits and judged and judged == str(head):
+            # Dec 2026: rounds that changed nothing were reviewed again, and used up every try of the job.
+            reasons.append(
+                "nothing was committed since the review found faults: correct each finding, or, if one is wrong,"
+                " commit a test that shows it"
+            )
 
         dirty = git.status_porcelain()
         if dirty:

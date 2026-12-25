@@ -285,7 +285,7 @@ document.addEventListener('DOMContentLoaded', () => {
     /** The tab an address opens: "#costs?period=all" is a saved view inside the Curator tab. */
     function tabOfHash() {
         const name = window.location.hash.substring(1).split('?')[0];
-        return name === 'costs' ? 'curator' : name;
+        return (name === 'costs' || name === 'work') ? 'curator' : name;
     }
 
     // Tab Navigation Logic

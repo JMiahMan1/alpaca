@@ -343,21 +343,25 @@ retried more than once a day. Setting it to
 `CURATOR_FREE_TIER_ACCOUNTS=google,groq,cloudflare,huggingface` matches the
 confirmed no-billing accounts.
 
-The service runs a daemon thread named `curator-availability` from the app
-lifespan when `CURATOR_AVAILABILITY_S` is above 0. The default is off: its
-checks are not yet limited by each account's daily allowance, so on small free
-accounts they would use up what jobs need. It keeps a live availability table for every free or
-free-tier model of every provider: direct checks of open models every 15
-minutes (5 while a job waits), closed ones at their known reset time, spread
-across providers so none gets a burst (at most 3 checks per provider per
-cycle, one check per account quota group), a full model-list refresh every 6
-hours, and `slow` marking after two failures in a row. Real job results update
-the table at once: success opens the route, a 429 closes it until reset. When
-a closed model opens, queued jobs waiting on it are re-eligible immediately.
+The service runs a daemon thread named `curator-availability`. Once a minute (`CURATOR_AVAILABILITY_S`,
+0 is off) it asks the free models that are cooling down one short question, after 1, 2, 4 and 8 minutes:
+most cooldowns are guesses, and even a stated one can end early. No refusal keeps a model out for more than
+15 minutes. An answer ends the cooldown at once and wakes the queued jobs that can use the model. Open models
+are not asked, that would only spend what jobs need. Models never asked before are asked once, and the model
+lists are read again every 6 hours.
 `GET /api/provider-overview` returns one line per configured provider: status
 (`open_now`, `closed_until`, `slow`, `paid_only`, `unknown`), last direct
 check, answer, next check time (all timestamps are Unix seconds), and route
 counts; `python -m curator probe --all` prints one line per model instead.
+
+A person's decision always wins: a review that is still running when a job is sent back is dropped, whatever it
+finds.
+
+A model that says nothing is not waited for either. When an online model has been asked and no first word has
+come within three minutes (`FIRST_WORD_S`), the run ends as `capacity_limited` and the next model starts, for
+workers and reviewers alike. Thinking, a running command and a compaction are not silence, and a local model is
+left alone because it may be waiting for a card. In 80,000 answers 99.5 % began within two minutes, while runs
+without a first word used to sit there until their time was over.
 
 ## 4. Storage and schemas
 
@@ -1582,7 +1586,7 @@ When an attempt commits work but post-commit verification fails, the supervisor
 already gives the same session a bounded in-session fix-up (existing behavior).
 If the failure still remains and the attempt falls through to another route, the
 supervisor now counts post-commit verification failures per commit. After
-`CURATOR_MAX_VERIFICATION_FAILURES` failures for the same commit (default 2,
+`CURATOR_MAX_VERIFICATION_FAILURES` failures for the same commit (default 5,
 minimum 1), it stops rerouting to more models, marks the job `needs_human`, and
 emits durable `VERIFICATION_FAILED` and `VERIFICATION_CIRCUIT_BREAKER` events
 with the verification reasons, commit, count, and limit. `ROUTE_FALLTHROUGH`
@@ -1601,9 +1605,11 @@ jobs that show:
 - no meaningful progress for `CURATOR_JOB_NO_PROGRESS_S` seconds (default 1800)
 - running with no commit for `CURATOR_JOB_MAX_RUNTIME_S` seconds (default 3600)
 - excessive attempts (`CURATOR_JOB_MAX_ATTEMPTS_TOTAL`, default 30)
-- excessive route fallthroughs (`CURATOR_JOB_MAX_FALLTHROUGHS`, default 20)
+- many models that worked on it and did not finish (`CURATOR_JOB_MAX_FALLTHROUGHS`, default 20). A model that
+  refused before doing any work (full, out of quota, not free, session too long) does not count
 - repeated identical verification failures (uses `CURATOR_MAX_VERIFICATION_FAILURES`)
-- capacity requeue loops (`CURATOR_JOB_MAX_REQUEUE_LOOPS`, default 10), counting only runs that tried a model
+- capacity requeue loops (`CURATOR_JOB_MAX_REQUEUE_LOOPS`, default 10), counting only runs in
+  which a model did work
 
 A queued job is never stopped for waiting, however long no free model has room. If the dispatcher no longer
 holds a queued job after `CURATOR_JOB_STUCK_QUEUED_S` seconds (default 1800), the job is put back in front of
@@ -1638,10 +1644,13 @@ recorded session ids. OpenCode session behavior is unchanged.
   tried a route it waits 60 s, doubled each time, at most 15 minutes. When nothing could be tried it looks again
   as soon as the first route is back, at most 2 minutes later, and such waits never count toward the watchdog's
   requeue limit.
-- **Cooldowns** last until the reset the provider states ("retry in 2h", "resets at UTC midnight"), at most
-  24 hours. Without one: 30 minutes for a spent quota, 1 hour for missing credit or a refused key, 2 minutes
-  otherwise. They cover every model on that account. `freepi`, `duckai` and `ollama-cloud` are separate
+- **Cooldowns** last until the reset the provider states, and never longer than 15 minutes, whatever the reason:
+  after that the model is asked again, just in case. A job does not wait for one, it goes on to the next model.
+  They cover every model on that account. `freepi`, `duckai` and `ollama-cloud` are separate
   accounts even though OpenCode reaches them.
+- **A provider that keeps refusing** ends the run after its third refusal in a row (a few seconds), for workers and
+  reviewers alike. OpenCode itself would ask eleven times, two minutes and more, and has no setting for that.
+  The next model takes the session over.
 - **The watchdog's runtime limit** counts from the start of the current run, not from submission.
 - **Task files** retry an item whose job failed or needed a human, up to `CURATOR_TASK_FILE_MAX_RETRIES` times
   (default 2). The retry keeps the worktree and is told why the last run stopped. After that the item is

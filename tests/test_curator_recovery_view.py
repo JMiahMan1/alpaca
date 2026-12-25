@@ -81,7 +81,7 @@ def test_continues_at_is_exactly_the_delay_decide_waits_out(world):
 
 
 def test_the_next_try_delay_follows_the_ladder(world):
-    assert [sr.next_delay(tries) for tries in range(5)] == [60.0, 600.0, 1800.0, 7200.0, 7200.0]
+    assert [sr.next_delay(tries) for tries in range(5)] == [60.0, 300.0, 900.0, 900.0, 900.0]
 
 
 def test_after_the_last_try_it_asks_a_person(world):

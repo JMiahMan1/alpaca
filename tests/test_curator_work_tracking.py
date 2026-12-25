@@ -799,9 +799,11 @@ def test_a_removed_folder_belongs_to_the_project_of_one_that_still_exists(tmp_pa
     main = tmp_path / "House"
     main.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=main, check=True)
-    rows = [{"worktree": str(main), "project": None}, {"worktree": str(tmp_path / "house-mail"), "project": None}]
+    leftovers = tmp_path / "House-lamps"
+    (leftovers / ".curator-reports").mkdir(parents=True)
+    rows = [{"worktree": str(path), "project": None} for path in (main, tmp_path / "house-mail", leftovers)]
 
     known = work._known_projects(rows)
 
     assert known == {"House"}
-    assert [work._project_for_job(row, known) for row in rows] == ["House", "House"]
+    assert [work._project_for_job(row, known) for row in rows] == ["House", "House", "House"]

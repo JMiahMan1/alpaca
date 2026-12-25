@@ -9,6 +9,7 @@
     <!-- Stylesheet -->
     <link rel="stylesheet" href="/static/css/style.css">
     <link rel="stylesheet" href="/static/css/curator-lessons.css">
+    <link rel="stylesheet" href="/static/css/curator-work.css?v=20261224b">
     <!-- Chart.js CDN -->
     <!-- Vendored, not a CDN. This was the last line before </head> and therefore
          render-blocking: the browser refused to paint until jsdelivr answered, which
@@ -1677,6 +1678,28 @@
                          #view-curator .curator-share-bar span { display:block; height:100%; border-radius:3px; background:#38bdf8; }
                          #view-curator .curator-costs-more { width:100%; min-height:44px; margin-top:0.8rem; }
                          #view-curator .curator-coverage-notice { margin:1rem 0 0; color:#94a3b8; font-size:0.78rem; line-height:1.5; }
+                         #view-curator .curator-ratings-winners { grid-template-columns:repeat(4, minmax(0, 1fr)); margin-bottom:1rem; }
+                         #view-curator .curator-ratings-winner-name { font-size:1rem; line-height:1.3; white-space:normal; overflow-wrap:anywhere; word-break:break-word; }
+                         #view-curator .curator-ratings-model { display:flex; align-items:center; gap:0.5rem; min-width:0; }
+                         #view-curator .curator-ratings-model-name { overflow-wrap:anywhere; word-break:break-word; min-width:0; }
+                         #view-curator .curator-sort-btn { background:none; border:none; color:inherit; font:inherit; font-weight:700; padding:0.5rem 0; min-height:44px; cursor:pointer; text-align:inherit; width:100%; }
+                         #view-curator .curator-sort-btn:hover { color:#f1f5f9; }
+                         #view-curator .curator-sort-btn:focus-visible { outline:2px solid #38bdf8; outline-offset:2px; border-radius:4px; }
+                         #view-curator .curator-ratings .curator-subtab { min-height:44px; }
+                         #view-curator .curator-ratings-sortbar { display:none; gap:0.6rem; align-items:end; margin:0.75rem 0 0.25rem; flex-wrap:wrap; }
+                         #view-curator .curator-ratings-sortlabel { display:flex; flex-direction:column; gap:0.25rem; color:#94a3b8; font-size:0.82rem; flex:1 1 180px; }
+                         #view-curator .curator-ratings-sortselect { min-height:44px; padding:0 0.7rem; border-radius:8px; border:1px solid rgba(148,163,184,0.25); background:rgba(2,6,23,0.6); color:#f8fafc; font:inherit; width:100%; }
+                         #view-curator .curator-ratings-sortdir { min-height:44px; min-width:44px; }
+                         #view-curator .curator-ratings-sortselect:focus-visible, #view-curator .curator-ratings-sortdir:focus-visible { outline:2px solid #38bdf8; outline-offset:2px; }
+                         #view-curator .curator-ratings-cards { display:none; }
+                         #view-curator .curator-ratings-card { background:rgba(15,23,42,0.55); border:1px solid rgba(148,163,184,0.16); border-radius:12px; padding:0.9rem; margin-top:0.75rem; }
+                         #view-curator .curator-ratings-card-head { display:flex; justify-content:space-between; align-items:flex-start; gap:0.75rem; margin-bottom:0.75rem; }
+                         #view-curator .curator-ratings-card-row { display:flex; justify-content:space-between; gap:1rem; padding:0.35rem 0; border-top:1px solid rgba(148,163,184,0.1); font-size:0.88rem; }
+                         #view-curator .curator-ratings-card-label { color:#94a3b8; }
+                         #view-curator .curator-ratings-card-value { color:#f1f5f9; text-align:right; overflow-wrap:anywhere; }
+                         @media (max-width: 980px) {
+                             #view-curator .curator-ratings-winners { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+                         }
                          @media (max-width: 640px) {
                              #view-curator .curator-costs-kpis { grid-template-columns:repeat(2, minmax(0, 1fr)); }
                              #view-curator .curator-costs-kpis .curator-kpi-sub { white-space:normal; }
@@ -1691,6 +1714,12 @@
                              #view-curator .curator-costs .curator-table .curator-costs-share { flex:1 1 100%; order:1; }
                              #view-curator .curator-costs .curator-table .curator-costs-num:not(.curator-costs-main) { order:2; font-size:0.76rem; color:#cbd5e1; }
                              #view-curator .curator-costs .curator-costs-num:not(.curator-costs-main)::before { content:attr(data-label) " "; color:#94a3b8; }
+                             #view-curator .curator-ratings-winners { grid-template-columns:1fr; }
+                             #view-curator .curator-ratings-table-wrap { display:none; }
+                             #view-curator .curator-ratings-sortbar { display:flex; }
+                             #view-curator .curator-ratings-cards { display:block; }
+                             #view-curator .curator-ratings .curator-subtabs { display:flex; flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; }
+                             #view-curator .curator-ratings .curator-subtab { flex:1 0 auto; justify-content:center; min-height:44px; }
                          }
                      </style>
                      <div class="curator-header">
@@ -3977,7 +4006,8 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
     <script src="{{ url_for('static', filename='js/whats_new.js') }}"></script>
     {% endif %}
     <script src="{{ url_for('static', filename='js/curator-lessons.js', v='20261223c') }}"></script>
-    <script src="{{ url_for('static', filename='js/curator.js', v='20261223c') }}"></script>
+    <script src="{{ url_for('static', filename='js/curator-work.js', v='20261224a') }}"></script>
+    <script src="{{ url_for('static', filename='js/curator.js', v='20261224b') }}"></script>
     <script>
     // Responsive layout controller:
     // - Mobile & tablet (<=1024px): off-canvas slide-over controls drawer with quick shortcuts, backdrop, scroll lock & auto-close

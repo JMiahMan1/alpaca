@@ -161,13 +161,13 @@ def test_verification_circuit_breaker_stops_after_threshold(store, worktree, har
 
 def test_verification_circuit_breaker_env_parsing(monkeypatch):
     monkeypatch.delenv("CURATOR_MAX_VERIFICATION_FAILURES", raising=False)
-    assert max_verification_failures() == 2
+    assert max_verification_failures() == 5
     monkeypatch.setenv("CURATOR_MAX_VERIFICATION_FAILURES", "1")
     assert max_verification_failures() == 1
     monkeypatch.setenv("CURATOR_MAX_VERIFICATION_FAILURES", "0")
     assert max_verification_failures() == 1
     monkeypatch.setenv("CURATOR_MAX_VERIFICATION_FAILURES", "bogus")
-    assert max_verification_failures() == 2
+    assert max_verification_failures() == 5
 
 
 def test_normal_success_unaffected_by_circuit_breaker(store, worktree, harness, tmp_path, monkeypatch):

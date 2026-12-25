@@ -239,6 +239,19 @@ function reviewBadge(health) {
     return { count, age_s: ageS, level };
 }
 
+// Curator reviews its finished jobs itself; only a job it stopped with a reason needs a person.
+function reviewGroups(reviews) {
+    const own = (review) => review.state === 'awaiting_review';
+    return { person: (reviews || []).filter((r) => !own(r)), curator: (reviews || []).filter(own) };
+}
+
+// How many free providers can take a job now. One model that answers is enough,
+// also when others of the same provider are used up.
+function answeringProviders(providerStatus) {
+    const rows = providerRows(providerStatus).filter((row) => row.free > 0);
+    return { answering: rows.filter((row) => row.ok > 0).length, free: rows.length };
+}
+
 // The provider health rows: one per provider with its status, route counts,
 // problem badges, and vision caveat. Problem states surface as badges.
 function providerRows(providerStatus) {
@@ -795,7 +808,284 @@ function pricingForModel(pricingSummary, modelName) {
     return null;
 }
 
+function ratingsMetricText(kind) {
+    return {
+        writer: 'Accuracy',
+        reviewer: 'Confirmed findings',
+        fastest: 'Median finish time',
+        allround: 'All-round score',
+    }[kind] || kind;
+}
+
+function ratingsWinnerTitle(kind) {
+    return {
+        writer: 'Best writer',
+        reviewer: 'Best reviewer',
+        fastest: 'Fastest',
+        allround: 'All round',
+    }[kind] || kind;
+}
+
+function ratingsMetricKey(kind) {
+    return {
+        writer: 'accuracy',
+        reviewer: 'findings_confirmed',
+        fastest: 'median_time_to_finish_s',
+        allround: 'all_round_score',
+    }[kind] || '';
+}
+
+function ratingsFormatValue(value, kind) {
+    if (value === 'unknown' || value === null || value === undefined || value === '') return 'unknown';
+    const num = Number(value);
+    if (!Number.isFinite(num)) return 'unknown';
+    if (kind === 'accuracy' || kind === 'completeness') return `${(num * 100).toFixed(1)}%`;
+    if (kind === 'median_time_to_finish_s') return formatDuration(num);
+    if (kind === 'tokens_per_second') return `${num.toFixed(1)} tok/s`;
+    if (kind === 'all_round_score') return num.toFixed(1);
+    if (kind === 'findings_confirmed' || kind === 'jobs' || kind === 'jobs_worked') return String(Math.round(num));
+    if (kind === 'finished_jobs') return Number.isInteger(num) ? String(num) : num.toFixed(1);
+    return String(num);
+}
+
+function ratingsSortValue(model, column) {
+    const value = model ? model[column] : undefined;
+    if (value === 'unknown' || value === null || value === undefined || value === '') {
+        return column === 'model' ? '' : Number.NEGATIVE_INFINITY;
+    }
+    if (column === 'model') return String(value).toLowerCase();
+    const num = Number(value);
+    return Number.isFinite(num) ? num : Number.NEGATIVE_INFINITY;
+}
+
+function sortRatingsModels(models, column, asc) {
+    const dir = asc ? 1 : -1;
+    return (models || []).slice().sort((a, b) => {
+        const av = ratingsSortValue(a, column);
+        const bv = ratingsSortValue(b, column);
+        const aUnknown = column !== 'model' && av === Number.NEGATIVE_INFINITY;
+        const bUnknown = column !== 'model' && bv === Number.NEGATIVE_INFINITY;
+        if (aUnknown && bUnknown) {
+            const nameA = String((a && a.model) || '').toLowerCase();
+            const nameB = String((b && b.model) || '').toLowerCase();
+            return nameA.localeCompare(nameB);
+        }
+        if (aUnknown) return 1;
+        if (bUnknown) return -1;
+        if (av < bv) return -1 * dir;
+        if (av > bv) return 1 * dir;
+        const nameA = String((a && a.model) || '').toLowerCase();
+        const nameB = String((b && b.model) || '').toLowerCase();
+        return nameA.localeCompare(nameB);
+    });
+}
+
+function ratingsWinnerSummary(kind, winner) {
+    if (!winner || !winner.model) return null;
+    const metric = ratingsMetricKey(kind);
+    const jobsRaw = winner.jobs;
+    const jobsNum = Number(jobsRaw);
+    const jobs = (jobsRaw === 'unknown' || jobsRaw === null || jobsRaw === undefined || jobsRaw === '' || !Number.isFinite(jobsNum))
+        ? 'unknown'
+        : Math.round(jobsNum);
+    return {
+        kind,
+        title: ratingsWinnerTitle(kind),
+        model: winner.model,
+        value: ratingsFormatValue(winner[metric], metric),
+        jobs: jobs,
+        metricLabel: ratingsMetricText(kind),
+    };
+}
+
+function ratingsMinJobsValue(value) {
+    if (value === 'unknown' || value === null || value === undefined || value === '') return 'unknown';
+    const num = Number(value);
+    return Number.isFinite(num) ? Math.round(num) : 'unknown';
+}
+
+function ratingsIsRated(jobsWorked, minJobs) {
+    const jobsNum = Number(jobsWorked);
+    if (!Number.isFinite(jobsNum)) return false;
+    if (minJobs === 'unknown') return jobsNum > 0;
+    return jobsNum >= minJobs;
+}
+
+function ratingsJobsText(jobs) {
+    if (jobs === 'unknown') return 'unknown jobs';
+    const n = Number(jobs);
+    if (!Number.isFinite(n)) return 'unknown jobs';
+    return n + ' job' + (n === 1 ? '' : 's');
+}
+
+function ratingsSortLabel(column) {
+    return {
+        model: 'Model',
+        tokens_per_second: 'Speed',
+        median_time_to_finish_s: 'Time to finish',
+        jobs_worked: 'Jobs finished',
+        accuracy: 'Accuracy',
+        completeness: 'Completeness',
+        findings_confirmed: 'Confirmed findings',
+    }[column] || column;
+}
+
+function ratingsPeriodLabel(value) {
+    if (value === '7') return '7 days';
+    if (value === '30') return '30 days';
+    return 'All time';
+}
+
+function ratingsPeriodValue(value) {
+    const raw = String(value || '30').trim().toLowerCase();
+    if (raw === '7' || raw === '7d') return '7';
+    if (raw === 'all') return 'all';
+    return '30';
+}
+
+function renderRatingsLoading() {
+    return `<div class="curator-card">
+                <div class="curator-card-title">Model ratings</div>
+                <div style="display:flex; align-items:center; justify-content:center; min-height:120px; color:#64748b;">
+                    <svg class="animate-spin -ml-1 mr-3 h-8 w-8 text-sky-400" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                    </svg>
+                    <span>Loading ratings...</span>
+                </div>
+            </div>`;
+}
+
+function renderRatingsError(message) {
+    return `<div class="curator-card">
+                <div class="curator-card-title">Model ratings</div>
+                <div class="curator-error">The ratings could not be loaded: ${escapeHtml(message)}</div>
+                <div style="margin-top:0.75rem"><button type="button" class="btn btn-primary" data-ratings-retry>Try again</button></div>
+            </div>`;
+}
+
+function renderRatingsPanelHtml(data, state) {
+    const models = Array.isArray(data && data.models) ? data.models : [];
+    const winners = (data && data.winners) || {};
+    const minJobs = ratingsMinJobsValue(data ? data.min_jobs_to_win : undefined);
+    const period = ratingsPeriodValue((data && data.period) || (state && state.period) || '30');
+    const sortColumn = (state && state.sortColumn) || 'accuracy';
+    const sortAsc = !!(state && state.sortAsc);
+
+    const periods = ['7', '30', 'all'];
+    const periodButtons = periods.map((p) => {
+        const active = period === p;
+        return `<button type="button" class="curator-subtab ${active ? 'active' : ''}" aria-pressed="${active}" data-ratings-period="${p}">${ratingsPeriodLabel(p)}</button>`;
+    }).join('');
+
+    const winnerKinds = ['writer', 'reviewer', 'fastest', 'allround'];
+    const winnerCards = winnerKinds.map((kind) => {
+        const summary = ratingsWinnerSummary(kind, winners[kind]);
+        if (!summary) {
+            return `<div class="curator-kpi curator-ratings-winner">
+                        <span class="curator-kpi-label">${escapeHtml(ratingsWinnerTitle(kind))}</span>
+                        <span class="curator-kpi-value curator-ratings-winner-name">No winner yet</span>
+                        <span class="curator-kpi-sub">Not enough rated jobs</span>
+                    </div>`;
+        }
+        return `<div class="curator-kpi curator-ratings-winner">
+                    <span class="curator-kpi-label">${escapeHtml(summary.title)}</span>
+                    <span class="curator-kpi-value curator-ratings-winner-name" title="${escapeHtml(summary.model)}">${escapeHtml(summary.model)}</span>
+                    <span class="curator-kpi-sub"><strong>${escapeHtml(summary.value)}</strong> ${escapeHtml(summary.metricLabel.toLowerCase())} | ${escapeHtml(ratingsJobsText(summary.jobs))}</span>
+                </div>`;
+    }).join('');
+
+    const sorted = sortRatingsModels(models, sortColumn, sortAsc);
+    const columns = [
+        { key: 'model', label: 'Model' },
+        { key: 'tokens_per_second', label: 'Speed' },
+        { key: 'median_time_to_finish_s', label: 'Time to finish' },
+        { key: 'jobs_worked', label: 'Jobs finished' },
+        { key: 'accuracy', label: 'Accuracy' },
+        { key: 'completeness', label: 'Completeness' },
+        { key: 'findings_confirmed', label: 'Confirmed findings' },
+    ];
+    const heading = (col) => {
+        const active = sortColumn === col.key;
+        const stateName = active ? (sortAsc ? 'ascending' : 'descending') : 'none';
+        const arrow = active ? (sortAsc ? ' (asc)' : ' (desc)') : '';
+        return `<th aria-sort="${stateName}"><button type="button" class="curator-sort-btn" data-ratings-sort="${col.key}">${col.label}${arrow}</button></th>`;
+    };
+    const sortOptions = columns.map((col) => `<option value="${col.key}"${sortColumn === col.key ? ' selected' : ''}>${col.label}</option>`).join('');
+    const sortDirLabel = sortAsc ? 'Ascending' : 'Descending';
+    const sortBar = `
+                    <div class="curator-ratings-sortbar" aria-label="Sort models">
+                        <label class="curator-ratings-sortlabel">Sort by
+                            <select class="curator-ratings-sortselect" data-ratings-sort-select>${sortOptions}</select>
+                        </label>
+                        <button type="button" class="btn btn-secondary curator-ratings-sortdir" data-ratings-sort-dir aria-pressed="${sortAsc ? 'true' : 'false'}">${sortDirLabel}</button>
+                    </div>`;
+    const rows = sorted.map((m) => {
+        const rated = ratingsIsRated(m.jobs_worked, minJobs);
+        const name = escapeHtml(String(m.model || ''));
+        const status = rated ? '' : '<span class="curator-pill curator-unknown">Not rated yet</span>';
+        return `<tr>
+                    <td data-label="Model"><div class="curator-ratings-model">${status ? status + ' ' : ''}<span class="curator-ratings-model-name" title="${name}">${name}</span></div></td>
+                    <td data-label="Speed" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.tokens_per_second, 'tokens_per_second'))}</td>
+                    <td data-label="Time to finish" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.median_time_to_finish_s, 'median_time_to_finish_s'))}</td>
+                    <td data-label="Jobs finished" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.jobs_worked, 'jobs_worked'))}</td>
+                    <td data-label="Accuracy" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.accuracy, 'accuracy'))}</td>
+                    <td data-label="Completeness" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.completeness, 'completeness'))}</td>
+                    <td data-label="Confirmed findings" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.findings_confirmed, 'findings_confirmed'))}</td>
+                </tr>`;
+    }).join('');
+
+    const cards = sorted.map((m) => {
+        const rated = ratingsIsRated(m.jobs_worked, minJobs);
+        const name = escapeHtml(String(m.model || ''));
+        const status = rated ? '<span class="curator-pill curator-ok">Rated</span>' : '<span class="curator-pill curator-unknown">Not rated yet</span>';
+        const line = (label, value) => `<div class="curator-ratings-card-row"><span class="curator-ratings-card-label">${label}</span><span class="curator-ratings-card-value">${escapeHtml(value)}</span></div>`;
+        return `<article class="curator-ratings-card" aria-label="${name}">
+                    <div class="curator-ratings-card-head">
+                        <div class="curator-ratings-model-name" title="${name}">${name}</div>
+                        ${status}
+                    </div>
+                    ${line('Speed', ratingsFormatValue(m.tokens_per_second, 'tokens_per_second'))}
+                    ${line('Time to finish', ratingsFormatValue(m.median_time_to_finish_s, 'median_time_to_finish_s'))}
+                    ${line('Jobs finished', ratingsFormatValue(m.jobs_worked, 'jobs_worked'))}
+                    ${line('Accuracy', ratingsFormatValue(m.accuracy, 'accuracy'))}
+                    ${line('Completeness', ratingsFormatValue(m.completeness, 'completeness'))}
+                    ${line('Confirmed findings', ratingsFormatValue(m.findings_confirmed, 'findings_confirmed'))}
+                </article>`;
+    }).join('');
+
+    const empty = !sorted.length ? `<div class="curator-empty">No model ratings yet. Ratings appear after jobs finish.</div>` : '';
+    const minJobsText = minJobs === 'unknown' ? 'enough' : `at least ${minJobs}`;
+
+    return `
+                <div class="curator-card curator-ratings">
+                    <div class="curator-costs-head">
+                        <div>
+                            <div class="curator-card-title">Model ratings</div>
+                            <div class="curator-muted">Winners are picked from models with ${minJobsText} finished jobs.</div>
+                        </div>
+                    </div>
+                    <div class="curator-subtabs" role="group" aria-label="Ratings period">${periodButtons}</div>
+                    <div class="curator-kpi-grid curator-ratings-winners" aria-label="Winners">
+                        ${winnerCards}
+                    </div>
+                    ${empty || `
+                    ${sortBar}
+                    <div class="curator-table-wrap curator-ratings-table-wrap">
+                        <table class="curator-table curator-ratings-table">
+                            <thead><tr>${columns.map(heading).join('')}</tr></thead>
+                            <tbody>${rows}</tbody>
+                        </table>
+                    </div>
+                    <div class="curator-ratings-cards" aria-label="Model ratings list">
+                        ${cards}
+                    </div>`}
+                </div>`;
+}
+
 if (typeof module !== 'undefined' && module.exports) module.exports = {
+    answeringProviders,
+    reviewGroups,
     shortModel,
     formatDuration,
     formatUsd,
@@ -828,6 +1118,22 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {
     reviewPillClass,
     renderAiIssues,
     renderCostBreakdown,
+    ratingsMetricText,
+    ratingsWinnerTitle,
+    ratingsMetricKey,
+    ratingsFormatValue,
+    ratingsSortValue,
+    sortRatingsModels,
+    ratingsWinnerSummary,
+    ratingsMinJobsValue,
+    ratingsIsRated,
+    ratingsJobsText,
+    ratingsSortLabel,
+    ratingsPeriodLabel,
+    ratingsPeriodValue,
+    renderRatingsLoading,
+    renderRatingsError,
+    renderRatingsPanelHtml,
     providerOf,
     providerBadge,
     providerBreakdown,
@@ -1587,8 +1893,7 @@ if (typeof document !== 'undefined') {
             const totalTokens = (cost && cost.total_tokens) || {};
             const totalTok = Number(totalTokens.total) || 0;
             const totalWould = Number(cost && cost.total_would_have_cost_usd) || 0;
-            const providers = (providerStatus && providerStatus.providers) || [];
-            const healthyProviders = providers.filter((p) => String((p && p.state) || '').toLowerCase() === 'ok').length;
+            const { answering, free: freeProviders } = answeringProviders(providerStatus);
             const totalJobs = (jobs || []).length;
             const runningSub = breakdown.running.length
                 ? breakdown.running.map((r) => `${escapeHtml(r.provider)}: ${r.count}`).join(' · ')
@@ -1624,41 +1929,63 @@ if (typeof document !== 'undefined') {
                 </div>
                 <div class="curator-kpi">
                     <span class="curator-kpi-label">Providers</span>
-                    <span class="curator-kpi-value">${healthyProviders}/${providers.length}</span>
-                    <span class="curator-kpi-sub">Healthy</span>
+                    <span class="curator-kpi-value">${answering}/${freeProviders}</span>
+                    <span class="curator-kpi-sub">Free ones answering now</span>
                 </div>
             </div>`;
         }
 
-        function renderSubtabs(parts, providerStatus, trackRecord, costsData) {
+        function renderSubtabs(parts, providerStatus, trackRecord, costsData, ratingsData) {
             const jobsCount = (parts.now || []).length + (parts.recent || []).length;
             const modelsCount = ((trackRecord && trackRecord.models) || []).length;
             const provCount = ((providerStatus && providerStatus.providers) || []).length;
             const costsCount = (costsData && costsData.overall && costsData.overall.attempts) ? costsData.overall.attempts : 0;
+            const ratingsCount = (ratingsData && typeof ratingsData.count === 'number') ? ratingsData.count : ((trackRecord && trackRecord.models) || []).length;
             const tabBtn = (id, label, count) => `<button type="button" class="curator-subtab ${activeSubtab === id ? 'active' : ''}" data-curator-subtab="${id}">${label} <span class="curator-subtab-count">${count}</span></button>`;
             return `<div class="curator-subtabs" role="tablist" aria-label="Curator sections">
                 ${tabBtn('jobs', 'Jobs', jobsCount)}
                 ${tabBtn('models', 'Models & Pricing', modelsCount)}
+                ${tabBtn('ratings', 'Ratings', ratingsCount)}
                 ${tabBtn('providers', 'Providers & Routing', provCount)}
                 ${tabBtn('costs', 'Costs', costsCount)}
+                <button type="button" class="curator-subtab ${activeSubtab === 'work' ? 'active' : ''}" data-curator-subtab="work">Work done</button>
                 <button type="button" class="curator-subtab ${activeSubtab === 'lessons' ? 'active' : ''}" data-curator-subtab="lessons">Learned</button>
             </div>`;
         }
 
-        /** Redraw the page, keeping the costs panel: it loads its own numbers and may be in use. */
+        /** Redraw the page, keeping panels that load their own numbers and may be in use. */
         function drawAll(root, payload) {
             const costs = root.querySelector('[data-curator-panel="costs"]');
+            const ratings = root.querySelector('[data-curator-panel="ratings"]');
             const learned = root.querySelector('[data-curator-panel="lessons"]');
+            const work = root.querySelector('[data-curator-panel="work"]');
             root.innerHTML = renderAll(payload);
             if (learned && learned.childElementCount) {
                 learned.classList.toggle('d-none', activeSubtab !== 'lessons');
                 root.querySelector('[data-curator-panel="lessons"]').replaceWith(learned);
+            }
+            if (work && work.childElementCount) {
+                work.classList.toggle('d-none', activeSubtab !== 'work');
+                const workPanel = root.querySelector('[data-curator-panel="work"]');
+                workPanel.replaceWith(work);
+                // The kept panel may hold stale numbers; redraw from current state.
+                if (activeSubtab === 'work' && window.CuratorWork && typeof window.CuratorWork.show === 'function') {
+                    window.CuratorWork.show(workPanel);
+                }
+            } else if (activeSubtab === 'work' && window.CuratorWork && typeof window.CuratorWork.load === 'function') {
+                window.CuratorWork.load(root.querySelector('[data-curator-panel="work"]'));
             }
             if (costs && costs.childElementCount) {
                 costs.classList.toggle('d-none', activeSubtab !== 'costs');
                 root.querySelector('[data-curator-panel="costs"]').replaceWith(costs);
             } else if (activeSubtab === 'costs') {
                 loadCosts(true);
+            }
+            if (ratings && ratings.childElementCount) {
+                ratings.classList.toggle('d-none', activeSubtab !== 'ratings');
+                root.querySelector('[data-curator-panel="ratings"]').replaceWith(ratings);
+            } else if (activeSubtab === 'ratings') {
+                loadRatings(true);
             }
         }
 
@@ -1670,7 +1997,16 @@ if (typeof document !== 'undefined') {
             root.querySelectorAll('[data-curator-panel]').forEach((p) => p.classList.toggle('d-none', p.getAttribute('data-curator-panel') !== id));
         }
 
-        // "Waiting for your review" at the top of the page: links to the review page.
+        function reviewLink(review) {
+            const title = escapeHtml((review.title || '').trim() || review.job_id);
+            const size = `+${Number(review.additions) || 0} -${Number(review.deletions) || 0}`;
+            const age = review.updated_at ? ` | ${escapeHtml(relTime(review.updated_at))}` : '';
+            return `<a class="curator-review-queue-item" href="/curator/review/${encodeURIComponent(review.job_id)}">
+                        <span class="curator-review-queue-title">${title}</span>
+                        <span class="curator-review-queue-meta">${size}${age}</span></a>`;
+        }
+
+        // The jobs under review at the top of the page: links to the review page.
         async function loadAndRenderReviewQueue() {
             const container = document.getElementById('curator-review-queue');
             if (!container) return;
@@ -1681,15 +2017,12 @@ if (typeof document !== 'undefined') {
                 reviews = [];
             }
             container.classList.toggle('d-none', !reviews.length);
-            container.innerHTML = reviews.length ? `<div class="curator-review-queue-header">Waiting for your review (${reviews.length})</div>
-                <div class="curator-review-queue-list">${reviews.map((review) => {
-        const title = escapeHtml((review.title || '').trim() || review.job_id);
-        const size = `+${Number(review.additions) || 0} -${Number(review.deletions) || 0}`;
-        const age = review.updated_at ? ` | ${escapeHtml(relTime(review.updated_at))}` : '';
-        return `<a class="curator-review-queue-item" href="/curator/review/${encodeURIComponent(review.job_id)}">
-                        <span class="curator-review-queue-title">${title}</span>
-                        <span class="curator-review-queue-meta">${size}${age}</span></a>`;
-    }).join('')}</div>` : '';
+            const { person, curator } = reviewGroups(reviews);
+            container.innerHTML = [[`Waiting for your review (${person.length})`, person],
+                [`Curator is reviewing (${curator.length}), nothing for you to do`, curator]]
+                .filter(([, group]) => group.length)
+                .map(([heading, group]) => `<div class="curator-review-queue-header">${heading}</div>
+                <div class="curator-review-queue-list">${group.map(reviewLink).join('')}</div>`).join('');
         }
 
         function renderAll(payload) {
@@ -1703,11 +2036,12 @@ if (typeof document !== 'undefined') {
             const providerStatus = payload.providerStatus || {};
             const trackRecord = payload.trackRecord || {};
             const costsData = payload.costs || null;
+            const ratingsData = payload.ratings || null;
             const providerOverview = payload.providerOverview || {};
             return renderBanner()
                 + `<div id="curator-review-queue" class="curator-review-queue d-none"></div>`
                 + renderKpiBar(jobs, health, costSummary, providerStatus)
-                + renderSubtabs(parts, providerStatus, trackRecord, costsData)
+                + renderSubtabs(parts, providerStatus, trackRecord, costsData, ratingsData)
                 + renderModelInspector()
                 + `<div class="curator-panel ${activeSubtab === 'jobs' ? '' : 'd-none'}" data-curator-panel="jobs">
                     ${renderNow(parts.now, health, costSummary)}
@@ -1716,6 +2050,7 @@ if (typeof document !== 'undefined') {
                 <div class="curator-panel ${activeSubtab === 'models' ? '' : 'd-none'}" data-curator-panel="models">
                     ${renderModels(trackRecord, jobs, pricingSummary)}
                 </div>
+                <div class="curator-panel ${activeSubtab === 'ratings' ? '' : 'd-none'}" data-curator-panel="ratings"></div>
                 <div class="curator-panel ${activeSubtab === 'providers' ? '' : 'd-none'}" data-curator-panel="providers">
                     ${renderProviders(providerStatus)}
                     ${renderProviderOverview(providerOverview)}
@@ -1723,6 +2058,7 @@ if (typeof document !== 'undefined') {
                     ${renderRoutes(health, routes, pricingSummary)}
                 </div>
                 <div class="curator-panel ${activeSubtab === 'costs' ? '' : 'd-none'}" data-curator-panel="costs"></div>
+                <div class="curator-panel ${activeSubtab === 'work' ? '' : 'd-none'}" data-curator-panel="work"></div>
                 <div class="curator-panel ${activeSubtab === 'lessons' ? '' : 'd-none'}" data-curator-panel="lessons"></div>`;
         }
 
@@ -1781,6 +2117,13 @@ if (typeof document !== 'undefined') {
             sortAsc: true,
             showAll: false,
         };
+
+        let ratingsState = {
+            period: '30',
+            sortColumn: 'accuracy',
+            sortAsc: false,
+        };
+        let ratingsRequest = 0;
         const COSTS_PALETTE = [
             '#0ea5e9', '#22c55e', '#f59e0b', '#ef4444', '#a855f7', '#ec4899',
             '#14b8a6', '#f97316', '#84cc16', '#6366f1', '#eab308', '#06b6d4',
@@ -1858,6 +2201,67 @@ if (typeof document !== 'undefined') {
             }
         }
 
+
+        async function loadRatings(showLoading = true) {
+            const root = document.getElementById(ROOT_ID);
+            const container = root ? root.querySelector('[data-curator-panel="ratings"]') : null;
+            if (!container) return;
+            if (showLoading) container.innerHTML = renderRatingsLoading();
+            const request = ++ratingsRequest;
+            container.setAttribute('aria-busy', 'true');
+            try {
+                const data = await getJson(`models/ratings?period=${encodeURIComponent(ratingsState.period)}`);
+                if (request !== ratingsRequest) return;
+                renderRatingsPanel(container, data);
+            } catch (err) {
+                if (request !== ratingsRequest) return;
+                container.innerHTML = renderRatingsError(err.message || String(err));
+                const retry = container.querySelector('[data-ratings-retry]');
+                if (retry) retry.addEventListener('click', () => loadRatings(true));
+            }
+            container.removeAttribute('aria-busy');
+        }
+
+        function renderRatingsPanel(container, data) {
+            ratingsState.period = ratingsPeriodValue((data && data.period) || ratingsState.period);
+            container.innerHTML = renderRatingsPanelHtml(data, ratingsState);
+
+            container.querySelectorAll('[data-ratings-period]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    ratingsState.period = ratingsPeriodValue(btn.getAttribute('data-ratings-period'));
+                    loadRatings(true);
+                });
+            });
+            container.querySelectorAll('[data-ratings-sort]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const column = btn.getAttribute('data-ratings-sort') || 'accuracy';
+                    if (ratingsState.sortColumn === column) {
+                        ratingsState.sortAsc = !ratingsState.sortAsc;
+                    } else {
+                        ratingsState.sortColumn = column;
+                        ratingsState.sortAsc = column === 'model';
+                    }
+                    renderRatingsPanel(container, data);
+                });
+            });
+            const sortSelect = container.querySelector('[data-ratings-sort-select]');
+            if (sortSelect) {
+                sortSelect.addEventListener('change', () => {
+                    const column = sortSelect.value || 'accuracy';
+                    ratingsState.sortColumn = column;
+                    ratingsState.sortAsc = column === 'model';
+                    renderRatingsPanel(container, data);
+                });
+            }
+            const sortDir = container.querySelector('[data-ratings-sort-dir]');
+            if (sortDir) {
+                sortDir.addEventListener('click', () => {
+                    ratingsState.sortAsc = !ratingsState.sortAsc;
+                    renderRatingsPanel(container, data);
+                });
+            }
+        }
+
         function parseCostsUrlParams() {
             const hash = window.location.hash;
             if (!hash.startsWith('#costs')) return;
@@ -1878,6 +2282,11 @@ if (typeof document !== 'undefined') {
                 parseCostsUrlParams();
                 showSubtab('costs');
                 loadCosts(true);
+            } else if (window.location.hash.startsWith('#work')) {
+                showSubtab('work');
+                if (window.CuratorWork && typeof window.CuratorWork.show === 'function') {
+                    window.CuratorWork.show(document.querySelector('[data-curator-panel="work"]'));
+                }
             }
         });
 
@@ -2572,11 +2981,21 @@ if (typeof document !== 'undefined') {
                 event.preventDefault();
                 showSubtab(subtabBtn.getAttribute('data-curator-subtab') || 'jobs');
                 if (activeSubtab === 'lessons') window.CuratorLessons.load(document.querySelector('[data-curator-panel="lessons"]'));
+                if (activeSubtab === 'work') {
+                    if (window.CuratorWork && typeof window.CuratorWork.show === 'function') {
+                        window.CuratorWork.show(document.querySelector('[data-curator-panel="work"]'));
+                    }
+                } else if (window.location.hash.startsWith('#work')) {
+                    history.replaceState(null, '', '#curator');
+                }
                 if (activeSubtab === 'costs') {
                     updateUrlFromCostsState();
                     loadCosts(true);
                 } else if (window.location.hash.startsWith('#costs')) {
                     history.replaceState(null, '', '#curator');
+                }
+                if (activeSubtab === 'ratings') {
+                    loadRatings(true);
                 }
                 return;
             }
@@ -2794,6 +3213,8 @@ if (typeof document !== 'undefined') {
                 if (window.location.hash.startsWith('#costs')) {
                     parseCostsUrlParams();
                     showSubtab('costs');
+                } else if (window.location.hash.startsWith('#work')) {
+                    showSubtab('work');
                 }
                 load(true);
                 schedulePoll();

@@ -14,12 +14,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .reviewer import author_models, build_fixup_brief, is_strong_reviewer
+from .reviewer import author_models, build_fixup_brief, is_strong_reviewer, reviewer_timeout
 from .store import Store, utc_now_iso
 
 log = logging.getLogger("curator.turned_back")
 
-DIAGNOSIS_TIMEOUT_S = 900.0
 MAX_ASKED = 3
 MAX_FINDINGS = 6
 _TURNED_BACK = ("rejected", "ai_issues_found")
@@ -163,10 +162,14 @@ class TurnedBackMixin:
         ranked.sort(key=lambda route: not is_strong_reviewer(route))
         for route in ranked[:MAX_ASKED]:
             model = self._reviewer_route_model(route)
+            # It takes minutes: the job's history says what is going on.
+            self.supervisor.emit(job_id, "DIAGNOSIS_STARTED", {"job_id": job_id, "model": model, "turned_back": turned_back})
             try:
                 answer = self._ask_for_diagnosis(route, model, prompt, review_dir, str(question))
             except Exception as exc:  # one model that cannot answer is no reason to stop
                 log.warning("diagnosis of %s by %s failed: %s", job_id, model, exc)
+                # On record: the history shows why it takes longer, and the ranking learns from it.
+                self._emit_ai_review_fallback(job_id, model, type(exc).__name__, f"looking for the cause: {exc}")
                 continue
             diagnosis = parse_diagnosis(answer)
             if diagnosis is None:
@@ -189,7 +192,9 @@ class TurnedBackMixin:
                 return str(self.review_executor(route, cwd, question))
             from .probes import harness_executor
 
-            result = harness_executor(self.harness, cwd)(model, prompt, DIAGNOSIS_TIMEOUT_S, cwd)
+            result = harness_executor(self.harness, cwd)(
+                model, prompt, reviewer_timeout(self.store, model), cwd
+            )
         return str(getattr(result, "stdout", result))
 
     def _stop_going_round(
