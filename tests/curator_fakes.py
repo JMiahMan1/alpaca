@@ -163,6 +163,20 @@ class FakeHarness:
     def list_sessions(self, *, cwd: str) -> list[dict[str, Any]]:
         return list(self.sessions)
 
+    def sessions_in_worktree(self, cwd: str) -> list[dict[str, Any]]:
+        """Sessions whose stored directory matches cwd (like the real harness)."""
+        result = []
+        for session in self.sessions:
+            loc = session.get("location") or {}
+            if loc.get("directory") == cwd:
+                result.append(session)
+        # Fallback: tests may not know the exact detached review worktree path.
+        return result if result else list(self.sessions)
+
+    def all_messages(self, session_id: str, *, cwd: str) -> list[dict[str, Any]]:
+        """Return stored chat history as message dicts with type/content/outcome."""
+        return list(self.chat_history.get(session_id, []))
+
     def session_detail(self, session_id: str, *, cwd: str) -> dict[str, Any] | None:
         for session in self.sessions:
             if session["id"] == session_id:
@@ -192,8 +206,10 @@ class FakeHarness:
         self.sessions = [session for session in self.sessions if session["id"] != session_id]
         return True
 
-    def probe(self, model: str, prompt: str, *, cwd: str, timeout: float) -> CommandResult:
-        self.probes.append((model, prompt))
+    def probe(self, model: str, prompt: str, *, cwd: str, timeout: float, session_id: str = "") -> CommandResult:
+        self.probes.append((model, prompt, session_id))
+        if getattr(self, "probe_responses", None):
+            return self.probe_responses.pop(0)
         return CommandResult(["probe"], 0, "OK\n", "")
 
     def run(self, model: str, prompt: str, *, cwd: str, log_path: str | None = None,

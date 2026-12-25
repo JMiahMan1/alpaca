@@ -766,7 +766,7 @@ def find_lost_tests(git_diff: str, base_sha: str = "", target: str = "", *, cwd:
                 # line, or above the hunk: the header hint names it then.
                 if selector is None:
                     hint = hunk_hint.rstrip("{").strip()
-                    selector = " ".join(hint.split()) or "(rule above the hunk)"
+                    selector = " ".join(hint.split()) or f"hidden rule in {Path(path).name or path}"
                 added_hide = True
             elif content.strip() == "}":
                 flush_rule()

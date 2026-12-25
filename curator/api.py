@@ -4064,6 +4064,8 @@ class CuratorAPI(WorkTallyMixin):
                 # is not accepted: the same reviewer is asked once more with that list.
                 lost = list(ctx.get("lost") or [])
                 if verdict["verdict"] == "approved" and lost and verdict_mentions_lost(verdict, lost):
+                    if not session_id:
+                        session_id, _failed = self._unfinished_review(effective_worktree, review_began)
                     self.store.append_event(
                         job_id, "AI_REVIEW_ASKED_AGAIN", {"reviewer_model": reviewer_model, "lost": lost}
                     )

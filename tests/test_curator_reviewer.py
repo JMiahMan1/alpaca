@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,15 @@ from curator.reviewer import (
     verdict_mentions_lost,
 )
 from curator.store import Store, utc_now_iso
-from tests.curator_fakes import FakeHarness, commit_file, git_head, init_worktree, seed_probe_ok, seed_route
+from tests.curator_fakes import (
+    CommandResult,
+    FakeHarness,
+    commit_file,
+    git_head,
+    init_worktree,
+    seed_probe_ok,
+    seed_route,
+)
 
 # ------------------------------------------------------------------ fakes
 
@@ -926,6 +935,30 @@ def test_a_pre_existing_hide_rule_in_context_is_not_reported_as_lost():
     assert "hidden:" not in " ".join(lost) or "decision-buttons" not in str(lost)
 
 
+def test_a_hide_added_under_selector_above_hunk_is_reported_and_matchable():
+    diff = """diff --git a/web/a.css b/web/a.css
+--- a/web/a.css
++++ b/web/a.css
+@@ -40,3 +40,4 @@
+   color: red;
++  display: none;
+   margin: 0;
+ }
+"""
+    lost = find_lost_tests(diff)
+    assert len(lost) == 1
+    entry = lost[0]
+    assert entry.startswith("hidden:")
+    assert "web/a.css" in entry
+    # A reviewer that names the entry/file can satisfy the mention check.
+    verdict = {
+        "verdict": "needs_fixes",
+        "summary": f"The added {entry} hides content and is not justified.",
+        "issues": [{"severity": "high", "file": "web/a.css", "detail": f"Remove {entry}"}],
+    }
+    assert verdict_mentions_lost(verdict, lost) == []
+
+
 def test_the_review_prompt_asks_a_lost_test_to_be_justified():
     prompt = build_review_prompt({"brief": "b", "diff": "d", "lost": ["test: test_gone_for_good"]})
     assert "test: test_gone_for_good" in prompt
@@ -991,6 +1024,72 @@ def test_an_approval_that_ignores_a_lost_test_is_asked_again(tmp_path, monkeypat
         {"verdict": "approved", "summary": "all good", "issues": []}, ["test: test_gone_for_good"]
     ) == ["test: test_gone_for_good"]
     assert build_lost_mention_prompt(["test: test_gone_for_good"]).count("test: test_gone_for_good") >= 1
+
+
+def test_a_normal_review_reasks_in_the_same_session_when_lost_entries_are_ignored(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    wt = init_worktree(tmp_path / "wt")
+    Path(wt, "tests").mkdir()
+    Path(wt, "tests", "test_old.py").write_text(
+        "def test_kept_elsewhere():\n    assert True\n\n\ndef test_gone_for_good():\n    assert True\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "-A"], cwd=wt, check=True)
+    subprocess.run(["git", "commit", "-qm", "old tests"], cwd=wt, check=True)
+    base = git_head(wt)
+    Path(wt, "tests", "test_old.py").write_text(
+        "def test_kept_elsewhere():\n    assert True\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "-A"], cwd=wt, check=True)
+    subprocess.run(["git", "commit", "-qm", "drop a test"], cwd=wt, check=True)
+
+    job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=wt)
+    store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
+
+    import curator.api as api_mod
+    import curator.probes as probes
+
+    route = FakeRoute("reviewer-one--q4_k_m", rating=9.0)
+    monkeypatch.setattr(
+        api_mod, "rank_reviewer_routes", lambda curator, job, *, limit=MAX_REVIEWER_ATTEMPTS: [route]
+    )
+
+    # The normal review runs through harness_executor (no session_id). The re-ask
+    # must reuse the same review session via harness.probe(session_id=...).
+    def executor(harness, worktree):
+        def run(model, prompt, timeout, cwd):
+            return '{"verdict": "approved", "summary": "all good", "issues": []}'
+        return run
+
+    monkeypatch.setattr(probes, "harness_executor", executor)
+
+    harness = FakeHarness(worktree=wt)
+    review_session = "review-session-1"
+    harness.add_session(review_session, directory=wt, updated_epoch=time.time() + 30)
+    harness.chat_history[review_session] = [
+        {"type": "assistant", "content": "I reviewed the diff.", "outcome": "completed"}
+    ]
+    harness.probe_responses = [
+        CommandResult(
+            ["probe"],
+            0,
+            '{"verdict": "needs_fixes", "summary": "test_gone_for_good was removed without justification.",'
+            ' "issues": [{"severity": "high", "file": "tests/test_old.py", "detail": "restore test_gone_for_good"}]}',
+            "",
+        )
+    ]
+
+    curator = CuratorAPI(store, harness=harness)
+    result = curator.ai_review_job(job_id, auto_fixup=False)
+
+    assert len(harness.probes) == 1
+    _model, prompt, session_id = harness.probes[0]
+    assert session_id == review_session
+    assert "test: test_gone_for_good" in prompt
+    assert "Your review does not mention every ability" in prompt
+    events = [e["type"] for e in store.events(job_id)]
+    assert events.count("AI_REVIEW_ASKED_AGAIN") == 1
+    assert result["status"] == "issues_noted"
 
 
 # ------------------------------------------------------------------ collect_review_context repo-aware fallback
