@@ -716,21 +716,22 @@ def find_lost_tests(git_diff: str, base_sha: str = "", target: str = "", *, cwd:
     lost: set[str] = set()
     removed: set[str] = set()
     current_file: str | None = None
-    added_css: list[str] = []
+    css_lines: list[str] = []
 
     def flush_css(path: str) -> None:
-        """Read the CSS lines added to one file as a whole: a rule can span lines."""
-        if not added_css:
+        """Read the CSS post-image (context + added lines) for one file."""
+        if not css_lines:
             return
-        text = "\n".join(added_css)
+        text = "\n".join(css_lines)
         for match in _CSS_HIDE_RE.finditer(text):
             selector = " ".join(match.group("selector").split()) or "(inline)"
             lost.add(f"hidden: {selector} ({path})")
-        added_css.clear()
+        css_lines.clear()
 
     for line in git_diff.splitlines():
         if line.startswith("diff --git "):
             flush_css(current_file or "")
+            css_lines.clear()
             current_file = _diff_file_of(line)
             continue
         if line.startswith(("index ", "@@", "--- ", "+++ ")):
@@ -750,9 +751,13 @@ def find_lost_tests(git_diff: str, base_sha: str = "", target: str = "", *, cwd:
                 match = pattern.search(content)
                 if match:
                     removed.discard(match.group(1))
-            # A new rule that hides a page part in a CSS file.
             if _is_css(path):
-                added_css.append(content)
+                css_lines.append(content)
+        elif line.startswith(" ") and _is_css(path):
+            # Context line in a CSS hunk: carry the enclosing selector so a
+            # rule whose selector is unchanged is still reported when only the
+            # hide declaration is added inside it.
+            css_lines.append(line[1:])
     flush_css(current_file or "")
 
     lost.update(f"test: {name}" for name in removed)
