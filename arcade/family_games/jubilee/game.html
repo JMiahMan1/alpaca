@@ -1345,17 +1345,28 @@ $('jb-leave').innerHTML = ui('leave');
     handleLobbyResponse(out);
   });
 
+  /* Sit down, or come back: a game that has begun asks who you were. */
+  function joinTable(who, otherwise) {
+    function ask(seat) { return post('/api/jubilee/rooms', Object.assign({ take_seat: seat }, who)); }
+    return ask().then(function (out) {
+      var asked = FamilyKit.comeBack(out, {
+        icon: tokenEmoji,
+        join: function (seat) { return ask(seat).then(function (o) { if (o.success && o.room) handleLobbyResponse(o); return o; }); },
+        done: function (why) { showLobbyMain(); $('jb-lobby-err').textContent = why || ''; }
+      });
+      if (asked) return;
+      if (otherwise && !(out && out.success && out.room)) otherwise();
+      else handleLobbyResponse(out);
+    });
+  }
+
   tap($('jb-join'), async function () {
     var name = nameInput.value.trim();
     if (!name) { $('jb-lobby-err').textContent = 'What should we call you?'; nameInput.focus(); return; }
     var code = $('jb-code-in').value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (code.length < 3) { $('jb-lobby-err').textContent = 'Enter the room code from the host.'; return; }
     $('jb-lobby-err').textContent = '';
-    var out = await post('/api/jubilee/rooms', {
-      name: name, token: state.token, code: code,
-      device_id: deviceId, initials: initialsFor(name)
-    });
-    handleLobbyResponse(out);
+    joinTable({ name: name, token: state.token, code: code, device_id: deviceId, initials: initialsFor(name) });
   });
 
   tap($('jb-start'), async function () {
@@ -2755,7 +2766,7 @@ $('jb-leave').innerHTML = ui('leave');
         }
         // floating cash delta over the player's token
         var delta = (p.cash || 0) - (old.cash || 0);
-        if (delta && !p.bankrupt) addCashPopup(seat, delta, steps > 0 && steps <= 12 ? steps * HOP_MS + 400 : 0);
+        if (delta && !p.bankrupt) addCashPopup(seat, delta, steps > 0 && steps <= 12 ? steps * HOP_MS + 1050 : 0);
       });
     }
     // log cues
@@ -3104,6 +3115,7 @@ $('jb-leave').innerHTML = ui('leave');
           if (pollFails >= 5) { stopPolling(); leaveToLobby('That room has ended.'); }
           return;
         }
+        if (out.room.moved) { store.set('pid:' + asked, ''); leaveToLobby('Your seat is on another phone now.'); return; }
         pollFails = 0;
         window.FamilyKit.clock.note(out.room.server_time, sent);
         applyState(out.room);
@@ -3274,10 +3286,9 @@ $('jb-leave').innerHTML = ui('leave');
     window.setTimeout(function () { try { nameInput.focus(); } catch (e) {} }, 300);
   } else if (launchRoom) {
     var stored = store.get('pid:' + launchRoom);
-    post('/api/jubilee/rooms', { code: launchRoom, player_id: stored || '', name: launchName || store.get('name') || '', device_id: deviceId, initials: initialsFor(launchName || store.get('name') || '') })
-      // The same path as the Join button: a room still gathering opens on its
-      // waiting room (code, QR, Begin), one already playing on the board.
-      .then(function (out) { if (out && out.success && out.room) handleLobbyResponse(out); else showLobbyMain(); })
+    // The same path as the Join button: a room still gathering opens on its
+    // waiting room (code, QR, Begin), one already playing on the board.
+    joinTable({ code: launchRoom, player_id: stored || '', name: launchName || store.get('name') || '', device_id: deviceId, initials: initialsFor(launchName || store.get('name') || '') }, showLobbyMain)
       .catch(function () { showLobbyMain(); });
   } else {
     showLobbyMain();

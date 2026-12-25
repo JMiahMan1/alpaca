@@ -102,6 +102,82 @@
     })();
   };
 
+  /* ---------- the show: things that fly, burst and pop ----------
+     One layer over the game; every piece is its own small layer and only its transform and opacity move. */
+  function showLayer() {
+    var l = document.getElementById("tv-show");
+    if (!l) {
+      l = document.createElement("div"); l.id = "tv-show";
+      l.style.cssText = "position:fixed;left:0;top:0;right:0;bottom:0;z-index:30;pointer-events:none;overflow:hidden";
+      document.body.appendChild(l);
+    }
+    return l;
+  }
+  function centre(at) {
+    if (at && at.getBoundingClientRect) { var r = at.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }
+    return at;
+  }
+  function piece(css, html) {
+    var e = document.createElement("div");
+    e.style.cssText = "position:absolute;left:0;top:0;will-change:transform,opacity;" + css;
+    if (html) e.innerHTML = html;
+    showLayer().appendChild(e);
+    return e;
+  }
+  function run(e, frames, opts) {
+    opts.fill = "both";
+    var a = e.animate(frames, opts);
+    a.onfinish = function () { if (e.parentNode) e.parentNode.removeChild(e); };
+  }
+  S.canShow = function () { return !S.reducedMotion && !S.streamed && !!document.body.animate && document.getElementsByTagName("*").length < 6000; };
+  /* Coins from one place to another in an arc: opts { count, delay, each(i), done } */
+  S.coins = function (from, to, opts) {
+    opts = opts || {};
+    var a = centre(from), b = centre(to), n = Math.max(3, Math.min(12, opts.count || 7)), u = window.innerHeight / 100, i;
+    if (!a || !b) return;
+    if (!S.canShow()) { if (opts.done) opts.done(); return; }
+    for (i = 0; i < n; i++) {
+      var size = 4.2 * u, e = piece("width:" + size + "px;height:" + size + "px;border-radius:50%;box-sizing:border-box;background:#ffc83d;border:" + 0.55 * u + "px solid #b7791f;box-shadow:inset 0 0 0 " + 0.35 * u + "px #ffe88a");
+      var sx = a.x - size / 2 + (Math.random() - 0.5) * 9 * u, sy = a.y - size / 2 + (Math.random() - 0.5) * 6 * u, ex = b.x - size / 2, ey = b.y - size / 2;
+      var mx = (sx + ex) / 2 + (Math.random() - 0.5) * 16 * u, my = Math.min(sy, ey) - (10 + Math.random() * 10) * u;
+      function t(x, y, s) { return "translate(" + x.toFixed(1) + "px," + y.toFixed(1) + "px) scale(" + s + ")"; }
+      run(e, [{ transform: t(sx, sy, 0), opacity: 1, easing: "ease-out" }, { transform: t(sx, sy - 3 * u, 1.1), opacity: 1, offset: 0.18, easing: "ease-in-out" },
+        { transform: t(mx, Math.max(2 * u, my), 1.15), opacity: 1, offset: 0.6, easing: "ease-in" }, { transform: t(ex, ey, 0.6), opacity: 1 }],
+        { duration: 760, delay: (opts.delay || 0) + i * 55 });
+      if (opts.each) setTimeout(opts.each, (opts.delay || 0) + i * 55 + 740, i);
+    }
+    if (opts.done) setTimeout(opts.done, (opts.delay || 0) + 760);
+  };
+  /* Paper streamers from a point: opts { count, colors, power } */
+  S.confetti = function (at, opts) {
+    opts = opts || {};
+    if (!S.canShow()) return;
+    var p = centre(at), u = window.innerHeight / 100, n = opts.count || (S.lowfx ? 26 : 60), c = opts.colors || ["#ffc83d", "#2ed3b7", "#ff6b6b", "#8b5cf6", "#7dd3fc", "#fff8e7"], i;
+    for (i = 0; i < n; i++) {
+      var w = (1 + Math.random()) * u, ang = Math.random() * Math.PI * 2, pow = (opts.power || 34) * (0.35 + Math.random() * 0.75) * u;
+      var e = piece("width:" + w.toFixed(1) + "px;height:" + (w * 1.8).toFixed(1) + "px;background:" + c[i % c.length] + ";border-radius:" + (0.2 * u).toFixed(1) + "px");
+      var x = p.x + Math.cos(ang) * pow, y = p.y + Math.sin(ang) * pow * 0.7 - 8 * u, spin = (Math.random() - 0.5) * 1400;
+      run(e, [{ transform: "translate(" + p.x + "px," + p.y + "px) rotate(0deg) scale(.3)", opacity: 1, easing: "cubic-bezier(.1,.8,.3,1)" },
+        { transform: "translate(" + x.toFixed(0) + "px," + y.toFixed(0) + "px) rotate(" + (spin * 0.6).toFixed(0) + "deg) scale(1)", opacity: 1, offset: 0.35, easing: "ease-in" },
+        { transform: "translate(" + (x + (Math.random() - 0.5) * 8 * u).toFixed(0) + "px," + (y + (30 + Math.random() * 30) * u).toFixed(0) + "px) rotate(" + spin.toFixed(0) + "deg) scale(1)", opacity: 0 }],
+        { duration: 1500 + Math.random() * 900 });
+    }
+  };
+  /* A word or number that rises and fades: "+$200". */
+  S.rise = function (at, text, color, delay) {
+    if (!S.canShow()) return;
+    var p = centre(at), u = window.innerHeight / 100;
+    var e = piece("font-weight:900;font-size:" + 5 * u + "px;line-height:1;white-space:nowrap;color:" + color + ";text-shadow:0 " + 0.35 * u + "px 0 rgba(0,0,0,.65)", S.esc(text));
+    var x = Math.max(u, Math.min(window.innerWidth - e.offsetWidth - u, p.x - e.offsetWidth / 2)), y = p.y - 3 * u;
+    run(e, [{ transform: "translate(" + x + "px," + y + "px) scale(.4)", opacity: 0 }, { transform: "translate(" + x + "px," + (y - 4 * u) + "px) scale(1.15)", opacity: 1, offset: 0.2 },
+      { transform: "translate(" + x + "px," + (y - 6 * u) + "px) scale(1)", opacity: 1, offset: 0.7 }, { transform: "translate(" + x + "px," + (y - 10 * u) + "px) scale(1)", opacity: 0 }],
+      { duration: 1500, delay: delay || 0 });
+  };
+  /* An element that gives a jump where it stands. */
+  S.bump = function (el, size) {
+    if (el && el.animate && !S.reducedMotion) el.animate([{ transform: "scale(1)" }, { transform: "scale(" + (size || 1.12) + ")", offset: 0.35 }, { transform: "scale(1)" }], { duration: 380, easing: "ease-out" });
+  };
+
   /* ---------- the remote ----------
      LG sends 461 for Back, Samsung 10009, an Android TV "GoBack" or 4, a keyboard Escape or Backspace. */
   var KEYS = { 37: "left", 38: "up", 39: "right", 40: "down", 13: "ok", 461: "back", 10009: "back", 27: "back", 8: "back", 166: "back", 4: "back" };
@@ -118,6 +194,19 @@
     else if (name === "back" && S.inApp) { e.preventDefault(); S.leave(); }
   });
   /* A game goes back to the TV home, the TV home asks the app to close. */
+  /* A game is on the screen: keep it lit. The LG app hears it and answers the TV (build_webos_app.py);
+     Samsung and other browsers have a call of their own. Every game page says it with each look at its room. */
+  var said = 0, lock = null;
+  S.playing = function () {
+    var now = new Date().getTime();
+    if (now - said < 30000) return;
+    said = now;
+    try { window.top.postMessage({ familyGames: "playing" }, "*"); } catch (e) { /* not in an app */ }
+    try {
+      if (window.webapis && webapis.appcommon) webapis.appcommon.setScreenSaver(webapis.appcommon.AppCommonScreenSaverState.SCREEN_SAVER_OFF);
+      else if (navigator.wakeLock && !document.hidden && (!lock || lock.released)) navigator.wakeLock.request("screen").then(function (l) { lock = l; }, function () {});
+    } catch (e) { /* this TV has neither */ }
+  };
   S.leave = function () { window.parent.postMessage({ familyGames: "back" }, "*"); };
   /* The nearest of ``items`` ({x, y}) from ``from`` in the direction of an arrow key. */
   S.nearest = function (items, from, key) {

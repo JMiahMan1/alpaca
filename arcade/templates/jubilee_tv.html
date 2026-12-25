@@ -14,11 +14,13 @@
   board, the players, the pot, whose turn it is - never a draft or a secret.
 -->
 <style>
+  @font-face { font-family: "Baloo"; font-weight: 100 700; src: url("/static/fonts/baloo2-600.woff2") format("woff2"); font-display: swap; }
+  @font-face { font-family: "Baloo"; font-weight: 800 900; src: url("/static/fonts/baloo2-800.woff2") format("woff2"); font-display: swap; }
   :root { --gold: #ffc83d; --gold2: #ffe88a; --violet: #8b5cf6; --mint: #2ed3b7; --rose: #ff6b6b; --ink: #fff8e7; --dim: #cbb9ff; }
   * { box-sizing: border-box; }
   html { font-size: 10vh; height: 100%; }
   body { margin: 0; height: 100%; background: #0d0720; color: var(--ink); overflow: hidden; font-size: .14rem;
-    font-family: "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+    font-family: "Baloo", var(--font, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif); }
   body { background: radial-gradient(ellipse at 50% -10%, #3b1d7a 0%, #160b33 45%, #0d0620 100%); }
   #frame { position: absolute; left: 50%; top: 50%; width: 17.778rem; height: 10rem; margin-left: -8.889rem; margin-top: -5rem; }
   /* Inside the TV-safe area: many TVs overscan and crop about 5% off every
@@ -68,7 +70,7 @@
   .tkBody { position: absolute; left: 0; top: 0; width: 100%; height: 100%; will-change: transform; }
   .tkShadow { position: absolute; left: 7%; top: 73%; width: 86%; height: 30%; border-radius: 50%; background: rgba(20,10,40,.45); will-change: transform; }
   .tvZoom { position: absolute; left: 0; top: 0; width: 100%; height: 100%; transform-origin: 0 0; -webkit-transform-origin: 0 0; will-change: transform; }
-  .tvZoom > svg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; font-family: var(--font, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif); }
+  .tvZoom > svg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; font-family: "Baloo", var(--font, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif); }
   /* The dice dock over the top of the right frame, off the board, and stay
      until the turn passes. */
   #tv-fx.dock { left: auto; right: 0; top: 0; bottom: auto; width: 2.45rem; height: 2.2rem; }
@@ -127,6 +129,7 @@
   .fJoin { margin-top: auto; display: flex; flex-direction: column; align-items: center; text-align: center; font-size: .24rem; font-weight: 700; color: var(--dim); }
   .fJoin img { display: none; width: 1.7rem; height: 1.7rem; background: #fff; border-radius: .14rem; padding: .08rem; box-sizing: border-box; margin-bottom: .06rem; }
   .fJoin .code { font-size: .38rem; color: var(--gold2); letter-spacing: .12em; }
+  .players.many + .fJoin.on img { width: 1.15rem; height: 1.15rem; } .players.many + .fJoin.on .code { display: none; }
   .fJoin.on img { display: block; } .fJoin.on span { color: #fff8e7; } .fJoin.on span b { display: block; font-size: .3rem; color: var(--gold2); }
   /* The middle of the board: a scene, as on the phone. */
   .tvCenter { position: absolute; box-sizing: border-box; overflow: hidden; color: #fff8e7; }
@@ -134,19 +137,19 @@
     background: repeating-conic-gradient(#ffc83d 0deg 7deg, transparent 7deg 22.5deg); border-radius: 50%;
     animation: cspin 90s linear infinite; }
   @keyframes cspin { to { transform: rotate(360deg); } }
-  .cSign { position: absolute; left: 50%; top: .32rem; transform: translateX(-50%); text-align: center; padding: .1rem .5rem .12rem;
+  .cSign { position: absolute; left: 50%; top: .2rem; transform: translateX(-50%); text-align: center; padding: .1rem .5rem .12rem;
     background: rgba(18,10,46,.85); border: .035rem solid #ffc83d; border-radius: .24rem; box-shadow: 0 0 .3rem rgba(255,200,61,.35);
     animation: cglow 3.2s ease-in-out infinite; white-space: nowrap; }
-  .cSign b { display: block; font-size: .78rem; font-weight: 900; letter-spacing: .06em; line-height: 1; color: #ffc83d;
+  .cSign b { display: block; font-size: .74rem; font-weight: 900; letter-spacing: .06em; line-height: 1; color: #ffc83d;
     text-shadow: 0 .05rem 0 #4a2c00, 0 0 .25rem rgba(255,200,61,.6); }
   .cSign small { display: block; font-size: .17rem; font-weight: 900; letter-spacing: .5em; color: #ffe27a; margin-top: .05rem; }
   @keyframes cglow { 0%, 100% { box-shadow: 0 0 .25rem rgba(255,200,61,.3); } 50% { box-shadow: 0 0 .6rem rgba(255,200,61,.75); } }
-  .cPills { position: absolute; left: 0; right: 0; top: 1.5rem; text-align: center; }
+  .cPills { position: absolute; left: 2.2rem; right: 2.2rem; top: 1.56rem; text-align: center; }
   .cPills .pill { font-size: .27rem; margin: 0 .06rem .08rem; }
   .cDeck { position: absolute; width: 2rem; height: 1.3rem; border-radius: .16rem; border: .03rem dashed #ffc83d;
     box-shadow: .06rem .08rem 0 rgba(0,0,0,.45); transform: rotate(-12deg); }
-  .cDeck.scripture { left: .45rem; top: .55rem; background: #172554; }
-  .cDeck.parable { right: .45rem; bottom: .5rem; background: #3b1566; }
+  .cDeck.scripture { left: .3rem; top: .95rem; background: #172554; }
+  .cDeck.parable { right: .3rem; bottom: .95rem; background: #3b1566; }
   .cDeck .dInner { position: absolute; left: .1rem; right: .1rem; top: .1rem; bottom: .1rem; border-radius: .1rem; border: .025rem solid rgba(255,255,255,.55);
     display: flex; flex-direction: column; align-items: center; justify-content: center; }
   .cDeck.parable .dInner { background: #581c87; }
@@ -154,7 +157,7 @@
   .cDeck .dIcon { width: .5rem; height: .5rem; display: block; }
   .cDeck .dIcon svg { width: 100%; height: 100%; display: block; }
   .cDeck b { font-size: .22rem; letter-spacing: .06em; color: #fff8e7; margin-top: .04rem; }
-  .cNow { position: absolute; left: 0; right: 0; top: 2.15rem; display: flex; justify-content: center; }
+  .cNow { position: absolute; left: 0; right: 0; top: 2.18rem; display: flex; justify-content: center; }
   .tvCenter .cTurn { display: flex; align-items: center; justify-content: center; gap: .2rem; }
   .tvCenter .cTurn .ring.big { width: 1.1rem; height: 1.1rem; border-radius: 50%; border: .07rem solid; display: flex; align-items: center;
     justify-content: center; font-size: .56rem; background: rgba(255,255,255,.08); }
@@ -168,7 +171,7 @@
   .cAlert { display: inline-block; font-size: .28rem; font-weight: 900; color: #3a2503; background: #ffe9a8; border-radius: .14rem; padding: .05rem .22rem; margin-bottom: .08rem; }
   .cAlert.debt { background: #ffd4d4; color: #8a1c1c; }
   .cEvent { font-size: .36rem; font-weight: 900; color: #fff8e7; line-height: 1.25; overflow: hidden;
-    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
   .cEvent.old { font-size: .27rem; font-weight: 700; color: #b9aee0; margin-top: .05rem; -webkit-line-clamp: 1; }
   .pill.pot { background: rgba(46,211,183,.16); border-color: rgba(46,211,183,.5); color: #a7f3e4; } .pill.pot b { font-size: 1.25em; color: #fff; }
   /* The auction. */
@@ -188,6 +191,15 @@
   .aBar { height: .14rem; background: rgba(27,15,59,.14); } .aBar i { display: block; height: 100%; background: #c8102e; transform-origin: 0 50%; }
   .aWho { display: flex; flex-wrap: wrap; justify-content: center; padding: .16rem .2rem; font-size: .3rem; font-weight: 800; }
   .aWho span { display: flex; align-items: center; margin: .04rem .14rem; } .aWho .tkB { width: .46rem; height: .46rem; margin-right: .08rem; } .aWho .out { opacity: .4; }
+  /* The dice: two solid cubes thrown across the board. Only transforms move, so a TV draws them smoothly. */
+  .d3 { position: relative; display: flex; perspective: 9rem; -webkit-perspective: 9rem; height: 1.25rem; }
+  .d3 .thr { width: 1.2rem; height: 1.2rem; margin: 0 .28rem; will-change: transform; transform-style: preserve-3d; -webkit-transform-style: preserve-3d; }
+  .d3 .cube { position: relative; width: 100%; height: 100%; transform-style: preserve-3d; -webkit-transform-style: preserve-3d; will-change: transform; }
+  .d3 .fc { position: absolute; left: 0; top: 0; width: 1.2rem; height: 1.2rem; box-sizing: border-box; background: #fffaf0; border: .035rem solid #d8c690; border-radius: .2rem;
+    backface-visibility: hidden; -webkit-backface-visibility: hidden; }
+  .d3 .fc.s2, .d3 .fc.s5 { background: #f1e6cd; } .d3 .fc.s3, .d3 .fc.s4 { background: #f8efdc; }
+  .d3 .fc .tvPip { width: .23rem; height: .23rem; margin: -.115rem 0 0 -.115rem; } .d3 .fc.s1 .tvPip { background: #c8102e; width: .34rem; height: .34rem; margin: -.17rem 0 0 -.17rem; }
+  .cDiceTotal.dbl { color: #ff9d5c; }
   /* A drawn card: out of its deck, across, and turned over. */
   #tv-card { position: absolute; left: 0; top: 0; right: 0; bottom: 0; z-index: 11; display: none; pointer-events: none; }
   #tv-card.on { display: block; background: rgba(8,4,24,.45); }
@@ -268,7 +280,6 @@
   html.lowfx .ring .tkB, html.lowfx .plr.out, html.lowfx .crown { filter: none; }
   html.lowfx .plr.turn, html.lowfx .tvDice, html.lowfx .tvDie { box-shadow: none; }
   html.lowfx .lCard, html.lowfx .tvCard { box-shadow: 0 .08rem 0 rgba(0,0,0,.5); }
-  html.lowfx .tvZoom { will-change: auto; }   /* no camera here, so no board-sized layer */
   html.lowfx .flyCard { perspective: none; }
   html.lowfx .flyInner { transform-style: flat; -webkit-transform-style: flat; }
   html.lowfx .flyCard .face.back { display: none; }
@@ -605,7 +616,7 @@
   function walkSeconds() {
     var ms = 0, now = window.performance && performance.now ? performance.now() : 0;
     if (board && board.tokens) for (var seat in board.tokens) {
-      var t = board.tokens[seat], left = t.queue.length * HOP_MS + (t.dur ? Math.max(0, t.dur - (now - t.start)) : 0);
+      var t = board.tokens[seat], left = t.queue.length * HOP_MS + (t.dur ? Math.max(0, t.dur - (now - t.start)) : t.queue.length ? Math.max(0, (t.next || 0) - now) : 0);
       if (left > ms) ms = left;
     }
     return ms / 1000;
@@ -642,26 +653,42 @@
     return h + '</div>';
   }
   var fxTurn = null;
-  /* The dice sit on the board, under whose turn it is. A new roll tumbles
-     (faces flicking as they spin) and lands on the numbers rolled. */
+  /* The dice sit on the board, under whose turn it is. A new roll is thrown in from the side: two solid
+     cubes tumble across, bounce, and settle on the numbers rolled. */
+  var FACE = { 1: "", 2: "rotateY(90deg)", 3: "rotateX(90deg)", 4: "rotateX(-90deg)", 5: "rotateY(-90deg)", 6: "rotateY(180deg)" };
+  var SHOW = { 1: [0, 0], 2: [0, -90], 3: [-90, 0], 4: [90, 0], 5: [0, 90], 6: [0, 180] };   // the turn that brings a face to the front
+  function cubeHtml(v) {
+    var h = '<div class="thr"><div class="cube" style="transform:rotateX(' + SHOW[v][0] + 'deg) rotateY(' + SHOW[v][1] + 'deg)">', f, k, pts;
+    for (f = 1; f <= 6; f++) {
+      h += '<div class="fc s' + f + '" style="transform:' + FACE[f] + ' translateZ(.6rem)">'; pts = PIPS[f];
+      for (k = 0; k < pts.length; k++) h += '<div class="tvPip" style="left:' + pts[k][0] + '%;top:' + pts[k][1] + '%"></div>';
+      h += '</div>';
+    }
+    return h + '</div></div>';
+  }
   function showDice(r, tumble) {
     if (!board || !board.diceEl) return;
-    var el = board.diceEl, d1 = r.d1, d2 = r.d2;
+    var el = board.diceEl, d = [r.d1, r.d2], dbl = r.d1 === r.d2;
     board.diceShown = true;
-    var total = '<div class="cDiceTotal">' + d1 + ' + ' + d2 + ' = ' + (d1 + d2) + (d1 === d2 ? ' · DOUBLES!' : '') + '</div>';
-    if (!tumble || RM) { el.innerHTML = '<div class="tvDicePair landed">' + dieHtml(d1) + dieHtml(d2) + '</div>' + total; el.className = "cDice on"; return; }
-    el.innerHTML = '<div class="tvDicePair tumbling">' + dieHtml(1 + Math.floor(Math.random() * 6)) + dieHtml(1 + Math.floor(Math.random() * 6)) + '</div>'
-      + '<div class="cDiceTotal" style="visibility:hidden">' + d1 + ' + ' + d2 + '</div>';
+    el.innerHTML = '<div class="d3">' + cubeHtml(d[0]) + cubeHtml(d[1]) + '</div><div class="cDiceTotal' + (dbl ? " dbl" : "") + '">' + d[0] + ' + ' + d[1] + ' = ' + (d[0] + d[1]) + (dbl ? ' &nbsp;DOUBLES!' : '') + '</div>';
     el.className = "cDice on";
-    var flips = 0, FLIPS = LOWFX ? 6 : 9;
-    if (board.diceSpin) clearInterval(board.diceSpin);
-    board.diceSpin = setInterval(function () {
-      var pair = el.querySelector(".tvDicePair"); if (!pair) { clearInterval(board.diceSpin); return; }
-      flips += 1;
-      if (flips < FLIPS) { pair.innerHTML = dieHtml(1 + Math.floor(Math.random() * 6)) + dieHtml(1 + Math.floor(Math.random() * 6)); return; }
-      clearInterval(board.diceSpin);
-      el.innerHTML = '<div class="tvDicePair landed">' + dieHtml(d1) + dieHtml(d2) + '</div>' + total;
-    }, LOWFX ? 100 : 75);
+    if (!tumble || RM || !el.animate) return;
+    var thr = el.querySelectorAll(".thr"), cubes = el.querySelectorAll(".cube"), total = el.querySelector(".cDiceTotal"), i;
+    for (i = 0; i < 2; i++) {
+      var s = SHOW[d[i]], ms = 820 + i * 130, side = 420 + i * 90;
+      thr[i].animate([
+        { transform: "translate(" + side + "%,-160%)", easing: "cubic-bezier(.4,0,1,1)" },
+        { transform: "translate(" + side * 0.45 + "%,0%)", offset: 0.36, easing: "cubic-bezier(0,0,.5,1)" },
+        { transform: "translate(" + side * 0.2 + "%,-55%)", offset: 0.56, easing: "cubic-bezier(.5,0,1,1)" },
+        { transform: "translate(" + side * 0.06 + "%,0%)", offset: 0.76, easing: "cubic-bezier(0,0,.5,1)" },
+        { transform: "translate(0%,-12%)", offset: 0.88 },
+        { transform: "translate(0%,0%)" }], { duration: ms, fill: "backwards" });
+      cubes[i].animate([
+        { transform: "rotateX(" + (s[0] + 540 + i * 180) + "deg) rotateY(" + (s[1] - 720) + "deg)" },
+        { transform: "rotateX(" + s[0] + "deg) rotateY(" + s[1] + "deg)" }], { duration: ms, easing: "cubic-bezier(.15,.6,.35,1)", fill: "backwards" });
+    }
+    total.animate([{ transform: "scale(.3)", opacity: 0 }, { transform: "scale(1.18)", opacity: 1, offset: 0.7 }, { transform: "scale(1)", opacity: 1 }],
+      { duration: 320, delay: 900, fill: "backwards" });
   }
   function clearDice() { if (board && board.diceEl) { board.diceEl.className = "cDice"; board.diceShown = false; } }
   function hideFx() { var fx = $("tv-fx"); fx.className = ""; fx.innerHTML = ""; fxTurn = null; }
@@ -781,7 +808,7 @@
         return;
       }
       FAILS = 0; GONE = 0; reconnecting(false); schedule(POLL_MS);
-      TV.clock.note(d.room.server_time, sent);
+      TV.clock.note(d.room.server_time, sent); TV.playing();
       var room = d.room;
       $("tv-code").textContent = room.code || PINNED;
       $("tv-round").textContent = room.round || 1;
@@ -823,6 +850,16 @@
     hd.seen = top;
     heraldNext();
   }
+  function heraldShow(e) {
+    var room = lastRoom, card = e.seat != null ? playerCard(e.seat) : null, i;
+    if (!room) return;
+    if (e.kind === "kingdom") {
+      // The whole colour throws confetti, tile by tile.
+      var sq = room.board.filter(function (s) { return s.group && s.owner === e.seat && e.title.indexOf(groupName(s.group)) >= 0; });
+      if (!sq.length) sq = room.board.filter(function (s) { return s.group && s.owner === e.seat; }).slice(-3);
+      for (i = 0; i < sq.length; i++) (function (s, k) { setTimeout(function () { TV.confetti(tilePoint(s.i), { count: 16, power: 20, colors: [GROUP_COLORS[s.group], "#ffc83d", "#fff8e7"] }); }, k * 260); })(sq[i], i);
+    } else if (e.kind === "hotel" || e.kind === "pot" || (e.kind === "drill" && card)) TV.confetti(card || board.center, { count: 24, power: 26 });
+  }
   function heraldNext() {
     if (hd.busy || !hd.queue.length) return;
     var e = hd.queue.shift(), box = $("tv-herald");
@@ -830,6 +867,7 @@
     box.innerHTML = '<div class="tvHd ' + esc(e.kind) + '"><div class="ic">' + esc(e.icon || "📯") + '</div><div><b>' + esc(e.title) + '</b>'
       + (e.text ? '<small>' + esc(e.text) + '</small>' : '') + '</div></div>';
     if (HD_SOUND[e.kind]) playSfx(HD_SOUND[e.kind], walkSeconds() + 0.1);
+    if (board) heraldShow(e);
     setTimeout(function () {
       var el = box.firstChild; if (el) el.className += " out";
       setTimeout(function () { box.innerHTML = ""; hd.busy = false; heraldNext(); }, 380);
@@ -953,7 +991,7 @@
       seats += p ? '<div class="seat' + (i >= lobbySeen ? " new" : "") + '">' + tokenBadge(p.token, seatColor(p.seat)) + '<span>' + esc(p.name) + '</span></div>'
         : '<div class="seat empty"><i></i><span>Open</span></div>';
     }
-    if (players.length > lobbySeen) { soundOn = true; if (lobbySeen) window.FamilySteps.step(players[players.length - 1].token, 0, true, TV); }
+    if (players.length > lobbySeen) { if (lobbySeen && !STREAMED) window.FamilySteps.step(players[players.length - 1].token, 0, true, TV); }
     lobbySeen = players.length;
     var html = '<div class="lobby"><div class="lJoin"><div class="qr"><img alt="Join QR code" src="/api/jubilee/rooms/' + encodeURIComponent(room.code) + '/join.svg"></div>'
       + '<div class="lHow">Point your phone\u2019s camera here</div></div>'
@@ -997,7 +1035,8 @@
   /* Toward the middle of the board from a tile (where its colour band is):
      the pieces stand there, so they cover the band, not the name. */
   function inward(i) {
-    if (i % 10 === 0) return { x: 0, y: 0 };
+    // At a corner it stands just inside the board, off the corner's words.
+    if (i % 10 === 0) return { x: (i === 0 || i === 30 ? -1 : 1) * (DH / 2 + PIECE / 2), y: (i < 20 ? -1 : 1) * (DV / 2 + PIECE / 2) };
     // Just inside the board's middle, beside the square: the big pieces must
     // never cover a name or a price someone across the room is reading.
     var g = tileGeom(i), d = INWARD[g.side];
@@ -1100,7 +1139,7 @@
     icon(g, art, x, y, r * 1.45, color);
   }
   /* One look for every space. */
-  var NAME_FS = 22, PRICE_FS = 25, BAND = 26;
+  var NAME_FS = 20, PRICE_FS = 24, BAND = 26;
   var KIND_BAND = { railroad: "#1f2937", utility: "#374151", parable: "#7c3aed", scripture: "#1d4ed8", tribute: "#c2410c", offering: "#c2410c" };
   var SHORT = { "The King's Highway": "King's Highway", "The Via Maris": "Via Maris", "The Desert Caravan": "Caravan",
     "The New Jerusalem": "New Jerusalem", "The Tribute": "Tribute", "The Offering": "Offering", "The Lamp": "Lamp",
@@ -1127,7 +1166,7 @@
       }
       lines = best.lines;
     }
-    if (lines.length > 1) fs *= 0.86;
+    if (lines.length > 1) fs *= 0.9;
     for (var li = 0; li < lines.length; li++) {
       svgEl("text", { "class": "tl", "data-maxw": maxW, x: cx, y: (cy + (li - (lines.length - 1) / 2) * fs * 1.06 + fs * 0.36).toFixed(1), "text-anchor": "middle",
         "font-size": fs, "font-weight": 900, fill: "#1b0f3b" }, g).textContent = lines[li];
@@ -1155,7 +1194,7 @@
       svgEl("rect", { x: w / 2 - 34, y: 10, width: 68, height: 48, fill: PAPER, stroke: INK, "stroke-width": 3 }, g);
       for (var bx = -22; bx <= 22; bx += 11) svgEl("line", { x1: w / 2 + bx, y1: 10, x2: w / 2 + bx, y2: 58, stroke: INK, "stroke-width": 4 }, g);
       ctext(g, "DUNGEON", w / 2, 86, 25, 1);
-      ctext(g, "JUST VISITING", w / 2, h - 10, 20, 0.5);
+      ctext(g, "JUST VISITING", w / 2, h - 13, 19, 0.5);
     } else if (i === 0) {
       var t = svgEl("text", { x: w / 2, y: 44, "text-anchor": "middle", "font-size": 35, "font-weight": 900, fill: "#c8102e" }, g);
       t.textContent = "JUBILEE!";
@@ -1189,7 +1228,7 @@
     svgEl("stop", { offset: "100%", "stop-color": "#000000", "stop-opacity": ".35" }, gloss);
     svgEl("rect", { x: 0, y: 0, width: BW, height: BH, fill: PAPER, stroke: INK, "stroke-width": 7 }, svg);
     svgEl("rect", { x: DH, y: DV, width: BW - 2 * DH, height: BH - 2 * DV, fill: "#1d1145", stroke: "#f5c344", "stroke-width": 4 }, svg);
-    var b = { code: room.code, svg: svg, wrap: wrap, zoom: zoom, own: [], tint: [], houses: [], mort: [], tokens: {}, shown: {},
+    var b = { code: room.code, svg: svg, wrap: wrap, zoom: zoom, own: [], tint: [], houses: [], mort: [], tokens: {}, shown: {}, last: {}, primed: false,
       cam: { z: 1, x: BW / 2, y: BH / 2, applied: "" }, focus: null, lastMove: 0 };
     var spaces = room.board || [];
     for (var i = 0; i < 40; i++) {
@@ -1214,8 +1253,8 @@
       var px, py, pw;   // where the price goes
       if (flat) {
         // Top and bottom rows: the name by the band, the price by the edge.
-        var s = dir[1], ny = s * (street ? h / 2 - BAND - 29 : h / 2 - 24);
-        tileLabel(lg, nm, 0, ny, w - 8, NAME_FS);
+        var s = dir[1], ny = s * (street ? h / 2 - BAND - 28 : h / 2 - 27);
+        tileLabel(lg, nm, 0, ny, w - 14, NAME_FS);
         px = 0; py = -s * (h / 2 - 26); pw = w - 8;
         var ay = price ? s * 1 : -s * 18;
         if (sp.kind === "parable") pic = "";
@@ -1227,10 +1266,10 @@
         if (sp.kind === "parable" || pic) {
           var mx = -a * (w / 2 - 36);
           if (sp.kind === "parable") quest(g, mx, 0, 62); else medallion(g, mx, 0, 25, pic, ink);
-          cx = a * 31; tw = w - 74;
+          cx = a * 29; tw = w - 80;
         }
-        tileLabel(lg, nm, cx, price ? -15 : 0, tw, price ? NAME_FS + 1 : NAME_FS + 2);
-        px = cx; py = 19; pw = tw;
+        tileLabel(lg, nm, cx, price ? -14 : 0, tw, NAME_FS);
+        px = cx; py = 15; pw = tw;
       }
       if (price) svgEl("text", { "class": "tl", "data-maxw": pw, x: px, y: py + PRICE_FS * 0.36, "text-anchor": "middle", "font-size": PRICE_FS, "font-weight": 900,
         fill: (sp.kind === "tribute" || sp.kind === "offering") ? "#b91c1c" : INK }, g).textContent = price;
@@ -1291,7 +1330,11 @@
       var t = list[i], max = +t.getAttribute("data-maxw");
       var w = 0;
       try { w = t.getComputedTextLength(); } catch (e) {}
-      if (w > max) { t.setAttribute("textLength", max); t.setAttribute("lengthAdjust", "spacingAndGlyphs"); }
+      if (w > max) {
+        // Smaller letters first; squeezing them only for the last bit.
+        t.setAttribute("font-size", (+t.getAttribute("font-size") * Math.max(0.74, max / w)).toFixed(1));
+        if (max / w < 0.74) { t.setAttribute("textLength", max); t.setAttribute("lengthAdjust", "spacingAndGlyphs"); }
+      }
     }
   }
   /* Houses centred on the band: in a row on a horizontal band, a column on a
@@ -1307,6 +1350,53 @@
     }
     return out;
   }
+  function groupName(g) { return g.charAt(0).toUpperCase() + g.slice(1); }
+  /* Where tile i is on the screen, for the things that fly. */
+  function tilePoint(i) {
+    var g = tileGeom(i), r = board.svg.getBoundingClientRect();
+    return { x: r.left + g.x / BW * r.width, y: r.top + g.y / BH * r.height };
+  }
+  function playerCard(seat) { return board && board.left ? board.left.querySelectorAll(".plr")[seat] : null; }
+  /* Money moves: coins fly from whoever paid to whoever was paid (the bank is the jackpot sign), and the
+     amounts change when they arrive. It waits for the piece to finish its walk. */
+  function moneyMoves(room) {
+    var was = board.cash, now = room.players.map(function (p) { return Number(p.cash) || 0; }), up = [], down = [], i;
+    board.cash = now;
+    if (!was || was.length !== now.length) { board.cashShown = now.slice(); return; }
+    for (i = 0; i < now.length; i++) { if (now[i] > was[i]) up.push(i); else if (now[i] < was[i]) down.push(i); }
+    if (!up.length && !down.length) return;
+    var wait = walkSeconds() * 1000;
+    if (!TV.canShow()) { settle(); return; }
+    function settle() { board.cashShown = now.slice(); paintCash(); }
+    setTimeout(function () {
+      if (!board) return;
+      var bank = board.pillsEl.querySelector(".pot") || board.center;
+      function amount(seat) { return Math.abs(now[seat] - was[seat]); }
+      function many(v) { return v >= 400 ? 12 : v >= 150 ? 9 : v >= 50 ? 6 : 4; }
+      down.forEach(function (seat) {
+        var card = playerCard(seat); if (!card) return;
+        TV.rise(card, "-$" + fmt(amount(seat)), "#ff8a8a");
+        board.cashShown[seat] = now[seat]; paintCash();
+        if (!up.length) TV.coins(card, bank, { count: many(amount(seat)) });
+        else up.forEach(function (to) { TV.coins(card, playerCard(to), { count: many(amount(to)) }); });
+      });
+      up.forEach(function (seat) {
+        var card = playerCard(seat); if (!card) return;
+        if (!down.length) TV.coins(bank, card, { count: many(amount(seat)) });
+        setTimeout(function () {
+          board.cashShown[seat] = now[seat]; paintCash();
+          var c = playerCard(seat); TV.bump(c); TV.rise(c, "+$" + fmt(amount(seat)), "#7ef0c8");
+        }, 860);
+      });
+    }, wait);
+  }
+  function paintCash() {
+    if (!board || !lastRoom) return;
+    for (var i = 0; i < lastRoom.players.length; i++) {
+      var c = playerCard(i), el = c && c.querySelector(".amt");
+      if (el) el.textContent = "$" + fmt(board.cashShown[i]);
+    }
+  }
   function updateBoard(room) {
     var spaces = room.board || [];
     for (var i = 0; i < 40; i++) {
@@ -1317,9 +1407,17 @@
       var oc = sp.owner != null ? seatColor(sp.owner) : "none";
       board.own[i].setAttribute("fill", oc);
       if (board.tint[i]) { board.tint[i].setAttribute("fill", oc); board.tint[i].setAttribute("fill-opacity", "0.16"); }
+      if (board.primed) {
+        // Bought: the owner's colour bursts off the square. Built: the building drops in.
+        var had = board.last[i] || {};
+        if (sp.owner != null && had.owner !== sp.owner) (function (at, col) { setTimeout(function () { if (board) TV.confetti(tilePoint(at), { count: 12, power: 14, colors: [col, "#fff8e7"] }); }, walkSeconds() * 1000 + 300); })(i, oc);
+        if ((sp.houses || 0) > (had.houses || 0)) { TV.confetti(tilePoint(i), { count: 10, power: 12, colors: ["#2e9e5b", "#ffc83d"] }); dropHouse(i, sp.houses === 5); }
+      }
+      board.last[i] = { owner: sp.owner, houses: sp.houses || 0 };
       board.houses[i].innerHTML = houseMarks(sp.houses || 0, i > 10 && i < 20 || i > 30);
       board.mort[i].setAttribute("display", sp.mortgaged ? "inline" : "none");
     }
+    board.primed = true;
     // The feast: a purple garland on its land and the doubled rent.
     var fk = room.feast == null ? "" : String(room.feast);
     if (board.feastAt !== fk) {
@@ -1338,6 +1436,17 @@
         tt.textContent = "FEAST \u00d72";
       }
     }
+  }
+  /* A building falls onto its square and settles. */
+  function dropHouse(i, hotel) {
+    if (!TV.canShow()) return;
+    var p = tilePoint(i), u = window.innerHeight / 100, e = document.createElement("div"), size = (hotel ? 11 : 8) * u;
+    e.style.cssText = "position:fixed;left:" + (p.x - size / 2) + "px;top:" + (p.y - size / 2) + "px;width:" + size + "px;height:" + size + "px;z-index:31;will-change:transform,opacity";
+    e.innerHTML = '<svg viewBox="0 0 40 40" width="100%" height="100%"><path d="M4 19 L20 5 L36 19 V36 H4 Z" fill="' + (hotel ? "#d32f2f" : "#2e9e5b") + '" stroke="#1b0f3b" stroke-width="2.5" stroke-linejoin="round"/><rect x="16" y="23" width="8" height="13" fill="#ffe88a" stroke="#1b0f3b" stroke-width="2"/></svg>';
+    document.body.appendChild(e);
+    e.animate([{ transform: "translateY(" + -40 * u + "px) scale(1.2)", opacity: 0, easing: "ease-in" }, { transform: "translateY(0) scale(1,.7)", opacity: 1, offset: 0.4, easing: "ease-out" },
+      { transform: "translateY(" + -3 * u + "px) scale(1.05,1.1)", opacity: 1, offset: 0.55 }, { transform: "translateY(0) scale(1)", opacity: 1, offset: 0.7 }, { transform: "translateY(0) scale(.35)", opacity: 0 }],
+      { duration: 1300, fill: "both" }).onfinish = function () { if (e.parentNode) e.parentNode.removeChild(e); };
   }
   /* ---------- the pieces: hop along the walk ---------- */
   var HOP_MS = RM ? 90 : 280;
@@ -1375,7 +1484,9 @@
   /* The camera: the whole board between moves; in a move it glides in toward
      the piece and follows it (the names there reach TV size), then glides
      back out a moment after it lands -- the way console board games do. */
-  var ZOOM_IN = (RM || LOWFX) ? 1 : 1.7, lastCam = 0;
+  var ZOOM_IN = RM ? 1 : +((/[?&]zoom=([\d.]+)/.exec(location.search) || [])[1] || (LOWFX ? 1 : 1.5)), lastCam = 0;
+  /* The board's size is read once, and again after a resize: never every frame. */
+  function measureBoard() { if (!board.W) { board.W = board.wrap.clientWidth; board.H = board.wrap.clientHeight; } }
   function camera(now) {
     var c = board.cam, dt = Math.min(0.1, (now - (lastCam || now)) / 1000); lastCam = now;
     var close = board.focus && now - board.lastMove < 1600;
@@ -1387,7 +1498,7 @@
     // The board's size only changes with the window: reading it every frame,
     // right after the pieces' attributes were written, forced a style and
     // layout pass per frame.
-    if (!board.W) { board.W = board.wrap.clientWidth; board.H = board.wrap.clientHeight; }
+    measureBoard();
     var W = board.W || 1, H = board.H || 1;
     var px = c.x / BW * W, py = c.y / BH * H;
     var ox = Math.min(0, Math.max(W - W * c.z, W / 2 - px * c.z)), oy = Math.min(0, Math.max(H - H * c.z, H / 2 - py * c.z));
@@ -1439,13 +1550,14 @@
         var n = places[key] - 1, pt = pathPoint(pos);
         var at40 = tileGeom(key), crowd = 0;
         for (var o in board.tokens) if (Math.round(board.tokens[o].shown) % 40 === key) crowd += 1;
-        // Alone it stands in the middle of its place; company spreads along the edge, then inward.
-        var along = crowd > 1 ? (n % 2 ? 26 : -26) : 0, deep = Math.floor(n / 2) * 50;
-        var inn = INWARD[at40.side], side0 = at40.side % 2 === 0;
-        var dx = side0 ? along : inn[0] * deep, dy = side0 ? inn[1] * deep : along;
+        // Alone it stands in the middle of its place; company lines up beside it, never over a name.
+        var inn = INWARD[at40.side], dx, dy;
+        if (key % 10 === 0) { dx = (key === 0 || key === 30 ? -1 : 1) * (n % 4) * 60; dy = (key < 20 ? -1 : 1) * Math.floor(n / 4) * 62; }
+        else if (at40.side % 2 === 0) { dx = (n % 3 - (Math.min(crowd, 3) - 1) / 2) * 50; dy = inn[1] * Math.floor(n / 3) * 58; }
+        else { dx = inn[0] * (n % 4) * 58; dy = Math.floor(n / 4) * 58; }
         // The piece stands on the band side of its tile (off the name); in a
         // hop the body rises and its shadow stays on the board, shrinking.
-        if (!board.W) { board.W = board.wrap.clientWidth; board.H = board.wrap.clientHeight; }
+        measureBoard();
         var ux = board.W / BW, uy = board.H / BH;
         shift(t.g, "translate3d(" + ((pt.x + pt.ix + dx - PIECE / 2) * ux).toFixed(1) + "px," + ((pt.y + pt.iy + dy - PIECE / 2 - 4) * uy).toFixed(1) + "px,0)");
         if (t.dur || t.queue.length) { board.focus = { x: pt.x, y: pt.y }; board.lastMove = now; }
@@ -1470,7 +1582,7 @@
     for (var i = 0; i < room.players.length; i++) {
       var p = room.players[i];
       var cls = "plr" + (room.turn === p.seat && !p.bankrupt ? " turn" : "") + (p.bankrupt ? " out" : "") + (p.in_jail ? " jail" : "");
-      var status = p.bankrupt ? "BANKRUPT" : p.in_jail ? "⛓ In the Dungeon" : "$" + fmt(p.cash) + "<small> · worth $" + fmt(p.net_worth) + "</small>";
+      var status = p.bankrupt ? "BANKRUPT" : p.in_jail ? "⛓ In the Dungeon" : "<span class=\"amt\">$" + fmt(board && board.cashShown ? board.cashShown[i] : p.cash) + "</span><small> · worth $" + fmt(p.net_worth) + "</small>";
       var tag = p.kingdoms ? '<span class="tag"> 👑' + p.kingdoms + (room.kingdom_goal ? "/" + room.kingdom_goal : "") + '</span>' : "";
       if (p.away && !p.bankrupt) tag += '<div class="tag">📵 away</div>';
       html += '<div class="' + cls + '"><div class="ring">' + tokenBadge(p.token, seatColor(p.seat)) + '</div>'
@@ -1493,8 +1605,8 @@
   function centerHtml(room) {
     var p = room.players && room.players[room.turn];
     var many = room.players.length > 5 ? " many" : "";
-    var left = '<div class="fLabel">Players</div><div class="players' + many + '">' + playerRows(room) + '</div>';
-    var pills = '<span class="pill">ROUND ' + (room.round || 1) + '</span><span class="pill">' + esc((room.ruleset || "classic").toUpperCase()) + '</span>';
+    var left = '<div class="players' + many + '">' + playerRows(room) + '</div>';
+    var pills = '<span class="pill">ROUND ' + (room.round || 1) + '</span>';
     if (room.jubilee) pills += '<span class="pill">🎺 JUBILEE IN ' + room.jubilee.in_rounds + '</span>';
     if (room.feast_name) pills += '<span class="pill">🍇 FEAST: ' + esc(room.feast_name) + '</span>';
     if (room.kingdom_goal) pills += '<span class="pill">👑 ' + room.kingdom_goal + ' KINGDOMS WIN</span>';
@@ -1507,7 +1619,7 @@
     if (room.pending && room.pending.kind === "debt") {
       event = '<div class="cAlert debt">A debt is due: $' + fmt(room.pending.amount) + '</div>';
     }
-    var log = (room.log || []).slice(-3).reverse();
+    var log = (room.log || []).slice(-2).reverse();
     if (!room.auction) for (var li = 0; li < log.length; li++) event += '<div class="cEvent' + (li ? " old" : "") + '">' + esc(brief(log[li])) + '</div>';
     pills = '<span class="pill pot">JACKPOT <b>$' + fmt(room.pot) + '</b></span>' + pills
       + '<span class="pill">🏠 ' + room.bank_houses + ' &nbsp;🏨 ' + room.bank_hotels + '</span>';
@@ -1598,8 +1710,9 @@
       fitTexts(board.svg);
       centerSig = "";
     }
+    moveTokens(room);   // first: the rest waits for the walk
     updateBoard(room);
-    moveTokens(room);
+    moneyMoves(room);
     var sig = [room.turn, room.round, room.pot, room.bank_houses, room.bank_hotels, room.log_seq, JSON.stringify(room.last_roll), room.feast,
       JSON.stringify(room.auction), JSON.stringify(room.pending),
       JSON.stringify(room.players.map(function (p) { return [p.cash, p.net_worth, p.bankrupt, p.in_jail, p.kingdoms, p.away]; }))].join("~");

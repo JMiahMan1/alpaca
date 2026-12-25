@@ -87,7 +87,7 @@
   "use strict";
   var S = window.TVStage, $ = S.$, esc = S.esc;
   var CODE = "__ROOM_CODE__", ROOM = "/api/checkers/rooms/" + encodeURIComponent(CODE), SQ = 1.05;
-  var room = null, chips = {}, seen = -1, match = 0, queue = [], moving = false, fails = 0, gone = 0, sent = false;
+  var room = null, chips = {}, seen = -1, match = 0, queue = [], moving = false, S.playing(); fails = 0, gone = 0, sent = false;
   var pid = "", picked = -1, cursor = -1, leaving = false, over = "", shown = "";
   var board = $("board"), squares = [], cursorBox = document.createElement("div");
   S.volume = 0.8;

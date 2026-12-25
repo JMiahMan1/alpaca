@@ -7,11 +7,11 @@ and an ended room, using a real browser with the own_service marker.
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import io
 import json
 import subprocess
 import tarfile
+import tempfile
 import threading
 from pathlib import Path
 
@@ -67,16 +67,22 @@ def test_tv_home_no_rooms(page, arcade_server):
     assert page.locator("#game").is_hidden()
 
 
-def test_tv_home_idle_shows_scan_code(page, arcade_server):
-    """Idle waiting screen shows a scannable join code/QR, never a stuck 'unknown'."""
+def test_tv_home_offers_the_games_and_opens_a_table_for_one(page, arcade_server, monkeypatch):
+    """With no game on: a card per TV game; picking one shows the code that joins that very game."""
+    from arcade import family
+
+    monkeypatch.setattr(arcade_app, "_game_card", lambda _slug: {"tagline": "", "art": None})
+    monkeypatch.setattr(family, "state_of", lambda _slug: "published")
     page.goto(arcade_server + "/tv-home")
-    # The QR box appears with a resolvable join target (the arcade's own address).
-    page.wait_for_selector("#join-qr:not([hidden])")
-    assert page.locator("#join-code").is_hidden(), "'Code: unknown' must not stay when a join URL exists"
-    src = page.locator("#join-qr-img").get_attribute("src") or ""
-    assert "join.svg" in src, f"Expected the join QR image, got {src!r}"
-    url_text = page.locator("#join-url").inner_text().strip()
-    assert url_text and url_text != "unknown", f"Expected a readable join URL, got {url_text!r}"
+    page.wait_for_selector("#games > *")
+    names = page.inner_text("#games")
+    for title in ("Jubilee", "Parable Party", "Checkers"):
+        assert title.lower() in names.lower()
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#table:not([hidden]) #table-qr")
+    code = page.inner_text("#table-code").replace(" ", "")
+    assert len(code) == 4
+    assert code in page.get_attribute("#table-qr", "src")
 
 
 def test_tv_home_with_party_room(page, arcade_server):
@@ -182,9 +188,11 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 def _run_build(server_addr="http://localhost:5001/tv-home"):
     repo_root = Path(__file__).resolve().parent.parent
-    ipk_path = repo_root / "data" / "family-games.ipk"
+    # Its own folder: tests run side by side, and one build must not read another's file.
+    out_dir = Path(tempfile.mkdtemp(prefix="tv-app-"))
+    ipk_path = out_dir / "family-games.ipk"
     result = subprocess.run(
-        ["python3", "scripts/build_webos_app.py", server_addr],
+        ["python3", "scripts/build_webos_app.py", server_addr, str(out_dir)],
         cwd=repo_root,
         capture_output=True,
         text=True,
@@ -251,7 +259,7 @@ def test_ipk_unpacked_and_checked():
     assert appinfo["handlesRelaunch"] is True, "the key is handlesRelaunch"
     assert appinfo["disableBackHistoryAPI"] is True
     assert appinfo["resolution"] == "1920x1080"
-    assert appinfo["version"] == "1.0.0"
+    assert appinfo["version"] == "1.1.0"
     assert appinfo["vendor"]
     assert appinfo["icon"] == "icon.png"
     assert appinfo["largeIcon"] == "largeIcon.png"
@@ -262,14 +270,14 @@ def test_ipk_unpacked_and_checked():
     assert packageinfo["id"] == APP_ID
     assert packageinfo["loc_name"] == appinfo["title"]
     assert packageinfo["package_type"] == "app"
-    assert packageinfo["version"] == "1.0.0"
+    assert packageinfo["version"] == "1.1.0"
 
     # control: Architecture all, same version as appinfo.
     control_members = _parse_ipk(ipk_path)
     with tarfile.open(fileobj=io.BytesIO(control_members["control.tar.gz"]), mode="r:gz") as tf:
         control = tf.extractfile("control").read().decode("utf-8")
     assert "Architecture: all" in control
-    assert "Version: 1.0.0" in control
+    assert "Version: 1.1.0" in control
 
 
 def test_ipk_has_what_a_tv_insists_on():
@@ -289,18 +297,7 @@ def test_ipk_has_what_a_tv_insists_on():
 
 def test_ipk_deterministic():
     """Building twice from the same input yields byte-identical output."""
-    repo_root = Path(__file__).resolve().parent.parent
-    ipk_path = repo_root / "data" / "family-games.ipk"
-
-    _run_build()
-    with open(ipk_path, "rb") as f:
-        hash1 = hashlib.md5(f.read()).hexdigest()
-
-    _run_build()
-    with open(ipk_path, "rb") as f:
-        hash2 = hashlib.md5(f.read()).hexdigest()
-
-    assert hash1 == hash2, f"Build not deterministic: {hash1} != {hash2}"
+    assert _run_build().read_bytes() == _run_build().read_bytes()
 
 
 def test_built_app_opens_tv_home_and_recovers(page, arcade_server, tmp_path):

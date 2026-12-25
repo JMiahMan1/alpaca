@@ -222,7 +222,7 @@ def test_tv_and_phone_pages_play_the_cues_and_the_tv_audio_bug_is_gone():
     html = arcade_app.app.test_client().get("/tv").get_data(as_text=True)
     assert "/api/party/music" in html and "function setBed" in html and "duck(true)" in html
     # The WebAudio helper used to share its name with the announcer's <audio> variable.
-    assert "function audio()" not in html and "function sfxCtx()" in html
+    assert "function audio()" not in html and 'src="/static/tv_stage.js"' in html
     from arcade import family
     phone = family.build_html("good-word")
     assert "/api/party/music" in phone and 'id="gw-music"' in phone

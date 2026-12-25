@@ -1833,7 +1833,7 @@ def join_room(code: Any, payload: dict[str, Any] | None = None) -> dict[str, Any
             room["updated_at"] = time.time()
             return {"player_id": seat["id"], "room": _snapshot_unlocked(room, seat["id"])}
         if room["status"] != "lobby":
-            raise ValueError("that game has already begun")
+            raise presence.SeatsTaken("that game has already begun", dict(enumerate(room["players"])))
         token = _clean_token(payload.get("token")) if payload.get("token") else None
         free = _free_token(room, token)
         if free is None:
@@ -1848,22 +1848,11 @@ def join_room(code: Any, payload: dict[str, Any] | None = None) -> dict[str, Any
 
 
 def _returning_player_unlocked(room: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any] | None:
-    """The seat a returning person already holds: by their player id, or --
-    once the game has begun -- by this browser's device id when that seat's
-    person is not at the table now (storage cleared, the same phone)."""
-    pid = str(payload.get("player_id") or "")
-    humans = [p for p in room["players"] if p and not p.get("is_ai")]
-    if pid:
-        for p in humans:
-            if p.get("id") == pid:
-                return p
-    device = _clean_device(payload.get("device_id"))
-    if device and room["status"] != "lobby":
-        now = time.time()
-        for p in humans:
-            if p.get("device_id") == device and not p.get("bankrupt") and not presence.player_present(p, now):
-                return p
-    return None
+    """The seat a returning person already holds (:func:`presence.seat_of`)."""
+    at = presence.seat_of(room, dict(enumerate(room["players"])), player_id=str(payload.get("player_id") or ""),
+                          device_id=_clean_device(payload.get("device_id")), take_seat=payload.get("take_seat"),
+                          begun=room["status"] != "lobby")
+    return None if at is None else room["players"][at]
 
 
 def list_open_rooms() -> list[dict[str, Any]]:
@@ -3264,8 +3253,9 @@ def _space_snapshot(room: dict[str, Any], index: int) -> dict[str, Any]:
     return out
 
 
-#: From a piece's new place being known to its first hop: time for every screen to hear of it.
-WALK_LEAD_SECONDS = 0.35
+#: From a piece's new place being known to its first hop: time for
+#: every screen to hear of it, and for the dice to land before the piece sets off.
+WALK_LEAD_SECONDS = 1.0
 
 
 def _walk_at(room: dict[str, Any], now: float) -> float:
@@ -3393,6 +3383,7 @@ def _snapshot_unlocked(room: dict[str, Any], player_id: Any = None, stage: bool 
                         "in_rounds": JUBILEE_EVERY - done % JUBILEE_EVERY, "count": int(room.get("jubilees") or 0)}
 
     return {
+        "moved": presence.has_moved(room, player_id),
         "code": room["code"],
         "status": room["status"],
         "phase": room["phase"],

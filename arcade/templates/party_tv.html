@@ -946,6 +946,7 @@
       if (d && d.success && d.room) {
         failures = 0;
         noteClock(d.room.server_time, sent, Date.now());
+        S.playing();
         apply(d.room);
       } else if (status === 404) {
         // The room ended. A pinned TV waits for its code; an unpinned one moves on.

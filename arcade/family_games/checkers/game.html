@@ -294,9 +294,19 @@
     if (clean.length < 3) { showError("Enter the code your friend shared"); return; }
     const name = readName();
     const storedPid = storeGet(`ck:room:${clean}`);
-    const res = await post("/api/checkers/rooms", { code: clean, name, initials: initialsFor(name), player_id: storedPid, device_id: deviceId });
+    const ask = (seat) => post("/api/checkers/rooms", { code: clean, name, initials: initialsFor(name), player_id: storedPid, device_id: deviceId, take_seat: seat });
+    const res = await ask();
+    if (comeBack(res, ask)) return;
     if (!res.success || !res.room) { showError(res.error || "That game was not found"); return; }
     enterRoom(res.player_id, res.room);
+  }
+
+  /* The game has begun and this phone is not in it: maybe its person was, on another phone. */
+  function comeBack(res, ask) {
+    return FamilyKit.comeBack(res, {
+      join: (seat) => ask(seat).then((out) => { if (out.success && out.room) enterRoom(out.player_id, out.room); return out; }),
+      done: (why) => { showJoin(); if (why) showError(why); },
+    });
   }
 
   async function addAi(roomCode) {
@@ -351,6 +361,15 @@
   async function poll() {
     if (!code) return;
     const res = await api(`/api/checkers/rooms/${code}?player_id=${encodeURIComponent(pid || "")}`);
+    if (res.success && res.room && res.room.moved) {
+      const left = code;
+      stopPolling();
+      code = null; pid = null; myColor = null; state = null; selected = null; anim = null;
+      storeRemove(`ck:room:${left}`);
+      showStart();
+      kit.toast("Your seat is on another phone now", "#ffd0d0");
+      return;
+    }
     if (res.success && res.room) { applyState(res.room); return; }
     if (res.http === 404) {
       // The room is gone (it expired, or the arcade restarted). Never sit on a
@@ -846,9 +865,11 @@
       return;
     }
     showLobby(`<div class="ck-art">🔴</div><h1>Joining…</h1><div class="ck-spinner"></div>`);
-    const res = await post("/api/checkers/rooms", {
-      code: roomCode, name, initials: initialsFor(name), player_id: savedPid, device_id: deviceId,
+    const ask = (seat) => post("/api/checkers/rooms", {
+      code: roomCode, name, initials: initialsFor(name), player_id: savedPid, device_id: deviceId, take_seat: seat,
     });
+    const res = await ask();
+    if (comeBack(res, ask)) return;
     if (!res.success || !res.room) {
       showJoin();
       showError(res.error || "That game was not found");

@@ -75,9 +75,10 @@ def test_the_tv_board_fits_and_every_space_looks_the_same(arcade_server, browser
     tiles = page.evaluate("() => document.querySelectorAll('.tvZoom > svg > g[transform]').length")
     assert tiles >= 40
     sizes = page.evaluate("""() => [...document.querySelectorAll('.tvZoom > svg text.tl')].map(t => +t.getAttribute('font-size'))""")
-    assert len(sizes) >= 50 and len(set(sizes)) == 1, f"one name/price size on every space, got {sorted(set(sizes))}"
+    # One size for names, one for names on two lines, one for prices; only a very long name is smaller.
+    assert len(sizes) >= 50 and len(set(sizes)) <= 9 and min(sizes) >= 14.5, f"one look on every space, got {sorted(set(sizes))}"
     assert "'s turn" in page.inner_text(".tvCenter")
-    assert "Ann" in page.inner_text(".tvFrame.left") and code in page.inner_text(".tvFrame.right")
+    assert "Ann" in page.inner_text(".tvFrame.left") and code in page.inner_text(".tvFrame.left")
 
 
 def test_a_roll_moves_the_piece_along_and_shows_where_it_landed(arcade_server, browser):
@@ -88,12 +89,12 @@ def test_a_roll_moves_the_piece_along_and_shows_where_it_landed(arcade_server, b
     page.wait_for_selector(".tvZoom > svg text", timeout=8000)
     page.evaluate("""() => {
         window.__seen = new Set();
-        const tok = () => document.querySelector('.tvZoom > svg > g:last-of-type > g');
-        (function loop() { const t = tok(); if (t) window.__seen.add(t.getAttribute('transform')); requestAnimationFrame(loop); })();
+        const tok = () => document.querySelector('.tvTok');
+        (function loop() { const t = tok(); if (t) window.__seen.add(t.style.transform); requestAnimationFrame(loop); })();
     }""")
     out = jubilee.roll(code, pid)
     steps = out["room"]["last_roll"]["d1"] + out["room"]["last_roll"]["d2"]
-    page.wait_for_timeout(1500 + steps * 300)
+    page.wait_for_timeout(2600 + steps * 300)  # the dice land first
     positions = page.evaluate("() => window.__seen.size")
     # A card on the space it reached can send it on (to the Dungeon, or more
     # than 12 spaces, which the page jumps straight to), so count hops only

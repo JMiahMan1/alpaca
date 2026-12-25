@@ -101,8 +101,8 @@ def _draw_icon(size):
 def main():
     # Resolve paths relative to the repo root
     repo_root = Path(__file__).resolve().parent.parent
-    data_dir = repo_root / "data"
-    data_dir.mkdir(exist_ok=True)
+    data_dir = Path(sys.argv[2]) if len(sys.argv) > 2 else repo_root / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
 
     # Determine the server address: use build-time arg or environment.
     # No hardcoded fallback: if no address is given, fail loudly.
@@ -155,6 +155,7 @@ def main():
       "use strict";
       var SERVER = """ + json.dumps(server_addr) + """;
       var HOME = SERVER + "/tv-home";
+      var CLIENT = """ + json.dumps(APP_ID) + """;
       var target = HOME;  // the page to show; a launch parameter may name a game's page
       var frame = document.getElementById("tvframe");
       var message = document.getElementById("message");
@@ -226,8 +227,34 @@ def main():
       window.addEventListener("focus", function () { if (!frame.hidden) frame.focus(); });
       // Back on the page's first screen: the page itself cannot close the app.
       window.addEventListener("message", function (event) {
-        if (event.origin === new URL(SERVER).origin && event.data && event.data.familyGames === "back") window.close();
+        if (event.origin !== new URL(SERVER).origin || !event.data) return;
+        if (event.data.familyGames === "back") window.close();
+        if (event.data.familyGames === "playing") playedAt = Date.now();
       });
+
+      // The screensaver came up in the middle of a game: nobody presses the remote while a room plays on
+      // phones. The TV asks before it starts one; while a game says it is being played (every half
+      // minute) the answer is no. The menu alone still lets the screen rest.
+      var playedAt = 0, screenSaver = null;
+      function ask (method, params, answer) {
+        var Bridge = window.WebOSServiceBridge || window.PalmServiceBridge;
+        if (!Bridge) return null;
+        var call = new Bridge();
+        call.onservicecallback = function (text) {
+          var reply = {};
+          try { reply = JSON.parse(text); } catch (e) {}
+          if (answer) answer(reply);
+        };
+        call.call("luna://com.webos.service.tvpower/power/" + method, JSON.stringify(params));
+        return call;
+      }
+      try {
+        screenSaver = ask("registerScreenSaverRequest", { subscribe: true, clientName: CLIENT }, function (reply) {
+          window.__screenSaver = reply;
+          if (reply.timestamp === undefined) return;
+          ask("responseScreenSaverRequest", { clientName: CLIENT, ack: Date.now() - playedAt > 120000, timestamp: reply.timestamp });
+        });
+      } catch (e) {}
 
       window.addEventListener("webOSRelaunch", function (event) {
         applyLaunchParams(event.detail);

@@ -143,4 +143,48 @@
       get active() { return active; },
     };
   };
+
+  /* The game this phone wants to join has begun: "Were you playing?" with the names whose seat waits.
+     res: the server's answer; join(seat): asks again for that seat and returns the server's next answer
+     (seat undefined: only looks again, for somebody who switched phones a moment ago);
+     icon(token): the piece's picture; done(why): the person goes back; fresh(): joins as somebody new, where
+     a game takes late players. True when there was something to show. */
+  window.FamilyKit.comeBack = function (res, cfg) {
+    if (!res || !res.begun) return false;
+    const box = document.createElement("div");
+    box.className = "fk-tv on";
+    box.innerHTML = `<style>${CSS}</style><div class="fk-tv-body" role="dialog" aria-label="Come back to your game"></div>`;
+    document.body.appendChild(box);
+    let away = res.away || [], busy = false, timer = 0, note = "";
+    const end = () => { clearInterval(timer); box.remove(); };
+    function draw() {
+      box.lastElementChild.innerHTML = `<h2>This game has begun</h2>
+        <p>${away.length ? "Were you playing? Tap your name to take your seat again." : "Everybody is connected. Changed to this phone just now? Your name shows up here within two minutes, once the other phone is off."}</p>
+        ${note ? `<div class="fk-tv-say error">${esc(note)}</div>` : ""}
+        ${away.map((p) => `<button type="button" class="fk-tv-item" data-seat="${esc(p.seat)}"${busy ? " disabled" : ""}><span>${esc((cfg.icon && cfg.icon(p.token)) || "🙋")}</span><div><b>${esc(p.name)}</b><small>That is me</small></div></button>`).join("")}
+        <div class="fk-tv-row">${cfg.fresh ? '<button type="button" data-seat="new">I am new here</button>' : ""}<button type="button" class="fk-tv-done" data-seat="">Not now</button></div>`;
+    }
+    async function ask(seat) {
+      if (busy) return;
+      busy = true;
+      let out = null;
+      try { out = await cfg.join(seat); } catch (_) { /* no connection: the next look may do */ }
+      busy = false;
+      if (!box.isConnected) return;
+      if (out && out.success) { end(); return; }
+      if (seat !== undefined) note = out && out.begun ? "Somebody is in that seat." : (out && out.error) || "No connection. Try again.";
+      if (out && out.begun) away = out.away || [];
+      else if (out && out.error && seat === undefined) { end(); cfg.done(out.error); return; }
+      draw();
+    }
+    box.addEventListener("click", (e) => {
+      const b = e.target.closest("button");
+      if (!b) return;
+      const seat = b.getAttribute("data-seat");
+      if (seat === "new") { end(); cfg.fresh(); } else if (seat) { note = ""; ask(seat); draw(); } else { end(); cfg.done(""); }
+    });
+    timer = setInterval(() => ask(undefined), 5000);
+    draw();
+    return true;
+  };
 })();

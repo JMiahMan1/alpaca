@@ -616,7 +616,7 @@ def quick_match(
 
 def join_room(
     code: Any, *, name: Any = None, initials: Any = None, player_id: Any = None,
-    device_id: Any = None,
+    device_id: Any = None, take_seat: Any = None,
 ) -> dict[str, Any]:
     """Take the free seat in a room, or rejoin one this player already holds."""
     clean = _clean_code(code)
@@ -631,10 +631,12 @@ def join_room(
             return {"player_id": creator["id"], "room": snapshot_unlocked(room, creator["id"])}
         if room is None:
             raise KeyError(clean)
-        seat = _find_seat(room, player_id)
+        seat = presence.seat_of(room, room["seats"], player_id=player_id, device_id=_clean_device(device_id),
+                                take_seat=take_seat, begun=room["status"] == "playing")
         if seat:
             _touch(room, seat)
             room["updated_at"] = time.time()
+            player_id = room["seats"][seat]["id"]
             return {"player_id": player_id, "room": snapshot_unlocked(room, player_id)}
         if room["status"] == "finished":
             # Seating a newcomer here used to flip the room back to "playing"
@@ -642,7 +644,7 @@ def join_room(
             raise ValueError("that game is over")
         free = next((c for c in (BLACK, RED) if room["seats"].get(c) is None), None)
         if free is None:
-            raise ValueError("room is full")
+            raise presence.SeatsTaken("that game has already begun", room["seats"])
         player = _new_player(name, initials, device_id)
         room["seats"][free] = player
         room["updated_at"] = time.time()
@@ -881,6 +883,7 @@ def snapshot_unlocked(room: dict[str, Any], player_id: Any = None) -> dict[str, 
             "match_no": room.get("match_no", 1),
         }
     return {
+        "moved": presence.has_moved(room, player_id),
         "code": room["code"],
         "status": room["status"],
         "turn": room["turn"],

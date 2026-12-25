@@ -1587,7 +1587,8 @@ def api_checkers_rooms():
     device_id = body.get("device_id")
     try:
         if code:
-            out = checkers.join_room(code, name=name, initials=initials, player_id=player_id, device_id=device_id)
+            out = checkers.join_room(code, name=name, initials=initials, player_id=player_id, device_id=device_id,
+                                     take_seat=body.get("take_seat"))
         elif mode == "quick":
             out = checkers.quick_match(name=name, initials=initials, player_id=player_id, device_id=device_id)
         else:
@@ -1603,7 +1604,7 @@ def api_checkers_rooms():
     except PermissionError as exc:
         return jsonify({"success": False, "error": str(exc)}), 403
     except ValueError as exc:
-        return jsonify({"success": False, "error": str(exc)}), 400
+        return _join_refused(exc)
     out["room"] = _checkers_room(out["room"])
     return jsonify({"success": True, **out})
 
@@ -1683,6 +1684,13 @@ def _jubilee_room(room: dict) -> dict:
         "qr_url": f"/api/jubilee/rooms/{code}/join.svg",
     }
 
+def _join_refused(exc: ValueError):
+    """What went wrong; for a game that has begun also whose seat waits, so the phone can ask who it is."""
+    if isinstance(exc, party.presence.SeatsTaken):
+        return jsonify({"success": False, "error": str(exc), "begun": True, "away": exc.away}), 409
+    return jsonify({"success": False, "error": str(exc)}), 400
+
+
 def _jubilee_call(fn):
     """Run an action, map engine errors to HTTP, and dress up the room."""
     try:
@@ -1692,7 +1700,7 @@ def _jubilee_call(fn):
     except PermissionError as exc:
         return jsonify({"success": False, "error": str(exc)}), 403
     except ValueError as exc:
-        return jsonify({"success": False, "error": str(exc)}), 400
+        return _join_refused(exc)
     if "room" in out:
         out["room"] = _jubilee_room(out["room"])
     out.setdefault("success", True)
@@ -1745,6 +1753,7 @@ def api_jubilee_rooms():
         "ruleset": body.get("ruleset"),
         "device_id": body.get("device_id"),
         "initials": body.get("initials"),
+        "take_seat": body.get("take_seat"),
     }
     # Every room rule the lobby offers. The specials used to be dropped here, so
     # a room always got its rulebook's defaults whatever the lobby showed.
@@ -2063,7 +2072,11 @@ def api_party_rooms():
             create_if_missing=body.get("create_if_missing") is not False,
             voice=body.get("voice"),
             avatar=body.get("avatar"),
+            take_seat=body.get("take_seat"),
+            as_new=bool(body.get("as_new")),
         )
+    except ValueError as exc:
+        return _join_refused(exc)
     except LookupError as exc:
         return jsonify({"success": False, "error": str(exc)}), 404
     except PermissionError as exc:
@@ -2096,7 +2109,11 @@ def api_party_room_join(code: str):
             create_if_missing=bool(body.get("create_if_missing", True)),
             voice=body.get("voice"),
             avatar=body.get("avatar"),
+            take_seat=body.get("take_seat"),
+            as_new=bool(body.get("as_new")),
         )
+    except ValueError as exc:
+        return _join_refused(exc)
     except LookupError as exc:
         return jsonify({"success": False, "error": str(exc)}), 404
     except PermissionError as exc:

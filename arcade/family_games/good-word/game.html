@@ -253,10 +253,12 @@
   let myName = appName || cleanName(store.get("name"));
   let myAvatar = store.get("avatar");
   let myId = store.get("player_id");
-  if (!myId) {
-    myId = "gw_" + Math.random().toString(36).slice(2, 10);
+  function newId() {
+    const bytes = crypto.getRandomValues(new Uint8Array(12));
+    myId = "gw_" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
     store.set("player_id", myId);
   }
+  if (!myId) newId();
   const AVATARS = ["👑", "🦁", "🕊️", "🐑", "🐪", "🐟", "🎺", "🏺", "⭐", "🛡️", "🌿", "🍇", "⛵", "🔥", "🌈", "🦉"];
   if (!AVATARS.includes(myAvatar)) myAvatar = AVATARS[Math.floor(Math.random() * AVATARS.length)];
   const isAutomatedCheck = navigator.webdriver === true;
@@ -359,7 +361,7 @@
     return fetch(path, opts).catch((e) => {
       throw new Error(e && e.name === "AbortError" ? "The connection is slow. Try again." : "Can't reach the game. Check Wi-Fi.");
     }).then((r) => r.json().catch(() => ({})).then((d) => {
-      if (!r.ok || d.success === false) { const e = new Error(d.error || ("HTTP " + r.status)); e.status = r.status; throw e; }
+      if (!r.ok || d.success === false) { const e = new Error(d.error || ("HTTP " + r.status)); e.status = r.status; e.data = d; throw e; }
       return d;
     }));
   }
@@ -533,11 +535,13 @@
     if (!create && !cleanCode(targetCode)) { toast("Type the room code from the TV."); return; }
     myName = name; store.set("name", name); store.set("avatar", myAvatar);
     busy = true; render();
-    api("/api/party/rooms", {
+    const ask = (more) => api("/api/party/rooms", Object.assign({
       code: create ? "" : cleanCode(targetCode), player_id: myId, name: myName, initials: myName,
       avatar: myAvatar, create_if_missing: !!create
-    }).then((d) => {
+    }, more));
+    const enter = (d) => {
       busy = false;
+      if (d.player_id && d.player_id !== myId) { myId = d.player_id; store.set("player_id", myId); }  // the seat came back with an id of its own
       code = d.room.code; store.set("room", code);
       const me = (d.room.players || []).find((p) => p.id === d.room.you);
       if (me) { myAvatar = me.avatar; store.set("avatar", myAvatar); }
@@ -547,10 +551,19 @@
       startPolling();
       render(true);
       try { history.replaceState(null, "", location.pathname + location.search + "#room=" + code); } catch (_) {}
-    }).catch((e) => {
+    };
+    const failed = (e) => {
       busy = false; render();
+      // The match is on and this phone is not in it: maybe its person was, on another phone.
+      if (FamilyKit.comeBack(e.data, {
+        icon: (picture) => picture,
+        join: (seat) => ask({ take_seat: seat === undefined ? "" : seat }).then((d) => { enter(d); return d; }, (err) => err.data),
+        fresh: () => { newId(); busy = true; render(); ask({ as_new: true }).then(enter).catch(failed); },
+        done: (why) => { if (why) toast(why); }
+      })) return;
       toast(e.status === 404 ? "No room called " + cleanCode(targetCode) + ". Check the code on the TV." : (e.message || "Could not join."));
-    });
+    };
+    ask().then(enter).catch(failed);
   }
   function leave() {
     if (code) api(`/api/party/rooms/${encodeURIComponent(code)}/leave`, { player_id: myId }).catch(() => {});
@@ -610,6 +623,7 @@
       .then((r) => r.json().then((d) => ({ status: r.status, d })))
       .then(({ status, d }) => {
         if (status === 404) { toast("This game has ended."); closeLocally(); return; }
+        if (d && d.success && d.room && d.room.moved) { newId(); toast("Your seat is on another phone now."); closeLocally(); return; }
         if (d && d.success && d.room) { failures = 0; noteClock(d.room.server_time, sent, Date.now()); setRoom(d.room); }
       })
       .catch(() => { failures++; if (failures === 4) toast("Reconnecting…"); });

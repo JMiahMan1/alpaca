@@ -29,6 +29,8 @@ from tests.test_jubilee_tv_lowfx import _strip_js
 ROOT = Path(__file__).resolve().parent.parent
 TV = ROOT / "arcade" / "templates" / "jubilee_tv.html"
 GAME = ROOT / "arcade" / "family_games" / "jubilee" / "game.html"
+STAGE = ROOT / "arcade" / "static" / "tv_stage.js"
+STEPS = ROOT / "arcade" / "static" / "steps.js"
 KIT = ROOT / "arcade" / "family_games" / "_kit" / "kit.js"
 
 NODE = shutil.which("node")
@@ -36,7 +38,7 @@ needs_node = pytest.mark.skipif(NODE is None, reason="node is not installed")
 
 
 def _tv_js() -> str:
-    return re.findall(r"<script>(.*?)</script>", TV.read_text(encoding="utf-8"), re.S)[1]
+    return re.findall(r"<script>(.*?)</script>", TV.read_text(encoding="utf-8"), re.S)[-1]
 
 
 def _game_js() -> str:
@@ -90,7 +92,7 @@ def test_the_route_passes_the_video_flag(room):
 
 def test_the_tv_page_reports_a_streamed_stage():
     js = _tv_js()
-    assert "var STREAMED = /HeadlessChrome/.test(navigator.userAgent" in js
+    assert "S.streamed = /HeadlessChrome/.test(ua)" in STAGE.read_text(encoding="utf-8")
     assert '"?stage=1" + (STREAMED ? "&video=1" : "")' in js
 
 
@@ -194,7 +196,7 @@ def test_each_sound_is_hooked_where_the_tv_animates_it():
     assert "flyCard(c);\n      playSfx(\"card\");" in moments
     assert "showDice(r, true);\n      playSfx(\"dice\");" in moments
     tick = js[js.index("function tick(now)"):js.index("/* ---------- the middle")]
-    assert 'playSfx(t.to === 0 ? "coin" : t.queue.length ? "hop" : "land")' in tick
+    assert 'if (t.to === 0) playSfx("coin"); else walkSound(t);' in tick
     poll = js[js.index("function poll()"):js.index("function renderNoCode()")]
     assert "logSounds(room);" in poll
     assert 'if (room.status === "finished" && was === "playing") playSfx("win"' in poll
@@ -232,11 +234,14 @@ class AC {
   resume() { if (STATE === "running") this.state = "running"; return Promise.resolve(); }
 }
 var els = {};
-var window = { AudioContext: AC };
+var window = { AudioContext: AC, addEventListener() {}, innerWidth: 1920, innerHeight: 1080 }; window.parent = window;
+var location = { search: "", protocol: "http:" };
 var navigator = { userAgent: UA };
-var document = { addEventListener() {}, getElementById(id) { return els[id] || (els[id] = { className: "" }); } };
+var document = { documentElement: { className: "", style: {} }, addEventListener() {}, getElementById(id) { return els[id] || (els[id] = { className: "" }); } };
 function $(id) { return document.getElementById(id); }
-var RM = false, LOWFX = false, board = null, HOP_MS = 280;
+%(shared)s
+var TV = window.TVStage, tone = TV.tone, noise = TV.noise, applause = TV.applause, arp = TV.arp;
+var RM = false, LOWFX = false, STREAMED = TV.streamed, board = null, HOP_MS = 280;
 %(block)s
 var out = {};
 %(body)s
@@ -250,7 +255,8 @@ def _sound_block() -> str:
 
 
 def _harness(tmp_path: Path, body: str, ua: str = "Mozilla/5.0 (Web0S; Linux/SmartTV) Chrome/68") -> dict:
-    src = SOUND_HARNESS % {"ua": json.dumps(ua), "block": _sound_block(), "body": body}
+    src = SOUND_HARNESS % {"ua": json.dumps(ua), "block": _sound_block(), "body": body,
+                           "shared": STAGE.read_text(encoding="utf-8") + STEPS.read_text(encoding="utf-8")}
     return _run_node(tmp_path, src)
 
 
@@ -281,6 +287,26 @@ playSfx("dice"); playSfx("coin"); out.n = calls.length;
 setTimeout(function () { out.hint = $("tv-sound").className; console.log(JSON.stringify(out)); process.exit(0); }, 700);
 """)
     assert out["n"] == 0 and out["hint"] == "on"
+
+
+@needs_node
+def test_every_piece_walks_with_its_own_sound_and_long_walks_get_softer(tmp_path):
+    from arcade.jubilee import TOKENS
+
+    out = _harness(tmp_path, """
+function heard(piece, n) {
+  var got = [];
+  window.FamilySteps.step(piece, n, false, { tone: function (f, d, type, v) { got.push([type, Math.round(f / 40), v]); }, noise: function (d, f, hz, v) { got.push([f, Math.round(hz / 40), v]); } });
+  return got;
+}
+Object.keys(window.FamilySteps.voices).forEach(function (p) { out[p] = JSON.stringify(heard(p, 0).map(function (x) { return x.slice(0, 2); })); });
+out.first = heard("ark", 0)[0][2]; out.twelfth = heard("ark", 11)[0][2];
+out.once = window.FamilySteps.hush("x"); for (var i = 0; i < 4; i++) out.again = window.FamilySteps.hush("x");
+""")
+    voices = {t: out[t] for t in TOKENS}
+    assert len(set(voices.values())) == len(voices), "two pieces sound the same"
+    assert out["twelfth"] < out["first"] * 0.7
+    assert out["once"] == 1 and out["again"] < 0.7, "a repeated sound is softer"
 
 
 def _server_lines() -> dict[str, str]:
