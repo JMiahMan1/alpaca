@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .checks import detect_test_failure_in_report
+from .findings_index import findings_state_from_job
 from .look import household_chat_models
 from .own_changes import comparison_point, own_commits
 from .pi_client import iso_to_epoch
@@ -996,8 +997,16 @@ def build_fixup_brief(job: dict[str, Any], reviewer_model: str, verdict: dict[st
         lines.append("")
     else:
         # All findings as numbered points, most serious first. The step loop
-        # does three at a time in one session; none is dropped.
-        for index, issue in enumerate(sorted_issues, start=1):
+        # does a step's worth at a time in one session; none is dropped. When
+        # the job carries a persisted findings index, the findings already
+        # handed over are left out and the numbering continues from where the
+        # index stopped, so a re-review or a restart mid-fixup neither re-hands
+        # nor renumbers them.
+        handled = 0
+        state = findings_state_from_job(job)
+        if state is not None:
+            handled = min(state["handled"], len(sorted_issues))
+        for index, issue in enumerate(sorted_issues[handled:], start=handled + 1):
             lines.append(
                 f"{index}. [{issue.get('severity')}] {issue.get('file')}: {issue.get('detail')}"
             )
