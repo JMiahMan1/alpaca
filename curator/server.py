@@ -117,11 +117,11 @@ from .chat import (
     resolve_chat_target,
     sanitize_messages,
 )
+from .cline_client import ClineClient
 from .harness import OpenCodeClient
 from .history_reader import IMPORTED_HARNESSES, find_harness_session
 from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
-from .cline_client import ClineClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route, write_fixup_brief
 from .scheduler import DISPATCH_RESCAN_S, JobDispatcher, urgency
