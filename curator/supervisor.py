@@ -4074,7 +4074,7 @@ class Supervisor:
         # The step-splitting instruction for a multi-step job ("" when the whole
         # brief fits one step): it names this step's points, so the worker does
         # only these and the rest comes in a later step of the same session.
-        step_info = _step_instruction(brief_path, job, store=self.store)
+        step_info = _step_instruction(brief_path, job, store=getattr(self, "store", None))
         if nudge:
             return nudge_prompt(brief_path, nudge) + step_info + report + vision_helper
         if loop_steer:
