@@ -42,12 +42,13 @@ try:  # container runs `python arcade/app.py` (script dir on sys.path)
     import jubilee
     import party
     import party_music
+    import results
     import tv_games
     from achievements import HIGH_ROLLER_SCORE, NIGHT_OWL_END, NIGHT_OWL_START, evaluate, unlocked_ids
     from curation import is_curated, load_curated
     from mobile import assess_html, prepare_playable_html
 except ImportError:  # tests import `arcade.app` as a package from the repo root
-    from arcade import checkers, family, jubilee, party, party_music, tv_games
+    from arcade import checkers, family, jubilee, party, party_music, results, tv_games
     from arcade.achievements import HIGH_ROLLER_SCORE, NIGHT_OWL_END, NIGHT_OWL_START, evaluate, unlocked_ids
     from arcade.curation import is_curated, load_curated
     from arcade.mobile import assess_html, prepare_playable_html
@@ -906,6 +907,36 @@ def phone_home_page():
     offer = os.environ.get("FAMILY_GAMES_APK_URL", "") if "Android" in ua and "FamilyGamesApp/" not in ua else ""
     return render_template("phone_home.html", app_url=offer, shelves=(
         ("Play together", "big", shelves[True]), ("Play on your own", "small", shelves[False])))
+
+
+@app.route("/games/scores", methods=["GET"])
+def phone_scores_page():
+    """Who won what, on a phone: the games it played in and the people it played with."""
+    return render_template("family_scores.html")
+
+
+@app.route("/api/family/scores", methods=["GET"])
+def api_family_scores():
+    """Finished matches and a scoreboard.
+
+    Anybody on the internet can ask, and these are the names of a family: a phone hears only about
+    matches it played in (it proves that with the id it plays with, which nobody else is ever told).
+    Jarvis, with the admin token, hears about all of them.
+    """
+    return jsonify({"success": True, **results.scores(request.headers.get("X-Device-Id"), everybody=_admin_ok())})
+
+
+@app.route("/api/family/people/<int:number>", methods=["POST"])
+def api_family_person(number: int):
+    """Jarvis only: another ``name``, ``kind`` (family or guest), or ``same_as`` (they have a new phone)."""
+    if not _admin_ok():
+        return jsonify({"success": False, "error": "unauthorized"}), 401
+    body = request.get_json(silent=True) or {}
+    try:
+        found = results.change_person(number, name=body.get("name"), kind=body.get("kind"), same_as=body.get("same_as"))
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
+    return (jsonify({"success": True}), 200) if found else (jsonify({"success": False, "error": "no such person"}), 404)
 
 
 @app.route("/games/app.webmanifest", methods=["GET"])
@@ -2173,6 +2204,7 @@ def api_party_rooms():
             avatar=body.get("avatar"),
             take_seat=body.get("take_seat"),
             as_new=bool(body.get("as_new")),
+            device_id=body.get("device_id"),
         )
     except ValueError as exc:
         return _join_refused(exc)
@@ -2210,6 +2242,7 @@ def api_party_room_join(code: str):
             avatar=body.get("avatar"),
             take_seat=body.get("take_seat"),
             as_new=bool(body.get("as_new")),
+            device_id=body.get("device_id"),
         )
     except ValueError as exc:
         return _join_refused(exc)

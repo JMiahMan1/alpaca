@@ -52,6 +52,10 @@ try:
     presence = importlib.import_module("presence")
 except ImportError:
     presence = importlib.import_module("arcade.presence")
+try:
+    results = importlib.import_module("results")
+except ImportError:
+    results = importlib.import_module("arcade.results")
 
 RED = "red"
 BLACK = "black"
@@ -473,6 +477,9 @@ def _finish(room: dict[str, Any], winner: str | None, result: str) -> None:
     room["status"] = "finished"
     room["winner"] = winner
     room["result"] = result
+    results.record("checkers", f"{room['code']}:{room['created_at']}:{room.get('match_no', 1)}", [
+        {**p, "computer": p.get("is_ai"), "won": seat == winner, "score": 12 - count(room["board"], other(seat))}
+        for seat, p in room["seats"].items() if p])
 
 
 def _advance(room: dict[str, Any], move: dict[str, Any], by: str) -> None:

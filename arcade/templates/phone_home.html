@@ -21,7 +21,10 @@
     background: radial-gradient(120% 60vh at 50% -10vh, #5b34b8 0%, rgba(91,52,184,0) 70%), linear-gradient(#22124d, #140b30 60vh);
     padding: calc(1rem + env(safe-area-inset-top)) calc(1rem + env(safe-area-inset-right)) calc(1.5rem + env(safe-area-inset-bottom)) calc(1rem + env(safe-area-inset-left)); }
   main { max-width: 60rem; margin: 0 auto; }
-  h1 { font-size: 2.1rem; font-weight: 800; line-height: 1.05; margin: .2rem 0 1rem; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: .8rem; margin-bottom: 1rem; }
+  h1 { font-size: min(2.1rem, 7.6vw); font-weight: 800; line-height: 1.05; margin: 0; }
+  .scores { flex: none; display: flex; align-items: center; gap: .45rem; min-height: 3rem; padding: 0 .9rem; border-radius: 1rem; background: rgba(255,255,255,.14); font-weight: 800; }
+  .scores svg { width: 1.5rem; height: 1.5rem; }
   h2 { font-size: 1.2rem; font-weight: 800; margin: 1.5rem 0 .6rem; }
   a { color: inherit; text-decoration: none; }
   form { display: flex; gap: .5rem; }
@@ -61,7 +64,10 @@
 </head>
 <body>
 <main>
-  <h1>Family Games</h1>
+  <header>
+    <h1>Family Games</h1>
+    <a class="scores" href="/games/scores"><svg viewBox="0 0 24 24" fill="#ffd84a"><path d="M7 3h10v2h4v3a5 5 0 0 1-4.6 5A5.5 5.5 0 0 1 13 15.9V18h3v3H8v-3h3v-2.1A5.5 5.5 0 0 1 7.600 13 5 5 0 0 1 3 8V5h4zm0 4H5v1a3 3 0 0 0 2 2.800zm10 0v3.800A3 3 0 0 0 19 8V7z"/></svg>Scores</a>
+  </header>
   <form id="join" action="/games">
     <input id="code" name="code" aria-label="Game code" placeholder="Got a game code?" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="12">
     <button>Join</button>

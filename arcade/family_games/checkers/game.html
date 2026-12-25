@@ -149,16 +149,7 @@
   let pollTimer = 0;
   let lastTurnToast = null;
 
-  const deviceId = (() => {
-    let d = storeGet("ck:device");
-    if (!d) {
-      d = (window.crypto && crypto.randomUUID)
-        ? crypto.randomUUID()
-        : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
-      storeSet("ck:device", d);
-    }
-    return d;
-  })();
+  const deviceId = FamilyKit.phone();
 
   const insets = () => {
     const cs = getComputedStyle(safeEl);
