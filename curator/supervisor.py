@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from ._brief_utils import extract_numbered_points
+from ._brief_utils import DEFAULT_STEP_SIZE, STEP_SIZE_ENV, STEP_SIZE_SETTING_KEY, extract_numbered_points
 from .checks import (
     detect_test_failure_in_report,
     match_checks,
@@ -284,37 +284,52 @@ CONTEXT_LIMIT_RE = re.compile(
 )
 
 
-# Documented default step size (points per step). The active value comes from
-# CURATOR_STEP_SIZE; this constant is not used as a silent fallback.
-DEFAULT_STEP_SIZE = 3
 
 
-def resolve_step_size() -> int:
+def resolve_step_size(store: Any = None) -> int:
     """Resolve the brief step size from configuration.
 
-    Reads CURATOR_STEP_SIZE from the environment. Fails fast when absent so a
-    missing setting is never hidden by a silent default. The documented default
-    is DEFAULT_STEP_SIZE (3).
+    Resolution order: settings/config store (maintenance_state key
+    ``curator.step_size``) then CURATOR_STEP_SIZE environment variable.
+    Logs the source it used. Fails fast when unavailable; the documented
+    default is DEFAULT_STEP_SIZE and belongs in configuration, not as an
+    inline fallback.
     """
-    raw = os.environ.get("CURATOR_STEP_SIZE", "").strip()
+    source = None
+    raw = ""
+    if store is not None:
+        try:
+            stored = store.maintenance_get(STEP_SIZE_SETTING_KEY)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not read step size setting {STEP_SIZE_SETTING_KEY!r} from the settings store: {exc}"
+            ) from exc
+        if stored is not None and str(stored).strip():
+            raw = str(stored).strip()
+            source = f"settings store key {STEP_SIZE_SETTING_KEY}"
     if not raw:
+        env_raw = os.environ.get(STEP_SIZE_ENV, "").strip()
+        if env_raw:
+            raw = env_raw
+            source = f"env {STEP_SIZE_ENV}"
+    if not raw or source is None:
         raise RuntimeError(
-            "CURATOR_STEP_SIZE is not set; set it to a positive integer "
-            f"(documented default {DEFAULT_STEP_SIZE})."
+            f"Step size is not configured. Set settings store key {STEP_SIZE_SETTING_KEY!r} "
+            f"or env {STEP_SIZE_ENV} to a positive integer (documented default {DEFAULT_STEP_SIZE})."
         )
     try:
         value = int(raw)
     except ValueError as exc:
         raise RuntimeError(
-            f"CURATOR_STEP_SIZE={raw!r} is not a valid integer; "
+            f"Step size from {source} is not a valid integer: {raw!r}; "
             f"expected a positive integer (documented default {DEFAULT_STEP_SIZE})."
         ) from exc
     if value <= 0:
         raise RuntimeError(
-            f"CURATOR_STEP_SIZE={value!r} must be a positive integer "
+            f"Step size from {source} must be a positive integer, got {value!r} "
             f"(documented default {DEFAULT_STEP_SIZE})."
         )
-    log.info("step_size resolved from env CURATOR_STEP_SIZE=%d", value)
+    log.info("step_size resolved from %s value=%d", source, value)
     return value
 
 
@@ -324,8 +339,8 @@ def _resolve_job_step_size(job: dict[str, Any]) -> int:
     if raw is None or raw == "":
         raise RuntimeError(
             f"job {job.get('id')!r} has no step_size. "
-            "Set CURATOR_STEP_SIZE (default 3) and create jobs through a path "
-            "that resolves and stores step_size."
+            f"Set {STEP_SIZE_ENV} (documented default {DEFAULT_STEP_SIZE}) or settings store key "
+            f"{STEP_SIZE_SETTING_KEY!r} and create jobs through a path that resolves and stores step_size."
         )
     try:
         value = int(raw)
@@ -338,21 +353,50 @@ def _resolve_job_step_size(job: dict[str, Any]) -> int:
     return value
 
 
+def _step_window(job: dict[str, Any], step_size: int | None = None) -> dict[str, int] | None:
+    """Compute the exact step window for a job.
+
+    Returns None when the brief has no numbered points. Otherwise returns the
+    window the current step instruction issues: step, total, step_start/end
+    (1-based inclusive point numbers), num_points, step_size. This is the single
+    source of truth used both for the prompt and for recording handled findings.
+    """
+    brief_path = str(job.get("brief_path") or "")
+    points = extract_numbered_points(brief_path) if brief_path else []
+    num_points = len(points)
+    if num_points == 0:
+        return None
+    resolved = _resolve_job_step_size(job) if step_size is None else int(step_size)
+    if resolved <= 0:
+        raise RuntimeError(f"step_size must be positive, got {resolved!r}")
+    try:
+        step = int(job.get("step") or 1)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"job {job.get('id')!r} has invalid step={job.get('step')!r}") from exc
+    total = (num_points + resolved - 1) // resolved
+    step = max(1, min(step, total))
+    step_start = (step - 1) * resolved + 1  # 1-based
+    step_end = min(step * resolved, num_points)
+    return {
+        "step": step,
+        "total": total,
+        "step_start": step_start,
+        "step_end": step_end,
+        "num_points": num_points,
+        "step_size": resolved,
+    }
+
+
 def _total_steps(job: dict[str, Any], step_size: int | None = None) -> int:
     """Compute the total number of steps for a job based on its brief and step_size.
 
     Returns the ceiling of (number of numbered points / step_size).
     If the brief has no numbered points, returns 1.
     """
-    brief_path = job.get("brief_path") or ""
-    points = extract_numbered_points(brief_path) if brief_path else []
-    num_points = len(points)
-    if num_points == 0:
+    window = _step_window(job, step_size=step_size)
+    if window is None:
         return 1
-    resolved = _resolve_job_step_size(job) if step_size is None else int(step_size)
-    if resolved <= 0:
-        raise RuntimeError(f"step_size must be positive, got {resolved!r}")
-    return (num_points + resolved - 1) // resolved  # ceiling division
+    return window["total"]
 
 
 def _step_instruction(brief_path: str, job: dict[str, Any] | None) -> str:
@@ -365,21 +409,15 @@ def _step_instruction(brief_path: str, job: dict[str, Any] | None) -> str:
     """
     if job is None or not brief_path:
         return ""
-    points = extract_numbered_points(brief_path)
-    num_points = len(points)
-    if num_points == 0:
+    window = _step_window(job)
+    if window is None or window["total"] <= 1:
         return ""
-    step_size = _resolve_job_step_size(job)
-    try:
-        step = int(job.get("step") or 1)
-    except (TypeError, ValueError) as exc:
-        raise RuntimeError(f"job {job.get('id')!r} has invalid step={job.get('step')!r}") from exc
-    total = (num_points + step_size - 1) // step_size
-    if total <= 1:
-        return ""  # one step covers the whole brief: work as today
-    step = max(1, min(step, total))
-    step_start = (step - 1) * step_size + 1  # 1-based
-    step_end = min(step * step_size, num_points)
+    points = extract_numbered_points(brief_path)
+    step = window["step"]
+    total = window["total"]
+    step_start = window["step_start"]
+    step_end = window["step_end"]
+    num_points = window["num_points"]
     current_points = points[step_start - 1 : step_end]
     remaining = points[step_end:]
     lines = [f"Do points {step_start} to {step_end} of {num_points} now, only these; the rest comes next."]
@@ -1668,7 +1706,7 @@ class Supervisor:
         # The repository this job belongs to, saved at creation so the work
         # tally can group by it even after the worktree folder is cleaned up.
         project = project_from_worktree(canonical(worktree))
-        resolved_step_size = step_size if step_size is not None else resolve_step_size()
+        resolved_step_size = step_size if step_size is not None else resolve_step_size(self.store)
         if resolved_step_size <= 0:
             raise RuntimeError(f"step_size must be a positive integer, got {resolved_step_size!r}")
         self.store.execute(
@@ -1711,7 +1749,7 @@ class Supervisor:
             ),
         )
         log.info(
-            "job step configured job_id=%s step=%s step_size=%s source=env:CURATOR_STEP_SIZE",
+            "job step configured job_id=%s step=%s step_size=%s",
             job_id,
             int(step),
             int(resolved_step_size),
@@ -2667,12 +2705,14 @@ class Supervisor:
                             # Persist findings progress together with the step
                             # so a re-review or restart resumes from the index
                             # instead of renumbering the findings from 1. Derive the
-                            # handled count from the completed step's actual window
-                            # (the same start/end _step_instruction issues).
+                            # handled count from the exact window _step_instruction
+                            # issued for the attempt that succeeded.
+                            window = _step_window(job_row, step_size=step_size)
                             total_findings = findings_total_for_brief(job_row)
-                            step_start = max((current_step - 1) * step_size, 0)
-                            step_end = min(step_start + step_size, total_findings)
-                            local_handled = step_end
+                            if window is None:
+                                local_handled = total_findings
+                            else:
+                                local_handled = min(window["step_end"], total_findings)
                             existing_findings = findings_state_from_job(job_row)
                             if existing_findings is not None and existing_findings["total"] > total_findings:
                                 # Continuation round: this brief holds only remaining findings.

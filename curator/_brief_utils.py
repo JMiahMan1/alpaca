@@ -4,6 +4,12 @@ import re
 
 from .self_recovery import CONTINUE_MARK
 
+# Documented default step size (points per step). Configured via settings store
+# key `curator.step_size` or CURATOR_STEP_SIZE env; not a silent fallback.
+DEFAULT_STEP_SIZE = 3
+STEP_SIZE_SETTING_KEY = "curator.step_size"
+STEP_SIZE_ENV = "CURATOR_STEP_SIZE"
+
 
 def _is_cutoff_line(line: str) -> bool:
     """True when this line marks the start of the original/continued brief section.

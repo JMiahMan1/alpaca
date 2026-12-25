@@ -10,6 +10,7 @@ Tests the step-splitting functionality:
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -851,4 +852,83 @@ class TestStepSplittingSupervisor:
         import json as _json
         state = _json.loads(row["findings_json"])
         assert state == {"total": 0, "handled": 0}
+        store.close()
+
+    def test_step_advance_uses_same_session_and_records_window_handled(self, tmp_path, monkeypatch):
+        """Fake-worker end-to-end: create -> run -> DONE across 2 steps.
+
+        Fails if the second step uses a different session handle or if recorded
+        findings handled differs from the window issued in the worker instruction.
+        """
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("CURATOR_STEP_SIZE", "2")
+        clock = Clock()
+        store = Store(tmp_path / "curator.db")
+        worktree = init_worktree(tmp_path / "wt")
+        harness = FakeHarness(worktree=worktree)
+        harness.add_session("ses_same", worktree)
+        brief = _make_brief(tmp_path, ["p1", "p2", "p3", "p4"])
+        supervisor = make_supervisor(store, harness, clock, worktree, [])
+        job_id = supervisor.create_job(
+            worktree=worktree,
+            brief_path=str(brief),
+            kind="backend_agentic",
+            harness="opencode",
+        )
+        from curator.supervisor import worker_report_path
+        job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+        report_path = worker_report_path(job)
+
+        seen = []
+
+        def step_behavior(step_n: int):
+            def behavior(entry, prompt, resume, state):
+                def on_poll(polls: int) -> int | None:
+                    if polls < 2:
+                        return None
+                    sha = commit_file(
+                        worktree, f"step_{step_n}.py", f"print('step {step_n}')\n", f"Curator: step {step_n}"
+                    )
+                    report_path.parent.mkdir(parents=True, exist_ok=True)
+                    report_path.write_text(json.dumps({
+                        "commit_sha": sha,
+                        "test_counts": {"pytest": 1},
+                        "checklist": [{"item": f"step {step_n}", "status": "done"}],
+                        "files_changed": [f"step_{step_n}.py"],
+                        "background_processes": [],
+                        "remaining_issues": [],
+                        "ended_because": "complete",
+                    }), encoding="utf-8")
+                    return 0
+                seen.append({"step": step_n, "prompt": prompt, "continue_session_id": state.continue_session_id})
+                return ScriptedHandle(on_poll)
+            return behavior
+
+        supervisor.launcher = scripted_launcher([step_behavior(1), step_behavior(2)])
+        result = supervisor.run(job_id, selection(local_route_row("qwen3-30b--q4_k_m")))
+
+        assert result["status"] == "awaiting_review"
+        calls = supervisor.launcher.calls
+        assert len(calls) == 2
+
+        first_prompt = calls[0]["prompt"]
+        second_prompt = calls[1]["prompt"]
+        assert "Step 1 of 2" in first_prompt
+        assert "points 1 to 2 of 4" in first_prompt
+        assert "Step 2 of 2" in second_prompt
+        assert "points 3 to 4 of 4" in second_prompt
+
+        # Same session handle reused for the second step.
+        assert calls[0]["state"].continue_session_id == ""
+        assert calls[1]["state"].continue_session_id == "ses_same"
+        assert calls[1]["resume"] is True
+
+        # Recorded findings handled matches the window issued in the instruction.
+        row = store.fetchone("SELECT findings_json, step FROM jobs WHERE id=?", (job_id,))
+        import json as _json
+        state = _json.loads(row["findings_json"])
+        assert row["step"] == 2
+        assert state["total"] == 4
+        # After step 2 the handled count must match the issued window end (4).
+        assert state["handled"] == 4
         store.close()

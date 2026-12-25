@@ -2428,10 +2428,10 @@ def create_app(
 
     def submit_job_payload(body: dict[str, Any]) -> dict[str, Any]:
         run = run_request_from(body, curator.known_kinds(), briefs)
-        # Step size resolved once from the settings store (env
-        # CURATOR_STEP_SIZE, default 3) and stored on the job row so the shared
+        # Step size resolved once from the settings/config store or
+        # CURATOR_STEP_SIZE env and stored on the job row so the shared
         # create path honours step splitting for every job start.
-        step_size = resolve_step_size()
+        step_size = resolve_step_size(curator.store)
         job_id = curator.supervisor.create_job(
             worktree=run.worktree,
             brief_path=run.brief_path,

@@ -4435,11 +4435,11 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         """Create the job (unless one is given), select routes under policy, and supervise the run."""
         supervisor = self.supervisor
         if job_id is None:
-            # Step size is resolved once from the settings store (env
-            # CURATOR_STEP_SIZE, default 3) and stored on the job row so the
-            # shared create path honours step splitting for every job start,
+            # Step size is resolved once from the settings/config store or
+            # CURATOR_STEP_SIZE env and stored on the job row so the shared
+            # create path honours step splitting for every job start,
             # including the API/service path.
-            step_size = resolve_step_size()
+            step_size = resolve_step_size(self.store)
             job_id = supervisor.create_job(
                 worktree=request.worktree,
                 brief_path=request.brief_path,
