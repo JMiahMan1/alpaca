@@ -120,8 +120,10 @@ def seed_work_store(store) -> None:
            note="Clean diff, tests pass.", pr=101)
     t2_at = _past(45)
     finish("t2", "/repos/sharedllm-voice", t2_at - timedelta(hours=2), t2_at,
-           "A very long feature title that should wrap nicely on a phone screen without"
-           " breaking the layout anywhere at all", "sharedllm",
+           "A very long feature title that should wrap onto several lines on every screen"
+           " size, from the narrow phone to the widest desktop, without ever breaking the"
+           " layout, clipping a single word, or pushing a neighbouring card out of place"
+           " anywhere in the page at all", "sharedllm",
            {"commits": 1, "lines_added": 30, "lines_removed": 2, "files_changed": 2,
             "work_seconds": 3600},
            note=("This is a deliberately long verdict note that must collapse behind"
