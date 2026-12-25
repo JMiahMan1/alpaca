@@ -2560,16 +2560,22 @@ def set_route_cooldown(
     route_id: str,
     cooldown_until_epoch: float,
     *,
+    now_epoch: float,
     error_class: str = "slow_first_word",
     detail: str = "",
 ) -> None:
-    """Set a cooldown on a route for the specified duration.
+    """Set a cooldown on a route until a deadline.
 
-    This is used for special cases like slow first word detection, where
-    a route should be cooled regardless of a failure classification.
+    ``now_epoch`` is the real current time (for timestamps). ``cooldown_until_epoch``
+    is the deadline. The reason is auditable via the event log; slow_first_word is not
+    recorded as a scored failure class.
     """
-    now = cooldown_until_epoch
-    now_iso = epoch_to_iso(now)
+    real_now = now_epoch
+    now_iso = epoch_to_iso(real_now)
+    until_iso = epoch_to_iso(cooldown_until_epoch)
+    # slow_first_word is a queue condition, not a scored model failure.
+    scored_failure_class = None if error_class == "slow_first_word" else error_class
+    failure_at = now_iso
 
     # Get the model_id and provider_id from the routes table for reference
     route_row = store.fetchone("SELECT model_id, provider_id FROM routes WHERE id=?", (route_id,))
@@ -2578,7 +2584,8 @@ def set_route_cooldown(
 
     existing = store.fetchone("SELECT * FROM route_health WHERE route_id=?", (route_id,))
     if existing:
-        # Update existing record, preserving failure_count and success_count
+        # Preserve failure counters/class unless this is a real scored failure.
+        last_failure_class = existing["last_failure_class"] if scored_failure_class is None else scored_failure_class
         store.execute(
             """UPDATE route_health SET
                failure_count=?, success_count=?, last_failure_class=?, last_failure_at=?,
@@ -2587,9 +2594,9 @@ def set_route_cooldown(
             (
                 existing["failure_count"],
                 existing["success_count"],
-                error_class,
+                last_failure_class,
                 now_iso,
-                now_iso,
+                until_iso,
                 now_iso,
                 route_id,
             ),
@@ -2609,9 +2616,9 @@ def set_route_cooldown(
                 None,
                 0,
                 0,
-                error_class,
-                now_iso,
-                now_iso,
+                scored_failure_class,
+                failure_at,
+                until_iso,
                 now_iso,
                 now_iso,
             ),

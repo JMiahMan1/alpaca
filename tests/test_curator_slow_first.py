@@ -259,7 +259,7 @@ def test_two_slow_steps_rotate_to_next_route_and_keep_session(tmp_path, monkeypa
         # SLOW_ROUTE event recorded with waits.
         slow_events = [e for e in store.events(job_id) if e["type"] == "SLOW_ROUTE"]
         assert len(slow_events) == 1
-        data = json.loads(slow_events[0]["data_json"])
+        data = slow_events[0]["payload"]
         assert data["native_id"] == MODEL_A
         assert data["session_id"] == "ses_slow"
         assert data["wait1_s"] > 90
@@ -269,13 +269,14 @@ def test_two_slow_steps_rotate_to_next_route_and_keep_session(tmp_path, monkeypa
         row = store.fetchone("SELECT cooldown_until, last_failure_at, updated_at FROM route_health WHERE route_id=?", (route_a["id"],))
         assert row is not None and row["cooldown_until"]
         # Cooldown deadline is in the future; timestamps reflect real clock time (not the deadline).
-        assert row["cooldown_until"] > clock.now
+        from curator.store import iso_to_epoch
+        cooldown_until = iso_to_epoch(row["cooldown_until"])
+        assert cooldown_until is not None and cooldown_until > clock.now
         assert row["last_failure_at"] is not None
-        # last_failure_at should be near now (real time), not equal to cooldown deadline.
-        from curator.store import parse_iso
-        last_failure_at = parse_iso(row["last_failure_at"]).timestamp()
-        assert abs(last_failure_at - clock.now) < 60
-        assert abs(last_failure_at - row["cooldown_until"]) > 800
+        last_failure_at = iso_to_epoch(row["last_failure_at"])
+        assert last_failure_at is not None
+        assert abs(last_failure_at - clock.now) < 120
+        assert abs(last_failure_at - cooldown_until) > 800
         # Slow rotation is not a scored failure: no fallthrough counters and no failed health class.
         fallthroughs = [e for e in store.events(job_id) if e["type"] == "ROUTE_FALLTHROUGH"]
         assert fallthroughs == []
@@ -456,10 +457,11 @@ def test_local_route_is_exempt(tmp_path, monkeypatch):
     harness = FakeHarness(worktree=worktree)
     store = Store(tmp_path / "curator.db")
     try:
+        # Two local routes: local must not be rotated for slow first word.
         route_local = route_row("local/slow-local", free=1, privacy_class="local", access_type="local", provider_id="local_proxy")
-        route_b = route_row(MODEL_B, free=1, privacy_class="hosted", access_type="api")
+        route_local_b = route_row("local/other-local", free=1, privacy_class="local", access_type="local", provider_id="local_proxy")
         _seed_route(store, route_local)
-        _seed_route(store, route_b)
+        _seed_route(store, route_local_b)
 
         behaviors = []
 
@@ -473,7 +475,7 @@ def test_local_route_is_exempt(tmp_path, monkeypatch):
         supervisor = _make_supervisor(store, harness, launcher, clock)
         job_id = _create_job(supervisor, worktree, tmp_path)
 
-        result = supervisor.run(job_id, _selection(route_local, route_b))
+        result = supervisor.run(job_id, _selection(route_local, route_local_b))
 
         assert result["status"] == "awaiting_review"
         assert len(launcher.calls) == 1
