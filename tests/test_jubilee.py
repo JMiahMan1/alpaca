@@ -420,7 +420,7 @@ def test_the_same_phone_gets_its_seat_back_after_losing_its_saved_id(monkeypatch
             if p["id"] == pid:
                 p["last_seen"] = 0
     back = jubilee.join_room(code, {"device_id": "dev-ann", "name": "Ann"})
-    assert back["player_id"] == pid
+    assert back["room"]["you"]["seat"] == 0 and len(back["room"]["players"]) == len(jubilee._rooms[code]["players"])
 
 
 def test_a_stranger_still_cannot_join_a_game_in_progress():

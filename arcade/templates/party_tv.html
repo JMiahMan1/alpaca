@@ -1,11 +1,6 @@
 <!DOCTYPE html>
 <html lang="en">
-<script>
-  (function () {  // before first paint: TV browsers get the light look
-    var q = /[?&]lite=([01])/.exec(location.search), tv = /Web0S|webOS|Tizen|SMART-TV|SmartTV|NetCast|HbbTV/i.test(navigator.userAgent || "");
-    if (q ? q[1] === "1" : tv) document.documentElement.className += " lite";
-  })();
-</script>
+<script src="/static/tv_stage.js"></script>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -229,69 +224,12 @@
   var soundBlocked = false;
   var failures = 0;
 
-  function $(id) { return document.getElementById(id); }
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
-  }
+  var S = window.TVStage, $ = S.$, esc = S.esc, tone = S.tone, applause = S.applause;
   function xhr(method, url, body, cb, binary) {
-    var r = new XMLHttpRequest();
-    r.open(method, url, true);
-    if (binary) r.responseType = "blob";
-    if (body) r.setRequestHeader("Content-Type", "application/json");
-    r.timeout = binary ? 60000 : 8000;
-    r.onload = function () {
-      if (binary) return cb(r.status === 200 ? r.response : null);
-      var d = null;
-      try { d = JSON.parse(r.responseText); } catch (e) {}
-      cb(r.status >= 200 && r.status < 300 ? d : null, r.status);
-    };
-    r.onerror = r.ontimeout = function () { cb(null, 0); };
-    r.send(body ? JSON.stringify(body) : null);
+    S.xhr(method, url, body, function (d, status) { cb(binary || (status >= 200 && status < 300) ? d : null, status); }, binary);
   }
 
   /* ---------- sound effects (synthesized; the TV is the only speaker) ---------- */
-  var actx = null;
-  function sfxCtx() {
-    if (actx) return actx;
-    var AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return null;
-    try { actx = new AC(); } catch (e) { actx = null; }
-    return actx;
-  }
-  function tone(freq, dur, type, vol, delay, slide) {
-    var c = sfxCtx();
-    if (!c) return;
-    if (c.state === "suspended" && c.resume) c.resume();
-    var t0 = c.currentTime + (delay || 0);
-    var o = c.createOscillator(), g = c.createGain();
-    o.type = type || "sine";
-    o.frequency.setValueAtTime(freq, t0);
-    if (slide) o.frequency.exponentialRampToValueAtTime(slide, t0 + dur);
-    g.gain.setValueAtTime(0.0001, t0);
-    g.gain.exponentialRampToValueAtTime(vol || 0.18, t0 + 0.02);
-    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    o.connect(g); g.connect(c.destination);
-    o.start(t0); o.stop(t0 + dur + 0.05);
-  }
-  /* A studio audience: filtered noise in claps, swelling and fading. */
-  function applause(dur, vol) {
-    var c = sfxCtx();
-    if (!c || !c.createBuffer) return;
-    try {
-      var n = Math.floor(c.sampleRate * dur), buf = c.createBuffer(1, n, c.sampleRate), d = buf.getChannelData(0);
-      for (var i = 0; i < n; i++) {
-        var t = i / n, env = Math.min(1, t * 6) * Math.min(1, (1 - t) * 2.5);
-        var clap = Math.random() < 0.004 ? 1 : 0.35; // individual hands over the wash
-        d[i] = (Math.random() * 2 - 1) * env * clap;
-      }
-      var src = c.createBufferSource(), bp = c.createBiquadFilter(), g = c.createGain();
-      src.buffer = buf; bp.type = "bandpass"; bp.frequency.value = 1800; bp.Q.value = 0.6;
-      g.gain.value = vol || 0.35;
-      src.connect(bp); bp.connect(g); g.connect(c.destination); src.start();
-    } catch (e) {}
-  }
   var sfx = {
     round: function () { tone(523, 0.14, "square", 0.12, 0); tone(659, 0.14, "square", 0.12, 0.1); tone(784, 0.14, "square", 0.12, 0.2); tone(1046, 0.4, "triangle", 0.24, 0.3); },
     vote: function () { tone(330, 0.25, "sawtooth", 0.08, 0, 660); tone(660, 0.12, "triangle", 0.18, 0.18); tone(880, 0.3, "triangle", 0.18, 0.3); },
@@ -432,8 +370,7 @@
     $("sound").className = blocked ? "on pulse" : "";
   }
   function unlock() {
-    var c = sfxCtx();
-    if (c && c.state === "suspended" && c.resume) c.resume();
+    S.wake();
     if (!soundBlocked) return;
     setSound(false);
     if (pendingLine) { var b = pendingLine; pendingLine = null; play(b); }
@@ -596,50 +533,7 @@
      Some TV browsers (webOS 5, older Tizen) have no colour emoji font and draw a
      box. Measure once: if a smiley comes out without colour, every emoji the
      stage shows is swapped for its image in /static/twemoji. */
-  var EMOJI_IMAGES = (function () {
-    if (/[?&]emoji=img/.test(location.search)) return true;
-    if (/[?&]emoji=font/.test(location.search)) return false;
-    try {
-      var c = document.createElement("canvas");
-      c.width = c.height = 24;
-      var x = c.getContext("2d");
-      if (!x || !x.getImageData) return false;
-      x.textBaseline = "top";
-      x.font = "20px sans-serif";
-      x.fillText("\ud83d\ude00", 0, 0);
-      var d = x.getImageData(0, 0, 24, 24).data;
-      for (var i = 0; i < d.length; i += 4) {
-        if (d[i + 3] > 40 && (Math.abs(d[i] - d[i + 1]) > 40 || Math.abs(d[i + 1] - d[i + 2]) > 40)) return false;
-      }
-      return true;
-    } catch (e) { return false; }
-  })();
-  var EMOJI_RE = /(?:\ud83c[\udde6-\uddff]){2}|(?:[\u2300-\u23ff\u2460-\u27bf\u2b00-\u2bff]|[\ud83c-\ud83e][\udc00-\udfff])\ufe0f?(?:\u200d(?:[\u2600-\u27bf]|[\ud83c-\ud83e][\udc00-\udfff])\ufe0f?)*(?:\ud83c[\udffb-\udfff])?/g;
-  function emojiFile(seq) {
-    var cps = [], zwj = false;
-    for (var i = 0; i < seq.length; i++) {
-      var c = seq.charCodeAt(i);
-      if (c >= 0xd800 && c <= 0xdbff && i + 1 < seq.length) {
-        c = (c - 0xd800) * 0x400 + (seq.charCodeAt(i + 1) - 0xdc00) + 0x10000;
-        i++;
-      }
-      if (c === 0x200d) zwj = true;
-      cps.push(c.toString(16));
-    }
-    if (!zwj) { var out = []; for (var j = 0; j < cps.length; j++) if (cps[j] !== "fe0f") out.push(cps[j]); cps = out; }
-    return cps.join("-");
-  }
-  function emojify(html) {
-    if (!EMOJI_IMAGES || !html) return html;
-    var parts = String(html).split(/(<[^>]*>)/);
-    for (var i = 0; i < parts.length; i++) {
-      if (parts[i].charAt(0) === "<") continue;  // only text, never inside a tag
-      parts[i] = parts[i].replace(EMOJI_RE, function (m) {
-        return '<img class="emo" alt="" src="/static/twemoji/' + emojiFile(m) + '.svg" onerror="this.style.display=\'none\'">';
-      });
-    }
-    return parts.join("");
-  }
+  var emojify = S.emojify;
   function setHtml(el, html) {
     if (!el) return;
     if (el.id !== "main") { el.innerHTML = emojify(html); return; }
@@ -652,12 +546,6 @@
      from the screen, so a 4:3 or portrait screen letterboxes rather than reflowing. A
      screen with more on it than fits (eight players, a long prompt) is shrunk to fit:
      nothing is ever cut off at the bottom. */
-  function sizeFrame() {
-    var w = window.innerWidth || document.documentElement.clientWidth || 1920;
-    var h = window.innerHeight || document.documentElement.clientHeight || 1080;
-    document.documentElement.style.fontSize = (Math.min(h, w * 9 / 16) / 10) + "px";
-    fitMain();
-  }
   function fitMain() {
     var main = document.getElementById("main");
     var box = main && main.firstElementChild;
@@ -674,8 +562,7 @@
     }
     box.__fit = k;
   }
-  window.addEventListener("resize", sizeFrame);
-  sizeFrame();
+  S.onFit(fitMain);
   // Images and fonts can arrive after a screen is drawn; check again now and then.
   setInterval(function () {
     var main = document.getElementById("main"), box = main && main.firstElementChild;
@@ -1059,6 +946,7 @@
       if (d && d.success && d.room) {
         failures = 0;
         noteClock(d.room.server_time, sent, Date.now());
+        S.playing();
         apply(d.room);
       } else if (status === 404) {
         // The room ended. A pinned TV waits for its code; an unpinned one moves on.

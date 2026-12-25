@@ -143,6 +143,10 @@ def build_html(name: str) -> str:
         raise ValueError(f"family game {name!r} has no {KIT_MARKER} marker")
     css = (KIT_DIR / "kit.css").read_text(encoding="utf-8")
     js = (KIT_DIR / "kit.js").read_text(encoding="utf-8")
+    if "FamilyKit.tvSheet(" in src:
+        js += "\n" + (KIT_DIR / "tv.js").read_text(encoding="utf-8")
+    if "FamilySteps." in src:
+        js += "\n" + (KIT_DIR.parent.parent / "static" / "steps.js").read_text(encoding="utf-8")
     # A literal "</script>" inside the kit would end the inline block early.
     if "</script" in js.lower() or "</style" in css.lower():
         raise ValueError("family kit must not contain closing script/style tags")

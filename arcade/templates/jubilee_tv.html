@@ -1,34 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
-<script>
-  (function () {  // before first paint: TV browsers get the light look, and the frame fits any screen
-    var q = /[?&]lite=([01])/.exec(location.search), tv = /Web0S|webOS|Tizen|SMART-TV|SmartTV|NetCast|HbbTV|CrKey|AFT[A-Z]|BRAVIA|Android TV|GoogleTV/i.test(navigator.userAgent || "");
-    if (q ? q[1] === "1" : tv) document.documentElement.className += " lite";
-    /* Low-power mode for a weak TV browser: LG webOS (and the older NetCast)
-       runs an old Chromium that paints on a slow CPU, so the 3D card flip,
-       filters, blurred and animated shadows and the camera glide made every
-       animation crawl there. Android TV / Cast / desktop are untouched.
-       ?lowfx=1 forces it on, ?lowfx=0 off. */
-    var lq = /[?&]lowfx=([01])/.exec(location.search), weak = /Web0S|webOS|NetCast/i.test(navigator.userAgent || "");
-    if (lq ? lq[1] === "1" : weak) document.documentElement.className += " lowfx";
-    /* The frame is a fixed 17.778 x 10 rem (16:9). Scale rem to the viewport so the stage
-       fills the screen on any display instead of overflowing a small/portrait one. */
-    function fit() {
-      // Fit what the screen shows, not the page: a Cast receiver can lay the
-      // page out larger than its picture (the office TV: a 1040x585 page on a
-      // 960x540 screen, so about 4% went missing on every edge). The frame
-      // stays centred, so sizing it to the screen keeps all of it in view.
-      var w = window.innerWidth || 1920, h = window.innerHeight || 1080;
-      var sw = (window.screen && screen.width) || 0, sh = (window.screen && screen.height) || 0;
-      if (sw > 0 && sw < w) w = sw;
-      if (sh > 0 && sh < h) h = sh;
-      var rem = Math.min(h * 0.1, w / 17.778);
-      document.documentElement.style.fontSize = rem + "px";
-    }
-    window.addEventListener("resize", fit);
-    fit();
-  })();
-</script>
+<script src="/static/tv_stage.js"></script>
+<script src="/static/steps.js"></script>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -41,11 +14,13 @@
   board, the players, the pot, whose turn it is - never a draft or a secret.
 -->
 <style>
+  @font-face { font-family: "Baloo"; font-weight: 100 700; src: url("/static/fonts/baloo2-600.woff2") format("woff2"); font-display: swap; }
+  @font-face { font-family: "Baloo"; font-weight: 800 900; src: url("/static/fonts/baloo2-800.woff2") format("woff2"); font-display: swap; }
   :root { --gold: #ffc83d; --gold2: #ffe88a; --violet: #8b5cf6; --mint: #2ed3b7; --rose: #ff6b6b; --ink: #fff8e7; --dim: #cbb9ff; }
   * { box-sizing: border-box; }
   html { font-size: 10vh; height: 100%; }
   body { margin: 0; height: 100%; background: #0d0720; color: var(--ink); overflow: hidden; font-size: .14rem;
-    font-family: "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+    font-family: "Baloo", var(--font, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif); }
   body { background: radial-gradient(ellipse at 50% -10%, #3b1d7a 0%, #160b33 45%, #0d0620 100%); }
   #frame { position: absolute; left: 50%; top: 50%; width: 17.778rem; height: 10rem; margin-left: -8.889rem; margin-top: -5rem; }
   /* Inside the TV-safe area: many TVs overscan and crop about 5% off every
@@ -61,30 +36,41 @@
     font-size: .22rem; font-weight: 700; letter-spacing: .06em; border-top: .02rem solid rgba(255,255,255,.08); }
   .foot b { color: var(--gold2); letter-spacing: .25em; margin: 0 .12rem; }
   /* ---------- lobby ---------- */
+  body.lobbying .top, body.lobbying .foot { display: none; }
   .lobby { display: flex; align-items: center; justify-content: center; width: 100%; gap: .9rem; }
-  .lobbyGlow { font-size: 1.5rem; font-weight: 900; color: var(--gold); text-align: center; line-height: .95;
-    text-shadow: 0 .07rem 0 #4a2c00, 0 0 .7rem rgba(255,200,61,.55); }
-  .lobbyGlow small { display: block; font-size: .24rem; letter-spacing: .4em; color: var(--gold2); margin-top: .18rem; }
-  .qr { width: 3.1rem; height: 3.1rem; background: #fff; border-radius: .22rem; padding: .13rem; flex: 0 0 auto; }
+  .lJoin { flex: 0 0 auto; text-align: center; }
+  .qr { width: 6.2rem; height: 6.2rem; background: #fff; border-radius: .35rem; padding: .28rem; box-sizing: border-box; }
   .qr img { width: 100%; height: 100%; display: block; }
-  .codeBig { font-size: .9rem; font-weight: 900; letter-spacing: .3em; color: var(--gold2); text-align: center; margin-top: .3rem; font-variant-numeric: tabular-nums; }
-  .joinHow { color: var(--dim); font-size: .24rem; text-align: center; margin-top: .16rem; font-weight: 700; line-height: 1.4; }
-  .joinHow b { color: #fff; }
-  .waitSeats { display: flex; flex-wrap: wrap; justify-content: center; gap: .18rem; margin-top: .4rem; }
-  .seat { background: rgba(255,255,255,.07); border: .02rem solid rgba(255,255,255,.14); border-radius: .18rem;
-    padding: .12rem .22rem; font-size: .24rem; font-weight: 800; }
-  .seat.empty { border-style: dashed; color: rgba(255,255,255,.35); }
+  .lHow { font-size: .38rem; font-weight: 800; margin-top: .28rem; }
+  .lSide { width: 8.6rem; text-align: left; }
+  .lobbyGlow { font-size: 1.75rem; font-weight: 900; color: var(--gold); line-height: .95; text-shadow: 0 .07rem 0 #4a2c00, 0 0 .7rem rgba(255,200,61,.55); }
+  .lSub { font-size: .38rem; font-weight: 700; color: var(--dim); margin-top: .12rem; }
+  .lCode { display: flex; align-items: center; margin-top: .35rem; font-size: .34rem; font-weight: 700; color: var(--dim); }
+  .lCode b { font-size: .95rem; line-height: 1; letter-spacing: .16em; color: var(--gold2); margin-left: .3rem; }
+  .waitSeats { display: flex; flex-wrap: wrap; margin: .4rem -.1rem 0; }
+  .seat { display: flex; align-items: center; width: 4.1rem; height: .92rem; margin: .1rem; padding: 0 .2rem; background: rgba(255,255,255,.1); border-radius: .22rem;
+    font-size: .38rem; font-weight: 800; box-sizing: border-box; }
+  .seat span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .seat .tkB, .seat i { width: .66rem; height: .66rem; flex: 0 0 auto; margin-right: .18rem; }
+  .seat i { border: .04rem dashed rgba(255,255,255,.3); border-radius: 50%; box-sizing: border-box; }
+  .seat.empty { background: rgba(255,255,255,.04); color: rgba(255,255,255,.45); font-weight: 600; }
+  .seat.new { animation: tvpop .5s cubic-bezier(.2,1.4,.35,1); }
+  .lStart { font-size: .38rem; font-weight: 700; margin-top: .35rem; color: #fff8e7; }
   /* ---------- game layout ---------- */
   /* In play the board is the screen: a 16:9 board edge to edge, with the
      game in its middle. */
-  body.playing #stage { top: .15rem; bottom: .15rem; left: .3rem; right: .3rem; }
+  body.playing #stage { top: .12rem; bottom: .12rem; left: .18rem; right: .18rem; }
   body.playing .top, body.playing .foot { display: none; }
   body.playing .main { align-items: center; justify-content: center; }
-  .tvPlay { display: flex; align-items: stretch; justify-content: center; gap: .12rem; height: 9.677rem; }
-  .tvBoard { position: relative; width: 12.5rem; height: 9.677rem; flex: 0 0 auto; }
+  .tvPlay { display: flex; align-items: stretch; justify-content: center; gap: .14rem; height: 9.6rem; }
+  .tvBoard { position: relative; width: 15rem; height: 9.6rem; flex: 0 0 auto; }
   .tvBoard { overflow: hidden; border-radius: .06rem; }
+  .tvTok { position: absolute; left: 0; top: 0; z-index: 3; will-change: transform; }
+  .tvTok svg { width: 100%; height: 100%; display: block; overflow: visible; }
+  .tkBody { position: absolute; left: 0; top: 0; width: 100%; height: 100%; will-change: transform; }
+  .tkShadow { position: absolute; left: 7%; top: 73%; width: 86%; height: 30%; border-radius: 50%; background: rgba(20,10,40,.45); will-change: transform; }
   .tvZoom { position: absolute; left: 0; top: 0; width: 100%; height: 100%; transform-origin: 0 0; -webkit-transform-origin: 0 0; will-change: transform; }
-  .tvZoom > svg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; font-family: var(--font, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif); }
+  .tvZoom > svg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; font-family: "Baloo", var(--font, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif); }
   /* The dice dock over the top of the right frame, off the board, and stay
      until the turn passes. */
   #tv-fx.dock { left: auto; right: 0; top: 0; bottom: auto; width: 2.45rem; height: 2.2rem; }
@@ -114,7 +100,7 @@
   .lOwner { margin: .1rem .3rem 0; padding: .08rem .16rem; border-radius: .14rem; background: rgba(27,15,59,.07); font-size: .3rem; font-weight: 900; text-align: center; }
   .lOwner i { display: inline-block; width: .26rem; height: .26rem; border-radius: 50%; border: .03rem solid #1b0f3b; vertical-align: -.03rem; margin-right: .1rem; }
   .lOwner.forsale { background: #e9fbe9; color: #1d6b3d; }
-  .tvFrame { flex: 0 0 2.2rem; display: flex; flex-direction: column; gap: .1rem; min-width: 0; color: #fff8e7; }
+  .tvFrame { flex: 0 0 2.24rem; display: flex; flex-direction: column; gap: .1rem; min-width: 0; color: #fff8e7; }
   .fLabel { font-size: .22rem; letter-spacing: .2em; color: var(--dim); font-weight: 900; text-transform: uppercase; }
   .tvFrame .players { display: flex; flex-direction: column; gap: .08rem; margin-top: .06rem; }
   .tvFrame .plr { display: flex; flex-direction: column; align-items: center; text-align: center; gap: .03rem; background: rgba(255,255,255,.07);
@@ -124,14 +110,15 @@
   .tvFrame .plr .ring { width: .58rem; height: .58rem; border-radius: 50%; border: .045rem solid; display: flex; align-items: center;
     justify-content: center; font-size: .34rem; background: rgba(255,255,255,.1); }
   .tvFrame .plr .who { width: 100%; min-width: 0; }
-  .tvFrame .plr .nm { font-size: .3rem; font-weight: 900; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.1; }
-  .tvFrame .plr .st { font-size: .28rem; font-weight: 900; color: var(--gold2); font-variant-numeric: tabular-nums; }
+  .tvFrame .plr .nm { font-size: .32rem; font-weight: 900; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.1; }
+  .tvFrame .plr .st { font-size: .34rem; font-weight: 900; color: var(--gold2); font-variant-numeric: tabular-nums; }
   .tvFrame .plr .st small { display: none; }
-  .tvFrame .plr.jail .st { color: var(--rose); font-size: .18rem; }
+  .tvFrame .plr.jail .st { color: var(--rose); font-size: .25rem; }
   .tvFrame .players.many .plr { flex-direction: row; text-align: left; padding: .05rem .08rem; gap: .08rem; }
   .tvFrame .players.many .plr .ring { width: .44rem; height: .44rem; font-size: .26rem; flex: 0 0 auto; }
   .tvFrame .players.many .plr .nm { font-size: .26rem; }
   .tvFrame .players.many .plr .st { font-size: .24rem; }
+  .tvFrame .players.many .plr .tag { display: inline-block; font-size: .2rem; margin-left: .06rem; }
   .fCard { background: rgba(255,255,255,.06); border: .02rem solid rgba(255,255,255,.12); border-radius: .16rem; padding: .1rem .12rem; }
   .fPot { font-size: .5rem; font-weight: 900; color: var(--mint); font-variant-numeric: tabular-nums; line-height: 1.1; }
   .fBank { font-size: .26rem; font-weight: 800; color: #e9e4ff; }
@@ -140,50 +127,80 @@
   /* Two whole lines, then an ellipsis: never half a line cut off. */
   .fLog { font-size: .24rem; font-weight: 700; color: #d9d0ff; line-height: 1.3; margin-top: .08rem; overflow: hidden;
     display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
-  .fJoin { display: flex; flex-direction: column; align-items: center; text-align: center; }
-  .fJoin img { width: 1.25rem; height: 1.25rem; background: #fff; border-radius: .1rem; padding: .05rem; margin-bottom: .04rem; }
-  .fJoin b { font-size: .4rem; color: var(--gold2); letter-spacing: .15em; }
+  .fJoin { margin-top: auto; display: flex; flex-direction: column; align-items: center; text-align: center; font-size: .24rem; font-weight: 700; color: var(--dim); }
+  .fJoin img { display: none; width: 1.7rem; height: 1.7rem; background: #fff; border-radius: .14rem; padding: .08rem; box-sizing: border-box; margin-bottom: .06rem; }
+  .fJoin .code { font-size: .38rem; color: var(--gold2); letter-spacing: .12em; }
+  .players.many + .fJoin.on img { width: .9rem; height: .9rem; } .players.many + .fJoin.on { line-height: 1.1; } .players.many + .fJoin.on .code { display: none; }
+  .fJoin.on img { display: block; } .fJoin.on span { color: #fff8e7; } .fJoin.on span b { display: block; font-size: .3rem; color: var(--gold2); }
   /* The middle of the board: a scene, as on the phone. */
   .tvCenter { position: absolute; box-sizing: border-box; overflow: hidden; color: #fff8e7; }
   .cRays { position: absolute; left: 50%; top: 50%; width: 14rem; height: 14rem; margin: -7rem 0 0 -7rem; opacity: .14;
     background: repeating-conic-gradient(#ffc83d 0deg 7deg, transparent 7deg 22.5deg); border-radius: 50%;
     animation: cspin 90s linear infinite; }
   @keyframes cspin { to { transform: rotate(360deg); } }
-  .cSign { position: absolute; left: 50%; top: .32rem; transform: translateX(-50%); text-align: center; padding: .1rem .5rem .12rem;
+  .cSign { position: absolute; left: 50%; top: .2rem; transform: translateX(-50%); text-align: center; padding: .1rem .5rem .12rem;
     background: rgba(18,10,46,.85); border: .035rem solid #ffc83d; border-radius: .24rem; box-shadow: 0 0 .3rem rgba(255,200,61,.35);
     animation: cglow 3.2s ease-in-out infinite; white-space: nowrap; }
-  .cSign b { display: block; font-size: .78rem; font-weight: 900; letter-spacing: .06em; line-height: 1; color: #ffc83d;
+  .cSign b { display: block; font-size: .74rem; font-weight: 900; letter-spacing: .06em; line-height: 1; color: #ffc83d;
     text-shadow: 0 .05rem 0 #4a2c00, 0 0 .25rem rgba(255,200,61,.6); }
   .cSign small { display: block; font-size: .17rem; font-weight: 900; letter-spacing: .5em; color: #ffe27a; margin-top: .05rem; }
   @keyframes cglow { 0%, 100% { box-shadow: 0 0 .25rem rgba(255,200,61,.3); } 50% { box-shadow: 0 0 .6rem rgba(255,200,61,.75); } }
-  .cPills { position: absolute; left: 0; right: 0; top: 1.62rem; text-align: center; }
-  .cPills .pill { font-size: .2rem; margin: 0 .05rem; }
+  .cPills { position: absolute; left: 2.2rem; right: 2.2rem; top: 1.56rem; text-align: center; }
+  .cPills .pill { font-size: .27rem; margin: 0 .06rem .08rem; }
   .cDeck { position: absolute; width: 2rem; height: 1.3rem; border-radius: .16rem; border: .03rem dashed #ffc83d;
     box-shadow: .06rem .08rem 0 rgba(0,0,0,.45); transform: rotate(-12deg); }
-  .cDeck.scripture { left: .45rem; top: .55rem; background: #172554; }
-  .cDeck.parable { right: .45rem; bottom: .5rem; background: #3b1566; }
+  .cDeck.scripture { left: .3rem; top: .95rem; background: #172554; }
+  .cDeck.parable { right: .3rem; bottom: .95rem; background: #3b1566; }
   .cDeck .dInner { position: absolute; left: .1rem; right: .1rem; top: .1rem; bottom: .1rem; border-radius: .1rem; border: .025rem solid rgba(255,255,255,.55);
     display: flex; flex-direction: column; align-items: center; justify-content: center; }
   .cDeck.parable .dInner { background: #581c87; }
   .cDeck.scripture .dInner { background: #1e3a8a; }
   .cDeck .dIcon { width: .5rem; height: .5rem; display: block; }
   .cDeck .dIcon svg { width: 100%; height: 100%; display: block; }
-  .cDeck b { font-size: .15rem; letter-spacing: .14em; color: #fff8e7; margin-top: .04rem; }
-  .cNow { position: absolute; left: 0; right: 0; top: 2.1rem; display: flex; justify-content: center; }
+  .cDeck b { font-size: .22rem; letter-spacing: .06em; color: #fff8e7; margin-top: .04rem; }
+  .cNow { position: absolute; left: 0; right: 0; top: 2.18rem; display: flex; justify-content: center; }
   .tvCenter .cTurn { display: flex; align-items: center; justify-content: center; gap: .2rem; }
-  .tvCenter .cTurn .ring.big { width: .95rem; height: .95rem; border-radius: 50%; border: .07rem solid; display: flex; align-items: center;
+  .tvCenter .cTurn .ring.big { width: 1.1rem; height: 1.1rem; border-radius: 50%; border: .07rem solid; display: flex; align-items: center;
     justify-content: center; font-size: .56rem; background: rgba(255,255,255,.08); }
-  .cWho { font-size: .58rem; font-weight: 900; text-shadow: 0 .04rem 0 rgba(0,0,0,.5); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 6.4rem; }
-  .cDice { position: absolute; left: 0; right: 0; top: 3.3rem; display: none; flex-direction: column; align-items: center; }
+  .cWho { font-size: .74rem; font-weight: 900; text-shadow: 0 .04rem 0 rgba(0,0,0,.5); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 6.4rem; }
+  .cDice { position: absolute; left: 0; right: 0; top: 3.4rem; display: none; flex-direction: column; align-items: center; }
   .cDice.on { display: flex; }
-  .cDice .tvDie { width: .95rem; height: .95rem; margin: 0 .12rem; border-radius: .2rem; }
-  .cDice .tvPip { width: .17rem; height: .17rem; margin: -.085rem 0 0 -.085rem; }
-  .cDiceTotal { font-size: .34rem; font-weight: 900; color: #ffe27a; margin-top: .1rem; font-variant-numeric: tabular-nums; }
-  .cEventSlot { position: absolute; left: 2.6rem; right: 2.6rem; bottom: .32rem; text-align: center; }
+  .cDice .tvDie { width: 1.2rem; height: 1.2rem; margin: 0 .15rem; border-radius: .24rem; }
+  .cDice .tvPip { width: .22rem; height: .22rem; margin: -.11rem 0 0 -.11rem; }
+  .cDiceTotal { font-size: .42rem; font-weight: 900; color: #ffe27a; margin-top: .1rem; font-variant-numeric: tabular-nums; }
+  .cEventSlot { position: absolute; left: 2.7rem; right: 2.7rem; bottom: .2rem; text-align: center; }
   .cAlert { display: inline-block; font-size: .28rem; font-weight: 900; color: #3a2503; background: #ffe9a8; border-radius: .14rem; padding: .05rem .22rem; margin-bottom: .08rem; }
   .cAlert.debt { background: #ffd4d4; color: #8a1c1c; }
-  .cEvent { font-size: .3rem; font-weight: 900; color: #fff8e7; line-height: 1.25; overflow: hidden;
-    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+  .cEvent { font-size: .36rem; font-weight: 900; color: #fff8e7; line-height: 1.25; overflow: hidden;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .cEvent.old { font-size: .27rem; font-weight: 700; color: #b9aee0; margin-top: .05rem; -webkit-line-clamp: 1; }
+  .pill.pot { background: rgba(46,211,183,.16); border-color: rgba(46,211,183,.5); color: #a7f3e4; } .pill.pot b { font-size: 1.25em; color: #fff; }
+  /* The auction. */
+  .cAuction { position: absolute; left: 50%; top: 50%; width: 8.6rem; margin-left: -4.3rem; display: none; background: #fffdf0; color: #1b0f3b; border: .06rem solid #1b0f3b;
+    border-radius: .32rem; overflow: hidden; transform: translateY(-50%); }
+  .cAuction.on { display: block; }
+  .selling .cSign, .selling .cPills, .selling .cNow, .selling .cDice, .selling .cDeck, .selling .cEventSlot { visibility: hidden; }
+  .aBand { padding: .18rem .3rem; font-size: .72rem; font-weight: 900; line-height: 1.05; color: #fff; text-align: center; text-shadow: 0 .03rem 0 rgba(0,0,0,.45); }
+  .aBand small { display: block; font-size: .27rem; letter-spacing: .3em; margin-bottom: .05rem; }
+  .aBid { display: flex; align-items: center; justify-content: space-between; padding: .25rem .4rem; }
+  .aBid small { display: block; font-size: .3rem; font-weight: 800; color: #6b5b8f; }
+  .aBid b { font-size: 1.15rem; line-height: 1; font-variant-numeric: tabular-nums; }
+  .aLead { display: flex; flex-direction: column; align-items: center; font-size: .42rem; font-weight: 900; max-width: 3rem; text-align: center; }
+  .aLead .tkB { width: 1rem; height: 1rem; } .aLead.none { font-size: .36rem; color: #6b5b8f; }
+  .aClock { width: 1.3rem; height: 1.3rem; border-radius: 50%; background: #1b0f3b; color: #ffe88a; font-size: .8rem; line-height: 1.3rem; font-weight: 900; text-align: center; font-variant-numeric: tabular-nums; }
+  .aClock.soon { background: #c8102e; color: #fff; }
+  .aBar { height: .14rem; background: rgba(27,15,59,.14); } .aBar i { display: block; height: 100%; background: #c8102e; transform-origin: 0 50%; }
+  .aWho { display: flex; flex-wrap: wrap; justify-content: center; padding: .16rem .2rem; font-size: .3rem; font-weight: 800; }
+  .aWho span { display: flex; align-items: center; margin: .04rem .14rem; } .aWho .tkB { width: .46rem; height: .46rem; margin-right: .08rem; } .aWho .out { opacity: .4; }
+  /* The dice: two solid cubes thrown across the board. Only transforms move, so a TV draws them smoothly. */
+  .d3 { position: relative; display: flex; perspective: 9rem; -webkit-perspective: 9rem; height: 1.25rem; }
+  .d3 .thr { width: 1.2rem; height: 1.2rem; margin: 0 .28rem; will-change: transform; transform-style: preserve-3d; -webkit-transform-style: preserve-3d; }
+  .d3 .cube { position: relative; width: 100%; height: 100%; transform-style: preserve-3d; -webkit-transform-style: preserve-3d; will-change: transform; }
+  .d3 .fc { position: absolute; left: 0; top: 0; width: 1.2rem; height: 1.2rem; box-sizing: border-box; background: #fffaf0; border: .035rem solid #d8c690; border-radius: .2rem;
+    backface-visibility: hidden; -webkit-backface-visibility: hidden; }
+  .d3 .fc.s2, .d3 .fc.s5 { background: #f1e6cd; } .d3 .fc.s3, .d3 .fc.s4 { background: #f8efdc; }
+  .d3 .fc .tvPip { width: .23rem; height: .23rem; margin: -.115rem 0 0 -.115rem; } .d3 .fc.s1 .tvPip { background: #c8102e; width: .34rem; height: .34rem; margin: -.17rem 0 0 -.17rem; }
+  .cDiceTotal.dbl { color: #ff9d5c; }
   /* A drawn card: out of its deck, across, and turned over. */
   #tv-card { position: absolute; left: 0; top: 0; right: 0; bottom: 0; z-index: 11; display: none; pointer-events: none; }
   #tv-card.on { display: block; background: rgba(8,4,24,.45); }
@@ -264,7 +281,6 @@
   html.lowfx .ring .tkB, html.lowfx .plr.out, html.lowfx .crown { filter: none; }
   html.lowfx .plr.turn, html.lowfx .tvDice, html.lowfx .tvDie { box-shadow: none; }
   html.lowfx .lCard, html.lowfx .tvCard { box-shadow: 0 .08rem 0 rgba(0,0,0,.5); }
-  html.lowfx .tvZoom { will-change: auto; }   /* no camera here, so no board-sized layer */
   html.lowfx .flyCard { perspective: none; }
   html.lowfx .flyInner { transform-style: flat; -webkit-transform-style: flat; }
   html.lowfx .flyCard .face.back { display: none; }
@@ -326,7 +342,7 @@
   .tvRx .e { font-size: .9rem; line-height: 1; }
   .tvRx .n { font-size: .2rem; font-weight: 900; color: #1b0f3b; padding: .02rem .14rem; border-radius: 99px; }
   @keyframes tvRxUp { 0% { transform: translateY(0) scale(.6); opacity: 0; } 15% { opacity: 1; transform: translateY(-1.6rem) scale(1.1); } 100% { transform: translateY(-8rem) scale(1); opacity: 0; } }
-  .tvFrame .plr .tag { font-size: .18rem; font-weight: 900; color: #fde68a; }
+  .tvFrame .plr .tag { font-size: .25rem; font-weight: 900; color: #fde68a; }
   .finBody { display: flex; align-items: flex-start; justify-content: center; }
   .finish.withAwards .crown { font-size: 1rem; }
   .finish.withAwards .standings { width: 5.6rem; margin-right: .3rem; }
@@ -360,7 +376,7 @@
       <div class="v">“Proclaim liberty throughout all the land.”<small>LEVITICUS 25:10</small></div><div class="w" id="tv-jubilee-what"></div></div></div>
     <div id="tv-reconnect">📡 Reconnecting…</div>
     <div id="tv-sound">🔊 Press OK for sound</div>
-    <div class="foot">SCAN TO PLAY · <b id="tv-code">····</b> · games.sumemail.com</div>
+    <div class="foot">SCAN TO PLAY · <b id="tv-code">····</b> ·&nbsp;<span id="tv-host"></span></div>
   </div>
 </div>
 <script>
@@ -473,19 +489,9 @@
       + '</defs></svg>';
     document.body.insertBefore(holder.firstChild, document.body.firstChild);
   }
-  function $(id) { return document.getElementById(id); }
-  function esc(s) { return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/"/g,"&quot;"); }
+  var TV = window.TVStage, $ = TV.$, esc = TV.esc, xhr = TV.xhr, tone = TV.tone, noise = TV.noise, applause = TV.applause, arp = TV.arp;
+  $("tv-host").textContent = location.host;
   function fmt(n) { return Number(n || 0).toLocaleString("en-US"); }
-  function xhr(method, url, body, cb) {
-    var r = new XMLHttpRequest();
-    r.open(method, url, true);
-    r.timeout = 8000;
-    if (body) r.setRequestHeader("Content-Type", "application/json");
-    r.onload = function () { var d = null; try { d = JSON.parse(r.responseText); } catch (e) {} cb(d, r.status); };
-    r.onerror = function () { cb(null, 0); };
-    r.ontimeout = function () { cb(null, 0); };
-    r.send(body ? JSON.stringify(body) : null);
-  }
   /* ---------- sound: the TV is the room's speaker ----------
      While this page shows a game the phones are silent (the room reports
      ``stage_sound``) and the TV plays the board. The sounds are synthesized
@@ -496,75 +502,22 @@
      the party stage does. A streamed stage (headless Chromium sent to a Roku
      as video) carries no sound: it says so when it polls, and the phones keep
      theirs. */
-  var STREAMED = /HeadlessChrome/.test(navigator.userAgent || "");
-  var actx = null, master = null, soundOn = false, blockCheck = null;
-  var SFX_VOL = 0.8;   // a living room, across the room from the TV
-  function sfxCtx() {
-    if (STREAMED) return null;
-    if (actx) return actx;
-    var AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return null;
-    try {
-      actx = new AC();
-      master = actx.createGain(); master.gain.value = SFX_VOL; master.connect(actx.destination);
-    } catch (e) { actx = null; master = null; }
-    return actx;
-  }
-  function wake() {
-    var c = sfxCtx();
-    if (c && c.state === "suspended" && c.resume) {
-      try { var p = c.resume(); if (p && p["catch"]) p["catch"](function () {}); } catch (e) {}
-    }
-    return c;
-  }
+  var STREAMED = TV.streamed;
+  var soundOn = false, blockCheck = null;
+  TV.volume = 0.8;   // a living room, across the room from the TV
+  TV.silent = STREAMED;
+  var wake = TV.wake;
   function checkBlocked() {
     if (blockCheck) clearTimeout(blockCheck);
     blockCheck = setTimeout(function () {
       var el = $("tv-sound");
-      if (el) el.className = soundOn && actx && actx.state === "suspended" ? "on" : "";
+      if (el) el.className = soundOn && TV.soundBlocked() ? "on" : "";
     }, 500);
   }
   function unlock() { wake(); checkBlocked(); }
   document.addEventListener("keydown", unlock);
   document.addEventListener("click", unlock);
   document.addEventListener("touchstart", unlock);
-  function tone(freq, dur, type, vol, delay, slide) {
-    var c = actx; if (!c || !master) return;
-    var t0 = c.currentTime + (delay || 0);
-    var o = c.createOscillator(), g = c.createGain();
-    o.type = type || "sine";
-    o.frequency.setValueAtTime(freq, t0);
-    if (slide) o.frequency.exponentialRampToValueAtTime(slide, t0 + dur);
-    g.gain.setValueAtTime(0.0001, t0);
-    g.gain.exponentialRampToValueAtTime(vol || 0.2, t0 + Math.min(0.015, dur / 4));
-    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    o.connect(g); g.connect(master);
-    o.start(t0); o.stop(t0 + dur + 0.05);
-  }
-  function noise(dur, filter, freq, vol, delay) {
-    var c = actx; if (!c || !master || !c.createBuffer) return;
-    var t0 = c.currentTime + (delay || 0);
-    var n = Math.max(1, Math.floor(c.sampleRate * dur)), buf = c.createBuffer(1, n, c.sampleRate), d = buf.getChannelData(0);
-    for (var i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
-    var src = c.createBufferSource(), f = c.createBiquadFilter(), g = c.createGain();
-    src.buffer = buf; f.type = filter || "lowpass"; f.frequency.value = freq || 1800; g.gain.value = vol || 0.25;
-    src.connect(f); f.connect(g); g.connect(master); src.start(t0);
-  }
-  /* A crowd for the winner: filtered noise in claps (party_tv.html's). */
-  function applause(dur, vol, delay) {
-    var c = actx; if (!c || !master || !c.createBuffer) return;
-    var n = Math.floor(c.sampleRate * dur), buf = c.createBuffer(1, n, c.sampleRate), d = buf.getChannelData(0);
-    for (var i = 0; i < n; i++) {
-      var t = i / n, env = Math.min(1, t * 6) * Math.min(1, (1 - t) * 2.5);
-      d[i] = (Math.random() * 2 - 1) * env * (Math.random() < 0.004 ? 1 : 0.35);
-    }
-    var src = c.createBufferSource(), bp = c.createBiquadFilter(), g = c.createGain();
-    src.buffer = buf; bp.type = "bandpass"; bp.frequency.value = 1800; bp.Q.value = 0.6; g.gain.value = vol || 0.3;
-    src.connect(bp); bp.connect(g); g.connect(master); src.start(c.currentTime + (delay || 0));
-  }
-  function arp(notes, step, vol, delay) {
-    for (var i = 0; i < notes.length; i++) tone(notes[i], 0.24, "triangle", vol, delay + i * step);
-  }
   /* The board's sounds: the phone game's (the family kit's presets), voiced
      for a room. ``d`` is a delay in seconds. */
   var SFX = {
@@ -598,8 +551,19 @@
       tone(392, 1.2, "sawtooth", 0.13, d + 0.95); tone(783.99, 1.2, "triangle", 0.09, d + 0.95);
       if (!LOWFX) applause(2.4, 0.25, d + 1.4);
     },
+    gavel: function (d) { noise(0.06, "lowpass", 900, 0.6, d); tone(180, 0.12, "triangle", 0.4, d, 90); noise(0.06, "lowpass", 900, 0.5, d + 0.22); tone(180, 0.12, "triangle", 0.35, d + 0.22, 90); },
+    bid: function (d) { tone(587.33, 0.1, "triangle", 0.2, d); tone(880, 0.16, "triangle", 0.18, d + 0.08); },
+    sold: function (d) { SFX.gavel(d); applause(1, 0.14, d + 0.4); },
     pop: function (d) { tone(700, 0.08, "sine", 0.16, d, 1200); }
   };
+  /* Every piece has its own walk (steps.js, the phones use it too). */
+  function walkSound(t) {
+    if (!soundOn || STREAMED) return;
+    var c = wake();
+    if (!c || c.state === "suspended") return;
+    var last = !t.queue.length;
+    window.FamilySteps.step(t.piece, t.step || 0, last, TV);
+  }
   /* Only while a game is on screen: never in the lobby or after it has gone. */
   function playSfx(name, delay) {
     if (!soundOn || STREAMED) return;
@@ -608,7 +572,10 @@
     // A suspended context would bank the sounds and play them all at once
     // when it wakes: a sound that cannot play now is dropped.
     if (!c || c.state === "suspended") return;
+    // The same sound again and again gets softer.
+    TV.level = window.FamilySteps.hush(name);
     try { SFX[name](delay || 0); } catch (e) {}
+    TV.level = 1;
   }
   window.__jbSound = { sfx: SFX, play: playSfx };   // for the browser tests
   /* A log line's sound (the lines are jubilee.py's). Going to the Dungeon
@@ -650,7 +617,7 @@
   function walkSeconds() {
     var ms = 0, now = window.performance && performance.now ? performance.now() : 0;
     if (board && board.tokens) for (var seat in board.tokens) {
-      var t = board.tokens[seat], left = t.queue.length * HOP_MS + (t.dur ? Math.max(0, t.dur - (now - t.start)) : 0);
+      var t = board.tokens[seat], left = t.queue.reduce(function (sum, q) { return sum + (typeof q === "object" ? q.wait + FLY_MS : HOP_MS); }, 0) + (t.dur ? Math.max(0, t.dur - (now - t.start)) : t.queue.length ? Math.max(0, (t.next || 0) - now) : 0);
       if (left > ms) ms = left;
     }
     return ms / 1000;
@@ -687,26 +654,42 @@
     return h + '</div>';
   }
   var fxTurn = null;
-  /* The dice sit on the board, under whose turn it is. A new roll tumbles
-     (faces flicking as they spin) and lands on the numbers rolled. */
+  /* The dice sit on the board, under whose turn it is. A new roll is thrown in from the side: two solid
+     cubes tumble across, bounce, and settle on the numbers rolled. */
+  var FACE = { 1: "", 2: "rotateY(90deg)", 3: "rotateX(90deg)", 4: "rotateX(-90deg)", 5: "rotateY(-90deg)", 6: "rotateY(180deg)" };
+  var SHOW = { 1: [0, 0], 2: [0, -90], 3: [-90, 0], 4: [90, 0], 5: [0, 90], 6: [0, 180] };   // the turn that brings a face to the front
+  function cubeHtml(v) {
+    var h = '<div class="thr"><div class="cube" style="transform:rotateX(' + SHOW[v][0] + 'deg) rotateY(' + SHOW[v][1] + 'deg)">', f, k, pts;
+    for (f = 1; f <= 6; f++) {
+      h += '<div class="fc s' + f + '" style="transform:' + FACE[f] + ' translateZ(.6rem)">'; pts = PIPS[f];
+      for (k = 0; k < pts.length; k++) h += '<div class="tvPip" style="left:' + pts[k][0] + '%;top:' + pts[k][1] + '%"></div>';
+      h += '</div>';
+    }
+    return h + '</div></div>';
+  }
   function showDice(r, tumble) {
     if (!board || !board.diceEl) return;
-    var el = board.diceEl, d1 = r.d1, d2 = r.d2;
+    var el = board.diceEl, d = [r.d1, r.d2], dbl = r.d1 === r.d2;
     board.diceShown = true;
-    var total = '<div class="cDiceTotal">' + d1 + ' + ' + d2 + ' = ' + (d1 + d2) + (d1 === d2 ? ' · DOUBLES!' : '') + '</div>';
-    if (!tumble || RM) { el.innerHTML = '<div class="tvDicePair landed">' + dieHtml(d1) + dieHtml(d2) + '</div>' + total; el.className = "cDice on"; return; }
-    el.innerHTML = '<div class="tvDicePair tumbling">' + dieHtml(1 + Math.floor(Math.random() * 6)) + dieHtml(1 + Math.floor(Math.random() * 6)) + '</div>'
-      + '<div class="cDiceTotal" style="visibility:hidden">' + d1 + ' + ' + d2 + '</div>';
+    el.innerHTML = '<div class="d3">' + cubeHtml(d[0]) + cubeHtml(d[1]) + '</div><div class="cDiceTotal' + (dbl ? " dbl" : "") + '">' + d[0] + ' + ' + d[1] + ' = ' + (d[0] + d[1]) + (dbl ? ' &nbsp;DOUBLES!' : '') + '</div>';
     el.className = "cDice on";
-    var flips = 0, FLIPS = LOWFX ? 6 : 9;
-    if (board.diceSpin) clearInterval(board.diceSpin);
-    board.diceSpin = setInterval(function () {
-      var pair = el.querySelector(".tvDicePair"); if (!pair) { clearInterval(board.diceSpin); return; }
-      flips += 1;
-      if (flips < FLIPS) { pair.innerHTML = dieHtml(1 + Math.floor(Math.random() * 6)) + dieHtml(1 + Math.floor(Math.random() * 6)); return; }
-      clearInterval(board.diceSpin);
-      el.innerHTML = '<div class="tvDicePair landed">' + dieHtml(d1) + dieHtml(d2) + '</div>' + total;
-    }, LOWFX ? 100 : 75);
+    if (!tumble || RM || !el.animate) return;
+    var thr = el.querySelectorAll(".thr"), cubes = el.querySelectorAll(".cube"), total = el.querySelector(".cDiceTotal"), i;
+    for (i = 0; i < 2; i++) {
+      var s = SHOW[d[i]], ms = 820 + i * 130, side = 420 + i * 90;
+      thr[i].animate([
+        { transform: "translate(" + side + "%,-160%)", easing: "cubic-bezier(.4,0,1,1)" },
+        { transform: "translate(" + side * 0.45 + "%,0%)", offset: 0.36, easing: "cubic-bezier(0,0,.5,1)" },
+        { transform: "translate(" + side * 0.2 + "%,-55%)", offset: 0.56, easing: "cubic-bezier(.5,0,1,1)" },
+        { transform: "translate(" + side * 0.06 + "%,0%)", offset: 0.76, easing: "cubic-bezier(0,0,.5,1)" },
+        { transform: "translate(0%,-12%)", offset: 0.88 },
+        { transform: "translate(0%,0%)" }], { duration: ms, fill: "backwards" });
+      cubes[i].animate([
+        { transform: "rotateX(" + (s[0] + 540 + i * 180) + "deg) rotateY(" + (s[1] - 720) + "deg)" },
+        { transform: "rotateX(" + s[0] + "deg) rotateY(" + s[1] + "deg)" }], { duration: ms, easing: "cubic-bezier(.15,.6,.35,1)", fill: "backwards" });
+    }
+    total.animate([{ transform: "scale(.3)", opacity: 0 }, { transform: "scale(1.18)", opacity: 1, offset: 0.7 }, { transform: "scale(1)", opacity: 1 }],
+      { duration: 320, delay: 900, fill: "backwards" });
   }
   function clearDice() { if (board && board.diceEl) { board.diceEl.className = "cDice"; board.diceShown = false; } }
   function hideFx() { var fx = $("tv-fx"); fx.className = ""; fx.innerHTML = ""; fxTurn = null; }
@@ -798,7 +781,9 @@
       schedule(5000);
     });
   }
+  var watched = "";
   function poll() {
+    if (PINNED && watched !== PINNED) { watched = PINNED; TV.watch("jubilee", PINNED, function () { schedule(0); }); }
     if (!PINNED) { followLive(renderNoCode); return; }
     // The screen's real size rides along (TVs differ: overscan, a Cast page
     // drawn at 720p, browser zoom), so the layout can be fitted to what a TV
@@ -806,6 +791,7 @@
     var dims = "&vw=" + (window.innerWidth || 0) + "&vh=" + (window.innerHeight || 0)
       + "&sw=" + ((window.screen && screen.width) || 0) + "&sh=" + ((window.screen && screen.height) || 0)
       + "&dpr=" + (window.devicePixelRatio || 1);
+    var sent = Date.now();
     xhr("GET", "/api/jubilee/rooms/" + encodeURIComponent(PINNED) + "?stage=1" + (STREAMED ? "&video=1" : "") + dims, null, function (d, status) {
       // A network hiccup or a restarting server is not the end of the game:
       // say so and keep trying (rooms survive a restart). Only the server
@@ -823,11 +809,12 @@
         return;
       }
       FAILS = 0; GONE = 0; reconnecting(false); schedule(POLL_MS);
+      TV.clock.note(d.room.server_time, sent); TV.playing();
       var room = d.room;
       $("tv-code").textContent = room.code || PINNED;
       $("tv-round").textContent = room.round || 1;
       $("tv-ruleset").textContent = (room.ruleset || "classic").toUpperCase();
-      document.body.className = room.status === "playing" ? "playing" : "";
+      document.body.className = room.status === "playing" ? "playing" : room.status === "lobby" ? "lobbying" : "";
       var was = lastStatus; lastStatus = room.status;
       soundOn = !STREAMED && (room.status === "playing" || room.status === "finished");
       if (room.status === "playing" && was !== "playing") wake();   // ready before the first roll
@@ -864,6 +851,16 @@
     hd.seen = top;
     heraldNext();
   }
+  function heraldShow(e) {
+    var room = lastRoom, card = e.seat != null ? playerCard(e.seat) : null, i;
+    if (!room) return;
+    if (e.kind === "kingdom") {
+      // The whole colour throws confetti, tile by tile.
+      var sq = room.board.filter(function (s) { return s.group && s.owner === e.seat && e.title.indexOf(groupName(s.group)) >= 0; });
+      if (!sq.length) sq = room.board.filter(function (s) { return s.group && s.owner === e.seat; }).slice(-3);
+      for (i = 0; i < sq.length; i++) (function (s, k) { setTimeout(function () { TV.confetti(tilePoint(s.i), { count: 16, power: 20, colors: [GROUP_COLORS[s.group], "#ffc83d", "#fff8e7"] }); }, k * 260); })(sq[i], i);
+    } else if (e.kind === "hotel" || e.kind === "pot" || (e.kind === "drill" && card)) TV.confetti(card || board.center, { count: 24, power: 26 });
+  }
   function heraldNext() {
     if (hd.busy || !hd.queue.length) return;
     var e = hd.queue.shift(), box = $("tv-herald");
@@ -871,6 +868,7 @@
     box.innerHTML = '<div class="tvHd ' + esc(e.kind) + '"><div class="ic">' + esc(e.icon || "📯") + '</div><div><b>' + esc(e.title) + '</b>'
       + (e.text ? '<small>' + esc(e.text) + '</small>' : '') + '</div></div>';
     if (HD_SOUND[e.kind]) playSfx(HD_SOUND[e.kind], walkSeconds() + 0.1);
+    if (board) heraldShow(e);
     setTimeout(function () {
       var el = box.firstChild; if (el) el.className += " out";
       setTimeout(function () { box.innerHTML = ""; hd.busy = false; heraldNext(); }, 380);
@@ -973,37 +971,35 @@
   function renderNoCode() {
     soundOn = false;
     $("tv-main").innerHTML = '<div class="lobby"><div><div class="lobbyGlow">JUBILEE!<small>BIBLE LANDS</small></div>'
-      + '<div class="codeBig">GAMES.SUMEMAIL.COM</div>'
-      + '<div class="joinHow">Open <b>games.sumemail.com/play/family-jubilee</b><br>and create or join a room.</div></div></div>';
+      + '<div class="codeBig">' + esc(location.host.toUpperCase()) + '</div>'
+      + '<div class="joinHow">Open <b>' + esc(location.host) + '/play/family-jubilee</b><br>and create or join a room.</div></div></div>';
   }
   function renderGone() {
     soundOn = false;
     lastSig = "";
     $("tv-main").innerHTML = '<div class="lobby"><div><div class="lobbyGlow">GAME OVER<small>THE ROOM HAS ENDED</small></div>'
-      + '<div class="joinHow">Start a new game at <b>games.sumemail.com/play/family-jubilee</b>.</div></div></div>';
+      + '<div class="joinHow">Start a new game at <b>' + esc(location.host) + '/play/family-jubilee</b>.</div></div></div>';
   }
   /* ---------- shared bits ---------- */
   function tokenEmoji(id) { return TOKENS[id] || "🎟️"; }
   function seatColor(seat) { return SEAT_COLORS[seat % SEAT_COLORS.length]; }
-  function seatChips(players) {
-    var html = "", i, p;
+  var lobbySeen = 0;
+  function renderLobby(room) {
+    var players = room.players || [], seats = "", i, p, code = esc(room.code), host = null;
     for (i = 0; i < 8; i++) {
       p = players[i];
-      if (p) html += '<div class="seat">' + tokenBadge(p.token, seatColor(p.seat), "tkI") + ' ' + esc(p.name) + '</div>';
-      else html += '<div class="seat empty">open seat</div>';
+      if (p && !p.is_ai && !host) host = p.name;
+      seats += p ? '<div class="seat' + (i >= lobbySeen ? " new" : "") + '">' + tokenBadge(p.token, seatColor(p.seat)) + '<span>' + esc(p.name) + '</span></div>'
+        : '<div class="seat empty"><i></i><span>Open</span></div>';
     }
-    return '<div class="waitSeats">' + html + '</div>';
-  }
-  function renderLobby(room) {
-    var base = location.origin;
-    var html = '<div class="lobby">'
-      + '<div><div class="lobbyGlow">JUBILEE!<small>BIBLE LANDS</small></div>'
-      + '<div class="codeBig">' + esc(room.code) + '</div>'
-      + '<div class="joinHow">Scan with any phone camera, or go to<br><b>games.sumemail.com/join/jubilee/' + esc(room.code) + '</b></div>'
-      + seatChips(room.players || []) + '</div>'
-      + '<div class="qr"><img alt="Join QR code" src="/api/jubilee/rooms/' + encodeURIComponent(room.code) + '/join.svg"></div>'
-      + '</div>';
-    $("tv-main").innerHTML = html;
+    if (players.length > lobbySeen) { if (lobbySeen && !STREAMED) window.FamilySteps.step(players[players.length - 1].token, 0, true, TV); }
+    lobbySeen = players.length;
+    var html = '<div class="lobby"><div class="lJoin"><div class="qr"><img alt="Join QR code" src="/api/jubilee/rooms/' + encodeURIComponent(room.code) + '/join.svg"></div>'
+      + '<div class="lHow">Point your phone\u2019s camera here</div></div>'
+      + '<div class="lSide"><div class="lobbyGlow">JUBILEE!</div><div class="lSub">The Bible-lands board game</div>'
+      + '<div class="lCode"><span>or type the code</span><b>' + code + '</b></div><div class="waitSeats">' + seats + '</div>'
+      + '<div class="lStart">' + (host ? (players.length > 1 ? '<b>' + esc(host) + '</b> starts the game on their phone' : 'Waiting for more players') : 'The first to scan starts the game') + '</div></div></div>';
+    if ($("tv-main").__lobby !== html || !document.querySelector(".lobby")) { $("tv-main").innerHTML = html; $("tv-main").__lobby = html; }
   }
   /* ---------- the board (inline SVG, rebuilt only when the signature changes) ---------- */
   var SVGNS = "http://www.w3.org/2000/svg";
@@ -1014,37 +1010,38 @@
      are big. The middle holds the game itself (players, the turn, the story).
      Built once per room; after that only owners, houses, the pieces and the
      middle change, so a modest Cast receiver keeps up. */
-  // A near-square board (most of the screen) with a slim frame either side.
-  // D: how deep the edge tiles are (the corners are D x D); S and TW: a side
-  // tile's and a top/bottom tile's length along the edge. Deeper than a real
-  // board's, so names and prices read from across the room.
-  var BW = 1240, BH = 960, D = 120, S = (BH - 2 * D) / 9, TW = (BW - 2 * D) / 9;
+  // The board is the screen, with one slim column for the players. Everything on it stands upright: a
+  // room reads it from one side, so nobody has to read a street sideways or upside down.
+  // DV: how deep the top and bottom rows are; DH: how wide the side columns are (a side tile lies on its
+  // side: the name beside its price); TW and S: a tile's length along the edge.
+  var BW = 1500, BH = 960, DV = 134, DH = 200, S = (BH - 2 * DV) / 9, TW = (BW - 2 * DH) / 9, PIECE = 78;
   function svgEl(tag, attrs, parent) {
     var el = document.createElementNS(SVGNS, tag);
     for (var k in attrs) el.setAttribute(k, attrs[k]);
     if (parent) parent.appendChild(el);
     return el;
   }
-  /* Centre, rotation and size (w along the edge, h deep) of tile i. */
+  /* Centre and size of tile i, and its side: 0 bottom, 1 left, 2 top, 3 right. */
   function tileGeom(i) {
-    if (i === 0) return { x: BW - D / 2, y: BH - D / 2, rot: 0, w: D, h: D };
-    if (i < 10) return { x: BW - D - (i - 0.5) * TW, y: BH - D / 2, rot: 0, w: TW, h: D };
-    if (i === 10) return { x: D / 2, y: BH - D / 2, rot: 90, w: D, h: D };
-    if (i < 20) return { x: D / 2, y: BH - D - (i - 10 - 0.5) * S, rot: 90, w: S, h: D };
-    if (i === 20) return { x: D / 2, y: D / 2, rot: 180, w: D, h: D };
-    if (i < 30) return { x: D + (i - 20 - 0.5) * TW, y: D / 2, rot: 180, w: TW, h: D };
-    if (i === 30) return { x: BW - D / 2, y: D / 2, rot: 270, w: D, h: D };
-    return { x: BW - D / 2, y: D + (i - 30 - 0.5) * S, rot: 270, w: S, h: D };
+    var side = Math.floor(i / 10), n = i % 10;
+    if (n === 0) return { x: side === 0 || side === 3 ? BW - DH / 2 : DH / 2, y: side < 2 ? BH - DV / 2 : DV / 2, side: side, w: DH, h: DV };
+    if (side === 0) return { x: BW - DH - (n - 0.5) * TW, y: BH - DV / 2, side: 0, w: TW, h: DV };
+    if (side === 1) return { x: DH / 2, y: BH - DV - (n - 0.5) * S, side: 1, w: DH, h: S };
+    if (side === 2) return { x: DH + (n - 0.5) * TW, y: DV / 2, side: 2, w: TW, h: DV };
+    return { x: BW - DH / 2, y: DV + (n - 0.5) * S, side: 3, w: DH, h: S };
   }
+  /* The way toward the middle of the board from each side. */
+  var INWARD = [[0, -1], [1, 0], [0, 1], [-1, 0]];
   /* A point along the walk: fractional positions slide between tile centres. */
   /* Toward the middle of the board from a tile (where its colour band is):
      the pieces stand there, so they cover the band, not the name. */
   function inward(i) {
-    if (i % 10 === 0) return { x: 0, y: 0 };
+    // At a corner it stands just inside the board, off the corner's words.
+    if (i % 10 === 0) return { x: (i === 0 || i === 30 ? -1 : 1) * (DH / 2 + PIECE / 2), y: (i < 20 ? -1 : 1) * (DV / 2 + PIECE / 2) };
     // Just inside the board's middle, beside the square: the big pieces must
     // never cover a name or a price someone across the room is reading.
-    var g = tileGeom(i), k = D / 2 + 4;
-    return g.rot === 0 ? { x: 0, y: -k } : g.rot === 90 ? { x: k, y: 0 } : g.rot === 180 ? { x: 0, y: k } : { x: -k, y: 0 };
+    var g = tileGeom(i), d = INWARD[g.side];
+    return { x: d[0] * (DH / 2 + 6), y: d[1] * (DV / 2 + 6) };
   }
   function pathPoint(pos) {
     var i0 = ((Math.floor(pos) % 40) + 40) % 40, f = pos - Math.floor(pos);
@@ -1143,7 +1140,7 @@
     icon(g, art, x, y, r * 1.45, color);
   }
   /* One look for every space. */
-  var NAME_FS = 15.5, PRICE_FS = 17, BAND = 20;
+  var NAME_FS = 20, PRICE_FS = 24, BAND = 26;
   var KIND_BAND = { railroad: "#1f2937", utility: "#374151", parable: "#7c3aed", scripture: "#1d4ed8", tribute: "#c2410c", offering: "#c2410c" };
   var SHORT = { "The King's Highway": "King's Highway", "The Via Maris": "Via Maris", "The Desert Caravan": "Caravan",
     "The New Jerusalem": "New Jerusalem", "The Tribute": "Tribute", "The Offering": "Offering", "The Lamp": "Lamp",
@@ -1158,9 +1155,10 @@
     if (sp.kind === "offering") return "bowl";
     return null;
   }
-  function tileLabel(g, label, cy, maxW) {
+  /* A name of one line, or two when one would not fit, centred on (cx, cy). */
+  function tileLabel(g, label, cx, cy, maxW, fs) {
     var words = String(label).split(/\s+/).filter(Boolean), lines = [words.join(" ")];
-    if (words.length > 1 && 0.6 * NAME_FS * lines[0].length > maxW) {
+    if (words.length > 1 && 0.62 * fs * lines[0].length > maxW) {
       var best = null;
       for (var k = 1; k < words.length; k++) {
         var cand = [words.slice(0, k).join(" "), words.slice(k).join(" ")];
@@ -1169,13 +1167,15 @@
       }
       lines = best.lines;
     }
-    var lh = NAME_FS * 1.1;
+    if (lines.length > 1) fs *= 0.9;
     for (var li = 0; li < lines.length; li++) {
-      var attrs = { "class": "tl", "data-maxw": maxW, x: 0, y: (cy + (li - (lines.length - 1) / 2) * lh + NAME_FS * 0.36).toFixed(1), "text-anchor": "middle",
-        "font-size": NAME_FS, "font-weight": 900, fill: "#1b0f3b" };
-      if (0.6 * NAME_FS * lines[li].length > maxW) { attrs.textLength = maxW; attrs.lengthAdjust = "spacingAndGlyphs"; }
-      svgEl("text", attrs, g).textContent = lines[li];
+      svgEl("text", { "class": "tl", "data-maxw": maxW, x: cx, y: (cy + (li - (lines.length - 1) / 2) * fs * 1.06 + fs * 0.36).toFixed(1), "text-anchor": "middle",
+        "font-size": fs, "font-weight": 900, fill: "#1b0f3b" }, g).textContent = lines[li];
     }
+  }
+  function quest(g, x, y, size) {
+    svgEl("text", { x: x, y: y + size * 0.35, "text-anchor": "middle", "font-size": size, "font-weight": 900, fill: "#7c3aed", stroke: INK, "stroke-width": 1.6,
+      "paint-order": "stroke", "font-family": "Georgia, serif" }, g).textContent = "?";
   }
   var board = null;   // { code, svg, own: [], houses: [], mort: [], tokens: {}, center }
   var INK = "#1a1426", PAPER = "#fbf4e2";
@@ -1184,39 +1184,27 @@
     if (rot) a.transform = "rotate(" + rot + " " + x + " " + y + ")";
     svgEl("text", a, g).textContent = text;
   }
-  /* The corners, on the diagonal facing out, as on the classic board. */
+  /* The corners: what happens there, readable from the couch. */
   function classicCorner(svg, i, c) {
-    var s = c.w, hh = s / 2;
-    var g = svgEl("g", { transform: "translate(" + (c.x - hh).toFixed(1) + " " + (c.y - hh).toFixed(1) + ")" }, svg);
-    svgEl("rect", { x: 0, y: 0, width: s, height: s, fill: PAPER, stroke: INK, "stroke-width": 2.5 }, g);
+    var w = c.w, h = c.h;
+    var g = svgEl("g", { transform: "translate(" + (c.x - w / 2).toFixed(1) + " " + (c.y - h / 2).toFixed(1) + ")" }, svg);
+    svgEl("rect", { x: 0, y: 0, width: w, height: h, fill: i === 30 ? "#ffe1dc" : i === 20 ? "#e3f1fb" : i === 0 ? "#fff0c9" : PAPER, stroke: INK, "stroke-width": 2.5 }, g);
     if (i === 10) {
-      var lane = 32, cs = s - lane;
-      svgEl("rect", { x: lane, y: 0, width: cs, height: cs, fill: "#f08a24", stroke: INK, "stroke-width": 2.5 }, g);
-      var cell = svgEl("g", { transform: "translate(" + (lane + cs / 2) + " " + (cs / 2) + ") rotate(45)" }, g);
-      svgEl("rect", { x: -16, y: -16, width: 32, height: 32, fill: PAPER, stroke: INK, "stroke-width": 2 }, cell);
-      for (var bx = -10; bx <= 10; bx += 5) svgEl("line", { x1: bx, y1: -16, x2: bx, y2: 16, stroke: INK, "stroke-width": 2 }, cell);
-      ctext(cell, "IN THE", 0, -21, 8.5, 0.8);
-      ctext(cell, "DUNGEON", 0, 28, 9.5, 0.8);
-      ctext(g, "VISITING", lane + cs / 2, s - 10, 13, 2);
-      ctext(g, "JUST", lane / 2 + 5, cs / 2, 13, 2, 90);
-      return;
-    }
-    var d = svgEl("g", { transform: "translate(" + hh + " " + hh + ") rotate(" + (-45 + (i / 10) * 90) + ")" }, g);
-    if (i === 0) {
-      ctext(d, "COLLECT $200", 0, -29, 11, 1);
-      ctext(d, "AS YOU PASS", 0, -16, 10, 1);
-      var t = svgEl("text", { x: 0, y: 10, "text-anchor": "middle", "font-size": 22, "font-weight": 900, fill: "#c8102e", stroke: INK, "stroke-width": 1.2, "paint-order": "stroke" }, d);
+      var lane = 34;
+      svgEl("rect", { x: 0, y: 0, width: w, height: h - lane, fill: "#f08a24", stroke: INK, "stroke-width": 2.5 }, g);
+      svgEl("rect", { x: w / 2 - 34, y: 10, width: 68, height: 48, fill: PAPER, stroke: INK, "stroke-width": 3 }, g);
+      for (var bx = -22; bx <= 22; bx += 11) svgEl("line", { x1: w / 2 + bx, y1: 10, x2: w / 2 + bx, y2: 58, stroke: INK, "stroke-width": 4 }, g);
+      ctext(g, "DUNGEON", w / 2, 86, 25, 1);
+      ctext(g, "JUST VISITING", w / 2, h - 13, 19, 0.5);
+    } else if (i === 0) {
+      var t = svgEl("text", { x: w / 2, y: 44, "text-anchor": "middle", "font-size": 35, "font-weight": 900, fill: "#c8102e" }, g);
       t.textContent = "JUBILEE!";
-      svgEl("path", { d: "M " + (s - 14) + " " + (s - 21) + " H 38 V " + (s - 29) + " L 13 " + (s - 16) + " L 38 " + (s - 3) + " V " + (s - 11) + " H " + (s - 14) + " Z",
-        fill: "#c8102e", stroke: INK, "stroke-width": 1.5, "stroke-linejoin": "round" }, g);
-    } else if (i === 20) {
-      ctext(d, "SABBATH", 0, -22, 14, 1.5);
-      icon(d, "candles", 0, 4, 30, "#0369a1");
-      ctext(d, "REST", 0, 35, 14, 2.5);
+      ctext(g, "COLLECT $200", w / 2, 76, 22, 0.3);
+      svgEl("path", { d: "M 164 104 H 66 V 92 L 34 109 L 66 126 V 114 H 164 Z", fill: "#c8102e", stroke: INK, "stroke-width": 2, "stroke-linejoin": "round" }, g);
     } else {
-      ctext(d, "GO TO THE", 0, -22, 11.5, 1.2);
-      icon(d, "lock", 0, 3, 28, "#b91c1c");
-      ctext(d, "DUNGEON", 0, 35, 14, 1.2);
+      icon(g, i === 20 ? "candles" : "lock", w / 2, 36, 50, i === 20 ? "#0369a1" : "#b91c1c");
+      ctext(g, i === 20 ? "SABBATH" : "GO TO THE", w / 2, 90, 24, 0.8);
+      ctext(g, i === 20 ? "REST" : "DUNGEON", w / 2, 117, 24, 0.8);
     }
   }
   function buildBoard(room) {
@@ -1240,53 +1228,62 @@
     svgEl("stop", { offset: "45%", "stop-color": "#ffffff", "stop-opacity": ".12" }, gloss);
     svgEl("stop", { offset: "100%", "stop-color": "#000000", "stop-opacity": ".35" }, gloss);
     svgEl("rect", { x: 0, y: 0, width: BW, height: BH, fill: PAPER, stroke: INK, "stroke-width": 7 }, svg);
-    svgEl("rect", { x: D, y: D, width: BW - 2 * D, height: BH - 2 * D, fill: "#1d1145", stroke: "#f5c344", "stroke-width": 4 }, svg);
-    var b = { code: room.code, svg: svg, wrap: wrap, zoom: zoom, own: [], tint: [], houses: [], mort: [], tokens: {}, shown: {},
+    svgEl("rect", { x: DH, y: DV, width: BW - 2 * DH, height: BH - 2 * DV, fill: "#1d1145", stroke: "#f5c344", "stroke-width": 4 }, svg);
+    var b = { code: room.code, svg: svg, wrap: wrap, zoom: zoom, own: [], tint: [], houses: [], mort: [], tokens: {}, shown: {}, last: {}, primed: false,
       cam: { z: 1, x: BW / 2, y: BH / 2, applied: "" }, focus: null, lastMove: 0 };
     var spaces = room.board || [];
     for (var i = 0; i < 40; i++) {
       var sp = spaces[i]; if (!sp) continue;
       var c = tileGeom(i);
       if (i % 10 === 0) { classicCorner(svg, i, c); continue; }
-      // A side square, laid out as on the classic board: drawn as a bottom-row
-      // square and turned to face out from its own side. Colour band on the
-      // inner edge, the name in capitals under it, the price at the outer edge.
-      var w = c.w, h = c.h, x0 = -w / 2, y0 = -h / 2, BANDH = 28;
-      var g = svgEl("g", { transform: "translate(" + c.x.toFixed(1) + " " + c.y.toFixed(1) + ") rotate(" + c.rot + ")" }, svg);
+      // Colour band on the inner edge, then the name and the price, the owner's strip on the outer edge.
+      var w = c.w, h = c.h, x0 = -w / 2, y0 = -h / 2, flat = c.side % 2 === 0, dir = INWARD[c.side];
+      var g = svgEl("g", { transform: "translate(" + c.x.toFixed(1) + " " + c.y.toFixed(1) + ")" }, svg);
       svgEl("rect", { x: x0, y: y0, width: w, height: h, fill: PAPER }, g);
-      var ownable = sp.kind === "street" || sp.kind === "railroad" || sp.kind === "utility";
+      var ownable = sp.kind === "street" || sp.kind === "railroad" || sp.kind === "utility", street = sp.kind === "street";
       if (ownable) b.tint[i] = svgEl("rect", { x: x0, y: y0, width: w, height: h, fill: "none" }, g);
       var nm = sp.kind === "parable" ? "PARABLE" : sp.kind === "scripture" ? "SCRIPTURE" : shortName(sp).toUpperCase();
-      var lg = svgEl("g", {}, g);
-      if (sp.kind === "street") {
-        svgEl("rect", { x: x0, y: y0, width: w, height: BANDH, fill: GROUP_COLORS[sp.group] || "#888", stroke: INK, "stroke-width": 2 }, g);
-        tileLabel(lg, nm, y0 + BANDH + 24, w - 10);
+      // The band's rectangle; also where the houses stand and the owner's strip lies opposite.
+      var bandAt = flat ? { x: x0, y: dir[1] < 0 ? y0 : h / 2 - BAND, width: w, height: BAND } : { x: dir[0] > 0 ? w / 2 - BAND : x0, y: y0, width: BAND, height: h };
+      if (street) {
+        bandAt.fill = GROUP_COLORS[sp.group] || "#888"; bandAt.stroke = INK; bandAt["stroke-width"] = 2;
+        svgEl("rect", bandAt, g);
+      }
+      var lg = svgEl("g", {}, g), price = sp.kind === "tribute" ? "PAY $" + fmt(sp.flat || 200) : sp.kind === "offering" ? "PAY $" + fmt(sp.amount || 100) : sp.price ? "$" + sp.price : "";
+      var pic = street ? null : tileArt(sp), ink = sp.kind === "railroad" ? "#334155" : sp.kind === "utility" ? "#a16207" : sp.kind === "scripture" ? "#1d4ed8" : "#b91c1c";
+      var px, py, pw;   // where the price goes
+      if (flat) {
+        // Top and bottom rows: the name by the band, the price by the edge.
+        var s = dir[1], ny = s * (street ? h / 2 - BAND - 28 : h / 2 - 27);
+        tileLabel(lg, nm, 0, ny, w - 14, NAME_FS);
+        px = 0; py = -s * (h / 2 - 26); pw = w - 8;
+        var ay = price ? s * 1 : -s * 18;
+        if (sp.kind === "parable") pic = "";
+        if (pic) medallion(g, 0, ay, price ? 21 : 32, pic, ink);
+        if (sp.kind === "parable") quest(g, 0, ay, 74);
       } else {
-        tileLabel(lg, nm, y0 + 22, w - 10);
+        // The side columns: a picture by the edge or the band, the name over its price.
+        var a = dir[0], cx = -a * (street ? BAND / 2 : 0), tw = w - (street ? BAND : 0) - 14;
+        if (sp.kind === "parable" || pic) {
+          var mx = -a * (w / 2 - 36);
+          if (sp.kind === "parable") quest(g, mx, 0, 62); else medallion(g, mx, 0, 25, pic, ink);
+          cx = a * 29; tw = w - 80;
+        }
+        tileLabel(lg, nm, cx, price ? -14 : 0, tw, NAME_FS);
+        px = cx; py = 15; pw = tw;
       }
-      if (sp.kind === "parable") {
-        var q = svgEl("text", { x: 0, y: 30, "text-anchor": "middle", "font-size": 58, "font-weight": 900, fill: "#7c3aed", stroke: INK, "stroke-width": 1.6,
-          "paint-order": "stroke", "font-family": "Georgia, serif" }, g);
-        q.textContent = "?";
-      } else if (sp.kind !== "street") {
-        var art = tileArt(sp);
-        if (art) medallion(g, 0, 8, 22, art, sp.kind === "railroad" ? "#334155" : sp.kind === "utility" ? "#a16207" : sp.kind === "scripture" ? "#1d4ed8" : "#b91c1c");
-      }
-      var priceTxt = sp.kind === "tribute" ? "PAY $" + fmt(sp.flat || 200) : sp.kind === "offering" ? "PAY $" + fmt(sp.amount || 100) : sp.price ? "$" + sp.price : null;
-      if (priceTxt) {
-        var pt = svgEl("text", { "class": "tl", "data-maxw": w - 8, x: 0, y: h / 2 - 11, "text-anchor": "middle", "font-size": PRICE_FS, "font-weight": 900,
-          fill: (sp.kind === "tribute" || sp.kind === "offering") ? "#b91c1c" : INK }, g);
-        pt.textContent = priceTxt;
-      }
+      if (price) svgEl("text", { "class": "tl", "data-maxw": pw, x: px, y: py + PRICE_FS * 0.36, "text-anchor": "middle", "font-size": PRICE_FS, "font-weight": 900,
+        fill: (sp.kind === "tribute" || sp.kind === "offering") ? "#b91c1c" : INK }, g).textContent = price;
       svgEl("rect", { x: x0, y: y0, width: w, height: h, fill: "none", stroke: INK, "stroke-width": 2 }, g);
       if (!ownable) continue;
       // Changing bits, kept for update(): the owner's strip on the outer edge,
       // houses on the band, the mortgage stamp.
-      b.own[i] = svgEl("rect", { x: x0 + 1, y: h / 2 - 9, width: w - 2, height: 8, fill: "none" }, g);
-      b.houses[i] = svgEl("g", { transform: "translate(0 " + (y0 + (sp.kind === "street" ? BANDH / 2 : 14)) + ")" }, g);
+      b.own[i] = svgEl("rect", flat ? { x: x0 + 1, y: dir[1] < 0 ? h / 2 - 10 : y0 + 1, width: w - 2, height: 9, fill: "none" }
+        : { x: dir[0] > 0 ? x0 + 1 : w / 2 - 10, y: y0 + 1, width: 9, height: h - 2, fill: "none" }, g);
+      b.houses[i] = svgEl("g", { transform: "translate(" + (bandAt.x + bandAt.width / 2) + " " + (bandAt.y + bandAt.height / 2) + ")" }, g);
       b.mort[i] = svgEl("g", { display: "none" }, g);
       svgEl("rect", { x: x0, y: y0, width: w, height: h, fill: "rgba(255,255,255,.62)" }, b.mort[i]);
-      var mt = svgEl("text", { x: 0, y: 6, "text-anchor": "middle", "font-size": 15, "font-weight": 900, fill: "#c0392b", transform: "rotate(-60)" }, b.mort[i]);
+      var mt = svgEl("text", { x: 0, y: 6, "text-anchor": "middle", "font-size": 22, "font-weight": 900, fill: "#c0392b", transform: "rotate(" + (flat ? -38 : -14) + ")", "data-maxw": 140 }, b.mort[i]);
       mt.textContent = "MORTGAGED";
     }
     b.feastLayer = svgEl("g", {}, svg);
@@ -1304,7 +1301,8 @@
       + '<div class="cPills" id="tv-pills"></div>'
       + '<div class="cNow" id="tv-now"></div>'
       + '<div class="cDice" id="tv-dice"></div>'
-      + '<div class="cEventSlot" id="tv-event"></div>';
+      + '<div class="cEventSlot" id="tv-event"></div>'
+      + '<div class="cAuction" id="tv-auction"></div>';
     function deckIcon(id, name, color) {
       var el = center.querySelector("#" + id + " .dIcon");
       var sv = document.createElementNS(SVGNS, "svg");
@@ -1314,14 +1312,15 @@
     }
     deckIcon("tv-deck-parable", "scroll", "#fde047");
     deckIcon("tv-deck-scripture", "book", "#fde047");
-    center.style.left = (D / BW * 100) + "%"; center.style.top = (D / BH * 100) + "%";
-    center.style.width = ((BW - 2 * D) / BW * 100) + "%"; center.style.height = ((BH - 2 * D) / BH * 100) + "%";
+    center.style.left = (DH / BW * 100) + "%"; center.style.top = (DV / BH * 100) + "%";
+    center.style.width = ((BW - 2 * DH) / BW * 100) + "%"; center.style.height = ((BH - 2 * DV) / BH * 100) + "%";
     zoom.appendChild(center);
     b.center = center;
     b.nowEl = center.querySelector("#tv-now");
     b.pillsEl = center.querySelector("#tv-pills");
     b.diceEl = center.querySelector("#tv-dice");
     b.eventEl = center.querySelector("#tv-event");
+    b.auctionEl = center.querySelector("#tv-auction");
     return b;
   }
   /* Measured in the screen's own font (a Cast receiver's runs wider than a
@@ -1332,7 +1331,11 @@
       var t = list[i], max = +t.getAttribute("data-maxw");
       var w = 0;
       try { w = t.getComputedTextLength(); } catch (e) {}
-      if (w > max) { t.setAttribute("textLength", max); t.setAttribute("lengthAdjust", "spacingAndGlyphs"); }
+      if (w > max) {
+        // Smaller letters first; squeezing them only for the last bit.
+        t.setAttribute("font-size", (+t.getAttribute("font-size") * Math.max(0.74, max / w)).toFixed(1));
+        if (max / w < 0.74) { t.setAttribute("textLength", max); t.setAttribute("lengthAdjust", "spacingAndGlyphs"); }
+      }
     }
   }
   /* Houses centred on the band: in a row on a horizontal band, a column on a
@@ -1348,6 +1351,53 @@
     }
     return out;
   }
+  function groupName(g) { return g.charAt(0).toUpperCase() + g.slice(1); }
+  /* Where tile i is on the screen, for the things that fly. */
+  function tilePoint(i) {
+    var g = tileGeom(i), r = board.svg.getBoundingClientRect();
+    return { x: r.left + g.x / BW * r.width, y: r.top + g.y / BH * r.height };
+  }
+  function playerCard(seat) { return board && board.left ? board.left.querySelectorAll(".plr")[seat] : null; }
+  /* Money moves: coins fly from whoever paid to whoever was paid (the bank is the jackpot sign), and the
+     amounts change when they arrive. It waits for the piece to finish its walk. */
+  function moneyMoves(room) {
+    var was = board.cash, now = room.players.map(function (p) { return Number(p.cash) || 0; }), up = [], down = [], i;
+    board.cash = now;
+    if (!was || was.length !== now.length) { board.cashShown = now.slice(); return; }
+    for (i = 0; i < now.length; i++) { if (now[i] > was[i]) up.push(i); else if (now[i] < was[i]) down.push(i); }
+    if (!up.length && !down.length) return;
+    var wait = walkSeconds() * 1000;
+    if (!TV.canShow()) { settle(); return; }
+    function settle() { board.cashShown = now.slice(); paintCash(); }
+    setTimeout(function () {
+      if (!board) return;
+      var bank = board.pillsEl.querySelector(".pot") || board.center;
+      function amount(seat) { return Math.abs(now[seat] - was[seat]); }
+      function many(v) { return v >= 400 ? 12 : v >= 150 ? 9 : v >= 50 ? 6 : 4; }
+      down.forEach(function (seat) {
+        var card = playerCard(seat); if (!card) return;
+        TV.rise(card, "-$" + fmt(amount(seat)), "#ff8a8a");
+        board.cashShown[seat] = now[seat]; paintCash();
+        if (!up.length) TV.coins(card, bank, { count: many(amount(seat)) });
+        else up.forEach(function (to) { TV.coins(card, playerCard(to), { count: many(amount(to)) }); });
+      });
+      up.forEach(function (seat) {
+        var card = playerCard(seat); if (!card) return;
+        if (!down.length) TV.coins(bank, card, { count: many(amount(seat)) });
+        setTimeout(function () {
+          board.cashShown[seat] = now[seat]; paintCash();
+          var c = playerCard(seat); TV.bump(c); TV.rise(c, "+$" + fmt(amount(seat)), "#7ef0c8");
+        }, 860);
+      });
+    }, wait);
+  }
+  function paintCash() {
+    if (!board || !lastRoom) return;
+    for (var i = 0; i < lastRoom.players.length; i++) {
+      var c = playerCard(i), el = c && c.querySelector(".amt");
+      if (el) el.textContent = "$" + fmt(board.cashShown[i]);
+    }
+  }
   function updateBoard(room) {
     var spaces = room.board || [];
     for (var i = 0; i < 40; i++) {
@@ -1358,9 +1408,17 @@
       var oc = sp.owner != null ? seatColor(sp.owner) : "none";
       board.own[i].setAttribute("fill", oc);
       if (board.tint[i]) { board.tint[i].setAttribute("fill", oc); board.tint[i].setAttribute("fill-opacity", "0.16"); }
-      board.houses[i].innerHTML = houseMarks(sp.houses || 0, false);
+      if (board.primed) {
+        // Bought: the owner's colour bursts off the square. Built: the building drops in.
+        var had = board.last[i] || {};
+        if (sp.owner != null && had.owner !== sp.owner) (function (at, col) { setTimeout(function () { if (board) TV.confetti(tilePoint(at), { count: 12, power: 14, colors: [col, "#fff8e7"] }); }, walkSeconds() * 1000 + 300); })(i, oc);
+        if ((sp.houses || 0) > (had.houses || 0)) { TV.confetti(tilePoint(i), { count: 10, power: 12, colors: ["#2e9e5b", "#ffc83d"] }); dropHouse(i, sp.houses === 5); }
+      }
+      board.last[i] = { owner: sp.owner, houses: sp.houses || 0 };
+      board.houses[i].innerHTML = houseMarks(sp.houses || 0, i > 10 && i < 20 || i > 30);
       board.mort[i].setAttribute("display", sp.mortgaged ? "inline" : "none");
     }
+    board.primed = true;
     // The feast: a purple garland on its land and the doubled rent.
     var fk = room.feast == null ? "" : String(room.feast);
     if (board.feastAt !== fk) {
@@ -1368,49 +1426,76 @@
       board.feastLayer.innerHTML = "";
       if (fk !== "") {
         var fg = tileGeom(room.feast);
-        var fv = fg.rot === 0 || fg.rot === 180, FW = fv ? fg.w : fg.h, FH = fv ? fg.h : fg.w;
+        var FW = fg.w, FH = fg.h;
         svgEl("rect", { x: fg.x - FW / 2 + 3, y: fg.y - FH / 2 + 3, width: FW - 6, height: FH - 6, fill: "rgba(192,132,252,.2)", stroke: "#9333ea", "stroke-width": 7 }, board.feastLayer);
         // The tag sits just inside the board's middle, beside the colour band,
         // so it is never cut off at the screen's edge.
-        var inv = fg.rot === 0 ? [0, -1] : fg.rot === 90 ? [1, 0] : fg.rot === 180 ? [0, 1] : [-1, 0];
-        var tag = svgEl("g", { transform: "translate(" + (fg.x + inv[0] * (FW / 2 + 60)).toFixed(1) + " " + (fg.y + inv[1] * (FH / 2 + 20)).toFixed(1) + ")" }, board.feastLayer);
+        var inv = INWARD[fg.side];
+        var tag = svgEl("g", { transform: "translate(" + (fg.x + inv[0] * (FW / 2 + 64)).toFixed(1) + " " + (fg.y + inv[1] * (FH / 2 + 20)).toFixed(1) + ")" }, board.feastLayer);
         svgEl("rect", { x: -54, y: -15, width: 108, height: 30, rx: 15, fill: "#7e22ce", stroke: "#fff8e7", "stroke-width": 3 }, tag);
         var tt = svgEl("text", { x: 0, y: 7, "text-anchor": "middle", "font-size": 19, "font-weight": 900, fill: "#fff" }, tag);
         tt.textContent = "FEAST \u00d72";
       }
     }
   }
+  /* A building falls onto its square and settles. */
+  function dropHouse(i, hotel) {
+    if (!TV.canShow()) return;
+    var p = tilePoint(i), u = window.innerHeight / 100, e = document.createElement("div"), size = (hotel ? 11 : 8) * u;
+    e.style.cssText = "position:fixed;left:" + (p.x - size / 2) + "px;top:" + (p.y - size / 2) + "px;width:" + size + "px;height:" + size + "px;z-index:31;will-change:transform,opacity";
+    e.innerHTML = '<svg viewBox="0 0 40 40" width="100%" height="100%"><path d="M4 19 L20 5 L36 19 V36 H4 Z" fill="' + (hotel ? "#d32f2f" : "#2e9e5b") + '" stroke="#1b0f3b" stroke-width="2.5" stroke-linejoin="round"/><rect x="16" y="23" width="8" height="13" fill="#ffe88a" stroke="#1b0f3b" stroke-width="2"/></svg>';
+    document.body.appendChild(e);
+    e.animate([{ transform: "translateY(" + -40 * u + "px) scale(1.2)", opacity: 0, easing: "ease-in" }, { transform: "translateY(0) scale(1,.7)", opacity: 1, offset: 0.4, easing: "ease-out" },
+      { transform: "translateY(" + -3 * u + "px) scale(1.05,1.1)", opacity: 1, offset: 0.55 }, { transform: "translateY(0) scale(1)", opacity: 1, offset: 0.7 }, { transform: "translateY(0) scale(.35)", opacity: 0 }],
+      { duration: 1300, fill: "both" }).onfinish = function () { if (e.parentNode) e.parentNode.removeChild(e); };
+  }
   /* ---------- the pieces: hop along the walk ---------- */
   var HOP_MS = RM ? 90 : 280;
   function tokenFor(p) {
     var t = board.tokens[p.seat];
     if (t) return t;
-    var g = svgEl("g", {}, board.tokenLayer);
-    var shadow = svgEl("ellipse", { cx: 0, cy: 14, rx: 26, ry: 9, fill: "rgba(20,10,40,.45)" }, g);
-    var body = svgEl("g", {}, g);
-    var col = seatColor(p.seat);
-    var fig = svgEl("g", { transform: "translate(0,-4)" }, body);
-    fig.innerHTML = pieceMarkup(p.token, col, 25);
-    t = { g: g, body: body, shadow: shadow, shown: p.position, queue: [], from: p.position, start: 0, dur: 0, lift: 0 };
+    /* A piece is a layer of its own on top of the board, and only its transform changes. As part of the
+       board's drawing it made the TV paint the whole board again for every frame of every hop. */
+    var g = document.createElement("div"), shadow = document.createElement("div"), body = document.createElement("div");
+    g.className = "tvTok"; shadow.className = "tkShadow"; body.className = "tkBody";
+    g.style.width = PIECE / BW * 100 + "%"; g.style.height = PIECE / BH * 100 + "%";
+    body.innerHTML = '<svg viewBox="-30 -30 60 60">' + pieceMarkup(p.token, seatColor(p.seat), 25) + "</svg>";
+    g.appendChild(shadow); g.appendChild(body);
+    board.zoom.insertBefore(g, board.center);
+    t = { g: g, body: body, shadow: shadow, piece: p.token, step: 0, shown: p.position, queue: [], from: p.position, start: 0, dur: 0, lift: 0 };
     board.tokens[p.seat] = t;
     return t;
   }
+  /* A queue holds the places to walk to one by one, and {fly: place} where a card or the Dungeon sends
+     the piece straight across the board: it walks what the dice say, the card is read, then it flies. */
+  var FLY_MS = 900, movedByCard = null;
+  function placeOf(q) { return typeof q === "object" ? q.fly : q; }
   function moveTokens(room) {
+    var lc = room.last_card, lr = room.last_roll, drawn = lc && lc.n != null && lc.n !== movedByCard ? lc : null;
+    if (drawn) movedByCard = lc.n;
     for (var s = 0; s < room.players.length; s++) {
       var p = room.players[s], t = tokenFor(p);
-      t.g.setAttribute("display", p.bankrupt ? "none" : "inline");
-      var target = p.position, last = t.queue.length ? t.queue[t.queue.length - 1] : Math.round(t.shown);
+      t.g.style.display = p.bankrupt ? "none" : "";
+      var target = p.position, last = t.queue.length ? placeOf(t.queue[t.queue.length - 1]) : t.dur ? t.to : Math.round(t.shown);
       if (target === last) continue;
       var steps = (target - last + 40) % 40;
-      if (steps > 0 && steps <= 12) { for (var k = 1; k <= steps; k++) t.queue.push((last + k) % 40); }
-      else { t.queue = []; t.shown = target; t.dur = 0; }   // the Dungeon, a card: straight there
+      if (!t.dur && !t.queue.length) {
+        var from = TV.clock.at(room.walk_at), now = performance.now();
+        t.next = Math.abs(from - now) < 4000 ? from : now;
+      }
+      var walk = steps, dice = lr ? (lr.d1 || 0) + (lr.d2 || 0) : 0, card = drawn && drawn.seat === p.seat;
+      if (card && dice && steps !== dice) walk = dice; else if (steps > 12) walk = p.in_jail && dice && (last + dice) % 40 === 30 ? dice : 0;
+      for (var k = 1; k <= walk; k++) t.queue.push((last + k) % 40);
+      if (walk !== steps) t.queue.push({ fly: target, wait: card ? 1500 : 250 });
     }
     kick();
   }
   /* The camera: the whole board between moves; in a move it glides in toward
      the piece and follows it (the names there reach TV size), then glides
      back out a moment after it lands -- the way console board games do. */
-  var ZOOM_IN = (RM || LOWFX) ? 1 : 1.7, lastCam = 0;
+  var ZOOM_IN = RM ? 1 : +((/[?&]zoom=([\d.]+)/.exec(location.search) || [])[1] || (LOWFX ? 1 : 1.5)), lastCam = 0;
+  /* The board's size is read once, and again after a resize: never every frame. */
+  function measureBoard() { if (!board.W) { board.W = board.wrap.clientWidth; board.H = board.wrap.clientHeight; } }
   function camera(now) {
     var c = board.cam, dt = Math.min(0.1, (now - (lastCam || now)) / 1000); lastCam = now;
     var close = board.focus && now - board.lastMove < 1600;
@@ -1422,7 +1507,7 @@
     // The board's size only changes with the window: reading it every frame,
     // right after the pieces' attributes were written, forced a style and
     // layout pass per frame.
-    if (!board.W) { board.W = board.wrap.clientWidth; board.H = board.wrap.clientHeight; }
+    measureBoard();
     var W = board.W || 1, H = board.H || 1;
     var px = c.x / BW * W, py = c.y / BH * H;
     var ox = Math.min(0, Math.max(W - W * c.z, W / 2 - px * c.z)), oy = Math.min(0, Math.max(H - H * c.z, H / 2 - py * c.z));
@@ -1444,42 +1529,54 @@
     requestAnimationFrame(tick);
   }
   window.addEventListener("resize", function () { if (board) board.W = 0; kick(); });
-  function setAttr(el, cache, name, val) { if (cache[name] !== val) { cache[name] = val; el.setAttribute(name, val); } }
+  function shift(el, to) { if (el.__at !== to) { el.__at = to; el.style.transform = to; } }
+  function nextHop(t) { t.step = t.dur || t.wasMoving ? (t.step || 0) + 1 : 0; t.from = t.shown; var q = t.queue.shift();
+    t.fly = typeof q === "object"; t.to = placeOf(q); t.start = t.next + (t.fly ? q.wait : 0); t.dur = t.fly ? FLY_MS : HOP_MS; }
   function tick(now) {
     var busy = false;
     if (board) {
       var moving = false, places = {};
       for (var seat in board.tokens) {
         var t = board.tokens[seat];
-        if (t.dur && now - t.start >= t.dur) {
+        // By the room's clock: a screen that heard late joins the walk where the others are.
+        while (t.dur && now - t.start >= t.dur) {
+          t.next = t.start + t.dur;
           t.shown = t.to; t.dur = 0; t.lift = 0;
           // Each hop pops; the last one lands; onto Jubilee, the coin.
-          playSfx(t.to === 0 ? "coin" : t.queue.length ? "hop" : "land");
+          if (t.to === 0) playSfx("coin"); else walkSound(t);
+          if (t.queue.length) nextHop(t);
         }
-        if (!t.dur && t.queue.length) { t.from = t.shown; t.to = t.queue.shift(); t.start = now; t.dur = HOP_MS; }
+        if (!t.dur && t.queue.length && now >= t.next) nextHop(t);
         var pos = t.shown, lift = 0;
         if (t.dur) {
-          var k = Math.min(1, (now - t.start) / t.dur);
+          var k = Math.max(0, Math.min(1, (now - t.start) / t.dur));
           var e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;   // ease in-out
-          pos = t.from + e * (((t.to - t.from) + 40) % 40);
-          lift = RM ? 0 : Math.sin(Math.PI * k) * 44;
+          pos = t.fly ? (k < 0.5 ? t.from : t.to) : t.from + e * (((t.to - t.from) + 40) % 40);
+          lift = RM ? 0 : Math.sin(Math.PI * k) * (t.fly ? 150 : 44);
           moving = true;
         }
         var key = Math.round(pos) % 40;
         places[key] = (places[key] || 0) + 1;
         var n = places[key] - 1, pt = pathPoint(pos);
-        var dx = (n % 2) * 40 - 20, dy = Math.floor(n / 2) * 36 - 18;
+        if (t.dur && t.fly) { var fa = pathPoint(t.from), fb = pathPoint(t.to); pt = { x: fa.x + (fb.x - fa.x) * e, y: fa.y + (fb.y - fa.y) * e, ix: fa.ix + (fb.ix - fa.ix) * e, iy: fa.iy + (fb.iy - fa.iy) * e }; }
+        var at40 = tileGeom(key), crowd = 0;
+        for (var o in board.tokens) if (Math.round(board.tokens[o].shown) % 40 === key) crowd += 1;
+        // Alone it stands in the middle of its place; company lines up beside it, never over a name.
+        var inn = INWARD[at40.side], dx, dy;
+        if (key % 10 === 0) { dx = (key === 0 || key === 30 ? -1 : 1) * (n % 4) * 60; dy = (key < 20 ? -1 : 1) * Math.floor(n / 4) * 62; }
+        else if (at40.side % 2 === 0) { dx = (n % 3 - (Math.min(crowd, 3) - 1) / 2) * 50; dy = inn[1] * Math.floor(n / 3) * 58; }
+        else { dx = inn[0] * (n % 4) * 58; dy = Math.floor(n / 4) * 58; }
         // The piece stands on the band side of its tile (off the name); in a
         // hop the body rises and its shadow stays on the board, shrinking.
-        if (!t.at) t.at = { g: {}, body: {}, shadow: {} };
-        setAttr(t.g, t.at.g, "transform", "translate(" + (pt.x + pt.ix + dx).toFixed(1) + " " + (pt.y + pt.iy + dy).toFixed(1) + ")");
+        measureBoard();
+        var ux = board.W / BW, uy = board.H / BH;
+        shift(t.g, "translate3d(" + ((pt.x + pt.ix + dx - PIECE / 2) * ux).toFixed(1) + "px," + ((pt.y + pt.iy + dy - PIECE / 2 - 4) * uy).toFixed(1) + "px,0)");
         if (t.dur || t.queue.length) { board.focus = { x: pt.x, y: pt.y }; board.lastMove = now; }
         if (t.wasMoving && !t.dur && !t.queue.length) landed(t, seat);
         t.wasMoving = !!(t.dur || t.queue.length);
         if (t.wasMoving) busy = true;
-        setAttr(t.body, t.at.body, "transform", "translate(0 " + (-lift).toFixed(1) + ")");
-        var sc = 1 - lift / 90;
-        setAttr(t.shadow, t.at.shadow, "rx", (26 * sc).toFixed(1)); setAttr(t.shadow, t.at.shadow, "ry", (9 * sc).toFixed(1));
+        shift(t.body, "translate3d(0," + (-lift * uy).toFixed(1) + "px,0)");
+        shift(t.shadow, "translate3d(0,0,0) scale(" + (1 - Math.min(0.6, lift / 90)).toFixed(2) + ")");
       }
       if (moving) busy = true;
       if (camera(now)) busy = true;
@@ -1496,7 +1593,7 @@
     for (var i = 0; i < room.players.length; i++) {
       var p = room.players[i];
       var cls = "plr" + (room.turn === p.seat && !p.bankrupt ? " turn" : "") + (p.bankrupt ? " out" : "") + (p.in_jail ? " jail" : "");
-      var status = p.bankrupt ? "BANKRUPT" : p.in_jail ? "⛓ In the Dungeon" : "$" + fmt(p.cash) + "<small> · worth $" + fmt(p.net_worth) + "</small>";
+      var status = p.bankrupt ? "BANKRUPT" : p.in_jail ? "⛓ In the Dungeon" : "<span class=\"amt\">$" + fmt(board && board.cashShown ? board.cashShown[i] : p.cash) + "</span><small> · worth $" + fmt(p.net_worth) + "</small>";
       var tag = p.kingdoms ? '<span class="tag"> 👑' + p.kingdoms + (room.kingdom_goal ? "/" + room.kingdom_goal : "") + '</span>' : "";
       if (p.away && !p.bankrupt) tag += '<div class="tag">📵 away</div>';
       html += '<div class="' + cls + '"><div class="ring">' + tokenBadge(p.token, seatColor(p.seat)) + '</div>'
@@ -1509,6 +1606,7 @@
   /* A log line short enough for the screen: a card draw keeps only what the
      card does (the card itself, big in the middle, shows the verse). */
   function brief(line) {
+    if (/^The game begins/.test(String(line))) return "The game begins!";  // everybody is on the left already
     var m = /^(.*?) draws \u2014 (.*)$/.exec(String(line || ""));
     if (!m) return line;
     var t = m[2].replace(/\s*\([^()]+\)\s*$/, "").replace(/\u201c[^\u201d]+\u201d/g, "").replace(/^[\s\u2014-]+|[\s\u2014-]+$/g, "");
@@ -1519,8 +1617,8 @@
   function centerHtml(room) {
     var p = room.players && room.players[room.turn];
     var many = room.players.length > 5 ? " many" : "";
-    var left = '<div class="fLabel">Players</div><div class="players' + many + '">' + playerRows(room) + '</div>';
-    var pills = '<span class="pill">ROUND ' + (room.round || 1) + '</span><span class="pill">' + esc((room.ruleset || "classic").toUpperCase()) + '</span>';
+    var left = '<div class="players' + many + '">' + playerRows(room) + '</div>';
+    var pills = '<span class="pill">ROUND ' + (room.round || 1) + '</span>';
     if (room.jubilee) pills += '<span class="pill">🎺 JUBILEE IN ' + room.jubilee.in_rounds + '</span>';
     if (room.feast_name) pills += '<span class="pill">🍇 FEAST: ' + esc(room.feast_name) + '</span>';
     if (room.kingdom_goal) pills += '<span class="pill">👑 ' + room.kingdom_goal + ' KINGDOMS WIN</span>';
@@ -1530,21 +1628,55 @@
         + '<div class="cWho" style="color:' + seatColor(p.seat) + '">' + esc((p.in_jail ? "⛓ " : "") + (p.name || "")) + "'s turn</div></div>";
     }
     var event = "";
-    if (room.auction) {
-      var a = room.auction;
-      event = '<div class="cAlert">🔨 On the block: ' + esc(a.name || ("Space " + a.space)) + ' · $' + fmt(a.high_bid) + (a.high_bidder_name ? " · " + esc(a.high_bidder_name) + " leads" : " · no bids yet") + (a.ends_in != null ? ' · ⏱ ' + a.ends_in + 's' : '') + '</div>';
-    } else if (room.pending && room.pending.kind === "debt") {
+    if (room.pending && room.pending.kind === "debt") {
       event = '<div class="cAlert debt">A debt is due: $' + fmt(room.pending.amount) + '</div>';
     }
-    var log = (room.log || []).slice(-5).reverse();
-    if (log[0]) event += '<div class="cEvent">' + esc(brief(log[0])) + '</div>';
-    var code = esc(room.code || PINNED);
-    var right = '<div class="fCard"><div class="fLabel">Jackpot</div><div class="fPot">$' + fmt(room.pot) + '</div>'
-      + '<div class="fBank">🏠 ' + room.bank_houses + ' · 🏨 ' + room.bank_hotels + '<small> in the bank</small></div></div>'
-      + '<div class="fCard fStory"><div class="fLabel">Earlier</div>'
-      + log.slice(1).map(function (line) { return '<div class="fLog">' + esc(brief(line)) + '</div>'; }).join("") + '</div>';
-    var join = '<div class="fCard fJoin"><img alt="" src="/api/jubilee/rooms/' + code + '/join.svg"><div class="fLabel">Scan to play</div><b>' + code + '</b></div>';
-    return { left: left, now: now, pills: pills, event: event, right: right, join: join, code: code };
+    var log = (room.log || []).slice(-2).reverse();
+    if (!room.auction) for (var li = 0; li < log.length; li++) event += '<div class="cEvent' + (li ? " old" : "") + '">' + esc(brief(log[li])) + '</div>';
+    pills = '<span class="pill pot">JACKPOT <b>$' + fmt(room.pot) + '</b></span>' + pills
+      + '<span class="pill">🏠 ' + room.bank_houses + ' &nbsp;🏨 ' + room.bank_hotels + '</span>';
+    // The table is closed once a game begins. The code is only the way back in, so it is big only while
+    // somebody's phone is away, and it says whose.
+    var code = esc(room.code || PINNED), away = room.players.filter(function (q) { return q.away && !q.bankrupt; });
+    var join = '<div class="fJoin' + (away.length ? " on" : "") + '"><img alt="" src="/api/jubilee/rooms/' + code + '/join.svg"><span>'
+      + (away.length ? '<b>' + esc(away[0].name) + '</b>scan to come back' : 'Lost your place? Code') + '</span><b class="code">' + code + '</b></div>';
+    return { left: left, now: now, pills: pills, event: event, join: join, code: code + away.map(function (q) { return q.seat; }).join() };
+  }
+  /* The auction, as big as it is loud: what is for sale, the highest bid, who holds it and the time left. */
+  var auctionTimer = null, auctionBid = null;
+  function renderAuction(room) {
+    var a = room.auction, el = board.auctionEl;
+    board.wrap.className = "tvBoard" + (a ? " selling" : "");
+    if (!a) {
+      if (auctionTimer) { clearInterval(auctionTimer); auctionTimer = null; playSfx("sold"); }
+      auctionBid = null; el.className = "cAuction"; return;
+    }
+    var sp = room.board[a.space] || {}, lead = a.high_bidder != null ? room.players[a.high_bidder] : null;
+    var html = '<div class="aBand" style="background:' + (GROUP_COLORS[sp.group] || KIND_BAND[sp.kind] || "#7c3aed") + '"><small>AUCTION</small>' + esc(a.name || "") + '</div>'
+      + '<div class="aBid"><div><small>' + (lead ? "Highest bid" : "No bids yet") + '</small><b>$' + fmt(a.high_bid) + '</b></div>'
+      + (lead ? '<div class="aLead">' + tokenBadge(lead.token, seatColor(lead.seat)) + '<span>' + esc(lead.name) + '</span></div>' : '<div class="aLead none">Bid on your phone</div>')
+      + '<div class="aClock" id="tv-aclock"></div></div><div class="aBar"><i id="tv-abar"></i></div><div class="aWho">'
+      + room.players.filter(function (q) { return !q.bankrupt; }).map(function (q) {
+        var out = a.passed.indexOf(q.seat) >= 0;
+        return '<span class="' + (out ? "out" : "") + '">' + tokenBadge(q.token, seatColor(q.seat)) + esc(q.name) + (out ? " passed" : "") + '</span>';
+      }).join("") + '</div>';
+    if (el.__html !== html) { el.innerHTML = html; el.__html = html; }
+    el.className = "cAuction on";
+    var bid = a.high_bidder + ":" + a.high_bid;
+    if (auctionBid === null) playSfx("gavel"); else if (auctionBid !== bid) playSfx("bid");
+    auctionBid = bid;
+    var ends = TV.clock.at(a.ends_at), whole = Math.max(12, a.ends_in);
+    if (auctionTimer) clearInterval(auctionTimer);
+    function count() {
+      var left = Math.max(0, (ends - performance.now()) / 1000), c = $("tv-aclock"), n = Math.ceil(left);
+      if (!c) return;
+      if (c.textContent !== String(n)) {
+        c.textContent = n; c.className = "aClock" + (n <= 5 ? " soon" : "");
+        if (n <= 3 && n > 0) playSfx("tick");
+      }
+      $("tv-abar").style.transform = "scaleX(" + Math.min(1, left / whole).toFixed(3) + ")";
+    }
+    count(); auctionTimer = setInterval(count, 200);
   }
   /* Where a piece lands, a card big enough to read across the room: the full
      name, the price, the rent, and who owns it. */
@@ -1585,21 +1717,21 @@
       var row = document.createElement("div");
       row.className = "tvPlay";
       board.left = document.createElement("div"); board.left.className = "tvFrame left";
-      board.right = document.createElement("div"); board.right.className = "tvFrame right";
-      row.appendChild(board.left); row.appendChild(board.wrap); row.appendChild(board.right);
+      row.appendChild(board.left); row.appendChild(board.wrap);
       $("tv-main").appendChild(row);
       fitTexts(board.svg);
       centerSig = "";
     }
+    moveTokens(room);   // first: the rest waits for the walk
     updateBoard(room);
-    moveTokens(room);
+    moneyMoves(room);
     var sig = [room.turn, room.round, room.pot, room.bank_houses, room.bank_hotels, room.log_seq, JSON.stringify(room.last_roll), room.feast,
       JSON.stringify(room.auction), JSON.stringify(room.pending),
       JSON.stringify(room.players.map(function (p) { return [p.cash, p.net_worth, p.bankrupt, p.in_jail, p.kingdoms, p.away]; }))].join("~");
     if (sig !== centerSig) {
       centerSig = sig;
       var parts = centerHtml(room);
-      board.left.innerHTML = parts.left; board.right.innerHTML = parts.right;
+      board.left.innerHTML = parts.left;
       // The join card (its QR) is the same node every time: it is served
       // no-store, so rebuilding it re-fetched and re-drew the QR on every
       // change of cash or log.
@@ -1607,7 +1739,8 @@
         var jh = document.createElement("div"); jh.innerHTML = parts.join;
         board.joinEl = jh.firstChild; board.joinCode = parts.code;
       }
-      board.right.appendChild(board.joinEl);
+      board.left.appendChild(board.joinEl);
+      renderAuction(room);
       board.nowEl.innerHTML = parts.now; board.pillsEl.innerHTML = parts.pills; board.eventEl.innerHTML = parts.event;
       if (!board.diceShown && room.last_roll && room.last_roll.d1) showDice(room.last_roll, false);
     }

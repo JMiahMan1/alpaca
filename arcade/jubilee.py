@@ -436,14 +436,8 @@ def _release_screen_async(room: dict[str, Any] | None) -> None:
     """Take a closed room's board off its TV -- only if that TV still shows it
     (another game may have been cast there since). Off the lock: it is a
     network call."""
-    screen = (room or {}).get("cast_screen")
-    if not screen:
-        return
-    code = room["code"]  # type: ignore[index]
-    if not presence.release_screen(screen, "jubilee", code) and presence.screen_owner(screen) is not None:
-        return
-    threading.Thread(target=lambda: party.show_stage_on_screen(screen, "", room_code=code, stop=True, game="family-jubilee"),
-                     name=f"jubilee-release-{code}", daemon=True).start()
+    presence.free_screen(room, "jubilee", party.show_stage_on_screen)
+
 
 _rooms: dict[str, dict[str, Any]] = {}
 presence.register_rooms(lambda: tuple(_rooms))
@@ -1806,16 +1800,18 @@ def create_room(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     payload = payload or {}
     with _lock:
         _prune_unlocked(time.time())
-        code = _pick_code_unlocked()
-        rules = _build_rules(payload)
-        token = _clean_token(payload.get("token")) if payload.get("token") else None
-        host = _new_player(payload.get("name"), payload.get("initials"), token or TOKENS[0],
-                           payload.get("device_id"))
-        if token:
-            host["token"] = token
-        room = _new_room_state(code, host, rules)
-        _rooms[code] = room
-        return {"player_id": host["id"], "room": _snapshot_unlocked(room, host["id"])}
+        return _open_room_unlocked(_pick_code_unlocked(), payload)
+
+
+def _open_room_unlocked(code: str, payload: dict[str, Any]) -> dict[str, Any]:
+    rules = _build_rules(payload)
+    token = _clean_token(payload.get("token")) if payload.get("token") else None
+    host = _new_player(payload.get("name"), payload.get("initials"), token or TOKENS[0], payload.get("device_id"))
+    if token:
+        host["token"] = token
+    room = _new_room_state(code, host, rules)
+    _rooms[code] = room
+    return {"player_id": host["id"], "room": _snapshot_unlocked(room, host["id"])}
 
 
 def join_room(code: Any, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1824,6 +1820,8 @@ def join_room(code: Any, payload: dict[str, Any] | None = None) -> dict[str, Any
     with _lock:
         _prune_unlocked(time.time())
         room = _rooms.get(clean)
+        if room is None and presence.take_table(clean, "family-jubilee"):
+            return _open_room_unlocked(clean, payload)  # a TV waits with this code: the first phone is the host
         if room is None:
             raise KeyError(f"no such room: {clean}")
         # Coming back to your own seat (a reload, the link opened again, the
@@ -1835,7 +1833,7 @@ def join_room(code: Any, payload: dict[str, Any] | None = None) -> dict[str, Any
             room["updated_at"] = time.time()
             return {"player_id": seat["id"], "room": _snapshot_unlocked(room, seat["id"])}
         if room["status"] != "lobby":
-            raise ValueError("that game has already begun")
+            raise presence.SeatsTaken("that game has already begun", dict(enumerate(room["players"])))
         token = _clean_token(payload.get("token")) if payload.get("token") else None
         free = _free_token(room, token)
         if free is None:
@@ -1850,22 +1848,11 @@ def join_room(code: Any, payload: dict[str, Any] | None = None) -> dict[str, Any
 
 
 def _returning_player_unlocked(room: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any] | None:
-    """The seat a returning person already holds: by their player id, or --
-    once the game has begun -- by this browser's device id when that seat's
-    person is not at the table now (storage cleared, the same phone)."""
-    pid = str(payload.get("player_id") or "")
-    humans = [p for p in room["players"] if p and not p.get("is_ai")]
-    if pid:
-        for p in humans:
-            if p.get("id") == pid:
-                return p
-    device = _clean_device(payload.get("device_id"))
-    if device and room["status"] != "lobby":
-        now = time.time()
-        for p in humans:
-            if p.get("device_id") == device and not p.get("bankrupt") and not presence.player_present(p, now):
-                return p
-    return None
+    """The seat a returning person already holds (:func:`presence.seat_of`)."""
+    at = presence.seat_of(room, dict(enumerate(room["players"])), player_id=str(payload.get("player_id") or ""),
+                          device_id=_clean_device(payload.get("device_id")), take_seat=payload.get("take_seat"),
+                          begun=room["status"] != "lobby")
+    return None if at is None else room["players"][at]
 
 
 def list_open_rooms() -> list[dict[str, Any]]:
@@ -3266,6 +3253,20 @@ def _space_snapshot(room: dict[str, Any], index: int) -> dict[str, Any]:
     return out
 
 
+#: From a piece's new place being known to its first hop: time for
+#: every screen to hear of it, and for the dice to land before the piece sets off.
+WALK_LEAD_SECONDS = 1.0
+
+
+def _walk_at(room: dict[str, Any], now: float) -> float:
+    """When the latest walk begins, by the server's clock. The TV and the phones all play a walk
+    against this moment, so a piece is on the same tile everywhere at the same time."""
+    places = [p["position"] for p in room["players"]]
+    if room.get("walk_places") != places:
+        room["walk_places"], room["walk_at"] = places, now + WALK_LEAD_SECONDS
+    return float(room["walk_at"])
+
+
 def _snapshot_unlocked(room: dict[str, Any], player_id: Any = None, stage: bool = False) -> dict[str, Any]:
     now = time.time()
     seat = _find_seat(room, player_id)
@@ -3349,6 +3350,7 @@ def _snapshot_unlocked(room: dict[str, Any], player_id: Any = None, stage: bool 
             "passed": list(a["passed"]),
             "you_passed": seat is not None and seat in a["passed"],
             "ends_in": max(0, round(_auction_deadline(a) - time.time())),
+            "ends_at": _auction_deadline(a),
         }
 
     pending = None
@@ -3381,6 +3383,7 @@ def _snapshot_unlocked(room: dict[str, Any], player_id: Any = None, stage: bool 
                         "in_rounds": JUBILEE_EVERY - done % JUBILEE_EVERY, "count": int(room.get("jubilees") or 0)}
 
     return {
+        "moved": presence.has_moved(room, player_id),
         "code": room["code"],
         "status": room["status"],
         "phase": room["phase"],
@@ -3427,6 +3430,7 @@ def _snapshot_unlocked(room: dict[str, Any], player_id: Any = None, stage: bool 
         "result": room["result"],
         "bankruptcies": int(room["bankruptcies"]),
         "server_time": now,
+        "walk_at": _walk_at(room, now),
         "updated_at": room["updated_at"],
     }
 

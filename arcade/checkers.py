@@ -616,19 +616,27 @@ def quick_match(
 
 def join_room(
     code: Any, *, name: Any = None, initials: Any = None, player_id: Any = None,
-    device_id: Any = None,
+    device_id: Any = None, take_seat: Any = None,
 ) -> dict[str, Any]:
     """Take the free seat in a room, or rejoin one this player already holds."""
     clean = _clean_code(code)
     with _lock:
         _prune_unlocked(time.time())
         room = _rooms.get(clean)
+        if room is None and presence.take_table(clean, "family-checkers"):
+            # A TV waits with this code: the first player opens the room.
+            creator = _new_player(name, initials, device_id)
+            room = _rooms[clean] = _new_room(clean, creator, ai=False)
+            room["on_tv"] = True
+            return {"player_id": creator["id"], "room": snapshot_unlocked(room, creator["id"])}
         if room is None:
             raise KeyError(clean)
-        seat = _find_seat(room, player_id)
+        seat = presence.seat_of(room, room["seats"], player_id=player_id, device_id=_clean_device(device_id),
+                                take_seat=take_seat, begun=room["status"] == "playing")
         if seat:
             _touch(room, seat)
             room["updated_at"] = time.time()
+            player_id = room["seats"][seat]["id"]
             return {"player_id": player_id, "room": snapshot_unlocked(room, player_id)}
         if room["status"] == "finished":
             # Seating a newcomer here used to flip the room back to "playing"
@@ -636,7 +644,7 @@ def join_room(
             raise ValueError("that game is over")
         free = next((c for c in (BLACK, RED) if room["seats"].get(c) is None), None)
         if free is None:
-            raise ValueError("room is full")
+            raise presence.SeatsTaken("that game has already begun", room["seats"])
         player = _new_player(name, initials, device_id)
         room["seats"][free] = player
         room["updated_at"] = time.time()
@@ -666,7 +674,16 @@ def add_ai(code: Any, player_id: Any) -> dict[str, Any]:
         return {"player_id": player_id, "room": snapshot_unlocked(room, player_id)}
 
 
-def get_room(code: Any, player_id: Any = None) -> dict[str, Any] | None:
+def remember_screen(code: Any, screen_id: str | None) -> None:
+    """The TV a room was cast to (None once taken off), so closing the room frees the TV."""
+    with _lock:
+        room = _rooms.get(_clean_code(code))
+        if room is not None:
+            room["cast_screen"] = screen_id or None
+
+
+def get_room(code: Any, player_id: Any = None, *, stage: bool = False) -> dict[str, Any] | None:
+    """A room for one player, or for the TV (``stage``), which then counts as watching."""
     clean = _clean_code(code)
     with _lock:
         now = time.time()
@@ -677,6 +694,8 @@ def get_room(code: Any, player_id: Any = None) -> dict[str, Any] | None:
         seat = _find_seat(room, player_id)
         if seat:
             _touch(room, seat)
+        if stage:
+            presence.mark_stage(room)
         if room["status"] == "playing":
             _maybe_ai_unlocked(room)
         return snapshot_unlocked(room, player_id)
@@ -759,7 +778,7 @@ def leave_room(code: Any, player_id: Any) -> dict[str, Any] | None:
             # Nobody is left to come back to (a host cancelled a room, or the
             # last person left a game the computer was in): forget it, so a
             # quick match can never pair someone into an empty seat.
-            _rooms.pop(clean, None)
+            presence.free_screen(_rooms.pop(clean, None), "checkers", party.show_stage_on_screen)
             return None
         room["updated_at"] = time.time()
         return snapshot_unlocked(room, player_id)
@@ -786,6 +805,8 @@ def live_rooms() -> list[dict[str, Any]]:
                 "player_count": len(names),
                 "joinable": room["status"] == "waiting" and room["seats"].get(BLACK) is None,
                 "created_at": room.get("created_at"),
+                "on_tv": bool(room.get("on_tv")),
+                "ai": bool(room.get("ai")),
             })
         return out
 
@@ -862,6 +883,7 @@ def snapshot_unlocked(room: dict[str, Any], player_id: Any = None) -> dict[str, 
             "match_no": room.get("match_no", 1),
         }
     return {
+        "moved": presence.has_moved(room, player_id),
         "code": room["code"],
         "status": room["status"],
         "turn": room["turn"],
@@ -873,6 +895,10 @@ def snapshot_unlocked(room: dict[str, Any], player_id: Any = None) -> dict[str, 
         "legal": legal,
         "last_move": room["last_move"],
         "history_len": len(room["history"]),
+        # The latest moves, so a screen that looks in now and then can still show each one.
+        "recent": room["history"][-8:],
+        "match_no": room.get("match_no", 1),
+        "stage_connected": presence.stage_connected(room, now),
         "captured": captured,
         "ai": room.get("ai"),
         "server_time": now,

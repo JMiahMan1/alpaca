@@ -31,8 +31,13 @@ from PIL import Image, ImageDraw
 #: One source of truth for the app id.
 APP_ID = "com.alpaca.familygames"
 APP_TITLE = "Family Games"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 APP_VENDOR = "Alpaca"
+
+
+#: The date of every file inside, always the same so that building twice gives the same bytes.
+#: Never 0: a TV refuses a package with files from 1970 ("ipk verified failed", seen on webOS 5.6).
+FILE_TIME = 1767225600
 
 
 def _make_ar_member(name, data):
@@ -44,7 +49,7 @@ def _make_ar_member(name, data):
         + b"0".ljust(12, b" ")
         + b"0".ljust(6, b" ")
         + b"0".ljust(6, b" ")
-        + b"644".ljust(8, b" ")
+        + b"100644".ljust(8, b" ")  # with the file type: a TV refuses a bare 644
         + str(len(data)).encode("ascii").ljust(10, b" ")
         + b"\x60\x0a"
     )
@@ -56,7 +61,7 @@ def _make_ar_member(name, data):
 def _add_fixed(tar, src_path, arcname):
     """Add a file to the tar with fixed metadata, for deterministic output."""
     info = tar.gettarinfo(src_path, arcname=arcname)
-    info.mtime = 0
+    info.mtime = FILE_TIME
     info.uid = 0
     info.gid = 0
     info.uname = ""
@@ -96,8 +101,8 @@ def _draw_icon(size):
 def main():
     # Resolve paths relative to the repo root
     repo_root = Path(__file__).resolve().parent.parent
-    data_dir = repo_root / "data"
-    data_dir.mkdir(exist_ok=True)
+    data_dir = Path(sys.argv[2]) if len(sys.argv) > 2 else repo_root / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
 
     # Determine the server address: use build-time arg or environment.
     # No hardcoded fallback: if no address is given, fail loudly.
@@ -150,6 +155,7 @@ def main():
       "use strict";
       var SERVER = """ + json.dumps(server_addr) + """;
       var HOME = SERVER + "/tv-home";
+      var CLIENT = """ + json.dumps(APP_ID) + """;
       var target = HOME;  // the page to show; a launch parameter may name a game's page
       var frame = document.getElementById("tvframe");
       var message = document.getElementById("message");
@@ -174,6 +180,7 @@ def main():
           frame.src = target;
         }
         frame.hidden = false;
+        frame.focus();  // the remote's keys go to the page
         message.hidden = true;
         tryAgain.hidden = true;
       }
@@ -215,6 +222,39 @@ def main():
         target = page.href;
         opened = false;
       }
+
+      frame.addEventListener("load", function () { frame.focus(); });
+      window.addEventListener("focus", function () { if (!frame.hidden) frame.focus(); });
+      // Back on the page's first screen: the page itself cannot close the app.
+      window.addEventListener("message", function (event) {
+        if (event.origin !== new URL(SERVER).origin || !event.data) return;
+        if (event.data.familyGames === "back") window.close();
+        if (event.data.familyGames === "playing") playedAt = Date.now();
+      });
+
+      // The screensaver came up in the middle of a game: nobody presses the remote while a room plays on
+      // phones. The TV asks before it starts one; while a game says it is being played (every half
+      // minute) the answer is no. The menu alone still lets the screen rest.
+      var playedAt = 0, screenSaver = null;
+      function ask (method, params, answer) {
+        var Bridge = window.WebOSServiceBridge || window.PalmServiceBridge;
+        if (!Bridge) return null;
+        var call = new Bridge();
+        call.onservicecallback = function (text) {
+          var reply = {};
+          try { reply = JSON.parse(text); } catch (e) {}
+          if (answer) answer(reply);
+        };
+        call.call("luna://com.webos.service.tvpower/power/" + method, JSON.stringify(params));
+        return call;
+      }
+      try {
+        screenSaver = ask("registerScreenSaverRequest", { subscribe: true, clientName: CLIENT }, function (reply) {
+          window.__screenSaver = reply;
+          if (reply.timestamp === undefined) return;
+          ask("responseScreenSaverRequest", { clientName: CLIENT, ack: Date.now() - playedAt > 120000, timestamp: reply.timestamp });
+        });
+      } catch (e) {}
 
       window.addEventListener("webOSRelaunch", function (event) {
         applyLaunchParams(event.detail);

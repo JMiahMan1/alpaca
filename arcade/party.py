@@ -898,16 +898,7 @@ def remember_screen(code: str, screen_id: str | None) -> None:
 
 def _release_screen_async(room: dict[str, Any] | None) -> None:
     """Take a finished room off its TV, without holding the lock for the network call."""
-    screen = (room or {}).get("cast_screen")
-    if not screen:
-        return
-    code = room["code"]  # type: ignore[index]
-    # Only if the TV still shows this room: another game (or room) may have
-    # been cast there since, and ending this one must not blank it.
-    if not presence.release_screen(screen, "party", code) and presence.screen_owner(screen) is not None:
-        return
-    threading.Thread(target=lambda: show_stage_on_screen(screen, "", room_code=code, stop=True),
-                     name=f"party-release-{code}", daemon=True).start()
+    presence.free_screen(room, "party", show_stage_on_screen)
 
 
 def _pick_room_code_unlocked() -> str:
@@ -2860,6 +2851,7 @@ def serialize_room(room: dict[str, Any], viewer_id: str | None = None, *, stage:
         "my_vote": my_vote,
         "you": public_id(room, viewer_id) if viewer_id and viewer_id in room["players"] else None,
         "you_are_host": bool(viewer_id) and viewer_id == room.get("host_id"),
+        "moved": presence.has_moved(room, viewer_id),
         "avatars": list(PLAYER_AVATARS),
         "match_id": room.get("match_id", ""),
         "voice": room.get("voice") or DEFAULT_ANNOUNCER_VOICE,
@@ -2978,7 +2970,7 @@ def public_id(room: dict[str, Any], pid: str | None) -> str | None:
     if not pid:
         return None
     secret = room.setdefault("secret", secrets.token_hex(16))
-    return "u" + hashlib.sha256(f"{secret}:{pid}".encode()).hexdigest()[:12]
+    return "u" + hashlib.sha256(f"{secret}:{presence.known_as(room, pid)}".encode()).hexdigest()[:12]
 
 
 def create_or_join_room(
@@ -2991,7 +2983,15 @@ def create_or_join_room(
     create_if_missing: bool = True,
     voice: str | None = None,
     avatar: str | None = None,
+    take_seat: str | None = None,
+    as_new: bool = False,
 ) -> dict[str, Any]:
+    """Open a room, join one, or come back to it.
+
+    A match takes people who arrive late, so a phone the room does not know is first asked whether its
+    person was playing already (:class:`presence.SeatsTaken`), unless it says ``as_new``: otherwise
+    somebody who changed phones would sit there twice, with their points on the phone they left.
+    """
     now = time.time()
     clean_code = _clean_code(code)
     clean_name = _clean_text(name, 24) or _clean_initials(initials)
@@ -3005,7 +3005,8 @@ def create_or_join_room(
         _prune_expired_unlocked(now)
         room = _rooms.get(clean_code) if clean_code else None
         if room is None:
-            if not create_if_missing and clean_code:
+            waiting_on_tv = bool(clean_code) and presence.take_table(clean_code, "family-good-word")
+            if not create_if_missing and clean_code and not waiting_on_tv:
                 raise LookupError(f"Room '{clean_code}' not found.")
             if clean_code and clean_code in presence.codes_in_use():
                 # Another game's room (a Jubilee code typed into Parable Party):
@@ -3033,6 +3034,19 @@ def create_or_join_room(
             _rooms[room_code] = room
 
         players = room["players"]
+        if pid not in players and room["phase"] != "lobby" and not spectator:
+            seats = {public_id(room, q["id"]): q for q in players.values() if not q.get("is_bot")}
+            held = presence.seat_of(room, seats, take_seat=take_seat)
+            if held is not None:
+                pid = seats[held]["id"]
+                seats[held]["last_seen"] = now
+                clean_name, clean_init = seats[held]["name"], seats[held]["initials"]
+                avatar = None
+            else:
+                asked = presence.SeatsTaken("this game has begun", seats, now)
+                same_name = any(str(q["name"]).casefold() == str(clean_name).casefold() and not q.get("spectator") for q in seats.values())
+                if take_seat is not None or presence.has_moved(room, pid) or (not as_new and (asked.away or same_name)):
+                    raise asked
         human_contestants = [p for p in players.values() if not p.get("is_bot") and not p.get("spectator")]
         is_spec = bool(spectator or (pid not in players and len(human_contestants) >= 8))
 

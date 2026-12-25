@@ -10,10 +10,19 @@ Chromium may not parse ES6 at all, which would leave the TV blank).
 """
 from __future__ import annotations
 
+import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
-PAGE = Path(__file__).resolve().parent.parent / "arcade" / "templates" / "jubilee_tv.html"
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+PAGE = ROOT / "arcade" / "templates" / "jubilee_tv.html"
+STAGE = ROOT / "arcade" / "static" / "tv_stage.js"
+STEPS = ROOT / "arcade" / "static" / "steps.js"
+NODE = shutil.which("node")
 
 LG_UA = ("Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) "
          "Chrome/68.0.3440.106 Safari/537.36 WebAppManager")
@@ -39,25 +48,35 @@ def _scripts() -> list[str]:
     return re.findall(r"<script>(.*?)</script>", _html(), re.S)
 
 
-def _lowfx_regex() -> re.Pattern[str]:
-    head = _scripts()[0]
-    m = re.search(r"weak = /([^/]+)/i\.test\(navigator\.userAgent", head)
-    assert m, "the head script must detect a weak TV browser from its user agent"
-    return re.compile(m.group(1), re.I)
+def _classes(ua: str, search: str = "") -> str:
+    """What tv_stage.js puts on <html> for this browser."""
+    src = "\n".join([
+        'var html = { className: "", style: {} };',
+        "var document = { documentElement: html, body: null, addEventListener() {}, getElementById() { return null; } };",
+        'var location = { search: ' + json.dumps(search) + ', protocol: "http:" }, navigator = { userAgent: ' + json.dumps(ua) + " };",
+        "var window = { addEventListener() {}, location: location, navigator: navigator, innerWidth: 1920, innerHeight: 1080 };",
+        "window.parent = window.top = window.self = window;",
+        STAGE.read_text(encoding="utf-8"),
+        "return html.className;",
+    ])
+    out = subprocess.run([NODE, "-e", "console.log((function () {" + src + "})())"], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    return out.stdout.strip()
 
 
-def test_low_power_mode_is_decided_before_first_paint_with_an_override():
-    head = _scripts()[0]
-    assert _html().index(head) < _html().index("<style>"), "decided in the head, before the styles apply"
-    assert "/[?&]lowfx=([01])/" in head, "?lowfx=1 forces it, ?lowfx=0 turns it off"
-    assert 'className += " lowfx"' in head
+def test_low_power_mode_is_decided_before_first_paint():
+    page = _html()
+    assert page.index('<script src="/static/tv_stage.js"></script>') < page.index("<style>"), "decided before the styles apply"
 
 
-def test_low_power_mode_is_for_webos_only():
-    weak = _lowfx_regex()
-    assert weak.search(LG_UA) and weak.search(NETCAST_UA)
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_low_power_mode_is_for_webos_only_and_can_be_overridden():
+    for ua in (LG_UA, NETCAST_UA):
+        assert "lowfx" in _classes(ua)
+        assert "lowfx" not in _classes(ua, "?lowfx=0")
     for ua in (ANDROID_TV_UA, CAST_UA, DESKTOP_UA):
-        assert not weak.search(ua), f"low-power mode must leave this browser alone: {ua}"
+        assert "lowfx" not in _classes(ua), f"low-power mode must leave this browser alone: {ua}"
+        assert "lowfx" in _classes(ua, "?lowfx=1")
 
 
 def _lowfx_rules() -> dict[str, str]:
@@ -104,7 +123,10 @@ def test_the_page_has_no_filters_or_3d_outside_what_low_power_mode_overrides():
     """Every expensive declaration in the page has a low-power override, so a
     new one cannot slip in and slow the LG down unnoticed."""
     rules = _lowfx_rules()
-    covered = {s.replace("html.lowfx ", "", 1) for s in rules}
+    # The dice are solid cubes on every TV: twelve small faces moved by the compositor, 60 frames a
+    # second on the LG when measured (2026-12).
+    dice = {".d3", ".d3 .thr", ".d3 .cube"}
+    covered = dice | {s.replace("html.lowfx ", "", 1) for s in rules}
     for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", _styles()):
         if "html.lowfx" in sel or "@keyframes" in sel:
             continue
@@ -117,26 +139,27 @@ def test_the_page_has_no_filters_or_3d_outside_what_low_power_mode_overrides():
 
 
 def test_the_card_flight_skips_the_3d_turn_in_low_power_mode():
-    js = _scripts()[1]
+    js = _scripts()[-1]
     assert "var LOWFX = " in js
-    assert "(RM || LOWFX) ? 1 : 1.7" in js, "no camera glide in low-power mode"
+    assert "(LOWFX ? 1 : 1.5)" in js, "no camera glide in low-power mode"
     fly = js[js.index("function flyCard"):js.index("window.__jbStage")]
     assert "LOWFX ? ''" in fly, "no back face to turn over"
     assert fly.count('if (!LOWFX) inner.style.transform = "rotateY(180deg)"') == 2
 
 
 def test_the_frame_loop_sleeps_when_nothing_moves():
-    js = _scripts()[1]
+    js = _scripts()[-1]
     tick = js[js.index("function tick(now)"):js.index("/* ---------- the middle")]
     assert "requestAnimationFrame(tick); else rafOn = false" in tick
     assert "clientWidth" not in tick, "no layout read inside the frame loop"
     cam = js[js.index("function camera(now)"):js.index("function tick(now)")]
-    assert "if (!board.W)" in cam, "the board's size is read once, not every frame"
+    assert "function measureBoard() { if (!board.W)" in js, "the board's size is read once, not every frame"
+    assert "clientWidth" not in cam
 
 
 def test_the_qr_is_not_refetched_on_every_update():
-    js = _scripts()[1]
-    assert "board.right.appendChild(board.joinEl)" in js
+    js = _scripts()[-1]
+    assert "board.left.appendChild(board.joinEl)" in js
 
 
 def test_no_css_inset_which_old_webos_ignores():
@@ -191,7 +214,7 @@ def _strip_js(src: str) -> str:
 
 
 def test_the_page_is_es5():
-    for src in _scripts():
+    for src in [*_scripts(), STAGE.read_text(encoding="utf-8"), STEPS.read_text(encoding="utf-8")]:
         code = _strip_js(src)
         for pat, what in ((r"=>", "an arrow function"), (r"\blet\b", "let"), (r"\bconst\b", "const"),
                           (r"`", "a template literal"), (r"\bclass\s+[A-Za-z]", "a class"),
