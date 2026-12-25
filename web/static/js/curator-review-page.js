@@ -493,10 +493,10 @@
         state.busy = true;
         renderVerdictBar();
         setStatus(`Sending your ${verdict === 'send_back' ? 'send back' : verdict}...`, 'info');
-        if (!state.verdictKeys[verdict]) {
-            state.verdictKeys[verdict] = `${state.jobId}-${verdict}-${crypto.randomUUID()}`;
-        }
         try {
+            if (!state.verdictKeys[verdict]) {
+                state.verdictKeys[verdict] = `${state.jobId}-${verdict}-${api.uniqueId()}`;
+            }
             await api.postJson(`jobs/${encodeURIComponent(state.jobId)}/verdict`, {
                 verdict,
                 body: body || '',

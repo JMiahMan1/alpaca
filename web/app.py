@@ -1054,6 +1054,12 @@ def index():
     return render_template("index.html")
 
 
+@app.route("/curator")
+def curator_tab():
+    """The review pages link back here: the Curator tab of the dashboard."""
+    return redirect("/#curator")
+
+
 @app.route("/curator/review/<job_id>")
 def curator_review_page(job_id: str):
     """Serve the standalone curator review page for a specific job."""

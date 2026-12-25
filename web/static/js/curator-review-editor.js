@@ -483,7 +483,7 @@ async function saveEditorFile(reviewState) {
 
     // Get or create idempotency key for this save operation
     if (!reviewState.editorIdempotencyKey) {
-        reviewState.editorIdempotencyKey = `${reviewState.jobId}-edit-${crypto.randomUUID()}`;
+        reviewState.editorIdempotencyKey = `${reviewState.jobId}-edit-${window.curatorReviewAPI.uniqueId()}`;
     }
 
     // Default message
@@ -740,7 +740,7 @@ async function handleBlobConflict(err, reviewState, textarea, statusEl, saveBtn)
                 style: 'min-width:140px; min-height:44px;'
             });
             copyBtn.onclick = () => {
-                navigator.clipboard.writeText(userContent).then(() => {
+                window.curatorReviewAPI.copyText(userContent).then(() => {
                     if (statusEl) statusEl.replaceChildren(createElement('span', 'curator-error', 'Your version copied to clipboard'));
                 }).catch(() => {
                     if (statusEl) statusEl.replaceChildren(createElement('span', 'curator-error', 'Failed to copy'));

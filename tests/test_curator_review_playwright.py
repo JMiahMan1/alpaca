@@ -281,6 +281,13 @@ def browser():
 @pytest.fixture
 def page(browser, curator_server):
     ctx = browser.new_context(viewport=WIDE)
+    # People open the page by its home network address, over plain http. There the browser has
+    # neither of these. The tests run on this machine, where it does: approving failed for
+    # everybody while every test was green.
+    ctx.add_init_script(
+        "delete Crypto.prototype.randomUUID; Object.defineProperty(window, 'isSecureContext', {value: false});"
+        " Object.defineProperty(Navigator.prototype, 'clipboard', {value: undefined});"
+    )
     pg = ctx.new_page()
     pg.set_default_timeout(15000)
     yield pg
@@ -703,3 +710,8 @@ class TestNavigation:
         link.click()
         page.wait_for_selector("#curator-review-content:not(.d-none)")
         assert "/curator/review/" in page.url
+
+    def test_the_way_back_to_the_curator_exists(self, page, curator_server):
+        page.goto(f"{curator_server['base_url']}/curator")
+        assert page.url.endswith("/#curator")
+        page.wait_for_selector("#curator-review-queue", state="attached")
