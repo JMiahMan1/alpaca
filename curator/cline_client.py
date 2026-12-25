@@ -748,8 +748,9 @@ class ClineClient:
         except (BrokenPipeError, OSError):
             pass
         # Close our copy of the log handle; the process keeps it open.
-        with contextlib.suppress(OSError):
-            lhs_open.close()
+        if lhs_open is not None:
+            with contextlib.suppress(OSError):
+                lhs_open.close()
         handle = RunHandle(proc=proc, log_path=str(lhs) if lhs else None)
         self._register_run(session_id, handle)
         return handle

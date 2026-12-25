@@ -309,6 +309,21 @@ def test_resume_passes_session_id(monkeypatch, tmp_path):
     assert argv[idx + 1] == "sess_resume_1"
 
 
+def test_run_without_log_path_returns_usable_handle(monkeypatch, tmp_path):
+    _setup_fake(monkeypatch, tmp_path, "good", session_id="sess_nolog_1")
+    client = ClineClient()
+    handle = client.run(
+        "openrouter/test-model",
+        "hello",
+        cwd=str(tmp_path),
+        session_id="sess_nolog_1",
+    )
+    assert handle is not None
+    assert handle.proc is not None
+    handle.proc.wait(timeout=5)
+    assert handle.proc.poll() is not None
+
+
 def test_provider_limit_error_is_visible_in_log(monkeypatch, tmp_path):
     _setup_fake(monkeypatch, tmp_path, "provider_limit")
     client = ClineClient()

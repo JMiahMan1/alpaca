@@ -775,7 +775,7 @@ The adapter does not depend on undocumented fields; it reads session messages fr
 
 **How to go on with a session (resume).** Pass `--id <session-id>` with the same Cline command; Cline resumes that session. The session id is the `session_id` value from `sessions.db` / the session folder name.
 
-**How to stop one.** There is no verified RPC/abort control for a headless `cline --json` process. Stop it by terminating the process (the supervisor/RunHandle escalates SIGINT -> SIGTERM -> SIGKILL on the process group). `interrupt_session` is therefore a no-op in the adapter; process termination is the real stop.
+**How to stop one.** There is no verified RPC/abort control for a headless `cline --json` process. `interrupt_session` looks up the live run by exact session id in the client's run registry, signals the process group (SIGINT -> SIGTERM -> SIGKILL escalation), and returns `True` only when a signal was delivered; it returns `False` when no matching live run exists. The supervisor/RunHandle can also terminate the process group directly.
 
 **What does not exist / not implemented.** No `--mode rpc` headless control channel was found (the CLI exposes `--json` streaming, not PI-style RPC commands). No verified scriptable "compact this session" operation; `can_compact` is false. No way to inject a message into a running one-shot process; `can_take_message_while_running` is false. Token counts come from session metadata usage when present; missing counts are reported as unknown (never 0).
 
