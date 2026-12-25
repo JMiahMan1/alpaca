@@ -721,6 +721,7 @@
     var dims = "&vw=" + (window.innerWidth || 0) + "&vh=" + (window.innerHeight || 0)
       + "&sw=" + ((window.screen && screen.width) || 0) + "&sh=" + ((window.screen && screen.height) || 0)
       + "&dpr=" + (window.devicePixelRatio || 1);
+    var sent = Date.now();
     xhr("GET", "/api/jubilee/rooms/" + encodeURIComponent(PINNED) + "?stage=1" + (STREAMED ? "&video=1" : "") + dims, null, function (d, status) {
       // A network hiccup or a restarting server is not the end of the game:
       // say so and keep trying (rooms survive a restart). Only the server
@@ -738,6 +739,7 @@
         return;
       }
       FAILS = 0; GONE = 0; reconnecting(false); schedule(POLL_MS);
+      TV.clock.note(d.room.server_time, sent);
       var room = d.room;
       $("tv-code").textContent = room.code || PINNED;
       $("tv-round").textContent = room.round || 1;
@@ -1319,6 +1321,10 @@
       var target = p.position, last = t.queue.length ? t.queue[t.queue.length - 1] : Math.round(t.shown);
       if (target === last) continue;
       var steps = (target - last + 40) % 40;
+      if (!t.dur && !t.queue.length) {
+        var from = TV.clock.at(room.walk_at), now = performance.now();
+        t.next = Math.abs(from - now) < 4000 ? from : now;
+      }
       if (steps > 0 && steps <= 12) { for (var k = 1; k <= steps; k++) t.queue.push((last + k) % 40); }
       else { t.queue = []; t.shown = target; t.dur = 0; }   // the Dungeon, a card: straight there
     }
@@ -1362,18 +1368,22 @@
   }
   window.addEventListener("resize", function () { if (board) board.W = 0; kick(); });
   function shift(el, to) { if (el.__at !== to) { el.__at = to; el.style.transform = to; } }
+  function nextHop(t) { t.from = t.shown; t.to = t.queue.shift(); t.start = t.next; t.dur = HOP_MS; }
   function tick(now) {
     var busy = false;
     if (board) {
       var moving = false, places = {};
       for (var seat in board.tokens) {
         var t = board.tokens[seat];
-        if (t.dur && now - t.start >= t.dur) {
+        // By the room's clock: a screen that heard late joins the walk where the others are.
+        while (t.dur && now - t.start >= t.dur) {
+          t.next = t.start + t.dur;
           t.shown = t.to; t.dur = 0; t.lift = 0;
           // Each hop pops; the last one lands; onto Jubilee, the coin.
           playSfx(t.to === 0 ? "coin" : t.queue.length ? "hop" : "land");
+          if (t.queue.length) nextHop(t);
         }
-        if (!t.dur && t.queue.length) { t.from = t.shown; t.to = t.queue.shift(); t.start = now; t.dur = HOP_MS; }
+        if (!t.dur && t.queue.length && now >= t.next) nextHop(t);
         var pos = t.shown, lift = 0;
         if (t.dur) {
           var k = Math.min(1, (now - t.start) / t.dur);

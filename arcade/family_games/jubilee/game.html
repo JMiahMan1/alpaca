@@ -2624,8 +2624,11 @@ $('jb-leave').innerHTML = ui('leave');
     window.setTimeout(function () { host.classList.remove('show'); host.innerHTML = ''; }, 1500);
   }
 
-  function queueHop(seat, from, to) {
-    state.hopQueue.push({ seat: seat, from: from, to: to, start: 0, dur: RM ? 90 : 290 });
+  /* The walk runs by the room's clock (walk_at), hop by hop like the TV's, so the piece is on the
+     same tile on every screen; a phone that heard late joins where the others are. */
+  var HOP_MS = RM ? 90 : 280;
+  function queueHop(seat, from, to, start) {
+    state.hopQueue.push({ seat: seat, from: from, to: to, start: start, dur: HOP_MS });
   }
 
   /* Floating "+$200" / "-$50" over a token. `delay` lets it wait for the walk to land. */
@@ -2721,7 +2724,6 @@ $('jb-leave').innerHTML = ui('leave');
 
   function startHop(h) {
     state.hopAnim = h;
-    h.start = performance.now();
   }
 
   function diffFx(prev, next) {
@@ -2738,13 +2740,17 @@ $('jb-leave').innerHTML = ui('leave');
         var steps = (p.position - old.position + 40) % 40;
         if (steps > 0 && steps <= 12 && !p.bankrupt) {
           // a normal dice move (2-12): hop tile by tile so everyone sees the walk
-          for (var s = 0; s < steps; s++) queueHop(seat, (old.position + s) % 40, (old.position + s + 1) % 40);
+          var begin = window.FamilyKit.clock.at(next.walk_at), late = state.hopQueue[state.hopQueue.length - 1] || state.hopAnim;
+          if (Math.abs(begin - performance.now()) > 4000) begin = performance.now();
+          if (late) begin = Math.max(begin, late.start + late.dur);
+          if (state.displayedPos[seat] === undefined) state.displayedPos[seat] = old.position;   // it waits there for its first hop
+          for (var s = 0; s < steps; s++) queueHop(seat, (old.position + s) % 40, (old.position + s + 1) % 40, begin + s * HOP_MS);
         } else if (steps !== 0) {
           state.displayedPos[seat] = p.position;
         }
         // floating cash delta over the player's token
         var delta = (p.cash || 0) - (old.cash || 0);
-        if (delta && !p.bankrupt) addCashPopup(seat, delta, steps > 0 && steps <= 12 ? Math.min(steps, 12) * 300 + 250 : 0);
+        if (delta && !p.bankrupt) addCashPopup(seat, delta, steps > 0 && steps <= 12 ? steps * HOP_MS + 400 : 0);
       });
     }
     // log cues
@@ -3083,7 +3089,7 @@ $('jb-leave').innerHTML = ui('leave');
   var pollFails = 0;
   function poll() {
     if (!state.code) return;
-    var asked = state.code;
+    var asked = state.code, sent = Date.now();
     fetch('/api/jubilee/rooms/' + encodeURIComponent(asked) + '?player_id=' + encodeURIComponent(state.pid), { cache: 'no-store' })
       .then(function (r) { return r.json(); })
       .then(function (out) {
@@ -3094,6 +3100,7 @@ $('jb-leave').innerHTML = ui('leave');
           return;
         }
         pollFails = 0;
+        window.FamilyKit.clock.note(out.room.server_time, sent);
         applyState(out.room);
       })
       .catch(function () { pollFails++; });
@@ -3148,7 +3155,10 @@ $('jb-leave').innerHTML = ui('leave');
     lastFrame = t;
     drawBg(t / 1000);
     // hops
-    if (!state.hopAnim && state.hopQueue.length) startHop(state.hopQueue.shift());
+    while (!state.hopAnim && state.hopQueue.length && t >= state.hopQueue[0].start) {
+      if (state.hopQueue.length > 1 && t >= state.hopQueue[1].start) state.displayedPos[state.hopQueue[0].seat] = state.hopQueue.shift().to;
+      else startHop(state.hopQueue.shift());
+    }
     if (state.hopAnim) {
       var h = state.hopAnim;
       var k = Math.min(1, (t - h.start) / h.dur);
@@ -3156,7 +3166,7 @@ $('jb-leave').innerHTML = ui('leave');
       // arc up, squash on take-off and landing, stretch at the top
       h.lift = Math.sin(Math.PI * k) * 30;
       h.squash = k < 0.15 ? 1 - (0.15 - k) * 1.6 : (k > 0.85 ? 1 - (k - 0.85) * 1.6 : 1 + Math.sin(Math.PI * k) * 0.08);
-      state.displayedPos[h.seat] = h.from + easeOutCubic(k);
+      state.displayedPos[h.seat] = h.from + (k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2);
       if (k >= 1) {
         state.displayedPos[h.seat] = h.to;
         state.hopAnim = null;

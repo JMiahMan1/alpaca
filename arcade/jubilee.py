@@ -3264,6 +3264,19 @@ def _space_snapshot(room: dict[str, Any], index: int) -> dict[str, Any]:
     return out
 
 
+#: From a piece's new place being known to its first hop: time for every screen to hear of it.
+WALK_LEAD_SECONDS = 0.35
+
+
+def _walk_at(room: dict[str, Any], now: float) -> float:
+    """When the latest walk begins, by the server's clock. The TV and the phones all play a walk
+    against this moment, so a piece is on the same tile everywhere at the same time."""
+    places = [p["position"] for p in room["players"]]
+    if room.get("walk_places") != places:
+        room["walk_places"], room["walk_at"] = places, now + WALK_LEAD_SECONDS
+    return float(room["walk_at"])
+
+
 def _snapshot_unlocked(room: dict[str, Any], player_id: Any = None, stage: bool = False) -> dict[str, Any]:
     now = time.time()
     seat = _find_seat(room, player_id)
@@ -3425,6 +3438,7 @@ def _snapshot_unlocked(room: dict[str, Any], player_id: Any = None, stage: bool 
         "result": room["result"],
         "bankruptcies": int(room["bankruptcies"]),
         "server_time": now,
+        "walk_at": _walk_at(room, now),
         "updated_at": room["updated_at"],
     }
 

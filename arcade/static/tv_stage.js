@@ -60,6 +60,24 @@
     r.send(body ? JSON.stringify(body) : null);
   };
 
+  /* The room's clock as this screen sees it: the offset of the quickest recent answers, so what the server
+     says happens "at" a moment happens at that moment on every screen. */
+  var seen = [];
+  S.clock = {
+    note: function (serverTime, sent) {
+      var got = Date.now();
+      if (!serverTime) return;
+      seen.push({ rtt: got - sent, off: serverTime * 1000 - (sent + got) / 2 });
+      if (seen.length > 30) seen.shift();
+    },
+    /* A server moment on performance.now()'s scale (now, when no answer has come yet). */
+    at: function (serverSeconds) {
+      if (!seen.length || !serverSeconds) return performance.now();
+      var best = seen.reduce(function (a, b) { return b.rtt < a.rtt ? b : a; });
+      return performance.now() + serverSeconds * 1000 - best.off - Date.now();
+    }
+  };
+
   /* Told at once: the server answers when something in the room changed, so the TV and every phone show
      it together instead of each finding out at its next look. A newer watch ends the one before. */
   var watch = 0;
