@@ -14,8 +14,8 @@ The app package:
   - Only addresses of the configured server are opened.
 """
 
-import hashlib
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -296,9 +296,7 @@ Description: Family Games TV - Parable Party and Jubilee!
 """
         control_path.write_text(control_content, encoding="utf-8")
 
-        control_tar_gz_path = build_dir / "control.tar.gz"
         # control.tar.gz - deterministic gzip with fixed tar metadata
-        control_tar_gz_path = build_dir / "control.tar.gz"
         control_tar_buf = io.BytesIO()
         fixed_mtime = 0
         with tarfile.open(fileobj=control_tar_buf, mode="w") as tar:

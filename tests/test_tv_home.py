@@ -6,7 +6,14 @@ and an ended room, using a real browser with the own_service marker.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import io
+import json
+import subprocess
+import tarfile
 import threading
+from pathlib import Path
 
 import pytest
 from playwright.sync_api import sync_playwright
@@ -74,10 +81,8 @@ def test_tv_home_with_party_room(page, arcade_server):
         found = any(code_clean in c for c in codes)
         assert found, f"Expected room code {code_clean} in {codes}"
     finally:
-        try:
+        with contextlib.suppress(Exception):
             party.end_room(code, admin=True)
-        except Exception:
-            pass
 
 
 def test_tv_home_with_jubilee_room(page, arcade_server):
@@ -97,19 +102,16 @@ def test_tv_home_multiple_rooms(page, arcade_server):
     """With multiple active rooms, a list should be shown."""
     from arcade import party
 
-    party_code = party.create_or_join_room(name="p1", initials="P1")
-    jubilee_result = jubilee.create_room({"name": "j1", "initials": "J1", "token": "ark"})
-    jubilee_code = jubilee_result["room"]["code"]
+    party.create_or_join_room(name="p1", initials="P1")
+    jubilee.create_room({"name": "j1", "initials": "J1", "token": "ark"})
     try:
         page.goto(arcade_server + "/tv-home")
         page.wait_for_selector("#room-list li")
         lis = page.locator("#room-list li")
         assert lis.count() >= 2, f"Expected at least 2 rooms, got {lis.count()}"
     finally:
-        try:
-            party.end_room(party_code, admin=True)
-        except Exception:
-            pass
+        with contextlib.suppress(Exception):
+            party.end_room("p1", admin=True)
         jubilee._clear_rooms()
 
 
@@ -132,19 +134,11 @@ def test_tv_home_ended_room(page, arcade_server):
         assert page.locator("#waiting").is_visible()
         assert page.locator("#game").is_hidden()
     finally:
-        try:
+        with contextlib.suppress(Exception):
             party.end_room(code, admin=True)
-        except Exception:
-            pass
 
 
 # ---- IPK build tests ----
-
-import hashlib
-import subprocess
-import tarfile
-import io
-from pathlib import Path
 
 
 def _run_build():
@@ -189,21 +183,20 @@ def test_ipk_unpacked_and_checked():
 
     # Check data.tar.gz contents
     data_tar = members["data.tar.gz"]
-    tf = tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:gz")
-    names = {m.name for m in tf.getmembers()}
-    assert "debian-binary" in names
-    assert "opt/alt/web/family-games/index.html" in names
-    assert "opt/alt/web/family-games/appinfo.json" in names
-    assert "opt/alt/web/family-games/icons/icon.xpm" in names
+    with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:gz") as tf:
+        names = {m.name for m in tf.getmembers()}
+        assert "debian-binary" in names
+        assert "opt/alt/web/family-games/index.html" in names
+        assert "opt/alt/web/family-games/appinfo.json" in names
+        assert "opt/alt/web/family-games/icons/icon.xpm" in names
 
-    # Check appinfo.json
-    appinfo_data = tf.extractfile("opt/alt/web/family-games/appinfo.json").read()
-    import json as _json
-    appinfo = _json.loads(appinfo_data)
-    assert appinfo["type"] == "web"
-    assert appinfo["handleRelaunch"] is True
-    assert appinfo["disableBackHistoryAPI"] is True
-    assert appinfo["resolution"] == "1920x1080"
+        # Check appinfo.json
+        appinfo_data = tf.extractfile("opt/alt/web/family-games/appinfo.json").read()
+        appinfo = json.loads(appinfo_data)
+        assert appinfo["type"] == "web"
+        assert appinfo["handleRelaunch"] is True
+        assert appinfo["disableBackHistoryAPI"] is True
+        assert appinfo["resolution"] == "1920x1080"
 
 
 def test_ipk_deterministic():

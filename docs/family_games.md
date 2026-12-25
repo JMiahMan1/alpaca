@@ -101,7 +101,11 @@ This document covers the family game hub, Checkers, Jubilee!, and the TV party g
 `scripts/build_webos_app.py` builds an installable `.ipk` file in plain Python, without LG's tools:
 
 ```
-python scripts/build_webos_app.py [SERVER_ADDR]
+WEBOS_SERVER_ADDR=http://localhost:5001 python scripts/build_webos_app.py
+```
+or:
+```
+python scripts/build_webos_app.py http://localhost:5001/tv-home
 ```
 
 The app package contains:
@@ -115,7 +119,7 @@ Installing on webOS via Developer Mode:
 1. Enable Developer Mode on the LG TV (Settings > General > About This TV > OK five times > Developer Mode app).
 2. Connect over the network: `ares-setup-device --add webos-tv <TV_IP>` (port `9922`).
 3. Set the device to user `prisoner` (the webOS Developer Mode account).
-4. Extend the Developer Mode time limit — if it expires, LG removes the app.
+4. Extend the Developer Mode time limit; if it expires, LG removes the app.
 5. Install: `ares-install --device webos-tv data/family-games.ipk`
 6. Launch: `ares-launch --device webos-tv com.alpaca.familygames`
 
