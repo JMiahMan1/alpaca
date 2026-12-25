@@ -4253,6 +4253,11 @@ def curator_proxy_api(sub: str):
                 for key in ("group", "from", "to", "model", "provider", "project"):
                     if key in request.args:
                         params[key] = request.args[key]
+            # Forward the work tally's query parameters.
+            if sub in ("work", "work/finished"):
+                for key in ("by", "from", "to", "project", "tz", "limit"):
+                    if key in request.args:
+                        params[key] = request.args[key]
             # Forward the harness selector and working-directory filter for the
             # harness session reads. ``harness`` must be a known name and ``cwd``
             # a plain path (no traversal); the curator service re-validates both.
