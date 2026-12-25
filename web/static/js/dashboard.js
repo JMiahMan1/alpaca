@@ -484,6 +484,36 @@ document.addEventListener('DOMContentLoaded', () => {
     // A seed of -1 asks the engine for a random one and it never tells us which,
     // so a good image cannot be reproduced. Roll it here instead: every result
     // then carries the exact seed that produced it.
+    // Ask for a picture, with a Stop button beside `button` for as long as it is being made. Leaving the
+    // page stops it too: otherwise the cards draw on for minutes for nobody.
+    async function askForPicture(url, options, button) {
+        const name = `page-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        const stop = document.createElement('button');
+        stop.type = 'button';
+        stop.className = 'btn btn-outline-danger btn-auto sd-stop-btn';
+        stop.textContent = 'Stop';
+        const leave = () => navigator.sendBeacon(`/api/stop/${name}`);
+        stop.addEventListener('click', async () => {
+            stop.disabled = true;
+            stop.textContent = 'Stopping...';
+            try {
+                const res = await fetch(`/api/stop/${name}`, { method: 'POST' });
+                if (!res.ok) throw new Error('not stopped');
+            } catch {
+                stop.disabled = false;
+                stop.textContent = 'Could not stop it. Try again';
+            }
+        });
+        button.after(stop);
+        window.addEventListener('pagehide', leave);
+        try {
+            return await fetch(url, { ...options, headers: { ...options.headers, 'X-Stop-Name': name } });
+        } finally {
+            window.removeEventListener('pagehide', leave);
+            stop.remove();
+        }
+    }
+
     function resolveSdSeed(rawValue) {
         const parsed = parseInt(rawValue, 10);
         if (Number.isInteger(parsed) && parsed >= 0) return parsed;
@@ -1447,11 +1477,11 @@ document.addEventListener('DOMContentLoaded', () => {
             flyerStatus.textContent = '🚀 Generating flyer graphic with QR Code embedding...';
             flyerGenBtn.disabled = true;
             try {
-                const res = await fetch('/api/sd/generate', {
+                const res = await askForPicture('/api/sd/generate', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload),
-                });
+                }, flyerGenBtn);
                 const data = await res.json();
                 if (res.ok && data.data) {
                     data.data.forEach(item => renderSDResultCard(item, sdResults, 'flyer', { seed: flyerSeed, prompt }));
@@ -2227,7 +2257,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     const seconds = Math.round((Date.now() - progressStart) / 1000);
                     if (sdRecipeStatus) sdRecipeStatus.textContent = `${recipe.label} - rendering… ${seconds}s`;
                 }, 1000);
-                const res = await fetch('/api/sd/edit', { method: 'POST', body: fd });
+                const res = await askForPicture('/api/sd/edit', { method: 'POST', body: fd }, sdRecipeBtn);
                 const data = await res.json();
                 if (!res.ok || !data.data) {
                     throw new Error(data.error || data.detail || `${recipe.label} failed`);
@@ -2309,7 +2339,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     ? `Editing ${prepared.length} images…`
                     : 'Editing image…';
 
-                const res = await fetch('/api/sd/edit', { method: 'POST', body: fd });
+                const res = await askForPicture('/api/sd/edit', { method: 'POST', body: fd }, sdEditBtn);
                 const data = await res.json();
                 if (res.ok && data.data) {
                     data.data.forEach(item => renderSDResultCard(item, sdResults, 'photo_edit', { prompt }));
@@ -2376,11 +2406,11 @@ document.addEventListener('DOMContentLoaded', () => {
             sdGenStatus.textContent = 'Generating image (this can take a while)...';
             sdGenBtn.disabled = true;
             try {
-                const res = await fetch('/api/sd/generate', {
+                const res = await askForPicture('/api/sd/generate', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload),
-                });
+                }, sdGenBtn);
                 const data = await res.json();
                 if (res.ok && data.data) {
                     data.data.forEach(item => renderSDResultCard(item, sdResults, 'generation', { seed, prompt }));

@@ -75,6 +75,7 @@ The curator runs as the `alpaca-curator` compose service (`Dockerfile.curator`, 
 | `GET /api/routes` | The persisted catalog. |
 | `GET /api/route-health` | Sanitized text and tool-call probe state per route, with reset time. |
 | `GET /api/provider-status` | Per-provider route and probe health, registered accounts (redacted, never a key value), and vision caveats. |
+| `GET /api/models/ratings?period=7|30|all&kind=all|writer|reviewer|fastest|allround` | Read-only model ratings over a period: output tokens per second, median time to finish a job, finished jobs, share of work accepted without fixes (accuracy), share finished with all checks passing (completeness), confirmed reviewer findings, and an all-round score, plus the best writer, reviewer, fastest, and all-round model. One query per table, not one per model. Unknown values are ``unknown``, never zero. Models with fewer than `MIN_JOBS_TO_WIN` finished jobs are listed but cannot win. |
 | `POST /api/catalog/refresh` | Rediscover OpenCode, online-provider, and local routes. |
 | `POST /api/curate` | A ranked selection for a `Constraints` body; unknown fields are rejected. An optional `lane` is echoed back, never ranked on. Never launches a harness or spends. |
 | `POST /api/routes/{route_id}/probe` | Probe one route now. Optional body `{"tier": "text"|"tool_call"|"both"}` (default `tool_call`); 404 for an unknown route, 503 when no probe runner or harness is configured. Returns the refreshed, redacted health row. |
@@ -530,6 +531,21 @@ Requires normal token auth (`Authorization: Bearer <CURATOR_TOKEN>`).
 
 Target: roster build **under 200 ms** with 1,200 routes and 50,000 attempts; text form **under 50 ms** within 6,000 chars. Measured in `test_performance_under_load` (currently 300 ms with 1,200 routes, no attempts inserted — target not yet met).
 
+### 5.4 Model ratings from live jobs
+
+`curator/model_stats.py` rates each model over a period (7 days, 30 days, all) from finished live jobs:
+
+- output tokens per second (output tokens divided by seconds spent on finished attempts)
+- median time to finish a job
+- finished jobs
+- accuracy: share of finished work accepted without fixes (latest review committed and no issue-finding review on the job)
+- completeness: share of finished work where all checks passed (latest review committed)
+- for reviewers, the findings that were confirmed (an issue-finding review that is the final word on the job)
+
+A job that several models worked on counts for each by its share of the kept work (output tokens), not in full. Interrupted attempts and provider limits never count against a model. Unknown values are reported as `unknown`, never zero. The attempt counting is reused from `curator/scoring.py` (`job_track_record`) instead of being copied.
+
+Winners (best writer, best reviewer, fastest, best all round), each with the number of jobs behind it (jobs worked), are served by `GET /api/models/ratings?period=...&kind=...`. A model with fewer than `MIN_JOBS_TO_WIN` finished jobs is listed but cannot win; eligibility uses the number of jobs worked, not the share-weighted `finished_jobs` value. The all-round score is `0.5 * accuracy + 0.3 * speed + 0.2 * review`, each component 0-100: accuracy is finished work accepted without fixes, speed is faster-than-or-equal to the typical finish time, and review is the share of the model's issue findings that were confirmed. A model whose any component is unknown cannot win all round.
+
 ## 6. Routing policy and fallback
 
 ### 6.1 Selection order
@@ -875,6 +891,10 @@ Review outcomes are `accepted`, `send_back`, or `rejected`. A send-back includes
 in its own session. When it was cut off (time limit, provider limit), the next reviewer goes on in that session
 instead of reading everything again (`AI_REVIEW_CONTINUED`), unless the session is too large for its model.
 Sessions of an earlier round are never continued: they judged other code.
+**Lost abilities detection:** The review prompt includes any "Lost tests" (test functions removed from the diff) or
+new `display:none` / `visibility:hidden` CSS rules with their selectors (a hide declaration added by the diff, not
+one already present). If an approval does not mention each such entry, the same reviewer is asked once more in its
+own session to justify or address it before acceptance.
 
 ### 11.2 Merge and deployment
 

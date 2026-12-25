@@ -318,6 +318,9 @@ def get_proxy_headers(extra_headers: dict[str, str] | None = None) -> dict[str, 
     # A job or tool that says it can wait is also background work for the model behind this page.
     if has_request_context() and request.headers.get("X-Priority"):
         headers.setdefault("X-Priority", request.headers["X-Priority"])
+    # Lets the page stop what it asked for (see /api/stop).
+    if has_request_context() and request.headers.get("X-Stop-Name"):
+        headers.setdefault("X-Stop-Name", request.headers["X-Stop-Name"])
     key = os.environ.get("ALPACA_API_KEY", "").strip()
     if key:
         headers.setdefault("Authorization", f"Bearer {key}")
@@ -3273,6 +3276,20 @@ def _with_qr_codes(answer: dict, qr_text: str, position: str, label: str) -> dic
                 app.logger.warning("QR code not added: %s", exc)
                 answer["qr_error"] = f"The QR code could not be added: {exc}"
     return answer
+
+
+@app.route("/api/stop/<name>", methods=["POST"])
+def stop_api(name: str):
+    """The Stop button, or the page being closed: end the request sent with this name in ``X-Stop-Name``."""
+    import httpx
+
+    if not re.fullmatch(r"[A-Za-z0-9-]{8,100}", name):
+        return jsonify({"error": "Not a name of a request."}), 400
+    try:
+        resp = httpx.post(f"{PROXY_URL}/admin/stop/{name}", headers=get_proxy_headers(), timeout=10.0)
+        return jsonify(resp.json()), resp.status_code
+    except Exception as e:
+        return jsonify({"error": f"It could not be stopped: {e}"}), 502
 
 
 @app.route("/api/sd/generate", methods=["POST"])
