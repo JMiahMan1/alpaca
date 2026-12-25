@@ -67,6 +67,18 @@ def test_tv_home_no_rooms(page, arcade_server):
     assert page.locator("#game").is_hidden()
 
 
+def test_tv_home_idle_shows_scan_code(page, arcade_server):
+    """Idle waiting screen shows a scannable join code/QR, never a stuck 'unknown'."""
+    page.goto(arcade_server + "/tv-home")
+    # The QR box appears with a resolvable join target (the arcade's own address).
+    page.wait_for_selector("#join-qr:not([hidden])")
+    assert page.locator("#join-code").is_hidden(), "'Code: unknown' must not stay when a join URL exists"
+    src = page.locator("#join-qr-img").get_attribute("src") or ""
+    assert "join.svg" in src, f"Expected the join QR image, got {src!r}"
+    url_text = page.locator("#join-url").inner_text().strip()
+    assert url_text and url_text != "unknown", f"Expected a readable join URL, got {url_text!r}"
+
+
 def test_tv_home_with_party_room(page, arcade_server):
     """With one active Parable Party room, the page auto-opens it."""
     from arcade import party
@@ -84,14 +96,39 @@ def test_tv_home_with_party_room(page, arcade_server):
 
 
 def test_tv_home_with_jubilee_room(page, arcade_server):
-    """With one active Jubilee room, the page opens it on the Jubilee TV page."""
+    """A single Jubilee room auto-opens with the frame on the Jubilee TV page."""
     jubilee.create_room({"name": "test-player", "initials": "TP", "token": "ark"})
     try:
         page.goto(arcade_server + "/tv-home")
-        # Auto-open should navigate to the Jubilee TV page.
         page.wait_for_selector("#game")
         assert page.locator("#game").is_visible()
+        src = page.locator("#game").get_attribute("src") or ""
+        assert src.startswith("/jubilee/tv/"), f"Expected /jubilee/tv/<code>, got {src!r}"
     finally:
+        jubilee._clear_rooms()
+
+
+def test_tv_home_second_room_keeps_game_open(page, arcade_server):
+    """A second room appearing while a game is open must not hide the running game."""
+    from arcade import party
+
+    result = party.create_or_join_room(name="p1", initials="P1")
+    party_code = result["room"]["code"]
+    try:
+        page.goto(arcade_server + "/tv-home")
+        page.wait_for_selector("#game")
+        assert page.locator("#game").is_visible()
+        src_before = page.locator("#game").get_attribute("src") or ""
+
+        # A second room appears; the running game stays on screen.
+        jubilee.create_room({"name": "j1", "initials": "J1", "token": "ark"})
+        page.wait_for_timeout(3000)  # longer than the 2 s poll
+        assert page.locator("#game").is_visible(), "A second room must not hide a running game"
+        src_after = page.locator("#game").get_attribute("src") or ""
+        assert src_after == src_before, f"Game frame changed: {src_before!r} -> {src_after!r}"
+    finally:
+        with contextlib.suppress(Exception):
+            party.end_room(party_code, admin=True)
         jubilee._clear_rooms()
 
 

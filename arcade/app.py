@@ -2044,7 +2044,20 @@ def api_tv_home_rooms():
             entry = dict(r)
             entry["game"] = "party"
             rooms.append(entry)
-    return jsonify({"rooms": rooms})
+    return jsonify({"rooms": rooms, "join_url": _public_base_url()})
+
+
+@app.route("/api/tv-home/join.svg", methods=["GET"])
+def api_tv_home_join_qr():
+    """QR code pointing at this arcade, so a phone can scan and start a game."""
+    try:
+        import segno
+    except ImportError:
+        return Response(status=404)
+    url = _public_base_url()
+    buf = io.BytesIO()
+    segno.make(url, error="m").save(buf, kind="svg", scale=10, border=2, dark="#120a26", light="#ffffff", xmldecl=False)
+    return Response(buf.getvalue(), mimetype="image/svg+xml", headers={"Cache-Control": "no-store"})
 
 
 @app.route("/join/<code>", methods=["GET"])
