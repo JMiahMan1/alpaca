@@ -42,6 +42,7 @@
   let awake = false, lock = null;
   function stayAwake(on) {
     if (on !== undefined) awake = on;
+    if (window.FamilyGamesApp) return window.FamilyGamesApp.stayAwake(awake);
     if (!awake) {
       if (lock) lock.release().catch(() => {});
       lock = null;
@@ -54,6 +55,11 @@
   /* Invite somebody: the phone's own share sheet (chat, messages, mail...); where there is none, the link is
      copied. Resolves to "shared", "copied", "" (closed again) or "failed". */
   async function share(url, title) {
+    // A page inside the Android app has no share sheet of its own; the app opens the phone's.
+    if (window.FamilyGamesApp) {
+      window.FamilyGamesApp.share(url, title || "");
+      return "shared";
+    }
     if (navigator.share) {
       try {
         await navigator.share({ title, url });

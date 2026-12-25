@@ -112,7 +112,9 @@ def main():
     if not server_addr:
         print("Error: WEBOS_SERVER_ADDR not set and no build-time address given.", file=sys.stderr)
         sys.exit(1)
-    server_addr = server_addr.rstrip("/")
+    # The server's address; that of its TV page means the same. A build with the page's address asked
+    # for /tv-home/api/... and could never reach the server.
+    server_addr = server_addr.rstrip("/").removesuffix("/tv-home").rstrip("/")
 
     # Use a temp directory for all build artifacts so nothing touches the
     # arcade source tree.

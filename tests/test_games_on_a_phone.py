@@ -109,3 +109,19 @@ def test_one_box_takes_the_code_of_every_game(client, monkeypatch):
     assert client.get("/api/games/by-code/QQQQ").status_code == 404
     checkers._rooms.pop(code, None)
     assert [client.get("/api/games/by-code/QQQQ").status_code for _ in range(20)][-1] == 429, "no guessing"
+
+
+def test_the_android_app_is_offered_only_where_it_helps(client, monkeypatch):
+    phone, app = "Mozilla/5.0 (Linux; Android 14) Chrome/130 Mobile", "Mozilla/5.0 (Linux; Android 14) Chrome/130 FamilyGamesApp/3"
+    page = lambda agent: client.get("/games", headers={"User-Agent": agent}).get_data(as_text=True)  # noqa: E731
+    assert "Get the Android app" not in page(phone), "no address, no offer"
+    monkeypatch.setenv("FAMILY_GAMES_APK_URL", "https://example.org/games.apk")
+    assert 'href="https://example.org/games.apk"' in page(phone)
+    assert "Get the Android app" not in page(app) and "Get the Android app" not in page("Mozilla/5.0 (iPhone)")
+
+
+def test_invitations_open_in_the_app_once_its_key_is_known(client, monkeypatch):
+    monkeypatch.delenv("FAMILY_GAMES_APP_CERT", raising=False)
+    assert client.get("/.well-known/assetlinks.json").get_json() == []
+    monkeypatch.setenv("FAMILY_GAMES_APP_CERT", ":".join(["ab"] * 32))
+    assert client.get("/.well-known/assetlinks.json").get_json()[0]["target"]["package_name"] == "com.jarvis.familygames"
