@@ -902,7 +902,9 @@ def phone_home_page():
             "picture": f"/static/tv/{on_tv}.svg" if on_tv else f"/play/{slug}/icon.svg?bare=1",
             "slug": slug, "title": card["title"], "tagline": card.get("tagline", ""), "ages": meta.get("ages") or "4+",
             "who": "1 player" if players == "1" else f"{players.replace('-', ' to ')} players", "start": start, "end": end})
-    return render_template("phone_home.html", shelves=(
+    ua = request.headers.get("User-Agent", "")
+    offer = os.environ.get("FAMILY_GAMES_APK_URL", "") if "Android" in ua and "FamilyGamesApp/" not in ua else ""
+    return render_template("phone_home.html", app_url=offer, shelves=(
         ("Play together", "big", shelves[True]), ("Play on your own", "small", shelves[False])))
 
 
@@ -918,6 +920,18 @@ def phone_home_manifest():
     })
     resp.mimetype = "application/manifest+json"
     return resp
+
+
+@app.route("/.well-known/assetlinks.json", methods=["GET"])
+def android_app_links():
+    """Lets the Family Games app open invitations by itself. ``FAMILY_GAMES_APP_CERT`` is the public
+    SHA-256 fingerprint of the key the app is signed with; without it links open in the browser."""
+    cert = os.environ.get("FAMILY_GAMES_APP_CERT", "").strip().upper()
+    if not re.fullmatch(r"([0-9A-F]{2}:){31}[0-9A-F]{2}", cert):
+        return jsonify([])
+    return jsonify([{"relation": ["delegate_permission/common.handle_all_urls"],
+                     "target": {"namespace": "android_app", "package_name": "com.jarvis.familygames",
+                                "sha256_cert_fingerprints": [cert]}}])
 
 
 @app.route("/games/icon.svg", methods=["GET"])

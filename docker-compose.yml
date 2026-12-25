@@ -530,6 +530,10 @@ services:
       # the app relays through its gateway). Prefer the Jarvis gateway: it is the
       # reachable front door. Set both in .env; the secret is SharedLLM's
       # INTERNAL_SECRET and acts as the household, not an administrator.
+      # The Family Games Android app: where to get it, and its signing key's public fingerprint
+      # (invitations then open in the app by themselves). Both empty: no offer, links stay in the browser.
+      FAMILY_GAMES_APK_URL: "${FAMILY_GAMES_APK_URL:-}"
+      FAMILY_GAMES_APP_CERT: "${FAMILY_GAMES_APP_CERT:-}"
       JARVIS_GATEWAY_URL: "${JARVIS_GATEWAY_URL:-}"
       JARVIS_INTERNAL_SECRET: "${JARVIS_INTERNAL_SECRET:-}"
       EXECUTION_SVC_URL: "${EXECUTION_SVC_URL:-}"

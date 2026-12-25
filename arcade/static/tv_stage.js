@@ -202,14 +202,18 @@
   /* A game goes back to the TV home, the TV home asks the app to close. */
   /* A game is on the screen: keep it lit. The LG app hears it and answers the TV (build_webos_app.py);
      Samsung and other browsers have a call of their own. Every game page says it with each look at its room. */
-  var said = 0, lock = null;
+  var said = 0, lock = null, over = 0;
   S.playing = function () {
     var now = new Date().getTime();
     if (now - said < 30000) return;
     said = now;
     try { window.top.postMessage({ familyGames: "playing" }, "*"); } catch (e) { /* not in an app */ }
     try {
-      if (window.webapis && webapis.appcommon) webapis.appcommon.setScreenSaver(webapis.appcommon.AppCommonScreenSaverState.SCREEN_SAVER_OFF);
+      if (window.FamilyGamesApp) {  // the Android app: lit while a game says so, the menu may rest
+        window.FamilyGamesApp.stayAwake(true);
+        clearTimeout(over);
+        over = setTimeout(function () { window.FamilyGamesApp.stayAwake(false); }, 120000);
+      } else if (window.webapis && webapis.appcommon) webapis.appcommon.setScreenSaver(webapis.appcommon.AppCommonScreenSaverState.SCREEN_SAVER_OFF);
       else if (navigator.wakeLock && !document.hidden && (!lock || lock.released)) navigator.wakeLock.request("screen").then(function (l) { lock = l; }, function () {});
     } catch (e) { /* this TV has neither */ }
   };
