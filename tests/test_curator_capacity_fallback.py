@@ -527,6 +527,40 @@ def test_a_job_never_waits_for_a_remote_route(
     assert store.fetchall("SELECT * FROM leases WHERE owner_id=?", (job_id,)) == []
 
 
+@pytest.mark.parametrize("faster", [True, False])
+def test_a_local_model_that_is_faster_starts_although_an_online_one_is_free(store, tmp_path, monkeypatch, faster):
+    from curator.scoring import TrackRecord, track_key
+
+    monkeypatch.chdir(tmp_path)
+    worktree = init_worktree(tmp_path / "wt")
+    launched: list[str] = []
+
+    def launcher(*args, **kwargs):
+        launched.append(next(a.native_id for a in (*args, *kwargs.values()) if hasattr(a, "native_id")))
+        raise RuntimeError("stop here: only the choice of route is under test")
+
+    record = {"jobs": 5, "finished": 5, "judged": 5, "passed": 4}
+    monkeypatch.setattr("curator.supervisor.job_track_record", lambda _store: {
+        track_key(CAPABLE_LOCAL): TrackRecord(track_key(CAPABLE_LOCAL), minutes=50 if faster else 5000, **record),
+        track_key(REQ): TrackRecord(track_key(REQ), minutes=500, **record),
+    })
+    leases = LeaseManager(store)
+    leases.set_capacity("account:provA", 1)
+    leases.set_capacity("local:single-gpu", 1)
+    remote = route_row(REQ, concurrency_group="account:provA")
+    local = local_route_row(CAPABLE_LOCAL, concurrency_group="local:single-gpu")
+    seed_route(store, remote["id"], native_id=REQ)
+    seed_route(store, local["id"], native_id=CAPABLE_LOCAL)
+    supervisor = SupervisorFor(store, FakeHarness(worktree=worktree), launcher, Clock(), leases)
+    brief = tmp_path / "brief.md"
+    brief.write_text("fix the parser\n", encoding="utf-8")
+    job_id = supervisor.create_job(worktree=worktree, brief_path=str(brief), kind="backend_agentic")
+    with contextlib.suppress(RuntimeError):
+        supervisor.run(job_id, selection_for([local, remote]))
+    started = [e["payload"]["native_id"] for e in store.events(job_id) if e["type"] == "ATTEMPT_STARTED"]
+    assert (started or launched)[0] == (CAPABLE_LOCAL if faster else REQ)
+
+
 @pytest.mark.parametrize("answers", [True, False])
 def test_every_free_model_is_asked_again_before_the_local_one(store, tmp_path, monkeypatch, answers):
     monkeypatch.chdir(tmp_path)
