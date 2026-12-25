@@ -343,17 +343,12 @@ retried more than once a day. Setting it to
 `CURATOR_FREE_TIER_ACCOUNTS=google,groq,cloudflare,huggingface` matches the
 confirmed no-billing accounts.
 
-The service runs a daemon thread named `curator-availability` from the app
-lifespan when `CURATOR_AVAILABILITY_S` is above 0. The default is off: its
-checks are not yet limited by each account's daily allowance, so on small free
-accounts they would use up what jobs need. It keeps a live availability table for every free or
-free-tier model of every provider: direct checks of open models every 15
-minutes (5 while a job waits), closed ones at their known reset time, spread
-across providers so none gets a burst (at most 3 checks per provider per
-cycle, one check per account quota group), a full model-list refresh every 6
-hours, and `slow` marking after two failures in a row. Real job results update
-the table at once: success opens the route, a 429 closes it until reset. When
-a closed model opens, queued jobs waiting on it are re-eligible immediately.
+The service runs a daemon thread named `curator-availability`. Once a minute (`CURATOR_AVAILABILITY_S`,
+0 is off) it asks the free models that are cooling down one short question, after 1, 2, 4 and 8 minutes:
+most cooldowns are guesses, and even a stated one can end early. No refusal keeps a model out for more than
+15 minutes. An answer ends the cooldown at once and wakes the queued jobs that can use the model. Open models
+are not asked, that would only spend what jobs need. Models never asked before are asked once, and the model
+lists are read again every 6 hours.
 `GET /api/provider-overview` returns one line per configured provider: status
 (`open_now`, `closed_until`, `slow`, `paid_only`, `unknown`), last direct
 check, answer, next check time (all timestamps are Unix seconds), and route
@@ -1582,7 +1577,7 @@ When an attempt commits work but post-commit verification fails, the supervisor
 already gives the same session a bounded in-session fix-up (existing behavior).
 If the failure still remains and the attempt falls through to another route, the
 supervisor now counts post-commit verification failures per commit. After
-`CURATOR_MAX_VERIFICATION_FAILURES` failures for the same commit (default 2,
+`CURATOR_MAX_VERIFICATION_FAILURES` failures for the same commit (default 5,
 minimum 1), it stops rerouting to more models, marks the job `needs_human`, and
 emits durable `VERIFICATION_FAILED` and `VERIFICATION_CIRCUIT_BREAKER` events
 with the verification reasons, commit, count, and limit. `ROUTE_FALLTHROUGH`

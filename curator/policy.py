@@ -530,8 +530,10 @@ def eligible_free_routes(
             )
             continue
         checked_at = state.tool_at if required_tier == "tool_call" else state.text_at
-        if tier_state in {"quota_exhausted", "capacity_limited", "unavailable"} and (
-            checked_at is None or (time.time() if now_epoch is None else now_epoch) - checked_at > MAX_COOLDOWN_S
+        if tier_state in {"quota_exhausted", "capacity_limited", "paid_only", "unavailable"} and (
+            checked_at is None
+            or (time.time() if now_epoch is None else now_epoch) - checked_at > MAX_COOLDOWN_S
+            or (state.text_state == "ok" and (state.text_at or 0.0) > checked_at)
         ):
             tier_state = "unknown"  # Old news: such a refusal passes, so the model is tried again.
         if tier_state in {"quota_exhausted", "capacity_limited", "paid_only", "safety_blocked", "too_large", "unavailable"}:
