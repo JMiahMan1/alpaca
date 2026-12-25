@@ -258,6 +258,9 @@ def test_ipk_unpacked_and_checked():
     assert set(files) == expected, sorted(files)
     assert not any(name.startswith("opt/") for name in files), "nothing belongs under opt/"
 
+    page = files[f"usr/palm/applications/{APP_ID}/index.html"].decode()
+    assert 'var SERVER = "http://localhost:5001";' in page, "the server's address, not that of its TV page"
+
     # The icons are real PNGs of the right sizes (80x80 and 130x130).
     from PIL import Image
     for name, size in ((f"usr/palm/applications/{APP_ID}/icon.png", 80),
