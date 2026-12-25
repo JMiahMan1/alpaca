@@ -403,6 +403,12 @@ def _roughly(target: Image.Image, here: tuple, new: Image.Image, there: tuple) -
     old_beard = cv2.dilate(_beard(np.asarray(target), here), _round(between / 8)).astype(np.float32)
     gone = np.maximum(gone, cv2.GaussianBlur(old_beard, (0, 0), between / 30)[..., None])
     # A cheek in full sun would shine beside a face that was photographed indoors.
+    # A neck is no lighter than the face above it: all of it gets darker, its folds and shadows stay.
+    throat = (_on_face(seen.shape, here)[1] > 2 * _on_face(seen.shape, here)[3]).astype(np.float32)
+    lit = shade[(throat > 0) & (bare > 0)]
+    if len(lit) > 100:
+        lower = cv2.GaussianBlur(throat, (0, 0), between / 8)[..., None]
+        shade = shade - max(0.0, float(np.median(lit)) + 0.08) * lower
     light = 0.5 * np.minimum(smooth, 0.1) * gone + 0.8 * np.minimum(shade, 0.35) * (1 - gone)
     # Light and shade, but little of their colour: a white shine on fair skin is a grey patch on dark skin.
     light = 0.3 * light + 0.7 * light.mean(-1, keepdims=True)
