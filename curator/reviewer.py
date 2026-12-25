@@ -11,7 +11,6 @@ for human inspection.
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import logging
@@ -26,7 +25,6 @@ from typing import Any
 from .checks import detect_test_failure_in_report
 from .look import household_chat_models
 from .own_changes import comparison_point, own_commits
-from .pi_client import iso_to_epoch
 from .policy import Constraints, bootstrap_scores, select
 from .probes import RouteProbeState
 from .scoring import STRENGTH_ORDER, family_of_route
@@ -155,7 +153,7 @@ def _filter_independent_candidates(
     Applies privacy, free, healthy, not cooling, native-required, and (when
     ``exclude_authors``) the author exclusion. The normal rank path keeps the
     author filter at the end so its "below-author" semantics are unchanged;
-    the 30-minute takeover path wants the author excluded up front.
+    the choice when nobody like that is open wants the author excluded up front.
 
     Cooling is checked in one pass: the caller may pass ``cooling_route_ids``
     (a set of route ids already cooling) to avoid one query per route.
@@ -310,32 +308,6 @@ def author_models(curator: Any, job: dict[str, Any]) -> set[str]:
     return models or {_author_model(curator, job)} - {""}
 
 
-def takeover_from_events(store: Any, job_id: str) -> dict[str, Any] | None:
-    """Read back the last REVIEWER_SELECTED_AFTER_WAIT event for a job.
-
-    Returns the event's payload dict, or None when no such event exists.
-    """
-    if store is None or not job_id:
-        return None
-    rows = store.fetchall(
-        "SELECT payload_json FROM job_events"
-        " WHERE job_id=? AND type='REVIEWER_SELECTED_AFTER_WAIT'"
-        " ORDER BY sequence DESC LIMIT 1",
-        (job_id,),
-    )
-    if not rows:
-        return None
-    try:
-        payload = json.loads(rows[0]["payload_json"] or "{}")
-    except (ValueError, TypeError):
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
-#: How long a job waits for a reviewer rated at least like its author.
-REVIEWER_WAIT_SECONDS = 30 * 60
-
-
 def rank_reviewer_routes(
     curator: Any, job: dict[str, Any], *, limit: int = MAX_REVIEWER_ATTEMPTS
 ) -> list[dict[str, Any]]:
@@ -343,9 +315,9 @@ def rank_reviewer_routes(
 
     Returns up to ``limit`` route dicts: first the models whose approval can finish
     the job (strong, with measured reviews), the best rated first; then the others
-    rated at least like the author. The author never reviews its own job. A private
-    job only ever sees local routes. With nobody left the job waits (empty list),
-    and after ``REVIEWER_WAIT_SECONDS`` takes the best independent model there is.
+    rated at least like the author; with none of them open now, at once the household's
+    own model and then the best of the rest. The author never reviews its own job. A
+    private job only ever sees local routes.
 
     Candidates come from ``policy.select`` with ``kind='reasoning_planning'``,
     ``free_only=True`` and real ``bootstrap_scores``. Routes whose probe state
@@ -495,9 +467,8 @@ def rank_reviewer_routes(
                 if _is_unproven(by_route, route):
                     unproven.append(route)
 
-        # A model rated below the author waits for a better one, unless it is strong
-        # and proven: the best rated reviewer writes most of the code, and each of its
-        # jobs would wait half an hour for nobody.
+        # A model rated below the author comes only after the others, unless it is strong
+        # and proven: the best rated reviewer writes most of the code.
         ordered = [r for r in ordered if settles(r) or review_rating(r) >= author_review_rating]
 
         # Exploration: 1 in 10 reviews goes to most promising unproven free model
@@ -519,89 +490,26 @@ def rank_reviewer_routes(
             rank_reviewer_routes._fallback_logged = True
         ordered.sort(key=lambda route: (not is_strong_reviewer(route), _native_id(route) in failing))
 
-    # Exclude the author model when other candidates exist.
-    # Authors are native_ids from HEARTBEAT/DONE events
-    result: list[dict[str, Any]] = []
-    others = [r for r in ordered if _native_id(r) not in authors]
-    if others:
-        result.extend(others)
-    # If no others, return empty (wait) - do not accept weaker reviewer
-    # Point 8: After 30 minutes without a better model, take the best independent model
-    # and note it in the job event, so the wait is not infinite.
-    # Use the persisted job row's updated_at (when it entered awaiting_review) and curator's clock.
-    # Restore any prior takeover event first: a restarted job keeps its recorded decision.
-    prior_takeover = takeover_from_events(getattr(curator, "store", None), str(job.get("id") or ""))
-    if prior_takeover is not None:
-        job["reviewer_selected_after_wait"] = True
-        if prior_takeover.get("native_id"):
-            job["reviewer_model_selected"] = str(prior_takeover["native_id"])
-        with contextlib.suppress(TypeError, ValueError):
-            job["reviewer_wait_minutes"] = int(prior_takeover.get("wait_minutes") or 0)
-
-    if "reviewer_wait_started" not in job:
-        # First call for this job: use updated_at if available (set when state -> awaiting_review)
-        job["reviewer_wait_started"] = job.get("updated_at") or job.get("started_at")
-
-    wait_seconds = 0.0
-    if job.get("reviewer_wait_started"):
-        now = getattr(curator, "clock", time.time)()
-        wait_seconds = max(0.0, now - (iso_to_epoch(job["reviewer_wait_started"]) or now))
-
-    if result or wait_seconds < REVIEWER_WAIT_SECONDS:
-        # A good enough reviewer is there, or it is still worth waiting for one.
-        result = _dedupe_by_native_id(result)
-        if limit is not None:
-            try:
-                bounded = max(1, int(limit))
-            except (TypeError, ValueError):
-                bounded = MAX_REVIEWER_ATTEMPTS
-        return result[:bounded]
-    else:
-        # Waited long enough: take the best independent model.
-        # Use the same filtering logic as the normal path (Point 2)
-        job_id = str(job.get("id") or "")
-        independent_candidates = _filter_independent_candidates(
-            routes, authors, privacy, is_healthy_probe, curator.store,
-            cooling_route_ids=cooling_route_ids,
+    # The author never reviews its own work.
+    result = [r for r in ordered if _native_id(r) not in authors]
+    if not result:
+        # Nobody rated like the author can be asked now. A review never waits for one: next comes the
+        # household's own model, then the best of the others.
+        result = _filter_independent_candidates(
+            routes, authors, privacy, is_healthy_probe, curator.store, cooling_route_ids=cooling_route_ids,
         )
-
-        if independent_candidates:
-            # Sort by review rating using efficient lookup (Point 3)
-            independent_candidates.sort(
-                key=lambda r: (_native_id(r) in failing, -_get_review_rating(by_route, str(r.get("id") or "")))
-            )
-            chosen = independent_candidates[0]
-            if prior_takeover is not None:
-                # Keep the recorded decision: the stable event stays the reason.
-                job["reviewer_model_selected"] = str(prior_takeover.get("native_id") or chosen.get("native_id", "unknown"))
-                job["reviewer_wait_minutes"] = job.get("reviewer_wait_minutes") if job.get("reviewer_wait_minutes") is not None else int(wait_seconds / 60)
-            else:
-                # Note the event that we took the best independent model after 30 min wait
-                job["reviewer_model_selected"] = chosen.get("native_id", "unknown")
-                job["reviewer_selected_after_wait"] = True
-                job["reviewer_wait_minutes"] = int(wait_seconds / 60)
-                # Persist the event to store (Point 1). Dedupe key makes repeat
-                # takeovers a no-op so the original reason never double-reports.
-                if job_id and getattr(curator, "store", None) is not None:
-                    curator.store.append_event(
-                        job_id,
-                        "REVIEWER_SELECTED_AFTER_WAIT",
-                        {"native_id": chosen.get("native_id", "unknown"), "wait_minutes": job["reviewer_wait_minutes"]},
-                        dedupe_key=f"reviewer-takeover:{job_id}",
-                    )
-
-            # De-duplicate by native_id while preserving order.
-            deduped = _dedupe_by_native_id(independent_candidates)
-        else:
-            # No independent candidates available either
-            deduped = _dedupe_by_native_id(result)
-
-        if limit is not None:
-            try:
-                bounded = max(1, int(limit))
-            except (TypeError, ValueError):
-                bounded = MAX_REVIEWER_ATTEMPTS
-        return deduped[:bounded]
+        result.sort(key=lambda r: (
+            str(r.get("privacy_class") or "") != "local",
+            _native_id(r) in failing,
+            -_get_review_rating(by_route, str(r.get("id") or "")),
+        ))
+    result = _dedupe_by_native_id(result)
+    if limit is None:
+        return result
+    try:
+        return result[:max(1, int(limit))]
+    except (TypeError, ValueError):
+        return result[:MAX_REVIEWER_ATTEMPTS]
 
 
 #: Families whose approval may finish a job. A weaker model may still report
