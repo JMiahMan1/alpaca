@@ -311,20 +311,18 @@
             return wrap;
         }
         const todayPeriods = (summary.today && summary.today.periods) || [];
-        const weekPeriods = (summary.week && summary.week.periods) || [];
         const todayRow = todayPeriods.length ? todayPeriods[todayPeriods.length - 1] : null;
-        const todayPrev = todayPeriods.length > 1 ? todayPeriods[todayPeriods.length - 2] : (summary.today && summary.today.totals_change ? null : null);
-        // The API gives change on the period row (vs previous period). Use it.
-        // For the "Today" card we want the single current period and its change.
-        const weekRow = weekPeriods.length ? weekPeriods[weekPeriods.length - 1] : null;
+        // "This week" spans several day rows; the API sums them into totals and
+        // compares against the previous week in totals_change.
+        const weekTotals = summary.week ? summary.week.totals : null;
+        const weekChange = summary.week ? summary.week.totals_change : null;
 
-        // Build cards using period.change when available
-        wrap.appendChild(summaryCardWithChange('Today', todayRow));
-        wrap.appendChild(summaryCardWithChange('This week', weekRow));
+        wrap.appendChild(summaryCardWithChange('Today', todayRow, todayRow ? todayRow.change : null));
+        wrap.appendChild(summaryCardWithChange('This week', weekTotals, weekChange));
         return wrap;
     }
 
-    function summaryCardWithChange(title, periodRow) {
+    function summaryCardWithChange(title, periodRow, change) {
         const card = el('section', 'work-summary-card');
         card.appendChild(el('p', 'work-summary-label', title));
         const stats = [
@@ -338,7 +336,7 @@
             const item = el('div', 'work-stat');
             item.appendChild(el('div', 'work-stat-value', statDisplay(s.key, periodRow)));
             item.appendChild(el('div', 'work-stat-label', s.label));
-            const delta = statDeltaFromChange(s.key, periodRow);
+            const delta = statDeltaFromChange(s.key, periodRow, change);
             const deltaEl = el('div', `work-delta ${delta.cls}`, delta.text);
             item.appendChild(deltaEl);
             grid.appendChild(item);
@@ -347,9 +345,8 @@
         return card;
     }
 
-    function statDeltaFromChange(key, row) {
+    function statDeltaFromChange(key, row, change) {
         if (!row) return { text: 'no previous period', cls: 'work-delta-none' };
-        const change = row.change;
         if (!change) return { text: 'no previous period', cls: 'work-delta-none' };
         if (key === 'lines') {
             // lines change is lines_added + lines_removed delta combined? change has lines_added and lines_removed separately.
@@ -540,7 +537,8 @@
 
             const barArea = el('div', 'work-bar-area');
             const bar = el('div', 'work-bar');
-            bar.style.setProperty('--h', `${pct}%`);
+            // Height as a data attribute, styled in CSS; no inline styles.
+            barWrap.dataset.h = String(Math.round(pct));
             if (value === 0) bar.classList.add('is-zero');
             barArea.appendChild(bar);
             barWrap.appendChild(barArea);
@@ -829,8 +827,8 @@
             if (token !== loadToken) return;
             if (summary.status === 'fulfilled') {
                 state.summary = summary.value;
-                // merge projects from summary
-                const projects = (summary.value && summary.value.today && summary.value.today.projects) || [];
+                // Projects live on the top level of the work response.
+                const projects = (summary.value && summary.value.projects) || [];
                 if (projects.length) state.projects = projects;
             } else {
                 state.summaryError = summary.reason ? summary.reason.message : 'Could not load the summary.';

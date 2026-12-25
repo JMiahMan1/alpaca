@@ -1585,7 +1585,12 @@ if (typeof document !== 'undefined') {
             }
             if (work && work.childElementCount) {
                 work.classList.toggle('d-none', activeSubtab !== 'work');
-                root.querySelector('[data-curator-panel="work"]').replaceWith(work);
+                const workPanel = root.querySelector('[data-curator-panel="work"]');
+                workPanel.replaceWith(work);
+                // The kept panel may hold stale numbers; redraw from current state.
+                if (activeSubtab === 'work' && window.CuratorWork && typeof window.CuratorWork.show === 'function') {
+                    window.CuratorWork.show(workPanel);
+                }
             } else if (activeSubtab === 'work' && window.CuratorWork && typeof window.CuratorWork.load === 'function') {
                 window.CuratorWork.load(root.querySelector('[data-curator-panel="work"]'));
             }

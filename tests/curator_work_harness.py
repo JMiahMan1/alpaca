@@ -102,6 +102,7 @@ def seed_work_store(store) -> None:
         if pr:
             add_event(job_id, "PUSHED_RECONCILED",
                       {"decision": "committed_and_pushed",
+                       "base_ref": "origin/main",
                        "note": f"merged via https://github.com/JMiahMan1/alpaca/pull/{pr}"},
                       min(accepted_at + timedelta(minutes=5), now))
 

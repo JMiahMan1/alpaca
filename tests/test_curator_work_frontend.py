@@ -95,8 +95,8 @@ def test_unknown_numbers_and_change_lines_are_honest(work):
 
 def test_long_titles_wrap_and_nothing_overflows(work):
     page, name, _scheme, _problems = work
-    long_title = page.locator(f'{PANEL} .work-item-title',
-                              has_text="A very long feature title").first
+    long_title = page.locator(
+        f'{PANEL} .work-item-title:has-text("A very long feature title")').first
     long_title.scroll_into_view_if_needed()
     wrapped = long_title.evaluate(
         "(el) => { const s = getComputedStyle(el);"
@@ -139,6 +139,21 @@ def test_chart_answers_hover_tap_and_arrow_keys(work):
         """() => [...document.querySelectorAll('.work-bar-wrap')]
                .findIndex(b => b.getAttribute('aria-selected') === 'true')""")
     assert selected == 1, f"{name}: ArrowRight did not move the selection"
+
+    # One press moves the selection exactly once, even though the key handler
+    # sits on the bar and the chart: double wiring must not double-step.
+    page.keyboard.press("ArrowRight")
+    page.wait_for_timeout(100)
+    selected = page.evaluate(
+        """() => [...document.querySelectorAll('.work-bar-wrap')]
+               .findIndex(b => b.getAttribute('aria-selected') === 'true')""")
+    assert selected == 2, f"{name}: one ArrowRight moved more than one bar"
+    page.keyboard.press("ArrowLeft")
+    page.wait_for_timeout(100)
+    selected = page.evaluate(
+        """() => [...document.querySelectorAll('.work-bar-wrap')]
+               .findIndex(b => b.getAttribute('aria-selected') === 'true')""")
+    assert selected == 1, f"{name}: ArrowLeft did not move back exactly one bar"
 
     # The same periods as a table, and the table is the CSV's source.
     page.locator(f'{PANEL} .work-switch-btn:has-text("Table")').click()
