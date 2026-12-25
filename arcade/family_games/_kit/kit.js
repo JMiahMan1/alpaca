@@ -46,6 +46,51 @@
     return Math.round(n).toLocaleString("en-US");
   }
 
+  /* ---------- Lighter pictures for a device that cannot keep up ----------
+   * Nobody has to choose: the kit times the frames of the first seconds. When most of them come too late
+   * twice in a row, the page gets the class "fk-light": blur, shadows and endless animations go, the game
+   * itself stays. A device remembers it for a week, then it is timed again (it may just have been busy). */
+  const LIGHT_KEY = "fk:light-until";
+  const light = {
+    on: false,
+    set(on, remember) {
+      light.on = !!on;
+      document.documentElement.classList.toggle("fk-light", light.on);
+      if (remember) store(LIGHT_KEY, light.on ? Date.now() + 7 * 864e5 : 0);
+    },
+    /** The middle frame time above which a game no longer looks smooth, in ms. */
+    slowMs: 30,
+    /** True when the frames of one look were too slow; a look with too few frames says nothing. */
+    tooSlow(times) {
+      if (times.length < 12) return false;
+      const t = times.slice().sort((a, b) => a - b);
+      return t[t.length >> 1] > light.slowMs;
+    },
+    watch() {
+      if (light.on || light.watching || typeof requestAnimationFrame !== "function") return;
+      light.watching = true;
+      let looks = 0, slow = 0, times = [], last = 0, began = 0;
+      const frame = (now) => {
+        // A page in the background gets few frames or none: that is not a slow phone.
+        if (document.hidden) { times = []; last = 0; began = now; }
+        else {
+          if (last) times.push(now - last);
+          last = now;
+          if (!began) began = now;
+          if (now - began >= 2000) {
+            slow = light.tooSlow(times) ? slow + 1 : 0;
+            looks += 1; times = []; began = now;
+            if (slow >= 2) { light.watching = false; light.set(true, true); return; }
+            if (looks >= 8) { light.watching = false; return; }
+          }
+        }
+        requestAnimationFrame(frame);
+      };
+      requestAnimationFrame(frame);
+    },
+  };
+  if (Number(store(LIGHT_KEY)) > Date.now()) light.set(true);
+
   /* ---------- Sound: tiny WebAudio synth, no files ---------- */
   function createSound(slug) {
     let ctx = null;
@@ -786,6 +831,7 @@
       ctx.translate((Math.random() - 0.5) * m, (Math.random() - 0.5) * m);
     }
 
+    light.watch();
     post({ type: "ready", bridge: 1 });
     if (cfg.autoTitle !== false) setTimeout(showTitle, 0);
 
@@ -874,6 +920,7 @@
     easeOutCubic,
     roundRect,
     starPath,
+    light,
     reducedMotion,
     rand: (lo, hi) => lo + Math.random() * (hi - lo),
     randInt: (lo, hi) => Math.floor(lo + Math.random() * (hi - lo + 1)),
