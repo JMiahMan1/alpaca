@@ -5859,6 +5859,10 @@ class LLMModelBenchmark:
                     if ttype in ("code", "ui"):
                         self._normalize_code_result(test_result)
 
+                    # Score every try with the unified 0-100 score before
+                    # aggregation so median/best reflect real per-try results.
+                    test_result["score"] = self._score_test(test, test_result)
+
                     all_test_results.append(test_result)
 
                 if num_tries > 1:
@@ -5867,8 +5871,11 @@ class LLMModelBenchmark:
                     import statistics
                     test_result = all_test_results[0]
                     test_result["tries_results"] = all_test_results
-                    test_result["code_score_median"] = float(statistics.median(scores))
+                    median_score = float(statistics.median(scores))
+                    test_result["code_score_median"] = median_score
                     test_result["code_score_best"] = float(max(scores))
+                    # The reported score is the aggregate median
+                    test_result["score"] = int(median_score)
                     # Also keep code_score as secondary field for backwards compatibility
                     code_scores = [float(r.get("code_score") or 0) for r in all_test_results]
                     test_result["code_score"] = float(statistics.median(code_scores))
@@ -5917,7 +5924,10 @@ class LLMModelBenchmark:
                     test_result.setdefault("lint_passed", True)
 
                 # Unified 0-100 score across ALL benchmark types.
-                test_result["score"] = self._score_test(test, test_result)
+                # For single-try runs, recompute with rubric; for multi-try,
+                # the score was already set to the aggregate median above.
+                if num_tries == 1:
+                    test_result["score"] = self._score_test(test, test_result)
 
                 # For review-type tests, "pass" means the model actually caught
                 # the issues; align the success flag with the review score so the
