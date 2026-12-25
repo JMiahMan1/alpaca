@@ -15,8 +15,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import pytest
-
 from curator._brief_utils import (
     count_numbered_points,
     extract_numbered_points,
@@ -369,15 +367,22 @@ def make_finishing_behavior(worktree, report_dir, step: int = 1):
     return behavior
 
 
-def test_resolve_step_size_fails_fast_without_config(tmp_path, monkeypatch):
-    """Step size has no silent literal fallback; missing config fails fast."""
-    from curator.supervisor import resolve_step_size
+def test_step_size_works_without_any_setting(tmp_path, monkeypatch):
+    """A fresh or just updated household has no such setting; its jobs run with the default."""
+    from curator._brief_utils import DEFAULT_STEP_SIZE
+    from curator.supervisor import _resolve_job_step_size, resolve_step_size
 
     monkeypatch.delenv("CURATOR_STEP_SIZE", raising=False)
     store = Store(tmp_path / "curator.db")
-    with pytest.raises(RuntimeError) as err:
-        resolve_step_size(store)
-    assert "Step size is not configured" in str(err.value)
+    assert resolve_step_size(store) == DEFAULT_STEP_SIZE
+    assert _resolve_job_step_size({"id": "job_old", "step_size": None}) == DEFAULT_STEP_SIZE
+    for unusable in ("", "0", "-2", "many"):
+        store.maintenance_set("curator.step_size", unusable)
+        assert resolve_step_size(store) == DEFAULT_STEP_SIZE
+    monkeypatch.setenv("CURATOR_STEP_SIZE", "4")
+    assert resolve_step_size(store) == 4
+    store.maintenance_set("curator.step_size", "6")
+    assert resolve_step_size(store) == 6
     store.close()
 
 
