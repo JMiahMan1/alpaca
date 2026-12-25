@@ -975,18 +975,20 @@
       gained += pts;
       const centre = cellCentre(r + 1, c + 1);
       const heat = lines + (g.combo - 1) * 0.5;
-      kit.fx.ring(centre.x, centre.y, lines >= 2 ? "#ffe066" : "#7dffb0", L.cell * (2.1 + 0.5 * heat), { width: lines >= 2 ? 5 : 3.5, life: 0.45 });
-      kit.fx.burst(centre.x, centre.y, ["#ffe066", "#7dffb0", "#ff7fb5", "#ffffff"], Math.min(34, Math.round(10 + 5 * heat)), { shape: "spark", speed: 220 + 25 * heat, size: 4.5, gravity: 240, life: 0.65 });
+      // One line is a calm moment, several at once or a streak a big one, a clean garden the biggest.
+      const calm = lines === 1 && g.combo === 1;
+      if (!calm) kit.fx.ring(centre.x, centre.y, lines >= 2 ? "#ffe066" : "#7dffb0", L.cell * (2.1 + 0.5 * heat), { width: lines >= 2 ? 5 : 3.5, life: 0.45 });
+      kit.fx.burst(centre.x, centre.y, ["#ffe066", "#7dffb0", "#ff7fb5", "#ffffff"], calm ? 8 : Math.min(34, Math.round(10 + 5 * heat)), { shape: "spark", speed: 220 + 25 * heat, size: 4.5, gravity: 240, life: 0.65 });
       kit.fx.text(centre.x, centre.y - 10, `+${pts}`, { color: "#fff", size: 26 });
       if (lines >= 2) kit.toast(lines >= 4 ? "Unbelievable!" : lines === 3 ? "Amazing!" : "Great!", "#ffe066");
       kit.sound.play("combo", Math.min(8, g.combo));
-      kit.haptic(lines >= 2 ? 30 : 18);
-      kit.shake(lines >= 3 ? 8 : lines >= 2 ? 6 : 3, 0.2);
+      kit.haptic(lines >= 2 ? 30 : calm ? 10 : 18);
+      kit.shake(lines >= 3 ? 8 : calm ? 2 : 6, 0.2);
       if (lines >= 2) {
         hitStop = 0.035;
-        flash = Math.max(flash, 0.16);
+        if (!FK.reducedMotion) flash = Math.max(flash, 0.16);
+        gardenSynth.arpeggio();
       }
-      gardenSynth.arpeggio();
       if (lines >= 2) gardenSynth.bloomChord();
       if (lines >= 3 && !FK.reducedMotion) flash = Math.max(flash, Math.min(0.5, 0.28 + 0.05 * lines));
       // Sun meter: +16 per line, +14 bonus on multi-line/cross (pauses in fever).
@@ -1008,6 +1010,9 @@
         kit.toast("Unbelievable!", "#7dffb0");
         kit.fx.text(cellCentre(N / 2, N / 2).x, cellCentre(N / 2, N / 2).y, "+500", { size: 32, color: "#7dffb0" });
         kit.sound.play("win");
+        if (!FK.reducedMotion) flash = Math.min(0.6, flash + 0.4);
+        kit.shake(12, 0.25);
+        gardenSynth.bloomChord();
         for (let i = 0; i < 6; i++) blooms.push({ x: rand01() * W, y: rand01() * H * 0.6, t: -i * 0.08 });
       }
       if (heirloomClear) stackCallout(centre, "HEIRLOOM x1.5!", { color: "#ffd166", size: 20, life: 1.0 });
@@ -1460,6 +1465,17 @@
     };
   }
 
+  // Height of the goals stack drawn above the board (mission strip + target
+  // pill + sun meter, see drawMissionStrip/drawTargetPill/drawSunMeter),
+  // including the gaps between the three layers and a little breathing room.
+  // Shared by both layout branches so the reserve always matches the drawing.
+  function goalsStackH() {
+    return Math.ceil(Math.max(4, L.cell * 0.09) + 10 + targetPillH() + 4 + missionPillH() + 6);
+  }
+  // Tall enough for 15 px letters on the smallest phone.
+  const targetPillH = () => Math.max(24, L.cell * 0.56);
+  const missionPillH = () => Math.max(24, L.cell * 0.5);
+
   function layout() {
     const ins = insets();
     const hudBottom = hudEl ? hudEl.getBoundingClientRect().bottom : 0;
@@ -1470,36 +1486,71 @@
     const availW = W - ins.l - ins.r;
     const availH = H - top - bot;
     if (portrait) {
-      const cell = Math.floor(Math.min((availW - pad * 2) / N, (availH - 220) / N, 64));
+      // Upright phones: fill the full height with four bands - goals stack
+      // above the board, board, piece tray, power button - instead of
+      // parking the board near the top and leaving dead space under the
+      // button. The tray and button get firm reservations first, the board
+      // takes what is left, and the button sits flush with the bottom inset.
+      const btnH = 52;
+      const gapBT = 10; // tray -> button
+      const gapTB = 12; // board -> tray
+      const trayMin = 92;
+      const trayMax = 150;
+      const edge = 6; // side padding of the tray row
+      const tgap = 8; // gap between tray slots
+      // Solve the board cell against the exact goals-stack height (which
+      // itself scales with the cell), so the stack never slides under the HUD.
+      let cell = Math.floor(Math.min((availW - pad * 2) / N, (availH - 78 - trayMin - btnH - gapTB - gapBT) / N, 64));
+      for (let k = 0; k < 2; k++) {
+        L.cell = Math.max(24, cell);
+        const stackH = goalsStackH();
+        cell = Math.max(24, Math.floor(Math.min((availW - pad * 2) / N, (availH - stackH - trayMin - btnH - gapTB - gapBT) / N, 64)));
+      }
       L.cell = Math.max(24, cell);
+      const stackH = goalsStackH();
       L.bx = Math.round(ins.l + (availW - L.cell * N) / 2);
-      L.by = top + Math.max(4, Math.round((availH - 220 - L.cell * N) * 0.35));
-      const ty = L.by + L.cell * N + 12;
-      const sw = (availW - pad * 2 - 2 * 8) / 3;
-      const sh = Math.min(sw, 116, H - bot - ty - 74);
-      L.slots = [0, 1, 2].map((i) => ({ x: ins.l + pad + i * (sw + 8), y: ty, w: sw, h: sh }));
-      const by = ty + sh + 10;
-      const bw = Math.min(availW - pad * 2, 260);
-      L.buttons = [{ slot: true, x: ins.l + (availW - bw) / 2, y: by, w: bw, h: Math.max(46, Math.min(56, H - bot - by - 10)) }];
+      L.by = top + stackH;
+      const boardBottom = L.by + L.cell * N;
+      const sw = (availW - edge * 2 - tgap * 2) / 3;
+      // Tray fills the band between board and button; on tall phones the
+      // surplus splits evenly above and below the tray so no dead block
+      // collects at the bottom of the screen.
+      const yTray = boardBottom + gapTB;
+      const traySpace = H - bot - btnH - gapBT - yTray;
+      const sh = clamp(traySpace, trayMin, trayMax);
+      const extra = Math.max(0, traySpace - sh);
+      const ty = yTray + Math.round(extra / 2);
+      L.slots = [0, 1, 2].map((i) => ({ x: ins.l + edge + i * (sw + tgap), y: ty, w: sw, h: sh }));
+      const by = H - bot - btnH;
+      const bw = Math.min(availW - pad * 2, 340);
+      L.buttons = [{ slot: true, x: ins.l + (availW - bw) / 2, y: by, w: bw, h: btnH }];
     } else {
-      const cell = Math.floor(Math.min((availH - 16) / N, (availW * 0.56) / N, 64));
+      // The mission strip + target pill + sun meter stack is drawn just above
+      // the board (see drawMissionStrip); on short landscape screens (iPad)
+      // centering between `top` and the bottom tucked the strip under the HUD
+      // pills. Size the cell so stack + board fit between the HUD and the
+      // bottom inset, then center the board in the space below the stack.
+      let cell = Math.floor(Math.min((availH - 16) / N, (availW * 0.56) / N, 64));
+      for (; cell > 18; cell--) {
+        L.cell = cell;
+        const lo = Math.max(top, Math.round(hudBottom + goalsStackH()));
+        if (lo + cell * N <= H - bot - 10) break;
+      }
       L.cell = Math.max(22, cell);
       const panelW = Math.min(360, availW - L.cell * N - pad * 3);
       const total = L.cell * N + pad + panelW;
       L.bx = Math.round(ins.l + (availW - total) / 2);
-      // The mission strip + target pill + sun meter stack is drawn just above
-      // the board (see drawMissionStrip); on short landscape screens (iPad)
-      // centering between `top` and the bottom tucked the strip under the HUD
-      // pills. Center the board in the space below that stack instead so the
-      // HUD always clears it.
-      const stack = L.cell * 0.96 + Math.max(4, L.cell * 0.09) + 23;
-      const lo = Math.max(top, Math.round(hudBottom + stack));
+      const lo = Math.max(top, Math.round(hudBottom + goalsStackH()));
       L.by = lo + Math.max(0, Math.round((H - bot - lo - L.cell * N - 10) / 2));
       const px = L.bx + L.cell * N + pad;
       const sw = (panelW - 2 * 8) / 3;
       const sh = Math.min(116, (L.cell * N - 66) / 2 - 4);
-      L.slots = [0, 1, 2].map((i) => ({ x: px + i * (sw + 8), y: L.by, w: sw, h: sh }));
-      const by = L.by + sh + 10;
+      // Center the slot row + button as a group against the board height so
+      // the side panel does not pile up dead space under the button.
+      const groupH = sh + 10 + 48;
+      const groupTop = L.by + Math.max(0, Math.round((L.cell * N - groupH) / 2));
+      L.slots = [0, 1, 2].map((i) => ({ x: px + i * (sw + 8), y: groupTop, w: sw, h: sh }));
+      const by = groupTop + sh + 10;
       const bw = Math.min(panelW, 260);
       L.buttons = [{ slot: true, x: px + (panelW - bw) / 2, y: by, w: bw, h: 48 }];
     }
@@ -1579,11 +1630,15 @@
       for (let j = returning.length - 1; j >= 0; j--) if (returning[j].slot === i) returning.splice(j, 1);
       // The piece tracks the finger instantly (x/y); only the cosmetic lift,
       // scale and tilt are eased in update(), so a stalled frame can never
-      // make the piece lag behind, teleport or overshoot the touch.
+      // make the piece lag behind, teleport or overshoot the touch. On touch
+      // the piece starts at its full float height so the finger never covers
+      // it, not even on the first frame; with a mouse it eases up from the
+      // tray for a lighter feel.
+      const lift = touch ? L.cell * 1.9 : L.cell * 0.4;
       drag = {
         slot: i, piece, x: p.x, y: p.y,
-        lift: touch ? L.cell * 1.9 : L.cell * 0.4,
-        liftNow: L.cell * 0.4,
+        lift,
+        liftNow: touch ? lift : L.cell * 0.4,
         scale: 1, targetScale: touch ? 1.06 : 1,
         vx: 0, tilt: 0,
         lastMoveT: (e && e.timeStamp) || p.t || performance.now(),
@@ -2568,7 +2623,7 @@
   // rival / next goal the player is chasing this run. During Bloom Fever the
   // same slot shows the fever countdown, so the two never stack or overlap.
   // Centered on the board so it never overlaps the HUD (#fk-hud), #bb-best, or
-  // the board frame.
+  // the board frame. Font floor 15px for readability on all phones.
   function drawTargetPill() {
     if (!g || g.over) return;
     const fever = g.fever > 0;
@@ -2577,10 +2632,11 @@
     const s = L.cell;
     const size = s * N;
     const cx = L.bx + size / 2;
-    const h = s * 0.52;
+    const h = targetPillH();
     const y = sunMeterTop() - 3 - h / 2; // sit just above the sun meter
     const padX = s * 0.55;
-    const font = `700 ${Math.max(10, s * 0.38)}px system-ui, sans-serif`;
+    const baseFont = Math.max(15, s * 0.38);
+    const font = `700 ${baseFont}px system-ui, sans-serif`;
     ctx.font = font;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
@@ -2597,22 +2653,22 @@
     ctx.textBaseline = "alphabetic";
   }
 
-  // Compact mission strip: one subtle pill showing the next incomplete mission
-  // plus "N/3" dots, stacked just above the target pill.
+  // One pill with the next goal of this run, stacked just above the target pill.
   function drawMissionStrip() {
     if (!g || g.over || !g.missions) return;
     const s = L.cell;
     const size = s * N;
     const cx = L.bx + size / 2;
-    const h = s * 0.44;
+    const h = missionPillH();
     // Stack directly above the target pill with a small gap.
-    const targetTop = sunMeterTop() - 3 - s * 0.52;
-    const y = targetTop - 3 - h / 2;
+    const targetTop = sunMeterTop() - 3 - targetPillH();
+    const y = targetTop - 4 - h / 2;
     const done = g.missions.filter((m) => m.done).length;
     const next = g.missions.find((m) => !m.done);
-    const label = next ? `${done}/3 · ${next.label}` : "3/3 missions";
+    const label = next ? `${done}/3 · ${next.label}` : "All 3 goals done!";
+    const baseFont = Math.max(15, s * 0.34);
     const padX = s * 0.5;
-    const font = `700 ${Math.max(10, s * 0.34)}px system-ui, sans-serif`;
+    const font = `700 ${baseFont}px system-ui, sans-serif`;
     ctx.font = font;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
@@ -2623,6 +2679,16 @@
     ctx.lineWidth = 2;
     roundRect(ctx, cx - w / 2, y - h / 2, w, h, h / 2);
     ctx.fill();
+    // The pill fills up from the left as the goal gets closer.
+    const part = next && next.goal > 1 ? clamp((next.progress || 0) / next.goal, 0, 1) : 0;
+    if (part > 0) {
+      ctx.save();
+      ctx.clip();
+      ctx.fillStyle = "rgba(67, 176, 92, 0.75)";
+      ctx.fillRect(cx - w / 2, y - h / 2, w * part, h);
+      ctx.restore();
+      roundRect(ctx, cx - w / 2, y - h / 2, w, h, h / 2);
+    }
     ctx.stroke();
     ctx.fillStyle = doneNext ? "#43b05c" : "#ffe066";
     ctx.fillText(label, cx, y);
@@ -2797,7 +2863,11 @@
       if (!piece || (drag && drag.slot === i) || returning.some((r) => r.slot === i)) continue;
       const anim = dealAnim[i];
       const { rows, cols } = dims(piece.cells);
-      const s = Math.min((sl.w - 14) / Math.max(cols, 3), (sl.h - 14) / Math.max(rows, 3), L.cell * 0.62);
+      // Tray pieces draw nearly at board scale: each piece fills its slot up
+      // to a full board cell, instead of the old 62%-of-board cap that left
+      // them small and hard to grab. Wide pieces (4-5 columns) still shrink
+      // to fit the slot they sit in.
+      const s = Math.min((sl.w - 6) / cols, (sl.h - 6) / rows, L.cell);
       const fitsNow = fitsAnywhere(g.board, piece.cells);
       const as = s * Math.max(0.35, anim);
       const px = sl.x + (sl.w - cols * as) / 2;
@@ -2829,12 +2899,13 @@
       roundRect(ctx, b.x + 1, b.y + 1, b.w - 2, b.h - 2, 13);
       ctx.stroke();
     }
-    ctx.globalAlpha = k ? 1 : 0.5;
+    ctx.globalAlpha = k ? 1 : 0.62;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillStyle = "#24402c";
-    ctx.font = "700 17px system-ui, sans-serif";
-    ctx.fillText(k ? labels[k] : "No power-up", b.x + b.w / 2, b.y + b.h / 2);
+    ctx.font = `700 ${k ? 17 : 14}px system-ui, sans-serif`;
+    // Without one the button says how to earn it, instead of only that there is none.
+    ctx.fillText(k ? labels[k] : "3 lines at once earn a power-up", b.x + b.w / 2, b.y + b.h / 2);
     ctx.globalAlpha = 1;
     ctx.textBaseline = "alphabetic";
   }
