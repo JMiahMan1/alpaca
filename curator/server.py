@@ -2227,6 +2227,24 @@ def create_app(
             raise HTTPException(status_code=404, detail="no such model")
         return detail
 
+    @app.get("/api/models/ratings", dependencies=auth)
+    def model_ratings(
+        period: str = "all",
+        kind: str = "all",
+    ) -> dict[str, Any]:
+        """Read-only model ratings over a period: tokens per second, median
+        finish time, finished jobs, accuracy, completeness, confirmed
+        reviewer findings, and the best writer, reviewer, fastest, and
+        all-round model.
+
+        ``period`` is 7, 30, or all. ``kind`` selects one winner category
+        (writer, reviewer, fastest, allround) or all for all four.
+        """
+        try:
+            return curator.model_ratings(period=period, kind=kind)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.get("/api/route-health", dependencies=auth)
     def route_health() -> dict[str, Any]:
         rows = curator.health()
