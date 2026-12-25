@@ -76,6 +76,10 @@ try:
     presence = importlib.import_module("presence")
 except ImportError:
     presence = importlib.import_module("arcade.presence")
+try:
+    results = importlib.import_module("results")
+except ImportError:
+    results = importlib.import_module("arcade.results")
 
 AUDIO_SERVER_URL = os.getenv("AUDIO_SERVER_URL", "http://audio-server:8082").rstrip("/")
 PROXY_URL = os.getenv("PROXY_URL", "http://host.docker.internal:11434").rstrip("/")
@@ -2686,6 +2690,10 @@ def _advance_unlocked(room: dict[str, Any], custom: dict[str, Any] | None = None
         if nxt is None:
             room["phase"] = "finished"
             room["updated_at"] = time.time()
+            playing = [p for p in room["players"].values() if not p.get("spectator")]
+            best = max((int(p.get("score") or 0) for p in playing), default=0)
+            results.record("party", room["match_id"], [
+                {**p, "computer": p.get("is_bot"), "won": best > 0 and p.get("score") == best} for p in playing])
         else:
             ready = room.pop("next_prompt", None) or {}
             if custom is None and ready.get("round") == nxt[0]:
@@ -2985,6 +2993,7 @@ def create_or_join_room(
     avatar: str | None = None,
     take_seat: str | None = None,
     as_new: bool = False,
+    device_id: str | None = None,
 ) -> dict[str, Any]:
     """Open a room, join one, or come back to it.
 
@@ -3079,6 +3088,8 @@ def create_or_join_room(
                 if players[pid].get("avatar") == "👀":
                     players[pid]["avatar"] = _free_avatar_unlocked(room, pid)
 
+        if device_id:
+            players[pid]["device_id"] = str(device_id)[:64]
         room["updated_at"] = now
         if room["phase"] == "lobby":
             _prepare_first_round_unlocked(room)  # round 1's opening is made while people join

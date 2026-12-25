@@ -994,14 +994,7 @@ var store = {
   set: function (k, v) { try { localStorage.setItem("jl:" + k, v); } catch (e) {} },
   del: function (k) { try { localStorage.removeItem("jl:" + k); } catch (e) {} }
 };
-var deviceId = (function () {
-  var d = store.get("device");
-  if (!d) {
-    d = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(36).slice(2, 10);
-    store.set("device", d);
-  }
-  return d;
-})();
+var deviceId = FamilyKit.phone();
 
 /* ---------- canvases: painted stage + particle fx ---------- */
 var fxCanvas = $("jb-fx");

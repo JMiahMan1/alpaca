@@ -83,6 +83,10 @@ try:
     presence = importlib.import_module("presence")
 except ImportError:
     presence = importlib.import_module("arcade.presence")
+try:
+    results = importlib.import_module("results")
+except ImportError:
+    results = importlib.import_module("arcade.results")
 # The Sword Drill asks Parable Party's own checked questions (every answer
 # cited to a passage), never a second bank to keep in step.
 try:
@@ -829,6 +833,17 @@ def _advance(room: dict[str, Any], seat: int, to_index: int, collect_go: bool = 
 
 
 def _maybe_finish(room: dict[str, Any]) -> bool:
+    """End the match if it is over, and keep who won."""
+    was_over = room.get("status") == "finished"
+    over = _is_over(room)
+    if over and not was_over:
+        results.record("jubilee", f"{room['code']}:{room['created_at']}:{room.get('match_no', 1)}", [
+            {**p, "computer": p.get("is_ai"), "won": seat == room["winner"], "score": _net_worth(room, seat)}
+            for seat, p in enumerate(room["players"])])
+    return over
+
+
+def _is_over(room: dict[str, Any]) -> bool:
     alive = [i for i, p in enumerate(room["players"]) if not p["bankrupt"]]
     n = len(alive)
     rules = room["rules"]

@@ -1062,8 +1062,20 @@
     return () => { on = false; };
   }
 
+  /* One id of this phone for every game, so the family scores know that whoever played Checkers
+     also played Jubilee. An id an earlier version of a game made is kept. */
+  function phone() {
+    const read = (k) => { try { return localStorage.getItem(k); } catch (_) { return null; } };
+    const id = phone.id || read("phone") || read("jl:device") || read("ck:device")
+      || (window.crypto && crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`);
+    phone.id = id;
+    try { localStorage.setItem("phone", id); } catch (_) { /* kept for this visit only */ }
+    return id;
+  }
+
   window.FamilyKit = {
     create,
+    phone,
     watch,
     clock,
     clamp,

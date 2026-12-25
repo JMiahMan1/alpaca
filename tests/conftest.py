@@ -151,6 +151,16 @@ def fresh_room_codes() -> None:
 
 
 @pytest.fixture(autouse=True)
+def family_results_of_their_own(tmp_path):
+    """Every finished match is kept: a test's matches stay in the test."""
+    results = pytest.importorskip("arcade.results")
+    results.set_db_path(str(tmp_path / "results.db"))
+    yield
+    results.flush()
+    results.set_db_path(None)
+
+
+@pytest.fixture(autouse=True)
 def no_network(request: pytest.FixtureRequest) -> None:
     """Fail fast instead of hanging if a non-live test opens a socket.
 
