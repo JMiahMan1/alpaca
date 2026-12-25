@@ -22,6 +22,9 @@ from pathlib import Path
 
 import httpx
 
+from fastapi import Request
+from fastapi import FastAPI
+
 ROOT = Path(__file__).resolve().parent.parent
 WEB_STATIC = ROOT / "web" / "static"
 TEMPLATE = ROOT / "web" / "templates" / "index.html"
@@ -197,7 +200,12 @@ def harness_html() -> str:
     <script>
         // The dashboard dispatches this when a person opens the Curator tab;
         // the harness dispatches it on load and on the tab button.
-        const openCurator = () => document.dispatchEvent(new CustomEvent('tabChanged', {{ detail: 'curator' }}));
+        const openCurator = () => {{
+            window.location.hash = '#work';
+            const view = document.getElementById('view-curator');
+            if (view) view.classList.remove('d-none');
+            document.dispatchEvent(new CustomEvent('tabChanged', {{ detail: 'curator' }}));
+        }};
         document.getElementById('tab-btn-curator').addEventListener('click', openCurator);
         window.addEventListener('DOMContentLoaded', () => setTimeout(openCurator, 50));
     </script>
@@ -208,15 +216,16 @@ def harness_html() -> str:
 
 def build_relay(curator_port: int):
     """The FastAPI app: the page, the real static assets, and the API relay."""
-    from fastapi import FastAPI, Request
     from starlette.responses import HTMLResponse, JSONResponse
     from starlette.staticfiles import StaticFiles
 
     app = FastAPI()
 
+    @app.get("/")
     async def index(request: Request) -> HTMLResponse:
         return HTMLResponse(harness_html())
 
+    @app.api_route("/api/curator/{path:path}", methods=["GET", "POST"])
     async def api_relay(request: Request, path: str):
         headers = {"Authorization": f"Bearer {TOKEN}"}
         target_url = f"http://127.0.0.1:{curator_port}/health" if path == "health" else f"http://127.0.0.1:{curator_port}/api/{path}"
@@ -227,8 +236,6 @@ def build_relay(curator_port: int):
         )
         return JSONResponse(answer.json(), status_code=answer.status_code)
 
-    app.add_api_route("/", index, methods=["GET"])
-    app.add_api_route("/api/curator/{path:path}", api_relay, methods=["GET", "POST"])
     app.mount("/static", StaticFiles(directory=WEB_STATIC), name="static")
 
     return app
