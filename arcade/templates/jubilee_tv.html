@@ -198,13 +198,14 @@
   .d3 .cube { position: relative; width: 100%; height: 100%; transform-style: preserve-3d; -webkit-transform-style: preserve-3d; will-change: transform; }
   .d3 .fc { position: absolute; left: 0; top: 0; width: 1.2rem; height: 1.2rem; box-sizing: border-box; background: #fffaf0; border: .035rem solid #d8c690; border-radius: .2rem;
     backface-visibility: hidden; -webkit-backface-visibility: hidden; }
+  .d3.still .fc { visibility: hidden; } .d3.still .fc.up { visibility: visible; }
   .d3 .fc.s2, .d3 .fc.s5 { background: #f1e6cd; } .d3 .fc.s3, .d3 .fc.s4 { background: #f8efdc; }
   .d3 .fc .tvPip { width: .23rem; height: .23rem; margin: -.115rem 0 0 -.115rem; } .d3 .fc.s1 .tvPip { background: #c8102e; width: .34rem; height: .34rem; margin: -.17rem 0 0 -.17rem; }
   .cDiceTotal.dbl { color: #ff9d5c; }
   /* A drawn card: out of its deck, across, and turned over. */
   #tv-card { position: absolute; left: 0; top: 0; right: 0; bottom: 0; z-index: 11; display: none; pointer-events: none; }
   #tv-card.on { display: block; background: rgba(8,4,24,.45); }
-  .flyCard { position: absolute; left: 0; top: 0; width: 6.2rem; perspective: 20rem; transform-origin: 50% 50%; }
+  .flyCard { position: absolute; left: 0; top: 0; width: 8.4rem; perspective: 20rem; transform-origin: 50% 50%; }
   .flyInner { position: relative; transform-style: preserve-3d; -webkit-transform-style: preserve-3d; }
   .flyCard .face { backface-visibility: hidden; -webkit-backface-visibility: hidden; }
   .flyCard .face.back { position: absolute; left: 0; right: 0; top: 0; bottom: 0; border-radius: .3rem; border: .06rem dashed #ffc83d; display: flex; align-items: center;
@@ -213,6 +214,7 @@
   .flyCard .face.back.scripture { background: #1e3a8a; }
   .flyCard .face.front { transform: rotateY(180deg); }
   .flyCard .tvCard { width: 100%; animation: none; }
+  .flyCard .band { font-size: .36rem; } .flyCard .who { font-size: .34rem; } .flyCard .q { font-size: .52rem; line-height: 1.25; } .flyCard .ref { font-size: .32rem; } .flyCard .eff { font-size: .42rem; }
   html.lite .cRays { animation: none; }
   @media (prefers-reduced-motion: reduce) { .cRays, .cSign { animation: none; } }
   .players { display: flex; flex-direction: column; gap: .12rem; }
@@ -226,18 +228,44 @@
   .plr .st { font-size: .14rem; color: var(--dim); font-variant-numeric: tabular-nums; }
   .plr.jail .st { color: var(--rose); }
   /* ---------- finish ---------- */
-  .finish { width: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; }
-  .crown { font-size: 1.5rem; animation: crownDrop 1.1s cubic-bezier(.2,1.5,.3,1); filter: drop-shadow(0 .1rem .35rem rgba(255,200,61,.55)); }
-  @keyframes crownDrop { 0% { transform: translateY(-2.2rem) rotate(-28deg) scale(.4); opacity: 0; } 70% { transform: translateY(.12rem) rotate(6deg) scale(1.12); } 100% { transform: none; } }
-  .winTitle { font-size: .62rem; font-weight: 900; color: var(--gold); text-shadow: 0 .04rem 0 #4a2c00; margin-top: .1rem; }
-  .standings { margin-top: .4rem; width: 8.4rem; display: flex; flex-direction: column; gap: .1rem; }
-  .stRow { display: flex; align-items: center; gap: .14rem; background: rgba(255,255,255,.06); border-radius: .12rem; padding: .08rem .16rem; font-size: .2rem; font-weight: 800; }
-  .stRow.winner { border: .025rem solid var(--gold); background: rgba(255,200,61,.14); }
-  .stRow .rk { color: var(--gold2); width: .35rem; font-variant-numeric: tabular-nums; }
-  .stRow .nm { flex: 1 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .stRow .nw { font-variant-numeric: tabular-nums; color: var(--gold2); }
+  .finish { width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  .fnHead { width: 15rem; text-align: center; }
+  .winTitle { font-size: 1.05rem; line-height: 1.1; font-weight: 900; color: var(--gold); text-shadow: 0 .06rem 0 #4a2c00; white-space: nowrap; animation: tvpop .7s cubic-bezier(.2,1.4,.3,1); }
+  .winWhy { font-size: .4rem; color: var(--gold2); font-weight: 800; }
+  .finBody { display: flex; align-items: center; justify-content: center; width: 17rem; margin-top: .2rem; }
+  .podium { position: relative; width: 3.6rem; flex: 0 0 auto; margin-right: .4rem; text-align: center; }
+  .podium .crown { position: relative; z-index: 2; font-size: 1.5rem; line-height: 1; margin-bottom: -.35rem; animation: crownDrop 1.1s cubic-bezier(.2,1.5,.3,1) both .5s; }
+  .podium .fnPiece { display: block; width: 3rem; height: 3rem; margin: 0 auto -.42rem; position: relative; z-index: 1; animation: fnHop 1.6s ease-in-out 1.8s 4; }
+  .podium .step { margin: 0 auto; width: 3.4rem; height: 1.5rem; line-height: 1.5rem; border-radius: .2rem .2rem 0 0; background: #ffc83d; border-bottom: .16rem solid #b7791f; color: #4a2c00; font-size: 1.1rem; font-weight: 900; }
+  @keyframes crownDrop { 0% { transform: translateY(-4rem) rotate(-28deg) scale(.4); opacity: 0; } 70% { transform: translateY(.12rem) rotate(6deg) scale(1.12); opacity: 1; } 100% { transform: none; } }
+  @keyframes fnHop { 0%, 100% { transform: none; } 30% { transform: translateY(-.4rem) rotate(-5deg); } 55% { transform: none; } 75% { transform: translateY(-.18rem) rotate(4deg); } }
+  .standings { flex: 1 1 auto; min-width: 0; }
+  .stRow { display: flex; align-items: center; background: rgba(255,255,255,.1); border-radius: .16rem; margin: .06rem 0; padding: .06rem .2rem; font-size: .36rem; font-weight: 800; }
+  .stRow.winner { background: #ffc83d; color: #3a2503; }
+  .stRow .rk { color: var(--gold2); width: .45rem; flex: 0 0 auto; } .stRow .nw { color: var(--gold2); flex: 0 0 auto; margin-left: .2rem; font-variant-numeric: tabular-nums; }
+  .stRow.winner .rk, .stRow.winner .nw { color: #3a2503; }
+  .stRow .nm { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; } .stRow .nm span { min-width: 0; overflow-wrap: break-word; line-height: 1.05; }
+  .stRow .nm .tkI { width: .62rem; height: .62rem; flex: 0 0 auto; margin-right: .14rem; }
+  .awards { display: flex; flex-wrap: wrap; width: 7.2rem; flex: 0 0 auto; margin-left: .35rem; }
+  .award { box-sizing: border-box; width: 3.44rem; margin: .07rem; padding: .1rem .16rem; border-radius: .18rem; background: rgba(255,200,61,.14); border: .025rem solid rgba(255,200,61,.5);
+    text-align: left; animation: tvpop .5s cubic-bezier(.2,1.3,.3,1) both; }
+  .award .ic { float: left; font-size: .62rem; line-height: 1; margin: .04rem .12rem 0 0; } .award b { display: block; font-size: .27rem; line-height: 1.15; color: var(--gold2); }
+  .award .nm { clear: left; font-size: .36rem; font-weight: 900; line-height: 1.15; overflow-wrap: break-word; } .award small { display: block; font-size: .25rem; color: var(--dim); font-weight: 700; line-height: 1.2; }
+  /* ---------- a trade ---------- */
+  #tv-herald.mid { left: 0; right: 0; top: 0; bottom: 0; margin: 0; width: auto; transform: none; display: flex; align-items: center; justify-content: center; background: rgba(8,4,24,.45); }
+  .tvDeal { width: 13.6rem; background: #fffdf0; color: #1b0f3b; border: .06rem solid #1b0f3b; border-radius: .32rem; overflow: hidden; animation: tvHdIn .55s cubic-bezier(.2,1.4,.35,1); }
+  .tvDeal.out { animation: tvHdOut .35s ease-in forwards; }
+  .dlH { background: #15803d; color: #fff; text-align: center; font-size: .8rem; line-height: 1.25; font-weight: 900; }
+  .dlB { display: flex; align-items: center; padding: .3rem .25rem; }
+  .dlS { width: 2.5rem; flex: 0 0 auto; } .dlW b { display: block; } .dlW { text-align: center; font-size: .42rem; line-height: 1.1; overflow-wrap: break-word; } .dlW .tkB { display: block; width: 1.5rem; height: 1.5rem; margin: 0 auto .08rem; }
+  .dlG { flex: 1 1 0; min-width: 0; padding: 0 .1rem; } .dlG.a { animation: dlA 1.1s ease-in-out 1.6s both; } .dlG.b { animation: dlB 1.1s ease-in-out 1.6s both; }
+  .dlT { display: flex; align-items: center; background: #fff; border: .03rem solid #1b0f3b; border-radius: .14rem; margin: .08rem 0; min-height: .6rem; overflow: hidden; font-size: .36rem; font-weight: 800; line-height: 1.1; }
+  .dlT i { width: .3rem; align-self: stretch; flex: 0 0 auto; margin-right: .14rem; } .dlT span { padding: .08rem .12rem .08rem 0; min-width: 0; overflow-wrap: break-word; }
+  .dlT.cash { background: #dcfce7; justify-content: center; font-size: .5rem; } .dlT.none { justify-content: center; color: #6b5b8f; border-style: dashed; }
+  @keyframes dlA { from { transform: none; } 50% { transform: translate(50%, -.5rem); } to { transform: translateX(100%); } }
+  @keyframes dlB { from { transform: none; } 50% { transform: translate(-50%, .5rem); } to { transform: translateX(-100%); } }
   /* ---------- lite (TV browsers) ---------- */
-  html.lite .crown, html.lite .lobbyGlow { filter: none; }
+  html.lite .lobbyGlow { filter: none; }
   /* ---------- big moments: the roll and the drawn card ---------- */
   #tv-fx { position: absolute; left: 0; right: 0; top: 0; bottom: 0; display: none; align-items: center; justify-content: center; z-index: 10; }
   #tv-fx.on { display: flex; }
@@ -343,15 +371,6 @@
   .tvRx .n { font-size: .2rem; font-weight: 900; color: #1b0f3b; padding: .02rem .14rem; border-radius: 99px; }
   @keyframes tvRxUp { 0% { transform: translateY(0) scale(.6); opacity: 0; } 15% { opacity: 1; transform: translateY(-1.6rem) scale(1.1); } 100% { transform: translateY(-8rem) scale(1); opacity: 0; } }
   .tvFrame .plr .tag { font-size: .25rem; font-weight: 900; color: #fde68a; }
-  .finBody { display: flex; align-items: flex-start; justify-content: center; }
-  .finish.withAwards .crown { font-size: 1rem; }
-  .finish.withAwards .standings { width: 5.6rem; margin-right: .3rem; }
-  .awards { display: flex; flex-wrap: wrap; justify-content: flex-start; width: 7.6rem; margin-top: .4rem; }
-  .award { width: 3.6rem; margin: .08rem; padding: .12rem .16rem; border-radius: .18rem; background: rgba(255,200,61,.14); border: .025rem solid rgba(255,200,61,.5);
-    text-align: left; animation: tvpop .5s cubic-bezier(.2,1.3,.3,1) both; }
-  .award .ic { font-size: .42rem; } .award b { display: block; font-size: .2rem; color: var(--gold2); letter-spacing: .05em; }
-  .award .nm { font-size: .3rem; font-weight: 900; } .award small { display: block; font-size: .2rem; color: var(--dim); font-weight: 700; }
-  .winWhy { font-size: .3rem; color: var(--gold2); font-weight: 800; margin-top: .06rem; }
   html.lowfx #tv-jubilee .rays { display: none; }
   html.lowfx .tvHd, html.lowfx .tvDr { box-shadow: 0 .08rem 0 #1b0f3b; }
   html.lowfx .tvRx { animation-duration: 2.4s; }
@@ -376,7 +395,7 @@
       <div class="v">“Proclaim liberty throughout all the land.”<small>LEVITICUS 25:10</small></div><div class="w" id="tv-jubilee-what"></div></div></div>
     <div id="tv-reconnect">📡 Reconnecting…</div>
     <div id="tv-sound">🔊 Press OK for sound</div>
-    <div class="foot">SCAN TO PLAY · <b id="tv-code">····</b> ·&nbsp;<span id="tv-host"></span></div>
+    <div class="foot"><span id="tv-scan">SCAN TO PLAY</span> · <b id="tv-code">····</b> ·&nbsp;<span id="tv-host"></span></div>
   </div>
 </div>
 <script>
@@ -661,7 +680,7 @@
   function cubeHtml(v) {
     var h = '<div class="thr"><div class="cube" style="transform:rotateX(' + SHOW[v][0] + 'deg) rotateY(' + SHOW[v][1] + 'deg)">', f, k, pts;
     for (f = 1; f <= 6; f++) {
-      h += '<div class="fc s' + f + '" style="transform:' + FACE[f] + ' translateZ(.6rem)">'; pts = PIPS[f];
+      h += '<div class="fc s' + f + (f === v ? " up" : "") + '" style="transform:' + FACE[f] + ' translateZ(.6rem)">'; pts = PIPS[f];
       for (k = 0; k < pts.length; k++) h += '<div class="tvPip" style="left:' + pts[k][0] + '%;top:' + pts[k][1] + '%"></div>';
       h += '</div>';
     }
@@ -673,7 +692,9 @@
     board.diceShown = true;
     el.innerHTML = '<div class="d3">' + cubeHtml(d[0]) + cubeHtml(d[1]) + '</div><div class="cDiceTotal' + (dbl ? " dbl" : "") + '">' + d[0] + ' + ' + d[1] + ' = ' + (d[0] + d[1]) + (dbl ? ' &nbsp;DOUBLES!' : '') + '</div>';
     el.className = "cDice on";
-    if (!tumble || RM || !el.animate) return;
+    // At rest only the face that counts is drawn: the sides would peep out as stray dashes.
+    if (!tumble || RM || !el.animate) { el.firstChild.className = "d3 still"; return; }
+    setTimeout(function (d3) { if (d3) d3.className = "d3 still"; }, 1000, el.firstChild);
     var thr = el.querySelectorAll(".thr"), cubes = el.querySelectorAll(".cube"), total = el.querySelector(".cDiceTotal"), i;
     for (i = 0; i < 2; i++) {
       var s = SHOW[d[i]], ms = 820 + i * 130, side = 420 + i * 90;
@@ -839,7 +860,7 @@
   var skew = 0;
   function srvNow() { return new Date().getTime() / 1000 + skew; }
   var hd = { seen: null, queue: [], busy: false };
-  var HD_SOUND = { kingdom: "kingdom", hotel: "build", big_rent: "pay", bankrupt: "bankrupt", feast: "feast", pot: "coin", doubles3: "dungeon" };
+  var HD_SOUND = { kingdom: "kingdom", hotel: "build", big_rent: "pay", bankrupt: "bankrupt", feast: "feast", pot: "coin", doubles3: "dungeon", deal: "sold" };
   function heraldIn(room) {
     var evs = room.events || [], top = room.event_seq || 0, i;
     if (hd.seen === null || top < hd.seen) { hd.seen = top; return; }
@@ -861,18 +882,37 @@
       for (i = 0; i < sq.length; i++) (function (s, k) { setTimeout(function () { TV.confetti(tilePoint(s.i), { count: 16, power: 20, colors: [GROUP_COLORS[s.group], "#ffc83d", "#fff8e7"] }); }, k * 260); })(sq[i], i);
     } else if (e.kind === "hotel" || e.kind === "pot" || (e.kind === "drill" && card)) TV.confetti(card || board.center, { count: 24, power: 26 });
   }
+  /* A trade everybody can follow: who gives what, and it changes sides before their eyes. */
+  function dealSide(room, side) {
+    var h = side.spaces.map(function (i) {
+      var sp = room.board[i] || {};
+      return '<div class="dlT"><i style="background:' + (GROUP_COLORS[sp.group] || KIND_BAND[sp.kind] || "#7c3aed") + '"></i><span>' + esc(sp.name || "") + '</span></div>';
+    }).join("");
+    if (side.cash) h += '<div class="dlT cash"><span>$' + fmt(side.cash) + '</span></div>';
+    if (side.jail_cards) h += '<div class="dlT"><i style="background:#374151"></i><span>' + side.jail_cards + ' Dungeon-free card' + (side.jail_cards > 1 ? "s" : "") + '</span></div>';
+    return h || '<div class="dlT none"><span>nothing</span></div>';
+  }
+  function dealHtml(room, d) {
+    var a = room.players[d.from], b = room.players[d.to];
+    function who(p) { return '<div class="dlW">' + tokenBadge(p.token, seatColor(p.seat)) + '<b>' + esc(p.name) + '</b></div>'; }
+    return '<div class="tvDeal"><div class="dlH">DEAL!</div><div class="dlB"><div class="dlS">' + who(a) + '</div><div class="dlG a">' + dealSide(room, d.offer) + '</div>'
+      + '<div class="dlG b">' + dealSide(room, d.ask) + '</div><div class="dlS">' + who(b) + '</div></div></div>';
+  }
   function heraldNext() {
     if (hd.busy || !hd.queue.length) return;
     var e = hd.queue.shift(), box = $("tv-herald");
     hd.busy = true;
-    box.innerHTML = '<div class="tvHd ' + esc(e.kind) + '"><div class="ic">' + esc(e.icon || "📯") + '</div><div><b>' + esc(e.title) + '</b>'
+    var deal = e.deal && lastRoom && lastRoom.players[e.deal.from] && lastRoom.players[e.deal.to];
+    box.className = deal ? "mid" : "";
+    if (deal) box.innerHTML = dealHtml(lastRoom, e.deal);
+    else box.innerHTML = '<div class="tvHd ' + esc(e.kind) + '"><div class="ic">' + esc(e.icon || "📯") + '</div><div><b>' + esc(e.title) + '</b>'
       + (e.text ? '<small>' + esc(e.text) + '</small>' : '') + '</div></div>';
     if (HD_SOUND[e.kind]) playSfx(HD_SOUND[e.kind], walkSeconds() + 0.1);
     if (board) heraldShow(e);
     setTimeout(function () {
       var el = box.firstChild; if (el) el.className += " out";
       setTimeout(function () { box.innerHTML = ""; hd.busy = false; heraldNext(); }, 380);
-    }, Math.min(6000, 3200 + String(e.text || "").length * 35));
+    }, deal ? 6000 : Math.min(6000, 3200 + String(e.text || "").length * 35));
   }
   var jubTimer = null;
   function jubileeOn(room, e) {
@@ -1757,7 +1797,7 @@
     var rows = "";
     for (var j = 0; j < sorted.length; j++) {
       var p = sorted[j];
-      rows += '<div class="stRow' + (p.seat === winner.seat ? " winner" : "") + '"><div class="rk">' + (j + 1) + '</div><div class="nm">' + tokenBadge(p.token, seatColor(p.seat), "tkI") + ' ' + esc(p.name) + '</div><div class="nw">$' + fmt(p.net_worth) + '</div></div>';
+      rows += '<div class="stRow' + (p.seat === winner.seat ? " winner" : "") + '"><div class="rk">' + (j + 1) + '</div><div class="nm">' + tokenBadge(p.token, seatColor(p.seat), "tkI") + '<span>' + esc(p.name) + '</span></div><div class="nw">$' + fmt(p.net_worth) + '</div></div>';
     }
     var why = { kingdom: "👑 Three kingdoms!", "last-standing": "The last one standing", "quick-game": "Two bankruptcies end the Quick Game",
       "family-fun-full-rounds": "Twelve full rounds: the richest household wins", "round-limit": "The round limit: the richest household wins" }[room.result] || "";
@@ -1766,9 +1806,27 @@
       aw += '<div class="award" style="animation-delay:' + (0.6 + k * 0.2).toFixed(1) + 's"><span class="ic">' + esc(list[k].icon) + '</span><b>' + esc(list[k].title) + '</b>'
         + '<div class="nm">' + esc(list[k].name) + '</div><small>' + esc(list[k].detail) + '</small></div>';
     }
-    $("tv-main").innerHTML = '<div class="finish' + (aw ? ' withAwards' : '') + '"><div class="crown">👑</div><div class="winTitle">' + esc(winner.name) + ' WINS THE JUBILEE!</div>'
-      + (why ? '<div class="winWhy">' + esc(why) + '</div>' : '')
-      + '<div class="finBody"><div class="standings">' + rows + '</div>' + (aw ? '<div class="awards">' + aw + '</div>' : '') + '</div></div>';
+    $("tv-main").innerHTML = '<div class="finish">'
+      + '<div class="fnHead"><div class="winTitle"><span>' + esc(winner.name) + ' WINS THE JUBILEE!</span></div>' + (why ? '<div class="winWhy">' + esc(why) + '</div>' : '') + '</div>'
+      + '<div class="finBody"><div class="podium"><div class="crown">👑</div>' + tokenBadge(winner.token, seatColor(winner.seat), "fnPiece")
+      + '<div class="step">1</div></div><div class="standings">' + rows + '</div>' + (aw ? '<div class="awards">' + aw + '</div>' : '') + '</div></div>';
+    $("tv-scan").textContent = "PLAY AGAIN FROM ANY PHONE IN THE GAME";
+    fitWinner();
+    celebrate(winner);
+  }
+  function fitWinner() {
+    var el = document.querySelector(".winTitle span"), box = document.querySelector(".winTitle");
+    if (el && el.offsetWidth > box.clientWidth) box.style.fontSize = (parseFloat(getComputedStyle(box).fontSize) * box.clientWidth / el.offsetWidth * 0.98) + "px";
+  }
+  /* The winner's colours rain down in waves; then the screen is quiet, so it can stand there for the evening. */
+  var party = null;
+  function celebrate(winner) {
+    if (party === PINNED + ":" + winner.seat) return;
+    party = PINNED + ":" + winner.seat;
+    var cols = [seatColor(winner.seat), "#ffc83d", "#fff8e7", "#2ed3b7", "#ff6b6b"], w = window.innerWidth, h = window.innerHeight;
+    [[0.2, 0.3], [0.8, 0.3], [0.5, 0.2], [0.3, 0.45], [0.72, 0.45], [0.5, 0.3]].forEach(function (p, k) {
+      setTimeout(function () { TV.confetti({ x: w * p[0], y: h * p[1] }, { count: LOWFX ? 18 : 44, power: 42, colors: cols }); }, 500 + k * 900);
+    });
   }
   var pollTimer = null;
   function schedule(ms) { if (pollTimer) clearTimeout(pollTimer); pollTimer = setTimeout(poll, ms); }

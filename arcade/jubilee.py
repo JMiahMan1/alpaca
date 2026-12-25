@@ -634,14 +634,14 @@ def _herald(room: dict[str, Any], kind: str) -> str:
 
 
 def _event(room: dict[str, Any], kind: str, title: str, seat: int | None = None,
-           text: str | None = None, icon: str = "") -> None:
+           text: str | None = None, icon: str = "", **more: Any) -> None:
     """A big moment every screen shows as a banner (``n`` counts them all, so
-    a screen plays each one once)."""
+    a screen plays each one once). ``more`` is for screens that show it in their own way."""
     room["event_seq"] = int(room.get("event_seq") or 0) + 1
     room.setdefault("events", []).append({
         "n": room["event_seq"], "kind": kind, "title": title, "icon": icon,
         "text": _herald(room, kind) if text is None else text,
-        "seat": seat, "at": time.time(),
+        "seat": seat, "at": time.time(), **more,
     })
     del room["events"][:-8]
 
@@ -1620,6 +1620,10 @@ def _execute_trade(room: dict[str, Any], trade: dict[str, Any]) -> None:
     _stat(room, a, "deals")
     _stat(room, b, "deals")
     _log(room, f"{pa['name']} and {pb['name']} strike a deal")
+    _event(room, "deal", f"{pa['name']} and {pb['name']} strike a deal", seat=a, icon="🤝",
+           text=f"{pa['name']} gives {_trade_side_label(room, trade['offer'])}. "
+                f"{pb['name']} gives {_trade_side_label(room, trade['ask'])}.",
+           deal={k: trade[k] for k in ("from", "to", "offer", "ask")})
     _note_kingdoms(room, a)
     _note_kingdoms(room, b)
     _maybe_finish(room)

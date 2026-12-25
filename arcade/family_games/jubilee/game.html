@@ -995,8 +995,11 @@ function resizeBg() {
 }
 window.addEventListener("resize", resizeBg);
 resizeBg();
+var bgStill = "";
 function drawBg(t) {
   var w = window.innerWidth, h = window.innerHeight;
+  // On a slow phone the background is drawn once and stands still.
+  if (FK.light.on || RM) { if (bgStill === w + "x" + h) return; bgStill = w + "x" + h; t = 0; } else bgStill = "";
   var g = bgCtx.createLinearGradient(0, 0, 0, h);
   g.addColorStop(0, "#241040"); g.addColorStop(0.55, "#160b33"); g.addColorStop(1, "#0d0620");
   bgCtx.fillStyle = g; bgCtx.fillRect(0, 0, w, h);
@@ -1855,13 +1858,14 @@ $('jb-leave').innerHTML = ui('leave');
     var room = state.room;
     if (!hl || !room) return;
     var turnPlayer = room.players && room.players[room.turn];
-    if (!turnPlayer || turnPlayer.bankrupt || room.status !== 'playing') { if (hl.firstChild) hl.innerHTML = ''; return; }
+    if (!turnPlayer || turnPlayer.bankrupt || room.status !== 'playing') { if (hl.firstChild) hl.innerHTML = hl.__html = ''; return; }
     var pos = (state.displayedPos[room.turn] !== undefined) ? state.displayedPos[room.turn] : turnPlayer.position;
     var rc = tileRect(Math.round(pos) % 40);
-    var pulse = RM ? 0.85 : 0.55 + 0.35 * Math.sin((t || 0) / 260);
+    var pulse = RM || FK.light.on ? 0.85 : 0.55 + 0.35 * Math.sin((t || 0) / 260);
     var col = SEAT_COLORS[room.turn % SEAT_COLORS.length];
-    hl.innerHTML = '<rect x="' + (rc.x + 2).toFixed(1) + '" y="' + (rc.y + 2).toFixed(1) + '" width="' + (rc.w - 4).toFixed(1) + '" height="' + (rc.h - 4).toFixed(1) +
+    var frameHtml = '<rect x="' + (rc.x + 2).toFixed(1) + '" y="' + (rc.y + 2).toFixed(1) + '" width="' + (rc.w - 4).toFixed(1) + '" height="' + (rc.h - 4).toFixed(1) +
       '" rx="5" fill="' + col + '" fill-opacity="' + (pulse * 0.14).toFixed(3) + '" stroke="' + col + '" stroke-width="4" stroke-opacity="' + pulse.toFixed(3) + '"/>';
+    if (hl.__html !== frameHtml) hl.innerHTML = hl.__html = frameHtml;
   }
 
   function renderTokensLayer() {
@@ -1879,7 +1883,7 @@ $('jb-leave').innerHTML = ui('leave');
       html += '<ellipse cx="0" cy="5" rx="' + shadowR + '" ry="' + (shadowR * 0.5) + '" fill="rgba(20,10,40,.4)"/>';
       html += '<g transform="translate(0,' + (-lift) + ') scale(' + (2 - squash) + ',' + squash + ')"><g transform="translate(0,-3)">' + pieceMarkup(p.token, SEAT_COLORS[seat], 15) + '</g></g></g>';
     }
-    g.innerHTML = html;
+    if (g.__html !== html) g.innerHTML = g.__html = html;
   }
 
   function renderHeader() {
