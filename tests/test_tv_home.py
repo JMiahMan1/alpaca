@@ -64,7 +64,8 @@ def test_tv_home_with_party_room(page, arcade_server):
     """With one active Parable Party room, the room code should appear."""
     from arcade import party
 
-    code = party.new_room("test-player", "TEST", "")
+    result = party.create_or_join_room(name="test-player", initials="TP")
+    code = result["room"]["code"]
     try:
         page.goto(arcade_server + "/tv-home")
         page.wait_for_selector("#room-list li")
@@ -73,12 +74,16 @@ def test_tv_home_with_party_room(page, arcade_server):
         found = any(code_clean in c for c in codes)
         assert found, f"Expected room code {code_clean} in {codes}"
     finally:
-        party.end_room(code, admin=True)
+        try:
+            party.end_room(code, admin=True)
+        except Exception:
+            pass
 
 
 def test_tv_home_with_jubilee_room(page, arcade_server):
     """With one active Jubilee room, the room code should appear."""
-    code = jubilee._pick_code_unlocked()
+    result = jubilee.create_room({"name": "test-player", "initials": "TP", "token": "ark"})
+    code = result["room"]["code"]
     try:
         page.goto(arcade_server + "/tv-home")
         page.wait_for_selector("#room-list li")
@@ -92,15 +97,19 @@ def test_tv_home_multiple_rooms(page, arcade_server):
     """With multiple active rooms, a list should be shown."""
     from arcade import party
 
-    party_code = party.new_room("p1", "P1", "")
-    jubilee_code = jubilee._pick_code_unlocked()
+    party_code = party.create_or_join_room(name="p1", initials="P1")
+    jubilee_result = jubilee.create_room({"name": "j1", "initials": "J1", "token": "ark"})
+    jubilee_code = jubilee_result["room"]["code"]
     try:
         page.goto(arcade_server + "/tv-home")
         page.wait_for_selector("#room-list li")
         lis = page.locator("#room-list li")
         assert lis.count() >= 2, f"Expected at least 2 rooms, got {lis.count()}"
     finally:
-        party.end_room(party_code, admin=True)
+        try:
+            party.end_room(party_code, admin=True)
+        except Exception:
+            pass
         jubilee._clear_rooms()
 
 
@@ -108,7 +117,8 @@ def test_tv_home_ended_room(page, arcade_server):
     """With an ended room, the waiting screen should return."""
     from arcade import party
 
-    code = party.new_room("test-player", "TEST", "")
+    result = party.create_or_join_room(name="test-player", initials="TP")
+    code = result["room"]["code"]
     try:
         page.goto(arcade_server + "/tv-home")
         page.wait_for_selector("#room-list li")
