@@ -285,10 +285,10 @@ def _beard(picture: np.ndarray, marks: tuple[complex, complex, complex]) -> np.n
     return (jaw & (below > 0.55 * down) & (bright < 0.72 * cheeks)).astype(np.uint8)
 
 
-def _skin(picture: Image.Image, marks: tuple[complex, complex, complex], grow: bool) -> np.ndarray:
+def _skin(picture: Image.Image, marks: tuple[complex, complex, complex]) -> np.ndarray:
     """1 on the face, and on the ears, the neck and the forehead: all that hangs together with it and has its colour.
 
-    ``grow`` adds a margin, for the place where a face is drawn.
+    With a margin: this is where a face is drawn.
     """
     seen = np.asarray(picture)
     left, right, mouth = marks
@@ -297,7 +297,7 @@ def _skin(picture: Image.Image, marks: tuple[complex, complex, complex], grow: b
     rows, columns = np.mgrid[0:picture.height, 0:picture.width]
     dx, dy = columns - middle.real, rows - middle.imag
     along, below = dx * math.cos(tilt) + dy * math.sin(tilt), dy * math.cos(tilt) - dx * math.sin(tilt)
-    up, low = (0.95 if grow else 0.8) * between, (2.35 if _has_beard(seen, marks) else 2.15) * down
+    up, low = 0.95 * between, (2.35 if _has_beard(seen, marks) else 2.15) * down
     oval = (along / (1.12 * between)) ** 2 + ((below - (low - up) / 2) / ((low + up) / 2)) ** 2 <= 1
 
     colours = cv2.cvtColor(cv2.GaussianBlur(seen, (0, 0), between / 40), cv2.COLOR_RGB2LAB).astype(np.float32)
@@ -314,7 +314,7 @@ def _skin(picture: Image.Image, marks: tuple[complex, complex, complex], grow: b
     # No holes: a shine on the forehead is skin too.
     edges, _order = cv2.findContours(skin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     cv2.drawContours(skin, edges, -1, 1, cv2.FILLED)
-    return cv2.dilate(skin, _round(between / 8)) if grow else skin
+    return cv2.dilate(skin, _round(between / 8))
 
 
 def _on_face(shape: tuple[int, ...], marks: tuple[complex, complex, complex]) -> tuple[np.ndarray, np.ndarray, float, float]:
@@ -385,8 +385,19 @@ def _outline(picture: np.ndarray, marks: tuple[complex, complex, complex], shine
     return whole
 
 
-def _roughly(target: Image.Image, here: tuple, new: Image.Image, there: tuple) -> Image.Image:
+def _own(face: np.ndarray, marks: tuple[complex, complex, complex]) -> np.ndarray:
+    """How much of each spot is this person's face: soft at the edge, and none of the hair or the collar."""
+    between, beard = abs(marks[1] - marks[0]), _has_beard(face, marks)
+    own = cv2.erode(_outline(face, marks), _round(between / 14))
+    own = np.maximum(own, _oval(face.shape, marks, beard, 0.88)[..., 0] > 0.5).astype(np.float32)
+    return _oval(face.shape, marks, beard) * cv2.GaussianBlur(own, (0, 0), between / 25)[..., None]
+
+
+def _roughly(target: Image.Image, here: tuple, new: Image.Image, there: tuple, goes_on: bool = False) -> Image.Image:
     """The photo as the model reads it: the new face laid over the old one, which is gone.
+
+    ``goes_on``: the photo has more below this square. The new tone fades out on the neck then; it ended
+    in a straight line across the chest.
 
     With the old face in it the model now and then kept that one, and from a blurred one it guessed the
     same person again. It keeps what it sees here, so ears and neck stay sharp and only take the new tone.
@@ -413,11 +424,14 @@ def _roughly(target: Image.Image, here: tuple, new: Image.Image, there: tuple) -
     # Light and shade, but little of their colour: a white shine on fair skin is a grey patch on dark skin.
     light = 0.3 * light + 0.7 * light.mean(-1, keepdims=True)
     laid = np.exp(tone + light) - 4
+    if goes_on:
+        height, chin = len(seen), ((here[0] + here[1]) / 2).imag + 2 * (here[2] - (here[0] + here[1]) / 2).imag
+        first, last = min(chin, 0.8 * height), 0.94 * height
+        stays = np.clip((last - np.arange(height)) / (last - first), 0, 1)[:, None, None]
+        stays = stays * stays * (3 - 2 * stays)
+        laid = laid * stays + seen * (1 - stays)
     # Of the new photo only skin: its hair beside the face came along as a dark line.
-    beard = _has_beard(face, there)
-    own = cv2.erode(_outline(face, there), _round(between / 14))
-    own = np.maximum(own, _oval(face.shape, there, beard, 0.88)[..., 0] > 0.5).astype(np.float32)
-    share = _oval(face.shape, there, beard) * cv2.GaussianBlur(own, (0, 0), between / 25)[..., None]
+    share = _own(face, there)
     laid = laid * (1 - share) + face * share
     room = cv2.GaussianBlur(_outline(seen, here, shine=True).astype(np.float32), (0, 0), between / 40)[..., None]
     return Image.fromarray(np.clip(laid * room + seen * (1 - room), 0, 255).astype(np.uint8))
@@ -453,16 +467,18 @@ def prepare_swap(photo: bytes, face: bytes) -> FaceSwap:
     corner = sum(there) / 3 - sum(here) / 3 / size
     new = _cut(other, corner.real, corner.imag, SWAP_SIDE / size)
     there = tuple((mark - corner) * size for mark in there)
-    # Without its hair: what the model saw of it came along, as a dark rim under grey hair.
-    share = cv2.GaussianBlur(_skin(new, there, grow=False).astype(np.float32), (0, 0), abs(there[1] - there[0]) / 25)
-    shown = _roughly(target, here, new, there)
-    new = Image.fromarray(
-        (np.asarray(new) * share[..., None] + _PLAIN * (1 - share[..., None])).astype(np.uint8))
+    goes_on = y + side < base.height
+    shown = _roughly(target, here, new, there, goes_on)
+    # Without its hair: what the model saw of it came along, as a dark rim under grey or red hair.
+    share = _own(np.asarray(new).astype(np.float32), there)
+    new = Image.fromarray((np.asarray(new) * share + _PLAIN * (1 - share)).astype(np.uint8))
 
     # All that the new face or its tone was laid on is drawn anew.
     laid_on = _outline(np.asarray(target).astype(np.float32), here, shine=True)
-    mask = _skin(target, here, grow=True) | cv2.dilate(laid_on, _round(abs(here[1] - here[0]) / 8))
+    mask = _skin(target, here) | cv2.dilate(laid_on, _round(abs(here[1] - here[0]) / 8))
     soft = cv2.GaussianBlur(mask.astype(np.float32), (0, 0), SWAP_SIDE / 160)
+    if goes_on:
+        soft *= np.clip((SWAP_SIDE - 1 - np.arange(SWAP_SIDE)) / (0.06 * SWAP_SIDE), 0, 1)[:, None].astype(np.float32)
     return FaceSwap(
         _png(target), _png(shown), _png(new), _png(Image.fromarray(mask * 255)), base, (x, y, side), cv2.resize(soft, (side, side)))
 

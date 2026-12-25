@@ -312,3 +312,17 @@ def test_a_beard_is_found_only_on_a_face_that_has_one():
         marks = face_swap.find_face(picture)
         found[name] = face_swap._beard(np.asarray(picture), marks).sum() / abs(marks[1] - marks[0]) ** 2
     assert found["park"] > 0.3 and found["office"] == 0
+
+
+def test_the_new_tone_fades_out_where_the_photo_goes_on_below():
+    """A dark face on a fair neck ended in a straight line across the chest."""
+    whole = Image.open(BytesIO(photo("office"))).convert("RGB")
+    longer = Image.new("RGB", (whole.width, whole.height + 900), whole.getpixel((whole.width // 2, whole.height - 1)))
+    longer.paste(whole, (0, 0))
+    data = BytesIO()
+    longer.save(data, "PNG")
+    swap = face_swap.prepare_swap(data.getvalue(), photo("park"))
+    assert swap.box[1] + swap.box[2] < longer.height
+    assert swap.share[-1].max() < 0.03
+    target, shown = (np.asarray(Image.open(BytesIO(p)).convert("RGB")).astype(int) for p in (swap.target, swap.shown))
+    assert np.abs(target[-20:] - shown[-20:]).max() <= 1
