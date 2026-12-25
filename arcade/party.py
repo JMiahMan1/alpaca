@@ -898,16 +898,7 @@ def remember_screen(code: str, screen_id: str | None) -> None:
 
 def _release_screen_async(room: dict[str, Any] | None) -> None:
     """Take a finished room off its TV, without holding the lock for the network call."""
-    screen = (room or {}).get("cast_screen")
-    if not screen:
-        return
-    code = room["code"]  # type: ignore[index]
-    # Only if the TV still shows this room: another game (or room) may have
-    # been cast there since, and ending this one must not blank it.
-    if not presence.release_screen(screen, "party", code) and presence.screen_owner(screen) is not None:
-        return
-    threading.Thread(target=lambda: show_stage_on_screen(screen, "", room_code=code, stop=True),
-                     name=f"party-release-{code}", daemon=True).start()
+    presence.free_screen(room, "party", show_stage_on_screen)
 
 
 def _pick_room_code_unlocked() -> str:
@@ -3005,7 +2996,8 @@ def create_or_join_room(
         _prune_expired_unlocked(now)
         room = _rooms.get(clean_code) if clean_code else None
         if room is None:
-            if not create_if_missing and clean_code:
+            waiting_on_tv = bool(clean_code) and presence.take_table(clean_code, "family-good-word")
+            if not create_if_missing and clean_code and not waiting_on_tv:
                 raise LookupError(f"Room '{clean_code}' not found.")
             if clean_code and clean_code in presence.codes_in_use():
                 # Another game's room (a Jubilee code typed into Parable Party):

@@ -5,206 +5,231 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Family Games</title>
   <!--
-    The TV home page. It is left open on a TV, so it is written in ES5 with XHR
-    and flexbox: TV browsers are often years behind phones. It shows a waiting
-    screen with a code to scan while no game runs, opens a game's own TV page by
-    itself as soon as one room is active, offers a list when several run, and
-    never hides a game that is already on.
+    The family games on the big screen, chosen with the remote. A game opens a table: phones scan its
+    code and are in that game at once, wherever the TV is. A game somebody starts on a phone opens by
+    itself. ES5 and flexbox, see tv_stage.js.
   -->
+  <script src="/static/tv_stage.js"></script>
   <style>
-    /* One unit for the whole stage: 1rem is a tenth of a 16:9 frame's height. The page
-       script sets it to fit the screen (a 4:3 or portrait screen letterboxes the frame
-       instead of reflowing); this is the fallback if the script never runs. */
     html { font-size: 10vh; }
+    html, body { margin: 0; height: 100%; background: #100b20; color: #fff; overflow: hidden;
+      font-family: "Trebuchet MS", "LG Smart UI", Roboto, Arial, sans-serif; }
+    body { font-size: .3rem; background: linear-gradient(160deg, #2a1650 0%, #140d29 55%, #0b1526 100%); }
     #frame { position: absolute; left: 50%; top: 50%; width: 17.778rem; height: 10rem; margin-left: -8.889rem; margin-top: -5rem; }
-    html, body { margin: 0; height: 100%; background: #101524; color: #fff; overflow: hidden;
-      font-family: Arial, sans-serif; }
-    #stage { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex;
-      align-items: center; justify-content: center; text-align: center; }
-    main { max-width: 12rem; padding: 0 .4rem; }
-    h1 { font-size: .8rem; margin: 0 0 .25rem; }
-    p { font-size: .3rem; line-height: 1.4; margin: .18rem 0; }
-    #join-qr { display: inline-block; margin: .18rem auto 0; }
-    #join-qr img { width: 2.4rem; height: 2.4rem; background: #fff; border-radius: .16rem;
-      padding: .1rem; display: block; }
-    #join-url { font-size: .26rem; color: #fde68a; margin-top: .08rem; }
-    #room-list { font-size: .34rem; list-style: none; padding: 0; margin: .2rem auto 0; max-width: 9rem; }
-    #room-list li { padding: .12rem; border: .03rem solid #334155; cursor: pointer; margin: .06rem 0; }
-    #room-list li.selected { outline: .05rem solid #fbbf24; }
-    iframe { position: absolute; top: 0; right: 0; bottom: 0; left: 0; width: 100%; height: 100%;
-      border: 0; background: #000; }
+    .screen { position: absolute; top: 0; right: 0; bottom: 0; left: 0; padding: .6rem .8rem; box-sizing: border-box; }
+    h1 { font-size: .8rem; line-height: 1.1; margin: 0; }
+    #games { display: flex; margin: .5rem -.2rem 0; }
+    .game { flex: 1 1 0; min-width: 0; height: 6.5rem; background-origin: border-box; margin: 0 .2rem; border-radius: .4rem; box-sizing: border-box; padding: .3rem;
+      text-align: center; cursor: pointer; border: .08rem solid rgba(255,255,255,.12); transition: transform .14s; }
+    .game img { width: 100%; height: 4.25rem; display: block; }
+    .game .name { font-size: .58rem; font-weight: bold; line-height: 1.1; margin-top: .18rem; }
+    .game .who { font-size: .33rem; margin-top: .1rem; }
+    .selected { border-color: #ffd84a; transform: scale(1.04); }
+    #about { margin-top: .42rem; font-size: .38rem; line-height: 1.35; text-align: center; color: #efeaff; }
+    #room-list { list-style: none; margin: 0; padding: 0; position: absolute; right: .8rem; top: .55rem; display: flex; }
+    #room-list li { margin-left: .2rem; padding: .16rem .3rem; font-size: .32rem; border-radius: .24rem; cursor: pointer;
+      background: #0f5c46; border: .06rem solid rgba(255,255,255,.2); }
+    #room-list li.selected { border-color: #ffd84a; transform: none; }
+    #table { display: flex; align-items: center; justify-content: center; }
+    #table .left { width: 8.6rem; margin-right: .9rem; }
+    #table h1 { font-size: 1.05rem; }
+    #table ol { font-size: .42rem; line-height: 1.35; margin: .34rem 0 0; padding-left: .6rem; }
+    #table li { margin-bottom: .16rem; }
+    #table .note { font-size: .34rem; color: #ffd84a; margin: .4rem 0 0; line-height: 1.35; }
+    #table .code { text-align: center; }
+    #table-qr { width: 4.8rem; height: 4.8rem; background: #fff; border-radius: .25rem; padding: .16rem; display: block; margin: 0 auto; }
+    #table-code { font-size: .95rem; font-weight: bold; letter-spacing: .1rem; color: #ffd84a; margin-top: .12rem; line-height: 1.1; }
+    #table-url { font-size: .28rem; color: #efeaff; }
+    iframe { position: absolute; top: 0; left: 0; width: 100%; height: 100%; border: 0; background: #000; }
     [hidden] { display: none !important; }
   </style>
 </head>
 <body>
 <div id="frame">
-  <div id="stage">
-    <main id="waiting">
-      <h1>Family Games</h1>
-      <p>Play Parable Party or Jubilee. Scan the code with your phone to get started.</p>
-      <div id="join-qr" hidden><img id="join-qr-img" alt="Scan to play with your phone"><div id="join-url"></div></div>
-      <p id="join-code" hidden>Code: unknown</p>
-      <ul id="room-list"></ul>
-    </main>
+  <div id="waiting" class="screen">
+    <h1>Family Games</h1>
+    <ul id="room-list" hidden></ul>
+    <div id="games"></div>
+    <div id="about"></div>
+  </div>
+  <div id="table" class="screen" hidden>
+    <div class="left">
+      <h1 id="table-title"></h1>
+      <ol>
+        <li>Point your phone's camera at the code.</li>
+        <li>Type your name, and you are in.</li>
+        <li id="table-third"></li>
+      </ol>
+      <p class="note" id="table-remote"></p>
+    </div>
+    <div class="code">
+      <img id="table-qr" alt="Scan to join this game">
+      <div id="table-code"></div>
+      <div id="table-url"></div>
+    </div>
   </div>
 </div>
-<iframe id="game" title="Game on TV" hidden></iframe>
 <script>
 (function () {
   "use strict";
+  var S = window.TVStage, $ = S.$, ask = S.xhr;
+  var waiting = $("waiting"), roomList = $("room-list"), about = $("about");
+  var rooms = [], dismissed = {}, selected = null;
+  var game = null;    // the frame with the game's TV page
+  var open = null;    // {code, stage}: the room on screen
+  var table = null;   // {code, game}: waiting for the first phone
 
-  var waiting = document.getElementById("waiting");
-  var gameFrame = document.getElementById("game");
-  var joinQrBox = document.getElementById("join-qr");
-  var joinQrImg = document.getElementById("join-qr-img");
-  var joinUrl = document.getElementById("join-url");
-  var joinCode = document.getElementById("join-code");
-  var roomList = document.getElementById("room-list");
-  var rooms = [];
-  var idleJoinUrl = "";
-  var selectedIndex = -1;
-  var pollMs = 2000;
-  var openCode = "";  // the room currently on screen ("" = waiting screen)
-
-  /* ---------- 16:9 frame sizing (as in party_tv.html) ---------- */
-  function sizeFrame() {
-    var w = window.innerWidth || document.documentElement.clientWidth || 1920;
-    var h = window.innerHeight || document.documentElement.clientHeight || 1080;
-    document.documentElement.style.fontSize = (Math.min(h, w * 9 / 16) / 10) + "px";
+  /* ---------- the menu ---------- */
+  function addGame (g) {
+    var card = document.createElement("div"), art = g.art || {}, img = document.createElement("img");
+    card.className = "game";
+    card.setAttribute("data-game", g.game);
+    card.style.backgroundImage = "linear-gradient(150deg, " + (art.from || "#4c1d95") + ", " + (art.to || "#1e3a8a") + ")";
+    img.alt = "";
+    img.src = "/static/tv/" + g.game + ".svg";
+    card.innerHTML = '<div class="name">' + S.esc(g.title) + '</div><div class="who">' + S.esc(g.who) + "</div>";
+    card.insertBefore(img, card.firstChild);
+    pickable(card, function () { openTable(g); }, g.about);
+    $("games").appendChild(card);
   }
-  window.addEventListener("resize", sizeFrame);
-  sizeFrame();
-
-  /* ---------- polling ---------- */
-  function xhrGet (url, cb) {
-    var r = new XMLHttpRequest();
-    r.open("GET", url, true);
-    r.timeout = 5000;
-    r.onload = function () {
-      if (r.status >= 200 && r.status < 300) {
-        try { cb(JSON.parse(r.responseText)); } catch (e) { cb(null); }
-      } else {
-        cb(null);
-      }
-    };
-    r.onerror = r.ontimeout = function () { cb(null); };
-    r.send(null);
+  function pickable (el, act, text) {
+    el.act = act;
+    el.text = text || "";
+    el.addEventListener("mouseenter", function () { select(el); });  // LG's pointer remote
+    el.addEventListener("click", function () { select(el); act(); });
   }
-
-  function roomByCode (code) {
-    for (var i = 0; i < rooms.length; i++) if (rooms[i].code === code) return rooms[i];
-    return null;
+  function select (el) {
+    if (selected) selected.classList.remove("selected");
+    selected = el;
+    if (!el) return;
+    el.classList.add("selected");
+    about.textContent = el.text;
+  }
+  function selectFirst () { select(document.querySelector(".game")); }
+  function point (el) { var b = el.getBoundingClientRect(); return { el: el, x: b.left + b.width / 2, y: b.top + b.height / 2 }; }
+  function move (key) {
+    var all = [].slice.call(document.querySelectorAll("#room-list li, .game")), to;
+    if (!selected || all.indexOf(selected) < 0) { selectFirst(); return; }
+    to = S.nearest(all.filter(function (el) { return el !== selected; }).map(point), point(selected), key);
+    if (to) select(to.el);
   }
 
-  function gameUrl (room) {
-    var code = room.code || "";
-    return room.game === "jubilee"
-      ? "/jubilee/tv/" + encodeURIComponent(code)
-      : "/tv/" + encodeURIComponent(code);
+  function show (what) {
+    waiting.hidden = what !== "home";
+    $("table").hidden = what !== "table";
+    if (game) { game.parentNode.removeChild(game); game = null; }
+    if (what !== "game") window.focus();
   }
 
-  function openGame (room) {
-    openCode = room.code || "";
-    gameFrame.src = gameUrl(room);
-    gameFrame.hidden = false;
-    waiting.hidden = true;
-  }
-
-  function returnToWaiting () {
-    openCode = "";
-    gameFrame.src = "";
-    gameFrame.hidden = true;
-    waiting.hidden = false;
-    renderWaiting();
-  }
-
-  function renderWaiting () {
-    var i, li, code;
-    roomList.innerHTML = "";
-    if (rooms.length === 0) {
-      // Idle: a scannable join code/QR; 'unknown' only when nothing is resolvable.
-      if (idleJoinUrl) {
-        joinQrBox.hidden = false;
-        joinCode.hidden = true;
-        if (!joinQrImg.getAttribute("src")) joinQrImg.src = "/api/tv-home/join.svg";
-        joinUrl.textContent = idleJoinUrl.replace(/^https?:\/\//, "");
-      } else {
-        joinQrBox.hidden = true;
-        joinCode.hidden = false;
-        joinCode.textContent = "Code: unknown";
-      }
-      selectedIndex = -1;
-    } else {
-      joinQrBox.hidden = true;
-      joinCode.hidden = true;
-      for (i = 0; i < rooms.length; i++) {
-        li = document.createElement("li");
-        code = rooms[i].code || "unknown";
-        li.textContent = code + " (" + (rooms[i].player_count || "unknown") + " players)";
-        if (i === selectedIndex) li.className = "selected";
-        li.setAttribute("data-code", code);
-        roomList.appendChild(li);
-      }
-    }
-  }
-
-  function selectRoom (index) {
-    if (rooms.length === 0) return;
-    if (index < 0) index = rooms.length - 1;
-    if (index >= rooms.length) index = 0;
-    selectedIndex = index;
-    renderWaiting();
-  }
-
-  /* The running game is never hidden while its room still lives: a second room
-     joining only ever adds to the list shown after the game ends. */
-  function refreshRooms () {
-    xhrGet("/api/tv-home/rooms", function (data) {
-      if (!data) return;  // network away: keep showing whatever is on screen
-      rooms = data.rooms || [];
-      idleJoinUrl = data.join_url || "";
-      if (gameFrame.hidden) {
-        if (rooms.length === 1) openGame(rooms[0]);  // open by itself, no keypress
-        else renderWaiting();
-      } else {
-        var current = openCode ? roomByCode(openCode) : null;
-        if (!current) {
-          // The room we were showing ended; open the one left, or go back to waiting.
-          if (rooms.length === 1) openGame(rooms[0]);
-          else returnToWaiting();
-        }
-      }
+  /* ---------- a table: the TV waits for the first phone ---------- */
+  function openTable (g) {
+    ask("POST", "/api/tv-home/tables", { game: g.game }, function (data) {
+      if (!data || !data.code) { about.textContent = "The games server did not answer. Try again."; return; }
+      table = { code: data.code, game: g };
+      $("table-title").textContent = g.title;
+      $("table-code").textContent = data.code;
+      $("table-url").textContent = data.join_url.replace(/^https?:\/\//, "");
+      $("table-qr").src = data.qr;
+      $("table-third").textContent = g.remote ? "Your partner scans the code on the next screen." : "When everybody is in, the first player starts the game.";
+      $("table-remote").textContent = g.remote ? "On your own? Press OK to play the computer with the remote." : "";
+      show("table");
     });
   }
 
-  document.addEventListener("keydown", function (e) {
-    var k = e.keyCode;
-    if (gameFrame.hidden) {
-      if (k === 38) {  // up
-        e.preventDefault();
-        selectRoom(selectedIndex <= 0 ? rooms.length - 1 : selectedIndex - 1);
-      } else if (k === 40) {  // down
-        e.preventDefault();
-        selectRoom(selectedIndex >= rooms.length - 1 ? 0 : selectedIndex + 1);
-      } else if (k === 13) {  // OK opens the selected room
-        e.preventDefault();
-        if (selectedIndex >= 0 && selectedIndex < rooms.length) openGame(rooms[selectedIndex]);
-      }
-    } else if (k === 461) {  // back key leaves the game for the waiting screen
-      e.preventDefault();
-      returnToWaiting();
+  /* ---------- rooms ---------- */
+  function byCode (code) {
+    for (var i = 0; i < rooms.length; i++) if (rooms[i].code === code) return rooms[i];
+    return null;
+  }
+  function openRoom (room, extra) {
+    table = null;
+    open = room;
+    show("game");
+    // A new frame each time: the page before leaves nothing behind, neither memory nor a step for Back.
+    game = document.createElement("iframe");
+    game.id = "game";
+    game.title = "Game on TV";
+    game.setAttribute("allow", "autoplay");
+    game.src = room.stage + (extra || "");
+    game.addEventListener("load", function () { if (game) { game.focus(); game.contentWindow.focus(); } });
+    document.body.appendChild(game);
+    waiting.hidden = true;
+  }
+  function goHome () {
+    if (open) dismissed[open.code] = true;  // left on purpose: it must not open by itself again
+    open = table = null;
+    show("home");
+    renderRooms();
+    if (!selected) selectFirst();
+  }
+  function renderRooms () {
+    var kept = selected && selected.getAttribute("data-code"), i, li;
+    roomList.innerHTML = "";
+    roomList.hidden = !rooms.length;
+    for (i = 0; i < Math.min(rooms.length, 3); i++) {
+      li = document.createElement("li");
+      li.setAttribute("data-code", rooms[i].code);
+      li.textContent = "Playing now: " + rooms[i].title;
+      pickable(li, openRoom.bind(null, rooms[i], ""), "Watch room " + rooms[i].code + ", " + rooms[i].player_count + (rooms[i].player_count === 1 ? " player" : " players"));
+      roomList.appendChild(li);
+      if (kept === rooms[i].code) select(li);
     }
+    if (kept && !byCode(kept)) selectFirst();
+  }
+  function refresh () {
+    ask("GET", "/api/tv-home/rooms", null, function (data) {
+      var fresh;
+      setTimeout(refresh, table ? 1000 : 2000);
+      if (!data) return;  // network away: keep showing whatever is on screen
+      rooms = data.rooms || [];
+      if (table) {
+        if (byCode(table.code)) { openRoom(byCode(table.code)); return; }
+        ask("GET", "/api/tv-home/tables/" + encodeURIComponent(table.code), null, function (d, status) {
+          // The server started again meanwhile: a new table, or the code on screen would lead nowhere.
+          if (status === 404 && table && !byCode(table.code)) openTable(table.game);
+        });
+        return;
+      }
+      if (open) {
+        if (byCode(open.code)) return;
+        // Not in the list can also mean that every phone is asleep. Only a room that is gone ends the show.
+        var code = open.code;
+        ask("GET", "/api/" + open.game + "/rooms/" + encodeURIComponent(code), null, function (d, status) {
+          if (status === 404 && open && open.code === code) goHome();
+        });
+        return;
+      }
+      fresh = rooms.filter(function (r) { return r.auto && !dismissed[r.code]; });
+      if (rooms.length === 1 && fresh.length === 1) openRoom(fresh[0]);  // no key press needed
+      else renderRooms();
+    });
+  }
+
+  /* ---------- the remote ---------- */
+  S.onKey(function (key) {
+    if (open) { if (key === "back") goHome(); return true; }
+    if (table) {
+      if (key === "back") goHome();
+      else if (key === "ok" && table.game.remote) openRoom({ code: table.code, game: table.game.game, stage: table.game.stage + table.code }, "?seat=1");
+      return true;
+    }
+    if (key === "back") return false;  // the app closes
+    if (key === "ok") { if (selected) selected.act(); } else move(key);
+    return true;
+  });
+  window.addEventListener("message", function (e) {
+    if (e.origin === window.location.origin && e.data && e.data.familyGames === "back") goHome();
   });
 
-  // A QR that cannot be made (no generator on the server) falls back to 'unknown'.
-  joinQrImg.onerror = function () {
-    joinQrBox.hidden = true;
-    joinCode.hidden = false;
-    joinCode.textContent = "Code: unknown";
-  };
-
-  setInterval(refreshRooms, pollMs);
-  refreshRooms();
+  (function loadGames () {
+    ask("GET", "/api/tv-home/games", null, function (data) {
+      if (!data || !data.games) { setTimeout(loadGames, 5000); return; }
+      data.games.forEach(addGame);
+      if (!selected) selectFirst();
+    });
+  })();
+  refresh();
 })();
 </script>
+</body>
 </html>

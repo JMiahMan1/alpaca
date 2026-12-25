@@ -1,0 +1,238 @@
+/* What every TV page of the family games shares: Jubilee, Parable Party, Checkers and the TV home.
+   LG (webOS), Samsung (Tizen), Android and Google TV run it in their own browser or in our app; a Roku
+   has no browser and gets it as live video. So: ES5, XHR and flexbox only (TV browsers are years behind
+   phones), nothing that needs the home network, and every remote's keys under one name. */
+(function () {
+  "use strict";
+  var ua = navigator.userAgent || "", root = document.documentElement;
+  var S = window.TVStage = {};
+
+  /* ---------- which screen is this ---------- */
+  function param(name) { var m = new RegExp("[?&]" + name + "=([01])").exec(location.search); return m ? m[1] === "1" : null; }
+  S.isTv = /Web0S|webOS|Tizen|SMART-TV|SmartTV|NetCast|HbbTV|CrKey|AFT[A-Z]|BRAVIA|Android TV|GoogleTV/i.test(ua);
+  /* Rendered into a video for a TV without a browser: seconds behind, no sound, no remote. */
+  S.streamed = /HeadlessChrome/.test(ua);
+  S.inApp = window.parent !== window;
+  S.reducedMotion = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  /* "lite": the light look for any TV. "lowfx": LG paints an old Chromium on a slow processor, so 3D,
+     filters and blurred shadows crawl there. ?lite= and ?lowfx= force either. */
+  if (param("lite") === null ? S.isTv : param("lite")) root.className += " lite";
+  if (param("lowfx") === null ? /Web0S|webOS|NetCast/i.test(ua) : param("lowfx")) root.className += " lowfx";
+
+  /* ---------- fit any screen ----------
+     A stage is drawn on a 17.778 x 10 rem frame (16:9); 1rem is set so all of it shows. A 4:3 or upright
+     screen gets bars instead of another layout. It fits what the screen shows, not the page: a Cast
+     receiver can lay a page out larger than its picture, and the edges went missing. */
+  var fitted = [];
+  function fit() {
+    var w = window.innerWidth || 1920, h = window.innerHeight || 1080;
+    var sw = (window.screen && screen.width) || 0, sh = (window.screen && screen.height) || 0, i;
+    if (sw > 0 && sw < w) w = sw;
+    if (sh > 0 && sh < h) h = sh;
+    root.style.fontSize = Math.min(h * 0.1, w / 17.778) + "px";
+    for (i = 0; i < fitted.length; i++) fitted[i]();
+  }
+  S.onFit = function (fn) { fitted.push(fn); };
+  window.addEventListener("resize", fit);
+  fit();
+
+  /* ---------- text and network ---------- */
+  S.$ = function (id) { return document.getElementById(id); };
+  S.esc = function (s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  };
+  /* cb(data or null, status); status 0 = nobody answered. */
+  S.xhr = function (method, url, body, cb, binary) {
+    var r = new XMLHttpRequest();
+    r.open(method, url, true);
+    if (binary) r.responseType = "blob";
+    if (body) r.setRequestHeader("Content-Type", "application/json");
+    r.timeout = binary ? 60000 : 8000;
+    r.onload = function () {
+      var d = null;
+      if (binary) { cb(r.status === 200 ? r.response : null, r.status); return; }
+      try { d = JSON.parse(r.responseText); } catch (e) { /* not ours */ }
+      cb(d, r.status);
+    };
+    r.onerror = r.ontimeout = function () { cb(null, 0); };
+    r.send(body ? JSON.stringify(body) : null);
+  };
+
+  /* Told at once: the server answers when something in the room changed, so the TV and every phone show
+     it together instead of each finding out at its next look. A newer watch ends the one before. */
+  var watch = 0;
+  S.watch = function (game, code, changed) {
+    var me = ++watch, rev = "";
+    (function ask() {
+      var r = new XMLHttpRequest(), sent = new Date().getTime();
+      function again(ms) { if (me === watch) setTimeout(ask, ms); }
+      r.open("GET", "/api/" + game + "/rooms/" + encodeURIComponent(code) + "/changes?since=" + rev, true);
+      r.timeout = 40000;
+      r.onload = function () {
+        var d = null, old = rev;
+        try { d = JSON.parse(r.responseText); } catch (e) { /* not ours */ }
+        if (me !== watch) return;
+        if (!d || !d.rev) { again(4000); return; }
+        rev = d.rev;
+        if (old && old !== rev) changed();
+        again(new Date().getTime() - sent < 100 ? 100 : 0);
+      };
+      r.onerror = r.ontimeout = function () { again(4000); };
+      r.send();
+    })();
+  };
+
+  /* ---------- the remote ----------
+     LG sends 461 for Back, Samsung 10009, an Android TV "GoBack" or 4, a keyboard Escape or Backspace. */
+  var KEYS = { 37: "left", 38: "up", 39: "right", 40: "down", 13: "ok", 461: "back", 10009: "back", 27: "back", 8: "back", 166: "back", 4: "back" };
+  S.keyName = function (e) { return e.key === "GoBack" || e.key === "BrowserBack" ? "back" : KEYS[e.keyCode] || ""; };
+  S.remoteSeen = S.inApp;
+  var onKey = null;
+  /* fn(name) returns true when it used the key. Back that nobody uses leads out of the page. */
+  S.onKey = function (fn) { onKey = fn; };
+  document.addEventListener("keydown", function (e) {
+    var name = S.keyName(e);
+    if (!name) return;
+    S.remoteSeen = true;
+    if (onKey && onKey(name)) e.preventDefault();
+    else if (name === "back" && S.inApp) { e.preventDefault(); S.leave(); }
+  });
+  /* A game goes back to the TV home, the TV home asks the app to close. */
+  S.leave = function () { window.parent.postMessage({ familyGames: "back" }, "*"); };
+  /* The nearest of ``items`` ({x, y}) from ``from`` in the direction of an arrow key. */
+  S.nearest = function (items, from, key) {
+    var best = null, cost = Infinity, i, dx, dy, along, aside;
+    for (i = 0; i < items.length; i++) {
+      dx = items[i].x - from.x;
+      dy = items[i].y - from.y;
+      along = key === "left" ? -dx : key === "right" ? dx : key === "up" ? -dy : dy;
+      aside = Math.abs(key === "left" || key === "right" ? dy : dx);
+      if (along > 0.01 && along + aside * 2 < cost) { cost = along + aside * 2; best = items[i]; }
+    }
+    return best;
+  };
+
+  /* ---------- emoji ----------
+     Some TVs (webOS 5, older Samsungs) have no colour emoji font and draw a box. Measured once: if a
+     smiley comes out without colour, every emoji a stage shows becomes its picture in /static/twemoji. */
+  var EMOJI_IMAGES = (function () {
+    if (/[?&]emoji=img/.test(location.search)) return true;
+    if (/[?&]emoji=font/.test(location.search)) return false;
+    try {
+      var c = document.createElement("canvas");
+      c.width = c.height = 24;
+      var x = c.getContext("2d");
+      if (!x || !x.getImageData) return false;
+      x.textBaseline = "top";
+      x.font = "20px sans-serif";
+      x.fillText("\ud83d\ude00", 0, 0);
+      var d = x.getImageData(0, 0, 24, 24).data;
+      for (var i = 0; i < d.length; i += 4) {
+        if (d[i + 3] > 40 && (Math.abs(d[i] - d[i + 1]) > 40 || Math.abs(d[i + 1] - d[i + 2]) > 40)) return false;
+      }
+      return true;
+    } catch (e) { return false; }
+  })();
+  var EMOJI_RE = /(?:\ud83c[\udde6-\uddff]){2}|(?:[\u2300-\u23ff\u2460-\u27bf\u2b00-\u2bff]|[\ud83c-\ud83e][\udc00-\udfff])\ufe0f?(?:\u200d(?:[\u2600-\u27bf]|[\ud83c-\ud83e][\udc00-\udfff])\ufe0f?)*(?:\ud83c[\udffb-\udfff])?/g;
+  function emojiFile(seq) {
+    var cps = [], zwj = false;
+    for (var i = 0; i < seq.length; i++) {
+      var c = seq.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < seq.length) {
+        c = (c - 0xd800) * 0x400 + (seq.charCodeAt(i + 1) - 0xdc00) + 0x10000;
+        i++;
+      }
+      if (c === 0x200d) zwj = true;
+      cps.push(c.toString(16));
+    }
+    if (!zwj) { var out = []; for (var j = 0; j < cps.length; j++) if (cps[j] !== "fe0f") out.push(cps[j]); cps = out; }
+    return cps.join("-");
+  }
+  function emojify(html) {
+    if (!EMOJI_IMAGES || !html) return html;
+    var parts = String(html).split(/(<[^>]*>)/);
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i].charAt(0) === "<") continue;  // only text, never inside a tag
+      parts[i] = parts[i].replace(EMOJI_RE, function (m) {
+        return '<img class="emo" alt="" src="/static/twemoji/' + emojiFile(m) + '.svg" onerror="this.style.display=\'none\'">';
+      });
+    }
+    return parts.join("");
+  }
+  S.emojify = emojify;
+  S.emojiFile = emojiFile;
+
+  /* ---------- sound: synthesized, the TV is the room's speaker ---------- */
+  var actx = null, master = null;
+  S.silent = false;
+  S.volume = 1;
+  S.audio = function () {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (S.silent) return null;
+    if (actx || !AC) return actx;
+    try {
+      actx = new AC();
+      master = actx.createGain();
+      master.gain.value = S.volume;
+      master.connect(actx.destination);
+    } catch (e) { actx = master = null; }
+    return actx;
+  };
+  S.wake = function () {
+    var c = S.audio(), p;
+    if (c && c.state === "suspended" && c.resume) {
+      try { p = c.resume(); if (p && p["catch"]) p["catch"](function () {}); } catch (e) { /* a key press will do it */ }
+    }
+    return c;
+  };
+  S.soundBlocked = function () { return !!actx && actx.state === "suspended"; };
+  S.tone = function (freq, dur, type, vol, delay, slide) {
+    var c = S.wake();
+    if (!c) return;
+    var t0 = c.currentTime + (delay || 0), o = c.createOscillator(), g = c.createGain();
+    o.type = type || "sine";
+    o.frequency.setValueAtTime(freq, t0);
+    if (slide) o.frequency.exponentialRampToValueAtTime(slide, t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(vol || 0.2, t0 + Math.min(0.015, dur / 4));
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g);
+    g.connect(master);
+    o.start(t0);
+    o.stop(t0 + dur + 0.05);
+  };
+  function burst(dur, shape, filter, freq, q, vol, delay) {
+    var c = S.wake(), i, n, buf, d, src, f, g;
+    if (!c || !c.createBuffer) return;
+    n = Math.max(1, Math.floor(c.sampleRate * dur));
+    buf = c.createBuffer(1, n, c.sampleRate);
+    d = buf.getChannelData(0);
+    for (i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * shape(i / n);
+    src = c.createBufferSource();
+    f = c.createBiquadFilter();
+    g = c.createGain();
+    src.buffer = buf;
+    f.type = filter;
+    f.frequency.value = freq;
+    if (q) f.Q.value = q;
+    g.gain.value = vol;
+    src.connect(f);
+    f.connect(g);
+    g.connect(master);
+    src.start(c.currentTime + (delay || 0));
+  }
+  S.noise = function (dur, filter, freq, vol, delay) {
+    burst(dur, function (t) { return 1 - t; }, filter || "lowpass", freq || 1800, 0, vol || 0.25, delay);
+  };
+  /* An audience: noise in claps, swelling and fading, with single hands over the wash. */
+  S.applause = function (dur, vol, delay) {
+    burst(dur, function (t) {
+      return Math.min(1, t * 6) * Math.min(1, (1 - t) * 2.5) * (Math.random() < 0.004 ? 1 : 0.35);
+    }, "bandpass", 1800, 0.6, vol || 0.3, delay);
+  };
+  S.arp = function (notes, step, vol, delay) {
+    for (var i = 0; i < notes.length; i++) S.tone(notes[i], 0.24, "triangle", vol, (delay || 0) + i * step);
+  };
+})();

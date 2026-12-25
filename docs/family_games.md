@@ -99,6 +99,8 @@ This document covers the family game hub, Checkers, Jubilee!, and the TV party g
 
 ### Building and installing the webOS app
 
+Use one address everywhere: build the app with the same address as `ARCADE_PUBLIC_URL` in `.env` (the public https one, if there is one). The app opens pages of the address it was built with and no other, so a game sent to the TV under a different address would only show the home page.
+
 `scripts/build_webos_app.py` builds an installable `.ipk` file in plain Python, without LG's tools. The argument is the arcade server's address (the page inside opens `/tv-home` on it):
 
 ```

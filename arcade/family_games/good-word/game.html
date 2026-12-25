@@ -38,7 +38,7 @@
     font-family: var(--font); color: #fff; -webkit-tap-highlight-color: transparent;
   }
   #gw-screen { max-width: 520px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
-  #gw-screen *, #gw-sheet * { box-sizing: border-box; }
+  #gw-screen * { box-sizing: border-box; }
   .gw-enter { animation: gw-pop .32s cubic-bezier(.2, 1.4, .4, 1) both; }
   @keyframes gw-pop { from { opacity: 0; transform: translateY(14px) scale(.97); } to { opacity: 1; transform: none; } }
 
@@ -191,19 +191,7 @@
   .gw-line .d.neg { color: #ff9b9b; } .gw-line.me .d.neg { color: #be123c; }
 
   /* --- sheet + toast --- */
-  #gw-sheet { position: absolute; inset: 0; z-index: 30; background: rgba(10, 5, 30, .6); display: none; align-items: flex-end; }
-  #gw-sheet.on { display: flex; animation: gw-fade .2s; }
   @keyframes gw-fade { from { opacity: 0; } }
-  .gw-sheet-body { width: 100%; max-height: 84%; overflow-y: auto; overflow-x: hidden; background: var(--paper); color: var(--ink); font-family: var(--font);
-    border-top: 3px solid var(--ink); border-radius: 24px 24px 0 0; padding: 18px 16px calc(20px + var(--fk-safe-bottom));
-    animation: gw-up .25s cubic-bezier(.2, 1.2, .4, 1); }
-  @keyframes gw-up { from { transform: translateY(40%); } }
-  .gw-sheet-body h2 { margin: 0 0 4px; font-size: 22px; font-weight: 900; }
-  .gw-tv { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; background: #fff; color: var(--ink);
-    border: 3px solid var(--ink); border-radius: 16px; padding: 12px; margin-top: 10px; font: 800 16px var(--font); box-shadow: 0 4px 0 var(--ink); }
-  .gw-tv .ic { font-size: 28px; flex: 0 0 auto; } .gw-tv .tx { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-  .gw-tv small { display: block; color: #6b5a99; font-size: 14px; font-weight: 800; }
-  .gw-tv.live { background: #c9f7ec; }
   .gw-status { margin-top: 12px; font-weight: 800; font-size: 15px; border-radius: 12px; padding: 10px 12px; background: #f1e7ff; overflow-wrap: anywhere; }
   .gw-status.ok { background: #c9f7ec; } .gw-status.err { background: #ffd9d9; }
   #gw-toast { position: absolute; left: 16px; right: 16px; bottom: calc(18px + var(--fk-safe-bottom)); z-index: 40;
@@ -240,13 +228,12 @@
     #gw-screen:has(#gw-answer) { display: grid; grid-template-columns: 1fr 1fr; align-items: start; }
     #gw-screen:has(#gw-answer) > .gw-head, #gw-screen:has(#gw-answer) > .gw-head ~ :nth-child(n+5) { grid-column: 1 / -1; }
   }
-  @media (prefers-reduced-motion: reduce) { .gw-enter, .gw-dots span, .gw-sheet-body { animation: none; } }
+  @media (prefers-reduced-motion: reduce) { .gw-enter, .gw-dots span { animation: none; } }
 </style>
 </head>
 <body>
 <div id="fk-stage"></div>
 <div id="gw-app"><div id="gw-screen"></div></div>
-<div id="gw-sheet"><div class="gw-sheet-body" id="gw-sheet-body"></div></div>
 <div id="gw-toast" role="status" aria-live="polite"></div>
 <script>
 (function () {
@@ -297,16 +284,6 @@
   let openRooms = [];
   let scorePostedFor = store.get("posted"); // survives a reload, so a match's score is posted once
   let failures = 0;
-  // TV stage
-  let screens = [];
-  let screensLoading = false;
-  let screensError = "";
-  let castStatus = null;
-  let castingId = "";
-  let activeScreen = null;
-  let jarvisRelay = false;
-  let castTimer = null;
-  let pendingStop = false;
 
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -582,7 +559,7 @@
   function endForEveryone() {
     if (!code) return;
     // Take the game off the TV too, so it doesn't sit on a "thanks" page.
-    if (activeScreen) { try { sendCast(activeScreen, true); } catch (_) {} }
+    tvSheet.release();
     api(`/api/party/rooms/${encodeURIComponent(code)}/end`, { player_id: myId })
       .then(() => { toast("Game ended for everyone."); closeLocally(); })
       .catch((e) => toast(e.message || "Could not end the game."));
@@ -728,7 +705,7 @@
     const lobbyPeople = r.phase === "lobby" ? (r.players || []).map((p) => [p.id, p.avatar, p.connected, p.is_host, p.name]) : [];
     return JSON.stringify([r.step || "", !!r.waiting, stillListening(r), r.race && r.race.mine ? 1 : 0, raceClosed(), r.code, r.phase, r.round, r.match_id, r.you_are_host, r.stage_connected, r.stage_delay_s, r.music, r.joke && r.joke.setup, holding(), r.my_vote, !!r.my_submission, r.voice,
       people, lobbyPeople, choosing ? [] : (r.options || []).map((o) => [o.option_id, (o.voters || []).length]),
-      (r.options || []).map((o) => o.option_id).join(","), activeScreen && activeScreen.id]);
+      (r.options || []).map((o) => o.option_id).join(","), tvSheet.active && tvSheet.active.id]);
   }
 
   function hostAction(path, extra) {
@@ -819,7 +796,7 @@
       <div class="gw-tag">Friends join by scanning the TV, or with this code.</div>
       ${playersGrid(r)}`;
     if (r.you_are_host) {
-      const tv = activeScreen || (r.stage_connected ? { name: "a TV" } : null);
+      const tv = tvSheet.active || (r.stage_connected ? { name: "a TV" } : null);
       h += `<div class="gw-card">
           <h2>📺 The big screen</h2>
           <span class="gw-chip ${tv ? "" : "off"}">${tv ? "Live on " + esc(tv.name) : "Not on a TV yet"}</span>
@@ -1174,7 +1151,7 @@
     on("gw-next", () => hostAction("next", { use_ai_prompt: useAiPrompts }));
     on("gw-send", () => { if (freshTap()) submitAnswer(false); });
     on("gw-decoy", () => { if (freshTap()) submitAnswer(true); });
-    on("gw-tv-open", openTvSheet);
+    on("gw-tv-open", tvSheet.open);
     document.querySelectorAll("[data-lag]").forEach((b) => b.addEventListener("click", () => {
       if (!room) return;
       tap();
@@ -1281,115 +1258,12 @@
     clock.classList.toggle("low", left <= 10);
   }, 250);
 
-  /* ================= TV stage picker (host) =================
-     Screens are discovered by Jarvis from Home Assistant and Google Cast;
-     nothing here names a device. Inside Jarvis the request goes through the
-     app (it knows who is asking); otherwise through the arcade. */
-  function postToParent(message) {
-    try { if (window.parent && window.parent !== window) window.parent.postMessage({ source: "arcade-game", ...message }, "*"); } catch (_) {}
-  }
-  function mergeScreens(list) {
-    const byId = new Map(screens.map((t) => [t.id, t]));
-    (list || []).forEach((t) => { if (t && t.id) byId.set(t.id, t); });
-    screens = Array.from(byId.values()).filter((t) => t.display !== "none");
-  }
-  function loadScreens(refresh) {
-    screensLoading = true; screensError = ""; renderSheet();
-    fetch("/api/party/tvs?code=" + encodeURIComponent(code || "") + "&player_id=" + encodeURIComponent(myId || "") + (refresh ? "&refresh=1" : ""))
-      .then((r) => r.json())
-      .then((d) => {
-        if (d && Array.isArray(d.tvs)) mergeScreens(d.tvs);
-        if (d && d.success === false && !screens.length && !jarvisRelay) screensError = d.error || "";
-      })
-      .catch(() => {})
-      .then(() => { screensLoading = false; renderSheet(); });
-    postToParent({ type: "list-tvs", payload: { refresh: !!refresh } });
-  }
-  function openTvSheet() {
-    $("gw-sheet").classList.add("on");
-    if (!screens.length) loadScreens(false);
-    renderSheet();
-  }
-  function closeSheet() { $("gw-sheet").classList.remove("on"); }
-  $("gw-sheet").addEventListener("click", (e) => { if (e.target.id === "gw-sheet") closeSheet(); });
-  function renderSheet() {
-    if (!$("gw-sheet").classList.contains("on")) return;
-    const body = $("gw-sheet-body");
-    let list;
-    if (screens.length) {
-      list = screens.map((t) => {
-        const live = activeScreen && activeScreen.id === t.id;
-        const sub = (t.display === "video" ? "Live video (this TV has no web browser)" : "Live game")
-          + (t.state === "off" ? " · off, will wake it" : t.state === "unavailable" ? " · may be offline" : "");
-        return `<button type="button" class="gw-tv ${live ? "live" : ""}" data-screen="${esc(t.id)}" ${castingId ? "disabled" : ""}>
-          <span class="ic">${castingId === t.id ? "⏳" : live ? "📡" : t.display === "video" ? "🎞️" : "📺"}</span><span class="tx">${esc(t.name)}<small>${esc(sub)}</small></span></button>`;
-      }).join("");
-    } else if (screensLoading) {
-      list = '<div class="gw-status">🔎 Looking for TVs in your home…</div>';
-    } else {
-      list = `<div class="gw-status err">No TVs found.${screensError ? `<div class="gw-note" style="margin-top:6px">${esc(screensError)}</div>` : ""}</div>`;
-    }
-    const stageUrl = `${location.origin}/tv/${encodeURIComponent(code)}`;
-    body.innerHTML = `<h2>📺 Show on a TV</h2>
-      <div class="gw-note">The TV shows the questions and plays the sound. Everyone answers on their phone.</div>
-      ${castStatus ? `<div class="gw-status ${castStatus.kind === "ok" ? "ok" : castStatus.kind === "error" ? "err" : ""}">${esc(castStatus.text)}</div>` : ""}
-      ${list}
-      ${activeScreen ? `<div style="margin-top:12px"><button type="button" class="gw-btn small" id="gw-tv-stop">Take it off ${esc(activeScreen.name)}</button></div>` : ""}
-      <div class="gw-note">Another screen? Open <b>${esc(stageUrl)}</b> in its web browser.</div>
-      <div class="gw-row" style="margin-top:12px">
-        <button type="button" class="gw-btn small" id="gw-tv-rescan" ${screensLoading ? "disabled" : ""}>${screensLoading ? "Searching…" : "↻ Search"}</button>
-        <button type="button" class="gw-btn small violet" id="gw-tv-close">Done</button></div>`;
-    body.querySelectorAll("[data-screen]").forEach((b) => b.addEventListener("click", () => {
-      const t = screens.find((s) => s.id === b.getAttribute("data-screen"));
-      if (t) sendCast(t, false);
-    }));
-    const stop = $("gw-tv-stop"); if (stop) stop.addEventListener("click", () => sendCast(activeScreen, true));
-    $("gw-tv-rescan").addEventListener("click", () => loadScreens(true));
-    $("gw-tv-close").addEventListener("click", closeSheet);
-  }
-  function sendCast(t, stop) {
-    if (!t || castingId || !code) return;
-    castingId = t.id; pendingStop = !!stop;
-    castStatus = { kind: "pending", text: stop ? "Taking the game off " + t.name + "…" : "Opening the game on " + t.name + "… (a sleeping TV can take a few seconds)" };
-    renderSheet();
-    const payload = { screen_id: t.id, room_code: code, stop: !!stop, player_id: myId };
-    if (jarvisRelay) {
-      postToParent({ type: "cast", payload });
-      clearTimeout(castTimer);
-      castTimer = setTimeout(() => castResult({ success: false, error: "Jarvis did not answer. Try again." }), 100000);
-      return;
-    }
-    api("/api/party/cast", payload).then(castResult).catch((e) => castResult({ success: false, error: e.message }));
-  }
-  function castResult(res) {
-    clearTimeout(castTimer);
-    const t = screens.find((s) => s.id === castingId);
-    castingId = "";
-    if (res && res.success) {
-      if (pendingStop) { activeScreen = null; castStatus = { kind: "ok", text: "The TV is free again." }; }
-      else {
-        activeScreen = (res.screen && res.screen.id ? res.screen : t) || activeScreen;
-        const name = (activeScreen && activeScreen.name) || "the TV";
-        castStatus = { kind: "ok", text: res.display === "video"
-          ? `✅ ${name} is showing a live video of the game (a few seconds behind).`
-          : res.verified ? `✅ ${name} is showing the game!` : `📺 Sent to ${name}. If it doesn't appear, wake the TV and try again.` };
-        tap();
-      }
-    } else {
-      const tries = (res && res.attempts) || [];
-      castStatus = { kind: "error", text: "⚠️ " + ((res && res.error) || (tries.length && tries[tries.length - 1].detail) || "The TV did not respond.") };
-    }
-    renderSheet(); lastSig = ""; if (room) render();
-  }
-  window.addEventListener("message", (event) => {
-    const msg = event.data;
-    if (!msg || msg.source !== "arcade-host") return;
-    if (msg.type === "tvs" && Array.isArray(msg.tvs)) {
-      if (msg.available !== false) jarvisRelay = true;
-      mergeScreens(msg.tvs); renderSheet();
-    } else if (msg.type === "cast-status" && msg.result) {
-      castResult(msg.result);
-    }
+  /* ================= show on a TV (shared by the games, _kit/tv.js) ================= */
+  const tvSheet = window.FamilyKit.tvSheet({
+    game: "party", slug: "family-good-word", stage: "/tv/", what: "game",
+    about: "The TV shows the questions and plays the sound. Everyone answers on their phone.",
+    code: () => code, player: () => myId,
+    changed: () => { lastSig = ""; if (room) render(); },
   });
 
   /* ================= boot ================= */

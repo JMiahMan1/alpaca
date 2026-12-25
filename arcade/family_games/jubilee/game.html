@@ -278,7 +278,6 @@
     padding: var(--fk-safe-top) var(--fk-safe-right) 0 var(--fk-safe-left); }
   .jb-shade.show { display: flex; animation: jb-fadein .18s ease-out; }
   /* The TV picker opens from the waiting room too, which sits at 26. */
-  .jb-shade.tv { z-index: 28; }
   @keyframes jb-fadein { from { opacity: 0; } }
   .jb-sheet {
     width: min(560px, 100%); max-height: 86vh; max-height: calc(100dvh - var(--fk-safe-top) - 24px); overflow-y: auto; background: var(--paper); color: var(--ink);
@@ -290,17 +289,6 @@
   .jb-sheet h2 small { font-size: 12px; color:#6b5b8f; font-weight:800; }
   .jb-card { background:#fff; border:2px solid var(--ink); border-radius:16px; padding:12px 14px; margin:10px 0; box-shadow: 3px 4px 0 var(--ink); }
   .jb-row { display:flex; gap:10px; }
-  .jb-tvlist { display:flex; flex-direction:column; gap:8px; margin:10px 0; }
-  .jb-tvitem { display:flex; align-items:center; gap:12px; width:100%; text-align:left; padding:12px 14px; border-radius:14px;
-    border:2px solid rgba(27,15,59,.18); background:rgba(27,15,59,.04); color:var(--ink); font:inherit; font-weight:900; cursor:pointer; }
-  .jb-tvitem small { display:block; font-weight:700; color:#6b5b8f; font-size:12px; margin-top:2px; }
-  .jb-tvitem .ic { font-size:24px; }
-  .jb-tvitem.live { border-color:#2e9e5b; background:rgba(46,158,91,.12); }
-  .jb-tvitem:disabled { opacity:.55; }
-  .jb-tvstatus { padding:10px 12px; border-radius:12px; font-weight:800; font-size:14px; background:rgba(27,15,59,.06); margin:8px 0; }
-  .jb-tvstatus.ok { background:rgba(46,158,91,.15); color:#1d6b3d; }
-  .jb-tvstatus.err { background:rgba(211,47,47,.12); color:#9b1c1c; }
-  .jb-tvurl { font-size:12px; color:#6b5b8f; font-weight:700; margin-top:10px; word-break:break-all; }
   .jb-landrow { display:flex; align-items:center; gap:10px; }
   /* TV mode: the phone is your hand */
   #jb-tvbar { display: flex; align-items: center; gap: 8px; justify-content: space-between; flex: 0 0 auto;
@@ -1950,128 +1938,15 @@ $('jb-leave').innerHTML = ui('leave');
   function closeSheet() { $('jb-sheet-shade').classList.remove('show'); }
   tap($('jb-sheet-shade'), function (e) { if (e.target === $('jb-sheet-shade')) closeSheet(); });
 
-  /* ============ TV: put the board on a household screen ============
-     Screens are discovered by Jarvis (Home Assistant, Google Cast, LG/Samsung);
-     nothing here names a device. Inside the Jarvis app the request goes through
-     the app, which knows who is asking; otherwise through the arcade. Once the
-     TV page connects, every phone here becomes that player's hand. */
-  var tv = { screens: [], loading: false, error: '', castingId: '', pendingStop: false, active: null, status: null, relay: false, timer: 0, open: false };
-  function tvCode() { return (state.room && state.room.code) || ''; }
-  function postToParent(message) {
-    try { if (window.parent && window.parent !== window) window.parent.postMessage(Object.assign({ source: 'arcade-game' }, message), '*'); } catch (e) {}
-  }
-  function mergeScreens(list) {
-    var byId = {};
-    tv.screens.forEach(function (t) { byId[t.id] = t; });
-    (list || []).forEach(function (t) { if (t && t.id) byId[t.id] = t; });
-    tv.screens = Object.keys(byId).map(function (k) { return byId[k]; }).filter(function (t) { return t.display !== 'none'; });
-  }
-  function loadScreens(refresh) {
-    tv.loading = true; tv.error = ''; renderTvSheet();
-    api('/api/jubilee/tvs?code=' + encodeURIComponent(tvCode()) + '&player_id=' + encodeURIComponent(state.pid || '') + (refresh ? '&refresh=1' : '')).then(function (d) {
-      if (d && Array.isArray(d.tvs)) mergeScreens(d.tvs);
-      if (d && d.success === false && !tv.screens.length && !tv.relay) tv.error = d.error || '';
-    }).catch(function () {}).then(function () { tv.loading = false; renderTvSheet(); });
-    postToParent({ type: 'list-tvs', payload: { refresh: !!refresh } });
-  }
-  function openTvSheet() {
-    if (!tvCode()) return;
-    tv.open = true;
-    renderTvSheet(true);
-    if (!tv.screens.length) loadScreens(false);
-  }
-  /* Redrawn only while it is the sheet on screen: a search finishing after
-     it was closed (or another sheet opened) must not bring it back. */
-  function tvSheetShowing() {
-    return $('jb-sheet-shade').classList.contains('show') && $('jb-sheet').getAttribute('data-kind') === 'tv';
-  }
-  function renderTvSheet(first) {
-    if (!tv.open || (!first && !tvSheetShowing())) return;
-    var list;
-    if (tv.screens.length) {
-      list = '<div class="jb-tvlist">' + tv.screens.map(function (t) {
-        var live = tv.active && tv.active.id === t.id;
-        var sub = (t.display === 'video' ? 'Live video (no web browser on this TV)' : 'Live board')
-          + (t.state === 'off' ? ' · off, will wake it' : t.state === 'unavailable' ? ' · may be offline' : '');
-        var ic = tv.castingId === t.id ? '⏳' : live ? '📡' : t.display === 'video' ? '🎞️' : '📺';
-        return '<button type="button" class="jb-tvitem' + (live ? ' live' : '') + '" data-screen="' + esc(t.id) + '"' + (tv.castingId ? ' disabled' : '') + '>' +
-          '<span class="ic">' + ic + '</span><span>' + esc(t.name) + '<small>' + esc(sub) + '</small></span></button>';
-      }).join('') + '</div>';
-    } else if (tv.loading) {
-      list = '<div class="jb-tvstatus">🔎 Looking for TVs in your home…</div>';
-    } else {
-      // A server-setup message (which environment variable is missing) means
-      // nothing to a player: say what they can do instead.
-      var tvWhy = tv.error && !/_URL|_SECRET|unavailable/.test(tv.error) ? tv.error : (tv.error ? 'TV casting is not set up on this game server.' : '');
-      list = '<div class="jb-tvstatus err">No TVs found.' + (tvWhy ? '<div style="font-weight:700;font-size:12px;margin-top:6px">' + esc(tvWhy) + '</div>' : '') + '</div>';
-    }
-    var stageUrl = location.origin + '/jubilee/tv/' + encodeURIComponent(tvCode());
-    openSheet('<h2>' + ui('tv') + ' Show on a TV</h2>' +
-      '<div class="jb-card" style="font-size:14px">The TV shows the board, the dice and the cards. Each phone becomes that player\'s hand: money, land, trades and buying.</div>' +
-      (tv.status ? '<div class="jb-tvstatus ' + (tv.status.kind === 'ok' ? 'ok' : tv.status.kind === 'error' ? 'err' : '') + '">' + esc(tv.status.text) + '</div>' : '') +
-      list +
-      (tv.active ? '<button type="button" class="jb-btn ghost" id="jb-tv-stop" style="width:100%;margin-top:4px">Take the board off ' + esc(tv.active.name) + '</button>' : '') +
-      '<div class="jb-tvurl">Another screen? Open <b>' + esc(stageUrl) + '</b> in its web browser.</div>' +
-      '<div class="jb-row" style="margin-top:12px"><button type="button" class="jb-btn ghost" id="jb-tv-rescan"' + (tv.loading ? ' disabled' : '') + '>' + (tv.loading ? 'Searching…' : '↻ Search again') + '</button>' +
-      '<button type="button" class="jb-btn" id="jb-tv-done">Done</button></div>');
-    $('jb-sheet').setAttribute('data-kind', 'tv');
-    $('jb-sheet-shade').classList.add('tv');
-    Array.prototype.forEach.call($('jb-sheet').querySelectorAll('[data-screen]'), function (b) {
-      tap(b, function () {
-        var id = b.getAttribute('data-screen');
-        var t = tv.screens.filter(function (s) { return s.id === id; })[0];
-        if (t) sendCast(t, false);
-      });
-    });
-    if ($('jb-tv-stop')) tap($('jb-tv-stop'), function () { sendCast(tv.active, true); });
-    tap($('jb-tv-rescan'), function () { loadScreens(true); });
-    tap($('jb-tv-done'), function () { tv.open = false; closeSheet(); });
-  }
-  function sendCast(t, stop) {
-    if (!t || tv.castingId || !tvCode()) return;
-    tv.castingId = t.id; tv.pendingStop = !!stop;
-    tv.status = { kind: 'pending', text: stop ? 'Taking the board off ' + t.name + '…' : 'Opening the board on ' + t.name + '… (a sleeping TV can take a few seconds)' };
-    renderTvSheet();
-    var payload = { screen_id: t.id, room_code: tvCode(), stop: !!stop, player_id: state.pid || '' };
-    if (tv.relay) {
-      postToParent({ type: 'cast', payload: payload });
-      clearTimeout(tv.timer);
-      tv.timer = setTimeout(function () { castResult({ success: false, error: 'Jarvis did not answer. Try again.' }); }, 100000);
-      return;
-    }
-    post('/api/jubilee/cast', payload).then(castResult).catch(function (e) { castResult({ success: false, error: e && e.message }); });
-  }
-  function castResult(res) {
-    clearTimeout(tv.timer);
-    var t = tv.screens.filter(function (s) { return s.id === tv.castingId; })[0];
-    tv.castingId = '';
-    if (res && res.success) {
-      if (tv.pendingStop) { tv.active = null; tv.status = { kind: 'ok', text: 'The TV is free again. Phones show the board.' }; }
-      else {
-        tv.active = (res.screen && res.screen.id ? res.screen : t) || tv.active;
-        var name = (tv.active && tv.active.name) || 'the TV';
-        tv.status = { kind: 'ok', text: res.display === 'video' ? '✅ ' + name + ' is showing a live video of the board (a few seconds behind).'
-          : res.verified ? '✅ ' + name + ' is showing the board!' : '📺 Sent to ' + name + '. If it does not appear, wake the TV and try again.' };
-        kit.haptic(14);
-      }
-    } else {
-      var tries = (res && res.attempts) || [];
-      tv.status = { kind: 'error', text: '⚠️ ' + ((res && res.error) || (tries.length && tries[tries.length - 1].detail) || 'The TV did not respond.') };
-    }
-    renderTvSheet();
-  }
-  window.addEventListener('message', function (event) {
-    var msg = event.data;
-    if (!msg || msg.source !== 'arcade-host') return;
-    if (msg.type === 'tvs' && Array.isArray(msg.tvs)) {
-      if (msg.available !== false) tv.relay = true;
-      mergeScreens(msg.tvs); renderTvSheet();
-    } else if (msg.type === 'cast-status' && msg.result) {
-      castResult(msg.result);
-    }
+  /* ============ show the board on a TV (shared by the games, _kit/tv.js) ============
+     Once the TV page connects, every phone here becomes that player's hand. */
+  var tvSheet = window.FamilyKit.tvSheet({
+    game: 'jubilee', slug: 'family-jubilee', stage: '/jubilee/tv/', what: 'board',
+    about: 'The TV shows the board, the dice and the cards. Each phone becomes that player\'s hand: money, land, trades and buying.',
+    code: function () { return (state.room && state.room.code) || ''; }, player: function () { return state.pid || ''; }
   });
-  tap($('jb-tv'), openTvSheet);
-  tap($('jb-wait-tv'), openTvSheet);
+  tap($('jb-tv'), tvSheet.open);
+  tap($('jb-wait-tv'), tvSheet.open);
 
   var GROUP_LABEL = { brown: 'The Hometowns', lightblue: 'Galilee', pink: 'The Judean Hills', orange: 'Cities of the Patriarchs',
     red: "Paul's Road", yellow: 'The Greek Churches', green: 'The Churches of Asia', blue: 'Zion' };
@@ -3196,9 +3071,12 @@ $('jb-leave').innerHTML = ui('leave');
   function startPolling() {
     stopPolling();
     state.pollTimer = window.setInterval(poll, 1100);
+    unwatch = window.FamilyKit.watch('jubilee', state.code, poll);
     poll();
   }
+  var unwatch = null;
   function stopPolling() {
+    if (unwatch) { unwatch(); unwatch = null; }
     if (state.pollTimer) window.clearInterval(state.pollTimer);
     state.pollTimer = null;
   }

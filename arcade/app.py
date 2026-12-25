@@ -34,7 +34,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from flask import Flask, Response, jsonify, redirect, render_template, request, send_file
+from flask import Flask, Response, abort, jsonify, redirect, render_template, request, send_file
 
 try:  # container runs `python arcade/app.py` (script dir on sys.path)
     import checkers
@@ -42,11 +42,12 @@ try:  # container runs `python arcade/app.py` (script dir on sys.path)
     import jubilee
     import party
     import party_music
+    import tv_games
     from achievements import HIGH_ROLLER_SCORE, NIGHT_OWL_END, NIGHT_OWL_START, evaluate, unlocked_ids
     from curation import is_curated, load_curated
     from mobile import assess_html, prepare_playable_html
 except ImportError:  # tests import `arcade.app` as a package from the repo root
-    from arcade import checkers, family, jubilee, party, party_music
+    from arcade import checkers, family, jubilee, party, party_music, tv_games
     from arcade.achievements import HIGH_ROLLER_SCORE, NIGHT_OWL_END, NIGHT_OWL_START, evaluate, unlocked_ids
     from arcade.curation import is_curated, load_curated
     from arcade.mobile import assess_html, prepare_playable_html
@@ -1609,30 +1610,10 @@ def api_checkers_rooms():
 
 @app.route("/api/checkers/rooms/<code>", methods=["GET"])
 def api_checkers_room(code):
-    room = checkers.get_room(code, request.args.get("player_id"))
+    room = checkers.get_room(code, request.args.get("player_id"), stage=request.args.get("stage") == "1")
     if room is None:
         return jsonify({"success": False, "error": "room not found"}), 404
     return jsonify({"success": True, "room": _checkers_room(room)})
-
-
-@app.route("/api/checkers/rooms/<code>/join.svg", methods=["GET"])
-def api_checkers_join_svg(code):
-    """A scannable QR that opens the lobby with this room's code already filled."""
-    clean = checkers._clean_code(code)
-    if not clean:
-        return jsonify({"success": False, "error": "room not found"}), 404
-    try:
-        import segno
-    except ImportError:
-        return jsonify({"success": False, "error": "QR codes unavailable"}), 404
-    url = f"{_public_base_url()}/play/family-checkers#room={clean}"
-    buf = io.BytesIO()
-    segno.make(url, error="m").save(buf, kind="svg", scale=10, border=2, dark="#120a26", light="#ffffff", xmldecl=False)
-    return Response(
-        buf.getvalue(),
-        mimetype="image/svg+xml",
-        headers={"Cache-Control": "no-store"},
-    )
 
 
 @app.route("/api/checkers/rooms/<code>/move", methods=["POST"])
@@ -1780,66 +1761,6 @@ def api_jubilee_room(code):
     if room is None:
         return jsonify({"success": False, "error": "room not found"}), 404
     return jsonify({"success": True, "room": _jubilee_room(room)})
-
-@app.route("/api/jubilee/tvs", methods=["GET"])
-def api_jubilee_tvs():
-    """Household screens that can show the Jubilee board (the same discovery as Parable Party)."""
-    denied = _tv_gate("jubilee", request.args.get("code"), request.args.get("player_id"), "list", TV_LIST_PER_MINUTE)
-    if denied:
-        return denied
-    return jsonify(party.discover_screens(refresh=request.args.get("refresh") in ("1", "true")))
-
-
-@app.route("/api/jubilee/cast", methods=["POST"])
-def api_jubilee_cast():
-    """Put a Jubilee room's board on a discovered screen (``{"screen_id", "room_code", "stop"?}``).
-
-    The page is always this arcade's own ``/jubilee/tv/<CODE>``: a caller
-    chooses the screen and the room, never the URL a household TV is sent to.
-    """
-    body = request.get_json(silent=True) or {}
-    code = party._clean_code(body.get("room_code") or body.get("code"))
-    denied = _tv_gate("jubilee", code, body.get("player_id"), "cast", TV_CAST_PER_MINUTE)
-    if denied:
-        return denied
-    base = _public_base_url().rstrip("/")
-    url = f"{base}/jubilee/tv/{code}" if code else f"{base}/jubilee/tv"
-    screen_id = str(body.get("screen_id") or body.get("entity_id") or "")
-    res = party.show_stage_on_screen(
-        screen_id, url, room_code=code, method=str(body.get("method") or ""),
-        stop=bool(body.get("stop")), game="family-jubilee",
-    )
-    res.setdefault("url", url)
-    if code and screen_id and res.get("success"):
-        # The TV now shows this Jubilee room: a Parable Party room that had it
-        # before must not take it off when it ends.
-        if body.get("stop"):
-            party.presence.release_screen(screen_id, "jubilee", code)
-            jubilee.remember_screen(code, None)
-        else:
-            party.presence.claim_screen(screen_id, "jubilee", code)
-            jubilee.remember_screen(code, screen_id)
-    return jsonify(res), (200 if res.get("success") or res.get("error") != "screen_id is required" else 400)
-
-
-@app.route("/api/jubilee/rooms/<code>/join.svg", methods=["GET"])
-def api_jubilee_join_svg(code):
-    """A scannable QR that opens the phone client with this room's code."""
-    clean = jubilee._clean_code(code)
-    if not clean:
-        return jsonify({"success": False, "error": "room not found"}), 404
-    try:
-        import segno
-    except ImportError:
-        return jsonify({"success": False, "error": "QR codes unavailable"}), 404
-    url = f"{_public_base_url()}/join/jubilee/{clean}"
-    buf = io.BytesIO()
-    segno.make(url, error="m").save(buf, kind="svg", scale=10, border=2, dark="#120a26", light="#ffffff", xmldecl=False)
-    return Response(
-        buf.getvalue(),
-        mimetype="image/svg+xml",
-        headers={"Cache-Control": "no-store"},
-    )
 
 @app.route("/api/jubilee/rooms/<code>/roll", methods=["POST"])
 def api_jubilee_roll(code):
@@ -2013,8 +1934,9 @@ def party_tv_page(code: str = ""):
 def tv_home_page():
     """TV home page meant to be left open on a TV.
 
-    With no game running it shows a beautiful waiting screen: what can be played
-    and a code to scan with a phone. As soon as a room of Parable Party or Jubilee
+    It shows every family game, chosen with the remote: a game for everybody opens
+    a table with a code that brings phones straight into it, the others are played
+    on the TV itself. As soon as a room of Parable Party or Jubilee
     is active it shows that game's TV page by itself in a full-screen frame, and
     goes back to waiting when the game ends. More than one active room: a list to
     choose from with the arrow keys and OK. It comes back by itself after the
@@ -2030,21 +1952,46 @@ def api_tv_home_rooms():
     """Return active rooms for the TV home page to poll."""
     rooms = []
     seen_codes = set()
-    for r in jubilee.list_open_rooms():
-        code = r.get("code", "")
-        if code and code not in seen_codes:
-            seen_codes.add(code)
-            entry = dict(r)
-            entry["game"] = "jubilee"
-            rooms.append(entry)
-    for r in party.list_active_rooms():
-        code = r.get("code", "")
-        if code and code not in seen_codes:
-            seen_codes.add(code)
-            entry = dict(r)
-            entry["game"] = "party"
-            rooms.append(entry)
+    for tv in tv_games.GAMES.values():
+        for r in tv.live():
+            code = r.get("code", "")
+            if code and code not in seen_codes:
+                seen_codes.add(code)
+                count = r["player_count"] if "player_count" in r else len(r.get("players") or [])
+                rooms.append({"game": tv.key, "title": tv.title, "code": code, "player_count": count,
+                              "stage": f"{tv.stage}{code}", "auto": tv.opens_itself(r)})
     return jsonify({"rooms": rooms, "join_url": _public_base_url()})
+
+
+@app.route("/api/tv-home/games", methods=["GET"])
+def api_tv_home_games():
+    """The published family games that have a TV page."""
+    cards = []
+    for tv in tv_games.GAMES.values():
+        card = _game_card(tv.slug) if family.state_of(tv.slug) == "published" else None
+        if card is not None:
+            cards.append({"game": tv.key, "slug": tv.slug, "title": tv.title, "tagline": card.get("tagline", ""), "about": tv.about,
+                          "who": tv.who, "art": card.get("art"), "stage": tv.stage, "remote": tv.remote})
+    return jsonify({"games": cards})
+
+
+@app.route("/api/tv-home/tables", methods=["POST"])
+def api_tv_home_open_table():
+    """A TV wants to play: a code phones can join. The first one in opens the room.
+    It needs nothing of the home network, so it works for a TV anywhere."""
+    tv = _tv_game(str((request.get_json(silent=True) or {}).get("game") or ""))
+    if not _tv_rate_ok("table", 30):
+        return jsonify({"error": "Too many tries. Wait a minute."}), 429
+    code = party.presence.open_table(tv.slug, party.ROOM_WORDS)
+    return jsonify({"code": code, "game": tv.key, "join_url": tv.join_url(_public_base_url(), code),
+                    "qr": f"/api/{tv.key}/rooms/{code}/join.svg", "qr_png": f"/api/{tv.key}/rooms/{code}/join.png"})
+
+
+@app.route("/api/tv-home/tables/<code>", methods=["GET"])
+def api_tv_home_table(code: str):
+    """The TV still waits (this keeps the table). 404: no such table any more."""
+    game = party.presence.table_game(code, seen=True)
+    return (jsonify({"game": game}), 200) if game else (jsonify({"error": "no such table"}), 404)
 
 
 @app.route("/api/tv-home/join.svg", methods=["GET"])
@@ -2065,22 +2012,6 @@ def party_join_page(code: str):
     """Where the TV's QR code points: straight into the room on a phone."""
     clean_code = party._clean_code(code)
     return redirect(f"/game/family-good-word/index.html#room={clean_code}", code=302)
-
-
-@app.route("/api/party/rooms/<code>/join.svg", methods=["GET"])
-def api_party_room_join_qr(code: str):
-    """QR code for joining a room from a phone camera (rendered on the TV stage)."""
-    clean_code = party._clean_code(code)
-    if not clean_code:
-        return Response(status=404)
-    try:
-        import segno
-    except ImportError:
-        return Response(status=404)
-    url = f"{_public_base_url()}/join/{clean_code}"
-    buf = io.BytesIO()
-    segno.make(url, error="m").save(buf, kind="svg", scale=10, border=2, dark="#120a26", light="#ffffff", xmldecl=False)
-    return Response(buf.getvalue(), mimetype="image/svg+xml", headers={"Cache-Control": "no-store"})
 
 
 @app.route("/api/rooms/live", methods=["GET"])
@@ -2416,19 +2347,7 @@ def _tv_rate_ok(kind: str, per_minute: int) -> bool:
 def _tv_player_ok(game: str, code: object, player_id: object) -> bool:
     """A real person sitting in a live room of this game."""
     pid = str(player_id or "")
-    if not pid:
-        return False
-    if game == "jubilee":
-        clean = jubilee._clean_code(code)
-        with jubilee._lock:
-            room = jubilee._rooms.get(clean)
-            seat = jubilee._find_seat(room, pid) if room else None
-            return seat is not None and not room["players"][seat].get("is_ai")
-    clean = party._clean_code(code)
-    with party._lock:
-        room = party._rooms.get(clean)
-        player = ((room or {}).get("players") or {}).get(pid)
-        return bool(player) and not player.get("is_bot")
+    return bool(pid) and _tv_game(game).seated(code, pid)
 
 
 def _tv_gate(game: str, code: object, player_id: object, kind: str, per_minute: int):
@@ -2440,39 +2359,107 @@ def _tv_gate(game: str, code: object, player_id: object, kind: str, per_minute: 
     return None
 
 
-@app.route("/api/party/tvs", methods=["GET"])
-def api_party_tvs():
-    """Household screens that can show the stage (discovered by SharedLLM's execution service)."""
-    denied = _tv_gate("party", request.args.get("code"), request.args.get("player_id"), "list", TV_LIST_PER_MINUTE)
+def _tv_game(game: str) -> tv_games.TvGame:
+    found = tv_games.GAMES.get(game)
+    if found is None:
+        abort(404)
+    return found
+
+
+@app.route("/api/<any(party, jubilee, checkers):game>/tvs", methods=["GET"])
+def api_game_tvs(game: str):
+    """Household screens that can show this game (discovered by SharedLLM's execution service)."""
+    denied = _tv_gate(game, request.args.get("code"), request.args.get("player_id"), "list", TV_LIST_PER_MINUTE)
     if denied:
         return denied
     return jsonify(party.discover_screens(refresh=request.args.get("refresh") in ("1", "true")))
 
 
-@app.route("/api/party/cast", methods=["POST"])
-def api_party_cast():
-    """Put a room's live stage on a discovered screen (``{"screen_id", "room_code", "stop"?}``).
+@app.route("/api/<any(party, jubilee, checkers):game>/cast", methods=["POST"])
+def api_game_cast(game: str):
+    """Put a room on a discovered screen (``{"screen_id", "room_code", "stop"?}``) or take it off.
 
-    The page is always this arcade's own ``/tv/<CODE>``: a caller chooses the
-    screen and the room, never the URL a household TV is sent to.
+    The page is always this arcade's own TV page of that game: a caller chooses the
+    screen and the room, never the address a household TV is sent to.
     """
+    tv = _tv_game(game)
     body = request.get_json(silent=True) or {}
     code = party._clean_code(body.get("room_code") or body.get("code"))
-    denied = _tv_gate("party", code, body.get("player_id"), "cast", TV_CAST_PER_MINUTE)
+    denied = _tv_gate(game, code, body.get("player_id"), "cast", TV_CAST_PER_MINUTE)
     if denied:
         return denied
-    url = party.stage_url(_public_base_url(), code)
-    res = party.show_stage_on_screen(
-        str(body.get("screen_id") or body.get("entity_id") or ""),
-        url,
-        room_code=code,
-        method=str(body.get("method") or ""),
-        stop=bool(body.get("stop")),
-    )
+    url = tv.stage_url(_public_base_url(), code)
+    screen_id = str(body.get("screen_id") or body.get("entity_id") or "")
+    stop = bool(body.get("stop"))
+    res = party.show_stage_on_screen(screen_id, url, room_code=code, method=str(body.get("method") or ""), stop=stop,
+                                     **({} if game == "party" else {"game": tv.slug}))
     res.setdefault("url", url)
-    if code and res.get("success"):
-        party.remember_screen(code, None if body.get("stop") else str(body.get("screen_id") or body.get("entity_id") or ""))
+    if code and screen_id and res.get("success"):
+        # A TV shows one room: the one that had it before must not take the new one off when it ends.
+        if stop:
+            party.presence.release_screen(screen_id, game, code)
+        else:
+            party.presence.claim_screen(screen_id, game, code)
+        tv.engine.remember_screen(code, None if stop else screen_id)
     return jsonify(res), (200 if res.get("success") or res.get("error") != "screen_id is required" else 400)
+
+
+@app.after_request
+def _tell_the_screens(resp):
+    """After anybody's look at a room or move in it: if it differs now, every screen hears at once."""
+    args = request.view_args or {}
+    game = args.get("game") or next((g for g in tv_games.GAMES if request.path.startswith(f"/api/{g}/rooms/")), "")
+    if args.get("code") and game in tv_games.GAMES and not request.path.endswith(("/changes", ".svg", ".png")):
+        _room_revision(game, args["code"])
+    return resp
+
+
+def _room_revision(game: str, code: str) -> str:
+    engine = tv_games.GAMES[game].engine
+    clean = engine._clean_code(code)
+    with engine._lock:
+        return party.presence.note_change(game, clean, engine._rooms.get(clean))
+
+
+@app.route("/api/<any(party, jubilee, checkers):game>/rooms/<code>/changes", methods=["GET"])
+def api_game_changes(game: str, code: str):
+    """Answers when the room is no longer what the caller saw (``since``), at the latest after 25 s."""
+    since, rev = str(request.args.get("since") or ""), _room_revision(game, code)
+    if since and rev == since:
+        rev = party.presence.wait_for_change(game, tv_games.GAMES[game].engine._clean_code(code), since, 25.0)
+    return jsonify({"rev": rev}), 200, {"Cache-Control": "no-store"}
+
+
+def _join_code_image(game: str, code: str, kind: str):
+    """The code to scan, straight into this room. PNG for screens that cannot draw SVG (Roku)."""
+    try:
+        import segno
+    except ImportError:
+        return Response(status=404)
+    buf = io.BytesIO()
+    looks = {"scale": 10, "border": 2, "dark": "#120a26", "light": "#ffffff"}
+    segno.make(_tv_game(game).join_url(_public_base_url(), code), error="m").save(
+        buf, kind=kind, **looks, **({"xmldecl": False} if kind == "svg" else {}))
+    return Response(buf.getvalue(), mimetype="image/svg+xml" if kind == "svg" else "image/png",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.route("/api/<any(party, jubilee, checkers):game>/rooms/<code>/join.<any(svg, png):kind>", methods=["GET"])
+def api_game_join_code(game: str, code: str, kind: str):
+    clean = party._clean_code(code)
+    return _join_code_image(game, clean, kind) if clean else Response(status=404)
+
+
+@app.route("/checkers/tv/<code>", methods=["GET"])
+def checkers_tv_page(code: str):
+    """The Checkers board for a TV; with ?seat=1 somebody plays there with the remote."""
+    html = (Path(__file__).parent / "templates" / "checkers_tv.html").read_text(encoding="utf-8")
+    return Response(html.replace("__ROOM_CODE__", checkers._clean_code(code)), mimetype="text/html", headers={"Cache-Control": "no-store"})
+
+
+@app.route("/join/checkers/<code>", methods=["GET"])
+def checkers_join_page(code: str):
+    return redirect(f"/play/family-checkers#room={checkers._clean_code(code)}", code=302)
 
 
 if __name__ == "__main__":

@@ -1,34 +1,6 @@
 <!DOCTYPE html>
 <html lang="en">
-<script>
-  (function () {  // before first paint: TV browsers get the light look, and the frame fits any screen
-    var q = /[?&]lite=([01])/.exec(location.search), tv = /Web0S|webOS|Tizen|SMART-TV|SmartTV|NetCast|HbbTV|CrKey|AFT[A-Z]|BRAVIA|Android TV|GoogleTV/i.test(navigator.userAgent || "");
-    if (q ? q[1] === "1" : tv) document.documentElement.className += " lite";
-    /* Low-power mode for a weak TV browser: LG webOS (and the older NetCast)
-       runs an old Chromium that paints on a slow CPU, so the 3D card flip,
-       filters, blurred and animated shadows and the camera glide made every
-       animation crawl there. Android TV / Cast / desktop are untouched.
-       ?lowfx=1 forces it on, ?lowfx=0 off. */
-    var lq = /[?&]lowfx=([01])/.exec(location.search), weak = /Web0S|webOS|NetCast/i.test(navigator.userAgent || "");
-    if (lq ? lq[1] === "1" : weak) document.documentElement.className += " lowfx";
-    /* The frame is a fixed 17.778 x 10 rem (16:9). Scale rem to the viewport so the stage
-       fills the screen on any display instead of overflowing a small/portrait one. */
-    function fit() {
-      // Fit what the screen shows, not the page: a Cast receiver can lay the
-      // page out larger than its picture (the office TV: a 1040x585 page on a
-      // 960x540 screen, so about 4% went missing on every edge). The frame
-      // stays centred, so sizing it to the screen keeps all of it in view.
-      var w = window.innerWidth || 1920, h = window.innerHeight || 1080;
-      var sw = (window.screen && screen.width) || 0, sh = (window.screen && screen.height) || 0;
-      if (sw > 0 && sw < w) w = sw;
-      if (sh > 0 && sh < h) h = sh;
-      var rem = Math.min(h * 0.1, w / 17.778);
-      document.documentElement.style.fontSize = rem + "px";
-    }
-    window.addEventListener("resize", fit);
-    fit();
-  })();
-</script>
+<script src="/static/tv_stage.js"></script>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -83,6 +55,10 @@
   .tvPlay { display: flex; align-items: stretch; justify-content: center; gap: .12rem; height: 9.677rem; }
   .tvBoard { position: relative; width: 12.5rem; height: 9.677rem; flex: 0 0 auto; }
   .tvBoard { overflow: hidden; border-radius: .06rem; }
+  .tvTok { position: absolute; left: 0; top: 0; z-index: 3; will-change: transform; }
+  .tvTok svg { width: 100%; height: 100%; display: block; overflow: visible; }
+  .tkBody { position: absolute; left: 0; top: 0; width: 100%; height: 100%; will-change: transform; }
+  .tkShadow { position: absolute; left: 7%; top: 73%; width: 86%; height: 30%; border-radius: 50%; background: rgba(20,10,40,.45); will-change: transform; }
   .tvZoom { position: absolute; left: 0; top: 0; width: 100%; height: 100%; transform-origin: 0 0; -webkit-transform-origin: 0 0; will-change: transform; }
   .tvZoom > svg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; font-family: var(--font, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif); }
   /* The dice dock over the top of the right frame, off the board, and stay
@@ -360,7 +336,7 @@
       <div class="v">“Proclaim liberty throughout all the land.”<small>LEVITICUS 25:10</small></div><div class="w" id="tv-jubilee-what"></div></div></div>
     <div id="tv-reconnect">📡 Reconnecting…</div>
     <div id="tv-sound">🔊 Press OK for sound</div>
-    <div class="foot">SCAN TO PLAY · <b id="tv-code">····</b> · games.sumemail.com</div>
+    <div class="foot">SCAN TO PLAY · <b id="tv-code">····</b> ·&nbsp;<span id="tv-host"></span></div>
   </div>
 </div>
 <script>
@@ -473,19 +449,9 @@
       + '</defs></svg>';
     document.body.insertBefore(holder.firstChild, document.body.firstChild);
   }
-  function $(id) { return document.getElementById(id); }
-  function esc(s) { return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/"/g,"&quot;"); }
+  var TV = window.TVStage, $ = TV.$, esc = TV.esc, xhr = TV.xhr, tone = TV.tone, noise = TV.noise, applause = TV.applause, arp = TV.arp;
+  $("tv-host").textContent = location.host;
   function fmt(n) { return Number(n || 0).toLocaleString("en-US"); }
-  function xhr(method, url, body, cb) {
-    var r = new XMLHttpRequest();
-    r.open(method, url, true);
-    r.timeout = 8000;
-    if (body) r.setRequestHeader("Content-Type", "application/json");
-    r.onload = function () { var d = null; try { d = JSON.parse(r.responseText); } catch (e) {} cb(d, r.status); };
-    r.onerror = function () { cb(null, 0); };
-    r.ontimeout = function () { cb(null, 0); };
-    r.send(body ? JSON.stringify(body) : null);
-  }
   /* ---------- sound: the TV is the room's speaker ----------
      While this page shows a game the phones are silent (the room reports
      ``stage_sound``) and the TV plays the board. The sounds are synthesized
@@ -496,75 +462,22 @@
      the party stage does. A streamed stage (headless Chromium sent to a Roku
      as video) carries no sound: it says so when it polls, and the phones keep
      theirs. */
-  var STREAMED = /HeadlessChrome/.test(navigator.userAgent || "");
-  var actx = null, master = null, soundOn = false, blockCheck = null;
-  var SFX_VOL = 0.8;   // a living room, across the room from the TV
-  function sfxCtx() {
-    if (STREAMED) return null;
-    if (actx) return actx;
-    var AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return null;
-    try {
-      actx = new AC();
-      master = actx.createGain(); master.gain.value = SFX_VOL; master.connect(actx.destination);
-    } catch (e) { actx = null; master = null; }
-    return actx;
-  }
-  function wake() {
-    var c = sfxCtx();
-    if (c && c.state === "suspended" && c.resume) {
-      try { var p = c.resume(); if (p && p["catch"]) p["catch"](function () {}); } catch (e) {}
-    }
-    return c;
-  }
+  var STREAMED = TV.streamed;
+  var soundOn = false, blockCheck = null;
+  TV.volume = 0.8;   // a living room, across the room from the TV
+  TV.silent = STREAMED;
+  var wake = TV.wake;
   function checkBlocked() {
     if (blockCheck) clearTimeout(blockCheck);
     blockCheck = setTimeout(function () {
       var el = $("tv-sound");
-      if (el) el.className = soundOn && actx && actx.state === "suspended" ? "on" : "";
+      if (el) el.className = soundOn && TV.soundBlocked() ? "on" : "";
     }, 500);
   }
   function unlock() { wake(); checkBlocked(); }
   document.addEventListener("keydown", unlock);
   document.addEventListener("click", unlock);
   document.addEventListener("touchstart", unlock);
-  function tone(freq, dur, type, vol, delay, slide) {
-    var c = actx; if (!c || !master) return;
-    var t0 = c.currentTime + (delay || 0);
-    var o = c.createOscillator(), g = c.createGain();
-    o.type = type || "sine";
-    o.frequency.setValueAtTime(freq, t0);
-    if (slide) o.frequency.exponentialRampToValueAtTime(slide, t0 + dur);
-    g.gain.setValueAtTime(0.0001, t0);
-    g.gain.exponentialRampToValueAtTime(vol || 0.2, t0 + Math.min(0.015, dur / 4));
-    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    o.connect(g); g.connect(master);
-    o.start(t0); o.stop(t0 + dur + 0.05);
-  }
-  function noise(dur, filter, freq, vol, delay) {
-    var c = actx; if (!c || !master || !c.createBuffer) return;
-    var t0 = c.currentTime + (delay || 0);
-    var n = Math.max(1, Math.floor(c.sampleRate * dur)), buf = c.createBuffer(1, n, c.sampleRate), d = buf.getChannelData(0);
-    for (var i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
-    var src = c.createBufferSource(), f = c.createBiquadFilter(), g = c.createGain();
-    src.buffer = buf; f.type = filter || "lowpass"; f.frequency.value = freq || 1800; g.gain.value = vol || 0.25;
-    src.connect(f); f.connect(g); g.connect(master); src.start(t0);
-  }
-  /* A crowd for the winner: filtered noise in claps (party_tv.html's). */
-  function applause(dur, vol, delay) {
-    var c = actx; if (!c || !master || !c.createBuffer) return;
-    var n = Math.floor(c.sampleRate * dur), buf = c.createBuffer(1, n, c.sampleRate), d = buf.getChannelData(0);
-    for (var i = 0; i < n; i++) {
-      var t = i / n, env = Math.min(1, t * 6) * Math.min(1, (1 - t) * 2.5);
-      d[i] = (Math.random() * 2 - 1) * env * (Math.random() < 0.004 ? 1 : 0.35);
-    }
-    var src = c.createBufferSource(), bp = c.createBiquadFilter(), g = c.createGain();
-    src.buffer = buf; bp.type = "bandpass"; bp.frequency.value = 1800; bp.Q.value = 0.6; g.gain.value = vol || 0.3;
-    src.connect(bp); bp.connect(g); g.connect(master); src.start(c.currentTime + (delay || 0));
-  }
-  function arp(notes, step, vol, delay) {
-    for (var i = 0; i < notes.length; i++) tone(notes[i], 0.24, "triangle", vol, delay + i * step);
-  }
   /* The board's sounds: the phone game's (the family kit's presets), voiced
      for a room. ``d`` is a delay in seconds. */
   var SFX = {
@@ -798,7 +711,9 @@
       schedule(5000);
     });
   }
+  var watched = "";
   function poll() {
+    if (PINNED && watched !== PINNED) { watched = PINNED; TV.watch("jubilee", PINNED, function () { schedule(0); }); }
     if (!PINNED) { followLive(renderNoCode); return; }
     // The screen's real size rides along (TVs differ: overscan, a Cast page
     // drawn at 720p, browser zoom), so the layout can be fitted to what a TV
@@ -973,14 +888,14 @@
   function renderNoCode() {
     soundOn = false;
     $("tv-main").innerHTML = '<div class="lobby"><div><div class="lobbyGlow">JUBILEE!<small>BIBLE LANDS</small></div>'
-      + '<div class="codeBig">GAMES.SUMEMAIL.COM</div>'
-      + '<div class="joinHow">Open <b>games.sumemail.com/play/family-jubilee</b><br>and create or join a room.</div></div></div>';
+      + '<div class="codeBig">' + esc(location.host.toUpperCase()) + '</div>'
+      + '<div class="joinHow">Open <b>' + esc(location.host) + '/play/family-jubilee</b><br>and create or join a room.</div></div></div>';
   }
   function renderGone() {
     soundOn = false;
     lastSig = "";
     $("tv-main").innerHTML = '<div class="lobby"><div><div class="lobbyGlow">GAME OVER<small>THE ROOM HAS ENDED</small></div>'
-      + '<div class="joinHow">Start a new game at <b>games.sumemail.com/play/family-jubilee</b>.</div></div></div>';
+      + '<div class="joinHow">Start a new game at <b>' + esc(location.host) + '/play/family-jubilee</b>.</div></div></div>';
   }
   /* ---------- shared bits ---------- */
   function tokenEmoji(id) { return TOKENS[id] || "🎟️"; }
@@ -999,7 +914,7 @@
     var html = '<div class="lobby">'
       + '<div><div class="lobbyGlow">JUBILEE!<small>BIBLE LANDS</small></div>'
       + '<div class="codeBig">' + esc(room.code) + '</div>'
-      + '<div class="joinHow">Scan with any phone camera, or go to<br><b>games.sumemail.com/join/jubilee/' + esc(room.code) + '</b></div>'
+      + '<div class="joinHow">Scan with any phone camera, or go to<br><b>' + esc(location.host) + '/join/jubilee/' + esc(room.code) + '</b></div>'
       + seatChips(room.players || []) + '</div>'
       + '<div class="qr"><img alt="Join QR code" src="/api/jubilee/rooms/' + encodeURIComponent(room.code) + '/join.svg"></div>'
       + '</div>';
@@ -1385,12 +1300,14 @@
   function tokenFor(p) {
     var t = board.tokens[p.seat];
     if (t) return t;
-    var g = svgEl("g", {}, board.tokenLayer);
-    var shadow = svgEl("ellipse", { cx: 0, cy: 14, rx: 26, ry: 9, fill: "rgba(20,10,40,.45)" }, g);
-    var body = svgEl("g", {}, g);
-    var col = seatColor(p.seat);
-    var fig = svgEl("g", { transform: "translate(0,-4)" }, body);
-    fig.innerHTML = pieceMarkup(p.token, col, 25);
+    /* A piece is a layer of its own on top of the board, and only its transform changes. As part of the
+       board's drawing it made the TV paint the whole board again for every frame of every hop. */
+    var g = document.createElement("div"), shadow = document.createElement("div"), body = document.createElement("div");
+    g.className = "tvTok"; shadow.className = "tkShadow"; body.className = "tkBody";
+    g.style.width = 60 / BW * 100 + "%"; g.style.height = 60 / BH * 100 + "%";
+    body.innerHTML = '<svg viewBox="-30 -30 60 60">' + pieceMarkup(p.token, seatColor(p.seat), 25) + "</svg>";
+    g.appendChild(shadow); g.appendChild(body);
+    board.zoom.insertBefore(g, board.center);
     t = { g: g, body: body, shadow: shadow, shown: p.position, queue: [], from: p.position, start: 0, dur: 0, lift: 0 };
     board.tokens[p.seat] = t;
     return t;
@@ -1398,7 +1315,7 @@
   function moveTokens(room) {
     for (var s = 0; s < room.players.length; s++) {
       var p = room.players[s], t = tokenFor(p);
-      t.g.setAttribute("display", p.bankrupt ? "none" : "inline");
+      t.g.style.display = p.bankrupt ? "none" : "";
       var target = p.position, last = t.queue.length ? t.queue[t.queue.length - 1] : Math.round(t.shown);
       if (target === last) continue;
       var steps = (target - last + 40) % 40;
@@ -1444,7 +1361,7 @@
     requestAnimationFrame(tick);
   }
   window.addEventListener("resize", function () { if (board) board.W = 0; kick(); });
-  function setAttr(el, cache, name, val) { if (cache[name] !== val) { cache[name] = val; el.setAttribute(name, val); } }
+  function shift(el, to) { if (el.__at !== to) { el.__at = to; el.style.transform = to; } }
   function tick(now) {
     var busy = false;
     if (board) {
@@ -1471,15 +1388,15 @@
         var dx = (n % 2) * 40 - 20, dy = Math.floor(n / 2) * 36 - 18;
         // The piece stands on the band side of its tile (off the name); in a
         // hop the body rises and its shadow stays on the board, shrinking.
-        if (!t.at) t.at = { g: {}, body: {}, shadow: {} };
-        setAttr(t.g, t.at.g, "transform", "translate(" + (pt.x + pt.ix + dx).toFixed(1) + " " + (pt.y + pt.iy + dy).toFixed(1) + ")");
+        if (!board.W) { board.W = board.wrap.clientWidth; board.H = board.wrap.clientHeight; }
+        var ux = board.W / BW, uy = board.H / BH;
+        shift(t.g, "translate3d(" + ((pt.x + pt.ix + dx - 30) * ux).toFixed(1) + "px," + ((pt.y + pt.iy + dy - 34) * uy).toFixed(1) + "px,0)");
         if (t.dur || t.queue.length) { board.focus = { x: pt.x, y: pt.y }; board.lastMove = now; }
         if (t.wasMoving && !t.dur && !t.queue.length) landed(t, seat);
         t.wasMoving = !!(t.dur || t.queue.length);
         if (t.wasMoving) busy = true;
-        setAttr(t.body, t.at.body, "transform", "translate(0 " + (-lift).toFixed(1) + ")");
-        var sc = 1 - lift / 90;
-        setAttr(t.shadow, t.at.shadow, "rx", (26 * sc).toFixed(1)); setAttr(t.shadow, t.at.shadow, "ry", (9 * sc).toFixed(1));
+        shift(t.body, "translate3d(0," + (-lift * uy).toFixed(1) + "px,0)");
+        shift(t.shadow, "translate3d(0,0,0) scale(" + (1 - lift / 90).toFixed(2) + ")");
       }
       if (moving) busy = true;
       if (camera(now)) busy = true;

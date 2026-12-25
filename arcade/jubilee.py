@@ -436,14 +436,8 @@ def _release_screen_async(room: dict[str, Any] | None) -> None:
     """Take a closed room's board off its TV -- only if that TV still shows it
     (another game may have been cast there since). Off the lock: it is a
     network call."""
-    screen = (room or {}).get("cast_screen")
-    if not screen:
-        return
-    code = room["code"]  # type: ignore[index]
-    if not presence.release_screen(screen, "jubilee", code) and presence.screen_owner(screen) is not None:
-        return
-    threading.Thread(target=lambda: party.show_stage_on_screen(screen, "", room_code=code, stop=True, game="family-jubilee"),
-                     name=f"jubilee-release-{code}", daemon=True).start()
+    presence.free_screen(room, "jubilee", party.show_stage_on_screen)
+
 
 _rooms: dict[str, dict[str, Any]] = {}
 presence.register_rooms(lambda: tuple(_rooms))
@@ -1806,16 +1800,18 @@ def create_room(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     payload = payload or {}
     with _lock:
         _prune_unlocked(time.time())
-        code = _pick_code_unlocked()
-        rules = _build_rules(payload)
-        token = _clean_token(payload.get("token")) if payload.get("token") else None
-        host = _new_player(payload.get("name"), payload.get("initials"), token or TOKENS[0],
-                           payload.get("device_id"))
-        if token:
-            host["token"] = token
-        room = _new_room_state(code, host, rules)
-        _rooms[code] = room
-        return {"player_id": host["id"], "room": _snapshot_unlocked(room, host["id"])}
+        return _open_room_unlocked(_pick_code_unlocked(), payload)
+
+
+def _open_room_unlocked(code: str, payload: dict[str, Any]) -> dict[str, Any]:
+    rules = _build_rules(payload)
+    token = _clean_token(payload.get("token")) if payload.get("token") else None
+    host = _new_player(payload.get("name"), payload.get("initials"), token or TOKENS[0], payload.get("device_id"))
+    if token:
+        host["token"] = token
+    room = _new_room_state(code, host, rules)
+    _rooms[code] = room
+    return {"player_id": host["id"], "room": _snapshot_unlocked(room, host["id"])}
 
 
 def join_room(code: Any, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1824,6 +1820,8 @@ def join_room(code: Any, payload: dict[str, Any] | None = None) -> dict[str, Any
     with _lock:
         _prune_unlocked(time.time())
         room = _rooms.get(clean)
+        if room is None and presence.take_table(clean, "family-jubilee"):
+            return _open_room_unlocked(clean, payload)  # a TV waits with this code: the first phone is the host
         if room is None:
             raise KeyError(f"no such room: {clean}")
         # Coming back to your own seat (a reload, the link opened again, the

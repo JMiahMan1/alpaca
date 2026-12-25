@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Checkers: TV</title>
+<script src="/static/tv_stage.js"></script>
+<!--
+  The Checkers board for a TV. Players sit at it with their phones; in the TV app somebody can also
+  play with the remote, against a phone or the computer. ES5 and flexbox, see tv_stage.js.
+-->
+<style>
+  html { font-size: 10vh; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1a100b; color: #fff6e8;
+    font-family: "Trebuchet MS", "LG Smart UI", Roboto, Arial, sans-serif; }
+  body { font-size: .3rem; background: radial-gradient(ellipse at 62% 45%, #6b4630 0%, #3a2418 48%, #1a100b 100%); }
+  [hidden] { display: none !important; }
+  #frame { position: absolute; left: 50%; top: 50%; width: 17.778rem; height: 10rem; margin: -5rem 0 0 -8.889rem; }
+  #side { position: absolute; left: .7rem; top: .55rem; bottom: .55rem; width: 6.5rem; display: flex; flex-direction: column; }
+  h1 { font-size: .62rem; line-height: 1; margin: 0 0 .3rem; }
+  .seat { border-radius: .28rem; padding: .22rem .28rem; background: rgba(0,0,0,.3); border: .06rem solid rgba(255,255,255,.1);
+    margin-bottom: .24rem; }
+  .seat.turn { border-color: #ffd24a; background: rgba(255,210,74,.16); }
+  .seat .top { display: flex; align-items: center; }
+  .seat .chip { position: relative; left: 0; top: 0; width: .78rem; height: .78rem; margin: 0 .24rem 0 0; flex: 0 0 auto; }
+  .seat .name { font-size: .46rem; font-weight: bold; line-height: 1.1; min-width: 0; word-wrap: break-word; overflow-wrap: break-word;
+    max-height: 1.02rem; overflow: hidden; }
+  .seat .say { font-size: .3rem; color: #f0dcc0; margin-top: .05rem; }
+  .seat.turn .say { color: #ffd24a; font-weight: bold; }
+  .taken { height: .4rem; margin-top: .14rem; display: flex; }
+  .taken i { width: .36rem; height: .36rem; border-radius: 50%; margin-right: .06rem; }
+  .taken .red { background: #e0533d; border: .03rem solid #ff9c85; }
+  .taken .black { background: #2b2f38; border: .03rem solid #7d8594; }
+  #tell { flex: 1 1 auto; font-size: .33rem; line-height: 1.35; padding: .1rem .05rem; min-height: 0; }
+  #tell b { color: #ffd24a; }
+  #join { display: flex; align-items: center; }
+  #join img { width: 1.75rem; height: 1.75rem; border-radius: .14rem; background: #fff; padding: .05rem; margin-right: .26rem; flex: 0 0 auto; }
+  #join div { font-size: .28rem; line-height: 1.3; }
+  #join b { font-size: .52rem; letter-spacing: .06rem; color: #ffd24a; display: block; line-height: 1.15; }
+  #table { position: absolute; right: .7rem; top: .4rem; width: 9.2rem; height: 9.2rem; border-radius: .3rem; padding: .4rem;
+    background: linear-gradient(135deg, #7a4d30, #4a2c1a 60%, #6a4128); box-shadow: 0 .16rem .5rem rgba(0,0,0,.55); }
+  #board { position: relative; width: 8.4rem; height: 8.4rem; }
+  .sq { position: absolute; width: 1.05rem; height: 1.05rem; background: #ecd3ab; }
+  .sq.dark { background: #74503a; }
+  .sq.last { background: #9a7340; }
+  .sq.go:after { content: ""; position: absolute; left: 50%; top: 50%; width: .36rem; height: .36rem; margin: -.18rem 0 0 -.18rem;
+    border-radius: 50%; background: #ffd24a; }
+  .sq.can { box-shadow: inset 0 0 0 .05rem rgba(255,210,74,.65); }
+  .chip { position: absolute; left: 0; top: 0; width: .85rem; height: .85rem; margin: .1rem; border-radius: 50%; }
+  .chip.red { background: radial-gradient(circle at 36% 30%, #ff8a70 0%, #dd4c35 45%, #a82e1c 100%); border: .05rem solid #8c2415;
+    box-shadow: inset 0 0 0 .09rem rgba(255,255,255,.2), 0 .06rem .1rem rgba(0,0,0,.5); }
+  .chip.black { background: radial-gradient(circle at 36% 30%, #6b7384 0%, #30353f 45%, #14171c 100%); border: .05rem solid #08090b;
+    box-shadow: inset 0 0 0 .09rem rgba(255,255,255,.2), 0 .06rem .1rem rgba(0,0,0,.5); }
+  .chip.king:after { content: ""; position: absolute; left: 18%; top: 16%; width: 64%; height: 64%;
+    background: url(/static/twemoji/1f451.svg) center / contain no-repeat; }
+  #board .chip { transition: transform .26s ease-in-out, opacity .3s; z-index: 2; }
+  #board .chip.moving { z-index: 4; }
+  #board .chip.gone { opacity: 0; }
+  #cursor { position: absolute; left: 0; top: 0; width: 1.05rem; height: 1.05rem; border: .09rem solid #4fd1ff; border-radius: .14rem;
+    z-index: 5; transition: transform .1s; box-shadow: 0 0 0 .03rem rgba(0,0,0,.6); }
+  #cover { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex; align-items: center; justify-content: center;
+    background: rgba(18,10,6,.74); z-index: 9; }
+  #card { max-width: 11rem; padding: .5rem .8rem; border-radius: .4rem; text-align: center; background: #4a2c1a; border: .07rem solid #ffd24a; }
+  #card h2 { font-size: .85rem; margin: 0; line-height: 1.12; overflow-wrap: break-word; word-wrap: break-word; }
+  #card p { font-size: .37rem; line-height: 1.35; margin: .2rem 0 0; }
+  #card .qr { display: block; width: 3.6rem; height: 3.6rem; margin: .3rem auto .2rem; padding: .12rem; border-radius: .2rem; background: #fff; }
+  #away { position: absolute; left: 50%; bottom: .3rem; width: 5rem; margin-left: -2.5rem; text-align: center; padding: .12rem; font-size: .3rem;
+    border-radius: .2rem; background: #000; z-index: 12; }
+</style>
+</head>
+<body>
+<div id="frame">
+  <div id="side">
+    <h1>Checkers</h1>
+    <div class="seat" id="seat-black"></div>
+    <div class="seat" id="seat-red"></div>
+    <div id="tell"></div>
+    <div id="join"></div>
+  </div>
+  <div id="table"><div id="board"></div></div>
+  <div id="cover" hidden><div id="card"></div></div>
+  <div id="away" hidden>Reconnecting</div>
+</div>
+<script>
+(function () {
+  "use strict";
+  var S = window.TVStage, $ = S.$, esc = S.esc;
+  var CODE = "__ROOM_CODE__", ROOM = "/api/checkers/rooms/" + encodeURIComponent(CODE), SQ = 1.05;
+  var room = null, chips = {}, seen = -1, match = 0, queue = [], moving = false, fails = 0, gone = 0, sent = false;
+  var pid = "", picked = -1, cursor = -1, leaving = false, over = "", shown = "";
+  var board = $("board"), squares = [], cursorBox = document.createElement("div");
+  S.volume = 0.8;
+  S.silent = S.streamed;
+
+  /* ---------- the board ---------- */
+  (function () {
+    for (var i = 0; i < 64; i++) {
+      var el = document.createElement("div");
+      el.className = "sq" + ((Math.floor(i / 8) + i) % 2 ? " dark" : "");
+      el.style.left = (i % 8) * SQ + "rem";
+      el.style.top = Math.floor(i / 8) * SQ + "rem";
+      board.appendChild(el);
+      squares.push(el);
+    }
+    cursorBox.id = "cursor";
+    cursorBox.hidden = true;
+    board.appendChild(cursorBox);
+  })();
+  function put(el, i) { el.style.transform = "translate(" + (i % 8) * SQ + "rem," + Math.floor(i / 8) * SQ + "rem)"; }
+  function chipClass(p) { return "chip " + (p > 0 ? "red" : "black") + (Math.abs(p) === 2 ? " king" : ""); }
+  /* Show exactly this position (first look, new game, or after moves were missed). */
+  function draw(cells) {
+    var i, el;
+    for (i in chips) board.removeChild(chips[i]);
+    chips = {};
+    for (i = 0; i < 64; i++) {
+      if (!cells[i]) continue;
+      el = document.createElement("div");
+      el.className = chipClass(cells[i]);
+      put(el, i);
+      board.appendChild(el);
+      chips[i] = el;
+    }
+  }
+  function mark() {
+    var legal = mine() ? room.legal : [], last = room && room.last_move ? room.last_move.path : [], i, can = {}, go = {};
+    for (i = 0; i < legal.length; i++) {
+      can[legal[i].path[0]] = 1;
+      if (legal[i].path[0] === picked) go[legal[i].path[legal[i].path.length - 1]] = 1;
+    }
+    for (i = 0; i < 64; i++) {
+      squares[i].className = squares[i].className.replace(/ (last|go|can)/g, "")
+        + (i === last[0] || i === last[last.length - 1] ? " last" : "") + (go[i] ? " go" : "") + (picked < 0 && can[i] || i === picked ? " can" : "");
+    }
+    cursorBox.hidden = !mine() || cursor < 0;
+    if (cursor >= 0) put(cursorBox, cursor);
+  }
+  /* Play the waiting moves one after the other, jump by jump. */
+  function run() {
+    var m = queue.shift(), el, step = 0;
+    if (!m) {
+      moving = false;
+      if (room) { if (room.history_len === seen) draw(room.board); show(); }
+      return;
+    }
+    moving = true;
+    el = chips[m.path[0]];
+    if (!el) { queue = []; run(); return; }
+    delete chips[m.path[0]];
+    el.className += " moving";
+    function hop() {
+      var hit;
+      step += 1;
+      if (step >= m.path.length) {
+        el.className = el.className.replace(" moving", "");
+        chips[m.path[m.path.length - 1]] = el;
+        if (m.promotes) { el.className += " king"; S.arp([523, 659, 784, 1046], 0.08, 0.2); }
+        setTimeout(run, 160);
+        return;
+      }
+      put(el, m.path[step]);
+      S.tone(m.captures.length ? 300 : 420, 0.09, "triangle", 0.3, 0.2, m.captures.length ? 140 : 260);
+      hit = m.captures[step - 1];
+      if (hit !== undefined && chips[hit]) {
+        (function (dead) {
+          setTimeout(function () { dead.className += " gone"; S.noise(0.14, "bandpass", 900, 0.4); }, 170);
+          setTimeout(function () { board.removeChild(dead); }, 500);
+        })(chips[hit]);
+        delete chips[hit];
+      }
+      setTimeout(hop, S.reducedMotion ? 60 : 330);
+    }
+    hop();
+  }
+
+  /* ---------- what the room says ---------- */
+  function mine() { return !!(room && room.you && room.status === "playing" && room.turn === room.you.color && !moving && !queue.length && !sent); }
+  function take(next) {
+    var fresh = [], i, r = next.recent || [], first = next.history_len - r.length;
+    room = next;
+    if (next.match_no !== match || seen < 0 || next.history_len < seen || first > seen) {
+      match = next.match_no;
+      queue = [];
+      draw(next.board);
+    } else {
+      for (i = 0; i < r.length; i++) if (first + i >= seen) fresh.push(r[i]);
+    }
+    seen = next.history_len;
+    queue = queue.concat(fresh);
+    if (!moving && queue.length) run(); else if (!moving) show();
+  }
+  function seatHtml(color) {
+    var p = room.players[color], n = room.captured[color], taken = "", i, say;
+    for (i = 0; i < n; i++) taken += '<i class="' + (color === "red" ? "black" : "red") + '"></i>';
+    say = !p ? "Free seat" : room.status !== "playing" ? "" : room.turn === color ? (p.is_ai ? "Thinking" : "To move") : !p.present ? "Away" : "";
+    return '<div class="top"><div class="chip ' + color + '"></div><div><div class="name">' + esc(p ? p.name : "Who plays?") + '</div><div class="say">' + say
+      + '</div></div></div><div class="taken">' + taken + "</div>";
+  }
+  function cover(title, text) {
+    $("cover").hidden = !title;
+    var html = title && "<h2>" + esc(title) + "</h2><p>" + text + "</p>";
+    if (html && html !== shown) $("card").innerHTML = shown = html;
+  }
+  function show() {
+    var you = room.you, r = room.players.red, b = room.players.black, host = r || b, tell = "", key = room.match_no + room.status, win;
+    $("seat-red").innerHTML = seatHtml("red");
+    $("seat-black").innerHTML = seatHtml("black");
+    $("seat-red").className = "seat" + (room.status === "playing" && room.turn === "red" ? " turn" : "");
+    $("seat-black").className = "seat" + (room.status === "playing" && room.turn === "black" ? " turn" : "");
+    if (mine()) {
+      if (cursor < 0 || (picked < 0 && !starts(cursor).length)) cursor = room.legal.length ? room.legal[0].path[0] : -1;
+      tell = picked < 0
+        ? (room.legal[0] && room.legal[0].captures.length ? "<b>You must jump!</b> Choose the piece with the arrows, then OK." : "<b>Your turn.</b> Choose a piece with the arrows, then OK.")
+        : "Choose where it goes, then OK. Back picks another piece.";
+    }
+    $("tell").innerHTML = tell;
+    var full = r && b;
+    $("join").hidden = !!full;
+    if (!full && !$("join").firstChild) {
+      $("join").innerHTML = '<img alt="Scan to join" src="' + ROOM + '/join.svg"><div>Scan to play<b>' + esc(CODE) + "</b></div>";
+    }
+    if (leaving) cover("Leave this game?", "Press Back again to leave, or OK to keep playing.");
+    else if (room.status === "finished") {
+      win = room.winner && room.players[room.winner];
+      cover(room.winner ? (you && room.winner === you.color ? "You win!" : ((win && win.name) || "The winner") + " wins!") : "It's a draw",
+        (room.result === "forfeit" ? "The other player left the game. " : "") + (you ? "Press OK to play again." : "Play again from your phone."));
+      if (over !== key) { S.arp([523.25, 659.25, 783.99, 1046.5], 0.09, 0.24); S.applause(2.4, 0.3, 0.3); }
+    } else if (room.status === "waiting" && !you) {
+      cover("Who plays " + ((host && host.name) || "against them") + "?", '<img class="qr" alt="Scan to join" src="' + ROOM + '/join.svg">Scan with your phone.'
+        + (S.remoteSeen && !S.streamed ? "<br>Or press OK to play with the remote." : ""));
+    } else cover("");
+    over = key;
+    mark();
+  }
+
+  /* ---------- playing with the remote ---------- */
+  function starts(sq) { return (room.legal || []).filter(function (m) { return m.path[0] === sq; }); }
+  function point(i) { return { i: i, x: i % 8, y: Math.floor(i / 8) }; }
+  function choices() {
+    var got = {}, out = [], list = picked < 0 ? room.legal : starts(picked), i, at;
+    for (i = 0; i < list.length; i++) {
+      at = list[i].path[picked < 0 ? 0 : list[i].path.length - 1];
+      if (!got[at]) { got[at] = 1; out.push(point(at)); }
+    }
+    return out;
+  }
+  function move(to) {
+    var best = null;
+    starts(picked).forEach(function (m) {
+      if (m.path[m.path.length - 1] === to && (!best || m.captures.length > best.captures.length)) best = m;
+    });
+    if (!best) return;
+    picked = cursor = -1;
+    sent = true;
+    seen += 1;             // shown at once; the answer brings the other side's move
+    queue.push(best);
+    run();
+    S.xhr("POST", ROOM + "/move", { player_id: pid, path: best.path }, function (d) {
+      sent = false;
+      if (d && d.success) take(d.room); else { seen = -1; poll(); }
+    });
+  }
+  function sit() {
+    S.xhr("POST", "/api/checkers/rooms", { code: CODE, name: "The TV", initials: "TV", player_id: pid || null, device_id: "tv-" + CODE }, function (d) {
+      if (!d || !d.success) { poll(); return; }
+      pid = d.player_id;
+      if (d.room.status === "waiting") {  // nobody else is here: the computer plays
+        S.xhr("POST", ROOM + "/ai", { player_id: pid }, function (a) { if (a && a.success) take(a.room); });
+      } else take(d.room);
+    });
+  }
+  function out() {
+    if (pid) S.xhr("POST", ROOM + "/leave", { player_id: pid }, function () { S.leave(); }); else S.leave();
+  }
+  S.onKey(function (key) {
+    var next;
+    S.wake();
+    if (!room) return false;
+    if (leaving) {
+      if (key === "back") out();
+      if (key === "ok") { leaving = false; show(); }
+      return true;
+    }
+    if (key === "back") {
+      if (picked >= 0) { cursor = picked; picked = -1; show(); return true; }
+      if (room.you && room.status === "playing") { leaving = true; show(); return true; }
+      if (room.you) { out(); return true; }
+      return false;
+    }
+    if (key === "ok" && room.status === "waiting" && !room.you) { sit(); return true; }
+    if (key === "ok" && room.status === "finished" && room.you) {
+      S.xhr("POST", ROOM + "/reset", { player_id: pid }, function (d) { if (d && d.success) take(d.room); });
+      return true;
+    }
+    if (!mine() || cursor < 0) return true;
+    if (key === "ok") {
+      if (picked < 0) {
+        picked = cursor;
+        cursor = choices()[0].i;
+        S.tone(560, 0.05, "triangle", 0.2);
+        show();
+      } else move(cursor);
+      return true;
+    }
+    next = S.nearest(choices(), point(cursor), key);
+    if (next) { cursor = next.i; S.tone(700, 0.03, "sine", 0.08); mark(); }
+    return true;
+  });
+
+  /* ---------- polling ---------- */
+  var next = 0, asking = false, again = false;
+  function poll() {
+    if (asking) { again = true; return; }
+    asking = true;
+    clearTimeout(next);
+    S.xhr("GET", ROOM + "?stage=1" + (pid ? "&player_id=" + encodeURIComponent(pid) : ""), null, function (d, status) {
+      asking = false;
+      next = setTimeout(poll, again ? 0 : fails > 3 ? 4000 : 1000);
+      again = false;
+      if (d && d.success) {
+        fails = gone = 0;
+        $("away").hidden = true;
+        // An answer that left before our own move must not take it back.
+        if (!sent && (seen < 0 || d.room.match_no !== match || d.room.history_len >= seen)) take(d.room);
+      } else if (status === 404) {
+        gone += 1;
+        if (gone === 3) { cover("This game has ended", S.inApp ? "" : "Start a new one from your phone."); if (S.inApp) setTimeout(S.leave, 3500); }
+      } else {
+        fails += 1;
+        $("away").hidden = fails < 2;
+      }
+    });
+  }
+  if (/[?&]seat=1/.test(location.search)) sit();
+  poll();
+  S.watch("checkers", CODE, poll);
+  window.__checkersTv = { state: function () { return { room: room, cursor: cursor, picked: picked, mine: mine(), moving: moving, chips: Object.keys(chips).length }; } };
+})();
+</script>
+</body>
+</html>

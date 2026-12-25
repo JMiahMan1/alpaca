@@ -13,6 +13,8 @@ already guarded by that module's lock.
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -124,9 +126,106 @@ def pick_code(words: Iterable[str], alphabet: str, fallback_prefix: str) -> str:
             return candidate
 
 
+# --- Told at once -------------------------------------------------------------
+#
+# The TV and the phones each looked once a second, on their own clocks, so a move
+# reached the screens up to a second or two apart. Now a screen asks
+# ``/changes?since=<rev>`` and is answered the moment the room differs.
+
+_change = threading.Condition()
+_revisions: dict[tuple[str, str], str] = {}
+#: Each waiting screen holds a thread; the server is on the public internet.
+MAX_WAITING = 80
+_waiting = 0
+
+
+def _what_shows(value: Any) -> Any:
+    """A room without the marks of who looked when: those change with every look."""
+    if isinstance(value, dict):
+        return {str(k): _what_shows(v) for k, v in value.items()
+                if not str(k).endswith(("last_seen", "seen_at", "updated_at")) and k != "secret"}
+    if isinstance(value, (list, tuple)):
+        return [_what_shows(v) for v in value]
+    return value if isinstance(value, (str, int, float, bool, type(None))) else str(type(value))
+
+
+def note_change(game: str, code: str, room: dict[str, Any] | None) -> str:
+    """Compare a room with what the screens know and wake them if it differs. Call it with the
+    game's lock held. Changes that come by time (a phase ending, the computer's move) happen in
+    somebody's look at the room, so whoever looks first tells everybody."""
+    key = (game, str(code).upper())
+    rev = hashlib.md5(json.dumps(_what_shows(room), sort_keys=True).encode(), usedforsecurity=False).hexdigest()[:12] if room else "gone"
+    with _change:
+        if _revisions.get(key) != rev:
+            _revisions[key] = rev
+            if len(_revisions) > 500:
+                for old in list(_revisions)[:250]:
+                    del _revisions[old]
+            _change.notify_all()
+    return rev
+
+
+def wait_for_change(game: str, code: str, since: str, seconds: float) -> str:
+    """The room's revision, as soon as it is not ``since`` (or after ``seconds``)."""
+    global _waiting
+    key = (game, str(code).upper())
+    with _change:
+        if _waiting >= MAX_WAITING:
+            return ""
+        _waiting += 1
+        try:
+            _change.wait_for(lambda: _revisions.get(key, since) != since, timeout=seconds)
+            return _revisions.get(key, since)
+        finally:
+            _waiting -= 1
+
+
+#: A TV that opened a table asks after it every two seconds; silent this long, it has left.
+TABLE_SECONDS = 120.0
+_table_lock = threading.Lock()
+_tables: dict[str, dict[str, Any]] = {}
+
+
+def open_table(game: str, words: Iterable[str]) -> str:
+    """A room code for ``game`` that a TV shows before anybody is in the room.
+
+    There is no room yet: the first phone that joins with the code opens it and is its host
+    (:func:`take_table`), so a TV nobody plays on never leaves an empty room behind.
+    """
+    code = pick_code(words, "ABCDEFGHJKLMNPQRSTUVWXYZ23456789", "TV")
+    with _table_lock:
+        _tables[code] = {"game": game, "seen_at": time.time()}
+    return code
+
+
+def table_game(code: str, *, seen: bool = False) -> str | None:
+    """Which game waits under ``code``, or None. ``seen``: the TV asks, so the table stays."""
+    clean, now = str(code).upper(), time.time()
+    with _table_lock:
+        for held in [c for c, t in _tables.items() if now - t["seen_at"] > TABLE_SECONDS]:
+            del _tables[held]
+        table = _tables.get(clean)
+        if table is not None and seen:
+            table["seen_at"] = now
+        return table["game"] if table else None
+
+
+def take_table(code: str, game: str) -> bool:
+    """The first phone sits down: True once, and only for the game the table was opened for."""
+    if table_game(code) != game:
+        return False
+    with _table_lock:
+        return _tables.pop(str(code).upper(), None) is not None
+
+
+register_rooms(lambda: tuple(_tables))
+
+
 def _reset_for_tests() -> None:
     with _code_lock:
         _reserved.clear()
+    with _table_lock:
+        _tables.clear()
     with _screen_lock:
         _screen_owner.clear()
 
@@ -147,6 +246,21 @@ def release_screen(screen_id: str, game: str, code: str) -> bool:
             del _screen_owner[screen_id]
             return True
         return False
+
+
+def free_screen(room: dict[str, Any] | None, game: str, show: Callable[..., Any]) -> None:
+    """Take a closed room off its TV, unless another game (or room) was put there since.
+
+    ``show`` is party's :func:`show_stage_on_screen`. It is a network call, so it runs on its own thread."""
+    screen = (room or {}).get("cast_screen")
+    if not screen:
+        return
+    code = room["code"]  # type: ignore[index]
+    if not release_screen(screen, game, code) and screen_owner(screen) is not None:
+        return
+    slug = {} if game == "party" else {"game": f"family-{game}"}
+    threading.Thread(target=lambda: show(screen, "", room_code=code, stop=True, **slug),
+                     name=f"{game}-release-{code}", daemon=True).start()
 
 
 def screen_owner(screen_id: str) -> tuple[str, str] | None:

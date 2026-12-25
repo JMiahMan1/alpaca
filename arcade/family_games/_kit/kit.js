@@ -826,8 +826,29 @@
     return api;
   }
 
+  /* Told at once: the server answers when something in the room changed, so every phone and the TV show
+   it together (static/tv_stage.js does the same for the TV). Returns a function that ends it. */
+  function watch(game, code, changed) {
+    let on = true, rev = "";
+    (async () => {
+      while (on) {
+        const sent = Date.now(), old = rev;
+        let d = null;
+        if (document.hidden) { await new Promise((r) => setTimeout(r, 1500)); continue; }
+        try { d = await (await fetch(`/api/${game}/rooms/${encodeURIComponent(code)}/changes?since=${rev}`, { cache: "no-store" })).json(); } catch (_) { /* away */ }
+        if (d && d.rev) {
+          rev = d.rev;
+          if (on && old && old !== rev) changed();
+        }
+        await new Promise((r) => setTimeout(r, !d || !d.rev ? 4000 : Date.now() - sent < 100 ? 100 : 0));
+      }
+    })();
+    return () => { on = false; };
+  }
+
   window.FamilyKit = {
     create,
+    watch,
     clamp,
     lerp,
     easeOutBack,

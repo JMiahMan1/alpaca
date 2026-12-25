@@ -35,6 +35,8 @@
   .ck-btn:hover { filter: brightness(1.07); transform: translateY(-1px); }
   .ck-btn:focus-visible, .ck-inputs input:focus-visible { outline: 3px solid #ffd98a; outline-offset: 2px; }
   .ck-btn:active { transform: translateY(3px) scale(.98); }
+  .ck-name { font: inherit; font-size: 19px; font-weight: 700; text-align: center; width: 100%; box-sizing: border-box; min-height: 52px; margin: 10px 0;
+    padding: 10px 14px; border-radius: 14px; border: 2px solid rgba(255,255,255,.35); background: #fff; color: #2a1a12; }
   .ck-btn.ck-alt { background: rgba(255,255,255,.14); box-shadow: none; color: #fff; }
   .ck-btn.ck-alt:hover { background: rgba(255,255,255,.22); filter: none; }
   .ck-btn.ck-ghost { background: transparent; box-shadow: none; color: #f2d9c6; font-size: 16px; min-height: 46px; }
@@ -241,6 +243,7 @@
        <div class="ck-spinner"></div>
        <button class="ck-btn" type="button" data-ck="copy">📋 Copy invite link</button>
        <button class="ck-btn ck-alt" type="button" data-ck="ai">🤖 Play the computer instead</button>
+       <button class="ck-btn ck-alt" type="button" data-ck="tv">📺 Show on a TV</button>
        <button class="ck-btn ck-ghost" type="button" data-ck="cancel">Cancel</button>
        <div class="ck-sub" data-ck="status">Waiting…</div>`,
       (root) => {
@@ -249,6 +252,7 @@
           kit.toast(ok ? "Invite link copied" : room.code, "#fff");
         });
         onTap(root.querySelector('[data-ck="ai"]'), () => addAi(room.code));
+        onTap(root.querySelector('[data-ck="tv"]'), tvSheet.open);
         onTap(root.querySelector('[data-ck="cancel"]'), () => leaveToStart(room.code));
       },
     );
@@ -327,13 +331,22 @@
     return letters ? letters.slice(0, 3).toUpperCase() : "YOU";
   }
 
+  /* ---------------- show on a TV (shared by the games, _kit/tv.js) ---------------- */
+  const tvSheet = window.FamilyKit.tvSheet({
+    game: "checkers", slug: "family-checkers", stage: "/checkers/tv/", what: "board",
+    about: "The board is on the TV and you move on your phone. The TV plays the sounds.",
+    code: () => code || "", player: () => pid || "",
+  });
+
   /* ---------------- polling ---------------- */
   function startPolling() {
     stopPolling();
     pollTimer = setInterval(poll, 1100);
+    unwatch = FK.watch("checkers", code, poll);
     poll();
   }
-  function stopPolling() { if (pollTimer) { clearInterval(pollTimer); pollTimer = 0; } }
+  let unwatch = null;
+  function stopPolling() { if (unwatch) { unwatch(); unwatch = null; } if (pollTimer) { clearInterval(pollTimer); pollTimer = 0; } }
 
   async function poll() {
     if (!code) return;
@@ -822,8 +835,16 @@
     joinRoomFromLink(launchRoom, saved);
   }
 
-  async function joinRoomFromLink(roomCode, savedPid) {
-    const name = playerName;
+  async function joinRoomFromLink(roomCode, savedPid, asked) {
+    const name = playerName || readName();
+    if (!name && !savedPid && !asked) {  // scanned a code: the other side and the TV show who plays
+      showLobby(
+        `<div class="ck-art">🔴</div><h1>Who is playing?</h1>${nameField()}
+         <button class="ck-btn" type="button" data-ck="go">Join the game</button>`,
+        (root) => onTap(root.querySelector('[data-ck="go"]'), () => joinRoomFromLink(roomCode, savedPid, true)),
+      );
+      return;
+    }
     showLobby(`<div class="ck-art">🔴</div><h1>Joining…</h1><div class="ck-spinner"></div>`);
     const res = await post("/api/checkers/rooms", {
       code: roomCode, name, initials: initialsFor(name), player_id: savedPid, device_id: deviceId,

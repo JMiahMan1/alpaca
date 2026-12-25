@@ -272,6 +272,21 @@ def test_ipk_unpacked_and_checked():
     assert "Version: 1.0.0" in control
 
 
+def test_ipk_has_what_a_tv_insists_on():
+    """Tried on webOS 5.6: each of these alone makes the TV answer "ipk verified failed"."""
+    data = _run_build().read_bytes()
+    offset = 8
+    while offset < len(data):
+        header = data[offset:offset + 60]
+        size = int(header[48:58])
+        assert header[40:48].strip() == b"100644", "the file type is part of the mode"
+        body = data[offset + 60:offset + 60 + size]
+        if header.startswith((b"control.tar.gz", b"data.tar.gz")):
+            with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as tf:
+                assert all(member.mtime > 0 for member in tf.getmembers()), "a file from 1970"
+        offset += 60 + size + size % 2
+
+
 def test_ipk_deterministic():
     """Building twice from the same input yields byte-identical output."""
     repo_root = Path(__file__).resolve().parent.parent

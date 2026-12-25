@@ -533,6 +533,8 @@ services:
       JARVIS_GATEWAY_URL: "${JARVIS_GATEWAY_URL:-}"
       JARVIS_INTERNAL_SECRET: "${JARVIS_INTERNAL_SECRET:-}"
       EXECUTION_SVC_URL: "${EXECUTION_SVC_URL:-}"
+      # The address TVs and phones open (for example the public https one). Empty: the one the request came in on.
+      ARCADE_PUBLIC_URL: "${ARCADE_PUBLIC_URL:-}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
