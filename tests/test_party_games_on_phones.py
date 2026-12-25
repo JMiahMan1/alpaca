@@ -109,7 +109,7 @@ def _bars(text):
 @pytest.mark.parametrize("width,height,bars", PHONES)
 def test_jubilee_fits_a_phone(play, width, height, bars):
     page, game = play("family-jubilee", width, height, bars)
-    game.get_by_role("button", name="Open a room").click()
+    game.get_by_role("button", name="New game").click()
     game.get_by_role("button", name="Begin the match").click()
     game.get_by_role("button", name="Roll the dice").wait_for(timeout=15000)
     page.wait_for_timeout(600)
@@ -124,7 +124,7 @@ def test_jubilee_fits_a_phone(play, width, height, bars):
 
 def test_jubilee_keeps_whose_turn_it_is_in_view_with_a_full_table(play):
     _, game = play("family-jubilee", 320, 640, "36,0,48,0")
-    game.get_by_role("button", name="Open a room").click()
+    game.get_by_role("button", name="New game").click()
     game.get_by_role("button", name="Begin the match").click()
     game.get_by_role("button", name="Roll the dice").wait_for(timeout=15000)
     seen = game.evaluate("""() => {
