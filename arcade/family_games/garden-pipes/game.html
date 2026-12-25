@@ -61,14 +61,22 @@
     };
   }
 
-  // [short side, long side, flowers]
+  // The garden grid follows the screen shape so it fills the display: an
+  // upright phone gets more rows than columns, a landscape screen more columns
+  // than rows. Difficulty comes from how many pipes must be turned (flowers,
+  // decoys and the scramble below), not from the grid size.
   const LEVELS = [[4, 4, 1], [5, 5, 2], [5, 6, 2], [6, 6, 3], [6, 7, 3], [7, 7, 3], [7, 8, 4]];
+  // Board span along an axis is cell * (n + 2 * HEDGE_CELLS): the hedge padding
+  // P is about 0.55 cells per side. Used to size the grid to the screen.
+  const HEDGE_CELLS = 0.55;
   function levelSpec(level, maxCols, maxRows, landscape) {
     const s = LEVELS[Math.min(level - 1, LEVELS.length - 1)];
-    let cols = landscape ? s[1] : s[0];
-    let rows = landscape ? s[0] : s[1];
-    cols = clamp(cols, 3, Math.max(3, maxCols));
-    rows = clamp(rows, 3, Math.max(3, maxRows));
+    // The grid fills the screen: maxCols/maxRows come from limits(), which
+    // already oriented and sized it (upright = more rows, landscape = more
+    // columns). The level table only sets difficulty - flowers, decoys and
+    // crossings - never the grid size.
+    const cols = clamp(maxCols, 3, 24);
+    const rows = clamp(maxRows, 3, 24);
     const flowers = Math.max(1, Math.min(s[2], Math.floor((cols * rows) / 8)));
     return {
       cols, rows, flowers,
@@ -386,17 +394,43 @@
     };
   }
   const FRAME = 0.3; // hedge width in cells
+  const MIN_TILE_PX = 56; // minimum tile size for good touch targets
+  const MAX_TILE_PX = 84; // tiles never grow past this
+  const FILL_FRAC = 0.75; // garden spans at least this much of the long axis
+  // The board spans cell * (n + 2 * HEDGE_CELLS) along an axis (hedge padding
+  // P is about 0.55 cells per side). The grid shape follows the screen:
+  // upright screens get more rows than columns, landscape screens more
+  // columns than rows. Tiles stay in [MIN_TILE_PX, MAX_TILE_PX] and the
+  // garden fills at least FILL_FRAC of the free space along the long axis.
+  // Difficulty comes from the pipes to turn (flowers, decoys, scramble),
+  // never from the grid size.
   function limits() {
     const a = area();
-    return {
-      maxCols: Math.floor(a.w / 44 - FRAME * 2),
-      maxRows: Math.floor(a.h / 44 - FRAME * 2),
-      landscape: a.w > a.h * 1.12,
-    };
+    const landscape = a.w > a.h * 1.12;
+    if (!landscape) {
+      // Widest upright grid whose tiles stay at MIN_TILE_PX or larger, then
+      // the fewest rows that fill FILL_FRAC of the free height at that tile
+      // size: bigger tiles and a comfortable garden, not tiny crowded tiles.
+      const cols = clamp(Math.floor(a.w / MIN_TILE_PX - 2 * HEDGE_CELLS), 3, 8);
+      const tile = Math.min(a.w / (cols + 2 * HEDGE_CELLS), MAX_TILE_PX);
+      const rows = clamp(Math.ceil((FILL_FRAC * a.h) / tile - 2 * HEDGE_CELLS), cols + 1, 12);
+      return { maxCols: cols, maxRows: rows, landscape };
+    }
+    // Landscape mirrors it: rows from the free height, columns fill the width.
+    const rows = clamp(Math.floor(a.h / MIN_TILE_PX - 2 * HEDGE_CELLS), 3, 8);
+    const tile = Math.min(a.h / (rows + 2 * HEDGE_CELLS), MAX_TILE_PX);
+    const cols = clamp(Math.ceil((FILL_FRAC * a.w) / tile - 2 * HEDGE_CELLS), rows + 1, 16);
+    return { maxCols: cols, maxRows: rows, landscape };
   }
   function layout(b) {
     const a = area();
-    const cell = Math.floor(Math.min(a.w / (b.cols + FRAME * 2), a.h / (b.rows + FRAME * 2), 96));
+    // Match limits(): the whole board (grid plus both hedge paddings) fits
+    // inside the free area; the 0.05 slack absorbs the padding rounding.
+    const cell = Math.floor(Math.min(
+      a.w / (b.cols + 2 * HEDGE_CELLS + 0.05),
+      a.h / (b.rows + 2 * HEDGE_CELLS + 0.05),
+      MAX_TILE_PX
+    ));
     const gw = b.cols * cell, gh = b.rows * cell;
     const bx = Math.round(a.x + (a.w - gw) / 2);
     const by = Math.round(a.y + (a.h - gh) / 2);
@@ -1383,6 +1417,8 @@
   // Test hook (used by our Playwright checks; harmless in play).
   window.__pipes = {
     generate: (lv, c, r, land) => generate(lv, c, r, !!land),
+    limits: () => limits(),
+    area: () => area(),
     flow,
     allWatered,
     minTurns,

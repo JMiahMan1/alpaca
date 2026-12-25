@@ -384,8 +384,10 @@
     }));
     placeCards();
     if (deal) {
-      const stagger = RM ? 0.01 : Math.min(0.07, 1.1 / cards.length);
-      cards.forEach((c, i) => { c.deal.delay = 0.15 + i * stagger; });
+      // One after the other, whole deal within 0.8s (0.3s of stagger + 0.5s flight);
+      // no stagger at all with reduced motion.
+      const stagger = RM ? 0 : 0.3 / Math.max(1, cards.length - 1);
+      cards.forEach((c, i) => { c.deal.delay = i * stagger; });
     }
   }
 
@@ -562,6 +564,10 @@
     clearInfo = {
       timeBonus: secs * 10,
       perfectBonus: perfect ? 250 * (levelIdx + 1) : 0,
+      timeLeft: secs,
+      streak: streak,
+      // Three for a round without a slip, two for at most one slip to every two pairs, else one.
+      stars: levelMisses === 0 ? 3 : levelMisses * 2 <= LEVELS[levelIdx].pairs ? 2 : 1,
       shown: 0,
       shownPerfect: 0,
       added: 0,
@@ -576,13 +582,12 @@
     if (phaseT > 0.6 && !ci.cheered) {
       ci.cheered = true;
       kit.sound.play("win");
-      kit.toast(ci.perfectBonus ? "⭐ Perfect!" : "🎉 Hooray!", "#fff6b0");
       for (const c of cards) {
         if (Math.random() < 0.6) kit.fx.burst(c.x, c.y, ["#ffd23f", "#ff7aa2", "#7cf0a0", "#7cc8ff"], 6, { shape: "star", size: 5, speed: 200 });
       }
     }
     const total = ci.timeBonus + ci.perfectBonus;
-    // 0.9s .. 2.3s: count the bonus up into the score
+    // 0.9s .. 2.2s: count the bonus up into the score
     if (phaseT > 0.9 && ci.added < total) {
       const rate = Math.max(total / 1.3, 200);
       const step = Math.min(total - ci.added, Math.ceil(rate * dt));
@@ -739,12 +744,19 @@
       alpha = 1 - t * 0.6;
       rot = (c.id % 2 ? 1 : -1) * e * 0.8;
     }
-    // happy hop on a match
+    // happy hop on a match - jump up over timer but clamp to staying inside field
     if (c.hop >= 0) {
       const t = clamp((c.hop - c.hopDelay) / 0.55, 0, 1);
       if (t > 0) {
         const s = Math.sin(t * Math.PI);
-        y -= s * c.h * 0.22;
+        const jumpDist = s * c.h * 0.22;
+        // Clamp jump to stay within playing field (never over HUD/timer)
+        const layoutTop = layout.y0;
+        const bottom = view.h - 12 - insets().bottom;
+        const safeY = c.y - jumpDist;
+        const maxY = bottom - c.h / 2;
+        const minY = layoutTop + c.h / 2;
+        y = Math.max(minY, Math.min(maxY, safeY));
         lift += s * 12;
         scale *= 1 + s * 0.1;
         rot += Math.sin(t * Math.PI * 2) * 0.08;
@@ -901,41 +913,92 @@
 
   function drawClearBanner(ctx) {
     if (phase !== "clear" || !clearInfo || phaseT < 0.9) return;
+    const ci = clearInfo;
     const t = phaseT - 0.9;
     const ap = clamp(t / 0.3, 0, 1);
-    const fade = clearInfo.flying ? clamp(1 - (phaseT - 2.8) / 0.4, 0, 1) : 1;
+    const fade = ci.flying ? clamp(1 - (phaseT - 2.8) / 0.4, 0, 1) : 1;
+    if (fade <= 0) return;
     const s = easeOutBack(ap);
-    const bw = Math.min(view.w - 40, 300);
-    const lines = clearInfo.perfectBonus ? 2 : 1;
-    const bh = 64 + (lines - 1) * 46;
+    // Solid card in the game's style, sized to stay on screen (landscape safe)
+    const bw = Math.min(view.w - 32, 320);
+    const nLines = 2 + (ci.perfectBonus > 0 ? 1 : 0);
+    const titleH = 40;
+    const lineH = 34;
+    const starH = 64;
+    const padV = 18;
+    const bh = padV + titleH + nLines * lineH + starH + padV - 8;
+    const fit = Math.min(1, (view.h - 20) / bh);
     ctx.save();
     ctx.globalAlpha = fade;
     ctx.translate(view.w / 2, view.h / 2);
-    ctx.scale(s, s);
+    ctx.scale(s * fit, s * fit);
+    // card body: solid warm-white with a gold rim, like the game cards
     roundRect(ctx, -bw / 2, -bh / 2, bw, bh, 24);
-    ctx.fillStyle = "rgba(255, 255, 255, 0.95)";
-    ctx.shadowColor = "rgba(0,0,0,0.25)";
-    ctx.shadowBlur = 18;
-    ctx.shadowOffsetY = 6;
+    const cg = ctx.createLinearGradient(0, -bh / 2, 0, bh / 2);
+    cg.addColorStop(0, "#fffdf4");
+    cg.addColorStop(1, "#fff3d6");
+    ctx.fillStyle = cg;
+    ctx.shadowColor = "rgba(30, 60, 30, 0.35)";
+    ctx.shadowBlur = 22;
+    ctx.shadowOffsetY = 8;
     ctx.fill();
     ctx.shadowColor = "transparent";
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
     ctx.lineWidth = 4;
     ctx.strokeStyle = "#ffc93c";
+    roundRect(ctx, -bw / 2 + 2, -bh / 2 + 2, bw - 4, bh - 4, 22);
     ctx.stroke();
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    const row = (y, icon, value, color) => {
-      ctx.font = `34px ${EMOJI_FONT}`;
-      ctx.fillText(icon, -bw / 2 + 44, y);
-      ctx.font = `900 36px ${FONT}`;
-      ctx.fillStyle = color;
-      ctx.fillText(`+${FK.fmt(value)}`, 22, y);
+    // title
+    ctx.font = `900 27px ${FONT}`;
+    ctx.fillStyle = "#1f8a4d";
+    ctx.fillText(ci.perfectBonus ? "Perfect round!" : `Round ${levelIdx + 1} done!`, 0, -bh / 2 + padV + titleH / 2 - 6);
+    // worded result lines: label left, bonus right
+    const padH = 18;
+    const line = (y, label, bonus, color) => {
+      ctx.font = `800 21px ${FONT}`;
+      ctx.textAlign = "left";
+      ctx.fillStyle = "#3c4a3f";
+      ctx.fillText(label, -bw / 2 + padH, y);
+      if (bonus) {
+        ctx.textAlign = "right";
+        ctx.fillStyle = color;
+        ctx.fillText(bonus, bw / 2 - padH, y);
+      }
     };
-    const y1 = -bh / 2 + 32;
-    row(y1, "⏱", clearInfo.shown, "#1f8a4d");
-    if (clearInfo.perfectBonus) {
-      ctx.fillStyle = "#000";
-      row(y1 + 46, "⭐", clearInfo.shownPerfect, "#d98200");
+    const y0 = -bh / 2 + padV + titleH + lineH / 2 - 6;
+    line(y0, `Time left ${ci.timeLeft} s`, ci.timeBonus > 0 ? `+${ci.timeBonus}` : "", "#1f8a4d");
+    line(y0 + lineH, `In a row ${ci.streak}`, "", "#e0761b");
+    if (ci.perfectBonus > 0) line(y0 + lineH * 2, "Not one slip", `+${ci.perfectBonus}`, "#d98200");
+    // stars pop in one at a time, large
+    const starY = bh / 2 - padV - starH / 2 + 4;
+    const n = 3;   // the ones not earned are shown pale
+    const gap = Math.min(58, (bw - 40) / Math.max(1, n));
+    const x0 = -((n - 1) * gap) / 2;
+    for (let i = 0; i < n; i++) {
+      const st = clamp((t - 0.5 - i * 0.22) / 0.3, 0, 1);
+      if (st <= 0) continue;
+      const ss = easeOutBack(st);
+      ctx.save();
+      ctx.translate(x0 + i * gap, starY);
+      ctx.scale(ss, ss);
+      ctx.rotate((1 - st) * 0.6 * (i % 2 ? -1 : 1));
+      starPath(ctx, 0, 0, 24, 10.5, 5);
+      const earned = i < ci.stars;
+      ctx.fillStyle = earned ? "#ffd23f" : "#efe4c4";
+      ctx.shadowColor = earned ? "rgba(180, 120, 0, 0.4)" : "transparent";
+      ctx.shadowBlur = 8;
+      ctx.shadowOffsetY = 3;
+      ctx.fill();
+      ctx.shadowColor = "transparent";
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = earned ? "#c27c00" : "#cdbf97";
+      ctx.stroke();
+      ctx.restore();
     }
     ctx.restore();
   }
