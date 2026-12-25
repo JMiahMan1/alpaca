@@ -250,7 +250,7 @@ def test_two_people_play_checkers_on_one_phone(phone_page, client):
         page.wait_for_function("(n) => window.__checkers.history > n || window.__checkers.status !== 'playing'", arg=room["history"])
         page.wait_for_timeout(700)  # the piece has landed, what it took has flown away
         taken = len(move["captures"])
-    assert turns[:4] == ["red", "black", "red", "black"]
+    assert turns == ["red", "black"] * (len(turns) // 2) + ["red"] * (len(turns) % 2) and len(turns) > 1
     assert taken, "somebody took a piece"
     assert errors == []
     # Nobody else gets into it, by its code or by chance.
