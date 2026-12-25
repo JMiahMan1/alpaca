@@ -11,6 +11,8 @@ Tests the step-splitting functionality:
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 from curator._brief_utils import (
     count_numbered_points,
@@ -18,6 +20,21 @@ from curator._brief_utils import (
     format_step_points,
 )
 from curator.reviewer import _sort_findings_by_severity, build_fixup_brief
+from curator.router import Router
+from curator.store import Store
+from curator.supervisor import (
+    Supervisor,
+    SupervisorConfig,
+)
+from tests.curator_fakes import (
+    Clock,
+    FakeHarness,
+    commit_file,
+    init_worktree,
+    local_route_row,
+    scripted_launcher,
+    write_worker_report,
+)
 
 # -------------------------------------------------------------------
 # Helper: create a brief file with numbered points
@@ -278,3 +295,363 @@ class TestBuildFixupBriefFindingsStepSplitting:
         step_start = (step - 1) * step_size
         step_end = min(step * step_size, len(points))
         assert [p for p in points[step_start:step_end]] == points[0:3]
+
+
+# -------------------------------------------------------------------
+# Supervisor-level fake-worker end-to-end step-splitting tests
+# -------------------------------------------------------------------
+
+
+class ScriptedHandle:
+    """A launched run driven by scripted poll callbacks (mirrors test_curator_supervisor)."""
+
+    def __init__(self, on_poll, *, exit_code: int = 0) -> None:
+        self.on_poll = on_poll
+        self.exit_code = exit_code
+        self.polls = 0
+        self.terminated = False
+        self._final: int | None = None
+
+    def poll(self) -> int | None:
+        if self._final is not None:
+            return self._final
+        self.polls += 1
+        code = self.on_poll(self.polls)
+        if code is not None:
+            self._final = code
+        return code
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.exit_code
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+
+def make_supervisor(store, harness, clock, worktree, behaviors):
+    launcher = scripted_launcher(behaviors)
+    return Supervisor(
+        store,
+        harness,
+        launcher,
+        router=Router(sleep=lambda _seconds: None, leases=None),
+        leases=None,
+        clock=clock,
+        sleep=lambda seconds: clock.advance(seconds),
+        config=SupervisorConfig(poll_s=60),
+    )
+
+
+def make_finishing_behavior(worktree, report_dir, step: int = 1):
+    """A scripted attempt that commits its fix and writes the worker report."""
+
+    def behavior(entry, prompt, resume, state):
+        def on_poll(polls: int) -> int | None:
+            if polls < 2:
+                return None
+            sha = commit_file(
+                worktree, f"fix_step_{step}.py", f"print('step {step}')\n", f"Curator: step {step}"
+            )
+            write_worker_report(report_dir, commit_sha=sha)
+            return 0
+
+        return ScriptedHandle(on_poll)
+
+    return behavior
+
+
+def selection(route):
+    return SimpleNamespace(ranked=[SimpleNamespace(route=route)])
+
+
+def step_prompts(launcher) -> list[str]:
+    return [call["prompt"] for call in launcher.calls]
+
+
+def job_step(store, job_id: str) -> int:
+    row = store.fetchone("SELECT step FROM jobs WHERE id=?", (job_id,))
+    return int(row["step"]) if row else -1
+
+
+def job_step_size(store, job_id: str) -> int:
+    row = store.fetchone("SELECT step_size FROM jobs WHERE id=?", (job_id,))
+    return int(row["step_size"]) if row else -1
+
+
+class TestStepSplittingSupervisor:
+    def test_three_points_one_step(self, tmp_path, monkeypatch):
+        """3 numbered points with step_size 3 stay one step; worker does all 3."""
+        monkeypatch.chdir(tmp_path)
+        clock = Clock()
+        store = Store(tmp_path / "curator.db")
+        harness = FakeHarness(worktree=str(tmp_path / "wt"))
+        worktree = init_worktree(tmp_path / "wt")
+        brief = _make_brief(tmp_path, ["point A", "point B", "point C"])
+        job_id = "job_1"
+        store.execute(
+            "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
+            " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
+            " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
+            " owner_scope, harness, title, continues_job_id, project, step, step_size)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "job_1", "local", worktree, "", 1, "", "private", "backend_agentic", 3, 3, 0,
+                "requested", str(brief), "", "cli", "t", "t", "0", "0", None, None, 0, 0,
+                "", "opencode", None, None, "", 1, 3,
+            ),
+        )
+        report_dir = tmp_path / "data" / "curator" / "jobs" / job_id
+        behaviors = [make_finishing_behavior(worktree, report_dir, step=1)]
+        supervisor = make_supervisor(store, harness, clock, worktree, behaviors)
+        result = supervisor.run("job_1", selection(local_route_row("qwen3-30b--q4_k_m")))
+        assert result["status"] == "awaiting_review"
+        # Step stays 1: 3 points fit one step
+        assert job_step(store, "job_1") == 1
+        # Only one attempt (one step)
+        assert len(supervisor.launcher.calls) == 1
+        # No step-splitting instruction: 3 points fit one step (total=1)
+        prompt = supervisor.launcher.calls[0]["prompt"]
+        assert "Step 1 of" not in prompt
+        assert "Do points" not in prompt
+        store.close()
+
+    def test_eight_points_three_steps(self, tmp_path, monkeypatch):
+        """8 numbered points with step_size 3 produce exactly 3 steps in one session."""
+        monkeypatch.chdir(tmp_path)
+        clock = Clock()
+        store = Store(tmp_path / "curator.db")
+        harness = FakeHarness(worktree=str(tmp_path / "wt"))
+        worktree = init_worktree(tmp_path / "wt")
+        brief = _make_brief(tmp_path, [f"point {i}" for i in range(8)])
+        job_id = "job_1"
+        store.execute(
+            "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
+            " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
+            " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
+            " owner_scope, harness, title, continues_job_id, project, step, step_size)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "job_1", "local", worktree, "", 1, "", "private", "backend_agentic", 3, 3, 0,
+                "requested", str(brief), "", "cli", "t", "t", "0", "0", None, None, 0, 0,
+                "", "opencode", None, None, "", 1, 3,
+            ),
+        )
+        report_dir = tmp_path / "data" / "curator" / "jobs" / job_id
+        behaviors = [
+            make_finishing_behavior(worktree, report_dir, step=1),
+            make_finishing_behavior(worktree, report_dir, step=2),
+            make_finishing_behavior(worktree, report_dir, step=3),
+        ]
+        supervisor = make_supervisor(store, harness, clock, worktree, behaviors)
+        result = supervisor.run("job_1", selection(local_route_row("qwen3-30b--q4_k_m")))
+        assert result["status"] == "awaiting_review"
+        # Step advanced to 3 (last step) and persisted
+        assert job_step(store, "job_1") == 3
+        # 3 attempts: one per step
+        assert len(supervisor.launcher.calls) == 3
+        # Step 1 prompt: points 1-3
+        assert "Do points 1 to 3 of 8 now, only these" in supervisor.launcher.calls[0]["prompt"]
+        assert "point 0" in supervisor.launcher.calls[0]["prompt"]
+        assert "point 2" in supervisor.launcher.calls[0]["prompt"]
+        assert "point 3" not in supervisor.launcher.calls[0]["prompt"]
+        # Step 2 prompt: points 4-6
+        assert "Do points 4 to 6 of 8 now, only these" in supervisor.launcher.calls[1]["prompt"]
+        assert "point 3" in supervisor.launcher.calls[1]["prompt"]
+        assert "point 5" in supervisor.launcher.calls[1]["prompt"]
+        assert "point 6" not in supervisor.launcher.calls[1]["prompt"]
+        # Step 3 prompt: points 7-8 (last step)
+        assert "Do points 7 to 8 of 8 now, only these" in supervisor.launcher.calls[2]["prompt"]
+        assert "point 6" in supervisor.launcher.calls[2]["prompt"]
+        assert "point 7" in supervisor.launcher.calls[2]["prompt"]
+        assert "This is the last step." in supervisor.launcher.calls[2]["prompt"]
+        store.close()
+
+    def test_restart_at_step_2_continues_at_step_2(self, tmp_path, monkeypatch):
+        """A fresh supervisor on the same DB row resumes at step 2 and advances from there."""
+        monkeypatch.chdir(tmp_path)
+        clock = Clock()
+        store = Store(tmp_path / "curator.db")
+        harness = FakeHarness(worktree=str(tmp_path / "wt"))
+        worktree = init_worktree(tmp_path / "wt")
+        brief = _make_brief(tmp_path, [f"point {i}" for i in range(8)])
+        # Job already at step 2 (persisted from a previous session)
+        job_id = "job_1"
+        store.execute(
+            "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
+            " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
+            " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
+            " owner_scope, harness, title, continues_job_id, project, step, step_size)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "job_1", "local", worktree, "", 1, "", "private", "backend_agentic", 3, 3, 0,
+                "requested", str(brief), "", "cli", "t", "t", "0", "0", None, None, 0, 0,
+                "", "opencode", None, None, "", 2, 3,
+            ),
+        )
+        report_dir = tmp_path / "data" / "curator" / "jobs" / job_id
+        behaviors = [
+            make_finishing_behavior(worktree, report_dir, step=2),  # step 2 -> advances to 3
+            make_finishing_behavior(worktree, report_dir, step=3),  # step 3 -> last step, awaiting_review
+        ]
+        supervisor = make_supervisor(store, harness, clock, worktree, behaviors)
+        result = supervisor.run("job_1", selection(local_route_row("qwen3-30b--q4_k_m")))
+        assert result["status"] == "awaiting_review"
+        # Resumed at step 2, advanced to 3 (last step for 8 points/step_size 3)
+        assert job_step(store, "job_1") == 3
+        assert len(supervisor.launcher.calls) == 2
+        # First attempt's prompt is step 2 (points 4-6)
+        assert "Do points 4 to 6 of 8 now, only these" in supervisor.launcher.calls[0]["prompt"]
+        # Second attempt's prompt is step 3 (points 7-8, last step)
+        assert "Do points 7 to 8 of 8 now, only these" in supervisor.launcher.calls[1]["prompt"]
+        assert "This is the last step." in supervisor.launcher.calls[1]["prompt"]
+        store.close()
+
+    def test_unnumbered_brief_single_step(self, tmp_path, monkeypatch):
+        """A brief with no numbered points runs as a single unsplit step."""
+        monkeypatch.chdir(tmp_path)
+        clock = Clock()
+        store = Store(tmp_path / "curator.db")
+        harness = FakeHarness(worktree=str(tmp_path / "wt"))
+        worktree = init_worktree(tmp_path / "wt")
+        brief = tmp_path / "brief.md"
+        brief.write_text("Just fix the parser and add tests.\n", encoding="utf-8")
+        job_id = "job_1"
+        store.execute(
+            "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
+            " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
+            " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
+            " owner_scope, harness, title, continues_job_id, project, step, step_size)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "job_1", "local", worktree, "", 1, "", "private", "backend_agentic", 3, 3, 0,
+                "requested", str(brief), "", "cli", "t", "t", "0", "0", None, None, 0, 0,
+                "", "opencode", None, None, "", 1, 3,
+            ),
+        )
+        report_dir = tmp_path / "data" / "curator" / "jobs" / job_id
+        behaviors = [make_finishing_behavior(worktree, report_dir, step=1)]
+        supervisor = make_supervisor(store, harness, clock, worktree, behaviors)
+        result = supervisor.run("job_1", selection(local_route_row("qwen3-30b--q4_k_m")))
+        assert result["status"] == "awaiting_review"
+        assert job_step(store, "job_1") == 1
+        assert len(supervisor.launcher.calls) == 1
+        # No step-splitting instruction in the prompt
+        prompt = supervisor.launcher.calls[0]["prompt"]
+        assert "Step 1 of" not in prompt
+        assert "Do points" not in prompt
+        store.close()
+
+    def test_api_creates_job_with_stored_step_size(self, tmp_path, monkeypatch):
+        """CuratorAPI's shared create path stores step_size resolved from the setting."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("CURATOR_STEP_SIZE", "5")
+        store = Store(tmp_path / "curator.db")
+        from curator.api import CuratorAPI, RunRequest
+
+        api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path / "wt")))
+        request = RunRequest(
+            brief_path=str(tmp_path / "brief.md"),
+            worktree=str(tmp_path / "wt"),
+            kind="backend_agentic",
+            harness="opencode",
+        )
+        captured: dict[str, Any] = {}
+
+        real_create_job = api.supervisor.create_job
+
+        def spy_create_job(**kwargs: Any) -> str:
+            captured.update(kwargs)
+            return real_create_job(**kwargs)
+
+        api.supervisor.create_job = spy_create_job  # type: ignore[method-assign]
+        try:
+            api.run_job(request)
+        except Exception:
+            pass  # no routes: the run may end before returning an outcome
+        finally:
+            api.supervisor.create_job = real_create_job  # type: ignore[method-assign]
+        assert captured["step"] == 1
+        assert captured["step_size"] == 5
+        job_rows = store.fetchall("SELECT id, step, step_size FROM jobs")
+        assert job_rows, "the API path must have stored the job row"
+        for job_row in job_rows:
+            assert int(job_row["step"]) == 1
+            assert int(job_row["step_size"]) == 5
+        store.close()
+
+    def test_11_findings_all_handed_over_across_steps(self, tmp_path, monkeypatch):
+        """11 findings produce 4 steps; all 11 handed to the worker across steps, none dropped."""
+        monkeypatch.chdir(tmp_path)
+        clock = Clock()
+        store = Store(tmp_path / "curator.db")
+        harness = FakeHarness(worktree=str(tmp_path / "wt"))
+        worktree = init_worktree(tmp_path / "wt")
+        # Fixup brief: 11 findings numbered 1-11 above ## Original brief
+        brief_path = tmp_path / "fixup.md"
+        brief_path.write_text(
+            "# AI fixup brief\n\n"
+            "Verdict: needs_fixes\n"
+            "Summary: 11 issues found\n\n"
+            "1. [critical] a.py: finding 1\n"
+            "2. [critical] b.py: finding 2\n"
+            "3. [high] c.py: finding 3\n"
+            "4. [high] d.py: finding 4\n"
+            "5. [high] e.py: finding 5\n"
+            "6. [medium] f.py: finding 6\n"
+            "7. [medium] g.py: finding 7\n"
+            "8. [medium] h.py: finding 8\n"
+            "9. [low] i.py: finding 9\n"
+            "10. [low] j.py: finding 10\n"
+            "11. [info] k.py: finding 11\n"
+            "\n## Original brief\n\nfix the parser\n",
+            encoding="utf-8",
+        )
+        job_id = "job_1"
+        store.execute(
+            "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
+            " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
+            " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
+            " owner_scope, harness, title, continues_job_id, project, step, step_size)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "job_1", "local", worktree, "", 1, "", "private", "backend_agentic", 3, 3, 0,
+                "requested", str(brief_path), "", "cli", "t", "t", "0", "0", None, None, 0, 0,
+                "", "opencode", None, None, "", 1, 3,
+            ),
+        )
+        report_dir = tmp_path / "data" / "curator" / "jobs" / job_id
+        behaviors = [
+            make_finishing_behavior(worktree, report_dir, step=1),  # step 1: findings 1-3
+            make_finishing_behavior(worktree, report_dir, step=2),  # step 2: findings 4-6
+            make_finishing_behavior(worktree, report_dir, step=3),  # step 3: findings 7-9
+            make_finishing_behavior(worktree, report_dir, step=4),  # step 4: findings 10-11
+        ]
+        supervisor = make_supervisor(store, harness, clock, worktree, behaviors)
+        result = supervisor.run("job_1", selection(local_route_row("qwen3-30b--q4_k_m")))
+        assert result["status"] == "awaiting_review"
+        assert job_step(store, "job_1") == 4
+        assert len(supervisor.launcher.calls) == 4
+        # Step 1: findings 1-3
+        p1 = supervisor.launcher.calls[0]["prompt"]
+        assert "finding 1" in p1
+        assert "finding 2" in p1
+        assert "finding 3" in p1
+        assert "finding 4" not in p1
+        # Step 2: findings 4-6
+        p2 = supervisor.launcher.calls[1]["prompt"]
+        assert "finding 4" in p2
+        assert "finding 5" in p2
+        assert "finding 6" in p2
+        assert "finding 7" not in p2
+        # Step 3: findings 7-9
+        p3 = supervisor.launcher.calls[2]["prompt"]
+        assert "finding 7" in p3
+        assert "finding 8" in p3
+        assert "finding 9" in p3
+        assert "finding 10" not in p3
+        # Step 4: findings 10-11 (last step)
+        p4 = supervisor.launcher.calls[3]["prompt"]
+        assert "finding 10" in p4
+        assert "finding 11" in p4
+        assert "This is the last step." in p4
+        store.close()

@@ -857,6 +857,12 @@ def _migration_027(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_028(conn: sqlite3.Connection) -> None:
+    # Resumable findings index for step-split fixup briefs: JSON with the
+    # total number of numbered findings and the number already handed over.
+    conn.executescript("ALTER TABLE jobs ADD COLUMN findings_json TEXT;")
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -885,6 +891,7 @@ _MIGRATIONS: Sequence = (
     _migration_025,
     _migration_026,
     _migration_027,
+    _migration_028,
 )
 
 # Reminder bounds enforced by the store; the HTTP layer validates first so a

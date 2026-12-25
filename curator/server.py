@@ -142,7 +142,7 @@ from .store import (
     new_id,
     utc_now_iso,
 )
-from .supervisor import TERMINAL_STATES
+from .supervisor import TERMINAL_STATES, resolve_step_size
 from .task_files import (
     ITEM_STATUSES,
     register_task_file,
@@ -2397,6 +2397,10 @@ def create_app(
 
     def submit_job_payload(body: dict[str, Any]) -> dict[str, Any]:
         run = run_request_from(body, curator.known_kinds(), briefs)
+        # Step size resolved once from the settings store (env
+        # CURATOR_STEP_SIZE, default 3) and stored on the job row so the shared
+        # create path honours step splitting for every job start.
+        step_size = resolve_step_size()
         job_id = curator.supervisor.create_job(
             worktree=run.worktree,
             brief_path=run.brief_path,
@@ -2412,6 +2416,8 @@ def create_app(
             owner_scope=run.owner_scope,
             harness=run.harness,
             title=run.title,
+            step=1,
+            step_size=step_size,
         )
         # Explicit queued state: the job is submitted to the scheduler but is
         # not executing yet. It turns 'running' atomically when a worker
