@@ -219,6 +219,27 @@
     .gw-tall-only { display: none; }
     .gw-logo .a { font-size: 16px; } .gw-logo .b { font-size: 26px; } .gw-logo .c { font-size: 15px; }
   }
+  /* The one button that moves the game on stays on screen while the clock runs, however long the text above it is. */
+  .gw-send-row { margin-top: 8px; position: sticky; bottom: -18px; z-index: 2; padding-bottom: 6px; }
+  .gw-send-row .gw-btn:disabled { opacity: 1; background: #ffb9b0; }
+  #gw-next { position: sticky; bottom: -14px; z-index: 3; }
+  @media (max-height: 700px) {
+    #gw-app { padding-top: calc(var(--fk-safe-top) + 56px); }
+    #gw-screen { gap: 10px; }
+    .gw-card { padding: 12px; }
+    .gw-prompt { font-size: 19px; } .gw-instr { font-size: 14px; margin-top: 6px; }
+    .gw-hero { padding: 6px 8px; } .gw-hero .big { font-size: 44px; } .gw-hero h1 { font-size: 26px; margin: 6px 0 4px; }
+    .gw-delta { margin-top: 8px; font-size: 22px; }
+    #gw-answer { height: 68px; } .gw-count { margin-top: 2px; }
+  }
+  /* A phone held sideways: the question on the left, the answer on the right. */
+  @media (orientation: landscape) and (max-height: 520px) {
+    #gw-app { padding-top: calc(var(--fk-safe-top) + 10px); }
+    .gw-head { padding: 0 64px 0 210px; }
+    #gw-screen { max-width: 860px; }
+    #gw-screen:has(#gw-answer) { display: grid; grid-template-columns: 1fr 1fr; align-items: start; }
+    #gw-screen:has(#gw-answer) > .gw-head, #gw-screen:has(#gw-answer) > .gw-head ~ :nth-child(n+5) { grid-column: 1 / -1; }
+  }
   @media (prefers-reduced-motion: reduce) { .gw-enter, .gw-dots span, .gw-sheet-body { animation: none; } }
 </style>
 </head>
@@ -897,7 +918,7 @@
         <label class="gw-label" for="gw-answer">${hold ? "🎧 Listen to the question…" : isBluff ? "Your believable FAKE answer" : "Your answer"}</label>
         <textarea id="gw-answer" class="gw-field" maxlength="120" rows="3" enterkeyhint="done" autocapitalize="sentences" ${hold ? "disabled" : ""} placeholder="${hold ? "You can write when the host is done." : isBluff ? "Make it sound true…" : "Be funny. Be wise. Be quick."}">${esc(draft)}</textarea>
         <div class="gw-count" id="gw-count">${draft.length}/120</div>
-        <div style="margin-top:8px"><button type="button" class="gw-btn coral" id="gw-send" ${off}>Send it!</button></div>
+        <div class="gw-send-row"><button type="button" class="gw-btn coral" id="gw-send" ${off}>Send it!</button></div>
       </div>
       <button type="button" class="gw-btn ghost" id="gw-decoy" ${off}>🪤 Stuck? Play the Scribe's Decoy (+500 per vote)</button>`;
   }
