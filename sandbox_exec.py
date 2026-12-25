@@ -2026,10 +2026,30 @@ _PLAY_PYGAME_PATH = Path(os.path.join(os.path.dirname(__file__), "tools", "play_
 
 
 def _is_pygame_code(ext: str, code: str) -> bool:
-    """Return True when ``code`` is a Python pygame program."""
+    """Return True when ``code`` is a Python pygame program with a game loop.
+
+    Minimal setup code that only imports pygame and sets a display mode is not
+    considered a pygame game for the purpose of diverting to the headless UI path;
+    the normal Xvfb UI flow should handle it so that screenshot assertions (e.g.
+    ``Xvfb :99``) can fire.
+    """
     if ext not in ("py", "python"):
         return False
-    return any(tok in code for tok in ("import pygame", "from pygame", "pygame."))
+    # Minimal setup-only code: just import + display set_mode, no game loop.
+    if any(tok in code for tok in ("import pygame", "from pygame", "pygame.")):
+        # Require at least one actual game-loop pattern so that bare display
+        # initialisation without a loop is not classified as a pygame game.
+        game_loop_toks = (
+            "pygame.event.pump",
+            "pygame.display.flip",
+            "pygame.display.update",
+            "clock.tick",
+            "while True",
+            "for i in range",
+        )
+        if not any(tok in code for tok in game_loop_toks):
+            return False
+    return True
 
 
 def _parse_play_pygame_result(output: str) -> dict[str, Any] | None:
