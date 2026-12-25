@@ -1,6 +1,9 @@
 import json
 import subprocess
 import sys
+from pathlib import Path
+
+import pytest
 
 # Small games covering the three required branches
 # 1. Crash after ~100 frames - must call flip() to drive frame counting
@@ -38,6 +41,8 @@ for i in range(50):
 sys.exit(0)
 """
 
+_PLAY_PYGAME = Path(__file__).resolve().parent.parent / "tools" / "play_pygame.py"
+
 
 def _run_test_game(tmp_path, code, name):
     code_path = tmp_path / f"{name}.py"
@@ -45,7 +50,7 @@ def _run_test_game(tmp_path, code, name):
     out_prefix = tmp_path / "out"
     # Execute the play_pygame script using sys.executable for hermetic tests
     res = subprocess.run(
-        [sys.executable, "tools/play_pygame.py", str(code_path), str(out_prefix)],
+        [sys.executable, str(_PLAY_PYGAME), str(code_path), str(out_prefix)],
         capture_output=True, text=True
     )
     # Filter out pygame info/warning lines
@@ -53,6 +58,7 @@ def _run_test_game(tmp_path, code, name):
     return json.loads(stdout_lines[-1])
 
 
+@pytest.mark.needs_pygame
 def test_play_pygame_branches(tmp_path):
     """Test pygame runner with crash, running, and ending game scenarios."""
     # Test 1: Crash game - should crash around frame 100-115
