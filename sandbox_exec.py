@@ -2035,21 +2035,20 @@ def _is_pygame_code(ext: str, code: str) -> bool:
     """
     if ext not in ("py", "python"):
         return False
-    # Minimal setup-only code: just import + display set_mode, no game loop.
-    if any(tok in code for tok in ("import pygame", "from pygame", "pygame.")):
-        # Require at least one actual game-loop pattern so that bare display
-        # initialisation without a loop is not classified as a pygame game.
-        game_loop_toks = (
-            "pygame.event.pump",
-            "pygame.display.flip",
-            "pygame.display.update",
-            "clock.tick",
-            "while True",
-            "for i in range",
-        )
-        if not any(tok in code for tok in game_loop_toks):
-            return False
-    return True
+    if not any(tok in code for tok in ("import pygame", "from pygame", "pygame.")):
+        # No pygame usage at all: never divert to the headless pygame player.
+        return False
+    # Require at least one actual game-loop pattern so that bare display
+    # initialisation without a loop is not classified as a pygame game.
+    game_loop_toks = (
+        "pygame.event.pump",
+        "pygame.display.flip",
+        "pygame.display.update",
+        "clock.tick",
+        "while True",
+        "for i in range",
+    )
+    return any(tok in code for tok in game_loop_toks)
 
 
 def _parse_play_pygame_result(output: str) -> dict[str, Any] | None:
