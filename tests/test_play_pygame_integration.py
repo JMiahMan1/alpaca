@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("pygame")
+
 # Small games covering the three required branches
 # 1. Crash after ~100 frames - must call flip() to drive frame counting
 CRASH_GAME = """
@@ -55,6 +57,34 @@ for i in range(10):
 sys.exit(0)
 """
 
+# 5. Tick-only game: no flip/update at all, frames must come from tick()
+TICK_ONLY_GAME = """
+import pygame, sys
+pygame.init()
+screen = pygame.display.set_mode((100, 100))
+clock = pygame.time.Clock()
+for i in range(10):
+    pygame.event.pump()
+    clock.tick(60)
+sys.exit(0)
+"""
+
+# 6. Clock owns counting: tick first each loop, then update + two flips.
+# If display also counted, frames would exceed the 10 loops.
+CLOCK_OWNS_GAME = """
+import pygame, sys
+pygame.init()
+screen = pygame.display.set_mode((100, 100))
+clock = pygame.time.Clock()
+for i in range(10):
+    pygame.event.pump()
+    clock.tick(60)
+    pygame.display.update()
+    pygame.display.flip()
+    pygame.display.flip()
+sys.exit(0)
+"""
+
 _PLAY_PYGAME = Path(__file__).resolve().parent.parent / "tools" / "play_pygame.py"
 
 
@@ -98,3 +128,16 @@ def test_play_pygame_branches(tmp_path):
     assert res4["error"] == "", f"Clock game should have no error, got: {res4.get('error', '')}"
     assert res4["ended"] is True, "Clock game should have ended"
     assert res4["frames"] == 10, f"Clock game should have 10 frames (one per loop), got {res4['frames']}"
+
+    # Test 5: Tick-only game proves frames are counted by tick(), not flip/update
+    res5 = _run_test_game(tmp_path, TICK_ONLY_GAME, "tick_only_game")
+    assert res5["error"] == "", f"Tick-only game should have no error, got: {res5.get('error', '')}"
+    assert res5["ended"] is True, "Tick-only game should have ended"
+    assert res5["frames"] == 10, f"Tick-only game should have 10 frames from tick(), got {res5['frames']}"
+
+    # Test 6: Clock owns counting when present - tick first, then update/flip/flip
+    # per loop must still be exactly one frame per loop.
+    res6 = _run_test_game(tmp_path, CLOCK_OWNS_GAME, "clock_owns_game")
+    assert res6["error"] == "", f"Clock-owns game should have no error, got: {res6.get('error', '')}"
+    assert res6["ended"] is True, "Clock-owns game should have ended"
+    assert res6["frames"] == 10, f"Clock-owns game should have 10 frames (one per loop), got {res6['frames']}"
