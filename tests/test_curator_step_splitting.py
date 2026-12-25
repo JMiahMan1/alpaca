@@ -541,6 +541,39 @@ class TestStepSplittingSupervisor:
         assert "Do points" not in prompt
         store.close()
 
+    def test_create_job_stores_passed_step_size_not_hardcoded(self, tmp_path, monkeypatch):
+        """create_job INSERT stores resolved step/step_size (not hardcoded 1/3)."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("CURATOR_STEP_SIZE", "7")
+        store = Store(tmp_path / "curator.db")
+        worktree = init_worktree(tmp_path / "wt")
+        brief = _make_brief(tmp_path, ["a", "b", "c", "d"])
+        supervisor = make_supervisor(store, FakeHarness(worktree=worktree), Clock(), worktree, [])
+        job_id = supervisor.create_job(
+            worktree=worktree,
+            brief_path=str(brief),
+            kind="backend_agentic",
+            harness="opencode",
+            step=1,
+            step_size=None,
+        )
+        row = store.fetchone("SELECT step, step_size FROM jobs WHERE id=?", (job_id,))
+        assert row["step"] == 1
+        assert row["step_size"] == 7
+        # explicit non-default also stored as given
+        job_id2 = supervisor.create_job(
+            worktree=worktree,
+            brief_path=str(brief),
+            kind="backend_agentic",
+            harness="opencode",
+            step=2,
+            step_size=5,
+        )
+        row2 = store.fetchone("SELECT step, step_size FROM jobs WHERE id=?", (job_id2,))
+        assert row2["step"] == 2
+        assert row2["step_size"] == 5
+        store.close()
+
     def test_api_creates_job_with_stored_step_size(self, tmp_path, monkeypatch):
         """CuratorAPI's shared create path stores step_size resolved from the setting."""
         monkeypatch.chdir(tmp_path)
