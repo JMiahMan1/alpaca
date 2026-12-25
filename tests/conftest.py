@@ -39,6 +39,11 @@ for _name in ("PROXY_URL", "LLAMA_SERVER_URL", "PRISM_SERVER_URL", "SD_SERVER_UR
         os.environ[_name] = "http://127.0.0.1:9"
 os.environ["PROXY_URL"] = "http://127.0.0.1:9"
 
+# The same for the OpenCode service. Curator's own jobs run this suite beside the live Curator, and
+# every test that starts a server ended "abandoned" sessions there: the reviews that were at work
+# (Dec 2026: 2,000 interrupts in an hour, and every reviewer seemed to refuse).
+os.environ["OPENCODE_BIN"] = "/nonexistent/opencode"
+
 # Facilities a test file can be skipped on, reported in the header so a skipped
 # count is never mistaken for coverage.
 OPTIONAL_FACILITIES: dict[str, tuple[str, str]] = {
