@@ -8279,8 +8279,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     triesInfo.style.color = 'var(--text-muted)';
                     triesInfo.style.fontWeight = '400';
                     triesInfo.style.marginTop = '0.15rem';
-                    const median = test.code_score_median != null ? test.code_score_median.toFixed(0) : '-';
-                    const best = test.code_score_best != null ? test.code_score_best.toFixed(0) : '-';
+                    const median = test.score_median != null ? test.score_median.toFixed(0) : '-';
+                    const best = test.score_best != null ? test.score_best.toFixed(0) : '-';
                     triesInfo.textContent = `tries: ${test.tries_results.length} · median: ${median} · best: ${best}`;
                     tdScore.appendChild(triesInfo);
                 } else {

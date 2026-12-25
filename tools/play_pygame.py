@@ -70,7 +70,21 @@ def run(
     random.seed(4)
     shot_set = set(shots)
     n = 0  # Frame count, incremented once per rendered frame
-    frame_state: dict[str, Any] = {"counted": False, "id": -1, "clock_used": False}  # Single frame token per cycle
+    # Frame source rule (one counted frame per rendered cycle):
+    #   - display.flip()/update() present a frame and are the primary source.
+    #     A single cycle that calls update() then flip() (or the reverse) is
+    #     the same presentation, so the partner call does not count twice.
+    #     Two consecutive calls of the same source are two presentations.
+    #   - Clock.tick() counts only when nothing was presented since the
+    #     previous tick, so clock-paced games are not counted twice per loop
+    #     and tick-only games still advance the frame budget.
+    #   - Event wrappers never touch the frame count.
+    frame_state: dict[str, Any] = {
+        "clock_used": False,
+        "present_since_tick": 0,
+        "last_present": None,
+    }
+    _PRESENT_PARTNER = {"update": "flip", "flip": "update"}
     held: dict[int, int] = {}
     info: dict[str, Any] = {
         "frames": 0,
@@ -118,23 +132,21 @@ def run(
 
     class _FakeClock:
         def tick(self, framerate: float = 60) -> int:
-            # Count frame in Clock.tick() when the game has a clock.
-            # If no frame was counted since the last tick, bump the token and step().
-            # Then reset the cycle flag so flip/update within the ticked frame do not also count.
-            if not frame_state["counted"]:
-                frame_state["id"] += 1
-                step(frame_state["id"])
+            # The clock counts a frame only when nothing was presented since
+            # the last tick; a game that presented in the same cycle has
+            # already counted that cycle via display.flip()/update().
             frame_state["clock_used"] = True
-            frame_state["counted"] = False
+            if frame_state["present_since_tick"] > 0:
+                frame_state["present_since_tick"] = 0
+                frame_state["last_present"] = None
+            else:
+                _count_frame()
+                frame_state["last_present"] = None
+            frame_state["present_since_tick"] = 0
             return int(1000 / (framerate or 60))
 
         def tick_busy_loop(self, framerate: float = 60) -> int:
-            if not frame_state["counted"]:
-                frame_state["id"] += 1
-                step(frame_state["id"])
-            frame_state["clock_used"] = True
-            frame_state["counted"] = False
-            return int(1000 / (framerate or 60))
+            return self.tick(framerate)
 
         def get_fps(self) -> float:
             return 60.0
@@ -192,26 +204,28 @@ def run(
             small = pygame.transform.scale(converted, (64, 48))
         return pygame.image.tobytes(small, "RGB")
 
-    def step(fid: int = -1) -> None:
-        nonlocal n, last, frame_state, held
-        # One frame counted per distinct flip/update cycle.
-        # flip/update wrappers pass the current frame id; step() no-ops if that
-        # id was already counted this cycle. Event wrappers pass -1 and never
-        # increment n.
-        if fid >= 0:
-            if frame_state["counted"]:
-                return
-            frame_state["counted"] = True
-        # Timeout check applies to every step() call.
+    def _check_deadline() -> None:
         if max_wall_s > 0 and (time.monotonic() - start_time) >= max_wall_s:
             info["timed_out"] = True
             info["error"] = f"wall clock deadline exceeded ({max_wall_s:g}s)"
             _finish_now(0)
-        if fid < 0:
-            # Event wrapper - don't count as a frame, just check timeout above
+
+    def _present(source: str) -> None:
+        """Record one presented (rendered) frame, exactly once per cycle."""
+        _check_deadline()
+        # The partner of the previous presentation belongs to the same cycle,
+        # so update() then flip() counts once. Two calls of the same source are
+        # two separate presentations.
+        if frame_state["last_present"] == _PRESENT_PARTNER[source]:
+            frame_state["last_present"] = source
             return
+        frame_state["last_present"] = source
+        frame_state["present_since_tick"] += 1
+        _count_frame()
+
+    def _count_frame() -> None:
+        nonlocal n, last, held
         n += 1
-        frame_state["id"] = fid
         info["frames"] = n
         need_pic = (n % SAMPLE_EVERY == 0) or (n in shot_set)
         s = picture() if need_pic else pygame.display.get_surface()
@@ -259,26 +273,20 @@ def run(
 
     def _flip() -> None:
         real_flip()
-        # Count in flip only if clock is not being used as the frame counter.
-        if not frame_state["clock_used"] and not frame_state["counted"]:
-            frame_state["id"] += 1
-            step(frame_state["id"])
+        if not frame_state["clock_used"]:
+            _present("flip")
 
     def _update(*args: Any, **kwargs: Any) -> None:
         real_update(*args, **kwargs)
-        # Count in update only if clock is not being used as the frame counter.
-        if not frame_state["clock_used"] and not frame_state["counted"]:
-            frame_state["id"] += 1
-            step(frame_state["id"])
+        if not frame_state["clock_used"]:
+            _present("update")
 
     pygame.display.flip = _flip
     pygame.display.update = _update
 
     def _polled(real: Any) -> Any:
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
-            # Event wrappers reset the cycle flag and never increment n
-            frame_state["counted"] = False
-            step(-1)
+            _check_deadline()
             return real(*args, **kwargs)
 
         return _wrapped
@@ -289,9 +297,9 @@ def run(
     real_wait = pygame.event.wait
 
     def _wait(*args: Any, **kwargs: Any) -> Any:
+        _check_deadline()
         while not pygame.event.peek():
-            frame_state["counted"] = False
-            step(-1)  # Don't count as frames
+            _check_deadline()
         return real_wait(*args, **kwargs)
 
     pygame.event.wait = _wait
