@@ -661,165 +661,111 @@ class TestStepSplittingSupervisor:
         assert state == {"total": 11, "handled": 11}
         store.close()
 
-    def test_fixup_brief_resumes_from_persisted_findings_index(self, tmp_path):
-        """A re-review rebuilds the fixup brief from persisted state: only remaining
-        findings are listed, numbered from handled+1, none dropped or renumbered."""
+    def test_fixup_brief_always_includes_all_findings_even_with_stale_index(self, tmp_path):
+        """A new verdict is a new review of the current code, so every finding in
+        it is still open. Even when the job carries a stale part-way index with the
+        same total, the brief must contain ALL findings numbered from 1."""
         issues = [
             {"severity": "critical", "file": "a.py", "detail": "finding 1"},
             {"severity": "critical", "file": "b.py", "detail": "finding 2"},
             {"severity": "high", "file": "c.py", "detail": "finding 3"},
             {"severity": "high", "file": "d.py", "detail": "finding 4"},
             {"severity": "high", "file": "e.py", "detail": "finding 5"},
-            {"severity": "medium", "file": "f.py", "detail": "finding 6"},
-            {"severity": "medium", "file": "g.py", "detail": "finding 7"},
-            {"severity": "medium", "file": "h.py", "detail": "finding 8"},
-            {"severity": "low", "file": "i.py", "detail": "finding 9"},
-            {"severity": "low", "file": "j.py", "detail": "finding 10"},
-            {"severity": "info", "file": "k.py", "detail": "finding 11"},
         ]
-        verdict = {"verdict": "needs_fixes", "summary": "11 issues", "issues": issues}
-        # 6 findings already handed over in earlier rounds.
+        verdict = {"verdict": "needs_fixes", "summary": "5 issues", "issues": issues}
+        # Stored as 3 of 5 from a previous brief, but this is a new verdict with
+        # 5 other findings (same count by chance).
         job = {
             "brief_path": "",
             "brief": "Original brief text",
-            "findings_json": '{"total": 11, "handled": 6}',
+            "findings_json": '{"total": 5, "handled": 3}',
         }
         brief = build_fixup_brief(job, "reviewer", verdict)
         rebuilt_path = tmp_path / "rebuilt.md"
         rebuilt_path.write_text(brief, encoding="utf-8")
         points = extract_numbered_points(str(rebuilt_path))
         assert points == [
-            "[medium] g.py: finding 7",
-            "[medium] h.py: finding 8",
-            "[low] i.py: finding 9",
-            "[low] j.py: finding 10",
-            "[info] k.py: finding 11",
+            "[critical] a.py: finding 1",
+            "[critical] b.py: finding 2",
+            "[high] c.py: finding 3",
+            "[high] d.py: finding 4",
+            "[high] e.py: finding 5",
         ]
-        # Numbering continues from handled+1 (no renumber from 1).
-        assert "1. [critical] a.py: finding 1" not in brief
-        assert "6. [medium] f.py: finding 6" not in brief
-        assert "7. [medium] g.py: finding 7" in brief
-        assert "8. [medium] h.py: finding 8" in brief
-        assert "9. [low] i.py: finding 9" in brief
-        assert "10. [low] j.py: finding 10" in brief
-        assert "11. [info] k.py: finding 11" in brief
+        assert "1. [critical] a.py: finding 1" in brief
+        assert "2. [critical] b.py: finding 2" in brief
+        assert "3. [high] c.py: finding 3" in brief
+        assert "4. [high] d.py: finding 4" in brief
+        assert "5. [high] e.py: finding 5" in brief
 
-    def test_11_findings_handed_over_across_successive_fixup_rounds(self, tmp_path, monkeypatch):
-        """Across successive fixup rounds the persisted findings index continues:
-        round 1 handles findings 1-6, round 2 (fresh supervisor, rebuilt brief,
-        step reset to 1, findings_json preserved) hands over only 7-11, none
-        dropped or renumbered, and the persisted index ends at handled=11."""
+    def test_new_verdict_with_same_count_hands_over_all_findings(self, tmp_path, monkeypatch):
+        """A job stored as 3 of 5, a new verdict with 5 other findings: the new
+        brief contains all 5 (numbered from 1) and the supervisor hands over all 5.
+        A new verdict is a new review of the current code, so none are left out."""
         monkeypatch.chdir(tmp_path)
         clock = Clock()
         store = Store(tmp_path / "curator.db")
         worktree = init_worktree(tmp_path / "wt")
         issues = [
-            {"severity": "critical", "file": "a.py", "detail": "finding 1"},
-            {"severity": "critical", "file": "b.py", "detail": "finding 2"},
-            {"severity": "high", "file": "c.py", "detail": "finding 3"},
-            {"severity": "high", "file": "d.py", "detail": "finding 4"},
-            {"severity": "high", "file": "e.py", "detail": "finding 5"},
-            {"severity": "medium", "file": "f.py", "detail": "finding 6"},
-            {"severity": "medium", "file": "g.py", "detail": "finding 7"},
-            {"severity": "medium", "file": "h.py", "detail": "finding 8"},
-            {"severity": "low", "file": "i.py", "detail": "finding 9"},
-            {"severity": "low", "file": "j.py", "detail": "finding 10"},
-            {"severity": "info", "file": "k.py", "detail": "finding 11"},
+            {"severity": "critical", "file": "x.py", "detail": "new finding A"},
+            {"severity": "high", "file": "y.py", "detail": "new finding B"},
+            {"severity": "medium", "file": "z.py", "detail": "new finding C"},
+            {"severity": "medium", "file": "w.py", "detail": "new finding D"},
+            {"severity": "low", "file": "v.py", "detail": "new finding E"},
         ]
-        verdict = {"verdict": "needs_fixes", "summary": "11 issues", "issues": issues}
+        verdict = {"verdict": "needs_fixes", "summary": "5 issues", "issues": issues}
+        # Simulate a stale part-way index from a previous brief (3 of 5).
+        job = {
+            "brief_path": "",
+            "brief": "Original brief text",
+            "findings_json": '{"total": 5, "handled": 3}',
+        }
+        brief = build_fixup_brief(job, "reviewer", verdict)
+        brief_path = tmp_path / "fixup_new.md"
+        brief_path.write_text(brief, encoding="utf-8")
+        # All 5 are in the brief, numbered from 1 (most serious first).
+        points = extract_numbered_points(str(brief_path))
+        assert points == [
+            "[critical] x.py: new finding A",
+            "[high] y.py: new finding B",
+            "[medium] w.py: new finding D",
+            "[medium] z.py: new finding C",
+            "[low] v.py: new finding E",
+        ]
 
-        job_id = "job_rounds"
-        report_dir = tmp_path / "data" / "curator" / "jobs" / job_id
-
-        # Round 1: handle steps 1-2 (findings 1-6) of a 6-finding brief.
-        brief_6 = tmp_path / "fixup6.md"
-        brief_6.write_text(
-            "# AI fixup brief\n\n"
-            "1. [critical] a.py: finding 1\n"
-            "2. [critical] b.py: finding 2\n"
-            "3. [high] c.py: finding 3\n"
-            "4. [high] d.py: finding 4\n"
-            "5. [high] e.py: finding 5\n"
-            "6. [medium] f.py: finding 6\n"
-            "\n## Original brief\n\nfix the parser\n",
-            encoding="utf-8",
-        )
+        # New brief is set: reset index to 0 of that total and step to 1.
+        job_id = "job_new_verdict"
         store.execute(
             "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
             " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
             " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
-            " owner_scope, harness, title, continues_job_id, project, step, step_size)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " owner_scope, harness, title, continues_job_id, project, step, step_size, findings_json)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 job_id, "local", worktree, "", 1, "", "private", "backend_agentic", 3, 3, 0,
-                "requested", str(brief_6), "", "cli", "t", "t", "0", "0", None, None, 0, 0,
-                "", "opencode", None, None, "", 1, 3,
+                "requested", str(brief_path), "", "cli", "t", "t", "0", "0", None, None, 0, 0,
+                "", "opencode", None, None, "", 1, 3, '{"total": 5, "handled": 0}',
             ),
         )
-        harness1 = FakeHarness(worktree=worktree)
-        sup1 = make_supervisor(store, harness1, clock, worktree, [
+        report_dir = tmp_path / "data" / "curator" / "jobs" / job_id
+        harness = FakeHarness(worktree=worktree)
+        sup = make_supervisor(store, harness, clock, worktree, [
             make_finishing_behavior(worktree, report_dir, step=1),
             make_finishing_behavior(worktree, report_dir, step=2),
         ])
-        r1 = sup1.run(job_id, selection(local_route_row("qwen3-30b--q4_k_m")))
-        assert r1["status"] == "awaiting_review"
-        row = store.fetchone("SELECT findings_json, step FROM jobs WHERE id=?", (job_id,))
+        result = sup.run(job_id, selection(local_route_row("qwen3-30b--q4_k_m")))
+        assert result["status"] == "awaiting_review"
+        assert len(sup.launcher.calls) == 2
+        p1 = sup.launcher.calls[0]["prompt"]
+        assert "new finding A" in p1
+        assert "new finding B" in p1
+        assert "new finding D" in p1
+        assert "new finding C" not in p1
+        p2 = sup.launcher.calls[1]["prompt"]
+        assert "new finding C" in p2
+        assert "new finding E" in p2
+        assert "new finding A" not in p2
+        row = store.fetchone("SELECT findings_json FROM jobs WHERE id=?", (job_id,))
         import json as _json
-        state1 = _json.loads(row["findings_json"])
-        assert state1 == {"total": 6, "handled": 6}
-
-        # Re-review returns the same 11 issues (fresh verdict). Persist the global
-        # index as handled 6 of 11 and reset step to 1 (as queue_fixup does), then
-        # rebuild the fixup brief from persisted state.
-        store.execute(
-            "UPDATE jobs SET findings_json=?, step=1, state='queued', updated_at=? WHERE id=?",
-            (_json.dumps({"total": 11, "handled": 6}), "t", job_id),
-        )
-        job_row = dict(store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,)))
-        rebuilt = build_fixup_brief(job_row, "reviewer", verdict)
-        rebuilt_path = tmp_path / "fixup_round2.md"
-        rebuilt_path.write_text(rebuilt, encoding="utf-8")
-        # The rebuilt brief must contain only remaining findings, numbered 7-11
-        # (the raw substring check is impossible: the original brief section
-        # embeds the old numbered lines verbatim).
-        points = extract_numbered_points(str(rebuilt_path))
-        assert points == [
-            "[medium] g.py: finding 7",
-            "[medium] h.py: finding 8",
-            "[low] i.py: finding 9",
-            "[low] j.py: finding 10",
-            "[info] k.py: finding 11",
-        ]
-        assert "7. [medium] g.py: finding 7" in rebuilt
-        assert "11. [info] k.py: finding 11" in rebuilt
-
-        # Round 2: fresh supervisor run on the rebuilt brief. Step reset to 1,
-        # findings_json preserved. It must hand over only 7-11, none renumbered.
-        # Steps 3 and 4 name distinct files: the worktree already holds the
-        # round-1 commits fix_step_1.py and fix_step_2.py.
-        store.execute("UPDATE jobs SET brief_path=? WHERE id=?", (str(rebuilt_path), job_id))
-        harness2 = FakeHarness(worktree=worktree)
-        sup2 = make_supervisor(store, harness2, clock, worktree, [
-            make_finishing_behavior(worktree, report_dir, step=3),
-            make_finishing_behavior(worktree, report_dir, step=4),
-        ])
-        r2 = sup2.run(job_id, selection(local_route_row("qwen3-30b--q4_k_m")))
-        assert r2["status"] == "awaiting_review"
-        assert len(sup2.launcher.calls) == 2
-        p1 = sup2.launcher.calls[0]["prompt"]
-        assert "finding 7" in p1
-        assert "finding 8" in p1
-        assert "finding 9" in p1
-        assert "finding 4" not in p1
-        assert "finding 6" not in p1
-        assert "finding 10" not in p1
-        p2 = sup2.launcher.calls[1]["prompt"]
-        assert "finding 10" in p2
-        assert "finding 11" in p2
-        assert "finding 9" not in p2
-        assert "finding 6" not in p2
-        row2 = store.fetchone("SELECT findings_json FROM jobs WHERE id=?", (job_id,))
-        state2 = _json.loads(row2["findings_json"])
-        # Global index preserved across rounds: all 11 handed over, none dropped.
-        assert state2 == {"total": 11, "handled": 11}
+        state = _json.loads(row["findings_json"])
+        assert state == {"total": 5, "handled": 5}
         store.close()

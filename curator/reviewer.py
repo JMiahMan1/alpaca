@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any
 
 from .checks import detect_test_failure_in_report
-from .findings_index import findings_state_from_job
 from .look import household_chat_models
 from .own_changes import comparison_point, own_commits
 from .pi_client import iso_to_epoch
@@ -1179,24 +1178,11 @@ def build_fixup_brief(job: dict[str, Any], reviewer_model: str, verdict: dict[st
         lines.append("No issues were noted.")
         lines.append("")
     else:
-        # All findings as numbered points, most serious first. The step loop
-        # does a step's worth at a time in one session; none is dropped. When
-        # the job carries a persisted findings index, the findings already
-        # handed over are left out and the numbering continues from where the
-        # index stopped, so a re-review or a restart mid-fixup neither re-hands
-        # nor renumbers them.
-        handled = 0
-        state = findings_state_from_job(job)
-        # Only continue from the index when it matches this verdict's finding
-        # count and work is mid-way; a fresh verdict or a fully-handled round
-        # starts over so a re-review never silently drops findings.
-        if (
-            state is not None
-            and state["total"] == len(sorted_issues)
-            and 0 < state["handled"] < len(sorted_issues)
-        ):
-            handled = state["handled"]
-        for index, issue in enumerate(sorted_issues[handled:], start=handled + 1):
+        # All findings as numbered points, most serious first. A new verdict
+        # comes from a new review of the current code, so every finding in it
+        # is still open and must appear in the brief. The step loop hands them
+        # over a step's worth at a time in one session; none is dropped.
+        for index, issue in enumerate(sorted_issues, start=1):
             lines.append(
                 f"{index}. [{issue.get('severity')}] {issue.get('file')}: {issue.get('detail')}"
             )
