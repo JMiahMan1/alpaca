@@ -583,15 +583,23 @@ def first_word_wait_s(message: dict[str, Any] | None, now: float) -> float:
     return max(0.0, now - created_s)
 
 
-def steps_slow_first_word(messages: list[dict[str, Any]], now: float, threshold_s: float) -> tuple[int, float, float]:
+def steps_slow_first_word(
+    messages: list[dict[str, Any]], now: float, threshold_s: float, since: float = 0.0
+) -> tuple[int, float, float]:
     """Check if the last two steps each waited longer than threshold for their first word.
 
     Returns (count, wait1, wait2) where count is the number of slow steps (0, 1, or 2),
     and wait1, wait2 are the wait times of the last two assistant steps in seconds.
     If there are fewer than 2 assistant steps, count will be less than 2.
+
+    ``since`` is when this model took over. One session goes from model to model, so steps
+    from before belong to another model and must never count against this one.
     """
-    # Filter for assistant messages (the model's steps)
-    assistant_steps = [m for m in messages if isinstance(m, dict) and m.get("type") == "assistant"]
+    def mine(message: dict[str, Any]) -> bool:
+        created = (message.get("time") or {}).get("created")
+        return since <= 0 or (isinstance(created, (int, float)) and created / 1000.0 >= since)
+
+    assistant_steps = [m for m in messages if isinstance(m, dict) and m.get("type") == "assistant" and mine(m)]
     if len(assistant_steps) < 2:
         return 0, 0.0, 0.0
     # Get the last two assistant steps
@@ -3377,7 +3385,8 @@ class Supervisor:
                     slow_first_word_threshold = self.config.slow_first_word_s
                     try:
                         messages = self.harness.recent_messages(state.session_id, cwd=worktree, limit=20)
-                        slow_count, wait1, wait2 = steps_slow_first_word(messages, now, slow_first_word_threshold)
+                        slow_count, wait1, wait2 = steps_slow_first_word(
+                            messages, now, slow_first_word_threshold, since=state.started_at)
                         state.queued_first_word = slow_count >= 2
                         if slow_count == 2:
                             plan = self._plans.get(job_id, [])

@@ -111,6 +111,7 @@ def test_steps_slow_first_word_no_assistant() -> None:
 
 MODEL_A = "opencode/slow-model-free"
 MODEL_B = "opencode/fast-model-free"
+MODEL_C = "opencode/third-model-free"
 
 
 @pytest.fixture
@@ -177,7 +178,7 @@ def _slow_messages(now: float, count: int = 2, *, waiting_last: bool = False) ->
     """Assistant messages whose first-word waits are over 90s."""
     msgs: list[dict[str, Any]] = [{"type": "user", "text": "go"}]
     for i in range(count):
-        created_ms = int((now - 200 + i * 10) * 1000)
+        created_ms = int((now + 1 + i * 10) * 1000)
         if waiting_last and i == count - 1:
             msgs.append({"type": "assistant", "time": {"created": created_ms}})
         else:
@@ -294,6 +295,35 @@ def test_two_slow_steps_rotate_to_next_route_and_keep_session(tmp_path, monkeypa
         store.close()
 
 
+def test_the_next_model_is_not_blamed_for_the_waits_before_it(tmp_path, monkeypatch):
+    """One session goes from model to model. The slow steps of the first one threw out each
+    model after it within a second, until no free model was left."""
+    monkeypatch.chdir(tmp_path)
+    clock = Clock(start=10000.0)
+    worktree = init_worktree(tmp_path / "wt")
+    harness = FakeHarness(worktree=worktree)
+    store = Store(tmp_path / "curator.db")
+    try:
+        routes = [route_row(name, free=1, privacy_class="hosted", access_type="api") for name in (MODEL_A, MODEL_B, MODEL_C)]
+        for route in routes:
+            _seed_route(store, route)
+
+        def carried_over(entry, prompt, resume, state):
+            harness.add_session("ses_old", worktree)
+            state.session_id = "ses_old"
+            harness.chat_history["ses_old"] = _slow_messages(clock.now - 1000, count=2)
+            return _finishing(entry, prompt, resume, state, worktree=worktree, report_dir=_job_dir(tmp_path, job_id))
+
+        launcher = scripted_launcher([carried_over])
+        supervisor = _make_supervisor(store, harness, launcher, clock)
+        job_id = _create_job(supervisor, worktree, tmp_path)
+        assert supervisor.run(job_id, _selection(*routes))["status"] == "awaiting_review"
+        assert len(launcher.calls) == 1
+        assert not [e for e in store.events(job_id) if e["type"] == "SLOW_ROUTE"]
+    finally:
+        store.close()
+
+
 def test_one_slow_step_does_not_rotate(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     clock = Clock(start=10000.0)
@@ -353,8 +383,9 @@ def test_still_waiting_step_counts_as_slow(tmp_path, monkeypatch):
             harness.add_session("ses_wait", worktree)
             # Both steps still waiting (no firstToken): counts as slow.
             harness.chat_history["ses_wait"] = _slow_messages(clock.now, count=2, waiting_last=True)
+            clock.now += 150.0
             # Make the first also waiting with no firstToken.
-            harness.chat_history["ses_wait"][1] = {"type": "assistant", "time": {"created": int((clock.now - 200) * 1000)}}
+            harness.chat_history["ses_wait"][1] = {"type": "assistant", "time": {"created": int((clock.now - 140) * 1000)}}
             return FakeHandle(exit_after=None)
 
         def finish(entry, prompt, resume, state):
