@@ -962,6 +962,9 @@
     const api = {
       canvas,
       pointer,
+      // Leaves the game for the page it was opened from; null when there is none.
+      // For games that hide the kit's own buttons.
+      exit: canLeave ? exitGame : null,
       run,
       start: startRun,
       gameOver,

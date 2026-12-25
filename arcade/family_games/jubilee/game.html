@@ -404,6 +404,9 @@
   #jb-lobby-wait { display: block; }
   /* margin:auto centres the card while it fits and lets it scroll from the top when it does not
      (align-items/justify-content:center pushed the logo above the reachable area on short phones). */
+  #jb-exit { position: absolute; z-index: 1; width: 46px; height: 46px; top: calc(10px + var(--fk-safe-top)); left: calc(10px + var(--fk-safe-left)); }
+  #jb-exit[hidden] { display: none; }
+  @media (max-width: 460px) and (min-height: 640px) { #jb-exit:not([hidden]) + .jb-lobbycard .jb-biglogo { margin-top: 40px; } }
   .jb-lobbycard { width: min(480px, 100%); text-align: center; margin: auto; flex: 0 0 auto; }
   #jb-lobby .jb-label { color: #b6a3f0; text-align: center; }
   .jb-lsec { margin-top: 14px; }
@@ -547,6 +550,7 @@
 
 <!-- lobby -->
 <div id="jb-lobby">
+  <button class="jb-icon" id="jb-exit" aria-label="All games" hidden></button>
   <div class="jb-lobbycard">
     <div id="jb-lobby-main">
       <div class="jb-biglogo">JUBILEE!<small>BIBLE LANDS</small></div>
@@ -1205,6 +1209,7 @@ tap(soundBtn, function () {
 syncSoundBtn();
 $('jb-tv').innerHTML = ui('tv');
 $('jb-leave').innerHTML = ui('leave');
+$('jb-exit').innerHTML = ui('close');
 
   /* ============ lobby ============ */
   function initialsFor(name) {
@@ -1301,9 +1306,11 @@ $('jb-leave').innerHTML = ui('leave');
     $('jb-lobby-main').style.display = '';
     $('jb-lobby-wait').style.display = 'none';
     $('jb-lobby-err').textContent = err || '';
+    $('jb-exit').hidden = !kit.exit;
   }
 
   function showWaiting(room) {
+    $('jb-exit').hidden = true;  // "Leave room" comes first
     $('jb-lobby').classList.add('show');
     $('jb-lobby-main').style.display = 'none';
     var wait = $('jb-lobby-wait');
@@ -1383,6 +1390,7 @@ $('jb-leave').innerHTML = ui('leave');
     if (out.success && out.room) { $('jb-lobby').classList.remove('show'); applyState(out.room); }
   });
 
+  tap($('jb-exit'), function () { kit.exit(); });
   tap($('jb-wait-leave'), function () { leaveToLobby(); });
   // The phone's own share sheet; where there is none the link is copied. It only says so when it is true.
   function invite(node, text) {

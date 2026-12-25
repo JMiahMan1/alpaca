@@ -125,3 +125,11 @@ def test_invitations_open_in_the_app_once_its_key_is_known(client, monkeypatch):
     assert client.get("/.well-known/assetlinks.json").get_json() == []
     monkeypatch.setenv("FAMILY_GAMES_APP_CERT", ":".join(["ab"] * 32))
     assert client.get("/.well-known/assetlinks.json").get_json()[0]["target"]["package_name"] == "com.jarvis.familygames"
+
+
+def test_jubilees_own_start_page_leads_back_to_all_games_too():
+    """Jubilee hides the kit's buttons, so it once had no way back but the phone's own."""
+    page = family.build_html("jubilee")
+    assert 'id="jb-exit" aria-label="All games" hidden' in page
+    assert "$('jb-exit').hidden = !kit.exit;" in page and "kit.exit(); }" in page
+    assert "exit: canLeave ? exitGame : null," in page
