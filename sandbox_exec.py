@@ -2117,6 +2117,9 @@ def _run_pygame_ui(
         result["exit_code"] = 124
         result["error"] = "Pygame UI execution timed out"
         result["timed_out"] = True
+        result["ran"] = False
+        result["ui_rendered"] = False
+        return result
 
     raw_out = _read_file(container, "/tmp/ui_stdout.txt") or b""
     result["output"] = raw_out.decode("utf-8", "replace") if isinstance(raw_out, (bytes, bytearray)) else str(raw_out)
