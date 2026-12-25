@@ -80,11 +80,14 @@ def run(
     #     and tick-only games still advance the frame budget.
     #   - Event wrappers never touch the frame count.
     frame_state: dict[str, Any] = {
-        "clock_used": False,
-        "present_since_tick": 0,
-        "last_present": None,
-        "frame_token": 0,
-        "counted_token": -1,
+        "present_since_tick": 0,       # counted presents since last tick
+        "last_present": None,           # last present source seen
+        "frame_token": 0,               # identity of current counted cycle
+        "counted_token": -1,            # token of last counted cycle
+        "cycle_closed": False,          # partner pair for counted cycle seen
+        "tick_counted_cycle": False,    # tick counted the current cycle
+        "tick_saw_first_present": False,  # first present of tick-owned cycle suppressed
+        "tick_pair_complete": False,   # partner pair of tick-owned cycle suppressed
     }
     _PRESENT_PARTNER = {"update": "flip", "flip": "update"}
     held: dict[int, int] = {}
@@ -134,20 +137,27 @@ def run(
 
     class _FakeClock:
         def tick(self, framerate: float = 60) -> int:
-            # The clock counts a frame only when nothing was presented since
-            # the last tick; a game that presented in the same cycle has
-            # already counted that cycle via display.flip()/update().
-            frame_state["clock_used"] = True
+            # Count a frame only when no present was counted since the previous
+            # tick. The tick closes the cycle so later presents with no
+            # subsequent tick are counted as new cycles.
             if frame_state["present_since_tick"] > 0:
+                # A present already counted this cycle.
                 frame_state["present_since_tick"] = 0
                 frame_state["last_present"] = None
-                frame_state["counted_token"] = frame_state["frame_token"]
+                frame_state["tick_counted_cycle"] = False
+                frame_state["tick_saw_first_present"] = False
+                frame_state["tick_pair_complete"] = False
+                frame_state["cycle_closed"] = True
             else:
                 frame_state["frame_token"] += 1
                 frame_state["counted_token"] = frame_state["frame_token"]
-                _count_frame()
+                frame_state["tick_counted_cycle"] = True
+                frame_state["tick_saw_first_present"] = False
+                frame_state["tick_pair_complete"] = False
                 frame_state["last_present"] = None
-            frame_state["present_since_tick"] = 0
+                frame_state["present_since_tick"] = 0
+                frame_state["cycle_closed"] = False
+                _count_frame()
             return int(1000 / (framerate or 60))
 
         def tick_busy_loop(self, framerate: float = 60) -> int:
@@ -215,7 +225,7 @@ def run(
             info["error"] = f"wall clock deadline exceeded ({max_wall_s:g}s)"
             _finish_now(0)
 
-    def _begin_frame(source: str) -> None:
+    def _begin_frame() -> None:
         """Bump frame identity for a new presentation cycle."""
         frame_state["frame_token"] += 1
 
@@ -223,17 +233,54 @@ def run(
         """Record one presented (rendered) frame, exactly once per cycle."""
         _check_deadline()
         partner = _PRESENT_PARTNER[source]
+        # A tick already counted this same cycle: suppress presents that belong
+        # to that tick-owned cycle (first present and its partner pair).
+        # Later presents with no subsequent tick are counted as new cycles.
+        if frame_state["tick_counted_cycle"]:
+            if not frame_state["tick_saw_first_present"]:
+                # first present after tick-counted cycle - tentatively suppress
+                frame_state["tick_saw_first_present"] = True
+                frame_state["last_present"] = source
+                return
+            if not frame_state["tick_pair_complete"]:
+                if frame_state["last_present"] == partner:
+                    # partner of the tick-owned cycle - suppress, pair complete
+                    frame_state["last_present"] = source
+                    frame_state["tick_pair_complete"] = True
+                    frame_state["cycle_closed"] = True
+                    return
+                # Not a partner: the first suppressed present was a standalone
+                # rendered cycle. Credit it now, then count this present normally.
+                first_source = frame_state["last_present"]
+                frame_state["tick_counted_cycle"] = False
+                frame_state["tick_saw_first_present"] = False
+                frame_state["tick_pair_complete"] = False
+                _begin_frame()
+                frame_state["last_present"] = first_source
+                frame_state["counted_token"] = frame_state["frame_token"]
+                frame_state["cycle_closed"] = False
+                frame_state["present_since_tick"] += 1
+                _count_frame()
+                # fall through to count current source normally
+            else:
+                # pair complete; suppress extra presents in this tick-owned
+                # window until the next tick resets state
+                frame_state["last_present"] = source
+                return
         # Partner call for an already-counted cycle (update+flip or flip+update)
         # is the same rendered frame: do not count, but close the cycle so the
         # next call starts a fresh frame.
-        if frame_state["counted_token"] == frame_state["frame_token"] and frame_state["last_present"] == partner:
+        if (not frame_state["cycle_closed"]
+                and frame_state["counted_token"] == frame_state["frame_token"]
+                and frame_state["last_present"] == partner):
             frame_state["last_present"] = source
-            frame_state["counted_token"] = -2
+            frame_state["cycle_closed"] = True
             return
         # New cycle: first call, same-source repeat, or after a closed pair.
-        _begin_frame(source)
+        _begin_frame()
         frame_state["last_present"] = source
         frame_state["counted_token"] = frame_state["frame_token"]
+        frame_state["cycle_closed"] = False
         frame_state["present_since_tick"] += 1
         _count_frame()
 
@@ -287,13 +334,11 @@ def run(
 
     def _flip() -> None:
         real_flip()
-        if not frame_state["clock_used"]:
-            _present("flip")
+        _present("flip")
 
     def _update(*args: Any, **kwargs: Any) -> None:
         real_update(*args, **kwargs)
-        if not frame_state["clock_used"]:
-            _present("update")
+        _present("update")
 
     pygame.display.flip = _flip
     pygame.display.update = _update
