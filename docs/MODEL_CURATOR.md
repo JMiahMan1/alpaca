@@ -553,6 +553,8 @@ A job that several models worked on counts for each by its share of the kept wor
 
 Winners (best writer, best reviewer, fastest, best all round), each with the number of jobs behind it (jobs worked), are served by `GET /api/models/ratings?period=...&kind=...`. A model with fewer than `MIN_JOBS_TO_WIN` finished jobs is listed but cannot win; eligibility uses the number of jobs worked, not the share-weighted `finished_jobs` value. The all-round score is `0.5 * accuracy + 0.3 * speed + 0.2 * review`, each component 0-100: accuracy is finished work accepted without fixes, speed is faster-than-or-equal to the typical finish time, and review is the share of the model's issue findings that were confirmed. A model whose any component is unknown cannot win all round.
 
+On the dashboard's Curator tab, the ratings panel folds unrated models (those with fewer than `MIN_JOBS_TO_WIN` finished jobs) behind a single button labeled "Show N models that are not rated yet" (where N is the count of unrated models). Clicking the button opens the list and changes the label to "Show fewer"; clicking again folds the list back. The fold state is kept while the page reloads its numbers and when sorting. Sorting puts unknown values last in both directions. There is no button when all models are rated, or none is. This keeps the ratings page short on phones, where a card per model would otherwise make the page tens of thousands of pixels long.
+
 ## 6. Routing policy and fallback
 
 ### 6.1 Selection order
