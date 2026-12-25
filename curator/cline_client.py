@@ -23,7 +23,6 @@ import json
 import os
 import sqlite3
 import subprocess
-import time
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +30,6 @@ from .harness import (
     CommandResult,
     RunHandle,
     canonical,
-    newest_session,
     session_updated,
     subprocess_runner,
 )
@@ -130,7 +128,7 @@ def _table_columns(con: sqlite3.Connection, table: str) -> set[str]:
 
 
 def _row_dict(row: sqlite3.Row, columns: set[str]) -> dict[str, Any]:
-    return {name: row[name] for name in columns if name in row.keys()}
+    return {name: row[name] for name in columns if name in row}
 
 
 def _load_session_row(session_id: str, *, db_path: Path | None = None) -> dict[str, Any] | None:
@@ -378,7 +376,7 @@ def _session_updated_ms(row: dict[str, Any], *, session_id: str) -> int:
         if isinstance(raw, str) and raw.strip():
             # ISO timestamps sort lexically but session_updated expects ms; parse simply.
             try:
-                from datetime import datetime, timezone
+                from datetime import datetime
 
                 dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
                 return int(dt.timestamp() * 1000)

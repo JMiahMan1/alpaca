@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from curator.cline_client import ClineClient, cline_command
-from curator.harness import detect_tool_loop, message_parts
+from curator.harness import detect_tool_loop
 
 # Recorded from a real cline@3.0.77 --json run (provider/model redacted in
 # assertions; the event shapes are kept intact).
