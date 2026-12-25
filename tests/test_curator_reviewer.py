@@ -1204,6 +1204,42 @@ def test_no_model_that_worked_on_the_job_reviews_it(tmp_path, monkeypatch):
     assert [route.native_id for route in ranked] == [routes[2].native_id]
 
 
+def test_a_round_that_was_reviewed_frees_its_writer_to_review_the_next(tmp_path, monkeypatch):
+    """After a few rounds every good model had worked on the job, and nobody was left to review it."""
+    from curator import reviewer
+
+    store = make_store(tmp_path)
+    first, second, reviewed = (
+        FakeRoute(f"lab/nemotron-3-ultra-{n}", rating=9.0 - n, privacy_class="dev") for n in range(3)
+    )
+    job = {"id": add_job(store, privacy="dev"), "privacy": "dev"}
+    store.append_event(job["id"], "DONE", {"native_id": first.native_id})
+    store.append_event(job["id"], "AI_REVIEW_FINDINGS", {"reviewer_model": reviewed.native_id})
+    store.append_event(job["id"], "DONE", {"native_id": second.native_id})
+    monkeypatch.setattr(reviewer, "select", lambda *a, **k: FakeSelection([first, second]))
+    ranked = reviewer.rank_reviewer_routes(FakeCurator(store, routes=[first, second]), job)
+    assert [route.native_id for route in ranked] == [first.native_id]
+
+
+def test_a_model_that_never_gave_a_review_is_not_asked_any_more(tmp_path, monkeypatch):
+    from curator import reviewer
+
+    store = make_store(tmp_path)
+    good, useless, full, own = (FakeRoute(f"lab/{n}", rating=5.0, privacy_class="dev") for n in ("good", "bad", "full", "own"))
+    own.privacy_class = "local"
+    job = {"id": add_job(store, privacy="dev"), "privacy": "dev"}
+    for _ in range(3):
+        for route, reason in ((good, "unparseable"), (useless, "unparseable"), (full, "rate_limited"), (own, "unparseable")):
+            store.append_event(job["id"], "AI_REVIEW_FALLBACK", {"reviewer_model": route.native_id, "reason": reason})
+    store.append_event(job["id"], "AI_REVIEW_FINDINGS", {"reviewer_model": good.native_id})
+    assert reviewer.useless_reviewers(store) == {useless.native_id, own.native_id}
+    monkeypatch.setattr(reviewer, "select", lambda store, constraints, routes, *a, **k: FakeSelection(routes))
+    asked = reviewer.rank_reviewer_routes(FakeCurator(store, routes=[good, useless, full]), job)
+    assert {route.native_id for route in asked} == {good.native_id, full.native_id}
+    # The household's own model is the last resort.
+    assert [r.native_id for r in reviewer.rank_reviewer_routes(FakeCurator(store, routes=[own, useless]), job)] == [own.native_id]
+
+
 def test_a_persons_verdict_beats_an_ai_review_that_is_still_running(tmp_path):
     store = make_store(tmp_path)
     api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path / "wt")))
