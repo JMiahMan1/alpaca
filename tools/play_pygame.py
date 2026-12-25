@@ -188,15 +188,13 @@ def run(
         # Track the last counted frame_id so subsequent calls with the same id are no-ops.
         if fid >= 0 and fid <= last_counted_frame_id:
             return
-        if fid < 0:
-            # Event wrapper - don't count as a frame, just check timeout
-            if max_wall_s > 0 and (time.monotonic() - start_time) >= max_wall_s:
-                info["timed_out"] = True
-                info["error"] = f"wall clock deadline exceeded ({max_wall_s:g}s)"
-                _finish_now(0)
-            return
+        if max_wall_s > 0 and (time.monotonic() - start_time) >= max_wall_s:
+            info["timed_out"] = True
+            info["error"] = f"wall clock deadline exceeded ({max_wall_s:g}s)"
+            _finish_now(0)
         n += 1
-        last_counted_frame_id = fid
+        if fid >= 0:
+            last_counted_frame_id = fid
         info["frames"] = n
         need_pic = (n % SAMPLE_EVERY == 0) or (n in shot_set)
         s = picture() if need_pic else pygame.display.get_surface()
@@ -225,13 +223,6 @@ def run(
                 pygame.event.post(
                     pygame.event.Event(
                         pygame.MOUSEBUTTONDOWN,
-                        button=1,
-                        pos=center,
-                    )
-                )
-                pygame.event.post(
-                    pygame.event.Event(
-                        pygame.MOUSEBUTTONUP,
                         button=1,
                         pos=center,
                     )
