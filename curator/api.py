@@ -81,6 +81,7 @@ from .reviewer import (
     build_review_prompt,
     build_takeover_prompt,
     collect_review_context,
+    lost_in_part,
     parse_review_verdict,
     rank_reviewer_routes,
     reviewer_timeout,
@@ -495,6 +496,10 @@ def make_harness_launcher(
         return handle
 
     return launcher
+
+
+#: One part of a large change has its answer; the job has not.
+PART_REVIEWED = "part_reviewed"
 
 
 class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
@@ -3458,6 +3463,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         lessons: str = "",
         checks: list[dict[str, Any]] | None = None,
         session_id: str = "",
+        part: dict[str, Any] | None = None,
     ) -> str:
         """Run the selected reviewer route and return raw text output.
 
@@ -3501,6 +3507,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             commit_sha=commit_sha,
             repo_dir=repo_dir,
             checks=checks,
+            part=part,
         )
         if context["unreadable"]:
             raise RuntimeError(f"git could not read commit {commit_sha}, so there is nothing to judge")
@@ -4089,7 +4096,6 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": [], "reason": "no reviewer open"})
             return {"status": "no_reviewer_available", "reviewer_model": None}
         tried: list[dict[str, str]] = []
-        prompt_too_large = False
 
         # Repo-aware diff context: fall back to a repo copy in
         # CURATOR_WORKTREE_ROOTS containing commit_sha when the worktree is
@@ -4169,166 +4175,226 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 except (json.JSONDecodeError, ValueError):
                     pass
 
-            # One review is one session: whoever cannot go on leaves what it read to the next.
-            review_began = time.time()
-            session_id = ""
-            open_to_ask = list(ranked)
-            asked: set[str] = set()
-            objection: tuple[str, dict[str, Any], dict[str, Any]] | None = None
-
-            def judged(model: str, route: dict[str, Any], answer: dict[str, Any]) -> dict[str, Any] | None:
-                return self._handle_reviewer_verdict(
-                    job, job_id, model, route, answer, commit_sha, auto_fixup, max_fixup_rounds, on_queue_fixup,
-                    worktree, effective_worktree,
-                )
-
-            while open_to_ask or (open_to_ask := self._reviewers_not_asked(job, asked, tried)):
-                candidate = self._next_reviewer(job, open_to_ask)
-                reviewer_model = self._reviewer_route_model(candidate)
-                asked.add(str(candidate.get("id") or ""))
-                if not reviewer_model:
-                    continue
-                if tried and self._moved_on(job):
-                    self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "the job is being worked on again"})
-                    return {"status": "skipped_moved_on", "reviewer_model": None}
-                if tried:
-                    session_id, _failed = self._unfinished_review(effective_worktree, review_began)
-                    if session_id:
-                        with contextlib.suppress(Exception):
-                            # A reviewer cut off by its time limit may still be at work in there.
-                            self.harness.interrupt_session(session_id, cwd=effective_worktree)
-                        self.supervisor.emit(job_id, "AI_REVIEW_CONTINUED",
-                                             {"reviewer_model": reviewer_model, "session_id": session_id})
-                review_started = time.monotonic()
-                try:
-                    raw = self._run_reviewer(
-                        candidate,
-                        effective_worktree,
-                        brief_path,
-                        report_path,
-                        base_sha,
-                        commit_sha=commit_sha,
-                        repo_dir=effective_repo_dir,
-                        timeout=reviewer_timeout(self.store, reviewer_model),
-                        lessons=self.lessons.prompt_for_reviewer(job_id),
-                        checks=checks,
-                        session_id=session_id,
+            def judged(
+                model: str, route: dict[str, Any], answer: dict[str, Any], part: dict[str, Any] | None,
+            ) -> dict[str, Any] | None:
+                if part is None:
+                    return self._handle_reviewer_verdict(
+                        job, job_id, model, route, answer, commit_sha, auto_fixup, max_fixup_rounds, on_queue_fixup,
+                        worktree, effective_worktree,
                     )
-                except OSError as exc:
-                    # OSError at launch (e.g., errno 7 "Argument list too long") is a Curator
-                    # fault: the prompt is too large for the CLI argument limit. Do not try
-                    # other models with the same input and do not cool their routes.
-                    if getattr(exc, "errno", None) == 7:
-                        self.store.append_event(
-                            job_id,
-                            "AI_REVIEW_PROMPT_TOO_LARGE",
-                            {
-                                "reviewer_model": reviewer_model,
-                                "error": str(exc),
-                            },
+                if answer["verdict"] == "approved" and not approval_counts(self, job, route):
+                    self.store.append_event(job_id, "AI_REVIEW_WEAK", {
+                        "reviewer_model": model, "summary": answer.get("summary") or "", "commit_sha": commit_sha})
+                    return None
+                payload = {
+                    "part": part["key"], "files": part["files"], "commit_sha": commit_sha, "reviewer_model": model,
+                    "route_id": str(route.get("id") or ""), "verdict": answer["verdict"],
+                    "summary": answer.get("summary") or "", "issues": answer.get("issues") or [],
+                    "seconds": answer.get("seconds"),
+                }
+                self.store.append_event(job_id, "AI_REVIEW_PART", payload)
+                return {"status": PART_REVIEWED, "answer": payload}
+
+            def review(part: dict[str, Any] | None) -> dict[str, Any]:
+                """Ask one reviewer after the other until one has judged this part (or the whole change)."""
+                prompt_too_large = False
+                tried.clear()
+                # One review is one session: whoever cannot go on leaves what it read to the next.
+                review_began = time.time()
+                session_id = ""
+                open_to_ask = list(ranked)
+                asked: set[str] = set()
+                objection: tuple[str, dict[str, Any], dict[str, Any]] | None = None
+
+                while open_to_ask or (open_to_ask := self._reviewers_not_asked(job, asked, tried)):
+                    candidate = self._next_reviewer(job, open_to_ask)
+                    reviewer_model = self._reviewer_route_model(candidate)
+                    asked.add(str(candidate.get("id") or ""))
+                    if not reviewer_model:
+                        continue
+                    if tried and self._moved_on(job):
+                        self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "the job is being worked on again"})
+                        return {"status": "skipped_moved_on", "reviewer_model": None}
+                    if tried:
+                        session_id, _failed = self._unfinished_review(effective_worktree, review_began)
+                        if session_id:
+                            with contextlib.suppress(Exception):
+                                # A reviewer cut off by its time limit may still be at work in there.
+                                self.harness.interrupt_session(session_id, cwd=effective_worktree)
+                            self.supervisor.emit(job_id, "AI_REVIEW_CONTINUED",
+                                                 {"reviewer_model": reviewer_model, "session_id": session_id})
+                    review_started = time.monotonic()
+                    try:
+                        raw = self._run_reviewer(
+                            candidate,
+                            effective_worktree,
+                            brief_path,
+                            report_path,
+                            base_sha,
+                            commit_sha=commit_sha,
+                            repo_dir=effective_repo_dir,
+                            timeout=reviewer_timeout(self.store, reviewer_model),
+                            lessons=self.lessons.prompt_for_reviewer(job_id),
+                            checks=checks,
+                            session_id=session_id,
+                            part=part,
                         )
-                        tried.append({"model": reviewer_model, "error": "OSError_E2BIG"})
-                        # Stop trying candidates: the same too-large prompt will fail for all.
-                        prompt_too_large = True
-                        break
-                    # Other OSErrors: treat as fallback and try next candidate.
-                    self._emit_ai_review_fallback(
-                        job_id, reviewer_model, type(exc).__name__, str(exc)
-                    )
-                    tried.append({"model": reviewer_model, "error": type(exc).__name__})
-                    continue
-                except ReviewerRefused as exc:
-                    self._emit_ai_review_fallback(job_id, reviewer_model, exc.state, str(exc))
-                    self._rest_the_route(candidate, exc.state, str(exc))
-                    tried.append({"model": reviewer_model, "error": exc.state})
-                    continue
-                except (subprocess.TimeoutExpired, LocalProbeBusy, RuntimeError) as exc:
-                    self._emit_ai_review_fallback(
-                        job_id, reviewer_model, type(exc).__name__, str(exc)
-                    )
-                    tried.append({"model": reviewer_model, "error": type(exc).__name__})
-                    continue
-                verdict = parse_review_verdict(raw)
-                if verdict["verdict"] == "unparseable":
-                    # It has read the work already: one small question in its own session
-                    # brings the verdict that a new reviewer would need minutes for.
-                    unfinished, failed = self._unfinished_review(effective_worktree, review_began)
-                    if unfinished and not failed:
-                        verdict = self._finish_review(candidate, unfinished, effective_worktree)
-                    elif raw.strip() and not unfinished:
-                        verdict = self._review_as_json(candidate, raw, effective_worktree)
-                if verdict["verdict"] == "unparseable":
-                    self._emit_ai_review_fallback(
-                        job_id, reviewer_model, "unparseable", raw.strip()[-600:] or "empty answer"
-                    )
-                    tried.append({"model": reviewer_model, "error": "unparseable"})
-                    continue
-                # Capture the review session after the verdict is parsed so a
-                # normal first review can be re-asked in that same session.
-                if not session_id:
-                    session_id, _failed = self._unfinished_review(effective_worktree, review_began)
-                # An approval that leaves a lost test or a hidden page part unmentioned
-                # is not accepted: the same reviewer is asked once more with that list.
-                lost = list(ctx.get("lost") or [])
-                if verdict["verdict"] == "approved" and lost and verdict_mentions_lost(verdict, lost):
-                    self.store.append_event(
-                        job_id, "AI_REVIEW_ASKED_AGAIN", {"reviewer_model": reviewer_model, "lost": lost}
-                    )
-                    again = self._ask_again_about_lost(
-                        candidate, lost, effective_worktree, session_id=session_id
-                    )
-                    if again["verdict"] != "unparseable":
-                        again["seconds"] = round(time.monotonic() - review_started, 1)
-                        still_missing = verdict_mentions_lost(again, lost)
-                        if still_missing:
+                    except OSError as exc:
+                        # OSError at launch (e.g., errno 7 "Argument list too long") is a Curator
+                        # fault: the prompt is too large for the CLI argument limit. Do not try
+                        # other models with the same input and do not cool their routes.
+                        if getattr(exc, "errno", None) == 7:
                             self.store.append_event(
                                 job_id,
-                                "AI_REVIEW_ASKED_AGAIN",
+                                "AI_REVIEW_PROMPT_TOO_LARGE",
                                 {
                                     "reviewer_model": reviewer_model,
-                                    "lost": lost,
-                                    "still_missing": still_missing,
-                                    "note": "second answer still omits lost entries",
+                                    "error": str(exc),
                                 },
                             )
-                        verdict = again
-                self.lessons.record_broken(job_id, verdict.get("lessons_broken"))
-                verdict["seconds"] = round(time.monotonic() - review_started, 1)
-                if (verdict["verdict"] in {"needs_fixes", "rejected"} and objection is None
-                        and not approval_counts(self, job, candidate)):
-                    # A weak reviewer's "looks fine" decides nothing, so neither does its complaint alone: the five
-                    # smallest had sent back every one of 29 jobs, finished ones for faults they did not have.
-                    # The next one reads the work for itself, without having read this answer.
-                    objection = (reviewer_model, candidate, verdict)
-                    self.store.append_event(job_id, "AI_REVIEW_WEAK", {
-                        "reviewer_model": reviewer_model, "verdict": verdict["verdict"], "commit_sha": commit_sha,
-                        "summary": verdict.get("summary") or "", "issues": verdict.get("issues") or [],
-                    })
-                    tried.append({"model": reviewer_model, "error": "its complaint needs a second reviewer"})
-                    session_id, review_began = "", time.time()
-                    continue
-                # A valid verdict: proceed as before and stop trying candidates.
-                handled = judged(reviewer_model, candidate, verdict)
-                if handled is not None:
-                    return handled
-                # Should not happen for a valid verdict, but keep trying defensively.
-                tried.append({"model": reviewer_model, "error": "unhandled_verdict"})
+                            tried.append({"model": reviewer_model, "error": "OSError_E2BIG"})
+                            # Stop trying candidates: the same too-large prompt will fail for all.
+                            prompt_too_large = True
+                            break
+                        # Other OSErrors: treat as fallback and try next candidate.
+                        self._emit_ai_review_fallback(
+                            job_id, reviewer_model, type(exc).__name__, str(exc)
+                        )
+                        tried.append({"model": reviewer_model, "error": type(exc).__name__})
+                        continue
+                    except ReviewerRefused as exc:
+                        self._emit_ai_review_fallback(job_id, reviewer_model, exc.state, str(exc))
+                        self._rest_the_route(candidate, exc.state, str(exc))
+                        tried.append({"model": reviewer_model, "error": exc.state})
+                        continue
+                    except (subprocess.TimeoutExpired, LocalProbeBusy, RuntimeError) as exc:
+                        self._emit_ai_review_fallback(
+                            job_id, reviewer_model, type(exc).__name__, str(exc)
+                        )
+                        tried.append({"model": reviewer_model, "error": type(exc).__name__})
+                        continue
+                    verdict = parse_review_verdict(raw)
+                    if verdict["verdict"] == "unparseable":
+                        # It has read the work already: one small question in its own session
+                        # brings the verdict that a new reviewer would need minutes for.
+                        unfinished, failed = self._unfinished_review(effective_worktree, review_began)
+                        if unfinished and not failed:
+                            verdict = self._finish_review(candidate, unfinished, effective_worktree)
+                        elif raw.strip() and not unfinished:
+                            verdict = self._review_as_json(candidate, raw, effective_worktree)
+                    if verdict["verdict"] == "unparseable":
+                        self._emit_ai_review_fallback(
+                            job_id, reviewer_model, "unparseable", raw.strip()[-600:] or "empty answer"
+                        )
+                        tried.append({"model": reviewer_model, "error": "unparseable"})
+                        continue
+                    # Capture the review session after the verdict is parsed so a
+                    # normal first review can be re-asked in that same session.
+                    if not session_id:
+                        session_id, _failed = self._unfinished_review(effective_worktree, review_began)
+                    # An approval that leaves a lost test or a hidden page part unmentioned
+                    # is not accepted: the same reviewer is asked once more with that list.
+                    lost = list((lost_in_part(ctx.get("lost") or [], ctx["whole_diff"], part["files"]) if part else ctx.get("lost")) or [])
+                    if verdict["verdict"] == "approved" and lost and verdict_mentions_lost(verdict, lost):
+                        self.store.append_event(
+                            job_id, "AI_REVIEW_ASKED_AGAIN", {"reviewer_model": reviewer_model, "lost": lost}
+                        )
+                        again = self._ask_again_about_lost(
+                            candidate, lost, effective_worktree, session_id=session_id
+                        )
+                        if again["verdict"] != "unparseable":
+                            again["seconds"] = round(time.monotonic() - review_started, 1)
+                            still_missing = verdict_mentions_lost(again, lost)
+                            if still_missing:
+                                self.store.append_event(
+                                    job_id,
+                                    "AI_REVIEW_ASKED_AGAIN",
+                                    {
+                                        "reviewer_model": reviewer_model,
+                                        "lost": lost,
+                                        "still_missing": still_missing,
+                                        "note": "second answer still omits lost entries",
+                                    },
+                                )
+                            verdict = again
+                    self.lessons.record_broken(job_id, verdict.get("lessons_broken"))
+                    verdict["seconds"] = round(time.monotonic() - review_started, 1)
+                    if (verdict["verdict"] in {"needs_fixes", "rejected"} and objection is None
+                            and not approval_counts(self, job, candidate)):
+                        # A weak reviewer's "looks fine" decides nothing, so neither does its complaint alone: the five
+                        # smallest had sent back every one of 29 jobs, finished ones for faults they did not have.
+                        # The next one reads the work for itself, without having read this answer.
+                        objection = (reviewer_model, candidate, verdict)
+                        self.store.append_event(job_id, "AI_REVIEW_WEAK", {
+                            "reviewer_model": reviewer_model, "verdict": verdict["verdict"], "commit_sha": commit_sha,
+                            "summary": verdict.get("summary") or "", "issues": verdict.get("issues") or [],
+                        })
+                        tried.append({"model": reviewer_model, "error": "its complaint needs a second reviewer"})
+                        session_id, review_began = "", time.time()
+                        continue
+                    # A valid verdict: proceed as before and stop trying candidates.
+                    handled = judged(reviewer_model, candidate, verdict, part)
+                    if handled is not None:
+                        return handled
+                    # Should not happen for a valid verdict, but keep trying defensively.
+                    tried.append({"model": reviewer_model, "error": "unhandled_verdict"})
 
-            if objection is not None and (handled := judged(*objection)) is not None:
-                return handled  # nobody else could be asked: better its complaint than a job that waits
+                if objection is not None and (handled := judged(*objection, part)) is not None:
+                    return handled  # nobody else could be asked: better its complaint than a job that waits
 
-            # Every candidate failed, timed out, or returned unparseable output:
-            # no bogus review row, no bogus fixup, no unhandled traceback.
-            if prompt_too_large:
-                self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": tried, "reason": "prompt_too_large"})
-                return {"status": "prompt_too_large", "reviewer_model": None, "tried": tried}
-            # Nobody looked at the work: this does not count as one of the tries a review has.
-            full = all(entry["error"] in ROUTE_COOLDOWN_STATES for entry in tried)
-            self.supervisor.emit(
-                job_id, "AI_REVIEW_EXHAUSTED",
-                {"job_id": job_id, "tried": tried, **({"reason": "reviewers full"} if full else {})},
-            )
-            return {"status": "reviewer_failed", "reviewer_model": None, "tried": tried}
+                # Every candidate failed, timed out, or returned unparseable output:
+                # no bogus review row, no bogus fixup, no unhandled traceback.
+                if prompt_too_large:
+                    self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": tried, "reason": "prompt_too_large"})
+                    return {"status": "prompt_too_large", "reviewer_model": None, "tried": tried}
+                # Nobody looked at the work: this does not count as one of the tries a review has.
+                full = all(entry["error"] in ROUTE_COOLDOWN_STATES for entry in tried)
+                self.supervisor.emit(
+                    job_id, "AI_REVIEW_EXHAUSTED",
+                    {"job_id": job_id, "tried": tried, **({"reason": "reviewers full"} if full else {})},
+                )
+                return {"status": "reviewer_failed", "reviewer_model": None, "tried": tried}
+
+            if not ctx["parts"]:
+                return review(None)
+            # Too large for one review: every part gets its own, and only all of them together decide. An answer
+            # stays good for a part that has not changed; a complaint only for the commit it was made about.
+            known: dict[str, dict[str, Any]] = {}
+            for event in self.store.events(job_id):
+                payload = event.get("payload") or {}
+                if event["type"] == "AI_REVIEW_PART" and (
+                        payload.get("verdict") == "approved" or payload.get("commit_sha") == commit_sha):
+                    known[str(payload.get("part"))] = payload
+            answers: list[dict[str, Any]] = []
+            for part in ctx["parts"]:
+                answer = known.get(part["key"])
+                if answer is None:
+                    outcome = review(part)
+                    if outcome["status"] != PART_REVIEWED:
+                        return outcome  # the parts already judged are kept for the next try
+                    answer = outcome["answer"]
+                answers.append(answer)
+            deciding = next((a for verdict in ("rejected", "needs_fixes") for a in answers if a["verdict"] == verdict), answers[-1])
+            route = next((dict(r) for r in self.catalog.routes() if str(r.get("id") or "") == deciding["route_id"]),
+                         {"id": deciding["route_id"]})
+            together = {
+                "verdict": deciding["verdict"],
+                "summary": f"Reviewed in {len(answers)} parts. " + " ".join(a["summary"] for a in answers if a["summary"]),
+                "issues": [issue for a in answers for issue in a["issues"]],
+                "seconds": round(sum(float(a.get("seconds") or 0) for a in answers), 1),
+            }
+            if deciding["verdict"] == "approved":
+                # Each part was approved by a reviewer whose word counts.
+                if self.person_decided(job_id):
+                    return {"status": "skipped_already_reviewed", "reviewer_model": None}
+                if self._moved_on(job):
+                    return {"status": "skipped_moved_on", "reviewer_model": None}
+                return self._approve_by_review(job_id, deciding["reviewer_model"], deciding["route_id"], together, commit_sha)
+            return self._handle_reviewer_verdict(
+                job, job_id, deciding["reviewer_model"], route, together, commit_sha, auto_fixup, max_fixup_rounds,
+                on_queue_fixup, worktree, effective_worktree,
+            ) or {"status": "reviewer_failed", "reviewer_model": None, "tried": tried}
         finally:
             with self._reviewing_lock:
                 self._reviewing.pop(job_id, None)
