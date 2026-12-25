@@ -1443,3 +1443,23 @@ def test_auth_status_is_reachable_without_a_session(client):
         res = client.get("/api/auth/status")
     assert res.status_code == 200
     assert res.get_json()["authenticated"] is True  # the test client is local
+
+
+def test_the_home_model_reads_even_when_a_picture_was_just_drawn(client):
+    """Right after a drawing only the small reader on the processor was in memory; it needed minutes."""
+    listed = _upstream({"data": [{"id": "small-vl-7b", "loaded": True}, {"id": "chat-35b", "loaded": False, "home": True}]})
+    with _patched(listed), patch("web.app._get_router_text_models", return_value=["small-vl-7b", "chat-35b"]):
+        assert client.get("/api/models/vision").get_json()["models"] == ["chat-35b", "small-vl-7b"]
+
+
+def test_ocr_that_repeats_itself_is_read_once_more(client):
+    """A poster of two words was read for minutes, the same line again and again."""
+    good = json.dumps({"full_text": "FLY HIGH", "headline": "FLY HIGH", "subtext": "", "badge": ""})
+    answers = [Mock(status_code=200, json=Mock(return_value={"choices": [{"message": {"content": c}, "finish_reason": why}]}))
+               for c, why in (('{"full_text": "FLY HIGH FLY HIGH FLY', "length"), (good, "stop"))]
+    http = Mock(post=Mock(side_effect=answers))
+    with patch("httpx.Client", return_value=Mock(__enter__=Mock(return_value=http), __exit__=Mock(return_value=False))):
+        res = client.post("/api/vision/ocr", data=_ocr_upload(_png_bytes(), extra={"model": "eye"}))
+    assert res.get_json()["ocr_result"]["full_text"] == "FLY HIGH"
+    assert "dry_multiplier" not in http.post.call_args_list[0].kwargs["json"]
+    assert http.post.call_args_list[1].kwargs["json"]["dry_multiplier"] > 0
