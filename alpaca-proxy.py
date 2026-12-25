@@ -3187,6 +3187,10 @@ DIRECT_LLAMA_FIELDS = {
     "repeat_penalty",
     "presence_penalty",
     "frequency_penalty",
+    "dry_multiplier",
+    "dry_base",
+    "dry_allowed_length",
+    "dry_penalty_last_n",
     "mirostat",
     "mirostat_tau",
     "mirostat_eta",
@@ -15508,8 +15512,9 @@ async def list_vision_models() -> JSONResponse:
             if name:
                 loaded[name] = loaded.get(name, False) or router_entry_status(entry) == "loaded"
     names = sorted(loaded, key=lambda name: not loaded[name])
+    home = public_model_name((await resolve_router_model(HOME_MODEL, reload=False))["backend_model"]) if HOME_MODEL else ""
     return JSONResponse(content={"object": "list", "data": [
-        {"id": name, "object": "model", "loaded": loaded[name]} for name in names]})
+        {"id": name, "object": "model", "loaded": loaded[name], "home": name == home} for name in names]})
 
 
 async def loaded_models_from_router():
