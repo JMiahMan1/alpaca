@@ -15,6 +15,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from curator._brief_utils import (
     count_numbered_points,
     extract_numbered_points,
@@ -359,6 +361,18 @@ def make_finishing_behavior(worktree, report_dir, step: int = 1):
         return ScriptedHandle(on_poll)
 
     return behavior
+
+
+def test_resolve_step_size_fails_fast_without_config(tmp_path, monkeypatch):
+    """Step size has no silent literal fallback; missing config fails fast."""
+    from curator.supervisor import resolve_step_size
+
+    monkeypatch.delenv("CURATOR_STEP_SIZE", raising=False)
+    store = Store(tmp_path / "curator.db")
+    with pytest.raises(RuntimeError) as err:
+        resolve_step_size(store)
+    assert "Step size is not configured" in str(err.value)
+    store.close()
 
 
 def selection(route):
