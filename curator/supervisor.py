@@ -333,10 +333,25 @@ def resolve_step_size(store: Any = None) -> int:
     return value
 
 
-def _resolve_job_step_size(job: dict[str, Any]) -> int:
-    """Return a job's step size, failing fast when it is missing."""
+def _resolve_job_step_size(job: dict[str, Any], store: Any = None) -> int:
+    """Return a job's step size, failing fast when it is missing.
+
+    When a store is provided and the job row has no step_size (legacy row or
+    a path that did not persist it), resolve from config, persist it, and use it.
+    """
     raw = job.get("step_size")
     if raw is None or raw == "":
+        if store is not None:
+            resolved = resolve_step_size(store)
+            job_id = str(job.get("id") or "")
+            if job_id:
+                store.execute(
+                    "UPDATE jobs SET step_size=?, updated_at=? WHERE id=? AND (step_size IS NULL OR step_size='')",
+                    (int(resolved), utc_now_iso(), job_id),
+                )
+                job["step_size"] = int(resolved)
+                log.info("job step_size backfilled job_id=%s step_size=%s", job_id, int(resolved))
+            return int(resolved)
         raise RuntimeError(
             f"job {job.get('id')!r} has no step_size. "
             f"Set {STEP_SIZE_ENV} (documented default {DEFAULT_STEP_SIZE}) or settings store key "
@@ -353,7 +368,7 @@ def _resolve_job_step_size(job: dict[str, Any]) -> int:
     return value
 
 
-def _step_window(job: dict[str, Any], step_size: int | None = None) -> dict[str, int] | None:
+def _step_window(job: dict[str, Any], step_size: int | None = None, store: Any = None) -> dict[str, int] | None:
     """Compute the exact step window for a job.
 
     Returns None when the brief has no numbered points. Otherwise returns the
@@ -366,7 +381,7 @@ def _step_window(job: dict[str, Any], step_size: int | None = None) -> dict[str,
     num_points = len(points)
     if num_points == 0:
         return None
-    resolved = _resolve_job_step_size(job) if step_size is None else int(step_size)
+    resolved = _resolve_job_step_size(job, store=store) if step_size is None else int(step_size)
     if resolved <= 0:
         raise RuntimeError(f"step_size must be positive, got {resolved!r}")
     try:
@@ -387,19 +402,19 @@ def _step_window(job: dict[str, Any], step_size: int | None = None) -> dict[str,
     }
 
 
-def _total_steps(job: dict[str, Any], step_size: int | None = None) -> int:
+def _total_steps(job: dict[str, Any], step_size: int | None = None, store: Any = None) -> int:
     """Compute the total number of steps for a job based on its brief and step_size.
 
     Returns the ceiling of (number of numbered points / step_size).
     If the brief has no numbered points, returns 1.
     """
-    window = _step_window(job, step_size=step_size)
+    window = _step_window(job, step_size=step_size, store=store)
     if window is None:
         return 1
     return window["total"]
 
 
-def _step_instruction(brief_path: str, job: dict[str, Any] | None) -> str:
+def _step_instruction(brief_path: str, job: dict[str, Any] | None, store: Any = None) -> str:
     """The "do points X to Y now, only these" instruction for a step-split job.
 
     Returns "" when the job is not step-split (a brief with no numbered points,
@@ -409,7 +424,7 @@ def _step_instruction(brief_path: str, job: dict[str, Any] | None) -> str:
     """
     if job is None or not brief_path:
         return ""
-    window = _step_window(job)
+    window = _step_window(job, store=store)
     if window is None or window["total"] <= 1:
         return ""
     points = extract_numbered_points(brief_path)
@@ -2700,14 +2715,14 @@ class Supervisor:
                         job_row = self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
                         if job_row is not None:
                             current_step = int(job_row.get("step") or 1)
-                            step_size = _resolve_job_step_size(job_row)
-                            total_steps = _total_steps(job_row, step_size)
+                            step_size = _resolve_job_step_size(job_row, store=self.store)
+                            total_steps = _total_steps(job_row, step_size, store=self.store)
                             # Persist findings progress together with the step
                             # so a re-review or restart resumes from the index
                             # instead of renumbering the findings from 1. Derive the
                             # handled count from the exact window _step_instruction
                             # issued for the attempt that succeeded.
-                            window = _step_window(job_row, step_size=step_size)
+                            window = _step_window(job_row, step_size=step_size, store=self.store)
                             total_findings = findings_total_for_brief(job_row)
                             if window is None:
                                 local_handled = total_findings
@@ -4037,18 +4052,18 @@ class Supervisor:
                     brief_text = Path(brief_path).read_text(encoding="utf-8", errors="replace")
             vision_helper = (add_ui_job_instructions(kind, brief_text) or "") + add_studio_instructions(brief_text)
 
-        if nudge:
-            return nudge_prompt(brief_path, nudge) + report + vision_helper
-        if loop_steer:
-            return loop_prompt(brief_path, loop_steer) + report + vision_helper
-        if fixup_reasons:
-            return fixup_prompt(brief_path, fixup_reasons, in_session=fixup_in_session) + report + vision_helper
-        if not brief_path:
-            return "Read the instructions in the brief and carry them out." + report + vision_helper
         # The step-splitting instruction for a multi-step job ("" when the whole
         # brief fits one step): it names this step's points, so the worker does
         # only these and the rest comes in a later step of the same session.
-        step_info = _step_instruction(brief_path, job)
+        step_info = _step_instruction(brief_path, job, store=self.store)
+        if nudge:
+            return nudge_prompt(brief_path, nudge) + step_info + report + vision_helper
+        if loop_steer:
+            return loop_prompt(brief_path, loop_steer) + step_info + report + vision_helper
+        if fixup_reasons:
+            return fixup_prompt(brief_path, fixup_reasons, in_session=fixup_in_session) + step_info + report + vision_helper
+        if not brief_path:
+            return "Read the instructions in the brief and carry them out." + report + vision_helper
         instruction = f"Read the instructions in {brief_path} and carry them out."
         if follow_up:
             return (

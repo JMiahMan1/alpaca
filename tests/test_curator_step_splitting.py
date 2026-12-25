@@ -854,6 +854,93 @@ class TestStepSplittingSupervisor:
         assert state == {"total": 0, "handled": 0}
         store.close()
 
+    def test_null_step_size_row_backfills_and_runs(self, tmp_path, monkeypatch):
+        """A legacy NULL step_size row is backfilled from config on resume and runs."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("CURATOR_STEP_SIZE", "2")
+        clock = Clock()
+        store = Store(tmp_path / "curator.db")
+        worktree = init_worktree(tmp_path / "wt")
+        harness = FakeHarness(worktree=worktree)
+        brief = _make_brief(tmp_path, ["p1", "p2", "p3", "p4"])
+        job_id = "job_null_step_size"
+        store.execute(
+            "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
+            " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
+            " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
+            " owner_scope, harness, title, continues_job_id, project, step, step_size)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                job_id, "local", worktree, "", 1, "", "private", "backend_agentic", 3, 3, 0,
+                "requested", str(brief), "", "cli", "t", "t", "0", "0", None, None, 0, 0,
+                "", "opencode", None, None, "", 1, None,
+            ),
+        )
+        from curator.supervisor import worker_report_path
+        job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+        report_path = worker_report_path(job)
+
+        def make_behavior(step_n: int):
+            def behavior(entry, prompt, resume, state):
+                if not any(s["id"] == "ses_null" for s in harness.sessions):
+                    harness.add_session("ses_null", worktree, updated_epoch=clock.now)
+                def on_poll(polls: int) -> int | None:
+                    if polls < 2:
+                        return None
+                    sha = commit_file(worktree, f"fix_{step_n}.py", f"print('ok {step_n}')\n", f"Curator: fix {step_n}")
+                    report_path.parent.mkdir(parents=True, exist_ok=True)
+                    report_path.write_text(json.dumps({
+                        "commit_sha": sha,
+                        "test_counts": {"pytest": 1},
+                        "checklist": [{"item": "fix", "status": "done"}],
+                        "files_changed": [f"fix_{step_n}.py"],
+                        "background_processes": [],
+                        "remaining_issues": [],
+                        "ended_because": "complete",
+                    }), encoding="utf-8")
+                    return 0
+                return ScriptedHandle(on_poll)
+            return behavior
+
+        supervisor = make_supervisor(store, harness, clock, worktree, [make_behavior(1), make_behavior(2)])
+        result = supervisor.run(job_id, selection(local_route_row("qwen3-30b--q4_k_m")))
+        assert result["status"] == "awaiting_review"
+        row = store.fetchone("SELECT step_size FROM jobs WHERE id=?", (job_id,))
+        assert row["step_size"] == 2
+        store.close()
+
+    def test_fixup_prompt_carries_step_window(self, tmp_path, monkeypatch):
+        """A fixup-reasons run prompt must carry the step window."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("CURATOR_STEP_SIZE", "3")
+        clock = Clock()
+        store = Store(tmp_path / "curator.db")
+        worktree = init_worktree(tmp_path / "wt")
+        harness = FakeHarness(worktree=worktree)
+        brief = _make_brief(tmp_path, [f"finding {i}" for i in range(1, 6)])
+        supervisor = make_supervisor(store, harness, clock, worktree, [])
+        job_id = supervisor.create_job(
+            worktree=worktree,
+            brief_path=str(brief),
+            kind="backend_agentic",
+            harness="opencode",
+        )
+        job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+        prompt = supervisor._prompt(
+            str(brief),
+            resume=False,
+            report_path=str(tmp_path / "report.json"),
+            fixup_reasons=["commit_sha missing"],
+            fixup_in_session=True,
+            job=job,
+        )
+        assert "Step 1 of 2" in prompt
+        assert "points 1 to 3 of 5" in prompt
+        assert "finding 1" in prompt
+        assert "finding 3" in prompt
+        assert "finding 4" not in prompt
+        store.close()
+
     def test_step_advance_uses_same_session_and_records_window_handled(self, tmp_path, monkeypatch):
         """Fake-worker end-to-end: create -> run -> DONE across 2 steps.
 
