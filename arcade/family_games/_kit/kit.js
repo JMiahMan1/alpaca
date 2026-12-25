@@ -25,6 +25,7 @@
   const SIGNS = {
     sound: '<path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/><path d="M16 8.5a5 5 0 0 1 0 7M18.6 6a8.5 8.5 0 0 1 0 12"/>',
     muted: '<path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/><path d="M16.5 9.5l5 5M21.5 9.5l-5 5"/>',
+    menu: '<path d="M4.5 7h15M4.5 12h15M4.5 17h15" stroke-width="3"/>',
     pause: '<path d="M8.5 5.5v13M15.5 5.5v13" stroke-width="4"/>',
     play: '<path d="M8 5.2v13.6L19 12 8 5.2z" fill="currentColor"/>',
     again: '<path d="M19.5 12a7.5 7.5 0 1 1-2.4-5.5M19.5 3.5v4h-4"/>',
@@ -594,6 +595,17 @@
       document.body.classList.toggle("fk-at-title", kind === "title");
       if (bind) bind(overlay);
     }
+    /* The browser sends a click after the finger lifts. When the tap took its button away (a sheet
+       that closes), that click would press whatever lies underneath: it belongs to nobody. */
+    function oneTapOnce(up) {
+      const swallow = (e) => {
+        if (Math.hypot(e.clientX - up.clientX, e.clientY - up.clientY) > 24) return;
+        e.preventDefault();
+        e.stopPropagation();
+      };
+      window.addEventListener("click", swallow, true);
+      setTimeout(() => window.removeEventListener("click", swallow, true), 450);
+    }
     function onTap(node, fn) {
       // pointerup, not click: a click can be swallowed when the finger moved a
       // little, which feels broken on a phone.
@@ -607,6 +619,7 @@
         downAt = null;
         if (moved < 24) {
           e.preventDefault();
+          oneTapOnce(e);
           fn(e);
         }
       });
@@ -664,20 +677,29 @@
       );
     }
 
-    /* The rules, in a sheet that slides up over the title. */
-    function showHow() {
+    /* A sheet that slides up from below; a tap beside it, Escape or its first main button closes it.
+       ``html`` follows the title. Over the title screen, or over a game that draws its own screens. */
+    function openSheet(title, html, home) {
       sound.play("tap");
       const sheet = el("div", "fk-sheet");
       sheet.setAttribute("role", "dialog");
-      sheet.setAttribute("aria-label", "How to play");
-      sheet.innerHTML =
-        `<div class="fk-sheet-in"><i class="fk-grab"></i><h2>How to play</h2><ul class="fk-how">${howToHtml()}</ul>` +
-        `<button class="fk-btn" type="button">Got it</button></div>`;
-      overlay.appendChild(sheet);
-      onTap(sheet.querySelector(".fk-btn"), () => sheet.remove());
+      sheet.setAttribute("aria-label", title);
+      sheet.innerHTML = `<div class="fk-sheet-in"><i class="fk-grab"></i><h2>${esc(title)}</h2>${html}</div>`;
+      if (!home) sheet.classList.add("fk-over");
+      (home || document.body).appendChild(sheet);
+      const main = sheet.querySelector(".fk-btn:not(.fk-ghost)");
+      if (main) onTap(main, () => sheet.remove());
       sheet.addEventListener("pointerup", (e) => {
-        if (e.target === sheet) sheet.remove();
+        if (e.target === sheet) { oneTapOnce(e); sheet.remove(); }
       });
+      sheet.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") { e.stopPropagation(); sheet.remove(); }
+      });
+      return sheet;
+    }
+    /* The rules, over the title. */
+    function showHow() {
+      openSheet("How to play", `<ul class="fk-how">${howToHtml()}</ul><button class="fk-btn" type="button">Got it</button>`, overlay);
     }
 
     function startRun() {
@@ -965,6 +987,8 @@
       // Leaves the game for the page it was opened from; null when there is none.
       // For games that hide the kit's own buttons.
       exit: canLeave ? exitGame : null,
+      sheet: openSheet,
+      onTap,
       run,
       start: startRun,
       gameOver,

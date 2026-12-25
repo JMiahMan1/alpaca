@@ -277,6 +277,10 @@ html.fk-light *, html.fk-light *::before, html.fk-light *::after {
   width: min(520px, 100%); max-height: 88%; overflow-y: auto; touch-action: pan-y; padding: 10px 20px calc(20px + var(--fk-safe-bottom));
   background: #fff; color: var(--fk-ink); border-radius: 30px 30px 0 0; text-align: center; animation: fk-rise 0.32s cubic-bezier(0.2, 1.1, 0.35, 1);
 }
+.fk-sheet.fk-over { position: fixed; z-index: 60; }
+.fk-sheet.fk-over .fk-btn.fk-ghost { margin-top: 16px; }
+.fk-sheet .fk-note { margin: 2px 6px 6px; font-size: 14.5px; line-height: 1.35; font-weight: 600; color: rgba(29, 22, 64, 0.72); }
+.fk-sheet .fk-btn.fk-danger { background: rgba(255, 77, 77, 0.12); color: #b3122a; }
 @keyframes fk-rise { from { transform: translateY(70%); } to { transform: none; } }
 .fk-grab { display: block; width: 46px; height: 5px; margin: 0 auto 10px; border-radius: 9px; background: rgba(29, 22, 64, 0.2); }
 .fk-sheet h2 { margin: 0 0 12px; font-size: 26px; font-weight: 900; }

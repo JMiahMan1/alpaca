@@ -133,3 +133,13 @@ def test_jubilees_own_start_page_leads_back_to_all_games_too():
     assert 'id="jb-exit" aria-label="All games" hidden' in page
     assert "$('jb-exit').hidden = !kit.exit;" in page and "kit.exit(); }" in page
     assert "exit: canLeave ? exitGame : null," in page
+
+
+def test_leaving_and_ending_a_party_are_behind_one_small_button():
+    """They used to sit under every single screen, where the thumb that answers is."""
+    page = (SOURCE / "good-word" / "game.html").read_text(encoding="utf-8")
+    assert 'menuButton.id = "gw-menu"' in page and "roomFooter" not in page
+    menu = page[page.index("function openMenu()"):page.index("render + bind")]
+    # Alone there is nobody to leave behind; with others only the host ends it for all, and never at one tap.
+    assert "humansOf(r).length <= 1" in menu and "r.you_are_host" in menu and "dataset.sure" in menu
+    assert "stream_delay" in menu
