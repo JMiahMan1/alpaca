@@ -385,7 +385,7 @@ def test_still_waiting_step_counts_as_slow(tmp_path, monkeypatch):
             harness.chat_history["ses_wait"] = _slow_messages(clock.now, count=2, waiting_last=True)
             clock.now += 150.0
             # Make the first also waiting with no firstToken.
-            harness.chat_history["ses_wait"][1] = {"type": "assistant", "time": {"created": int((clock.now - 200) * 1000)}}
+            harness.chat_history["ses_wait"][1] = {"type": "assistant", "time": {"created": int((clock.now - 140) * 1000)}}
             return FakeHandle(exit_after=None)
 
         def finish(entry, prompt, resume, state):
