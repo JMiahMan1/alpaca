@@ -21,6 +21,7 @@ log = logging.getLogger("curator.turned_back")
 
 MAX_ASKED = 3
 MAX_FINDINGS = 6
+_SMALL = ("low", "nit", "minor", "info", "style")
 _TURNED_BACK = ("rejected", "ai_issues_found")
 #: These start the count again: the work was good, or a person gave a new direction.
 _NEW_START = ("accepted", "accepted_with_fixes", "ai_reviewed_committed", "committed_and_pushed", "sent_back")
@@ -68,6 +69,21 @@ def has_new_approach(store: Store, worktree: str) -> bool:
         f" FROM reviews v JOIN jobs k ON k.id=v.job_id WHERE k.worktree=? AND v.decision IN ({new})),'') LIMIT 1",
         (worktree, worktree, *_NEW_START),
     ) is not None
+
+
+def only_small_remarks(verdict: dict[str, Any]) -> bool:
+    """Did a review want changes, but none that matters for how the work behaves?"""
+    issues = verdict.get("issues") or []
+    return verdict.get("verdict") == "needs_fixes" and bool(issues) and all(
+        str(issue.get("severity") or "").strip().lower() in _SMALL for issue in issues)
+
+
+def small_remarks_were_sent(store: Store, job_id: str) -> bool:
+    """Was the last correction asked for about small remarks only?"""
+    last = store.fetchone(
+        "SELECT json_extract(payload_json,'$.small') AS small FROM job_events WHERE job_id=? AND type='AI_FIXUP_QUEUED'"
+        " ORDER BY rowid DESC LIMIT 1", (job_id,))
+    return bool(last and last["small"])
 
 
 def build_diagnosis_prompt(brief: str, base_sha: str, commit_sha: str, findings: list[dict[str, Any]]) -> str:
