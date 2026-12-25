@@ -105,15 +105,21 @@ def seed_work_store(store) -> None:
             add_event(job_id, "PUSHED_RECONCILED",
                       {"decision": "committed_and_pushed",
                        "note": f"merged via https://github.com/JMiahMan1/alpaca/pull/{pr}"},
-                      accepted_at + timedelta(minutes=5))
+                      min(accepted_at + timedelta(minutes=5), now))
+
+    def _past(minutes_ago: float) -> datetime:
+        """A moment today, always before now: the API never shows the future."""
+        return max(now - timedelta(minutes=minutes_ago), today)
 
     # Today: two features, one with a PR, one with a long title and long note.
-    finish("t1", "/repos/alpaca-fix-tab", today + timedelta(hours=2), today + timedelta(hours=4),
+    t1_at = _past(20)
+    finish("t1", "/repos/alpaca-fix-tab", t1_at - timedelta(hours=2), t1_at,
            "Fix the settings tab overflow on small screens", "alpaca",
            {"commits": 3, "lines_added": 120, "lines_removed": 40, "files_changed": 5,
             "work_seconds": 7200},
            note="Clean diff, tests pass.", pr=101)
-    finish("t2", "/repos/sharedllm-voice", today + timedelta(hours=1), today + timedelta(hours=3),
+    t2_at = _past(45)
+    finish("t2", "/repos/sharedllm-voice", t2_at - timedelta(hours=2), t2_at,
            "A very long feature title that should wrap nicely on a phone screen without"
            " breaking the layout anywhere at all", "sharedllm",
            {"commits": 1, "lines_added": 30, "lines_removed": 2, "files_changed": 2,
