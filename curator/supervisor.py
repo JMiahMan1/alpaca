@@ -34,7 +34,7 @@ from .checks import (
     read_checks_file,
     run_checks_concurrently,
 )
-from .findings_index import findings_total_for_brief, record_findings_index
+from .findings_index import findings_state_from_job, findings_total_for_brief, record_findings_index
 from .harness import (
     CommandResult,
     HarnessClient,
@@ -2577,12 +2577,17 @@ class Supervisor:
                             # so a re-review or restart resumes from the index
                             # instead of renumbering the findings from 1.
                             total_findings = findings_total_for_brief(job_row)
-                            record_findings_index(
-                                self.store,
-                                job_id,
-                                total_findings,
-                                min(current_step * step_size, total_findings),
-                            )
+                            local_handled = min(current_step * step_size, total_findings)
+                            existing_findings = findings_state_from_job(job_row)
+                            if existing_findings is not None and existing_findings["total"] > total_findings:
+                                # Continuation round: this brief holds only remaining findings.
+                                base = existing_findings["total"] - total_findings
+                                total = existing_findings["total"]
+                                handled = min(base + local_handled, total)
+                            else:
+                                total = total_findings
+                                handled = local_handled
+                            record_findings_index(self.store, job_id, total, handled)
                             if current_step < total_steps:
                                 # More steps remain: increment step and continue in same session.
                                 # Persist the step before carrying the session forward so a crash

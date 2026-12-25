@@ -1312,8 +1312,11 @@ def create_app(
             model=model,
         )
         job_id = job["id"]
+        # Reset the local step counter for the new brief but keep findings_json:
+        # the persisted findings index records how many findings were already
+        # handed over across fixup rounds, so progress is not discarded.
         curator.store.execute(
-            "UPDATE jobs SET brief_path=?, state='queued', updated_at=? WHERE id=?",
+            "UPDATE jobs SET brief_path=?, state='queued', step=1, updated_at=? WHERE id=?",
             (brief_path, utc_now_iso(), job_id),
         )
         is_local, group = classify_job(curator, fixup_run)

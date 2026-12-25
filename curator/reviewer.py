@@ -1004,8 +1004,15 @@ def build_fixup_brief(job: dict[str, Any], reviewer_model: str, verdict: dict[st
         # nor renumbers them.
         handled = 0
         state = findings_state_from_job(job)
-        if state is not None:
-            handled = min(state["handled"], len(sorted_issues))
+        # Only continue from the index when it matches this verdict's finding
+        # count and work is mid-way; a fresh verdict or a fully-handled round
+        # starts over so a re-review never silently drops findings.
+        if (
+            state is not None
+            and state["total"] == len(sorted_issues)
+            and 0 < state["handled"] < len(sorted_issues)
+        ):
+            handled = state["handled"]
         for index, issue in enumerate(sorted_issues[handled:], start=handled + 1):
             lines.append(
                 f"{index}. [{issue.get('severity')}] {issue.get('file')}: {issue.get('detail')}"
