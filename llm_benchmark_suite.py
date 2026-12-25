@@ -6432,6 +6432,10 @@ class LLMModelBenchmark:
         base["score"] = int(median_score)
         base["code_score"] = float(statistics.median(code_scores)) if code_scores else 0.0
         base["success"] = base["score"] >= 50
+        # A crashed or timed-out run stays a failure in the aggregate
+        # whatever its score.
+        if any(r.get("timed_out") or r.get("gameplay_crash") for r in all_test_results):
+            base["success"] = False
         if "functional_pass" in base:
             base["functional_pass"] = base["success"]
         return base

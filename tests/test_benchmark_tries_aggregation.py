@@ -90,3 +90,20 @@ class TestBenchmarkTriesAggregation:
         assert base["tries_results"][1]["score"] == per_try_scores[1]
         assert base["score"] == int(float(statistics.median(per_try_scores)))
         json.dumps(base)
+
+    def test_crash_or_timeout_stays_failure_in_aggregate(self, bm):
+        test = {"id": "test_crash", "type": "code"}
+        all_test_results = self._scored_tries(bm, test, [(100, 1.0), (100, 1.0), (100, 1.0)])
+        # Median/score would pass, but a crashed/timed-out try must fail the aggregate.
+        all_test_results[1]["timed_out"] = True
+        base = LLMModelBenchmark._aggregate_tries(all_test_results, "code")
+        assert base["score"] >= 50
+        assert base["success"] is False
+        assert base["functional_pass"] is False
+
+        all_test_results2 = self._scored_tries(bm, test, [(100, 1.0), (100, 1.0)])
+        all_test_results2[0]["gameplay_crash"] = True
+        base2 = LLMModelBenchmark._aggregate_tries(all_test_results2, "code")
+        assert base2["score"] >= 50
+        assert base2["success"] is False
+        assert base2["functional_pass"] is False
