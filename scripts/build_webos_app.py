@@ -5,13 +5,15 @@ Builds an installable .ipk file (ar archive with debian-binary, control.tar.gz,
 data.tar.gz) in plain Python, without LG's tools.
 
 The app package:
-  - appinfo.json: type web, 1920x1080, handlesRelaunch, disableBackHistoryAPI
-  - icons: made by the script
-  - index.html: opens /tv-home at the address given at build time, or the address
-    in its launch parameters (webOSLaunch and webOSRelaunch events)
-  - Shows a clear message with "Try again" while the server cannot be reached
-  - Leaves the app with the back key (code 461)
-  - Only addresses of the configured server are opened.
+  - usr/palm/applications/<app id>/appinfo.json: type web, 1920x1080,
+    handlesRelaunch, disableBackHistoryAPI, version, vendor, icon, largeIcon
+  - usr/palm/applications/<app id>/index.html: opens /tv-home at the address
+    given at build time, or the address in its launch parameters
+    (webOSSystem.launchParams at start, event.detail at webOSRelaunch)
+  - usr/palm/applications/<app id>/icon.png (80x80) and largeIcon.png (130x130),
+    drawn by the script with Pillow
+  - usr/palm/packages/<app id>/packageinfo.json
+  - control: Architecture: all, version 1.0.0 (same as appinfo.json)
 """
 
 import gzip
@@ -23,6 +25,14 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
+
+from PIL import Image, ImageDraw
+
+#: One source of truth for the app id.
+APP_ID = "com.alpaca.familygames"
+APP_TITLE = "Family Games"
+APP_VERSION = "1.0.0"
+APP_VENDOR = "Alpaca"
 
 
 def _make_ar_member(name, data):
@@ -43,6 +53,46 @@ def _make_ar_member(name, data):
     return header + padded
 
 
+def _add_fixed(tar, src_path, arcname):
+    """Add a file to the tar with fixed metadata, for deterministic output."""
+    info = tar.gettarinfo(src_path, arcname=arcname)
+    info.mtime = 0
+    info.uid = 0
+    info.gid = 0
+    info.uname = ""
+    info.gname = ""
+    with open(src_path, "rb") as fh:
+        tar.addfile(info, fh)
+
+
+def _draw_icon(size):
+    """A drawn icon (not blank): a gold TV on a violet rounded card."""
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    inset = size // 10
+    # Violet card
+    d.rounded_rectangle([inset, inset, size - inset, size - inset],
+                        radius=size // 8, fill=(59, 13, 122, 255))
+    # TV body (gold)
+    tx0, ty0 = int(size * 0.22), int(size * 0.26)
+    tx1, ty1 = int(size * 0.78), int(size * 0.62)
+    d.rounded_rectangle([tx0, ty0, tx1, ty1], radius=max(2, size // 20), fill=(251, 191, 36, 255))
+    # Screen (dark)
+    m = max(2, size // 22)
+    d.rounded_rectangle([tx0 + m, ty0 + m, tx1 - m, ty1 - m],
+                        radius=max(1, size // 40), fill=(16, 21, 36, 255))
+    # Play triangle on the screen
+    cx, cy = (tx0 + tx1) // 2, (ty0 + ty1) // 2
+    r = size // 10
+    d.polygon([(cx - r // 2, cy - r), (cx - r // 2, cy + r), (cx + r, cy)], fill=(255, 255, 255, 255))
+    # Stand (gold)
+    leg = max(2, size // 20)
+    d.rectangle([int(size * 0.44), ty1 + 1, int(size * 0.44) + leg, int(size * 0.78)], fill=(251, 191, 36, 255))
+    d.rectangle([int(size * 0.34), int(size * 0.78), int(size * 0.66), int(size * 0.78) + leg],
+                fill=(251, 191, 36, 255))
+    return img
+
+
 def main():
     # Resolve paths relative to the repo root
     repo_root = Path(__file__).resolve().parent.parent
@@ -57,17 +107,14 @@ def main():
     if not server_addr:
         print("Error: WEBOS_SERVER_ADDR not set and no build-time address given.", file=sys.stderr)
         sys.exit(1)
+    server_addr = server_addr.rstrip("/")
+    configured_host = server_addr.split("://")[-1].split("/")[0]
 
     # Use a temp directory for all build artifacts so nothing touches the
     # arcade source tree.
     build_dir = Path(tempfile.mkdtemp(prefix="webos-build-"))
     try:
-        tv_home_url = server_addr.rstrip("/") + "/tv-home"
-
-        # Build index.html that opens /tv-home at the build-time address,
-        # falls back to launch parameters (webOSLaunch/webOSRelaunch),
-        # retries while unreachable, and quits on the back key (code 461).
-        # Only URLs of the configured server are opened.
+        # ---------- index.html ----------
         index_html = """<!doctype html>
 <html lang="en">
 <head>
@@ -76,7 +123,7 @@ def main():
   <title>Family Games on TV</title>
   <style>
     html,body{width:100%;height:100%;margin:0;background:#101524;color:#fff;font-family:Arial,sans-serif;overflow:hidden}
-    body{display:flex;align-items:center;justify-content:center;text-align:center;position:relative}
+    body{display:flex;align-items:center;justify-content:center;text-align:center}
     main{width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:0;box-sizing:border-box}
     h1{font-size:5rem;margin:0 0 1rem}
     p{font-size:2rem;line-height:1.4;margin:0.5rem 0}
@@ -84,7 +131,7 @@ def main():
     .try-again{margin-top:2rem;padding:1rem;background:#1e293b;border:1px solid #475569;border-radius:.5rem}
     a{color:#fbbf24;text-decoration:none}
     a:hover{text-decoration:underline}
-    #tvframe{width:100%;height:100%;border:none;background:#000;display:none}
+    #tvframe{width:100%;height:100%;border:none;background:#000}
     [hidden]{display:none!important}
   </style>
 </head>
@@ -97,102 +144,102 @@ def main():
       <p>Cannot reach server.</p>
       <a id="retry" href="#">Try again</a>
     </div>
-    <iframe id="tvframe" title="Game on TV"></iframe>
+    <iframe id="tvframe" title="Game on TV" hidden></iframe>
   </main>
   <script>
     (function() {
       "use strict";
-      var SERVER = """ + json.dumps(tv_home_url) + """;
-      var CONFIGURED_HOST = """ + json.dumps(server_addr.split("://")[-1].split("/")[0]) + """;
+      var SERVER = """ + json.dumps(server_addr) + """;
+      var CONFIGURED_HOST = """ + json.dumps(configured_host) + """;
       var frame = document.getElementById("tvframe");
       var message = document.getElementById("message");
       var retryLink = document.getElementById("retry");
-      var tryAgain = document.getElementsByClassName("try-again")[0];
-      var currentUrl = "";
-      var probeTimer = null;
+      var tryAgain = document.querySelector(".try-again");
+      var opened = false;
 
-      function hostOf (url) {
-        try { return new URL(url).host; } catch (e) { return ""; }
+      // A TV app page has no web origin: an XHR to the server is refused by
+      // CORS. Probe with an <img> of a small picture the server serves; the
+      // load/error events work across origins.
+      function probe (url) {
+        var img = new Image();
+        img.onload = function () { onReachable(); };
+        img.onerror = function () { onUnreachable(); };
+        img.src = url;
       }
 
-      function isConfigured (url) {
-        return hostOf(url) === CONFIGURED_HOST;
+      function onReachable () {
+        // Open the TV home page in the frame as soon as the server answers.
+        if (!opened) {
+          opened = true;
+          frame.src = SERVER + "/tv-home";
+        }
+        frame.hidden = false;
+        message.hidden = true;
+        tryAgain.hidden = true;
       }
 
-      function showFrame (url) {
-        if (!isConfigured(url)) return;
-        currentUrl = url;
-        frame.src = url;
-        frame.style.display = "";
-        message.style.display = "none";
-        tryAgain.style.display = "none";
-      }
-
-      function showWaiting () {
-        currentUrl = "";
-        frame.src = "";
-        frame.style.display = "none";
-        message.style.display = "";
-        message.textContent = "Loading\u2026";
-        tryAgain.style.display = "none";
-      }
-
-      function showCannotReach () {
-        currentUrl = "";
-        frame.src = "";
-        frame.style.display = "none";
-        message.style.display = "";
+      function onUnreachable () {
+        frame.hidden = true;
+        message.hidden = false;
         message.textContent = "Cannot reach server.";
-        tryAgain.style.display = "";
+        tryAgain.hidden = false;
+        setTimeout(probeServer, 15000);  // keep trying by itself
       }
 
-      function checkServer () {
-        if (probeTimer) clearTimeout(probeTimer);
-        var xhr = new XMLHttpRequest();
-        xhr.open("GET", SERVER + "?probe=" + Date.now(), true);
-        xhr.timeout = 5000;
-        xhr.onload = function () {
-          if (xhr.status >= 200 && xhr.status < 300) {
-            if (currentUrl) {
-              showFrame(currentUrl);
-            } else {
-              showWaiting();
-            }
-          } else {
-            showCannotReach();
-          }
-        };
-        xhr.onerror = xhr.ontimeout = function () {
-          showCannotReach();
-          probeTimer = setTimeout(checkServer, 15000);
-        };
-        xhr.send(null);
+      function probeServer () {
+        // A small picture the arcade serves (the join QR SVG): an img load
+        // event works across origins where XHR would be refused by CORS.
+        probe(SERVER + "/api/tv-home/join.svg");
       }
 
       retryLink.addEventListener("click", function (e) {
         e.preventDefault();
-        checkServer();
+        probeServer();
       });
 
-      function onLaunch (event) {
-        var detail = event.detail || {};
-        var url = detail.url || detail.target || "";
-        if (url && isConfigured(url)) {
-          showFrame(url);
+      // Launch parameters: webOSSystem.launchParams (JSON text) at the start,
+      // event.detail at webOSRelaunch. Only URLs of the configured server are
+      // ever opened.
+      function hostOf (url) {
+        try { return new URL(url).host; } catch (e) { return ""; }
+      }
+
+      function applyLaunchParams (raw) {
+        if (!raw) return;
+        var params = raw;
+        if (typeof raw === "string") {
+          try { params = JSON.parse(raw); } catch (e) { return; }
+        }
+        var url = params && (params.url || params.target);
+        if (url && typeof url === "string" && hostOf(url) === CONFIGURED_HOST) {
+          SERVER = url;
+          opened = false;  // the launch param replaces the built-in target
         }
       }
 
-      window.addEventListener("webOSLaunch", onLaunch);
-      window.addEventListener("webOSRelaunch", onLaunch);
+      window.addEventListener("webOSRelaunch", function (event) {
+        applyLaunchParams(event.detail);
+        probeServer();
+      });
+
+      try {
+        if (typeof webOSSystem !== "undefined" && webOSSystem.launchParams) {
+          applyLaunchParams(webOSSystem.launchParams);
+        }
+      } catch (e) {}
 
       // Back key: keydown code 461, webOS back API if present
       function handleBack () {
-        if (!currentUrl) {
-          // Not in a game: close the app
-          try { window.close(); } catch (e) {}
+        if (opened) {
+          // Return to the app's own waiting screen instead of closing.
+          opened = false;
+          frame.src = "";
+          frame.hidden = true;
+          message.hidden = false;
+          message.textContent = "Loading…";
+          probeServer();
         } else {
-          // Return to waiting screen instead of closing
-          showWaiting();
+          try { window.close(); } catch (e) {}
         }
       }
 
@@ -207,7 +254,7 @@ def main():
         webOSSystem.platformBack = handleBack;
       }
 
-      checkServer();
+      probeServer();
     })();
   </script>
 </body>
@@ -216,125 +263,78 @@ def main():
         index_path = build_dir / "index.html"
         index_path.write_text(index_html, encoding="utf-8")
 
-        # Create appinfo.json
+        # ---------- appinfo.json ----------
         appinfo = {
-            "id": "com.alpaca.familygames",
+            "id": APP_ID,
+            "version": APP_VERSION,
+            "vendor": APP_VENDOR,
             "type": "web",
             "main": "index.html",
-            "title": "Family Games",
-            "icon": "icons/icon.xpm",
-            "handleRelaunch": True,
+            "title": APP_TITLE,
+            "icon": "icon.png",
+            "largeIcon": "largeIcon.png",
+            "handlesRelaunch": True,
             "disableBackHistoryAPI": True,
             "resolution": "1920x1080",
         }
         appinfo_path = build_dir / "appinfo.json"
         appinfo_path.write_text(json.dumps(appinfo, indent=2), encoding="utf-8")
 
-        # Create icon
-        icon_dir = build_dir / "icons"
-        icon_dir.mkdir(exist_ok=True)
-        icon_path = icon_dir / "icon.xpm"
-        xpm_data = """/* XPM */
-static char * icon_xpm[] = {
-"32 32 2 1",
-"  c #000000",
-". c #FFFFFF",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                ",
-"                                "
-};"""
-        icon_path.write_text(xpm_data, encoding="utf-8")
+        # ---------- icons (PNG, drawn by the script) ----------
+        _draw_icon(80).save(build_dir / "icon.png", format="PNG")
+        _draw_icon(130).save(build_dir / "largeIcon.png", format="PNG")
 
-        # debian-binary
+        # ---------- packageinfo.json ----------
+        packageinfo = {
+            "app": APP_ID,
+            "id": APP_ID,
+            "loc_name": APP_TITLE,
+            "package_type": "app",
+            "vendor": APP_VENDOR,
+            "version": APP_VERSION,
+        }
+        packageinfo_path = build_dir / "packageinfo.json"
+        packageinfo_path.write_text(json.dumps(packageinfo, indent=2), encoding="utf-8")
+
+        # ---------- debian-binary ----------
         debian_binary = "2.0\n"
         debian_path = build_dir / "debian-binary"
         debian_path.write_text(debian_binary, encoding="utf-8")
 
-        # control.tar.gz
+        # ---------- control ----------
         control_path = build_dir / "control"
-        control_content = """Package: com.alpaca.familygames
-Version: 1.0
-Section: games/published
-Priority: optional
-Architecture: mips64el
-Maintainer: Alpaca <alpaca@example.com>
-Description: Family Games TV - Parable Party and Jubilee!
-"""
+        control_content = (
+            "Package: " + APP_ID + "\n"
+            "Version: " + APP_VERSION + "\n"
+            "Section: games/published\n"
+            "Priority: optional\n"
+            "Architecture: all\n"
+            "Maintainer: " + APP_VENDOR + " <alpaca@example.com>\n"
+            "Description: Family Games TV - Parable Party and Jubilee!\n"
+        )
         control_path.write_text(control_content, encoding="utf-8")
 
-        # control.tar.gz - deterministic gzip with fixed tar metadata
+        # ---------- control.tar.gz (deterministic) ----------
         control_tar_buf = io.BytesIO()
-        fixed_mtime = 0
         with tarfile.open(fileobj=control_tar_buf, mode="w") as tar:
-            info = tar.gettarinfo(control_path, arcname="control")
-            info.mtime = fixed_mtime
-            info.uid = 0
-            info.gid = 0
-            info.uname = ""
-            info.gname = ""
-            with open(control_path, "rb") as fh:
-                tar.addfile(info, fh)
+            _add_fixed(tar, control_path, "control")
         control_tar_buf.seek(0)
         control_tar_bytes = gzip.compress(control_tar_buf.read(), mtime=0)
         control_tar_buf.close()
 
-        # data.tar.gz - deterministic gzip with fixed tar metadata
-        data_tar_gz_path = build_dir / "data.tar.gz"
+        # ---------- data.tar.gz (deterministic, usr/palm layout) ----------
         tar_buf = io.BytesIO()
         with tarfile.open(fileobj=tar_buf, mode="w") as tar:
-            def _add_fixed(src_path, arcname):
-                info = tar.gettarinfo(src_path, arcname=arcname)
-                info.mtime = fixed_mtime
-                info.uid = 0
-                info.gid = 0
-                info.uname = ""
-                info.gname = ""
-                with open(src_path, "rb") as fh:
-                    tar.addfile(info, fh)
-            _add_fixed(debian_path, "debian-binary")
-            _add_fixed(index_path, "opt/alt/web/family-games/index.html")
-            _add_fixed(appinfo_path, "opt/alt/web/family-games/appinfo.json")
-            _add_fixed(icon_path, "opt/alt/web/family-games/icons/icon.xpm")
+            _add_fixed(tar, index_path, "usr/palm/applications/" + APP_ID + "/index.html")
+            _add_fixed(tar, appinfo_path, "usr/palm/applications/" + APP_ID + "/appinfo.json")
+            _add_fixed(tar, build_dir / "icon.png", "usr/palm/applications/" + APP_ID + "/icon.png")
+            _add_fixed(tar, build_dir / "largeIcon.png", "usr/palm/applications/" + APP_ID + "/largeIcon.png")
+            _add_fixed(tar, packageinfo_path, "usr/palm/packages/" + APP_ID + "/packageinfo.json")
         tar_buf.seek(0)
         data_tar_bytes = gzip.compress(tar_buf.read(), mtime=0)
         tar_buf.close()
-        data_tar_gz_path.write_bytes(data_tar_bytes)
 
-        # Build the .ipk: ar archive (use in-memory bytes, not files)
+        # ---------- the .ipk: ar archive ----------
         ipk_path = data_dir / "family-games.ipk"
         with open(ipk_path, "wb") as ipk_file:
             ipk_file.write(b"!<arch>\n")

@@ -176,12 +176,15 @@ def test_tv_home_ended_room(page, arcade_server):
 
 # ---- IPK build tests ----
 
+APP_ID = "com.alpaca.familygames"
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
-def _run_build():
+
+def _run_build(server_addr="http://localhost:5001/tv-home"):
     repo_root = Path(__file__).resolve().parent.parent
     ipk_path = repo_root / "data" / "family-games.ipk"
     result = subprocess.run(
-        ["python3", "scripts/build_webos_app.py", "http://localhost:5001/tv-home"],
+        ["python3", "scripts/build_webos_app.py", server_addr],
         cwd=repo_root,
         capture_output=True,
         text=True,
@@ -200,8 +203,7 @@ def _parse_ipk(ipk_path):
     while offset < len(data):
         name = data[offset:offset + 16].decode("ascii").strip()
         size = int(data[offset + 48:offset + 58].decode("ascii").strip())
-        member_data = data[offset + 60:offset + 60 + size]
-        members[name] = member_data
+        members[name] = data[offset + 60:offset + 60 + size]
         member_end = offset + 60 + size
         if member_end % 2:
             member_end += 1
@@ -209,30 +211,65 @@ def _parse_ipk(ipk_path):
     return members
 
 
-def test_ipk_unpacked_and_checked():
-    """The built .ipk can be unpacked and contains the expected files."""
-    ipk_path = _run_build()
+def _data_members(ipk_path):
+    """Parse the ar archive and return the data.tar.gz member files as a dict."""
     members = _parse_ipk(ipk_path)
-    assert "debian-binary" in members
-    assert "control.tar.gz" in members
-    assert "data.tar.gz" in members
+    assert set(members) == {"debian-binary", "control.tar.gz", "data.tar.gz"}, sorted(members)
+    with tarfile.open(fileobj=io.BytesIO(members["data.tar.gz"]), mode="r:gz") as tf:
+        return {m.name: tf.extractfile(m).read() for m in tf.getmembers() if m.isfile()}
 
-    # Check data.tar.gz contents
-    data_tar = members["data.tar.gz"]
-    with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:gz") as tf:
-        names = {m.name for m in tf.getmembers()}
-        assert "debian-binary" in names
-        assert "opt/alt/web/family-games/index.html" in names
-        assert "opt/alt/web/family-games/appinfo.json" in names
-        assert "opt/alt/web/family-games/icons/icon.xpm" in names
 
-        # Check appinfo.json
-        appinfo_data = tf.extractfile("opt/alt/web/family-games/appinfo.json").read()
-        appinfo = json.loads(appinfo_data)
-        assert appinfo["type"] == "web"
-        assert appinfo["handleRelaunch"] is True
-        assert appinfo["disableBackHistoryAPI"] is True
-        assert appinfo["resolution"] == "1920x1080"
+def test_ipk_unpacked_and_checked():
+    """The built .ipk unpacks to the usr/palm layout with valid PNGs and appinfo."""
+    ipk_path = _run_build()
+    files = _data_members(ipk_path)
+
+    # Every path: the app directory and the package metadata, nothing under opt/.
+    expected = {
+        f"usr/palm/applications/{APP_ID}/appinfo.json",
+        f"usr/palm/applications/{APP_ID}/index.html",
+        f"usr/palm/applications/{APP_ID}/icon.png",
+        f"usr/palm/applications/{APP_ID}/largeIcon.png",
+        f"usr/palm/packages/{APP_ID}/packageinfo.json",
+    }
+    assert set(files) == expected, sorted(files)
+    assert not any(name.startswith("opt/") for name in files), "nothing belongs under opt/"
+
+    # The icons are real PNGs of the right sizes (80x80 and 130x130).
+    from PIL import Image
+    for name, size in ((f"usr/palm/applications/{APP_ID}/icon.png", 80),
+                       (f"usr/palm/applications/{APP_ID}/largeIcon.png", 130)):
+        blob = files[name]
+        assert blob[:8] == PNG_MAGIC, f"{name} is not a PNG"
+        img = Image.open(io.BytesIO(blob))
+        assert img.size == (size, size), f"{name} is {img.size}, expected {size}x{size}"
+
+    # appinfo.json: type web, resolution, relaunch, version and vendor.
+    appinfo = json.loads(files[f"usr/palm/applications/{APP_ID}/appinfo.json"])
+    assert appinfo["type"] == "web"
+    assert appinfo["main"] == "index.html"
+    assert appinfo["handlesRelaunch"] is True, "the key is handlesRelaunch"
+    assert appinfo["disableBackHistoryAPI"] is True
+    assert appinfo["resolution"] == "1920x1080"
+    assert appinfo["version"] == "1.0.0"
+    assert appinfo["vendor"]
+    assert appinfo["icon"] == "icon.png"
+    assert appinfo["largeIcon"] == "largeIcon.png"
+
+    # packageinfo.json mirrors the app id and version.
+    packageinfo = json.loads(files[f"usr/palm/packages/{APP_ID}/packageinfo.json"])
+    assert packageinfo["app"] == APP_ID
+    assert packageinfo["id"] == APP_ID
+    assert packageinfo["loc_name"] == appinfo["title"]
+    assert packageinfo["package_type"] == "app"
+    assert packageinfo["version"] == "1.0.0"
+
+    # control: Architecture all, same version as appinfo.
+    control_members = _parse_ipk(ipk_path)
+    with tarfile.open(fileobj=io.BytesIO(control_members["control.tar.gz"]), mode="r:gz") as tf:
+        control = tf.extractfile("control").read().decode("utf-8")
+    assert "Architecture: all" in control
+    assert "Version: 1.0.0" in control
 
 
 def test_ipk_deterministic():
@@ -249,3 +286,24 @@ def test_ipk_deterministic():
         hash2 = hashlib.md5(f.read()).hexdigest()
 
     assert hash1 == hash2, f"Build not deterministic: {hash1} != {hash2}"
+
+
+def test_built_app_opens_tv_home_and_recovers(page, arcade_server, tmp_path):
+    """The built index.html puts /tv-home in its frame, and recovers after the server was away."""
+    ipk_path = _run_build(arcade_server)
+    files = _data_members(ipk_path)
+    index_path = tmp_path / "index.html"
+    index_path.write_bytes(files[f"usr/palm/applications/{APP_ID}/index.html"])
+
+    # The server is away at first: the probe picture is refused.
+    page.route("**/api/tv-home/join.svg", lambda route: route.abort())
+    page.goto(index_path.as_uri())
+    page.wait_for_selector(".try-again:not([hidden])")
+    assert "Cannot reach server." in page.locator("#message").inner_text()
+
+    # The server comes back: "Try again" re-probes and the frame opens /tv-home.
+    page.unroute("**/api/tv-home/join.svg")
+    page.locator("#retry").click()
+    page.wait_for_selector("#tvframe:not([hidden])")
+    src = page.locator("#tvframe").get_attribute("src") or ""
+    assert src == arcade_server + "/tv-home", f"Expected /tv-home in the frame, got {src!r}"
