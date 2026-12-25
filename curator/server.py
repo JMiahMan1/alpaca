@@ -118,6 +118,7 @@ from .chat import (
     resolve_chat_target,
     sanitize_messages,
 )
+from .cline_client import ClineClient
 from .harness import OpenCodeClient
 from .history_reader import IMPORTED_HARNESSES, find_harness_session
 from .notifier import KNOWN_EVENT_NAMES, build_notifier
@@ -1010,7 +1011,7 @@ def create_app(
         curator = CuratorAPI(
             store or Store(),
             harness=harness,
-            harnesses={"opencode": harness, "pi": PiClient()},
+            harnesses={"opencode": harness, "pi": PiClient(), "cline": ClineClient()},
             probe_executor=default_probe_executor(harness),
             opencode_config_dir=os.environ.get("CURATOR_OPENCODE_CONFIG_DIR")
             or (Path.home() / ".config" / "opencode"),

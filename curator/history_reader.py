@@ -8,6 +8,8 @@ Known formats:
 
 - OpenCode: session database via the OpenCode API (verified)
 - PI: ~/.pi/agent/sessions/*.jsonl (verified)
+- Cline: <CLINE_DATA_DIR or ~/.cline/data>/db/sessions.db plus
+  <data>/sessions/<id>/<id>.messages.json (verified against cline@3.0.77)
 - Claude Code: imported JSONL copies under data/curator/history/claude_code/
   (real format verified: user/assistant rows, sessionId/cwd/isSidechain,
   message.role/model/content)
@@ -15,7 +17,6 @@ Known formats:
   (real format verified: session_meta payload.id/cwd, turn_context model,
   response_item payload.type==message user/assistant only)
 - Antigravity: imported copies of transcript_full.jsonl under data/curator/history/antigravity/
-- Cline: not installed here, so its format is not checked yet (can_read_history=False)
 
 An unknown record is skipped and counted, never a crash.
 Big files are read in parts so no model's context limit applies.
@@ -430,9 +431,52 @@ def codex_list_sessions(sessions_dir: Path | None = None) -> list[SessionSummary
 # Antigravity (format checked against real transcripts) and Cline.
 # ---------------------------------------------------------------------------
 
-def cline_list_sessions(tasks_dir: Path | None = None) -> list[SessionSummary]:
-    """Cline history reading is not implemented (no verified format)."""
-    return []
+
+def cline_list_sessions(sessions_dir: Path | None = None, cwd: str | None = None) -> list[SessionSummary]:
+    """List Cline sessions from the verified sessions.db registry.
+
+    Cline stores session rows in ``<data>/db/sessions.db`` (table ``sessions``)
+    and per-session messages under ``<data>/sessions/<id>/``. This reads the
+    registry through ClineClient so the parsing stays in one place.
+    """
+    from .cline_client import ClineClient
+
+    _ = sessions_dir  # kept for dispatcher compatibility
+    client = ClineClient()
+    wanted = str(cwd or "").strip()
+    rows = client.list_sessions()
+    summaries: list[SessionSummary] = []
+    for row in rows:
+        sid = str(row.get("id") or "")
+        if not sid:
+            continue
+        directory = str(row.get("directory") or "") or None
+        if wanted:
+            try:
+                from .harness import canonical
+                if canonical(directory or "") != canonical(wanted):
+                    continue
+            except Exception:
+                if (directory or "") != wanted:
+                    continue
+        t = row.get("time") if isinstance(row.get("time"), dict) else {}
+        updated = t.get("updated")
+        created = t.get("created")
+        def _ms(v: Any) -> str | None:
+            if isinstance(v, (int, float)) and v > 0:
+                return _iso_from_epoch(float(v) / 1000.0)
+            return None
+        summaries.append(SessionSummary(
+            id=sid,
+            title=str(row.get("title") or "")[:100] or None,
+            started=_ms(created),
+            last_used=_ms(updated),
+            model=str(row.get("model") or "") or None,
+            message_count=None,
+            token_count=None,
+            directory=directory,
+        ))
+    return summaries
 
 
 def _antigravity_message(row: dict[str, Any]) -> dict[str, Any] | None:
@@ -501,6 +545,7 @@ def _antigravity_messages(path: Path) -> Iterable[dict[str, Any]]:
 TRANSPORT_FNS: dict[str, Callable[..., list[SessionSummary]]] = {
     "opencode": opencode_list_sessions,
     "pi": pi_list_sessions,
+    "cline": cline_list_sessions,
     "claude_code": claude_code_list_sessions,
     "codex": codex_list_sessions,
     "antigravity": antigravity_list_sessions,
@@ -521,6 +566,10 @@ def list_harness_sessions(harness: str, cwd: str | Path | None = None) -> list[S
         agent_dir = default_agent_dir()
         sessions_dir = default_sessions_dir(agent_dir)
         return fn(sessions_dir)
+    if harness == "cline":
+        from .cline_client import default_sessions_dir
+        cwd_path = str(cwd) if cwd else None
+        return fn(default_sessions_dir(), cwd=cwd_path)
     if harness in IMPORTED_HARNESSES:
         return fn()
     if harness == "opencode":
@@ -570,6 +619,8 @@ def read_harness_messages(
         return _opencode_read_messages(session_id, cwd)
     if harness == "pi":
         return _pi_read_messages(session_id)
+    if harness == "cline":
+        return _cline_read_messages(session_id)
     if harness == "claude_code":
         return _claude_code_read_messages(session_id)
     if harness == "codex":
@@ -577,6 +628,18 @@ def read_harness_messages(
     if harness == "antigravity":
         return _antigravity_read_messages(session_id)
     return []
+
+
+def _cline_read_messages(session_id: str) -> list[dict[str, Any]]:
+    """Read Cline messages from the verified session messages file.
+
+    Messages are converted to the harness message shape (role + parts) that
+    session_notes.message_text understands.
+    """
+    from .cline_client import ClineClient
+
+    client = ClineClient()
+    return client.all_messages(session_id)
 
 
 def _text_and_parts(content: Any) -> tuple[str, list[dict[str, Any]]]:

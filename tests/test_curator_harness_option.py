@@ -425,6 +425,13 @@ def test_dockerfile_pins_pi_and_a_compatible_node():
     assert "/home/alpaca/.pi/agent" in text
 
 
+def test_dockerfile_pins_cline():
+    dockerfile = (REPO_ROOT / "Dockerfile.curator").read_text(encoding="utf-8")
+    assert 'ARG CLINE_VERSION=3.0.77' in dockerfile
+    assert '"cline@${CLINE_VERSION}"' in dockerfile
+    assert '--ignore-scripts' in dockerfile
+
+
 def test_compose_mounts_the_host_pi_directory_read_write():
     text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     # PI sessions mounted read-write (as brief requires: opencode/pi behaviour must not change)
