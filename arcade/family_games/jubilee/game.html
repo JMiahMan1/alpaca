@@ -476,7 +476,7 @@
     #jb-tabbody { min-height: 60px; }
   }
   /* The lobby fits the screen it is on: tighter on short phones, two columns
-     on a phone held sideways, so nothing needs scrolling to reach "Open a room". */
+     on a phone held sideways, so nothing needs scrolling to reach "New game". */
   @media (max-height: 760px) {
     .jb-biglogo { font-size: 40px; }
     .jb-biglogo small { margin-top: 5px; font-size: 11px; }
@@ -511,6 +511,35 @@
     #jb-lobby-wait > .jb-share { grid-column: 1; grid-row: 1 / span 8; margin-top: 0; }
     #jb-lobby-wait .jb-biglogo { font-size: 28px !important; }
   }
+  /* The front page: Jerusalem at dawn behind the name, everything large enough for a thumb. */
+  #jb-lobby { background: linear-gradient(180deg, rgba(24,10,66,.25) 0, rgba(24,10,66,.55) 190px, #1a0b45 380px, #12072f 100%), url(/static/jubilee-dawn.svg) center top / auto 420px no-repeat, #12072f; }
+  .jb-biglogo { font-family: "Baloo", var(--font); font-weight: 800; text-shadow: 0 3px 0 #b5651d, 0 6px 0 rgba(0,0,0,.35), 0 14px 30px rgba(0,0,0,.5); }
+  .jb-biglogo small { text-shadow: 0 2px 6px rgba(0,0,0,.6); }
+  #jb-lobby .jb-tag { color: #fff; text-shadow: 0 2px 6px rgba(0,0,0,.6); }
+  #jb-lobby .jb-label { font-size: 15px; letter-spacing: 0; text-transform: none; color: #e6dcff; }
+  #jb-lobby .jb-rsdesc { font-size: 14px; color: #d8ceff; }
+  #jb-lobby .jb-more, #jb-lobby .jb-toggle { font-size: 14px; min-height: 44px; }
+  #jb-create { width: 100%; min-height: 62px; font-size: 24px; border: 3px solid rgba(255,255,255,.85); border-radius: 22px; }
+  #jb-lobby .jb-or { letter-spacing: 0 !important; font-weight: 700 !important; font-size: 15px; color: #e6dcff !important; }
+  /* Every piece as large as a finger, in one row to swipe through. */
+  #jb-lobby .jb-tokenrow { display: flex; overflow-x: auto; gap: 10px; padding: 8px 6px; scrollbar-width: none; touch-action: pan-x; }
+  #jb-lobby .jb-tokenrow::-webkit-scrollbar { display: none; }
+  #jb-lobby .jb-token { flex: 0 0 52px; width: 52px; height: 52px; }
+  @media (orientation: portrait) {
+    #jb-lobby-wait > .jb-btn { width: 100%; margin: 10px 0 0 !important; min-height: 52px; font-size: 17px; }
+    #jb-lobby-wait > #jb-start { min-height: 62px; font-size: 24px; }
+    #jb-lobby-wait > #jb-wait-hint { font-size: 15px !important; margin-bottom: 0; }
+  }
+  @media (orientation: landscape) { #jb-lobby { background-size: auto, cover; } #jb-lobby .jb-lsec { min-width: 0; } }
+  @media (orientation: landscape) and (max-height: 560px) {
+    #jb-lobby .jb-label { font-size: 13px; } #jb-lobby .jb-lsec { margin-top: 5px; } #jb-lobby .jb-or { margin: 4px 0 3px !important; }
+    #jb-lobby .jb-tokenrow { gap: 6px; padding: 5px 6px; } #jb-lobby .jb-token { flex-basis: 44px; width: 44px; height: 44px; }
+  }
+  @media (max-height: 600px) and (orientation: portrait) {
+    #jb-lobby .jb-tokenrow { padding: 5px 6px; } #jb-lobby .jb-token { flex-basis: 46px; width: 46px; height: 46px; }
+    #jb-lobby .jb-rsdesc { min-height: 0; margin-top: 4px; } #jb-lobby .jb-lsec { margin-top: 6px; } #jb-lobby .jb-or { margin: 6px 0 4px !important; } #jb-create { min-height: 54px; }
+  }
+  @media (min-height: 700px) and (orientation: portrait) { .jb-biglogo { font-size: clamp(54px, 18vw, 84px); } }
   @media (prefers-reduced-motion: reduce) {
     * { animation-duration: .01s !important; animation-iteration-count: 1 !important; transition-duration: .15s !important; }
   }
@@ -521,7 +550,7 @@
   <div class="jb-lobbycard">
     <div id="jb-lobby-main">
       <div class="jb-biglogo">JUBILEE!<small>BIBLE LANDS</small></div>
-      <p class="jb-tag">A Bible-story property game - roll the dice, buy the lands, build your estate.</p>
+      <p class="jb-tag">Roll the dice, buy the lands, build your estate.</p>
 
       <div class="jb-lsec">
         <label class="jb-label" for="jb-name">Your name</label>
@@ -533,7 +562,7 @@
       </div>
 
       <div id="jb-create-block" class="jb-lsec">
-        <label class="jb-label">Host a game</label>
+        <label class="jb-label">How do you want to play?</label>
         <div class="jb-rulesets seg" id="jb-rulesets" role="radiogroup" aria-label="Rulebook"></div>
         <p class="jb-rsdesc" id="jb-rsdesc"></p>
         <button class="jb-more" id="jb-more" aria-expanded="false" aria-controls="jb-more-body">House rules &amp; specials <span class="sum" id="jb-more-sum"></span><span class="chev">▾</span></button>
@@ -553,10 +582,10 @@
           </div>
           <div class="jb-rulehelp" id="jb-rulehelp">Tap a rule to see what it does.</div>
         </div>
-        <button class="jb-btn big" id="jb-create" style="margin-top:14px">Open a room</button>
+        <button class="jb-btn big" id="jb-create" style="margin-top:14px">▶ New game</button>
       </div>
       <div id="jb-join-block">
-        <div class="jb-or" style="text-align:center;color:#cbb9ff;font-weight:900;letter-spacing:.2em;margin:16px 0 8px">- OR JOIN A ROOM -</div>
+        <div class="jb-or" style="text-align:center;color:#cbb9ff;font-weight:900;letter-spacing:.2em;margin:16px 0 8px">Or join one with its code</div>
         <div class="jb-row" style="display:flex;gap:8px">
           <input class="jb-field" id="jb-code-in" maxlength="8" placeholder="CODE" style="text-transform:uppercase;letter-spacing:.25em;text-align:center;font-size:22px;min-width:0" autocomplete="off" autocapitalize="characters" enterkeyhint="go">
           <button class="jb-btn teal" id="jb-join" style="flex:0 0 auto;width:auto;padding:0 22px">Join</button>
@@ -567,16 +596,16 @@
 
     <div id="jb-lobby-wait" style="display:none">
       <div class="jb-biglogo" style="font-size:40px">ROOM OPEN</div>
-      <p class="jb-tag">Friends scan the code below, or type it into Join on their phone.</p>
+      <p class="jb-tag">Send the invitation, or let them scan this.</p>
       <div class="jb-share">
         <div class="jb-roomcode" id="jb-share-code">····</div>
         <img class="jb-qr" id="jb-share-qr" alt="Join QR code">
-        <button class="jb-btn ghost" id="jb-copy" style="margin-top:6px">Copy invite link</button>
+        <button class="jb-btn ghost" id="jb-copy" style="margin-top:6px">Send the invitation</button>
       </div>
       <div class="jb-players" id="jb-wait-players" style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin:14px 0"></div>
-      <button class="jb-btn ghost" id="jb-wait-tv" style="margin:4px 0 10px">Show the board on a TV</button>
       <button class="jb-btn big" id="jb-start" style="display:none">Begin the match</button>
       <p class="jb-tag" id="jb-wait-hint" style="font-size:12px;margin-top:10px">Waiting for the host to start…</p>
+      <button class="jb-btn ghost" id="jb-wait-tv" style="margin:4px 0 10px">Show the board on a TV</button>
       <button class="jb-btn ghost" id="jb-wait-leave">Leave room</button>
     </div>
   </div>
@@ -1235,7 +1264,7 @@ $('jb-leave').innerHTML = ui('leave');
     var on = ['sword_drill', 'feast', 'jubilee_year', 'kingdom_win', 'jackpot', 'double_go', 'no_auction'].filter(function (k) { return state.toggles[k]; }).length;
     $('jb-more-sum').textContent = on ? on + ' on' : 'all off';
   }
-  // House rules fold away on a phone so "Open a room" is on the first screen; a tall screen shows them.
+  // House rules fold away on a phone so "New game" is on the first screen; a tall screen shows them.
   function setMore(open) {
     $('jb-more').setAttribute('aria-expanded', open ? 'true' : 'false');
     $('jb-more-body').hidden = !open;
@@ -1355,12 +1384,15 @@ $('jb-leave').innerHTML = ui('leave');
   });
 
   tap($('jb-wait-leave'), function () { leaveToLobby(); });
-  tap($('jb-copy'), function () {
-    var url = location.origin + '/play/family-jubilee#room=' + state.code;
-    (navigator.clipboard ? navigator.clipboard.writeText(url) : Promise.reject()).catch(function () {});
-    $('jb-copy').textContent = 'Copied!';
-    setTimeout(function () { $('jb-copy').textContent = 'Copy invite link'; }, 1600);
-  });
+  // The phone's own share sheet; where there is none the link is copied. It only says so when it is true.
+  function invite(node, text) {
+    FamilyKit.share(location.origin + '/play/family-jubilee#room=' + state.code, 'Jubilee!').then(function (how) {
+      if (how !== 'copied' && how !== 'failed') return;
+      node.textContent = how === 'copied' ? 'Copied!' : 'Code ' + state.code;
+      setTimeout(function () { node.textContent = text(); }, 1800);
+    });
+  }
+  tap($('jb-copy'), function () { invite($('jb-copy'), function () { return 'Send the invitation'; }); });
 
   /* ============ board ============ */
   var SVGNS = 'http://www.w3.org/2000/svg';
@@ -3215,10 +3247,7 @@ $('jb-leave').innerHTML = ui('leave');
     leaveToLobby();
     if (code && pid) post('/api/jubilee/rooms/' + encodeURIComponent(code) + '/leave', { player_id: pid }).catch(function () {});
   });
-  tap($('jb-code'), function () {
-    var url = location.origin + '/play/family-jubilee#room=' + state.code;
-    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).then(function () { $('jb-code-v').textContent = 'Copied!'; window.setTimeout(function () { if (state.code) $('jb-code-v').textContent = state.code; }, 1200); }, function () {});
-  });
+  tap($('jb-code'), function () { invite($('jb-code-v'), function () { return state.code || ''; }); });
   tap($('jb-cardreveal'), hideCard);
   $('jb-tabbody').addEventListener('click', function (e) {
     var d = e.target.closest && e.target.closest('[data-deed]');
