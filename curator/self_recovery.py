@@ -39,6 +39,11 @@ REVIEW_RETRY_S = 1800.0
 REVIEW_FIRST_WAIT_S = 600.0
 # Only tries where a reviewer was reached count; when all were full, the job simply waits for the next one.
 MAX_REVIEW_RETRIES = 12
+#: One of these after findings: somebody or something has taken them up.
+_FOLLOWS_FINDINGS = (
+    "AI_FIXUP_QUEUED", "AI_REVIEW_LEFT", "AI_REVIEW_APPROVED", "ATTEMPT_STARTED", "JOB_STARTED",
+    "JOB_NEEDS_HUMAN", "REVIEWED", "REVIEW_VERDICT", "CONTINUED",
+)
 _VERDICT_EVENTS = ("AI_REVIEW_APPROVED", "AI_REVIEW_FINDINGS", "REVIEWED")
 
 
@@ -307,6 +312,32 @@ def rejected_continue_brief(
     return "\n".join(parts)
 
 
+def unanswered_findings(store: Store, job_id: str) -> dict[str, Any] | None:
+    """The last findings when nothing followed on them, e.g. because the curator restarted right then."""
+    row = store.fetchone(
+        "SELECT sequence, created_at, payload_json FROM job_events WHERE job_id=? AND type='AI_REVIEW_FINDINGS'"
+        " ORDER BY sequence DESC LIMIT 1",
+        (job_id,),
+    )
+    if row is None:
+        return None
+    marks = ",".join("?" for _ in _FOLLOWS_FINDINGS)
+    if store.fetchone(
+        f"SELECT 1 FROM job_events WHERE job_id=? AND sequence>? AND type IN ({marks}) LIMIT 1",
+        (job_id, row["sequence"], *_FOLLOWS_FINDINGS),
+    ):
+        return None
+    try:
+        payload = json.loads(row["payload_json"] or "{}")
+    except ValueError:
+        return None
+    again = store.fetchone(
+        "SELECT MAX(created_at) AS at FROM job_events WHERE job_id=? AND sequence>? AND type='AI_REVIEW_RESUMED'",
+        (job_id, row["sequence"]),
+    )
+    return {**payload, "at": iso_to_epoch((again or {}).get("at") or row["created_at"]) or 0.0}
+
+
 def needs_review(store: Store, job: dict[str, Any], now: float) -> bool:
     """A finished job whose latest work has no verdict, and whose next try is due."""
     job_id = str(job["id"])
@@ -321,6 +352,9 @@ def needs_review(store: Store, job: dict[str, Any], now: float) -> bool:
             (job_id, *types),
         ) or {"s": 0, "at": None, "n": 0}
 
+    left = unanswered_findings(store, job_id)
+    if left is not None:
+        return now - left["at"] >= REVIEW_FIRST_WAIT_S
     work = last(("ATTEMPT_STARTED",))
     if int(work["s"]) == 0 or int(last(_VERDICT_EVENTS)["s"]) > int(work["s"]):
         return False

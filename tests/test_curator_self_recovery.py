@@ -139,6 +139,12 @@ def test_a_finished_job_is_reviewed_until_somebody_judged_it(world):
     assert not sr.needs_review(store, row, NOW)
     assert sr.needs_review(store, row, NOW + sr.REVIEW_RETRY_S)
     event("AI_REVIEW_FINDINGS", NOW - 10)
+    assert not sr.needs_review(store, row, NOW)
+    # Nothing followed on them: a restart came in between, so they are taken up again.
+    assert sr.needs_review(store, row, NOW + sr.REVIEW_FIRST_WAIT_S)
+    event("AI_REVIEW_RESUMED", NOW - 5)
+    assert not sr.needs_review(store, row, NOW)
+    event("AI_REVIEW_LEFT", NOW - 5)
     assert not sr.needs_review(store, row, NOW + sr.REVIEW_RETRY_S)
     event("ATTEMPT_STARTED", NOW - 5)
     assert sr.needs_review(store, row, NOW)
