@@ -138,6 +138,20 @@ def round_start(store: Store, job_id: str) -> int:
     return int(row["s"]) if row else 0
 
 
+def close_finished_by_another(store: Store) -> list[str]:
+    """A stopped job whose very task a later job in the same folder finished is over: it stops showing as failed."""
+    rows = store.fetchall(
+        "SELECT old.id AS id, new.id AS by_id FROM jobs old JOIN jobs new ON new.worktree=old.worktree"
+        " AND new.title=old.title AND new.id<>old.id AND new.created_at>old.created_at AND new.state='done'"
+        " WHERE old.state IN ('failed', 'needs_human') AND COALESCE(old.title,'')<>'' AND COALESCE(old.worktree,'')<>''"
+        " GROUP BY old.id"
+    )
+    for row in rows:
+        store.execute("UPDATE jobs SET state='cancelled' WHERE id=? AND state IN ('failed', 'needs_human')", (row["id"],))
+        store.append_event(row["id"], "FINISHED_BY_ANOTHER", {"job_id": row["id"], "by": row["by_id"]})
+    return [str(row["id"]) for row in rows]
+
+
 def recovery_try(store: Store, job_id: str) -> int:
     """Automatic tries this job already used since a person last sent it on.
 

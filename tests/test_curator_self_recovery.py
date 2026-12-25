@@ -240,3 +240,16 @@ def test_a_job_sent_on_by_a_person_starts_counting_anew(world):
     found = decide(store, row)
     assert (found.action, found.tries) == ("continue", 0)
     assert not sr.stop_status(store, row, NOW, alive=lambda _job: False)["asks_person"]
+
+
+def test_a_failed_try_closes_when_a_later_job_finished_the_same_task(world):
+    """Two failed tries stayed red in the list for days after the third had done the work."""
+    store, job, *_ = world
+    job("job_try", state="failed", created=NOW - 900)
+    job("job_other", state="failed", created=NOW - 800)
+    job("job_done", state="done", created=NOW - 700)
+    store.execute("UPDATE jobs SET title=CASE id WHEN 'job_other' THEN 'Something else' ELSE 'The same task' END")
+    assert sr.close_finished_by_another(store) == ["job_try"]
+    states = {row["id"]: row["state"] for row in store.fetchall("SELECT id, state FROM jobs")}
+    assert states == {"job_try": "cancelled", "job_other": "failed", "job_done": "done"}
+    assert sr.close_finished_by_another(store) == []
