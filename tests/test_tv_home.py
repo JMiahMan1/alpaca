@@ -88,7 +88,6 @@ def test_tv_home_with_party_room(page, arcade_server):
 def test_tv_home_with_jubilee_room(page, arcade_server):
     """With one active Jubilee room, the page opens it on the Jubilee TV page."""
     result = jubilee.create_room({"name": "test-player", "initials": "TP", "token": "ark"})
-    code = result["room"]["code"]
     try:
         page.goto(arcade_server + "/tv-home")
         # Auto-open should navigate to the Jubilee TV page.
