@@ -53,6 +53,12 @@ ARG PI_VERSION=0.83.0
 RUN npm install -g --ignore-scripts "@earendil-works/pi-coding-agent@${PI_VERSION}" \
     && ln -sf /opt/node/bin/pi /usr/local/bin/pi \
     && rm -rf /root/.npm
+# Cline, the third Curator harness (curator/cline_client.py): pinned to 3.0.77.
+# Headless JSON mode (cline --json) is used for job runs; no --key is ever passed.
+ARG CLINE_VERSION=3.0.77
+RUN npm install -g --ignore-scripts "cline@${CLINE_VERSION}" \
+    && ln -sf /opt/node/bin/cline /usr/local/bin/cline \
+    && rm -rf /root/.npm
 # Toolchains for SharedLLM jobs, matching its CI (Dec 2026): before these a
 # worker could not compile the Android app or run the .NET tests, so a job that
 # touched Java could only guess.

@@ -8,7 +8,8 @@ Known formats:
 
 - OpenCode: session database via the OpenCode API (verified)
 - PI: ~/.pi/agent/sessions/*.jsonl (verified)
-- Cline: ~/.cline/data/db/hub-runs-hub-production.db (verified via PiClient transport)
+- Cline: <CLINE_DATA_DIR or ~/.cline/data>/db/sessions.db plus
+  <data>/sessions/<id>/<id>.messages.json (verified against cline@3.0.77)
 - Claude Code: imported JSONL copies under data/curator/history/claude_code/
   (real format verified: user/assistant rows, sessionId/cwd/isSidechain,
   message.role/model/content)
@@ -16,7 +17,6 @@ Known formats:
   (real format verified: session_meta payload.id/cwd, turn_context model,
   response_item payload.type==message user/assistant only)
 - Antigravity: imported copies of transcript_full.jsonl under data/curator/history/antigravity/
-- Cline: not installed here, so its format is not checked yet (can_read_history=False)
 
 An unknown record is skipped and counted, never a crash.
 Big files are read in parts so no model's context limit applies.
@@ -432,41 +432,50 @@ def codex_list_sessions(sessions_dir: Path | None = None) -> list[SessionSummary
 # ---------------------------------------------------------------------------
 
 
-def cline_list_sessions(sessions_dir: Path | None = None) -> list[SessionSummary]:
-    """List Cline sessions from the hub-runs database.
+def cline_list_sessions(sessions_dir: Path | None = None, cwd: str | None = None) -> list[SessionSummary]:
+    """List Cline sessions from the verified sessions.db registry.
 
-    Cline stores sessions in ~/.cline/data/db/hub-runs-hub-production.db
-    with a hub_runs table containing sessionId for each run.
+    Cline stores session rows in ``<data>/db/sessions.db`` (table ``sessions``)
+    and per-session messages under ``<data>/sessions/<id>/``. This reads the
+    registry through ClineClient so the parsing stays in one place.
     """
-    from curator.cline_client import default_sessions_dir
+    from .cline_client import ClineClient
 
-    sessions_dir = sessions_dir or default_sessions_dir()
-    db_path = sessions_dir / "hub-runs-hub-production.db"
-    if not db_path.exists():
-        return []
-
+    _ = sessions_dir  # kept for dispatcher compatibility
+    client = ClineClient()
+    wanted = str(cwd or "").strip()
+    rows = client.list_sessions()
     summaries: list[SessionSummary] = []
-    try:
-        import sqlite3
-        conn = sqlite3.connect(str(db_path))
-        cursor = conn.cursor()
-        cursor.execute("SELECT session_id FROM hub_runs ORDER BY session_id")
-        for row in cursor.fetchall():
-            sid = row[0]
-            if sid:
-                summaries.append(SessionSummary(
-                    id=sid,
-                    title=None,  # Cline stores no title in hub_runs
-                    started=None,
-                    last_used=None,
-                    model=None,
-                    message_count=None,
-                    token_count=None,
-                    directory=None,
-                ))
-        conn.close()
-    except Exception:
-        pass
+    for row in rows:
+        sid = str(row.get("id") or "")
+        if not sid:
+            continue
+        directory = str(row.get("directory") or "") or None
+        if wanted:
+            try:
+                from .harness import canonical
+                if canonical(directory or "") != canonical(wanted):
+                    continue
+            except Exception:
+                if (directory or "") != wanted:
+                    continue
+        t = row.get("time") if isinstance(row.get("time"), dict) else {}
+        updated = t.get("updated")
+        created = t.get("created")
+        def _ms(v: Any) -> str | None:
+            if isinstance(v, (int, float)) and v > 0:
+                return _iso_from_epoch(float(v) / 1000.0)
+            return None
+        summaries.append(SessionSummary(
+            id=sid,
+            title=str(row.get("title") or "")[:100] or None,
+            started=_ms(created),
+            last_used=_ms(updated),
+            model=str(row.get("model") or "") or None,
+            message_count=None,
+            token_count=None,
+            directory=directory,
+        ))
     return summaries
 
 
@@ -560,7 +569,8 @@ def list_harness_sessions(harness: str, cwd: str | Path | None = None) -> list[S
         return fn(sessions_dir)
     if harness == "cline":
         from .cline_client import default_sessions_dir
-        return fn(default_sessions_dir())
+        cwd_path = str(cwd) if cwd else None
+        return fn(default_sessions_dir(), cwd=cwd_path)
     if harness in IMPORTED_HARNESSES:
         return fn()
     if harness == "opencode":
@@ -622,17 +632,15 @@ def read_harness_messages(
 
 
 def _cline_read_messages(session_id: str) -> list[dict[str, Any]]:
-    """Read Cline messages from the hub-runs database session file.
+    """Read Cline messages from the verified session messages file.
 
-    Cline sessions can be read via the ClineClient which accesses the database
-    and optionally the session file JSONL. Returns messages in session_notes format.
+    Messages are converted to the harness message shape (role + parts) that
+    session_notes.message_text understands.
     """
-    from curator.cline_client import ClineClient
+    from .cline_client import ClineClient
 
     client = ClineClient()
-    # Use the ClineClient's methods to read messages
-    messages = client.all_messages(session_id, cwd="")
-    return messages
+    return client.all_messages(session_id)
 
 
 def _text_and_parts(content: Any) -> tuple[str, list[dict[str, Any]]]:
