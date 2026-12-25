@@ -493,10 +493,10 @@
         state.busy = true;
         renderVerdictBar();
         setStatus(`Sending your ${verdict === 'send_back' ? 'send back' : verdict}...`, 'info');
-        if (!state.verdictKeys[verdict]) {
-            state.verdictKeys[verdict] = `${state.jobId}-${verdict}-${crypto.randomUUID()}`;
-        }
         try {
+            if (!state.verdictKeys[verdict]) {
+                state.verdictKeys[verdict] = `${state.jobId}-${verdict}-${api.uniqueId()}`;
+            }
             await api.postJson(`jobs/${encodeURIComponent(state.jobId)}/verdict`, {
                 verdict,
                 body: body || '',
@@ -580,22 +580,29 @@
         } else if (!reviews.length) {
             wrap.appendChild(el('p', 'curator-review-queue-empty', 'Nothing needs you right now. When the Curator finishes a job it will appear here.'));
         } else {
-            const list = el('div', 'curator-review-queue-list');
-            reviews.forEach(review => {
-                const id = D.escapeHtml(review.job_id);
-                const title = (review.title || '').trim() || review.job_id;
-                const why = review.why || '';
-                const question = review.question || '';
-                const size = `+${review.additions || 0} -${review.deletions || 0}`;
-                const age = review.updated_at ? relTime(review.updated_at) : '';
-                const link = el('a', 'curator-review-queue-item', null, { attributes: { href: `/curator/review/${id}`, title: why } });
-                link.appendChild(el('span', 'curator-review-queue-title', title));
-                if (why) link.appendChild(el('span', 'curator-review-queue-why', why));
-                if (question) link.appendChild(el('span', 'curator-review-queue-question', question));
-                link.appendChild(el('span', 'curator-review-queue-meta', `${size} - ${age}`));
-                list.appendChild(link);
+            const own = review => review.state === 'awaiting_review';
+            const person = reviews.filter(review => !own(review));
+            if (!person.length) wrap.appendChild(el('p', 'curator-review-queue-empty', 'Nothing needs you right now.'));
+            [person, reviews.filter(own)].forEach((group, index) => {
+                if (!group.length) return;
+                if (index) wrap.appendChild(el('h2', 'curator-review-queue-header', 'Curator is reviewing these itself'));
+                const list = el('div', 'curator-review-queue-list');
+                group.forEach(review => {
+                    const id = D.escapeHtml(review.job_id);
+                    const title = (review.title || '').trim() || review.job_id;
+                    const why = review.why || '';
+                    const question = review.question || '';
+                    const size = `+${review.additions || 0} -${review.deletions || 0}`;
+                    const age = review.updated_at ? relTime(review.updated_at) : '';
+                    const link = el('a', 'curator-review-queue-item', null, { attributes: { href: `/curator/review/${id}`, title: why } });
+                    link.appendChild(el('span', 'curator-review-queue-title', title));
+                    if (why) link.appendChild(el('span', 'curator-review-queue-why', why));
+                    if (question) link.appendChild(el('span', 'curator-review-queue-question', question));
+                    link.appendChild(el('span', 'curator-review-queue-meta', `${size} - ${age}`));
+                    list.appendChild(link);
+                });
+                wrap.appendChild(list);
             });
-            wrap.appendChild(list);
         }
         content.replaceChildren(wrap);
     }

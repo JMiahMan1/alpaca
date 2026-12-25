@@ -1,8 +1,16 @@
 name: Test
 
+# A pull request tests its own branch. Pushes are tested only where no pull request does it:
+# the main branch, and the commits Curator is about to merge.
 on:
   push:
+    branches: [main, "land/**"]
   pull_request:
+
+# A newer commit of the same pull request replaces the run of the older one.
+concurrency:
+  group: test-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint-and-test:

@@ -4017,6 +4017,17 @@ class Supervisor:
             return job_id in self._checks_running
 
     # ----------------------------------------------------------- verification
+    def _commit_sent_back(self, job_id: str) -> str:
+        """The commit the last review sent back with faults, or '' when there is none."""
+        row = self.store.fetchone(
+            "SELECT COALESCE(json_extract(payload_json, '$.commit_sha'), json_extract(payload_json, '$.head_sha')) AS sha"
+            " FROM job_events WHERE job_id=? AND (type='AI_REVIEW_FINDINGS'"
+            " OR (type='REVIEW_VERDICT' AND json_extract(payload_json, '$.verdict')='send_back'))"
+            " ORDER BY sequence DESC LIMIT 1",
+            (job_id,),
+        )
+        return str((row or {}).get("sha") or "")
+
     def verify_completion(
         self,
         job: dict[str, Any],
@@ -4073,6 +4084,14 @@ class Supervisor:
             # An earlier commit of this job is fine: Curator itself commits on top when it
             # restarts, and HEAD is what gets checked and reviewed.
             reasons.append(f"reported commit {report.commit_sha[:12]} is not HEAD {str(head)[:12]}")
+
+        judged = self._commit_sent_back(str(job["id"]))
+        if commits and judged and judged == str(head):
+            # Dec 2026: rounds that changed nothing were reviewed again, and used up every try of the job.
+            reasons.append(
+                "nothing was committed since the review found faults: correct each finding, or, if one is wrong,"
+                " commit a test that shows it"
+            )
 
         dirty = git.status_porcelain()
         if dirty:

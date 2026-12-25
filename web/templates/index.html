@@ -9,7 +9,7 @@
     <!-- Stylesheet -->
     <link rel="stylesheet" href="/static/css/style.css">
     <link rel="stylesheet" href="/static/css/curator-lessons.css">
-    <link rel="stylesheet" href="/static/css/curator-work.css">
+    <link rel="stylesheet" href="/static/css/curator-work.css?v=20261224b">
     <!-- Chart.js CDN -->
     <!-- Vendored, not a CDN. This was the last line before </head> and therefore
          render-blocking: the browser refused to paint until jsdelivr answered, which
@@ -3979,7 +3979,7 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
     {% endif %}
     <script src="{{ url_for('static', filename='js/curator-lessons.js', v='20261223c') }}"></script>
     <script src="{{ url_for('static', filename='js/curator-work.js', v='20261224a') }}"></script>
-    <script src="{{ url_for('static', filename='js/curator.js', v='20261223c') }}"></script>
+    <script src="{{ url_for('static', filename='js/curator.js', v='20261224b') }}"></script>
     <script>
     // Responsive layout controller:
     // - Mobile & tablet (<=1024px): off-canvas slide-over controls drawer with quick shortcuts, backdrop, scroll lock & auto-close

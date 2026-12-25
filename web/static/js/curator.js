@@ -239,6 +239,19 @@ function reviewBadge(health) {
     return { count, age_s: ageS, level };
 }
 
+// Curator reviews its finished jobs itself; only a job it stopped with a reason needs a person.
+function reviewGroups(reviews) {
+    const own = (review) => review.state === 'awaiting_review';
+    return { person: (reviews || []).filter((r) => !own(r)), curator: (reviews || []).filter(own) };
+}
+
+// How many free providers can take a job now. One model that answers is enough,
+// also when others of the same provider are used up.
+function answeringProviders(providerStatus) {
+    const rows = providerRows(providerStatus).filter((row) => row.free > 0);
+    return { answering: rows.filter((row) => row.ok > 0).length, free: rows.length };
+}
+
 // The provider health rows: one per provider with its status, route counts,
 // problem badges, and vision caveat. Problem states surface as badges.
 function providerRows(providerStatus) {
@@ -796,6 +809,8 @@ function pricingForModel(pricingSummary, modelName) {
 }
 
 if (typeof module !== 'undefined' && module.exports) module.exports = {
+    answeringProviders,
+    reviewGroups,
     shortModel,
     formatDuration,
     formatUsd,
@@ -1587,8 +1602,7 @@ if (typeof document !== 'undefined') {
             const totalTokens = (cost && cost.total_tokens) || {};
             const totalTok = Number(totalTokens.total) || 0;
             const totalWould = Number(cost && cost.total_would_have_cost_usd) || 0;
-            const providers = (providerStatus && providerStatus.providers) || [];
-            const healthyProviders = providers.filter((p) => String((p && p.state) || '').toLowerCase() === 'ok').length;
+            const { answering, free: freeProviders } = answeringProviders(providerStatus);
             const totalJobs = (jobs || []).length;
             const runningSub = breakdown.running.length
                 ? breakdown.running.map((r) => `${escapeHtml(r.provider)}: ${r.count}`).join(' · ')
@@ -1624,8 +1638,8 @@ if (typeof document !== 'undefined') {
                 </div>
                 <div class="curator-kpi">
                     <span class="curator-kpi-label">Providers</span>
-                    <span class="curator-kpi-value">${healthyProviders}/${providers.length}</span>
-                    <span class="curator-kpi-sub">Healthy</span>
+                    <span class="curator-kpi-value">${answering}/${freeProviders}</span>
+                    <span class="curator-kpi-sub">Free ones answering now</span>
                 </div>
             </div>`;
         }
@@ -1683,7 +1697,16 @@ if (typeof document !== 'undefined') {
             root.querySelectorAll('[data-curator-panel]').forEach((p) => p.classList.toggle('d-none', p.getAttribute('data-curator-panel') !== id));
         }
 
-        // "Waiting for your review" at the top of the page: links to the review page.
+        function reviewLink(review) {
+            const title = escapeHtml((review.title || '').trim() || review.job_id);
+            const size = `+${Number(review.additions) || 0} -${Number(review.deletions) || 0}`;
+            const age = review.updated_at ? ` | ${escapeHtml(relTime(review.updated_at))}` : '';
+            return `<a class="curator-review-queue-item" href="/curator/review/${encodeURIComponent(review.job_id)}">
+                        <span class="curator-review-queue-title">${title}</span>
+                        <span class="curator-review-queue-meta">${size}${age}</span></a>`;
+        }
+
+        // The jobs under review at the top of the page: links to the review page.
         async function loadAndRenderReviewQueue() {
             const container = document.getElementById('curator-review-queue');
             if (!container) return;
@@ -1694,15 +1717,12 @@ if (typeof document !== 'undefined') {
                 reviews = [];
             }
             container.classList.toggle('d-none', !reviews.length);
-            container.innerHTML = reviews.length ? `<div class="curator-review-queue-header">Waiting for your review (${reviews.length})</div>
-                <div class="curator-review-queue-list">${reviews.map((review) => {
-        const title = escapeHtml((review.title || '').trim() || review.job_id);
-        const size = `+${Number(review.additions) || 0} -${Number(review.deletions) || 0}`;
-        const age = review.updated_at ? ` | ${escapeHtml(relTime(review.updated_at))}` : '';
-        return `<a class="curator-review-queue-item" href="/curator/review/${encodeURIComponent(review.job_id)}">
-                        <span class="curator-review-queue-title">${title}</span>
-                        <span class="curator-review-queue-meta">${size}${age}</span></a>`;
-    }).join('')}</div>` : '';
+            const { person, curator } = reviewGroups(reviews);
+            container.innerHTML = [[`Waiting for your review (${person.length})`, person],
+                [`Curator is reviewing (${curator.length}), nothing for you to do`, curator]]
+                .filter(([, group]) => group.length)
+                .map(([heading, group]) => `<div class="curator-review-queue-header">${heading}</div>
+                <div class="curator-review-queue-list">${group.map(reviewLink).join('')}</div>`).join('');
         }
 
         function renderAll(payload) {

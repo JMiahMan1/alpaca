@@ -196,6 +196,17 @@ def every_local_model_may_be_used(monkeypatch):
             monkeypatch.setattr(sys.modules[name], "household_chat_models", lambda: None)
 
 
+@pytest.fixture(autouse=True)
+def _own_temp_folder(tmp_path_factory, monkeypatch):
+    """Review folders are named after the job, and many tests use the same job name.
+
+    Side by side they deleted each other's folder, and the review then saw an empty change.
+    """
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path_factory.mktemp("temp")))
+
+
 # A failed test leaves a note on the GitHub check (file, line, reason). Curator reads those notes
 # to tell a job what to repair; the full log can only be read with a login.
 def _github_note(report):

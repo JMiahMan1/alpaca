@@ -27,15 +27,15 @@
     grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 0.75rem 1rem;
 }
-.work-stat { min-width: 0; }
+.work-stat { min-width: 0; container-type: inline-size; }
 .work-stat-value {
     color: #f8fafc;
-    font-size: 1.9rem;
+    font-size: clamp(1rem, 24cqi, 1.9rem);
     font-weight: 700;
     line-height: 1.1;
+    white-space: nowrap;
     letter-spacing: -0.02em;
     font-variant-numeric: tabular-nums;
-    overflow-wrap: anywhere;
 }
 .work-stat-label {
     margin-top: 0.35rem;
@@ -519,7 +519,6 @@
     .work-summary-card { padding: 1rem; }
     .work-chart-card,
     .work-finished-card { padding: 1rem; }
-    .work-stat-value { font-size: 1.55rem; }
     .work-bars { gap: 0.2rem; min-height: 200px; }
     .work-bar-area { height: 130px; padding: 0 2px; }
     .work-bar-tick { font-size: 0.6rem; }

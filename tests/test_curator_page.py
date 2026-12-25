@@ -927,3 +927,28 @@ assert.match(html, /data-continue-job="job_9"/);
 assert.match(html, /Fix it, keep the work/);
 """
     )
+
+
+def test_a_provider_with_one_answering_model_counts_as_answering():
+    run_node(
+        """
+const status = { providers: [
+  { provider: 'a', free_routes: 3, status: 'degraded', states: { ok: 1, rate_limited: 2 } },
+  { provider: 'b', free_routes: 2, status: 'exhausted', states: { quota_exhausted: 2 } },
+  { provider: 'paid', free_routes: 0, status: 'ok', states: { ok: 4 } },
+] };
+assert.deepEqual(c.answeringProviders(status), { answering: 1, free: 2 });
+assert.deepEqual(c.answeringProviders(null), { answering: 0, free: 0 });
+"""
+    )
+
+
+def test_only_a_job_that_curator_stopped_waits_for_a_person():
+    run_node(
+        """
+const groups = c.reviewGroups([{ job_id: 'a', state: 'awaiting_review' }, { job_id: 'b', state: 'needs_human' }, { job_id: 'c', state: 'failed' }]);
+assert.deepEqual(groups.person.map((r) => r.job_id), ['b', 'c']);
+assert.deepEqual(groups.curator.map((r) => r.job_id), ['a']);
+assert.deepEqual(c.reviewGroups(null), { person: [], curator: [] });
+"""
+    )

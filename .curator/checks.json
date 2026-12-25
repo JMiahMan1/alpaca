@@ -1,0 +1,22 @@
+{
+  "checks": [
+    {
+      "name": "lint",
+      "when_changed": ["**/*.py"],
+      "run": ["ruff", "check", "."],
+      "timeout_s": 120
+    },
+    {
+      "name": "no long dashes",
+      "run": ["bash", "scripts/check_no_dashes.sh"],
+      "timeout_s": 120
+    },
+    {
+      "name": "changed tests",
+      "when_changed": ["tests/test_*.py"],
+      "changed_specs": "tests/test_*.py",
+      "run": ["python3", "-m", "pytest", "-q", "-m", "not live", "{changed_specs}"],
+      "timeout_s": 900
+    }
+  ]
+}

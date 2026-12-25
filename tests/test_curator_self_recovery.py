@@ -68,7 +68,7 @@ def test_it_waits_longer_each_time_and_then_asks(world):
     store, job, event, *_ = world
     row = job()
     event("JOB_RECOVERED", NOW - 4000)
-    event("FAILED", NOW - 300, reason="every eligible route recorded a terminal outcome")
+    event("FAILED", NOW - 200, reason="every eligible route recorded a terminal outcome")
     assert decide(store, row).action == "wait"
     event("FAILED", NOW - 700, reason="every eligible route recorded a terminal outcome")
     assert decide(store, row).action == "continue"
@@ -135,7 +135,7 @@ def test_a_finished_job_is_reviewed_until_somebody_judged_it(world):
     assert not sr.needs_review(store, row, NOW)
     event("ATTEMPT_STARTED", NOW - 6000)
     assert sr.needs_review(store, row, NOW)
-    event("AI_REVIEW_EXHAUSTED", NOW - 60)
+    event("AI_REVIEW_EXHAUSTED", NOW - 10)
     assert not sr.needs_review(store, row, NOW)
     assert sr.needs_review(store, row, NOW + sr.REVIEW_RETRY_S)
     event("AI_REVIEW_FINDINGS", NOW - 10)
@@ -253,3 +253,14 @@ def test_a_failed_try_closes_when_a_later_job_finished_the_same_task(world):
     states = {row["id"]: row["state"] for row in store.fetchall("SELECT id, state FROM jobs")}
     assert states == {"job_try": "cancelled", "job_other": "failed", "job_done": "done"}
     assert sr.close_finished_by_another(store) == []
+
+
+def test_nothing_is_left_alone_for_more_than_a_quarter_of_an_hour(world):
+    store, job, event, *_ = world
+    assert max(sr.RECOVERY_DELAYS_S) <= 900
+    row = job(state="awaiting_review")
+    event("ATTEMPT_STARTED", NOW - 60)
+    for _ in range(sr.MAX_REVIEW_RETRIES - 1):
+        event("AI_REVIEW_EXHAUSTED", NOW)
+        assert sr.needs_review(store, row, NOW + 900)
+    assert not sr.needs_review(store, row, NOW + 600)

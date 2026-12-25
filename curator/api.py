@@ -3494,6 +3494,8 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             repo_dir=repo_dir,
             checks=checks,
         )
+        if context["unreadable"]:
+            raise RuntimeError(f"git could not read commit {commit_sha}, so there is nothing to judge")
         prompt = build_review_prompt({**context, "lessons": lessons})
         if room and str(reviewer_route.get("privacy_class") or "") == "local" and len(prompt) // 3 + 2000 > room:
             # About 3 characters a token for code, and room for the answer: the proxy would only refuse it.
@@ -3924,6 +3926,19 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             "summary": summary,
         }
 
+    def _reviewers_not_asked(
+        self, job: dict[str, Any], asked: set[str], tried: list[dict[str, str]]
+    ) -> list[dict[str, Any]]:
+        """The next reviewers when all of the first ranking failed. Empty: enough of them, or nobody is left.
+
+        A full or closed provider is no attempt: nobody looked at the work, so the next model is asked at once.
+        """
+        looked = sum(entry["error"] not in ROUTE_COOLDOWN_STATES for entry in tried)
+        if looked >= MAX_REVIEWER_ATTEMPTS:
+            return []
+        ranked = rank_reviewer_routes(self, job, limit=MAX_REVIEWER_ATTEMPTS + len(asked))
+        return [route for route in ranked if str(route.get("id") or "") not in asked]
+
     def _next_reviewer(self, job: dict[str, Any], ranked: list[dict[str, Any]]) -> dict[str, Any]:
         """Take the next reviewer from the ranking: of those that count alike, one at a provider no other review uses.
 
@@ -4101,6 +4116,10 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 commit_sha=commit_sha,
                 repo_dir=effective_repo_dir,
             )
+            if ctx["unreadable"]:
+                # Nobody may judge, let alone approve, a change that git could not show.
+                self._emit_ai_review_fallback(job_id, "", "unreadable", f"git could not read commit {commit_sha}")
+                return {"status": "no_diff_available", "reviewer_model": None}
             if not ctx["diff"] and not has_worktree_commit:
                 return {"status": "no_diff_available", "reviewer_model": None}
 
@@ -4129,9 +4148,11 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             review_began = time.time()
             session_id = ""
             open_to_ask = list(ranked)
-            while open_to_ask:
+            asked: set[str] = set()
+            while open_to_ask or (open_to_ask := self._reviewers_not_asked(job, asked, tried)):
                 candidate = self._next_reviewer(job, open_to_ask)
                 reviewer_model = self._reviewer_route_model(candidate)
+                asked.add(str(candidate.get("id") or ""))
                 if not reviewer_model:
                     continue
                 if tried:

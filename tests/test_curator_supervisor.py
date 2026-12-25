@@ -7,7 +7,9 @@ healthy work that must not be killed, and exit zero is not done.
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -2568,3 +2570,30 @@ def test_a_regular_expression_is_not_a_comment_that_hides_brackets():
     cut = {"a.ts": ("", "if (/x\\//.test(p)) {\n  run();\n")}
     assert files_half_copied(cut) == ["a.ts"]
     assert detect_weak_model_artifacts("", files=cut) == ["half_copied_block_unbalanced_brackets: a.ts"]
+
+
+def test_a_correction_without_a_new_commit_is_not_done(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    start = subprocess.run(["git", "rev-parse", "HEAD"], cwd=worktree, capture_output=True, text=True, check=True)
+    job = {**(supervisor.job(job_id) or {}), "base_sha": start.stdout.strip()}
+    judged = commit_file(worktree, "fix.py", "print('first')\n", "first try")
+    report = str(write_worker_report(tmp_path / "one", commit_sha=judged))
+    assert supervisor.verify_completion(job, WorkerReport.load(report), "") == (True, [])
+
+    store.append_event(job_id, "AI_REVIEW_FINDINGS", {"commit_sha": judged, "issues": [{"detail": "wrong"}]})
+    verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
+    assert not verified
+    assert "nothing was committed since the review found faults" in reasons[0]
+
+    fixed = commit_file(worktree, "fix.py", "print('second')\n", "correct it")
+    report = str(write_worker_report(tmp_path / "two", commit_sha=fixed))
+    assert supervisor.verify_completion(job, WorkerReport.load(report), "") == (True, [])
+
+
+def test_the_checks_of_this_project_can_be_read():
+    from curator.checks import ChecksFile
+
+    data = json.loads((Path(__file__).resolve().parents[1] / ".curator" / "checks.json").read_text(encoding="utf-8"))
+    assert [check.name for check in ChecksFile.from_dict(data).checks] == ["lint", "no long dashes", "changed tests"]

@@ -32,11 +32,14 @@ CONTINUE_MARK = "<!-- curator:continue -->"
 FINAL_REASONS = ("worktree or brief gone", "sent back too often")
 #: Wait before try 1, 2, 3...: a short outage should pass in between.
 #: After those it goes on slowly: other models become free, limits reset.
-RECOVERY_DELAYS_S = (60.0, 600.0, 1800.0, 7200.0)
+#: Nothing is left alone for more than 15 minutes.
+LONGEST_WAIT_S = 900.0
+RECOVERY_DELAYS_S = (60.0, 300.0, LONGEST_WAIT_S, LONGEST_WAIT_S)
 #: From this try on the brief asks for a different way, in small pieces.
 RETHINK_AFTER = 3
-REVIEW_RETRY_S = 1800.0
-REVIEW_FIRST_WAIT_S = 600.0
+#: The next review after one that nobody could give: at once at first, then slower.
+REVIEW_RETRY_S = 60.0
+REVIEW_FIRST_WAIT_S = 60.0
 # Only tries where a reviewer was reached count; when all were full, the job simply waits for the next one.
 MAX_REVIEW_RETRIES = 12
 #: One of these after findings: somebody or something has taken them up.
@@ -382,5 +385,6 @@ def needs_review(store: Store, job: dict[str, Any], now: float) -> bool:
     if int(tried["n"]) >= MAX_REVIEW_RETRIES:
         return False
     if tried["at"]:
-        return now - (iso_to_epoch(tried["at"]) or now) >= REVIEW_RETRY_S
+        wait = min(LONGEST_WAIT_S, REVIEW_RETRY_S * 2 ** max(0, int(tried["n"]) - 1))
+        return now - (iso_to_epoch(tried["at"]) or now) >= wait
     return now - (iso_to_epoch(job.get("updated_at")) or now) >= REVIEW_FIRST_WAIT_S

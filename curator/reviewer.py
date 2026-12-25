@@ -706,6 +706,11 @@ def _run_git(cwd: str | None, *args: str, timeout: float = 60.0) -> str:
     return ""
 
 
+def _can_read(git_dir: str, commit_sha: str) -> bool:
+    """Whether git can read the commit at all: an empty change and a failed git call look alike."""
+    return bool(_run_git(git_dir, "rev-parse", "--verify", "--quiet", f"{commit_sha}^{{commit}}"))
+
+
 #: Hard limit for one prompt: it travels as one command argument, and Linux
 #: refuses arguments of 128 KiB and more (Dec 2026: every larger job failed all
 #: its reviews with a bare OSError, so none could be approved).
@@ -937,6 +942,7 @@ def collect_review_context(
         "test_failure_flags": test_failure_flags,
         "checks": checks or [],
         "lost": lost_tests,
+        "unreadable": not diff and bool(commit_sha) and git_dir is not None and not _can_read(git_dir, str(commit_sha)),
     }
 
 
