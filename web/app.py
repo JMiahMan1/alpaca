@@ -4165,7 +4165,7 @@ CURATOR_TOKEN = os.environ.get("CURATOR_TOKEN", "").strip()
 #: Curator paths the dashboard may call, by method. Anything else is a 404, so
 #: the web app never becomes an open relay to the curator.
 _CURATOR_GET = re.compile(
-    r"^(health|routes|route-health|provider-status|provider-overview|track-record|pricing|models/detail|jobs"
+    r"^(health|routes|route-health|provider-status|provider-overview|track-record|pricing|models/detail|models/ratings|jobs"
     r"|jobs/[A-Za-z0-9_-]+|jobs/[A-Za-z0-9_-]+/events|jobs/[A-Za-z0-9_-]+/status"
     r"|costs|costs\.csv|lessons|work|work/finished"
     r"|harnesses|harness-sessions|harness-sessions/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+/messages"
@@ -4259,6 +4259,10 @@ def curator_proxy_api(sub: str):
                 for key in ("group", "from", "to", "model", "provider", "project"):
                     if key in request.args:
                         params[key] = request.args[key]
+            # Forward the choices of the model ratings (7, 30, all; writer, fastest ...).
+            if sub == "models/ratings":
+                params |= {key: request.args[key] for key in ("period", "kind")
+                           if re.fullmatch(r"[a-z0-9]{1,16}", request.args.get(key, ""))}
             # Forward the work tally's query parameters.
             if sub in ("work", "work/finished"):
                 for key in ("by", "from", "to", "project", "tz", "limit"):
