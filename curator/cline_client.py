@@ -124,28 +124,6 @@ def _connect(db_path: Path) -> sqlite3.Connection | None:
     return con
 
 
-def _load_session_row(session_id: str, *, db_path: Path | None = None) -> dict[str, Any] | None:
-    path = db_path or _sessions_db()
-    con = _connect(path)
-    if con is None:
-        return None
-    try:
-        columns = _table_columns(con, "sessions")
-        if not columns or "session_id" not in columns:
-            return None
-        row = con.execute(
-            "SELECT * FROM sessions WHERE session_id = ? LIMIT 1",
-            (session_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        return _row_dict(row, columns)
-    except sqlite3.Error:
-        return None
-    finally:
-        con.close()
-
-
 def _session_json_path(session_id: str, *, db_path: Path | None = None) -> Path | None:
     candidate = default_data_dir() / "sessions" / session_id / f"{session_id}.json"
     if candidate.exists():
@@ -154,7 +132,7 @@ def _session_json_path(session_id: str, *, db_path: Path | None = None) -> Path 
 
 
 def _messages_path(session_id: str, *, db_path: Path | None = None) -> Path | None:
-    row = _load_session_row(session_id, db_path=db_path)
+    row = _session_meta_row(session_id, db_path=db_path)
     if row:
         raw = row.get("messages_path")
         if isinstance(raw, str) and raw.strip():
@@ -424,29 +402,6 @@ def _session_updated_ms(row: dict[str, Any], *, session_id: str) -> int:
     return 0
 
 
-def _tokens_count_from_usage(usage: Any) -> int | None:
-    """Return total input+output+cache tokens as a single integer, or None."""
-    if not isinstance(usage, dict):
-        return None
-    input_tok = _as_int(usage.get("inputTokens"))
-    output_tok = _as_int(usage.get("outputTokens"))
-    cache_read = _as_int(usage.get("cacheReadTokens"))
-    cache_write = _as_int(usage.get("cacheWriteTokens"))
-    found = any(v is not None for v in (input_tok, output_tok, cache_read, cache_write))
-    if not found:
-        return None
-    total = 0
-    if input_tok is not None:
-        total += input_tok
-    if output_tok is not None:
-        total += output_tok
-    if cache_read is not None:
-        total += cache_read
-    if cache_write is not None:
-        total += cache_write
-    return total or None
-
-
 class ClineClient:
     """Harness client that drives the Cline CLI in headless JSON mode.
 
@@ -458,16 +413,11 @@ class ClineClient:
         # interrupt_session can end a real process group instead of guessing
         # from a database row.
         self._live_procs: dict[str, RunHandle] = {}
-        self._latest_handle: RunHandle | None = None
 
     def _register_run(self, session_id: str | None, handle: RunHandle) -> None:
         sid = str(session_id or "").strip()
         key = sid or f"pid:{handle.proc.pid}"
         self._live_procs[key] = handle
-        if not sid:
-            # A run Cline names itself; remember it so a later interrupt of the
-            # newest session id can still find the process (see _find_handle).
-            self._latest_handle = handle
         self._prune_finished()
 
     def _prune_finished(self) -> None:
@@ -478,13 +428,11 @@ class ClineClient:
     def _find_handle(self, session_id: str) -> RunHandle | None:
         self._prune_finished()
         sid = str(session_id or "").strip()
+        if not sid:
+            return None
         handle = self._live_procs.get(sid)
-        if handle is None and self._latest_handle is not None:
-            # The run was started without a known session id; Cline assigns its
-            # own. The newest process this client started is the only candidate.
-            handle = self._latest_handle
-            if handle.proc.poll() is not None:
-                return None
+        if handle is None or handle.proc.poll() is not None:
+            return None
         return handle
 
     # ------------------------------------------------------------------
@@ -670,7 +618,7 @@ class ClineClient:
 
         Returns ``True`` when at least one file was removed.
         """
-        row = _load_session_row(session_id) or {}
+        row = _session_meta_row(session_id) or {}
         removed = False
         for key in ("messages_path", "transcript_path", "hook_path"):
             val = row.get(key)
@@ -776,6 +724,7 @@ class ClineClient:
             argv.extend(["-m", model_id])
         argv.extend(["-c", cwd])
         # Pass the prompt on stdin; pipe stdout to the log file.
+        lhs_open = None
         try:
             lhs_open = lhs.open("ab") if lhs else None
             proc = subprocess.Popen(
@@ -814,34 +763,3 @@ class ClineClient:
             if canonical(str(s.get("directory") or "")) == wanted
         ]
         return matches
-
-    # ------------------------------------------------------------------
-    # Helper used by the protocol methods above.
-    # ------------------------------------------------------------------
-
-    def _session_tokens_from_meta(self, meta: dict[str, Any]) -> dict[str, int] | None:
-        """Extract token counts from the Cline session metadata dict.
-
-        Returns a dict with some of ``input``, ``output``, ``cache.read``,
-        ``cache.write`` keys whose values are the verified integer counts.
-        Missing keys are simply absent; the count is never ``0`` when unreported.
-        """
-        if not isinstance(meta, dict):
-            return None
-        input_tok = _as_int(meta.get("inputTokens"))
-        output_tok = _as_int(meta.get("outputTokens"))
-        cache_read = _as_int(meta.get("cacheReadTokens"))
-        cache_write = _as_int(meta.get("cacheWriteTokens"))
-        found = any(v is not None for v in (input_tok, output_tok, cache_read, cache_write))
-        if not found:
-            return None
-        tokens: dict[str, int] = {}
-        if input_tok is not None:
-            tokens["input"] = input_tok
-        if output_tok is not None:
-            tokens["output"] = output_tok
-        if cache_read is not None:
-            tokens["cache.read"] = cache_read
-        if cache_write is not None:
-            tokens["cache.write"] = cache_write
-        return tokens or None
