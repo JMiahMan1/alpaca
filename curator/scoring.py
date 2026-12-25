@@ -265,6 +265,31 @@ def track_points(record: TrackRecord | None, reference: float) -> float:
     return min(TRACK_MAX_POINTS, max(TRACK_MIN_POINTS, points))
 
 
+#: Jobs a local model must have finished before its speed counts: one quick job proves nothing.
+LOCAL_SPEED_MIN_FINISHED = 3
+
+
+def minutes_to_approval(record: TrackRecord | None, reference: float, pass_rate: float) -> float:
+    """Minutes until this model's work is approved: quick work that is sent back is not quick.
+
+    A model without a record counts as a typical one.
+    """
+    if record is None:
+        return reference / max(pass_rate, 0.05)
+    rate = (record.passed + REVIEW_PRIOR_COUNT * pass_rate) / (record.judged + REVIEW_PRIOR_COUNT)
+    return record.expected_minutes(reference) / max(rate, 0.05)
+
+
+def local_is_faster(track: dict[str, TrackRecord], local_id: str, online_id: str) -> bool:
+    """True when our own jobs show that the local model gets work approved sooner than the online one."""
+    record = track.get(track_key(local_id))
+    if record is None or record.finished < LOCAL_SPEED_MIN_FINISHED:
+        return False
+    reference, pass_rate = track_reference(track), review_reference(track)
+    return minutes_to_approval(record, reference, pass_rate) < minutes_to_approval(
+        track.get(track_key(online_id)), reference, pass_rate)
+
+
 @dataclass
 class Observation:
     """One dated capability observation for one model."""
@@ -611,7 +636,8 @@ def rank_candidates(
     local GPU routes are ranked after all remote free routes, so they are only
     tried when every remote free route is truly exhausted (quota, outage).
     Quick vision questions (``needs_vision=True``) are the exception: local
-    vision routes rank normally.
+    vision routes rank normally. So is a local model that our own jobs show to
+    be faster to an approved result: it goes before every online one it beats.
     """
     latencies = probe_latencies or {}
     track = track or {}
@@ -701,7 +727,23 @@ def rank_candidates(
             str(candidate.route.get("id") or ""),
         )
     )
-    return candidates
+    return _faster_local_first(candidates, track) if local_last else candidates
+
+
+def _faster_local_first(candidates: list[Candidate], track: dict[str, TrackRecord]) -> list[Candidate]:
+    """A local model goes before the first online one it beats, judged by our own finished jobs."""
+    def is_local(candidate: Candidate) -> bool:
+        return candidate.tier == "free" and str(candidate.route.get("privacy_class") or "") == "local"
+
+    ordered = list(candidates)
+    for local in [c for c in candidates if is_local(c)]:
+        name, here = str(local.route.get("native_id") or ""), ordered.index(local)
+        place = next((i for i, other in enumerate(ordered[:here]) if other.tier == "free" and not is_local(other)
+                      and local_is_faster(track, name, str(other.route.get("native_id") or ""))), None)
+        if place is not None:
+            ordered.insert(place, ordered.pop(here))
+            local.reasons.append("faster here than the online models after it")
+    return ordered
 
 
 def _snapshot_epoch(route: dict[str, Any]) -> float:
