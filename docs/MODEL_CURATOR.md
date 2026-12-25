@@ -1596,9 +1596,11 @@ jobs that show:
 - no meaningful progress for `CURATOR_JOB_NO_PROGRESS_S` seconds (default 1800)
 - running with no commit for `CURATOR_JOB_MAX_RUNTIME_S` seconds (default 3600)
 - excessive attempts (`CURATOR_JOB_MAX_ATTEMPTS_TOTAL`, default 30)
-- excessive route fallthroughs (`CURATOR_JOB_MAX_FALLTHROUGHS`, default 20)
+- many models that worked on it and did not finish (`CURATOR_JOB_MAX_FALLTHROUGHS`, default 20). A model that
+  refused before doing any work (full, out of quota, not free, session too long) does not count
 - repeated identical verification failures (uses `CURATOR_MAX_VERIFICATION_FAILURES`)
-- capacity requeue loops (`CURATOR_JOB_MAX_REQUEUE_LOOPS`, default 10), counting only runs that tried a model
+- capacity requeue loops (`CURATOR_JOB_MAX_REQUEUE_LOOPS`, default 10), counting only runs in
+  which a model did work
 
 A queued job is never stopped for waiting, however long no free model has room. If the dispatcher no longer
 holds a queued job after `CURATOR_JOB_STUCK_QUEUED_S` seconds (default 1800), the job is put back in front of
@@ -1633,9 +1635,9 @@ recorded session ids. OpenCode session behavior is unchanged.
   tried a route it waits 60 s, doubled each time, at most 15 minutes. When nothing could be tried it looks again
   as soon as the first route is back, at most 2 minutes later, and such waits never count toward the watchdog's
   requeue limit.
-- **Cooldowns** last until the reset the provider states ("retry in 2h", "resets at UTC midnight"), at most
-  24 hours. Without one: 30 minutes for a spent quota, 1 hour for missing credit or a refused key, 2 minutes
-  otherwise. They cover every model on that account. `freepi`, `duckai` and `ollama-cloud` are separate
+- **Cooldowns** last until the reset the provider states, and never longer than 15 minutes, whatever the reason:
+  after that the model is asked again, just in case. A job does not wait for one, it goes on to the next model.
+  They cover every model on that account. `freepi`, `duckai` and `ollama-cloud` are separate
   accounts even though OpenCode reaches them.
 - **The watchdog's runtime limit** counts from the start of the current run, not from submission.
 - **Task files** retry an item whose job failed or needed a human, up to `CURATOR_TASK_FILE_MAX_RETRIES` times

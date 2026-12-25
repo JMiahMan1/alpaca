@@ -315,3 +315,21 @@ def test_full_providers_and_restarts_are_no_tries_of_the_job(store, tmp_path, mo
         store.append_event(job_id, "RESUMED", {"reason": "curator restarted"})
     job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
     assert (supervisor._watchdog_check_job(job, iso_to_epoch(job["updated_at"]), cfg) is not None) == stopped
+
+
+@pytest.mark.parametrize(("why", "stopped"), [("quota_exhausted", False), ("paid_only", False), ("verification_failed", True)])
+def test_models_that_refuse_never_stop_a_job(store, tmp_path, monkeypatch, why, stopped):
+    """Twenty full models are a reason to ask the next one. Eight jobs went to a person for it."""
+    monkeypatch.chdir(tmp_path)
+    supervisor, job_id, _ = make_supervisor(store, tmp_path, LeaseManager(store))
+    cfg = {"max_runtime_s": 10**12, "no_progress_s": 10**12, "max_fallthroughs": 20, "max_attempts": 30,
+           "max_requeue_loops": 10, "stuck_queued_s": 10**12}
+    for index in range(40):
+        store.append_event(job_id, "ATTEMPT_STARTED", {"native_id": f"m{index}", "attempt_id": str(index)})
+        store.append_event(job_id, "ROUTE_FALLTHROUGH", {"native_id": f"m{index}", "classification": why})
+    for _ in range(12):
+        store.append_event(job_id, "CAPACITY_REQUEUE", {"attempts": 5, "worked": 5 if stopped else 0})
+    for state in ("running", "queued"):
+        store.execute("UPDATE jobs SET state=? WHERE id=?", (state, job_id))
+        job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+        assert (supervisor._watchdog_check_job(job, iso_to_epoch(job["updated_at"]), cfg) is not None) == stopped
