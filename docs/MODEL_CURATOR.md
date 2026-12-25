@@ -1639,6 +1639,9 @@ recorded session ids. OpenCode session behavior is unchanged.
   after that the model is asked again, just in case. A job does not wait for one, it goes on to the next model.
   They cover every model on that account. `freepi`, `duckai` and `ollama-cloud` are separate
   accounts even though OpenCode reaches them.
+- **A provider that keeps refusing** ends the run after its third refusal in a row (a few seconds), for workers and
+  reviewers alike. OpenCode itself would ask eleven times, two minutes and more, and has no setting for that.
+  The next model takes the session over.
 - **The watchdog's runtime limit** counts from the start of the current run, not from submission.
 - **Task files** retry an item whose job failed or needed a human, up to `CURATOR_TASK_FILE_MAX_RETRIES` times
   (default 2). The retry keeps the worktree and is told why the last run stopped. After that the item is

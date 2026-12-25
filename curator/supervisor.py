@@ -3753,7 +3753,15 @@ class Supervisor:
                     dedupe=f"heartbeat:{job_id}:{int(now) // self.config.heartbeat_s}",
                 )
                 last_heartbeat = now
+            self._until_next_look(handle)
+
+    def _until_next_look(self, handle: Any) -> None:
+        """Wait for the next look at a run, but no longer than it lasts: the next model starts at once."""
+        if handle is None or self.sleep is not time.sleep:
             self.sleep(self.config.poll_s)
+            return
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            handle.wait(timeout=self.config.poll_s)
 
     def _settle_interrupted(self, job: dict[str, Any], state: AttemptState, handle: Any) -> bool:
         """Wait until the interrupted session stops being a writer.

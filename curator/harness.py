@@ -314,24 +314,64 @@ def subprocess_runner(
             handle.seek(0)
             stdout = handle.read()
         return CommandResult(list(argv), proc.returncode, stdout, stderr or "")
-    proc = subprocess.Popen(
-        argv,
-        cwd=cwd,
-        stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=job_env,
-        start_new_session=True,
-    )
-    _nice_process(proc)
-    try:
-        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_process_group(proc)
-        proc.communicate()
-        raise
-    return CommandResult(list(argv), proc.returncode, stdout or "", stderr or "")
+    with tempfile.TemporaryFile() as told:
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=told,
+            text=True,
+            env=job_env,
+            start_new_session=True,
+        )
+        _nice_process(proc)
+        if argv[1:2] == ["run"]:
+            _end_when_refused(proc, told.fileno(), lambda: _kill_process_group(proc))
+        try:
+            stdout, _unused_stderr = proc.communicate(input=stdin_text, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            proc.communicate()
+            raise
+        told.seek(0)
+        stderr = told.read().decode("utf-8", "replace")
+    return CommandResult(list(argv), proc.returncode, stdout or "", stderr)
+
+
+#: OpenCode asks a provider that refuses eleven times, for two minutes and more, and has no setting for it.
+#: 350 runs lost 25 hours that way in two days (Dec 2026). Twice again helps over a hiccup; after that the
+#: next model does the work.
+_REFUSED_AGAIN = re.compile(r"retrying \(attempt (\d+)\)")
+REFUSALS_BEFORE_NEXT = 3
+_REFUSAL_POLL_S = 1.0
+
+
+def refused_for_good(output: str) -> bool:
+    """True when the last thing a run said is that its provider refused once more."""
+    lines = [line for line in STRIP_ANSI.sub("", output).splitlines() if line.strip()]
+    said = _REFUSED_AGAIN.search(lines[-1]) if lines else None
+    return said is not None and int(said.group(1)) >= REFUSALS_BEFORE_NEXT
+
+
+def _end_when_refused(proc: subprocess.Popen[Any], output_fd: int, end: Callable[[], None]) -> None:
+    """Watch what a run writes to a file, and call ``end`` once its provider refuses for good."""
+    fd = os.dup(output_fd)
+    begun_at = os.fstat(fd).st_size
+
+    def watch() -> None:
+        try:
+            while proc.poll() is None:
+                size = os.fstat(fd).st_size
+                start = max(begun_at, size - 4096)
+                if size > start and refused_for_good(os.pread(fd, size - start, start).decode("utf-8", "replace")):
+                    end()
+                    return
+                time.sleep(_REFUSAL_POLL_S)
+        finally:
+            os.close(fd)
+
+    threading.Thread(target=watch, name="refusal-watch", daemon=True).start()
 
 
 class RunHandle:
@@ -739,12 +779,15 @@ class OpenCodeClient:
     ) -> CommandResult:
         begun = time.time()
         try:
-            return self.runner(
+            result = self.runner(
                 [self.binary, "run", "--auto", "-m", model, *(["-s", session_id] if session_id else [])],
                 cwd=cwd,
                 stdin_text=prompt,
                 timeout=timeout,
             )
+            if result.returncode != 0 and refused_for_good(result.stderr):
+                self._end_what_began(begun, session_id, cwd)
+            return result
         except subprocess.TimeoutExpired:
             # Only the client is gone. The service works on, asks its model again every few minutes
             # and even goes on after a restart: five given-up reviews kept loading other local
@@ -769,7 +812,9 @@ class OpenCodeClient:
             # Continue an existing session on this model (throttle rotation).
             argv += ["-s", session_id]
         job_env = _job_env()
-        with open(log_path, "ab") if log_path else contextlib.nullcontext(subprocess.DEVNULL) as handle:
+        begun = time.time()
+        # Readable too: the watch for refusals reads what the run says.
+        with open(log_path, "a+b") if log_path else contextlib.nullcontext(subprocess.DEVNULL) as handle:
             proc = subprocess.Popen(
                 argv,
                 cwd=cwd,
@@ -781,6 +826,14 @@ class OpenCodeClient:
                 env=job_env,
             )
             _nice_process(proc)  # below the API server
+            if not isinstance(handle, int):
+
+                def end() -> None:
+                    # The client alone is not enough: the service would go on asking.
+                    self._end_what_began(begun, session_id, cwd)
+                    _kill_process_group(proc)
+
+                _end_when_refused(proc, handle.fileno(), end)
             # Hand the prompt over beside the run: a worker that is slow to start
             # must neither lose part of a long prompt nor hold up the supervisor.
             threading.Thread(target=_feed_prompt, args=(proc, prompt), daemon=True).start()
