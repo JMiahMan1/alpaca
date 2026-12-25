@@ -6422,13 +6422,13 @@ class LLMModelBenchmark:
                 {
                     k: v
                     for k, v in r.items()
-                    if k not in ("tries_results", "score_median", "score_best")
+                    if k not in ("tries_results", "code_score_median", "code_score_best")
                 }
             )
             for r in all_test_results
         ]
-        base["score_median"] = median_score
-        base["score_best"] = float(max(scores)) if scores else 0.0
+        base["code_score_median"] = median_score
+        base["code_score_best"] = float(max(scores)) if scores else 0.0
         base["score"] = int(median_score)
         base["code_score"] = float(statistics.median(code_scores)) if code_scores else 0.0
         base["success"] = base["score"] >= 50

@@ -46,12 +46,15 @@ class TestBenchmarkTriesAggregation:
         for i, expected in enumerate(per_try_scores):
             assert base["tries_results"][i]["score"] == expected
             assert "tries_results" not in base["tries_results"][i]
-            assert "score_median" not in base["tries_results"][i]
+            assert "code_score_median" not in base["tries_results"][i]
+            assert "code_score_best" not in base["tries_results"][i]
 
         median_score = float(statistics.median(per_try_scores))
         assert base["score"] == int(median_score)
-        assert base["score_median"] == median_score
-        assert base["score_best"] == float(max(per_try_scores))
+        assert base["code_score_median"] == median_score
+        assert base["code_score_best"] == float(max(per_try_scores))
+        assert "score_median" not in base
+        assert "score_best" not in base
         assert base["success"] == (base["score"] >= 50)
         assert base["functional_pass"] == base["success"]
 
@@ -63,7 +66,7 @@ class TestBenchmarkTriesAggregation:
         test = {"id": "test_fail", "type": "code"}
         all_test_results = self._scored_tries(bm, test, [(40, 0.5), (30, 0.5), (50, 0.5)])
         base = LLMModelBenchmark._aggregate_tries(all_test_results, "code")
-        assert base["score"] == int(base["score_median"])
+        assert base["score"] == int(base["code_score_median"])
         assert base["success"] == (base["score"] >= 50)
 
     def test_no_circular_reference(self, bm):
