@@ -47,8 +47,8 @@ def seed_work_store(store) -> None:
             "INSERT INTO jobs (id, repo_id, worktree, state, created_at, updated_at, title,"
             " plan_item, project, commits_on_finish, lines_added_on_finish, lines_removed_on_finish,"
             " files_changed_on_finish, work_seconds_on_finish, work_excluded_shas_json)"
-            " VALUES (?, 'local', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL)",
-            (job_id, worktree, state_ok, created_at, created_at, title, project,
+            " VALUES (?, 'local', ?, 'done', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL)",
+            (job_id, worktree, created_at, created_at, title, project,
              None if stats is None else stats.get("commits"),
              None if stats is None else stats.get("lines_added"),
              None if stats is None else stats.get("lines_removed"),
@@ -56,7 +56,6 @@ def seed_work_store(store) -> None:
              None if stats is None else stats.get("work_seconds")),
         )
 
-    state_ok = "done"
     seq = [0]
 
     def add_event(job_id, etype, payload, when):
@@ -70,9 +69,9 @@ def seed_work_store(store) -> None:
     def add_review(job_id, decision, when, note=None):
         evidence = json.dumps({"note": note}) if note else None
         store.execute(
-            "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at)"
-            " VALUES (?, 1, ?, ?, ?)",
-            (job_id, decision, evidence, when),
+            "INSERT INTO reviews (job_id, round, decision, diff_sha, reviewer_route_id, findings_path, ci_evidence_json, created_at)"
+            " VALUES (?, 1, ?, ?, ?, ?, ?, ?)",
+            (job_id, decision, None, None, None, evidence, when),
         )
 
     def add_attempt(attempt_id, job_id, route_id, started, ended):

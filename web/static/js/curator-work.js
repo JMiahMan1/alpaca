@@ -119,8 +119,7 @@
     function linesDisplay(row) {
         const total = linesTotal(row);
         const unknown = Number((row && row.lines_added_unknown) || 0) + Number((row && row.lines_removed_unknown) || 0);
-        if (total === null && unknown > 0) return 'unknown';
-        if (total === null) return '0';
+        if (total === null) return 'unknown';
         const base = total.toLocaleString('en-US');
         if (unknown > 0) return `${base} (${unknown} unknown)`;
         return base;
@@ -256,46 +255,6 @@
         return 'unknown';
     }
 
-    function statDelta(key, row, prev) {
-        if (!row) return { text: 'no previous period', cls: 'work-delta-none' };
-        if (key === 'lines') return linesDelta(row, prev);
-        if (key === 'hours') {
-            const cur = row.model_work_seconds;
-            const before = prev ? prev.model_work_seconds : null;
-            return fmtHoursDelta(cur, before);
-        }
-        const field = key === 'features' ? 'features_finished' : 'jobs_finished';
-        const cur = row[field];
-        const before = prev ? prev[field] : null;
-        if (cur === null || cur === undefined || before === null || before === undefined) {
-            return { text: 'no previous period', cls: 'work-delta-none' };
-        }
-        return fmtDelta(Number(cur) - Number(before));
-    }
-
-    function summaryCard(title, periodRow, prevRow) {
-        const card = el('section', 'work-summary-card');
-        card.appendChild(el('p', 'work-summary-label', title));
-        const stats = [
-            { key: 'features', label: 'Finished features' },
-            { key: 'jobs', label: 'Jobs' },
-            { key: 'lines', label: 'Lines' },
-            { key: 'hours', label: 'Model hours' },
-        ];
-        const grid = el('div', 'work-summary-grid');
-        stats.forEach((s) => {
-            const item = el('div', 'work-stat');
-            item.appendChild(el('div', 'work-stat-value', statDisplay(s.key, periodRow)));
-            item.appendChild(el('div', 'work-stat-label', s.label));
-            const delta = statDelta(s.key, periodRow, prevRow);
-            const deltaEl = el('div', `work-delta ${delta.cls}`, delta.text);
-            item.appendChild(deltaEl);
-            grid.appendChild(item);
-        });
-        card.appendChild(grid);
-        return card;
-    }
-
     function renderSummary(container) {
         const wrap = el('div', 'work-summary');
         if (state.summaryError) {
@@ -336,7 +295,7 @@
             const item = el('div', 'work-stat');
             item.appendChild(el('div', 'work-stat-value', statDisplay(s.key, periodRow)));
             item.appendChild(el('div', 'work-stat-label', s.label));
-            const delta = statDeltaFromChange(s.key, periodRow, change);
+            const delta = deltaFromChange(s.key, periodRow, change);
             const deltaEl = el('div', `work-delta ${delta.cls}`, delta.text);
             item.appendChild(deltaEl);
             grid.appendChild(item);
@@ -345,7 +304,7 @@
         return card;
     }
 
-    function statDeltaFromChange(key, row, change) {
+    function deltaFromChange(key, row, change) {
         if (!row) return { text: 'no previous period', cls: 'work-delta-none' };
         if (!change) return { text: 'no previous period', cls: 'work-delta-none' };
         if (key === 'lines') {
@@ -621,16 +580,18 @@
         }
         if (by === 'day') {
             // "2026-12-24" -> "Dec 24"
-            const d = new Date((period.period_start || '') + '');
-            if (!Number.isNaN(d.getTime())) {
-                return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+            // Parse as UTC to avoid timezone offset issues; YYYY-MM-DD is the label.
+            const m = label.match(/(\d{4}-\d{2}-\d{2})/);
+            if (m) {
+                const d = new Date(m[1] + 'T00:00:00Z');
+                if (!Number.isNaN(d.getTime())) return d.toLocaleDateString([], { month: 'short', day: 'numeric', timeZone: 'UTC' });
             }
             return label.slice(5);
         }
         // "week of 2026-12-22" -> "Dec 22"
-        const m = label.match(/(\d{4}-\d{2}-\d{2})/);
-        if (m) {
-            const d = new Date(m[1] + 'T00:00:00Z');
+        const m2 = label.match(/(\d{4}-\d{2}-\d{2})/);
+        if (m2) {
+            const d = new Date(m2[1] + 'T00:00:00Z');
             if (!Number.isNaN(d.getTime())) return d.toLocaleDateString([], { month: 'short', day: 'numeric', timeZone: 'UTC' });
         }
         return label.replace('week of ', '');

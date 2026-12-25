@@ -30,10 +30,8 @@ def harness():
 
 @pytest.fixture(scope="module")
 def browser():
-    import os
-    browser_path = os.environ.get("CHROMIUM_PATH", "/app/data/curator/ms-playwright/chromium-1259/chrome-linux64/chrome")
     with sync_playwright() as p:
-        chromium = p.chromium.launch(executable_path=browser_path)
+        chromium = p.chromium.launch()
         yield chromium
         chromium.close()
 
