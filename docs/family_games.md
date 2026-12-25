@@ -83,6 +83,50 @@ This document covers the family game hub, Checkers, Jubilee!, and the TV party g
 - **Ids on screens are public.** A player's own id authorises their actions, so snapshots carry `public_id(room, pid)` only and tell each phone which one is `you`. Host actions must name the host; `/next` carries the screen it was tapped on (`expect`) and is ignored if the room has already moved on.
 - **Room snapshots never carry credentials.** An earlier version stored the HA URL + token on the room and serialized it to every phone; `test_room_snapshots_never_carry_tv_credentials` keeps it out.
 
+## TV home page and webOS app (`arcade/app.py` `/tv-home`, `scripts/build_webos_app.py`)
+
+### `/tv-home` page
+
+`GET /tv-home` in `arcade/app.py` serves a TV home page meant to be left open on a TV:
+
+- With no game running it shows a waiting screen: what can be played (Parable Party and Jubilee!) and a code to scan with a phone - the QR at `/api/tv-home/join.svg` points at the arcade's own address (`_public_base_url()`, also returned as `join_url` by `GET /api/tv-home/rooms`). Only when no join URL can be resolved (or the QR cannot be served) does it fall back to the text "Code: unknown".
+- As soon as exactly one room is active the page opens that game's TV page by itself in a full-screen iframe - `/tv/<code>` for a Parable Party room, `/jubilee/tv/<code>` for a Jubilee room (each room carries a `game` field from the rooms endpoint) - and goes back to waiting when that game ends.
+- More than one active room while idle: a list to choose from with the arrow keys and OK (Enter).
+- A room that appears while a game is already open never hides the running game; the list is only shown once the game ends or the back key (461) returns to waiting. If the open room ends while exactly one other remains, that one opens by itself.
+- It recovers by itself after the network was away: a failed poll keeps whatever is on screen and the next poll re-syncs.
+- Sizes as in `party_tv.html`: the stage sits on a 17.778rem x 10rem 16:9 frame and the script sets the root font-size to a tenth of the largest 16:9 frame the screen holds (`sizeFrame`, on load and resize), so a 4:3 or portrait screen letterboxes instead of reflowing. Plain ES5 JavaScript (no optional chaining, no `:has`, no arrow functions).
+- Template: `arcade/templates/tv_home.html`. Route: `tv_home_page()`. Pinned by `tests/test_tv_home.py` (idle QR, auto-open, Jubilee page path, second room keeps the game open, ended room returns to waiting).
+
+### Building and installing the webOS app
+
+`scripts/build_webos_app.py` builds an installable `.ipk` file in plain Python, without LG's tools. The argument is the arcade server's address (the page inside opens `/tv-home` on it):
+
+```
+WEBOS_SERVER_ADDR=http://localhost:5001 python scripts/build_webos_app.py
+```
+or:
+```
+python scripts/build_webos_app.py http://localhost:5001
+```
+
+The `.ipk` is a real ar archive (`!<arch>` magic, 60-byte headers: debian-binary, control.tar.gz, data.tar.gz), built deterministically (fixed mtimes, so building twice gives the same bytes). `control` says `Architecture: all` and `Version: 1.0.0`, the same version as `appinfo.json`.
+
+`data.tar.gz` holds the webOS layout:
+
+- `usr/palm/applications/com.alpaca.familygames/appinfo.json`: type `web`, resolution `1920x1080`, `handlesRelaunch: true`, `disableBackHistoryAPI: true`, `version` and `vendor` set, `icon: icon.png` and `largeIcon: largeIcon.png`
+- `usr/palm/applications/com.alpaca.familygames/index.html`: opens the server's `/tv-home` in a full-screen frame as soon as a probe picture answers. The probe is an `<img>` of the arcade's join QR (`/api/tv-home/join.svg`), since an app page has no web origin and an XHR would be refused by CORS. While the server cannot be reached it shows "Cannot reach server." with a "Try again" link and retries by itself every 15 s. Launch parameters are read from `webOSSystem.launchParams` (JSON text) at start and from `event.detail` at `webOSRelaunch`; only addresses of the configured server are opened.
+- `usr/palm/applications/com.alpaca.familygames/icon.png` (80x80) and `largeIcon.png` (130x130): drawn by the script with Pillow (LG takes PNG only)
+- `usr/palm/packages/com.alpaca.familygames/packageinfo.json`: app id, `loc_name`, `package_type: app`, vendor, version
+
+Installing on webOS via Developer Mode:
+
+1. Enable Developer Mode on the LG TV (Settings > General > About This TV > OK five times > Developer Mode app).
+2. Connect over the network: `ares-setup-device --add webos-tv <TV_IP>` (port `9922`).
+3. Set the device to user `prisoner` (the webOS Developer Mode account).
+4. Extend the Developer Mode time limit; if it expires, LG removes the app.
+5. Install: `ares-install --device webos-tv data/family-games.ipk`
+6. Launch: `ares-launch --device webos-tv com.alpaca.familygames`
+
 ## Family/party error gotchas (selected)
 
 | Symptom | Cause | Fix |

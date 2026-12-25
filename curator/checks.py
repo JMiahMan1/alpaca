@@ -487,6 +487,8 @@ def _report_field(report: Any, name: str, default: Any) -> Any:
 
 
 _RUNS_TESTS = re.compile(r"(?i)test|spec|jest|mocha|playwright|cypress|gradle")
+#: Their arguments may well be test files: `ruff check tests/test_a.py`.
+_RUNS_NONE = re.compile(r"(?i)\b(ruff|eslint|tsc|mypy|pyright|prettier|markdownlint\S*|py_compile|git)\b")
 
 
 def detect_test_failure_in_report(report: Any) -> list[str]:
@@ -503,7 +505,7 @@ def detect_test_failure_in_report(report: Any) -> list[str]:
     test_counts = _report_field(report, "test_counts", {}) or {}
     for cmd, count in test_counts.items():
         # A command that runs no tests has none that passed: `git diff --check` is not a failure.
-        if count == 0 and not isinstance(count, bool) and _RUNS_TESTS.search(str(cmd)):
+        if count == 0 and not isinstance(count, bool) and _RUNS_TESTS.search(str(cmd)) and not _RUNS_NONE.search(str(cmd)):
             flags.append(f"test_counts.{cmd}: 0 passed")
 
     # Check remaining_issues for failure phrases (only the explicit ones)

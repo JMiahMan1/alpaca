@@ -93,7 +93,15 @@ from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
 from .store import Store, env_flag, epoch_to_iso, iso_to_epoch, record_route_failure, utc_now_iso
 from .supervisor import Supervisor, SupervisorConfig, resolve_step_size, worker_report_path
-from .turned_back import TurnedBackMixin, diagnosis_at, has_new_approach, stop_at, turned_back_counts
+from .turned_back import (
+    TurnedBackMixin,
+    diagnosis_at,
+    has_new_approach,
+    only_small_remarks,
+    small_remarks_were_sent,
+    stop_at,
+    turned_back_counts,
+)
 from .work import (
     WorkTallyMixin,
     _parse_work_iso,
@@ -3819,28 +3827,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             return None
 
         if verdict["verdict"] == "approved":
-            round_number = self._next_review_round(job_id)
-            summary = verdict.get("summary") or ""
-            note = f"[AI reviewed by {reviewer_model}] {summary}"
-            self.store.execute(
-                "INSERT INTO reviews (job_id, round, decision, diff_sha, reviewer_route_id, ci_evidence_json, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (job_id, round_number, "ai_reviewed_committed", commit_sha, reviewer_route_id,
-                 json.dumps({"note": note}), utc_now_iso()),
-            )
-            self.store.append_event(
-                job_id,
-                "AI_REVIEW_APPROVED",
-                {"reviewer_model": reviewer_model, "summary": summary, "commit_sha": commit_sha,
-                 "seconds": verdict.get("seconds")},
-            )
-            self._set_state_done(job_id)
-            return {
-                "status": "approved",
-                "reviewer_model": reviewer_model,
-                "summary": summary,
-                "commit_sha": commit_sha,
-            }
+            return self._approve_by_review(job_id, reviewer_model, reviewer_route_id, verdict, commit_sha)
 
         # Issues found (or an AI rejection, which is handled the same way):
         # record the findings and queue a fixup when allowed. Only a person's
@@ -3852,6 +3839,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         note = f"[AI review by {reviewer_model} - {len(issues)} issue(s)] {summary} | " + "; ".join(
             f"[{i.get('severity')}] {i.get('file')}: {i.get('detail')}" for i in issues
         )
+        asked_already = only_small_remarks(verdict) and small_remarks_were_sent(self.store, job_id)
         round_number = self._next_review_round(job_id)
         self.store.execute(
             "INSERT INTO reviews (job_id, round, decision, diff_sha, reviewer_route_id, ci_evidence_json, created_at)"
@@ -3865,10 +3853,29 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             {"reviewer_model": reviewer_model, "verdict": verdict["verdict"], "summary": summary, "issues": issues,
              "seconds": verdict.get("seconds"), "commit_sha": commit_sha},
         )
+        if asked_already and approval_counts(self, job, reviewer_route or {}):
+            # The author had its turn at them. They stay on the record; a finished job does not wait for them.
+            return self._approve_by_review(job_id, reviewer_model, reviewer_route_id, {
+                **verdict, "summary": f"Good, with small remarks left: {summary}"}, commit_sha)
         return self._after_findings(
             job, reviewer_model, {**verdict, "issues": issues, "summary": summary}, commit_sha,
             auto_fixup=auto_fixup, max_fixup_rounds=max_fixup_rounds, on_queue_fixup=on_queue_fixup, review_dir=review_dir,
         )
+
+    def _approve_by_review(self, job_id: str, reviewer_model: str, reviewer_route_id: str, verdict: dict[str, Any],
+                           commit_sha: str) -> dict[str, Any]:
+        summary = verdict.get("summary") or ""
+        self.store.execute(
+            "INSERT INTO reviews (job_id, round, decision, diff_sha, reviewer_route_id, ci_evidence_json, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (job_id, self._next_review_round(job_id), "ai_reviewed_committed", commit_sha, reviewer_route_id,
+             json.dumps({"note": f"[AI reviewed by {reviewer_model}] {summary}"}), utc_now_iso()),
+        )
+        self.store.append_event(job_id, "AI_REVIEW_APPROVED", {
+            "reviewer_model": reviewer_model, "summary": summary, "commit_sha": commit_sha, "seconds": verdict.get("seconds"),
+        })
+        self._set_state_done(job_id)
+        return {"status": "approved", "reviewer_model": reviewer_model, "summary": summary, "commit_sha": commit_sha}
 
     def _after_findings(
         self,
@@ -3886,6 +3893,10 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         job_id, worktree = str(job["id"]), str(job.get("worktree") or "")
         issues, summary = verdict.get("issues") or [], verdict.get("summary") or ""
         turned_back = turned_back_counts(self.store, worktree).get(worktree, 0)
+        small = only_small_remarks(verdict) and not small_remarks_were_sent(self.store, job_id)
+        if small:
+            # Serious faults came down to small ones: that is getting done, not going round.
+            turned_back = 0
         if auto_fixup and turned_back >= stop_at():
             return self._stop_going_round(job, reviewer_model, turned_back, issues)
         looks = auto_fixup and on_queue_fixup is not None and turned_back >= diagnosis_at()
@@ -3902,7 +3913,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 # A diagnosis is a new start with a smaller piece of work.
                 prior_rounds = 0 if payload.get("diagnosis") else max(prior_rounds, int(payload.get("fixup_round") or 0))
 
-        if auto_fixup and prior_rounds < max_fixup_rounds and on_queue_fixup is not None and worktree:
+        if auto_fixup and (small or prior_rounds < max_fixup_rounds) and on_queue_fixup is not None and worktree:
             fixup_round = prior_rounds + 1
             brief_path_out = str(Path(worktree) / ".curator-reports" / f"fixup-round-{fixup_round}.md")
             write_fixup_brief(job, reviewer_model, verdict, brief_path_out)
@@ -3918,6 +3929,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                     "fixup_round": fixup_round,
                     "issues": issues,
                     "brief": brief_path_out,
+                    "small": small,
                 },
             )
             on_queue_fixup(job, brief_path_out, fixup_round)
