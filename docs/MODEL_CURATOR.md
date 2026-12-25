@@ -1577,7 +1577,7 @@ When an attempt commits work but post-commit verification fails, the supervisor
 already gives the same session a bounded in-session fix-up (existing behavior).
 If the failure still remains and the attempt falls through to another route, the
 supervisor now counts post-commit verification failures per commit. After
-`CURATOR_MAX_VERIFICATION_FAILURES` failures for the same commit (default 2,
+`CURATOR_MAX_VERIFICATION_FAILURES` failures for the same commit (default 5,
 minimum 1), it stops rerouting to more models, marks the job `needs_human`, and
 emits durable `VERIFICATION_FAILED` and `VERIFICATION_CIRCUIT_BREAKER` events
 with the verification reasons, commit, count, and limit. `ROUTE_FALLTHROUGH`

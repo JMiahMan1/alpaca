@@ -143,8 +143,9 @@ MAX_LOOP_STEERS = 2
 # Post-commit verification failures for the same commit before the job stops
 # routing to more models. A fix-up is only useful when the model can act on the
 # reason; repeating it across routes burns time (Dec 2026: 14 attempts, 44 min).
-# Configurable so operators can tighten or relax it without code changes.
-_DEFAULT_MAX_VERIFICATION_FAILURES = 2
+# Several models get their turn before a person is asked: with 2, one weak model
+# that forgot to commit a file stopped 15 jobs in four days.
+_DEFAULT_MAX_VERIFICATION_FAILURES = 5
 
 
 def max_verification_failures() -> int:
