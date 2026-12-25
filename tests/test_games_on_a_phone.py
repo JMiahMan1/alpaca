@@ -16,7 +16,11 @@ GAMES = [p.name for p in sorted(SOURCE.iterdir()) if (p / "game.html").is_file()
 
 
 @pytest.fixture
-def client():
+def client(tmp_path, monkeypatch):
+    for module in (family, arcade_app):
+        monkeypatch.setattr(module, "ARCADE_DIR", tmp_path)
+        monkeypatch.setattr(module, "GAMES_DIR", tmp_path / "games")
+    monkeypatch.setattr(family, "STATE_FILE", tmp_path / "family.json")
     family.sync()
     for name in GAMES:
         family.set_state(f"family-{name}", "published")
