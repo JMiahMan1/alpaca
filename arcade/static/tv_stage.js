@@ -230,24 +230,28 @@
   /* ---------- emoji ----------
      Some TVs (webOS 5, older Samsungs) have no colour emoji font and draw a box. Measured once: if a
      smiley comes out without colour, every emoji a stage shows becomes its picture in /static/twemoji. */
-  var EMOJI_IMAGES = (function () {
-    if (/[?&]emoji=img/.test(location.search)) return true;
-    if (/[?&]emoji=font/.test(location.search)) return false;
+  var pictured = {}, probe = null, FORCE = (/[?&]emoji=(img|font)/.exec(location.search) || [])[1];
+  /* Asked for each emoji by itself: an older TV has a smiley and a house in colour, but a box for the robot. */
+  function needsPicture(m) {
+    if (/^[\u2713\u2714\u2718]\ufe0f?$/.test(m)) return false;  // plain ticks and crosses, in the text's own colour
+    if (pictured[m] !== undefined) return pictured[m];
+    if (FORCE) return (pictured[m] = FORCE === "img");
+    var need = false;
     try {
-      var c = document.createElement("canvas");
-      c.width = c.height = 24;
-      var x = c.getContext("2d");
-      if (!x || !x.getImageData) return false;
-      x.textBaseline = "top";
-      x.font = "20px sans-serif";
-      x.fillText("\ud83d\ude00", 0, 0);
-      var d = x.getImageData(0, 0, 24, 24).data;
+      if (!probe) { probe = document.createElement("canvas"); probe.width = probe.height = 24; probe = probe.getContext("2d"); }
+      probe.clearRect(0, 0, 24, 24);
+      probe.textBaseline = "top";
+      probe.font = "20px sans-serif";
+      probe.fillText(m, 0, 0);
+      var d = probe.getImageData(0, 0, 24, 24).data;
+      need = true;
+      // Any pixel that is not grey was drawn by a colour font; a few emoji are black or white in every font.
       for (var i = 0; i < d.length; i += 4) {
-        if (d[i + 3] > 40 && (Math.abs(d[i] - d[i + 1]) > 40 || Math.abs(d[i + 1] - d[i + 2]) > 40)) return false;
+        if (d[i + 3] > 40 && (Math.abs(d[i] - d[i + 1]) > 12 || Math.abs(d[i + 1] - d[i + 2]) > 12)) { need = false; break; }
       }
-      return true;
-    } catch (e) { return false; }
-  })();
+    } catch (e) { need = false; }
+    return (pictured[m] = need);
+  }
   var EMOJI_RE = /(?:\ud83c[\udde6-\uddff]){2}|(?:[\u2300-\u23ff\u2460-\u27bf\u2b00-\u2bff]|[\ud83c-\ud83e][\udc00-\udfff])\ufe0f?(?:\u200d(?:[\u2600-\u27bf]|[\ud83c-\ud83e][\udc00-\udfff])\ufe0f?)*(?:\ud83c[\udffb-\udfff])?/g;
   function emojiFile(seq) {
     var cps = [], zwj = false;
@@ -264,17 +268,49 @@
     return cps.join("-");
   }
   function emojify(html) {
-    if (!EMOJI_IMAGES || !html) return html;
+    if (!html) return html;
     var parts = String(html).split(/(<[^>]*>)/);
     for (var i = 0; i < parts.length; i++) {
       if (parts[i].charAt(0) === "<") continue;  // only text, never inside a tag
       parts[i] = parts[i].replace(EMOJI_RE, function (m) {
-        return '<img class="emo" alt="" src="/static/twemoji/' + emojiFile(m) + '.svg" onerror="this.style.display=\'none\'">';
+        return needsPicture(m) ? '<img class="emo" alt="' + m + '" src="/static/twemoji/' + emojiFile(m) + '.svg" onerror="TVStage.noPicture(this)">' : m;
       });
     }
     return parts.join("");
   }
   S.emojify = emojify;
+  /* We have no picture of it: the sign itself again, and never another try. */
+  S.noPicture = function (img) {
+    pictured[img.alt] = false;
+    if (img.parentNode) img.parentNode.replaceChild(document.createTextNode(img.alt), img);
+  };
+  /* Whatever a page writes on the screen: a sign this TV cannot draw becomes its picture. */
+  function pictures(node) {
+    var kids, i, html, box;
+    if (node.nodeType === 3) {
+      if (!node.parentNode || node.parentNode.namespaceURI !== "http://www.w3.org/1999/xhtml" || !EMOJI_RE.test(node.data)) return;
+      EMOJI_RE.lastIndex = 0;
+      html = emojify(S.esc(node.data));
+      if (html.indexOf("<img") < 0) return;
+      box = document.createElement("div");
+      box.innerHTML = html;
+      while (box.firstChild) node.parentNode.insertBefore(box.firstChild, node);
+      node.parentNode.removeChild(node);
+    } else if (node.nodeType === 1 && !/^(script|style|svg|textarea)$/i.test(node.nodeName)) {
+      kids = [].slice.call(node.childNodes);
+      for (i = 0; i < kids.length; i++) pictures(kids[i]);
+    }
+  }
+  function watchPictures() {
+    var style = document.createElement("style");
+    style.textContent = "img.emo{width:1.05em;height:1.05em;vertical-align:-.15em;margin:0 .04em}";
+    document.head.insertBefore(style, document.head.firstChild);
+    pictures(document.body);
+    new MutationObserver(function (list) {
+      for (var i = 0; i < list.length; i++) for (var k = 0; k < list[i].addedNodes.length; k++) pictures(list[i].addedNodes[k]);
+    }).observe(document.body, { childList: true, subtree: true });
+  }
+  if (document.body) watchPictures(); else document.addEventListener("DOMContentLoaded", watchPictures);
   S.emojiFile = emojiFile;
 
   /* ---------- sound: synthesized, the TV is the room's speaker ---------- */

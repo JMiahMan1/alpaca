@@ -3099,9 +3099,9 @@ def _year_of_jubilee(room: dict[str, Any]) -> None:
 #: roll (plus the hop time per space) before its next step, and this long
 #: after passing the turn. Taken all at once, several computer turns landed in
 #: one TV update: every piece jumped together and only the last roll showed.
-AI_PACE_AFTER_ROLL_S = 2.4
+AI_PACE_AFTER_ROLL_S = 3.7
 AI_PACE_PER_SPACE_S = 0.3
-AI_PACE_AFTER_TURN_S = 1.0
+AI_PACE_AFTER_TURN_S = 1.7
 #: When the computer plays at that pace: "watched" -- whenever a TV shows the
 #: room or a person is at the table (so everyone sees each computer player
 #: roll its own dice) -- or "tv" (only with a TV; the tests play at once).
@@ -3203,12 +3203,15 @@ def _maybe_ai_unlocked(room: dict[str, Any]) -> bool:
                     room["ai_next_at"] = now + AI_PACE_AFTER_TURN_S
                     return True
             elif not room["rolled"] or room["bonus_roll"]:
+                card_before = (room.get("last_card") or {}).get("n")
                 _do_roll(room, cur)
                 progressed = True
                 if paced:
                     lr = room.get("last_roll") or {}
                     spaces = int(lr.get("d1") or 0) + int(lr.get("d2") or 0)
                     room["ai_next_at"] = now + AI_PACE_AFTER_ROLL_S + AI_PACE_PER_SPACE_S * spaces
+                    if (room.get("last_card") or {}).get("n") != card_before:
+                        room["ai_next_at"] += CARD_READ_SECONDS + FLY_SECONDS
                     return True
             else:
                 if not standin:
@@ -3259,15 +3262,28 @@ def _space_snapshot(room: dict[str, Any], index: int) -> dict[str, Any]:
 
 #: From a piece's new place being known to its first hop: time for
 #: every screen to hear of it, and for the dice to land before the piece sets off.
-WALK_LEAD_SECONDS = 1.0
+WALK_LEAD_SECONDS = 1.3
+#: One hop of a walk, a card being read before it sends the piece on, and that flight: as the screens play them.
+HOP_SECONDS = 0.28
+CARD_READ_SECONDS = 3.2
+FLY_SECONDS = 0.9
 
 
 def _walk_at(room: dict[str, Any], now: float) -> float:
     """When the latest walk begins, by the server's clock. The TV and the phones all play a walk
     against this moment, so a piece is on the same tile everywhere at the same time."""
     places = [p["position"] for p in room["players"]]
-    if room.get("walk_places") != places:
+    roll, card = (room.get("last_roll") or {}).get("n"), (room.get("last_card") or {}).get("n")
+    before = room.get("walk_places")
+    if before != places or room.get("walk_roll", roll) != roll:
         room["walk_places"], room["walk_at"] = places, now + WALK_LEAD_SECONDS
+        thrown = roll is not None and room.get("walk_roll", roll) != roll
+        dice = int(room["last_roll"].get("d1") or 0) + int(room["last_roll"].get("d2") or 0) if thrown else 0
+        moved = before is not None and len(before) == len(places) and before != places
+        drawn = room.get("walk_card", card) != card
+        # Nobody is asked to decide before the dice lie still, the piece has arrived and the card is read.
+        room["act_at"] = room["walk_at"] + (HOP_SECONDS * dice if moved else 0) + (CARD_READ_SECONDS + FLY_SECONDS if drawn else 0) if thrown else now
+    room["walk_roll"], room["walk_card"] = roll, card
     return float(room["walk_at"])
 
 
@@ -3435,6 +3451,7 @@ def _snapshot_unlocked(room: dict[str, Any], player_id: Any = None, stage: bool 
         "bankruptcies": int(room["bankruptcies"]),
         "server_time": now,
         "walk_at": _walk_at(room, now),
+        "act_at": float(room.get("act_at") or 0),
         "updated_at": room["updated_at"],
     }
 
