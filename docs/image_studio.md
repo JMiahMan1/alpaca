@@ -104,3 +104,14 @@ bash /app/curator/curator-studio.sh picture --size 896x1152 --model "Qwen-Image-
 The prompt names both lines of text in exact capitals; reading the result back gives
 "GARDEN DAY" and "SATURDAY 9 AM" spelled exactly. The drawing took about 5 minutes
 (297 seconds). The saved file was resized to 700x900 and kept below 200 KB.
+
+## Stopping a picture
+
+A picture is made only as long as somebody waits for it. When the caller closes the connection, or the
+page's **Stop** button is pressed, or the page is closed, the request leaves the line. A drawing that has
+begun is stopped the same way as when somebody speaks to the house: the picture model leaves the cards.
+Loading a model is never broken off halfway. The same holds for songs.
+
+A program that closes its connection needs nothing else. One behind another server can send
+`X-Stop-Name: <name>` with its request and stop it with `POST /admin/stop/<name>`; the request then answers
+with status 499.

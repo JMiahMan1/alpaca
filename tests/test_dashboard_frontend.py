@@ -1764,6 +1764,7 @@ process.stdout.write('visibility follows the motion type');
 
 SLICE_RECIPE_A = _slice("    const sdRecipe = { recipes: [],", "/** Downscale oversized JPEG/PNG sources in-browser")
 SLICE_RECIPE_B = _slice("    const sdRecipeBtn = document.getElementById('sd-recipe-btn');", "    if (sdEditBtn) {")
+SLICE_ASK_FOR_PICTURE = _slice("    // Ask for a picture, with a Stop button", "    function resolveSdSeed(rawValue) {")
 
 RECIPE_STATUS = {
     # This fixture must mirror the proxy's real catalogue, because the panel
@@ -2356,8 +2357,42 @@ globalThis.fetch = async (url, opts) => {
   SENT.push({ url: String(url), body: opts && opts.body, headers: opts && opts.headers });
   return { ok: true, json: async () => ({ data: [{ b64_json: 'AAAA' }], seed: 7 }) };
 };
+globalThis.window = { addEventListener() {}, removeEventListener() {} };
 """
+        + SLICE_ASK_FOR_PICTURE
     )
+
+
+def test_stop_ends_the_request_and_so_does_leaving_the_page():
+    """Without it the cards drew on for minutes for a picture nobody would see."""
+    out = _run_js_async(
+        _submit_prelude(),
+        """
+const button = mkEl(); const listeners = {}; let shown = null, answer; const beacons = [];
+button.after = (el) => { shown = el; el.remove = () => { shown = null; }; };
+globalThis.window = { addEventListener: (e, fn) => { listeners[e] = fn; }, removeEventListener: (e) => { delete listeners[e]; } };
+Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { sendBeacon: (u) => beacons.push(u) } });
+globalThis.fetch = (url, opts) => {
+  SENT.push({ url: String(url), opts });
+  return String(url).startsWith('/api/stop/') ? Promise.resolve({ ok: true }) : new Promise((done) => { answer = done; });
+};
+""",
+        """
+const waiting = askForPicture('/api/sd/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' } }, button);
+const { headers } = SENT[0].opts;
+assert.equal(headers['Content-Type'], 'application/json');
+listeners.pagehide();
+await shown.__handlers.click();
+assert.equal(SENT[1].url, '/api/stop/' + headers['X-Stop-Name']);
+assert.deepEqual(beacons, ['/api/stop/' + headers['X-Stop-Name']]);
+answer({ ok: false, status: 499 });
+assert.equal((await waiting).status, 499);
+assert.equal(shown, null, 'the Stop button stays after the picture');
+assert.deepEqual(Object.keys(listeners), []);
+process.stdout.write('ok');
+""",
+    )
+    assert out.strip().endswith("ok")
 
 
 def test_the_submit_sends_the_recipe_id_and_positional_roles():
