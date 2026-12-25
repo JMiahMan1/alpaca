@@ -22,6 +22,8 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB_STATIC = ROOT / "web" / "static"
@@ -222,8 +224,6 @@ def harness_html() -> str:
 
 def build_relay(curator_port: int):
     """The FastAPI app: the page, the real static assets, and the API relay."""
-    from starlette.responses import HTMLResponse, JSONResponse
-    from starlette.staticfiles import StaticFiles
 
     app = FastAPI()
 

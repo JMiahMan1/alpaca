@@ -293,8 +293,10 @@
         const grid = el('div', 'work-summary-grid');
         stats.forEach((s) => {
             const item = el('div', 'work-stat');
-            item.appendChild(el('div', 'work-stat-value', statDisplay(s.key, periodRow)));
-            item.appendChild(el('div', 'work-stat-label', s.label));
+            // "664 (2 unknown)": the number stays big, the remark goes to the small line.
+            const shown = /^(.*?)(?: \((\d+ unknown)\))?$/.exec(statDisplay(s.key, periodRow));
+            item.appendChild(el('div', 'work-stat-value', shown[1]));
+            item.appendChild(el('div', 'work-stat-label', shown[2] ? `${s.label}, ${shown[2]}` : s.label));
             const delta = deltaFromChange(s.key, periodRow, change);
             const deltaEl = el('div', `work-delta ${delta.cls}`, delta.text);
             item.appendChild(deltaEl);
