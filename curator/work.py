@@ -62,10 +62,12 @@ def _project_of_removed_folder(worktree: str, known: Iterable[str]) -> str:
 
     Folders are named after the repository they came from (``<project>-<task>``),
     so only a project that another folder proves to exist can match. The longest
-    name wins. 'unknown' when none does, or when the folder still is a checkout.
-    A folder that only has leftovers in it (reports, caches) counts as cleaned up.
+    name wins. 'unknown' when none does, or when the folder is still there.
+    A folder with Curator's own reports and no checkout is what a clean-up left behind.
     """
-    if not worktree or Path(worktree, ".git").exists():
+    place = Path(worktree)
+    left_over = (place / ".curator-reports").is_dir() and not (place / ".git").exists()
+    if not worktree or (place.exists() and not left_over):
         return "unknown"
     folder = Path(worktree).name.lower()
     matches = [name for name in known if name != "unknown" and (folder + "-").startswith(name.lower() + "-")]

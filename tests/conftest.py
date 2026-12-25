@@ -194,3 +194,14 @@ def every_local_model_may_be_used(monkeypatch):
     for name in ("curator.supervisor", "curator.reviewer"):
         if name in sys.modules:
             monkeypatch.setattr(sys.modules[name], "household_chat_models", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _own_temp_folder(tmp_path_factory, monkeypatch):
+    """Review folders are named after the job, and many tests use the same job name.
+
+    Side by side they deleted each other's folder, and the review then saw an empty change.
+    """
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path_factory.mktemp("temp")))

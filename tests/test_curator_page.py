@@ -941,3 +941,14 @@ assert.deepEqual(c.answeringProviders(status), { answering: 1, free: 2 });
 assert.deepEqual(c.answeringProviders(null), { answering: 0, free: 0 });
 """
     )
+
+
+def test_only_a_job_that_curator_stopped_waits_for_a_person():
+    run_node(
+        """
+const groups = c.reviewGroups([{ job_id: 'a', state: 'awaiting_review' }, { job_id: 'b', state: 'needs_human' }, { job_id: 'c', state: 'failed' }]);
+assert.deepEqual(groups.person.map((r) => r.job_id), ['b', 'c']);
+assert.deepEqual(groups.curator.map((r) => r.job_id), ['a']);
+assert.deepEqual(c.reviewGroups(null), { person: [], curator: [] });
+"""
+    )

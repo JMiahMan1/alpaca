@@ -3494,6 +3494,8 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             repo_dir=repo_dir,
             checks=checks,
         )
+        if context["unreadable"]:
+            raise RuntimeError(f"git could not read commit {commit_sha}, so there is nothing to judge")
         prompt = build_review_prompt({**context, "lessons": lessons})
         if room and str(reviewer_route.get("privacy_class") or "") == "local" and len(prompt) // 3 + 2000 > room:
             # About 3 characters a token for code, and room for the answer: the proxy would only refuse it.
@@ -4101,6 +4103,10 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 commit_sha=commit_sha,
                 repo_dir=effective_repo_dir,
             )
+            if ctx["unreadable"]:
+                # Nobody may judge, let alone approve, a change that git could not show.
+                self._emit_ai_review_fallback(job_id, "", "unreadable", f"git could not read commit {commit_sha}")
+                return {"status": "no_diff_available", "reviewer_model": None}
             if not ctx["diff"] and not has_worktree_commit:
                 return {"status": "no_diff_available", "reviewer_model": None}
 

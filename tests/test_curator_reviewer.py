@@ -1688,3 +1688,28 @@ def test_writer_and_reviewer_are_told_about_reformatted_files():
 
     assert "Never run a formatter" in AUTONOMY_NOTE
     assert "differ only in layout" in build_review_prompt({"brief": "b", "lessons": "LESSONS"}).split("## Brief")[0]
+
+
+def test_a_change_that_git_cannot_read_is_never_judged(tmp_path, monkeypatch):
+    import curator.api as api_mod
+    import curator.probes as probes
+    import curator.reviewer as reviewer_mod
+
+    store = make_store(tmp_path)
+    wt = init_worktree(tmp_path / "wt")
+    base = git_head(wt)
+    commit_file(wt, "change.txt", "changed\n", "change it")
+    job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=str(wt))
+    store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
+    route = FakeRoute("reviewer-one--q4_k_m", rating=9.0)
+    monkeypatch.setattr(api_mod, "rank_reviewer_routes", lambda curator, job, *, limit=MAX_REVIEWER_ATTEMPTS: [route])
+    asked = []
+    monkeypatch.setattr(probes, "harness_executor", lambda harness, cwd: lambda *a: asked.append(a) or "{}")
+    monkeypatch.setattr(reviewer_mod, "_run_git", lambda *a, **k: "")
+
+    result = CuratorAPI(store, harness=FakeHarness(worktree=str(wt))).ai_review_job(job_id, auto_fixup=False)
+
+    assert result["status"] == "no_diff_available"
+    assert asked == []
+    said = [e["payload"] for e in store.events(job_id) if e["type"] == "AI_REVIEW_FALLBACK"]
+    assert "git could not read" in str(said)
