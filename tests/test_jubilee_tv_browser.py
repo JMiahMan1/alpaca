@@ -107,6 +107,33 @@ def test_a_roll_moves_the_piece_along_and_shows_where_it_landed(arcade_server, b
         assert landed_on["name"] in page.inner_text("#tv-land")
 
 
+def test_a_card_that_sends_a_piece_on_lets_it_walk_first_and_then_fly(arcade_server, browser):
+    """The piece vanished here and stood there; now it walks the dice, the card is read, it flies and lands."""
+    _, base = arcade_server
+    code, _pid = _room()
+    page = browser.new_page(viewport={"width": 960, "height": 540})
+    page.goto(f"{base}/jubilee/tv/{code}")
+    page.wait_for_selector(".tvZoom > svg text", timeout=8000)
+    page.evaluate("""() => {
+        window.__at = [];
+        const tok = document.querySelector('.tvTok');
+        (function loop() { const m = new DOMMatrix(getComputedStyle(tok).transform); window.__at.push([m.e, m.f]); requestAnimationFrame(loop); })();
+    }""")
+    with jubilee._lock:
+        room = jubilee._rooms[code]
+        me = room["players"][0]
+        room["last_roll"] = {"d1": 3, "d2": 4, "doubles": False, "n": 900}
+        room["last_card"] = {"n": 900, "deck": "scripture", "seat": 0, "player": me["name"], "quote": "Go up", "ref": "", "effect": "Go to the New Jerusalem"}
+        me["position"], room["updated_at"] = 39, time.time()
+    page.wait_for_selector("#tv-land.on", timeout=12000)
+    assert jubilee.SPACES[39]["name"] in page.inner_text("#tv-land")
+    path = page.evaluate("() => window.__at")
+    board = page.evaluate("() => { const r = document.querySelector('.tvZoom').getBoundingClientRect(); return [r.width, r.height]; }")
+    assert min(x for x, _ in path) < board[0] * 0.5, "it walked the seven places the dice said first"
+    middle = [1 for x, y in path if board[0] * 0.3 < x < board[0] * 0.8 and board[1] * 0.15 < y < board[1] * 0.75]
+    assert len(middle) > 3, "it flew over the board"
+
+
 def test_a_lost_connection_says_reconnecting_instead_of_game_over(arcade_server, browser):
     server, base = arcade_server
     code, _ = _room()

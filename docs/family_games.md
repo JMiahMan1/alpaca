@@ -44,6 +44,20 @@ This document covers the family game hub, Checkers, Jubilee!, and the TV party g
 - **Robustness:** `applyState` ignores a snapshot for any room but the current one (a poll in flight when the player left used to be drawn over the next room) and draws each part in its own try/catch, so one error cannot leave a board without its action bar. Phone script errors are posted to `/api/jubilee/client_error` and appear in `docker logs alpaca-arcade` as `[jubilee client error]`. Leaving clears the card reveal, any sheet and the action bar. A TV with no room, or whose room has ended, follows the newest live Jubilee room (`GET /api/jubilee/rooms?live=1`) instead of sitting on "Game over".
 - Fixed with the specials: guests' phones stayed on the waiting room after the host started; the phone end card never appeared (`applyState` set `endedShown` before `showEnd` checked it); computer-only turns never checked the round limit. `tests/test_jubilee_features.py` covers the specials.
 
+## What the three TV games share
+
+Checkers, Jubilee! and Parable Party use one base, so another game joins by adding a line to `arcade/tv_games.py` and a page built on `static/tv_stage.js`.
+
+- **Told at once.** A screen asks `/api/<game>/rooms/<code>/changes?since=<revision>` and is answered the moment the room differs, so the TV and the phones move together. Walking pieces start at an instant the server names, on every screen's clock.
+- **Coming back.** A game that has begun takes nobody new (Parable Party still seats late players), but its own people always come back: with the same phone by themselves, with another phone by tapping their name. Rules (`arcade/presence.py`):
+  - A seat can be taken back only when its phone has been silent for `TAKE_BACK_SECONDS` (90). Nobody can take the seat of somebody who is connected.
+  - Somebody who already plays at the table cannot take a second seat.
+  - The seat gets a new private id, so the phone it left is told "Your seat is on another phone now" and can play no more.
+- **Sounds.** Each piece walks with its own sound (`static/steps.js`); long walks get softer and sounds repeated soon after one another are quieter.
+- **The screen stays on.** A game page says that it is being played; the LG app then answers "no" when the TV asks to start its screensaver, Samsung and other browsers use their own call. The menu alone lets the screen rest.
+- **Slow TVs.** LG gets a light look (`html.lowfx`): only moves and fades, no filters or blurred shadows. `?lowfx=0` and `?lowfx=1` force it.
+- **Address in the QR code.** `ARCADE_PUBLIC_URL` is the address phones can open from anywhere. Without it the code holds the address the TV itself used.
+
 ## Party games on the TV (`arcade/party.py`, `/tv`, SharedLLM `tv_stage`)
 
 - **The TV runs the game's stage page; it is never sent audio or a picture of it.** `/tv/<CODE>` (`arcade/templates/party_tv.html`) is a hands-free big-screen view: it polls the room as the stage (`?stage=1`), shows the join QR (`/api/party/rooms/<code>/join.svg` -> `/join/<code>`), and plays the Alpaca TTS announcer on the TV's speakers. Bare `/tv` follows whichever room is active. It is ES5 + XHR + flexbox on purpose: TV browsers are years behind phones.

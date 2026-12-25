@@ -118,6 +118,7 @@
   .tvFrame .players.many .plr .ring { width: .44rem; height: .44rem; font-size: .26rem; flex: 0 0 auto; }
   .tvFrame .players.many .plr .nm { font-size: .26rem; }
   .tvFrame .players.many .plr .st { font-size: .24rem; }
+  .tvFrame .players.many .plr .tag { display: inline-block; font-size: .2rem; margin-left: .06rem; }
   .fCard { background: rgba(255,255,255,.06); border: .02rem solid rgba(255,255,255,.12); border-radius: .16rem; padding: .1rem .12rem; }
   .fPot { font-size: .5rem; font-weight: 900; color: var(--mint); font-variant-numeric: tabular-nums; line-height: 1.1; }
   .fBank { font-size: .26rem; font-weight: 800; color: #e9e4ff; }
@@ -129,7 +130,7 @@
   .fJoin { margin-top: auto; display: flex; flex-direction: column; align-items: center; text-align: center; font-size: .24rem; font-weight: 700; color: var(--dim); }
   .fJoin img { display: none; width: 1.7rem; height: 1.7rem; background: #fff; border-radius: .14rem; padding: .08rem; box-sizing: border-box; margin-bottom: .06rem; }
   .fJoin .code { font-size: .38rem; color: var(--gold2); letter-spacing: .12em; }
-  .players.many + .fJoin.on img { width: 1.15rem; height: 1.15rem; } .players.many + .fJoin.on .code { display: none; }
+  .players.many + .fJoin.on img { width: .9rem; height: .9rem; } .players.many + .fJoin.on { line-height: 1.1; } .players.many + .fJoin.on .code { display: none; }
   .fJoin.on img { display: block; } .fJoin.on span { color: #fff8e7; } .fJoin.on span b { display: block; font-size: .3rem; color: var(--gold2); }
   /* The middle of the board: a scene, as on the phone. */
   .tvCenter { position: absolute; box-sizing: border-box; overflow: hidden; color: #fff8e7; }
@@ -616,7 +617,7 @@
   function walkSeconds() {
     var ms = 0, now = window.performance && performance.now ? performance.now() : 0;
     if (board && board.tokens) for (var seat in board.tokens) {
-      var t = board.tokens[seat], left = t.queue.length * HOP_MS + (t.dur ? Math.max(0, t.dur - (now - t.start)) : t.queue.length ? Math.max(0, (t.next || 0) - now) : 0);
+      var t = board.tokens[seat], left = t.queue.reduce(function (sum, q) { return sum + (typeof q === "object" ? q.wait + FLY_MS : HOP_MS); }, 0) + (t.dur ? Math.max(0, t.dur - (now - t.start)) : t.queue.length ? Math.max(0, (t.next || 0) - now) : 0);
       if (left > ms) ms = left;
     }
     return ms / 1000;
@@ -1465,19 +1466,27 @@
     board.tokens[p.seat] = t;
     return t;
   }
+  /* A queue holds the places to walk to one by one, and {fly: place} where a card or the Dungeon sends
+     the piece straight across the board: it walks what the dice say, the card is read, then it flies. */
+  var FLY_MS = 900, movedByCard = null;
+  function placeOf(q) { return typeof q === "object" ? q.fly : q; }
   function moveTokens(room) {
+    var lc = room.last_card, lr = room.last_roll, drawn = lc && lc.n != null && lc.n !== movedByCard ? lc : null;
+    if (drawn) movedByCard = lc.n;
     for (var s = 0; s < room.players.length; s++) {
       var p = room.players[s], t = tokenFor(p);
       t.g.style.display = p.bankrupt ? "none" : "";
-      var target = p.position, last = t.queue.length ? t.queue[t.queue.length - 1] : Math.round(t.shown);
+      var target = p.position, last = t.queue.length ? placeOf(t.queue[t.queue.length - 1]) : t.dur ? t.to : Math.round(t.shown);
       if (target === last) continue;
       var steps = (target - last + 40) % 40;
       if (!t.dur && !t.queue.length) {
         var from = TV.clock.at(room.walk_at), now = performance.now();
         t.next = Math.abs(from - now) < 4000 ? from : now;
       }
-      if (steps > 0 && steps <= 12) { for (var k = 1; k <= steps; k++) t.queue.push((last + k) % 40); }
-      else { t.queue = []; t.shown = target; t.dur = 0; }   // the Dungeon, a card: straight there
+      var walk = steps, dice = lr ? (lr.d1 || 0) + (lr.d2 || 0) : 0, card = drawn && drawn.seat === p.seat;
+      if (card && dice && steps !== dice) walk = dice; else if (steps > 12) walk = p.in_jail && dice && (last + dice) % 40 === 30 ? dice : 0;
+      for (var k = 1; k <= walk; k++) t.queue.push((last + k) % 40);
+      if (walk !== steps) t.queue.push({ fly: target, wait: card ? 1500 : 250 });
     }
     kick();
   }
@@ -1521,7 +1530,8 @@
   }
   window.addEventListener("resize", function () { if (board) board.W = 0; kick(); });
   function shift(el, to) { if (el.__at !== to) { el.__at = to; el.style.transform = to; } }
-  function nextHop(t) { t.step = t.dur || t.wasMoving ? (t.step || 0) + 1 : 0; t.from = t.shown; t.to = t.queue.shift(); t.start = t.next; t.dur = HOP_MS; }
+  function nextHop(t) { t.step = t.dur || t.wasMoving ? (t.step || 0) + 1 : 0; t.from = t.shown; var q = t.queue.shift();
+    t.fly = typeof q === "object"; t.to = placeOf(q); t.start = t.next + (t.fly ? q.wait : 0); t.dur = t.fly ? FLY_MS : HOP_MS; }
   function tick(now) {
     var busy = false;
     if (board) {
@@ -1539,15 +1549,16 @@
         if (!t.dur && t.queue.length && now >= t.next) nextHop(t);
         var pos = t.shown, lift = 0;
         if (t.dur) {
-          var k = Math.min(1, (now - t.start) / t.dur);
+          var k = Math.max(0, Math.min(1, (now - t.start) / t.dur));
           var e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;   // ease in-out
-          pos = t.from + e * (((t.to - t.from) + 40) % 40);
-          lift = RM ? 0 : Math.sin(Math.PI * k) * 44;
+          pos = t.fly ? (k < 0.5 ? t.from : t.to) : t.from + e * (((t.to - t.from) + 40) % 40);
+          lift = RM ? 0 : Math.sin(Math.PI * k) * (t.fly ? 150 : 44);
           moving = true;
         }
         var key = Math.round(pos) % 40;
         places[key] = (places[key] || 0) + 1;
         var n = places[key] - 1, pt = pathPoint(pos);
+        if (t.dur && t.fly) { var fa = pathPoint(t.from), fb = pathPoint(t.to); pt = { x: fa.x + (fb.x - fa.x) * e, y: fa.y + (fb.y - fa.y) * e, ix: fa.ix + (fb.ix - fa.ix) * e, iy: fa.iy + (fb.iy - fa.iy) * e }; }
         var at40 = tileGeom(key), crowd = 0;
         for (var o in board.tokens) if (Math.round(board.tokens[o].shown) % 40 === key) crowd += 1;
         // Alone it stands in the middle of its place; company lines up beside it, never over a name.
@@ -1565,7 +1576,7 @@
         t.wasMoving = !!(t.dur || t.queue.length);
         if (t.wasMoving) busy = true;
         shift(t.body, "translate3d(0," + (-lift * uy).toFixed(1) + "px,0)");
-        shift(t.shadow, "translate3d(0,0,0) scale(" + (1 - lift / 90).toFixed(2) + ")");
+        shift(t.shadow, "translate3d(0,0,0) scale(" + (1 - Math.min(0.6, lift / 90)).toFixed(2) + ")");
       }
       if (moving) busy = true;
       if (camera(now)) busy = true;
@@ -1595,6 +1606,7 @@
   /* A log line short enough for the screen: a card draw keeps only what the
      card does (the card itself, big in the middle, shows the verse). */
   function brief(line) {
+    if (/^The game begins/.test(String(line))) return "The game begins!";  // everybody is on the left already
     var m = /^(.*?) draws \u2014 (.*)$/.exec(String(line || ""));
     if (!m) return line;
     var t = m[2].replace(/\s*\([^()]+\)\s*$/, "").replace(/\u201c[^\u201d]+\u201d/g, "").replace(/^[\s\u2014-]+|[\s\u2014-]+$/g, "");
