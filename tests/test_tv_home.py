@@ -68,18 +68,16 @@ def test_tv_home_no_rooms(page, arcade_server):
 
 
 def test_tv_home_with_party_room(page, arcade_server):
-    """With one active Parable Party room, the room code should appear."""
+    """With one active Parable Party room, the page auto-opens it."""
     from arcade import party
 
     result = party.create_or_join_room(name="test-player", initials="TP")
     code = result["room"]["code"]
     try:
         page.goto(arcade_server + "/tv-home")
-        page.wait_for_selector("#room-list li")
-        codes = page.locator("#room-list li").all_inner_texts()
-        code_clean = "".join(c for c in code if c.isalnum()).upper()[:8]
-        found = any(code_clean in c for c in codes)
-        assert found, f"Expected room code {code_clean} in {codes}"
+        # Auto-open navigates to the party TV page.
+        page.wait_for_selector("#game")
+        assert page.locator("#game").is_visible()
     finally:
         with contextlib.suppress(Exception):
             party.end_room(code, admin=True)
@@ -123,7 +121,9 @@ def test_tv_home_ended_room(page, arcade_server):
     code = result["room"]["code"]
     try:
         page.goto(arcade_server + "/tv-home")
-        page.wait_for_selector("#room-list li")
+        # Single room auto-opens to the game page.
+        page.wait_for_selector("#game")
+        assert page.locator("#game").is_visible()
 
         # End the room - the poll should auto-return to waiting without reload.
         party.end_room(code, admin=True)
