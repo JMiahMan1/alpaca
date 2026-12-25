@@ -27,7 +27,6 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import httpx
-import psutil
 
 from context_awareness import estimate_prompt_tokens, resolve_context_window, turn_budget
 
@@ -4367,6 +4366,7 @@ class LLMModelBenchmark:
 
         async def _sample_loop(self):
             while self.active:
+                import psutil
                 ram = psutil.virtual_memory().percent
                 if ram > self.peak_ram_pct:
                     self.peak_ram_pct = ram
