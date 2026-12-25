@@ -2257,6 +2257,49 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             "comparison": comparison,
         }
 
+    def model_ratings(
+        self,
+        *,
+        period: str = "all",
+        kind: str = "all",
+    ) -> dict[str, Any]:
+        """Read-only model ratings over a period.
+
+        Per-model: output tokens per second, median time to finish a job,
+        finished jobs, share of work accepted without fixes (accuracy),
+        share finished with all checks passing (completeness), confirmed
+        reviewer findings, and an all-round score. Plus the best writer,
+        reviewer, fastest, and all-round model. ``kind`` selects a single
+        winner category (writer, reviewer, fastest, allround) or ``all``
+        for all four.
+
+        One query per table, not one per model. Read-only: it never writes.
+        Unknown values are reported as ``"unknown"``, never zero.
+        """
+        from .model_stats import (
+            MIN_JOBS_TO_WIN,
+            model_stats,
+            period_days,
+            winners,
+        )
+
+        period_days(period)  # validate, raises ValueError on a bad period
+        if kind not in ("all", "writer", "reviewer", "fastest", "allround"):
+            raise ValueError(
+                f"unknown kind: {kind!r} (use all, writer, reviewer, fastest, allround)"
+            )
+        stats = model_stats(self.store, period=period)
+        result: dict[str, Any] = {
+            "period": period,
+            "count": len(stats),
+            "min_jobs_to_win": MIN_JOBS_TO_WIN,
+            "models": [st.as_dict() for st in stats.values()],
+        }
+        all_winners = winners(stats)
+        result["winners"] = all_winners if kind == "all" else {kind: all_winners[kind]}
+        # Read-only surface: never expose the raw unknown sentinel as a number.
+        return result
+
     # ------------------------------------------------- monitoring overview
 
     def _job_report(self, job: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
