@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 import threading
 import xml.dom.minidom
 from pathlib import Path
@@ -143,3 +145,18 @@ def test_leaving_and_ending_a_party_are_behind_one_small_button():
     # Alone there is nobody to leave behind; with others only the host ends it for all, and never at one tap.
     assert "humansOf(r).length <= 1" in menu and "r.you_are_host" in menu and "dataset.sure" in menu
     assert "stream_delay" in menu
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+@pytest.mark.parametrize("name", GAMES)
+def test_every_script_of_a_game_can_be_read_by_a_browser(name, tmp_path):
+    """One word a browser does not know (TypeScript, a stray bracket) and the whole game stays blank."""
+    scripts = re.findall(r"<script(?![^>]*\bsrc=)([^>]*)>(.*?)</script>", family.build_html(name), re.S)
+    assert scripts
+    for number, (kind, script) in enumerate(scripts):
+        if "json" in kind:
+            continue
+        file = tmp_path / f"{number}.{'mjs' if 'module' in kind else 'js'}"
+        file.write_text(script, encoding="utf-8")
+        checked = subprocess.run(["node", "--check", str(file)], capture_output=True, text=True, timeout=30)
+        assert checked.returncode == 0, checked.stderr[:600]

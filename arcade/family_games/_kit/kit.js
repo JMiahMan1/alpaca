@@ -989,6 +989,7 @@
       exit: canLeave ? exitGame : null,
       sheet: openSheet,
       onTap,
+      oneTapOnce,
       run,
       start: startRun,
       gameOver,
