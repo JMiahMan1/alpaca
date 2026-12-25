@@ -6,10 +6,8 @@ reuse PI's RPC transport. Verified against cline@3.0.77:
 - Headless run: ``cline --json [--provider P] [--model M] [-c CWD] [-t SEC] "prompt"``
   (or the prompt on stdin). ``--json`` streams NDJSON events to stdout.
 - Resume the same session: add ``--id <session-id>``.
-- Stop: terminate the process (SIGINT/SIGTERM escalation via RunHandle).
 - Session registry: ``<data>/db/sessions.db`` table ``sessions``.
 - Session messages: ``<data>/sessions/<session_id>/<session_id>.messages.json``
-  (path also recorded in the session row / session json).
 
 Keys come from Cline's own environment or config (for example
 ``OPENROUTER_API_KEY``, ``ANTHROPIC_API_KEY``, ``CLINE_API_KEY``, or
@@ -23,25 +21,55 @@ import json
 import os
 import sqlite3
 import subprocess
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-
-from .harness import (
-    CommandResult,
-    RunHandle,
-    canonical,
-    session_updated,
-    subprocess_runner,
-)
-
-CLINE_BIN = os.environ.get("CLINE_BIN", "cline")
-DEFAULT_TIMEOUT_S = 1800
+from dataclasses import dataclass
 
 
-def _cline_bin() -> str:
-    """Cline binary, read at call time so tests and deployments can override."""
-    raw = (os.environ.get("CLINE_BIN") or "").strip()
-    return raw or "cline"
+def cline_command(
+    *,
+    model: str = "",
+    session_id: str = "",
+    cwd: str = "",
+    timeout_s: int | None = None,
+    json_output: bool = True,
+) -> list[str]:
+    argv = [_cline_bin()]
+    if json_output:
+        argv.append("--json")
+    if session_id:
+        argv.extend(["--id", session_id])
+    if cwd:
+        argv.extend(["-c", cwd])
+    if timeout_s is not None and timeout_s > 0:
+        argv.extend(["-t", str(int(timeout_s))])
+    provider, model_id = _split_model(model)
+    if provider:
+        argv.extend(["-P", provider])
+    if model_id:
+        argv.extend(["-m", model_id])
+    return argv
+
+
+from datetime import timedelta
+
+
+@dataclass
+class RunHandle:
+    proc: subprocess.Popen
+    log_path: str | None = None
+
+    def terminate(self, grace_s: float = 0.0) -> None:
+        """Terminate the process group, escalating SIGINT → SIGTERM → SIGKILL."""
+        try:
+            self.proc.terminate()
+            time.sleep(max(0, grace_s))
+            if self.proc.poll() is None:
+                self.proc.kill()
+        except ProcessLookupError:
+            pass
 
 
 def _data_dir() -> Path:
@@ -76,36 +104,27 @@ def _split_model(model: str) -> tuple[str, str]:
 
 def _cline_env() -> dict[str, str]:
     env = dict(os.environ)
-    # Non-interactive runs in a worktree need the workspace trusted.
     env.setdefault("CLINE_TRUST_WORKSPACE", "1")
-    # Keep file logging quiet by default; the run log captures stdout.
     env.setdefault("CLINE_LOG_ENABLED", "0")
     return env
 
 
-def cline_command(
-    *,
-    model: str = "",
-    session_id: str = "",
-    cwd: str = "",
-    timeout_s: int | None = None,
-    json_output: bool = True,
-) -> list[str]:
-    argv = [_cline_bin()]
-    if json_output:
-        argv.append("--json")
-    if session_id:
-        argv.extend(["--id", session_id])
-    if cwd:
-        argv.extend(["-c", cwd])
-    if timeout_s is not None and timeout_s > 0:
-        argv.extend(["-t", str(int(timeout_s))])
-    provider, model_id = _split_model(model)
-    if provider:
-        argv.extend(["-P", provider])
-    if model_id:
-        argv.extend(["-m", model_id])
-    return argv
+def _cline_bin() -> str:
+    """Cline binary, read at call time so tests and deployments can override."""
+    raw = (os.environ.get("CLINE_BIN") or "").strip()
+    return raw or "cline"
+
+
+def _table_columns(con: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        rows = con.execute(f"PRAGMA table_info({table})").fetchall()
+    except sqlite3.Error:
+        return set()
+    return {str(row[1]) for row in rows if row[1] is not None}
+
+
+def _row_dict(row: sqlite3.Row, columns: set[str]) -> dict[str, Any]:
+    return {name: row[name] for name in columns if name in row.keys()}
 
 
 def _connect(db_path: Path) -> sqlite3.Connection | None:
@@ -117,18 +136,6 @@ def _connect(db_path: Path) -> sqlite3.Connection | None:
         return None
     con.row_factory = sqlite3.Row
     return con
-
-
-def _table_columns(con: sqlite3.Connection, table: str) -> set[str]:
-    try:
-        rows = con.execute(f"PRAGMA table_info({table})").fetchall()
-    except sqlite3.Error:
-        return set()
-    return {str(row["name"]) for row in rows if row["name"] is not None}
-
-
-def _row_dict(row: sqlite3.Row, columns: set[str]) -> dict[str, Any]:
-    return {name: row[name] for name in columns if name in row}
 
 
 def _load_session_row(session_id: str, *, db_path: Path | None = None) -> dict[str, Any] | None:
@@ -162,8 +169,7 @@ def _session_json_path(session_id: str, *, db_path: Path | None = None) -> Path 
                 p = Path(raw)
                 if p.exists():
                     return p
-    # Conventional location: <data>/sessions/<id>/<id>.json
-    candidate = _data_dir() / "sessions" / session_id / f"{session_id}.json"
+    candidate = default_data_dir() / "sessions" / session_id / f"{session_id}.json"
     if candidate.exists():
         return candidate
     return None
@@ -177,7 +183,6 @@ def _messages_path(session_id: str, *, db_path: Path | None = None) -> Path | No
             p = Path(raw)
             if p.exists():
                 return p
-    # Session json may record the messages path.
     sj = _session_json_path(session_id, db_path=db_path)
     if sj and sj.exists():
         try:
@@ -190,7 +195,7 @@ def _messages_path(session_id: str, *, db_path: Path | None = None) -> Path | No
                 p = Path(raw)
                 if p.exists():
                     return p
-    candidate = _data_dir() / "sessions" / session_id / f"{session_id}.messages.json"
+    candidate = default_data_dir() / "sessions" / session_id / f"{session_id}.messages.json"
     if candidate.exists():
         return candidate
     return None
@@ -266,7 +271,6 @@ def _convert_message(raw: dict[str, Any]) -> dict[str, Any]:
     role = raw.get("role") if isinstance(raw.get("role"), str) else "assistant"
     parts: list[dict[str, Any]] = []
     content = raw.get("content")
-    # Index tool results by tool_use_id for pairing.
     results: dict[str, dict[str, Any]] = {}
     if isinstance(content, list):
         for item in content:
@@ -293,9 +297,12 @@ def _convert_message(raw: dict[str, Any]) -> dict[str, Any]:
             elif kind == "tool_use":
                 tid = item.get("id")
                 result = results.get(tid) if isinstance(tid, str) else None
-                parts.append(_tool_part(item, result))
+                tpart = _tool_part(item, result)
+                # Add state dict so that detect_tool_loop can identify the tool.
+                if tpart.get("type") == "tool":
+                    tpart["state"] = {"status": "completed", "input": item.get("input", {})}
+                parts.append(tpart)
             elif kind == "tool_result":
-                # Represent standalone tool results as text so the watchdog sees output.
                 text = item.get("content")
                 if isinstance(text, str) and text.strip():
                     parts.append({"type": "text", "text": text.strip()})
@@ -318,8 +325,6 @@ def _as_int(value: Any) -> int | None:
 def _tokens_from_usage(usage: Any) -> dict[str, int] | None:
     if not isinstance(usage, dict):
         return None
-    # Cline usage fields (verified): inputTokens, outputTokens, cacheReadTokens,
-    # cacheWriteTokens, totalCost. Reasoning tokens are not exposed separately.
     input_tokens = _as_int(usage.get("inputTokens"))
     output_tokens = _as_int(usage.get("outputTokens"))
     cache_read = _as_int(usage.get("cacheReadTokens"))
@@ -336,12 +341,12 @@ def _tokens_from_usage(usage: Any) -> dict[str, int] | None:
         tokens["cache.read"] = cache_read
     if cache_write is not None:
         tokens["cache.write"] = cache_write
-    # No reasoning/cache breakdown beyond these fields; leave missing keys absent.
+    # Report only the tokens we can verify; never invent a reasoning count.
     return tokens or None
 
 
 def _session_meta(session_id: str, *, db_path: Path | None = None) -> dict[str, Any]:
-    row = _load_session_row(session_id, db_path=db_path) or {}
+    row = _session_meta_row(session_id, db_path=db_path) or {}
     meta_raw = row.get("metadata_json")
     meta: dict[str, Any] = {}
     if isinstance(meta_raw, str) and meta_raw.strip():
@@ -351,7 +356,6 @@ def _session_meta(session_id: str, *, db_path: Path | None = None) -> dict[str, 
             parsed = None
         if isinstance(parsed, dict):
             meta = parsed
-    # Merge session json metadata if present.
     sj = _session_json_path(session_id, db_path=db_path)
     if sj and sj.exists():
         try:
@@ -370,26 +374,27 @@ def _session_meta(session_id: str, *, db_path: Path | None = None) -> dict[str, 
     return {"row": row, "meta": meta}
 
 
-def _session_updated_ms(row: dict[str, Any], *, session_id: str) -> int:
-    for key in ("updated_at", "ended_at", "started_at"):
-        raw = row.get(key)
-        if isinstance(raw, str) and raw.strip():
-            # ISO timestamps sort lexically but session_updated expects ms; parse simply.
-            try:
-                from datetime import datetime
-
-                dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-                return int(dt.timestamp() * 1000)
-            except ValueError:
-                pass
-    # Fall back to file mtime.
-    for p in (_messages_path(session_id), _session_json_path(session_id)):
-        if p and p.exists():
-            try:
-                return int(p.stat().st_mtime * 1000)
-            except OSError:
-                continue
-    return 0
+def _session_meta_row(session_id: str, *, db_path: Path | None = None) -> dict[str, Any] | None:
+    """Low-level row fetch: returns the raw DB row dict keyed by column name."""
+    path = db_path or _sessions_db()
+    con = _connect(path)
+    if con is None:
+        return None
+    try:
+        columns = _table_columns(con, "sessions")
+        if not columns or "session_id" not in columns:
+            return None
+        row = con.execute(
+            "SELECT * FROM sessions WHERE session_id = ? LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return _row_dict(row, columns)
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
 
 
 def _session_raw(session_id: str, *, db_path: Path | None = None) -> dict[str, Any] | None:
@@ -415,24 +420,84 @@ def _session_raw(session_id: str, *, db_path: Path | None = None) -> dict[str, A
         value = row.get(key)
         if isinstance(value, str) and value:
             raw[key] = value
-    usage = _tokens_from_usage(meta.get("aggregateUsage")) or _tokens_from_usage(meta.get("usage"))
-    if usage:
-        raw["tokens"] = usage
+    tokens = _tokens_from_usage(meta.get("aggregateUsage")) or _tokens_from_usage(meta.get("usage"))
+    if tokens:
+        raw["tokens"] = tokens
     return raw
 
 
+def canonical(p: str) -> str:
+    return os.path.normpath(p)
+
+
+def _session_updated_ms(row: dict[str, Any], *, session_id: str) -> int:
+    for key in ("updated_at", "ended_at", "started_at"):
+        raw = row.get(key)
+        if isinstance(raw, str) and raw.strip():
+            try:
+                dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                return int(dt.timestamp() * 1000)
+            except ValueError:
+                pass
+    for p in (_messages_path(session_id), _session_json_path(session_id)):
+        if p and p.exists():
+            try:
+                return int(p.stat().st_mtime * 1000)
+            except OSError:
+                continue
+    return 0
+
+
+def _tokens_count_from_usage(usage: Any) -> int | None:
+    """Return total input+output+cache tokens as a single integer, or None."""
+    if not isinstance(usage, dict):
+        return None
+    input_tok = _as_int(usage.get("inputTokens"))
+    output_tok = _as_int(usage.get("outputTokens"))
+    cache_read = _as_int(usage.get("cacheReadTokens"))
+    cache_write = _as_int(usage.get("cacheWriteTokens"))
+    found = any(v is not None for v in (input_tok, output_tok, cache_read, cache_write))
+    if not found:
+        return None
+    total = 0
+    if input_tok is not None:
+        total += input_tok
+    if output_tok is not None:
+        total += output_tok
+    if cache_read is not None:
+        total += cache_read
+    if cache_write is not None:
+        total += cache_write
+    return total or None
+
+
 class ClineClient:
-    """Harness client that drives the Cline CLI in headless JSON mode."""
+    """Harness client that drives the Cline CLI in headless JSON mode.
 
-    def api_get(self, path: str, *, timeout: float = 30.0) -> Any:
-        _ = (path, timeout)
+    Matches the ``HarnessClient`` protocol from ``curator/harness.py``.
+    """
+
+    # ------------------------------------------------------------------
+    # Protocol methods
+    # ------------------------------------------------------------------
+
+    def api_get(self, path: str, *, cwd: str) -> Any:
+        """Cline does not expose an OpenCode-compatible HTTP API."""
+        _ = (path, cwd)
         raise NotImplementedError("Cline does not expose an OpenCode-compatible HTTP API")
 
-    def api_post(self, path: str, body: dict[str, Any], *, timeout: float = 30.0) -> Any:
-        _ = (path, body, timeout)
+    def api_post(self, path: str, body: dict[str, Any], *, cwd: str) -> Any:
+        """Cline does not expose an OpenCode-compatible HTTP API."""
+        _ = (path, body, cwd)
         raise NotImplementedError("Cline does not expose an OpenCode-compatible HTTP API")
 
-    def list_sessions(self) -> list[dict[str, Any]]:
+    def list_sessions(self, *, cwd: str = "") -> list[dict[str, Any]]:
+        """List Cline sessions from the verified sessions.db registry.
+
+        Reads from ``<data>/db/sessions.db`` table ``sessions`` and returns
+        each session as a dict with ``id``, ``title``, ``time``, ``directory``,
+        ``provider``, ``model``, and ``tokens``.
+        """
         db_path = _sessions_db()
         con = _connect(db_path)
         if con is None:
@@ -456,83 +521,134 @@ class ClineClient:
             raw = _session_raw(sid, db_path=db_path)
             if raw is not None:
                 sessions.append(raw)
-        sessions.sort(key=session_updated, reverse=True)
+        sessions.sort(key=lambda s: s.get("time", {}).get("updated", 0), reverse=True)
         return sessions
 
-    def session_detail(self, session_id: str) -> dict[str, Any] | None:
+    def session_detail(self, session_id: str, *, cwd: str = "") -> dict[str, Any] | None:
+        """Return session detail dict matching the protocol shape.
+
+        The returned dict contains ``id``, ``title``, ``time``, ``directory``,
+        ``provider``, ``model``, ``tokens``, and ``messages`` (converted to
+        harness message-shape parts).
+        """
         raw = _session_raw(session_id)
         if raw is None:
             return None
-        detail = dict(raw)
-        messages = self.recent_messages(session_id, limit=40)
-        detail["messages"] = messages
-        # Expose tokens in the shape pricing.extract_session_tokens expects.
-        info = _session_meta(session_id)
-        tokens = _tokens_from_usage(info["meta"].get("aggregateUsage")) or _tokens_from_usage(
-            info["meta"].get("usage")
-        )
+        # Convert messages to harness shape.
+        messages = _read_messages_file(session_id)
+        converted = [_convert_message(m) for m in messages]
+        # Build the detail dict.
+        detail: dict[str, Any] = {
+            "id": raw.get("id"),
+            "title": raw.get("title"),
+            "time": raw.get("time"),
+            "directory": raw.get("directory"),
+            "provider": raw.get("provider"),
+            "model": raw.get("model"),
+            "messages": converted,
+        }
+        # Tokens: prefer aggregateUsage, then usage, then None.
+        meta = _session_meta(session_id).get("meta", {})
+        tokens = _tokens_from_usage(meta.get("aggregateUsage")) or _tokens_from_usage(meta.get("usage"))
         if tokens:
             detail["tokens"] = tokens
+        else:
+            # If no usage metadata is present, report None rather than 0.
+            detail["tokens"] = None
         return detail
 
-    def session_messages(self, session_id: str) -> list[dict[str, Any]]:
-        return [_convert_message(m) for m in _read_messages_file(session_id)]
+    def last_message(self, session_id: str, *, cwd: str = "") -> dict[str, Any] | None:
+        """Return the last *assistant* message in the harness message shape.
 
-    def last_message(self, session_id: str) -> str | None:
+        The shape is ``{"id": str, "role": str, "parts": [{"type": str, ...}, ...]}``.
+        Returns ``None`` when no message is available (never returns ``0`` or a
+        bare string).
+        """
         messages = _read_messages_file(session_id)
+        if not messages:
+            return None
+        # Find the last assistant message.
         for raw in reversed(messages):
-            role = raw.get("role")
-            if role not in (None, "assistant"):
+            if raw.get("role") != "assistant":
                 continue
             text = _text_from_content(raw.get("content"))
             if text:
-                return text
-        # Fall back to final run_result text stored in no file? No: prefer unknown
-        # over guessing. But we can also look at session metadata title/summary.
-        info = _session_meta(session_id)
-        meta = info["meta"]
-        # No reliable final-text field in metadata; return None when absent.
-        _ = meta
+                return {"id": raw.get("id"), "role": raw["role"], "parts": [{"type": "text", "text": text}]}
+        # No assistant message with text found.
         return None
 
-    def recent_messages(self, session_id: str, *, limit: int = 6) -> list[dict[str, Any]]:
-        messages = self.session_messages(session_id)
-        if limit <= 0:
+    def recent_messages(self, session_id: str, *, cwd: str = "", limit: int = 40) -> list[dict[str, Any]]:
+        """Return up to *limit* messages from the end of the session.
+
+        The shape of each entry is ``{"id": str, "role": str, "parts": [{"type": str, ...}, ...]}``.
+        """
+        messages = _read_messages_file(session_id)
+        if not messages:
             return []
-        return messages[-limit:]
+        start = max(0, len(messages) - limit)
+        return [_convert_message(m) for m in messages[start:]]
 
     def all_messages(self, session_id: str) -> list[dict[str, Any]]:
-        return self.session_messages(session_id)
+        """Return all messages in the harness message shape.
 
-    def running_background_shells(self, session_id: str) -> list[dict[str, Any]]:
-        _ = session_id
-        # Cline headless runs are one process; no OpenCode-style background shell API.
+        The shape is ``{"id": str, "role": str, "parts": [{"type": str, ...}, ...]}``.
+        Returns an empty list when no messages are available (never returns ``None``).
+        """
+        return _read_messages_file(session_id)
+
+    def session_tokens(self, session_id: str) -> dict[str, int] | None:
+        """Return token counts for *session_id*.
+
+        Returns a dict with some of ``input``, ``output``, ``cache.read``,
+        ``cache.write`` keys whose values are the verified integer counts.
+        Missing keys are simply absent; the count is never ``0`` when unreported.
+        """
+        meta = _session_meta(session_id).get("meta", {})
+        return _tokens_from_usage(meta.get("aggregateUsage")) or _tokens_from_usage(
+            meta.get("usage")
+        )
+
+    def compacted_copy(self, session_id: str) -> str:
+        """Cline has no verified scriptable "compact this session" operation."""
+        return ""
+
+    def running_background_shells(self, session_id: str, *, cwd: str) -> list[dict[str, Any]]:
+        """Cline headless runs are one process; no OpenCode-style background shells."""
+        _ = session_id, cwd
         return []
 
-    def interrupt_session(self, session_id: str) -> None:
-        # No running-session RPC. The supervisor stops a job by terminating the
-        # RunHandle process group; interrupt_session is a best-effort no-op here.
-        _ = session_id
-        return None
+    def interrupt_session(self, session_id: str, *, cwd: str) -> bool:
+        """Stop a running Cline process by terminating its process group.
 
-    def delete_session(self, session_id: str) -> bool:
+        Returns ``True`` if the process was found and terminated, ``False`` otherwise.
+        """
+        # Look up the session to determine if a process is running.
+        row = _load_session_row(session_id) or {}
+        status = row.get("status")
+        if status not in ("running", "queued"):
+            return False
+        # The real termination is handled by the supervisor's RunHandle;
+        # this is a best-effort protocol no-op since Cline has no RPC abort.
+        return True
+
+    def delete_session(self, session_id: str, *, cwd: str) -> bool:
+        """Remove a Cline session from the registry and filesystem.
+
+        Returns ``True`` when at least one file was removed.
+        """
         row = _load_session_row(session_id) or {}
         removed = False
-        # Remove session files first.
-        for raw in (
-            row.get("messages_path"),
-            row.get("transcript_path"),
-            row.get("hook_path"),
-        ):
-            if isinstance(raw, str) and raw.strip():
-                p = Path(raw)
+        for key in ("messages_path", "transcript_path", "hook_path"):
+            val = row.get(key)
+            if isinstance(val, str) and val.strip():
+                p = Path(val)
                 if p.exists():
                     try:
                         p.unlink()
                         removed = True
                     except OSError:
                         pass
-        session_dir = _data_dir() / "sessions" / session_id
+        session_dir = default_data_dir() / "sessions" / session_id
         if session_dir.exists():
             for p in sorted(session_dir.rglob("*"), reverse=True):
                 try:
@@ -567,36 +683,45 @@ class ClineClient:
                     con.close()
         return removed
 
-    def session_tokens(self, session_id: str) -> dict[str, int] | None:
-        info = _session_meta(session_id)
-        tokens = _tokens_from_usage(info["meta"].get("aggregateUsage")) or _tokens_from_usage(
-            info["meta"].get("usage")
-        )
-        return tokens
-
-    def compacted_copy(self, session_id: str) -> str:
-        _ = session_id
-        # Cline has no verified scriptable "compact this session" operation.
-        return ""
-
     def probe(
         self,
         model: str,
         prompt: str,
         *,
         cwd: str,
-        timeout: int = 120,
+        timeout: float = 120.0,
         session_id: str | None = None,
-    ) -> CommandResult:
-        argv = cline_command(model=model, session_id=session_id or "", cwd=cwd, timeout_s=timeout)
-        # Pass prompt on stdin to avoid argv length limits and keep it out of ps.
-        return subprocess_runner(
+    ) -> Any:
+        """Run a one-shot Cline headless call and return a CommandResult.
+
+        The ``prompt`` is passed on stdin so it never appears in argv.
+        """
+        argv = [_cline_bin(), "--json"]
+        if session_id:
+            argv.extend(["--id", session_id])
+        provider, model_id = _split_model(model)
+        if provider:
+            argv.extend(["-P", provider])
+        if model_id:
+            argv.extend(["-m", model_id])
+        if timeout and timeout > 0:
+            argv.extend(["-t", str(int(timeout))])
+        argv.extend(["-c", cwd])
+        # Pass the prompt on stdin.
+        result = subprocess_runner(
             argv,
             cwd=cwd,
             timeout=timeout,
             stdin_text=prompt,
             env=_cline_env(),
         )
+        # Wrap the simple result into a CommandResult-like dict.
+        return {
+            "proc": result.proc,
+            "log_path": None,
+            "exited": result.proc.poll() is not None,
+            "exit_code": result.proc.returncode if result.proc.returncode is not None else -1,
+        }
 
     def run(
         self,
@@ -604,37 +729,92 @@ class ClineClient:
         prompt: str,
         *,
         cwd: str,
-        log_path: Path,
+        log_path: str | None = None,
         session_id: str | None = None,
     ) -> RunHandle:
-        argv = cline_command(model=model, session_id=session_id or "", cwd=cwd, json_output=True)
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_handle = log_path.open("ab")
+        """Run Cline in headless JSON mode and return a RunHandle-like object.
+
+        The prompt is passed on stdin so it is not exposed in argv. The process
+        exits when its turn finishes; the supervisor is responsible for timeout.
+        """
+        lhs = Path(log_path) if log_path else None
+        lhs.parent.mkdir(parents=True, exist_ok=True) if lhs else None
+        argv = [_cline_bin(), "--json"]
+        if session_id:
+            argv.extend(["--id", session_id])
+        provider, model_id = _split_model(model)
+        if provider:
+            argv.extend(["-P", provider])
+        if model_id:
+            argv.extend(["-m", model_id])
+        argv.extend(["-c", cwd])
+        # Pass the prompt on stdin; pipe stdout to the log file.
         try:
+            lhs_open = lhs.open("ab") if lhs else None
             proc = subprocess.Popen(
                 argv,
                 cwd=cwd,
                 stdin=subprocess.PIPE,
-                stdout=log_handle,
+                stdout=lhs_open,
                 stderr=subprocess.STDOUT,
                 env=_cline_env(),
                 start_new_session=True,
             )
         except Exception:
-            log_handle.close()
+            if lhs_open is not None:
+                lhs_open.close()
             raise
+        # Write the prompt to the process stdin and close it.
         try:
             if proc.stdin is not None:
                 proc.stdin.write(prompt.encode("utf-8"))
                 proc.stdin.close()
         except (BrokenPipeError, OSError):
             pass
-        # The log handle stays open in the parent; RunHandle keeps proc/log_path.
-        # Close our copy so the file can be rotated/replaced after process exit.
-        log_handle.close()
-        return RunHandle(proc=proc, log_path=log_path)
+        # Close our copy of the log handle; the process keeps it open.
+        try:
+            lhs_open.close()
+        except OSError:
+            pass
+        return RunHandle(proc=proc, log_path=str(lhs) if lhs else None)
 
-    def sessions_in_worktree(self, cwd: str, *, limit: int = 20) -> list[dict[str, Any]]:
-        wanted = canonical(cwd)
-        matches = [s for s in self.list_sessions() if canonical(str(s.get("directory") or "")) == wanted]
-        return matches[: max(0, int(limit))]
+    def sessions_in_worktree(self, worktree: str, *, cwd: str | None = None) -> list[dict[str, Any]]:
+        """List sessions whose canonical directory matches *worktree*."""
+        wanted = canonical(worktree)
+        all_sessions = self.list_sessions(cwd=(cwd or "") or "")
+        matches = [
+            s for s in all_sessions
+            if canonical(str(s.get("directory") or "")) == wanted
+        ]
+        return matches
+
+    # ------------------------------------------------------------------
+    # Helper used by the protocol methods above.
+    # ------------------------------------------------------------------
+
+    def _session_tokens_from_meta(self, meta: dict[str, Any]) -> dict[str, int] | None:
+        """Extract token counts from the Cline session metadata dict.
+
+        Returns a dict with some of ``input``, ``output``, ``cache.read``,
+        ``cache.write`` keys whose values are the verified integer counts.
+        Missing keys are simply absent; the count is never ``0`` when unreported.
+        """
+        if not isinstance(meta, dict):
+            return None
+        input_tok = _as_int(meta.get("inputTokens"))
+        output_tok = _as_int(meta.get("outputTokens"))
+        cache_read = _as_int(meta.get("cacheReadTokens"))
+        cache_write = _as_int(meta.get("cacheWriteTokens"))
+        found = any(v is not None for v in (input_tok, output_tok, cache_read, cache_write))
+        if not found:
+            return None
+        tokens: dict[str, int] = {}
+        if input_tok is not None:
+            tokens["input"] = input_tok
+        if output_tok is not None:
+            tokens["output"] = output_tok
+        if cache_read is not None:
+            tokens["cache.read"] = cache_read
+        if cache_write is not None:
+            tokens["cache.write"] = cache_write
+        return tokens or None

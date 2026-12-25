@@ -375,8 +375,11 @@ def test_session_history_messages_and_tokens(monkeypatch, tmp_path):
     assert detail.get("directory") == str(tmp_path)
 
     last = client.last_message("sess_hist_1")
-    assert isinstance(last, str)
-    assert "OK - task complete" in last or "Working on it" in last
+    assert isinstance(last, dict)
+    assert last.get("role") == "assistant"
+    text_parts = [p for p in last.get("parts", []) if p.get("type") == "text"]
+    assert text_parts
+    assert "OK - task complete" in text_parts[0].get("text", "") or "Working on it" in text_parts[0].get("text", "")
 
     recent = client.recent_messages("sess_hist_1", limit=10)
     assert len(recent) >= 2
