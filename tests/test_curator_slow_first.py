@@ -9,13 +9,13 @@ from typing import Any
 import pytest
 
 from curator.router import Router
+from curator.store import Store
 from curator.supervisor import (
     Supervisor,
     SupervisorConfig,
     first_word_wait_s,
     steps_slow_first_word,
 )
-from curator.store import Store
 from tests.curator_fakes import (
     Clock,
     FakeHandle,
@@ -128,6 +128,7 @@ def worktree(tmp_path):
 
 def _seed_route(store: Store, route: dict[str, Any]) -> None:
     from tests.curator_fakes import seed_route
+
     seed_route(
         store,
         str(route["id"]),
@@ -265,17 +266,30 @@ def test_two_slow_steps_rotate_to_next_route_and_keep_session(tmp_path, monkeypa
         assert data["wait2_s"] > 90
         # Route A cooled in memory (plan entry) and in store.
         assert launcher.calls[0]["entry"].cooldown_until > clock.now
-        row = store.fetchone("SELECT cooldown_until FROM route_health WHERE route_id=?", (route_a["id"],))
+        row = store.fetchone("SELECT cooldown_until, last_failure_at, updated_at FROM route_health WHERE route_id=?", (route_a["id"],))
         assert row is not None and row["cooldown_until"]
-        # Slow rotation is not a failure: no fallthrough/attempt-limit counters.
+        # Cooldown deadline is in the future; timestamps reflect real clock time (not the deadline).
+        assert row["cooldown_until"] > clock.now
+        assert row["last_failure_at"] is not None
+        # last_failure_at should be near now (real time), not equal to cooldown deadline.
+        from curator.store import parse_iso
+        last_failure_at = parse_iso(row["last_failure_at"]).timestamp()
+        assert abs(last_failure_at - clock.now) < 60
+        assert abs(last_failure_at - row["cooldown_until"]) > 800
+        # Slow rotation is not a scored failure: no fallthrough counters and no failed health class.
         fallthroughs = [e for e in store.events(job_id) if e["type"] == "ROUTE_FALLTHROUGH"]
         assert fallthroughs == []
         # Only the two real attempts (one interrupted slow, one successful) recorded as attempts.
         attempts = store.fetchall("SELECT error_class FROM attempts WHERE job_id=? ORDER BY started_at", (job_id,))
-        # The slow attempt must not be counted as a scored failure attempt; it should be recorded as slow_first_word
-        # but must not increment fallthrough counters. At minimum no 'stalled_exhausted' / no extra attempts beyond the two.
         assert len(attempts) == 2
         assert attempts[-1]["error_class"] in (None, "ok")
+        # The slow attempt must not be counted as a scored failure attempt.
+        # It is recorded as slow_first_word but must not increment fallthrough counters.
+        assert attempts[0]["error_class"] == "slow_first_word"
+        # Route health must not mark slow_first_word as a scored failure class.
+        health = store.fetchone("SELECT last_failure_class FROM route_health WHERE route_id=?", (route_a["id"],))
+        assert health is not None
+        assert health["last_failure_class"] != "slow_first_word"
     finally:
         store.close()
 
@@ -394,6 +408,8 @@ def test_no_other_free_route_stays_put(tmp_path, monkeypatch):
         # No cooldown applied when we can't rotate.
         row = store.fetchone("SELECT cooldown_until FROM route_health WHERE route_id=?", (route_a["id"],))
         assert row is None or not row["cooldown_until"]
+        # No no-progress nudge while queued / staying put due to slow-first-word.
+        assert not [e for e in store.events(job_id) if e["type"] == "NO_PROGRESS"]
     finally:
         store.close()
 
