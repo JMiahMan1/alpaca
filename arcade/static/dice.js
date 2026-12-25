@@ -1,0 +1,51 @@
+/* The dice of the family games, for the TV and the phones (inlined into phone games by family.py).
+   Each number has one strip of drawn pictures, a die tumbling to rest on it (scripts/render_dice.py),
+   and only transforms move, so an old TV plays it as smoothly as a phone. ES5: TVs run it. */
+(function () {
+  "use strict";
+  var FRAMES = 16, ready = {};
+  function src(n) { return "/static/dice/die-" + n + ".webp"; }
+  function die(n) {
+    return '<div class="fdDie"><div class="fdShadow"></div><div class="fdFly"><div class="fdWin"><img class="fdStrip" alt="' + n + '" src="' + src(n) + '"></div></div></div>';
+  }
+  function style() {
+    if (document.getElementById("fd-style")) return;
+    var s = document.createElement("style");
+    s.id = "fd-style";
+    s.textContent = ".fdDice{display:flex;justify-content:center}.fdDie{position:relative;width:1em;height:1em}"
+      + ".fdFly,.fdWin{position:absolute;left:0;top:0;width:100%;height:100%}.fdWin{overflow:hidden}"
+      + ".fdStrip{position:absolute;left:0;top:0;width:" + FRAMES * 100 + "%;max-width:none;height:100%;transform:translateX(-" + 100 * (FRAMES - 1) / FRAMES + "%)}"
+      + ".fdShadow{position:absolute;left:12%;top:66%;width:80%;height:30%;border-radius:50%;background:radial-gradient(ellipse at 50% 50%,rgba(0,0,0,.55),rgba(0,0,0,0) 70%)}";
+    document.head.appendChild(s);
+  }
+  window.FamilyDice = {
+    MS: 1050,
+    preload: function () { for (var n = 1; n <= 6; n++) if (!ready[n]) { ready[n] = new Image(); ready[n].src = src(n); } },
+    /* Two dice in ``host`` (their size is its font size). Thrown: they come in from the side, bounce and
+       settle on the numbers; otherwise they lie there. */
+    show: function (host, d1, d2, thrown) {
+      style();
+      host.innerHTML = '<div class="fdDice">' + die(d1) + die(d2) + "</div>";
+      if (!thrown || !host.animate) return;
+      var fly = host.querySelectorAll(".fdFly"), strip = host.querySelectorAll(".fdStrip"), shade = host.querySelectorAll(".fdShadow");
+      for (var i = 0; i < 2; i++) {
+        var ms = 900 + i * 150, far = 250 + i * 60, k = 100 / FRAMES;
+        fly[i].animate([
+          { transform: "translate(" + far + "%,-130%)", easing: "cubic-bezier(.45,0,1,1)" },
+          { transform: "translate(" + far * 0.5 + "%,0%)", offset: 0.34, easing: "cubic-bezier(0,0,.55,1)" },
+          { transform: "translate(" + far * 0.25 + "%,-46%)", offset: 0.53, easing: "cubic-bezier(.45,0,1,1)" },
+          { transform: "translate(" + far * 0.09 + "%,0%)", offset: 0.72, easing: "cubic-bezier(0,0,.55,1)" },
+          { transform: "translate(" + far * 0.03 + "%,-10%)", offset: 0.85, easing: "cubic-bezier(.45,0,1,1)" },
+          { transform: "translate(0%,0%)" }], { duration: ms, fill: "backwards" });
+        shade[i].animate([
+          { transform: "translate(" + far + "%,0) scale(.5)", opacity: 0.2 },
+          { transform: "translate(" + far * 0.5 + "%,0) scale(1)", opacity: 1, offset: 0.34 },
+          { transform: "translate(" + far * 0.25 + "%,0) scale(.7)", opacity: 0.45, offset: 0.53 },
+          { transform: "translate(" + far * 0.09 + "%,0) scale(1)", opacity: 1, offset: 0.72 },
+          { transform: "translate(0,0) scale(1)", opacity: 1 }], { duration: ms, fill: "backwards" });
+        strip[i].animate([{ transform: "translateX(0%)" }, { transform: "translateX(-" + 100 + "%)" }],
+          { duration: ms, easing: "steps(" + FRAMES + ")", fill: "backwards" });
+      }
+    }
+  };
+})();

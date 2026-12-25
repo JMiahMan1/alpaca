@@ -12,6 +12,8 @@
   games.sumemail.com/join/jubilee/<CODE>.
 -->
 <style>
+  @font-face { font-family: "Baloo"; font-weight: 100 700; src: url("/static/fonts/baloo2-600.woff2") format("woff2"); font-display: swap; }
+  @font-face { font-family: "Baloo"; font-weight: 800 900; src: url("/static/fonts/baloo2-800.woff2") format("woff2"); font-display: swap; }
   :root {
     --ink: #1b0f3b;
     --paper: #fff8e7;
@@ -23,7 +25,7 @@
     --deep: #120a2e;
     --deep2: #1d1145;
     --line: rgba(255,255,255,.14);
-    --font: ui-rounded, "SF Pro Rounded", "Nunito", "Segoe UI Rounded", "Segoe UI", system-ui, sans-serif;
+    --font: "Baloo", ui-rounded, "SF Pro Rounded", "Nunito", "Segoe UI Rounded", "Segoe UI", system-ui, sans-serif;
   }
   #fk-overlay { display: none !important; }
   #fk-hud { display: none !important; }
@@ -219,8 +221,9 @@
       <div id="jb-dice" aria-hidden="true"></div>
     </div>
     <div id="jb-side">
-      <div id="jb-tvbar" hidden><span>The board is on the TV - this phone is your hand.<span id="jb-tv-sound" hidden> Sound plays there too.</span></span><button class="jb-btn ghost" id="jb-tv-toggle">Show board here</button></div>
+      <div id="jb-tvbar" hidden><span>The board is on the TV<span id="jb-tv-sound" hidden>, and so is the sound</span>.</span><button class="jb-btn ghost" id="jb-tv-toggle">Show board here</button></div>
       <div id="jb-players"></div>
+      <div id="jb-tray" aria-live="polite"><div class="who"></div><div class="throw"></div></div>
       <div id="jb-action"></div>
       <div id="jb-panel">
         <div id="jb-tabs">
@@ -235,42 +238,17 @@
   </div>
 </div>
 <style>
-  /* ============ 3D dice ============ */
-  #jb-dice {
-    position: absolute; inset: 0; z-index: 6; display: none;
-    align-items: center; justify-content: center; gap: 34px; pointer-events: none;
-  }
-  #jb-dice.show { display: flex; }
-  .jb-die {
-    width: 74px; height: 74px; position: relative;
-    transform-style: preserve-3d;
-    transition: transform 1.05s cubic-bezier(.18,1.36,.32,1.02);
-    filter: drop-shadow(0 16px 14px rgba(0,0,0,.55));
-  }
-  .jb-face {
-    position: absolute; inset: 0; border-radius: 16px;
-    background: linear-gradient(155deg, #fffdf4 0%, #f3ead2 78%, #d9cfae 100%);
-    border: 2px solid #b9a86e;
-    display: grid; grid-template: repeat(3,1fr) / repeat(3,1fr); padding: 9px; gap: 2px;
-  }
-  .jb-face.front  { transform: rotateY(0deg)    translateZ(37px); }
-  .jb-face.back   { transform: rotateY(180deg)  translateZ(37px); }
-  .jb-face.right  { transform: rotateY(90deg)   translateZ(37px); }
-  .jb-face.left   { transform: rotateY(-90deg)  translateZ(37px); }
-  .jb-face.top    { transform: rotateX(90deg)   translateZ(37px); }
-  .jb-face.bottom { transform: rotateX(-90deg)  translateZ(37px); }
-  .jb-pip { width: 13px; height: 13px; border-radius: 50%; place-self: center;
-    background: radial-gradient(circle at 34% 32%, #4b3b8f, #1b0f3b 75%);
-    box-shadow: inset 0 2px 2px rgba(255,255,255,.35), 0 1px 1px rgba(0,0,0,.4); visibility: hidden; }
-  .jb-face[data-v="1"] .jb-pip:nth-child(5),
-  .jb-face[data-v="2"] .jb-pip:nth-child(1), .jb-face[data-v="2"] .jb-pip:nth-child(9),
-  .jb-face[data-v="3"] .jb-pip:nth-child(1), .jb-face[data-v="3"] .jb-pip:nth-child(5), .jb-face[data-v="3"] .jb-pip:nth-child(9),
-  .jb-face[data-v="4"] .jb-pip:nth-child(1), .jb-face[data-v="4"] .jb-pip:nth-child(3), .jb-face[data-v="4"] .jb-pip:nth-child(7), .jb-face[data-v="4"] .jb-pip:nth-child(9),
-  .jb-face[data-v="5"] .jb-pip:nth-child(1), .jb-face[data-v="5"] .jb-pip:nth-child(3), .jb-face[data-v="5"] .jb-pip:nth-child(5), .jb-face[data-v="5"] .jb-pip:nth-child(7), .jb-face[data-v="5"] .jb-pip:nth-child(9),
-  .jb-face[data-v="6"] .jb-pip:nth-child(1), .jb-face[data-v="6"] .jb-pip:nth-child(3), .jb-face[data-v="6"] .jb-pip:nth-child(4), .jb-face[data-v="6"] .jb-pip:nth-child(6), .jb-face[data-v="6"] .jb-pip:nth-child(7), .jb-face[data-v="6"] .jb-pip:nth-child(9)
-    { visibility: visible; }
-  @keyframes jb-dieland { 0% { transform: translateY(-46px) scale(.8,1.25); } 55% { transform: translateY(6px) scale(1.25,.72); } 75% { transform: translateY(-4px) scale(.94,1.08); } 100% { transform: none; } }
-  #jb-dice.show .jb-die { animation: jb-dieland .5s .95s cubic-bezier(.2,1.4,.3,1) backwards; }
+  /* ============ dice (drawn pictures, dice.js: the same as on the TV) ============ */
+  #jb-dice { position: absolute; inset: 0; z-index: 6; display: none; align-items: center; justify-content: center; pointer-events: none; font-size: 104px; line-height: 1; }
+  #jb-dice.show { display: flex; animation: jb-fadein .15s ease-out; }
+  /* The tray of a phone whose board is on the TV: whose turn it is, and the dice as they fall. */
+  #jb-tray { display: none; }
+  body.jb-hand #jb-tray { display: flex; align-items: center; justify-content: center; gap: 14px; flex: 0 0 auto; height: 132px; border-radius: 20px;
+    background: radial-gradient(ellipse at 50% 40%, #46289a 0%, #2a1764 60%, #1b0f47 100%); border: 1.5px solid rgba(255,200,61,.45); box-shadow: inset 0 3px 14px rgba(0,0,0,.45); overflow: hidden; }
+  #jb-tray .who { display: flex; align-items: center; gap: 12px; font-size: 25px; font-weight: 800; line-height: 1.1; min-width: 0; overflow-wrap: anywhere; }
+  #jb-tray .who .tkB { width: 58px; height: 58px; flex: 0 0 auto; }
+  #jb-tray .throw { font-size: 112px; line-height: 1; }
+  #jb-tray.dice .who { display: none; } #jb-tray:not(.dice) .throw { display: none; }
 
   /* ============ bottom sheets & overlays ============ */
   .jb-shade { position: fixed; inset: 0; z-index: 20; background: rgba(6,3,20,.66); backdrop-filter: blur(3px);
@@ -297,7 +275,6 @@
   #jb-tvbar[hidden] { display: none; }
   body.jb-hand #jb-board { display: none; }
   body.jb-hand #jb-board-wrap { width: 0 !important; height: 0; flex: 0 0 0; filter: none; }
-  body.jb-hand #jb-dice { position: fixed; inset: 0; z-index: 22; }
   body.jb-hand #jb-main { flex-direction: column; align-items: center; }
   body.jb-hand #jb-side { width: 100%; max-width: 720px; flex: 1 1 auto; }
   .jb-deeds { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-top: 8px; }
@@ -1535,34 +1512,39 @@ $('jb-leave').innerHTML = ui('leave');
     grad('jb-plate', 'linearGradient', { x1: 0, y1: 0, x2: 0, y2: 1 }, [['0%', '#e0283f'], ['100%', '#a80f24']]);
 
     // The board: one sheet of parchment with a heavy black edge.
-    svgEl('rect', { x: 0, y: 0, width: 960, height: 960, rx: 10, fill: INK }, svg);
+    grad('jb-paper', 'linearGradient', { x1: 0, y1: 0, x2: 0, y2: 1 }, [['0%', '#fffaf0'], ['100%', '#f1e3c0']]);
+    grad('jb-red', 'linearGradient', { x1: 0, y1: 0, x2: 1, y2: 1 }, [['0%', '#fff0ea'], ['100%', '#f6b7a8']]);
+    grad('jb-blue', 'linearGradient', { x1: 0, y1: 0, x2: 1, y2: 1 }, [['0%', '#f0f9ff'], ['100%', '#a9d4ee']]);
+    grad('jb-dawn', 'linearGradient', { x1: 0, y1: 0, x2: 1, y2: 1 }, [['0%', '#fff8de'], ['100%', '#f9cf6b']]);
+    [['jb-glossH', 0, 1], ['jb-glossV', 1, 0]].forEach(function (d) {
+      grad(d[0], 'linearGradient', { x1: 0, y1: 0, x2: d[1], y2: d[2] }, [['0%', '#fff', 0.45], ['45%', '#fff', 0.08], ['55%', '#000', 0.02], ['100%', '#000', 0.28]]);
+    });
+    svgEl('rect', { x: 0, y: 0, width: 960, height: 960, rx: 10, fill: '#ffc83d' }, svg);
     svgEl('rect', { x: 4, y: 4, width: 952, height: 952, rx: 7, fill: PAPER }, svg);
 
-    // The middle: plain parchment, the two card spaces and the name plate.
+    // The middle, as on the TV: Jerusalem at dawn, the sign and the two decks.
     var panel = svgEl('g', {}, svg);
     var M = 960 - 2 * C;
-    svgEl('rect', { x: C, y: C, width: M, height: M, fill: 'url(#jb-centre)', stroke: INK, 'stroke-width': 2.5 }, panel);
+    svgEl('rect', { x: C, y: C, width: M, height: M, fill: '#37207d', stroke: INK, 'stroke-width': 2.5 }, panel);
+    svgEl('image', { x: C, y: C, width: M, height: M, href: '/static/jubilee-dawn.svg', preserveAspectRatio: 'xMidYMid slice' }, panel);
     function deck(id, x, y, rot, label, fill, inner, art) {
       var d = svgEl('g', { id: id, transform: 'translate(' + x + ',' + y + ') rotate(' + rot + ')' }, panel);
-      svgEl('rect', { x: -86, y: -54, width: 172, height: 108, rx: 10, fill: 'none', stroke: INK, 'stroke-width': 2, 'stroke-dasharray': '7 5' }, d);
-      svgEl('rect', { x: -74, y: -44, width: 148, height: 88, rx: 9, fill: fill, stroke: INK, 'stroke-width': 2 }, d);
-      svgEl('rect', { x: -66, y: -36, width: 132, height: 72, rx: 6, fill: inner, stroke: 'rgba(255,248,231,.55)', 'stroke-width': 1.5 }, d);
-      icon(d, art, 0, -9, 30, '#fde68a');
-      svgEl('text', { x: 0, y: 25, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 900, fill: '#fff8e7', 'letter-spacing': 2.5 }, d).textContent = label;
+      svgEl('rect', { x: -84, y: -52, width: 168, height: 104, rx: 11, fill: fill, stroke: '#ffc83d', 'stroke-width': 2.5, 'stroke-dasharray': '7 5' }, d);
+      svgEl('rect', { x: -72, y: -41, width: 144, height: 82, rx: 7, fill: inner, stroke: 'rgba(255,248,231,.55)', 'stroke-width': 1.5 }, d);
+      icon(d, art, 0, -11, 36, '#fde68a');
+      svgEl('text', { x: 0, y: 28, 'text-anchor': 'middle', 'font-size': 18, 'font-weight': 900, fill: '#fff8e7', 'letter-spacing': 1.5 }, d).textContent = label;
     }
-    // Scripture where the classic board keeps its chest, Parables where it keeps Chance.
-    deck('svg-deck-scripture', 322, 322, 135, 'SCRIPTURE', '#172554', '#1e3a8a', 'book');
-    deck('svg-deck-parable', 638, 638, -45, 'PARABLES', '#3b1566', '#581c87', 'scroll');
-    var plate = svgEl('g', { transform: 'translate(480,480) rotate(-45)' }, panel);
-    svgEl('rect', { x: -232, y: -58, width: 464, height: 116, rx: 10, fill: INK }, plate);
-    svgEl('rect', { x: -226, y: -52, width: 452, height: 104, rx: 7, fill: 'url(#jb-plate)', stroke: '#fff8e7', 'stroke-width': 3 }, plate);
-    svgEl('text', { x: 0, y: 18, 'text-anchor': 'middle', 'font-size': 76, 'font-weight': 900, fill: '#fff8e7', 'letter-spacing': 3,
-      stroke: INK, 'stroke-width': 6, 'stroke-linejoin': 'round', 'paint-order': 'stroke' }, plate).textContent = 'JUBILEE!';
-    svgEl('text', { x: 0, y: 44, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 900, fill: '#ffe27a', 'letter-spacing': 7 }, plate).textContent = 'BIBLE LANDS';
-    // What is happening, along the same diagonal under the plate.
-    svgEl('text', { id: 'svg-pot', x: 0, y: 98, 'text-anchor': 'middle', 'font-size': 22, 'font-weight': 900, fill: '#0f766e' }, plate).textContent = '';
-    svgEl('text', { id: 'svg-lastroll', x: 0, y: 128, 'text-anchor': 'middle', 'font-size': 16, 'font-weight': 900, fill: '#5b4a8a', 'letter-spacing': 1 }, plate).textContent = '';
-    svgEl('text', { id: 'svg-rule', x: 0, y: -84, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 900, fill: '#8a7a5a', 'letter-spacing': 2.5 }, plate).textContent = '';
+    deck('svg-deck-scripture', C + 122, 400, -10, 'SCRIPTURE', '#172554', '#1e3a8a', 'book');
+    deck('svg-deck-parable', 960 - C - 122, 650, 10, 'PARABLES', '#3b1566', '#581c87', 'scroll');
+    var plate = svgEl('g', { transform: 'translate(480,236)' }, panel);
+    svgEl('rect', { x: -205, y: -66, width: 410, height: 122, rx: 18, fill: 'rgba(16,6,42,.78)', stroke: '#ffc83d', 'stroke-width': 4 }, plate);
+    svgEl('text', { x: 0, y: 14, 'text-anchor': 'middle', 'font-size': 80, 'font-weight': 900, fill: '#ffc83d', 'letter-spacing': 4,
+      stroke: '#4a2c00', 'stroke-width': 5, 'stroke-linejoin': 'round', 'paint-order': 'stroke' }, plate).textContent = 'JUBILEE!';
+    svgEl('text', { x: 0, y: 42, 'text-anchor': 'middle', 'font-size': 17, 'font-weight': 900, fill: '#ffe27a', 'letter-spacing': 9 }, plate).textContent = 'BIBLE LANDS';
+    var says = { 'text-anchor': 'middle', 'font-weight': 900, stroke: '#160c44', 'stroke-width': 5, 'stroke-linejoin': 'round', 'paint-order': 'stroke', x: 0 };
+    svgEl('text', Object.assign({ id: 'svg-pot', y: 96, 'font-size': 28, fill: '#8ff5df' }, says), plate).textContent = '';
+    svgEl('text', Object.assign({ id: 'svg-lastroll', y: 132, 'font-size': 24, fill: '#fff8e7' }, says), plate).textContent = '';
+    svgEl('text', Object.assign({ id: 'svg-rule', y: 566, 'font-size': 17, fill: '#d9ccff' }, says), plate).textContent = '';
 
     var spaces = state.room && state.room.board ? state.room.board : null;
     for (var i = 0; i < 40; i++) {
@@ -1571,9 +1553,9 @@ $('jb-leave').innerHTML = ui('leave');
         g = svgEl('g', { transform: 'translate(' + rc.x.toFixed(2) + ',' + rc.y.toFixed(2) + ')', class: 'jb-tile', 'data-i': i }, svg);
         drawCorner(g, i, rc);
       } else {
-        // Drawn as a bottom-row square, then turned to face out from its side.
-        g = svgEl('g', { transform: 'translate(' + (rc.x + rc.w / 2).toFixed(2) + ',' + (rc.y + rc.h / 2).toFixed(2) + ') rotate(' + (rc.side * 90) + ')', class: 'jb-tile', 'data-i': i }, svg);
-        drawTile(g, spaces ? spaces[i] : null, i);
+        // Every square is written upright, as on the TV: nobody turns the phone to read it.
+        g = svgEl('g', { transform: 'translate(' + (rc.x + rc.w / 2).toFixed(2) + ',' + (rc.y + rc.h / 2).toFixed(2) + ')', class: 'jb-tile', 'data-i': i }, svg);
+        drawTile(g, spaces ? spaces[i] : null, i, rc);
       }
       tap(g, (function (idx) { return function () { openDeed(idx); }; })(i));
     }
@@ -1595,82 +1577,72 @@ $('jb-leave').innerHTML = ui('leave');
     if (rot) a.transform = 'rotate(' + rot + ' ' + x + ' ' + y + ')';
     svgEl('text', a, g).textContent = text;
   }
-  /* The four corners, each read on the diagonal facing out, as on the classic board. */
+  /* The four corners: what happens there, upright. */
   function drawCorner(g, i, rc) {
     var s = C, h = s / 2;
-    svgEl('rect', { x: 0, y: 0, width: s, height: s, fill: PAPER, stroke: INK, 'stroke-width': 2 }, g);
-    var diag = -45 + (i / 10) * 90;
+    svgEl('rect', { x: 0, y: 0, width: s, height: s, fill: i === 30 ? 'url(#jb-red)' : i === 20 ? 'url(#jb-blue)' : i === 0 ? 'url(#jb-dawn)' : PAPER, stroke: INK, 'stroke-width': 2 }, g);
     if (i === 10) {
-      // The Dungeon: the cell fills the inner part; Just Visiting is the lane
-      // round its two outer sides.
-      var lane = 34;
-      svgEl('rect', { x: lane, y: 0, width: s - lane, height: s - lane, fill: '#f08a24', stroke: INK, 'stroke-width': 2 }, g);
-      var cell = svgEl('g', { transform: 'translate(' + (lane + (s - lane) / 2) + ',' + ((s - lane) / 2) + ') rotate(45)' }, g);
-      svgEl('rect', { x: -17, y: -17, width: 34, height: 34, fill: '#fbf4e2', stroke: INK, 'stroke-width': 2 }, cell);
-      for (var bx = -11; bx <= 11; bx += 5.5) svgEl('line', { x1: bx, y1: -17, x2: bx, y2: 17, stroke: INK, 'stroke-width': 2 }, cell);
-      ctext(cell, 'IN THE', 0, -24, 9, INK, 1.2);
-      ctext(cell, 'DUNGEON', 0, 32, 10.5, INK, 1.2);
-      ctext(g, 'VISITING', lane + (s - lane) / 2, s - 11, 12, INK, 2);
-      ctext(g, 'JUST', lane / 2 + 4, (s - lane) / 2, 12, INK, 2, null, 90);
-      return;
-    }
-    var d = svgEl('g', { transform: 'translate(' + h + ',' + h + ') rotate(' + diag + ')' }, g);
-    if (i === 0) {
-      ctext(d, 'COLLECT $200', 0, -30, 10, INK, 1);
-      ctext(d, 'AS YOU PASS', 0, -18, 9, INK, 1);
-      svgEl('text', { x: 0, y: 10, 'text-anchor': 'middle', 'font-size': 21, 'font-weight': 900, fill: '#c8102e', stroke: INK, 'stroke-width': 1.2,
-        'letter-spacing': 1, 'paint-order': 'stroke' }, d).textContent = 'JUBILEE!';
-      // The arrow along the outer edge points the way the pieces travel.
-      svgEl('path', { d: 'M ' + (s - 14) + ' ' + (s - 22) + ' H 40 V ' + (s - 30) + ' L 14 ' + (s - 17) + ' L 40 ' + (s - 4) + ' V ' + (s - 12) + ' H ' + (s - 14) + ' Z',
-        fill: '#c8102e', stroke: INK, 'stroke-width': 1.5, 'stroke-linejoin': 'round' }, g);
-    } else if (i === 20) {
-      ctext(d, 'SABBATH', 0, -22, 13, INK, 1.5);
-      icon(d, 'candles', 0, 4, 30, '#0369a1');
-      ctext(d, 'REST', 0, 34, 13, INK, 2.5);
+      var lane = 30;
+      svgEl('rect', { x: 0, y: 0, width: s, height: s - lane, fill: '#f08a24', stroke: INK, 'stroke-width': 2 }, g);
+      svgEl('rect', { x: h - 28, y: 13, width: 56, height: 48, fill: '#fbf4e2', stroke: INK, 'stroke-width': 2.5 }, g);
+      for (var bx = -18; bx <= 18; bx += 9) svgEl('line', { x1: h + bx, y1: 13, x2: h + bx, y2: 61, stroke: INK, 'stroke-width': 3 }, g);
+      ctext(g, 'DUNGEON', h, 88, 21, INK, 0.5, s - 10);
+      ctext(g, 'JUST VISITING', h, s - 10, 14.5, INK, 0.2, s - 8);
+    } else if (i === 0) {
+      ctext(g, 'JUBILEE!', h, 42, 27, '#c8102e', 0.3, s - 10);
+      ctext(g, 'COLLECT $200', h, 67, 16, INK, 0, s - 10);
+      svgEl('path', { d: 'M ' + (s - 14) + ' 88 H 42 V 78 L 14 94 L 42 110 V 100 H ' + (s - 14) + ' Z', fill: '#c8102e', stroke: INK, 'stroke-width': 1.8, 'stroke-linejoin': 'round' }, g);
     } else {
-      ctext(d, 'GO TO THE', 0, -22, 10.5, INK, 1.2);
-      icon(d, 'lock', 0, 3, 28, '#b91c1c');
-      ctext(d, 'DUNGEON', 0, 34, 13, INK, 1.2);
+      icon(g, i === 20 ? 'candles' : 'lock', h, 36, 46, i === 20 ? '#0369a1' : '#b91c1c');
+      ctext(g, i === 20 ? 'SABBATH' : 'GO TO THE', h, 84, 19, INK, 0.4, s - 10);
+      ctext(g, i === 20 ? 'REST' : 'DUNGEON', h, 107, 19, INK, 0.4, s - 10);
     }
   }
 
-  /* One side square, drawn as a bottom-row square centred on 0,0 (E wide,
-     C deep); buildBoard turns it to face its own side. */
-  function drawTile(g, sp, i) {
+  /* One side square, centred on 0,0: the colour band on the inner edge, then the name and the price. */
+  function drawTile(g, sp, i, rc) {
     var kind = sp ? sp.kind : 'street';
     var isStreet = kind === 'street', isRail = kind === 'railroad', isUtil = kind === 'utility';
     var isParable = kind === 'parable', isScripture = kind === 'scripture', isTax = kind === 'tribute' || kind === 'offering';
     var ownable = isStreet || isRail || isUtil;
-    var w = E, h = C, x0 = -w / 2, y0 = -h / 2, BAND = 30;
-    svgEl('rect', { x: x0, y: y0, width: w, height: h, fill: PAPER }, g);
+    var w = rc.w, h = rc.h, x0 = -w / 2, y0 = -h / 2, BAND = 28, flat = rc.side % 2 === 0, dir = INWARD[rc.side];
+    svgEl('rect', { x: x0, y: y0, width: w, height: h, fill: 'url(#jb-paper)' }, g);
     if (ownable) svgEl('rect', { id: 'own-' + i, x: x0, y: y0, width: w, height: h, fill: 'transparent' }, g);
-    var name = shortName(sp).toUpperCase();
+    var name = isParable ? 'PARABLE' : isScripture ? 'SCRIPTURE' : shortName(sp).toUpperCase();
     var price = sp && sp.price ? '$' + sp.price : sp && (sp.amount || sp.flat) ? 'PAY $' + (sp.amount || sp.flat) : '';
+    var band = flat ? { x: x0, y: dir[1] < 0 ? y0 : h / 2 - BAND, width: w, height: BAND } : { x: dir[0] > 0 ? w / 2 - BAND : x0, y: y0, width: BAND, height: h };
     if (isStreet) {
-      svgEl('rect', { x: x0, y: y0, width: w, height: BAND, fill: GROUP_COLORS[sp.group] || '#888', stroke: INK, 'stroke-width': 1.6 }, g);
-      tileLabel(g, name, 0, y0 + BAND + 22, w - 8, 10.5);
+      svgEl('rect', Object.assign({ fill: GROUP_COLORS[sp.group] || '#888', stroke: INK, 'stroke-width': 1.6 }, band), g);
+      svgEl('rect', { x: band.x + 1, y: band.y + 1, width: band.width - 2, height: band.height - 2, fill: flat ? 'url(#jb-glossH)' : 'url(#jb-glossV)' }, g);
+    }
+    var art = isScripture ? 'book' : isRail ? (sp.name === 'The Desert Caravan' ? 'caravan' : 'train') : isUtil ? (sp.name === 'The Well' ? 'well' : 'lamp') : kind === 'tribute' ? 'coin' : kind === 'offering' ? 'bowl' : null;
+    var ink = isScripture ? '#1d4ed8' : isRail ? '#334155' : isUtil ? '#a16207' : '#b91c1c', px, py, pw, d;
+    function pic(x, y, size) {
+      if (isParable) svgEl('text', { x: x, y: y + size * 0.72, 'text-anchor': 'middle', 'font-size': size * 2.1, 'font-weight': 900, fill: '#7c3aed', stroke: INK, 'stroke-width': 1.5, 'paint-order': 'stroke', 'font-family': 'Georgia, serif' }, g).textContent = '?';
+      else if (art) medallion(g, x, y, size, art, ink);
+    }
+    if (flat) {
+      d = dir[1];
+      tileLabel(g, name, 0, d * (isStreet ? h / 2 - BAND - 20 : h / 2 - 18), w - 6, 13.5);
+      px = 0; py = -d * (h / 2 - 18); pw = w - 6;
+      if (!isStreet) pic(0, price ? d * 2 : -d * 14, price ? 20 : 26);
     } else {
-      tileLabel(g, isParable ? 'PARABLE' : isScripture ? 'SCRIPTURE' : name, 0, y0 + 20, w - 8, 10.5);
+      d = dir[0];
+      var cx = -d * (isStreet ? BAND / 2 : 0); pw = w - (isStreet ? BAND : 0) - 10;
+      if (!isStreet) { pic(-d * (w / 2 - 25), 0, 19); cx = d * 21; pw = w - 52; }
+      tileLabel(g, name, cx, price ? -12 : 0, pw, 15);
+      px = cx; py = 16;
     }
-    if (isParable) {
-      svgEl('text', { x: 0, y: 30, 'text-anchor': 'middle', 'font-size': 66, 'font-weight': 900, fill: '#7c3aed', stroke: INK, 'stroke-width': 1.5,
-        'paint-order': 'stroke', 'font-family': 'Georgia, serif' }, g).textContent = '?';
-    } else if (isScripture) {
-      medallion(g, 0, 10, 23, 'book', '#1d4ed8');
-    } else if (isRail || isUtil || isTax) {
-      var art = isRail ? (sp.name === 'The Desert Caravan' ? 'caravan' : 'train') : isUtil ? (sp.name === 'The Well' ? 'well' : 'lamp') : (kind === 'tribute' ? 'coin' : 'bowl');
-      medallion(g, 0, 10, 23, art, isRail ? '#334155' : isUtil ? '#a16207' : '#b91c1c');
-    }
-    if (price) svgEl('text', { 'data-maxw': w - 6, x: 0, y: h / 2 - 10, 'text-anchor': 'middle', 'font-size': 11.5, 'font-weight': 900, fill: isTax ? '#b91c1c' : INK, 'letter-spacing': 0.4 }, g).textContent = price;
+    if (price) svgEl('text', { 'data-maxw': pw, x: px, y: py + 6, 'text-anchor': 'middle', 'font-size': 16.5, 'font-weight': 900, fill: isTax ? '#b91c1c' : INK }, g).textContent = price;
     svgEl('rect', { x: x0, y: y0, width: w, height: h, fill: 'none', stroke: INK, 'stroke-width': 1.6 }, g);
     if (!ownable) return;
     // Owner: a strip of their colour along the outer edge (with the tint above).
-    svgEl('rect', { id: 'ownbar-' + i, x: x0 + 1, y: h / 2 - 7, width: w - 2, height: 6, fill: 'transparent' }, g);
+    svgEl('rect', Object.assign({ id: 'ownbar-' + i, fill: 'transparent' }, flat ? { x: x0 + 1, y: dir[1] < 0 ? h / 2 - 7 : y0 + 1, width: w - 2, height: 6 } : { x: dir[0] > 0 ? x0 + 1 : w / 2 - 7, y: y0 + 1, width: 6, height: h - 2 }), g);
     // Houses stand on the colour band; a mortgaged deed is greyed and stamped.
-    svgEl('g', { id: 'hse-' + i, transform: 'translate(0,' + (y0 + (isStreet ? BAND / 2 + 1 : 14)) + ')', 'data-vert': '0' }, g);
+    svgEl('g', { id: 'hse-' + i, transform: 'translate(' + (band.x + band.width / 2) + ',' + (band.y + band.height / 2 + 1) + ')', 'data-vert': flat ? '0' : '1' }, g);
     var m = svgEl('g', { id: 'mrg-' + i, style: 'display:none' }, g);
     svgEl('rect', { x: x0, y: y0, width: w, height: h, fill: 'rgba(255,255,255,.62)' }, m);
-    svgEl('text', { x: 0, y: 4, 'text-anchor': 'middle', 'font-size': 11, 'font-weight': 900, fill: '#b91c1c', 'letter-spacing': 1, transform: 'rotate(-62)' }, m).textContent = 'MORTGAGED';
+    svgEl('text', { x: 0, y: 4, 'text-anchor': 'middle', 'font-size': 15, 'font-weight': 900, fill: '#b91c1c', 'letter-spacing': 1, transform: 'rotate(' + (flat ? -52 : -20) + ')' }, m).textContent = 'MORTGAGED';
   }
 
   function tileCoord(pos) {
@@ -1752,6 +1724,7 @@ $('jb-leave').innerHTML = ui('leave');
   }
 
   function renderPlayers() {
+    if (onTheWay() && $('jb-players').children.length === state.room.players.length) return;
     var room = state.room, html = '';
     for (var i = 0; i < room.players.length; i++) {
       var p = room.players[i];
@@ -2391,6 +2364,8 @@ $('jb-leave').innerHTML = ui('leave');
     var room = state.room;
     if (!room) return;
     var body = $('jb-tabbody');
+    if (onTheWay() && body.dataset.tab === state.tab) return;
+    body.dataset.tab = state.tab;
     var html = state.tab === 'prop' ? renderPropTab() : state.tab === 'trades' ? renderTradesTab() : renderLog();
     $('jb-trade-dot').style.display = ((room.trades || []).some(function (t) { return t.to === meSeat(); })) ? 'block' : 'none';
     checkOffers();
@@ -2455,6 +2430,12 @@ $('jb-leave').innerHTML = ui('leave');
     if (auctionTick) { clearInterval(auctionTick); auctionTick = null; }
   }
 
+  var actTimer = null;
+  /* How long the dice, the walk and the card still take (ms): until then nothing gives away what they brought. */
+  function onTheWay() {
+    var room = state.room, left = room && room.act_at && !room.auction && room.status === 'playing' ? window.FamilyKit.clock.at(room.act_at) - performance.now() : 0;
+    return left > 60 && left < 15000 ? left : 0;
+  }
   function renderActions() {
     var room = state.room;
     if (!room) return;
@@ -2463,6 +2444,17 @@ $('jb-leave').innerHTML = ui('leave');
     var my = room.players[me] || {};
     var p = room.pending;
     if (!room.auction) hideAuctionBar();
+    renderTray();
+    // The dice, the walk and the card come first; then the choice, as on the TV.
+    var wait = onTheWay();
+    if (actTimer) { window.clearTimeout(actTimer); actTimer = null; }
+    if (wait) {
+      actTimer = window.setTimeout(function () { renderPlayers(); renderTab(); renderActions(); }, wait + 20);
+      document.body.classList.remove('jb-deciding');
+      var chip = '<div class="jb-waitingchip">' + (myTurn ? 'On your way…' : esc((room.players[room.turn] || {}).name || '') + ' is on the way…') + '</div>';
+      if ($('jb-action').dataset.html !== chip) { $('jb-action').dataset.html = chip; $('jb-action').innerHTML = chip; shake.onShake = null; }
+      return;
+    }
 
     document.body.classList.toggle('jb-deciding', !!(p && myTurn));
     if (p && myTurn) {
@@ -2599,44 +2591,23 @@ $('jb-leave').innerHTML = ui('leave');
     return { d1: d1, d2: d2, n: n, key: (n == null ? '' : n + ':') + d1 + '-' + d2 };
   }
 
-  var FACE_ROT = { 1: [0, 0], 2: [90, 0], 3: [0, -90], 4: [0, 90], 5: [-90, 0], 6: [0, 180] };
+  window.FamilyDice.preload();
+  var diceTimer = null;
+  function inHand() { return document.body.classList.contains('jb-hand'); }
   function tumbleDice(d1, d2) {
-    var host = $('jb-dice');
-    host.innerHTML = '';
-    [[d1, 'd1'], [d2, 'd2']].forEach(function (pair) {
-      var v = pair[0];
-      var die = document.createElement('div');
-      die.className = 'jb-die';
-      var cube = document.createElement('div');
-      cube.className = 'jb-cube';
-      var faces = [['front', 1], ['back', 6], ['right', 3], ['left', 4], ['top', 5], ['bottom', 2]];
-      faces.forEach(function (f) {
-        var face = document.createElement('div');
-        face.className = 'jb-face ' + f[0];
-        face.setAttribute('data-v', f[1]);
-        for (var p = 0; p < 9; p++) {
-          var pip = document.createElement('div');
-          pip.className = 'jb-pip';
-          face.appendChild(pip);
-        }
-        cube.appendChild(face);
-      });
-      die.appendChild(cube);
-      host.appendChild(die);
-      var rot = FACE_ROT[v] || [0, 0];
-      cube.style.transform = 'rotateX(' + (rot[0] - 720) + 'deg) rotateY(' + (rot[1] - 720) + 'deg)';
-    });
-    host.classList.add('show');
-    window.setTimeout(function () {
-      host.querySelectorAll('.jb-cube').forEach(function (cube, i) {
-        var v = i === 0 ? d1 : d2;
-        var rot = FACE_ROT[v] || [0, 0];
-        cube.style.transform = 'rotateX(' + rot[0] + 'deg) rotateY(' + rot[1] + 'deg)';
-      });
-      kit.sound.noise(0.32, { filter: 'bandpass', freq: 700, vol: 0.5 });
-      kit.haptic(18);
-    }, 30);
-    window.setTimeout(function () { host.classList.remove('show'); host.innerHTML = ''; }, 1500);
+    var hand = inHand(), tray = $('jb-tray'), host = hand ? tray.querySelector('.throw') : $('jb-dice');
+    window.FamilyDice.show(host, d1, d2, !RM);
+    if (hand) tray.classList.add('dice'); else host.classList.add('show');
+    kit.sound.noise(0.32, { filter: 'bandpass', freq: 700, vol: 0.5 });
+    [300, 660, 1000].forEach(function (at, i) { window.setTimeout(function () { kit.haptic(22 - i * 6); }, RM ? 0 : at); });
+    if (diceTimer) window.clearTimeout(diceTimer);
+    diceTimer = window.setTimeout(function () { tray.classList.remove('dice'); $('jb-dice').classList.remove('show'); renderTray(); }, hand ? 4200 : 1500);
+  }
+  function renderTray() {
+    var room = state.room, p = room && room.players[room.turn], el = $('jb-tray').querySelector('.who');
+    if (!p) return;
+    var html = tokenBadge(p.token, SEAT_COLORS[room.turn % SEAT_COLORS.length]) + '<span>' + (room.turn === meSeat() ? 'Your turn!' : esc(p.name) + "'s turn") + '</span>';
+    if (el.dataset.html !== html) { el.dataset.html = html; el.innerHTML = html; }
   }
 
   /* The walk runs by the room's clock (walk_at), hop by hop like the TV's, so the piece is on the
@@ -2725,7 +2696,7 @@ $('jb-leave').innerHTML = ui('leave');
       var seat = state.hopAnim ? state.hopAnim.seat : state.room.turn;
       var p = camTarget(seat);
       if (p) {
-        ts = SMALL ? 420 : 600;
+        ts = SMALL ? 370 : 600;
         tx = Math.max(ts / 2, Math.min(960 - ts / 2, p.x));
         ty = Math.max(ts / 2, Math.min(960 - ts / 2, p.y));
       }
@@ -2757,7 +2728,13 @@ $('jb-leave').innerHTML = ui('leave');
       next.players.forEach(function (p, seat) {
         var old = prev.players[seat];
         if (!old) return;
-        var steps = (p.position - old.position + 40) % 40;
+        var steps = (p.position - old.position + 40) % 40, target = p.position;
+        var drew = next.last_card && next.last_card.seat === seat && (!prev.last_card || prev.last_card.n !== next.last_card.n), thrown = nr && rollChanged ? nr.d1 + nr.d2 : 0;
+        if (drew && thrown && steps !== thrown) {
+          steps = thrown;
+          window.setTimeout(function () { if (state.room && state.room.players[seat].position === target) state.displayedPos[seat] = target; },
+            Math.max(0, window.FamilyKit.clock.at(next.walk_at) - performance.now()) + thrown * HOP_MS + 3200);
+        }
         if (steps > 0 && steps <= 12 && !p.bankrupt) {
           // a normal dice move (2-12): hop tile by tile so everyone sees the walk
           var begin = window.FamilyKit.clock.at(next.walk_at), late = state.hopQueue[state.hopQueue.length - 1] || state.hopAnim;
@@ -2788,9 +2765,9 @@ $('jb-leave').innerHTML = ui('leave');
     var nc = next.last_card, pc = prev && prev.last_card;
     if (prev && nc && (!pc || pc.n !== nc.n)) {
       var walk = 0;
-      if (prev.players && next.players && prev.players[nc.seat] && next.players[nc.seat]) {
-        var st = (next.players[nc.seat].position - prev.players[nc.seat].position + 40) % 40;
-        if (st > 0 && st <= 12) walk = st * (RM ? 90 : 290) + 250;
+      if (nr && rollChanged) {
+        walk = Math.max(0, window.FamilyKit.clock.at(next.walk_at) - performance.now()) + (nr.d1 + nr.d2) * HOP_MS + 150;
+        if (walk > 9000) walk = 0;
       }
       showCard(nc, walk);
     }

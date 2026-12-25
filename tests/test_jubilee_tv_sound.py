@@ -193,7 +193,7 @@ def test_the_tv_has_a_sound_for_every_board_event():
 def test_each_sound_is_hooked_where_the_tv_animates_it():
     js = _tv_js()
     moments = js[js.index("function bigMoments(room)"):js.index("function poll()")]
-    assert "flyCard(c);\n      playSfx(\"card\");" in moments
+    assert "flyCard(c); playSfx(\"card\");" in moments
     assert "showDice(r, true);\n      playSfx(\"dice\");" in moments
     tick = js[js.index("function tick(now)"):js.index("/* ---------- the middle")]
     assert 'if (t.to === 0) playSfx("coin"); else walkSound(t);' in tick

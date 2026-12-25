@@ -147,6 +147,8 @@ def build_html(name: str) -> str:
         js += "\n" + (KIT_DIR / "tv.js").read_text(encoding="utf-8")
     if "FamilySteps." in src:
         js += "\n" + (KIT_DIR.parent.parent / "static" / "steps.js").read_text(encoding="utf-8")
+    if "FamilyDice." in src:
+        js += "\n" + (KIT_DIR.parent.parent / "static" / "dice.js").read_text(encoding="utf-8")
     # A literal "</script>" inside the kit would end the inline block early.
     if "</script" in js.lower() or "</style" in css.lower():
         raise ValueError("family kit must not contain closing script/style tags")
