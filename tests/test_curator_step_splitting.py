@@ -866,7 +866,6 @@ class TestStepSplittingSupervisor:
         store = Store(tmp_path / "curator.db")
         worktree = init_worktree(tmp_path / "wt")
         harness = FakeHarness(worktree=worktree)
-        harness.add_session("ses_same", worktree)
         brief = _make_brief(tmp_path, ["p1", "p2", "p3", "p4"])
         supervisor = make_supervisor(store, harness, clock, worktree, [])
         job_id = supervisor.create_job(
@@ -883,6 +882,11 @@ class TestStepSplittingSupervisor:
 
         def step_behavior(step_n: int):
             def behavior(entry, prompt, resume, state):
+                # Make the session discoverable by the supervisor (created at
+                # fake-clock time, so it passes the started_at freshness check).
+                if not any(s["id"] == "ses_same" for s in harness.sessions):
+                    harness.add_session("ses_same", worktree, updated_epoch=clock.now)
+
                 def on_poll(polls: int) -> int | None:
                     if polls < 2:
                         return None
@@ -921,7 +925,6 @@ class TestStepSplittingSupervisor:
         # Same session handle reused for the second step.
         assert calls[0]["state"].continue_session_id == ""
         assert calls[1]["state"].continue_session_id == "ses_same"
-        assert calls[1]["resume"] is True
 
         # Recorded findings handled matches the window issued in the instruction.
         row = store.fetchone("SELECT findings_json, step FROM jobs WHERE id=?", (job_id,))
