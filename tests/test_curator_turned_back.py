@@ -239,3 +239,19 @@ def test_a_restart_while_the_cause_is_looked_for_loses_nothing(work, monkeypatch
     assert work.review()["diagnosis"] is True
     assert work.store.fetchone("SELECT COUNT(*) AS n FROM reviews")["n"] == reviews, "the review itself is not done twice"
     assert self_recovery.unanswered_findings(work.store, "job_x") is None
+
+
+def test_reviews_side_by_side_ask_different_providers(work, monkeypatch):
+    """Of reviewers that count alike the free provider goes first; one that counts more is still asked first."""
+    monkeypatch.setattr(api_mod, "approval_counts", lambda _api, _job, route: route["native_id"] != "weak")
+    routes = [{"native_id": "best", "provider": "one"}, {"native_id": "next", "provider": "two"},
+              {"native_id": "weak", "provider": "three"}]
+
+    def first_for(job_id):
+        return work.curator._next_reviewer({"id": job_id}, list(routes))["native_id"]
+
+    assert first_for("job_1") == "best"
+    assert first_for("job_2") == "next"
+    assert first_for("job_3") == "best", "every provider that counts is in use: the ranking decides"
+    work.review()
+    assert "job_x" not in work.curator._reviewing, "a finished review holds no provider"
