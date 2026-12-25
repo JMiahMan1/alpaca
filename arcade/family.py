@@ -157,11 +157,19 @@ def build_html(name: str) -> str:
     return src.replace(KIT_MARKER, kit, 1)
 
 
-def icon_svg(meta: dict) -> str:
-    """The home-screen icon: the game's emoji (drawn, so it is the same on every phone) on its colours."""
+def colours(meta: dict) -> tuple[str, str]:
+    """The two colours of a game, safe to put into a page."""
     art = meta.get("art") if isinstance(meta.get("art"), dict) else {}
     start, end = (c if re.fullmatch(r"#[0-9a-fA-F]{6}", str(c or "")) else plain
                   for c, plain in ((art.get("from"), "#7c5cff"), (art.get("to"), "#ff6bcb")))
+    return start, end
+
+
+def icon_svg(meta: dict, *, bare: bool = False) -> str:
+    """The home-screen icon: the game's emoji (drawn, so it is the same on every phone) on its colours.
+
+    ``bare``: the picture alone, for a card that has the colours already."""
+    start, end = colours(meta)
     emoji = str(meta.get("emoji") or "\U0001F3AE")
     points = "-".join(f"{ord(c):x}" for c in emoji if ord(c) != 0xFE0F)
     picture = KIT_DIR.parent.parent / "static" / "twemoji" / f"{points}.svg"
@@ -169,6 +177,8 @@ def icon_svg(meta: dict) -> str:
         inner = f'<svg x="112" y="112" width="288" height="288"{picture.read_text(encoding="utf-8").split("<svg", 1)[1]}'
     else:
         inner = f'<text x="256" y="350" font-size="260" text-anchor="middle">{html.escape(emoji)}</text>'
+    if bare:
+        return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="64 64 384 384">{inner}</svg>'
     return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="bg" x1="0" y1="0" '
             f'x2="1" y2="1"><stop offset="0" stop-color="{start}"/><stop offset="1" stop-color="{end}"/></linearGradient>'
             f'</defs><rect width="512" height="512" fill="url(#bg)"/>{inner}</svg>')

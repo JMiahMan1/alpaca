@@ -201,8 +201,9 @@
         });
         return;
       }
-      fresh = rooms.filter(function (r) { return r.auto && !dismissed[r.code]; });
-      if (rooms.length === 1 && fresh.length === 1) openRoom(fresh[0]);  // no key press needed
+      // Checkers between two phones never opens by itself, so it must not hold back a game that does.
+      fresh = rooms.filter(function (r) { return r.auto; });
+      if (fresh.length === 1 && !dismissed[fresh[0].code]) openRoom(fresh[0]);  // no key press needed
       else renderRooms();
     });
   }

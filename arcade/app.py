@@ -828,7 +828,7 @@ def play(slug):
         # The player's details go to the game in the URL fragment so the game
         # page itself stays one cacheable URL.
         fragment = urllib.parse.urlencode(
-            {k: v for k, v in request.args.items() if k in ("embed", "player", "name", "safe")}
+            {k: v for k, v in request.args.items() if k in ("embed", "player", "name", "safe", "home")}
         )
         return render_template("play_touch.html", card=card, fragment=fragment,
                                standalone=not request.args.get("embed"))
@@ -877,8 +877,65 @@ def play_icon(slug):
     d = _game_dir(slug)
     if d is None or not _is_playable(slug) or not family.is_family(slug):
         return jsonify({"error": "game not found"}), 404
-    return Response(family.icon_svg(_read_json(d / "meta.json", {})), mimetype="image/svg+xml",
+    icon = family.icon_svg(_read_json(d / "meta.json", {}), bare=request.args.get("bare") == "1")
+    return Response(icon, mimetype="image/svg+xml",
                     headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.route("/games", methods=["GET"])
+def phone_home_page():
+    """Every published family game on a phone, with no TV and no account: tap one, or type a code.
+
+    A phone can put this page on its home screen (``/games/app.webmanifest``); a game opened from
+    here gets a way back (``home=1``, see the kit's ``canLeave``).
+    """
+    shelves: dict[bool, list[dict]] = {True: [], False: []}
+    for slug in sorted(family.all_slugs()):
+        card = _game_card(slug) if family.state_of(slug) == "published" else None
+        if card is None:
+            continue
+        meta = _read_json(_game_dir(slug) / "meta.json", {})
+        players = str(meta.get("players") or "1")
+        start, end = family.colours(meta)
+        on_tv = next((tv.key for tv in tv_games.GAMES.values() if tv.slug == slug), None)
+        shelves[players != "1"].append({
+            "picture": f"/static/tv/{on_tv}.svg" if on_tv else f"/play/{slug}/icon.svg?bare=1",
+            "slug": slug, "title": card["title"], "tagline": card.get("tagline", ""), "ages": meta.get("ages") or "4+",
+            "who": "1 player" if players == "1" else f"{players.replace('-', ' to ')} players", "start": start, "end": end})
+    return render_template("phone_home.html", shelves=(
+        ("Play together", "big", shelves[True]), ("Play on your own", "small", shelves[False])))
+
+
+@app.route("/games/app.webmanifest", methods=["GET"])
+def phone_home_manifest():
+    """All games as one app on the home screen; its scope covers the games and the join links."""
+    resp = jsonify({
+        "id": "/games", "name": "Family Games", "short_name": "Family Games", "start_url": "/games", "scope": "/",
+        "display": "fullscreen", "display_override": ["fullscreen", "standalone"],
+        "background_color": "#140b30", "theme_color": "#140b30", "categories": ["games", "kids"],
+        "icons": [{"src": "/games/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": purpose}
+                  for purpose in ("any", "maskable")],
+    })
+    resp.mimetype = "application/manifest+json"
+    return resp
+
+
+@app.route("/games/icon.svg", methods=["GET"])
+def phone_home_icon():
+    icon = family.icon_svg({"emoji": "\U0001F3B2", "art": {"from": "#7c5cff", "to": "#ff6bcb"}})
+    return Response(icon, mimetype="image/svg+xml", headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.route("/api/games/by-code/<code>", methods=["GET"])
+def api_game_by_code(code: str):
+    """Which game a code belongs to, so one box takes the codes of all games."""
+    if not _tv_rate_ok("code", 20):
+        return jsonify({"error": "Too many tries. Wait a minute."}), 429
+    waiting = party.presence.table_game(code)
+    for tv in tv_games.GAMES.values():
+        if waiting == tv.slug or tv.has_room(code):
+            return jsonify({"game": tv.key, "url": tv.join_url("", tv.engine._clean_code(code))})
+    return jsonify({"error": "No game with that code. Check the letters, or ask for a new code."}), 404
 
 
 @app.route("/game/<slug>/index.html", methods=["GET"])

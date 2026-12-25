@@ -433,6 +433,8 @@
     const params = new URLSearchParams(window.location.search);
     new URLSearchParams(window.location.hash.replace(/^#/, "")).forEach((value, key) => params.set(key, value));
     const inApp = embedded && params.get("embed") === "1";
+    // Opened from the family app or from the page with all games: there is somewhere to go back to.
+    const canLeave = inApp || (embedded && params.get("home") === "1");
     // The signed-in family member, so a player sees who they compete as.
     // Scores are saved under the Jarvis account by the app, not by this name.
     const playerName = (params.get("name") || "").replace(/[^\p{L}\p{N} .'-]/gu, "").slice(0, 24);
@@ -455,7 +457,7 @@
     hud.id = "fk-hud";
     hud.innerHTML =
       // In the family app, leaving is always one tap away.
-      (inApp ? `<button class="fk-icon-btn fk-exit" type="button" data-fk="exit-hud" aria-label="Exit game">${sign("close")}</button>` : "") +
+      (canLeave ? `<button class="fk-icon-btn fk-exit" type="button" data-fk="exit-hud" aria-label="Exit game">${sign("close")}</button>` : "") +
       `<span class="fk-pill" data-fk="score"><small>${esc(cfg.scoreLabel || "Score")}</small><span>0</span></span>` +
       `<span class="fk-pill fk-extra" data-fk="extra"></span>` +
       `<span class="fk-spacer"></span>` +
@@ -568,7 +570,7 @@
       post({ type: "exit" });
     }
     const exitButton = () =>
-      inApp ? `<button class="fk-btn fk-ghost" type="button" data-fk="exit">${sign("home")} Exit game</button>` : "";
+      canLeave ? `<button class="fk-btn fk-ghost" type="button" data-fk="exit">${sign("home")} ${inApp ? "Exit game" : "All games"}</button>` : "";
     function bindExit(root) {
       const node = root.querySelector('[data-fk="exit"]');
       if (node) onTap(node, exitGame);
