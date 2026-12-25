@@ -110,9 +110,9 @@ python scripts/build_webos_app.py http://localhost:5001/tv-home
 
 The app package contains:
 
-- `appinfo.json` — type `web`, resolution `1920x1080`, `handleRelaunch: true`, `disableBackHistoryAPI: true`
-- `index.html` — opens `/tv-home` at the address given at build time, or the address in its launch parameters (`webOSLaunch` and `webOSRelaunch` events). Shows "Try again" while the server cannot be reached (retries every 15 s). Only addresses of the configured server are opened.
-- `icons/icon.xpm` — app icon, made by the script
+- `appinfo.json`: type `web`, resolution `1920x1080`, `handleRelaunch: true`, `disableBackHistoryAPI: true`
+- `index.html`: opens `/tv-home` at the address given at build time, or the address in its launch parameters (`webOSLaunch` and `webOSRelaunch` events). Shows "Try again" while the server cannot be reached (retries every 15 s). Only addresses of the configured server are opened.
+- `icons/icon.xpm`: app icon, made by the script
 
 Installing on webOS via Developer Mode:
 
