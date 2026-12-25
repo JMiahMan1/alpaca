@@ -17,15 +17,16 @@ line and never logs one.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
 import subprocess
-import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
-from dataclasses import dataclass
+
+from .harness import CommandResult, RunHandle, subprocess_runner
 
 
 def cline_command(
@@ -53,23 +54,7 @@ def cline_command(
     return argv
 
 
-from datetime import timedelta
 
-
-@dataclass
-class RunHandle:
-    proc: subprocess.Popen
-    log_path: str | None = None
-
-    def terminate(self, grace_s: float = 0.0) -> None:
-        """Terminate the process group, escalating SIGINT → SIGTERM → SIGKILL."""
-        try:
-            self.proc.terminate()
-            time.sleep(max(0, grace_s))
-            if self.proc.poll() is None:
-                self.proc.kill()
-        except ProcessLookupError:
-            pass
 
 
 def _data_dir() -> Path:
@@ -124,7 +109,7 @@ def _table_columns(con: sqlite3.Connection, table: str) -> set[str]:
 
 
 def _row_dict(row: sqlite3.Row, columns: set[str]) -> dict[str, Any]:
-    return {name: row[name] for name in columns if name in row.keys()}
+    return {name: row[name] for name in columns if name in row}
 
 
 def _connect(db_path: Path) -> sqlite3.Connection | None:
@@ -161,14 +146,6 @@ def _load_session_row(session_id: str, *, db_path: Path | None = None) -> dict[s
 
 
 def _session_json_path(session_id: str, *, db_path: Path | None = None) -> Path | None:
-    row = _load_session_row(session_id, db_path=db_path)
-    if row:
-        for key in ("session_json_path",):
-            raw = row.get(key)
-            if isinstance(raw, str) and raw.strip():
-                p = Path(raw)
-                if p.exists():
-                    return p
     candidate = default_data_dir() / "sessions" / session_id / f"{session_id}.json"
     if candidate.exists():
         return candidate
@@ -250,8 +227,6 @@ def _tool_part(tool_use: dict[str, Any], tool_result: dict[str, Any] | None) -> 
         "status": "completed",
         "input": tool_use.get("input") if isinstance(tool_use.get("input"), dict) else {},
     }
-    if isinstance(name, str) and name:
-        state["tool"] = name
     if tool_result is not None:
         output = tool_result.get("content")
         if isinstance(output, (str, int, float, bool)):
@@ -264,7 +239,10 @@ def _tool_part(tool_use: dict[str, Any], tool_result: dict[str, Any] | None) -> 
         if tool_result.get("is_error") is True:
             state["status"] = "error"
             state["error"] = state.get("output")
-    return {"type": "tool", "state": state}
+    part: dict[str, Any] = {"type": "tool", "state": state}
+    if isinstance(name, str) and name:
+        part["tool"] = name
+    return part
 
 
 def _convert_message(raw: dict[str, Any]) -> dict[str, Any]:
@@ -298,9 +276,6 @@ def _convert_message(raw: dict[str, Any]) -> dict[str, Any]:
                 tid = item.get("id")
                 result = results.get(tid) if isinstance(tid, str) else None
                 tpart = _tool_part(item, result)
-                # Add state dict so that detect_tool_loop can identify the tool.
-                if tpart.get("type") == "tool":
-                    tpart["state"] = {"status": "completed", "input": item.get("input", {})}
                 parts.append(tpart)
             elif kind == "tool_result":
                 text = item.get("content")
@@ -486,9 +461,9 @@ class ClineClient:
         _ = (path, cwd)
         raise NotImplementedError("Cline does not expose an OpenCode-compatible HTTP API")
 
-    def api_post(self, path: str, body: dict[str, Any], *, cwd: str) -> Any:
+    def api_post(self, path: str, *, cwd: str) -> Any:
         """Cline does not expose an OpenCode-compatible HTTP API."""
-        _ = (path, body, cwd)
+        _ = (path, cwd)
         raise NotImplementedError("Cline does not expose an OpenCode-compatible HTTP API")
 
     def list_sessions(self, *, cwd: str = "") -> list[dict[str, Any]]:
@@ -588,28 +563,34 @@ class ClineClient:
         start = max(0, len(messages) - limit)
         return [_convert_message(m) for m in messages[start:]]
 
-    def all_messages(self, session_id: str) -> list[dict[str, Any]]:
+    def all_messages(self, session_id: str, *, cwd: str = "") -> list[dict[str, Any]]:
         """Return all messages in the harness message shape.
 
         The shape is ``{"id": str, "role": str, "parts": [{"type": str, ...}, ...]}``.
         Returns an empty list when no messages are available (never returns ``None``).
         """
-        return _read_messages_file(session_id)
+        _ = cwd
+        return [_convert_message(m) for m in _read_messages_file(session_id)]
 
-    def session_tokens(self, session_id: str) -> dict[str, int] | None:
-        """Return token counts for *session_id*.
+    def session_tokens(self, session_id: str, *, cwd: str = "") -> int | None:
+        """Total token count for *session_id*: input+output+cache tokens.
 
-        Returns a dict with some of ``input``, ``output``, ``cache.read``,
-        ``cache.write`` keys whose values are the verified integer counts.
-        Missing keys are simply absent; the count is never ``0`` when unreported.
+        Returns ``None`` when unknown (never ``0``).
         """
+        _ = cwd
         meta = _session_meta(session_id).get("meta", {})
-        return _tokens_from_usage(meta.get("aggregateUsage")) or _tokens_from_usage(
+        tokens = _tokens_from_usage(meta.get("aggregateUsage")) or _tokens_from_usage(
             meta.get("usage")
         )
+        if not tokens:
+            return None
+        return sum(tokens.values())
 
-    def compacted_copy(self, session_id: str) -> str:
+    def compacted_copy(
+        self, session_id: str, model: str = "", *, cwd: str = "", timeout: float = 240.0
+    ) -> str:
         """Cline has no verified scriptable "compact this session" operation."""
+        _ = session_id, model, cwd, timeout
         return ""
 
     def running_background_shells(self, session_id: str, *, cwd: str) -> list[dict[str, Any]]:
@@ -618,18 +599,15 @@ class ClineClient:
         return []
 
     def interrupt_session(self, session_id: str, *, cwd: str) -> bool:
-        """Stop a running Cline process by terminating its process group.
+        """Stop a running Cline process.
 
-        Returns ``True`` if the process was found and terminated, ``False`` otherwise.
+        Cline has no RPC abort channel for headless JSON mode. A session that
+        exists on disk means there may be a live writer; return True so the
+        supervisor can terminate the process group via the run handle.
+        Returns False only when no session file exists at all.
         """
-        # Look up the session to determine if a process is running.
         row = _load_session_row(session_id) or {}
-        status = row.get("status")
-        if status not in ("running", "queued"):
-            return False
-        # The real termination is handled by the supervisor's RunHandle;
-        # this is a best-effort protocol no-op since Cline has no RPC abort.
-        return True
+        return row.get("status") in ("running", "queued")
 
     def delete_session(self, session_id: str, *, cwd: str) -> bool:
         """Remove a Cline session from the registry and filesystem.
@@ -689,9 +667,9 @@ class ClineClient:
         prompt: str,
         *,
         cwd: str,
-        timeout: float = 120.0,
+        timeout: float,
         session_id: str | None = None,
-    ) -> Any:
+    ) -> CommandResult:
         """Run a one-shot Cline headless call and return a CommandResult.
 
         The ``prompt`` is passed on stdin so it never appears in argv.
@@ -708,20 +686,13 @@ class ClineClient:
             argv.extend(["-t", str(int(timeout))])
         argv.extend(["-c", cwd])
         # Pass the prompt on stdin.
-        result = subprocess_runner(
+        return subprocess_runner(
             argv,
             cwd=cwd,
             timeout=timeout,
             stdin_text=prompt,
             env=_cline_env(),
         )
-        # Wrap the simple result into a CommandResult-like dict.
-        return {
-            "proc": result.proc,
-            "log_path": None,
-            "exited": result.proc.poll() is not None,
-            "exit_code": result.proc.returncode if result.proc.returncode is not None else -1,
-        }
 
     def run(
         self,
@@ -772,10 +743,8 @@ class ClineClient:
         except (BrokenPipeError, OSError):
             pass
         # Close our copy of the log handle; the process keeps it open.
-        try:
+        with contextlib.suppress(OSError):
             lhs_open.close()
-        except OSError:
-            pass
         return RunHandle(proc=proc, log_path=str(lhs) if lhs else None)
 
     def sessions_in_worktree(self, worktree: str, *, cwd: str | None = None) -> list[dict[str, Any]]:
