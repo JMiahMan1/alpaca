@@ -83,6 +83,42 @@ This document covers the family game hub, Checkers, Jubilee!, and the TV party g
 - **Ids on screens are public.** A player's own id authorises their actions, so snapshots carry `public_id(room, pid)` only and tell each phone which one is `you`. Host actions must name the host; `/next` carries the screen it was tapped on (`expect`) and is ignored if the room has already moved on.
 - **Room snapshots never carry credentials.** An earlier version stored the HA URL + token on the room and serialized it to every phone; `test_room_snapshots_never_carry_tv_credentials` keeps it out.
 
+## TV home page and webOS app (`arcade/app.py` `/tv-home`, `scripts/build_webos_app.py`)
+
+### `/tv-home` page
+
+`GET /tv-home` in `arcade/app.py` serves a TV home page meant to be left open on a TV:
+
+- With no game running it shows a waiting screen: what can be played (Parable Party and Jubilee!) and a code to scan with a phone.
+- As soon as a room of Parable Party or Jubilee is active it shows that game's TV page by itself in a full-screen iframe, and goes back to waiting when the game ends.
+- More than one active room: a list to choose from with the arrow keys and OK.
+- It recovers by itself after the network was away (polls the server and reopens the frame).
+- Sizes as in `party_tv.html` (rem from the largest 16:9 frame); plain JavaScript that a 2018 TV browser runs (no optional chaining, no `:has`).
+- Template: `arcade/templates/tv_home.html`. Route: `tv_home_page()`.
+
+### Building and installing the webOS app
+
+`scripts/build_webos_app.py` builds an installable `.ipk` file in plain Python, without LG's tools:
+
+```
+python scripts/build_webos_app.py [SERVER_ADDR]
+```
+
+The app package contains:
+
+- `appinfo.json` — type `web`, resolution `1920x1080`, `handleRelaunch: true`, `disableBackHistoryAPI: true`
+- `index.html` — opens `/tv-home` at the address given at build time, or the address in its launch parameters (`webOSLaunch` and `webOSRelaunch` events). Shows "Try again" while the server cannot be reached (retries every 15 s). Only addresses of the configured server are opened.
+- `icons/icon.xpm` — app icon, made by the script
+
+Installing on webOS via Developer Mode:
+
+1. Enable Developer Mode on the LG TV (Settings > General > About This TV > OK five times > Developer Mode app).
+2. Connect over the network: `ares-setup-device --add webos-tv <TV_IP>` (port `9922`).
+3. Set the device to user `prisoner` (the webOS Developer Mode account).
+4. Extend the Developer Mode time limit — if it expires, LG removes the app.
+5. Install: `ares-install --device webos-tv data/family-games.ipk`
+6. Launch: `ares-launch --device webos-tv com.alpaca.familygames`
+
 ## Family/party error gotchas (selected)
 
 | Symptom | Cause | Fix |
