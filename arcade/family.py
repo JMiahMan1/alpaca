@@ -34,6 +34,7 @@ not installed; a benchmark game that fails it stays an ordinary arcade game.
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import re
@@ -154,6 +155,23 @@ def build_html(name: str) -> str:
         raise ValueError("family kit must not contain closing script/style tags")
     kit = f'<style id="family-kit-css">\n{css}\n</style>\n<script id="family-kit">\n{js}\n</script>'
     return src.replace(KIT_MARKER, kit, 1)
+
+
+def icon_svg(meta: dict) -> str:
+    """The home-screen icon: the game's emoji (drawn, so it is the same on every phone) on its colours."""
+    art = meta.get("art") if isinstance(meta.get("art"), dict) else {}
+    start, end = (c if re.fullmatch(r"#[0-9a-fA-F]{6}", str(c or "")) else plain
+                  for c, plain in ((art.get("from"), "#7c5cff"), (art.get("to"), "#ff6bcb")))
+    emoji = str(meta.get("emoji") or "\U0001F3AE")
+    points = "-".join(f"{ord(c):x}" for c in emoji if ord(c) != 0xFE0F)
+    picture = KIT_DIR.parent.parent / "static" / "twemoji" / f"{points}.svg"
+    if picture.is_file():
+        inner = f'<svg x="112" y="112" width="288" height="288"{picture.read_text(encoding="utf-8").split("<svg", 1)[1]}'
+    else:
+        inner = f'<text x="256" y="350" font-size="260" text-anchor="middle">{html.escape(emoji)}</text>'
+    return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="bg" x1="0" y1="0" '
+            f'x2="1" y2="1"><stop offset="0" stop-color="{start}"/><stop offset="1" stop-color="{end}"/></linearGradient>'
+            f'</defs><rect width="512" height="512" fill="url(#bg)"/>{inner}</svg>')
 
 
 def source_meta(name: str) -> dict:

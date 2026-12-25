@@ -4,6 +4,12 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>{{ card.title }}</title>
+<meta name="theme-color" content="#120a2e">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/play/{{ card.slug }}/app.webmanifest">
+<link rel="icon" href="/play/{{ card.slug }}/icon.svg" type="image/svg+xml">
 {#- The player page for a touch-native game inside the family app. Nothing
     else loads: no arcade stylesheet or script (74 KB the cabinet needs and
     a phone game does not), just the game and the score bridge. The player's
@@ -16,7 +22,7 @@
 </head>
 <body>
 <iframe id="game-frame" src="/game/{{ card.slug }}/index.html#{{ fragment }}" title="{{ card.title }}"
-  sandbox="allow-scripts allow-same-origin allow-pointer-lock" allow="autoplay"></iframe>
+  sandbox="allow-scripts allow-same-origin allow-pointer-lock" allow="autoplay; screen-wake-lock; web-share; clipboard-write; fullscreen"></iframe>
 <script>
 (function () {
   "use strict";

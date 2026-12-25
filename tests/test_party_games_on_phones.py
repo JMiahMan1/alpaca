@@ -149,7 +149,7 @@ def test_a_drawn_card_shows_all_its_words_sideways(play):
 @pytest.mark.parametrize("width,height,bars", PHONES)
 def test_parable_party_can_always_be_sent(play, width, height, bars):
     page, game = play("family-good-word", width, height, bars)
-    game.get_by_role("button", name="Host a new").click()
+    game.get_by_role("button", name="New game").click()
     game.locator("#gw-start").click()
     game.locator("#gw-answer").wait_for(timeout=20000)
     page.wait_for_timeout(500)

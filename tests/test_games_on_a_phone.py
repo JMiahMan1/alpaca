@@ -1,0 +1,83 @@
+"""The family games as games on a phone of their own: no TV, on the home screen, one way in, Pause that holds."""
+from __future__ import annotations
+
+import re
+import threading
+import xml.dom.minidom
+from pathlib import Path
+
+import pytest
+
+import arcade.app as arcade_app
+from arcade import family
+
+SOURCE = Path(family.SOURCE_DIR)
+GAMES = [p.name for p in sorted(SOURCE.iterdir()) if (p / "game.html").is_file()]
+
+
+@pytest.fixture
+def client():
+    family.sync()
+    for name in GAMES:
+        family.set_state(f"family-{name}", "published")
+    return arcade_app.app.test_client()
+
+
+@pytest.mark.parametrize("name", GAMES)
+def test_every_game_goes_on_the_home_screen_and_opens_full_screen(client, name):
+    page = f"/play/family-{name}"
+    assert f'<link rel="manifest" href="{page}/app.webmanifest">' in client.get(page).get_data(as_text=True)
+    app = client.get(f"{page}/app.webmanifest").get_json()
+    assert app["display"] == "fullscreen" and app["start_url"] == page and app["name"]
+    icon = client.get(app["icons"][0]["src"])
+    assert icon.mimetype == "image/svg+xml"
+    xml.dom.minidom.parseString(icon.get_data())
+    assert "<text" not in icon.get_data(as_text=True), "drawn, not the phone's own emoji"
+
+
+def test_only_a_family_game_has_a_home_screen_app(client):
+    assert client.get("/play/no-such-game/app.webmanifest").status_code == 404
+    assert client.get("/play/no-such-game/icon.svg").status_code == 404
+
+
+def test_parable_party_does_not_ask_for_a_tv():
+    page = (SOURCE / "good-word" / "game.html").read_text(encoding="utf-8")
+    start = page[page.index("function viewJoin()"):page.index("function howToCard()")]
+    assert "TV" not in start
+    lobby = page[page.index("function viewLobby("):page.index("function clockLeft()")]
+    assert lobby.index('id="gw-start"') < lobby.index('id="gw-tv-open"'), "playing comes before the TV"
+
+
+def test_no_rule_names_keys_a_phone_does_not_have():
+    for name in GAMES:
+        rules = re.search(r"howTo: \[(.*?)\n    \]", (SOURCE / name / "game.html").read_text(encoding="utf-8"), re.S)
+        for line in (rules.group(1).splitlines() if rules else []):
+            if line.startswith('      ["') and re.search(r"arrow keys|space (?:bar|jumps)", line, re.I):
+                assert "pointer: coarse" in line, f"{name}: {line.strip()}"
+
+
+@pytest.mark.live
+def test_checkers_pause_holds_and_end_ends_it(client):
+    from playwright.sync_api import sync_playwright
+    from werkzeug.serving import make_server
+
+    server = make_server("127.0.0.1", 0, arcade_app.app, threaded=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome")
+            page = browser.new_context(viewport={"width": 360, "height": 700}, has_touch=True, is_mobile=True).new_page()
+            page.goto(f"http://127.0.0.1:{server.server_port}/play/family-checkers")
+            game = page.frames[-1]
+            game.wait_for_selector('[data-fk="go"]')
+            game.tap('[data-fk="go"]')  # straight into a game: no second start page
+            game.wait_for_function("window.__checkers.status === 'playing' && window.__familyKit.state === 'playing'")
+            game.tap('[data-fk="pause"]')
+            page.wait_for_timeout(2600)  # longer than two updates from the server
+            assert game.evaluate("window.__familyKit.state") == "paused"
+            game.tap('[data-fk="quit"]')
+            page.wait_for_timeout(2600)
+            assert game.evaluate("[window.__familyKit.state, window.__checkers.code]") == ["title", None]
+            browser.close()
+    finally:
+        server.shutdown()

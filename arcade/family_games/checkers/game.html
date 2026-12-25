@@ -7,6 +7,9 @@
 <!-- @family-kit -->
 <style>
   html, body { background: #2a1c14; }
+  /* Checkers is won, not scored: whose turn it is says more than a number. */
+  #fk-hud [data-fk="score"], #fk-hud [data-fk="best"], .fk-title .fk-best-line { display: none !important; }
+  .fk-pause .fk-stats { display: none; }
   #ck-safe { position: absolute; left: 0; top: 0; width: 0; height: 0; visibility: hidden; pointer-events: none;
     padding-top: var(--fk-safe-top); padding-bottom: var(--fk-safe-bottom);
     padding-left: var(--fk-safe-left); padding-right: var(--fk-safe-right); }
@@ -51,7 +54,7 @@
   }
   .ck-sub { font-size: 14px; font-weight: 700; color: #f2d9c6; }
   .ck-row { display: flex; gap: 10px; margin-top: 12px; }
-  .ck-row .ck-btn { margin-top: 0; }
+  .ck-row .ck-btn { margin-top: 0; padding: 0 8px; font-size: 17px; line-height: 1.1; }
   .ck-inputs { display: flex; gap: 10px; margin-top: 14px; }
   .ck-inputs input {
     flex: 1; min-width: 0; height: 58px; border: 0; border-radius: 16px; text-align: center;
@@ -60,21 +63,17 @@
   }
   .ck-inputs input.ck-name { font-size: 18px; letter-spacing: normal; text-transform: none; text-align: left; padding: 0 14px; }
   .ck-spinner {
-    width: 40px; height: 40px; margin: 18px auto 2px; border-radius: 50%;
+    width: 30px; height: 30px; margin: 12px auto 0; border-radius: 50%;
     border: 4px solid rgba(255,255,255,.22); border-top-color: #ffd98a; animation: ck-spin 1s linear infinite;
   }
   @keyframes ck-spin { to { transform: rotate(360deg); } }
   .ck-err { min-height: 20px; margin-top: 10px; font-size: 14px; font-weight: 700; color: #ff9f9f; }
-  .ck-how { list-style: none; margin: 14px 0 0; padding: 0; text-align: left; display: grid; gap: 7px; }
-  .ck-how li { font-size: 14px; font-weight: 600; color: #f2d9c6; background: rgba(255,255,255,.08);
-    border-radius: 12px; padding: 8px 12px; }
   @media (prefers-reduced-motion: reduce) { .ck-spinner { animation-duration: 2.6s; } }
   @media (max-height: 720px) {
     .ck-panel h1 { font-size: 27px; }
     .ck-panel .ck-art { font-size: 40px; }
     .ck-btn { min-height: 50px; font-size: 17px; }
     .ck-code { font-size: 46px; margin-top: 12px; }
-    .ck-how { display: none; }
   }
 </style>
 </head>
@@ -113,6 +112,20 @@
       ["👑", "Reach the far row to become a King"],
     ],
     onStart: onStart,
+    onQuit: () => leaveToStart(code),
+    hero: `<svg viewBox="0 0 120 100" aria-hidden="true">
+      <ellipse cx="62" cy="90" rx="46" ry="9" fill="rgba(0,0,0,.35)"/>
+      <path d="M20 58v18c0 11 18 19 40 19s40-8 40-19V58z" fill="#23262d"/><ellipse cx="60" cy="58" rx="40" ry="19" fill="#4b515c"/>
+      <path d="M20 34v18c0 11 18 19 40 19s40-8 40-19V34z" fill="#a62c1c"/><ellipse cx="60" cy="34" rx="40" ry="19" fill="#f0654e"/>
+      <ellipse cx="60" cy="34" rx="29" ry="13" fill="none" stroke="#ffb3a4" stroke-width="3"/>
+      <path d="M42 38V12l10 11 8-17 8 17 10-11v26c-8 5-28 5-36 0z" fill="#ffd24a" stroke="#b97a00" stroke-width="2" stroke-linejoin="round"/></svg>`,
+    titleHtml: () => nameField(),
+    choices: [
+      ["▶ Play the computer", () => { way = () => createRoom("ai"); }],
+      ["Invite a friend", () => { way = () => createRoom("friend"); }],
+      ["Quick match", () => { way = () => quickMatch(); }],
+      ["Join with a code", () => { way = showJoin; }],
+    ],
   });
 
   const FONT = getComputedStyle(document.body).fontFamily;
@@ -175,44 +188,22 @@
   function hideLobby() { lobbyEl.classList.remove("ck-show"); lobbyEl.innerHTML = ""; }
 
   function nameField() {
-    return playerName ? "" : `<input class="ck-name" data-ck="name" maxlength="16" placeholder="Your name (optional)" autocomplete="off">`;
+    return playerName ? "" : `<input class="fk-name" data-ck="name" maxlength="16" placeholder="Your name (optional)" autocomplete="off" value="${escapeHtml(storeGet("ck:name") || "")}">`;
   }
-  function readName() {
-    if (playerName) return playerName;
-    const el = lobbyEl.querySelector('[data-ck="name"]');
-    return el && el.value ? el.value.slice(0, 16) : "";
-  }
+  function readName() { return playerName || storeGet("ck:name") || ""; }
+  document.addEventListener("input", (e) => {
+    if (e.target.dataset && e.target.dataset.ck === "name") storeSet("ck:name", e.target.value.slice(0, 16));
+  });
 
-  function showStart() {
-    showLobby(
-      `<div class="ck-art">🔴⚪</div>
-       <h1>Checkers</h1>
-       <p class="ck-tag">Play a friend on another device, or take on the computer.</p>
-       ${nameField()}
-       <button class="ck-btn" type="button" data-ck="friend">🤝 Play a friend</button>
-       <button class="ck-btn ck-alt" type="button" data-ck="quick">🎲 Quick match</button>
-       <button class="ck-btn ck-alt" type="button" data-ck="ai">🤖 Play the computer</button>
-       <button class="ck-btn ck-ghost" type="button" data-ck="join">🔑 Join with a code</button>
-       <ul class="ck-how">
-         <li>Tap a piece, then tap a highlighted square to move it.</li>
-         <li>Jumps are compulsory - if you can jump, you must.</li>
-         <li>Reach the far row to crown a King that moves both ways.</li>
-       </ul>`,
-      (root) => {
-        onTap(root.querySelector('[data-ck="friend"]'), () => createRoom("friend"));
-        onTap(root.querySelector('[data-ck="quick"]'), () => quickMatch());
-        onTap(root.querySelector('[data-ck="ai"]'), () => createRoom("ai"));
-        onTap(root.querySelector('[data-ck="join"]'), showJoin);
-      },
-    );
-  }
+  /* The one front door is the kit's title page; each way to play is a button on it (see `choices`). */
+  let way = null;
+  function showStart() { hideLobby(); kit.showTitle(); }
 
   function showJoin() {
     showLobby(
       `<div class="ck-art">🔑</div>
        <h1>Join a game</h1>
        <p class="ck-tag">Type the four-letter code your friend gave you.</p>
-       ${nameField()}
        <div class="ck-inputs"><input data-ck="code" maxlength="8" inputmode="text" autocapitalize="characters"
          autocomplete="off" placeholder="CODE"></div>
        <div class="ck-row">
@@ -235,21 +226,21 @@
   function showWaiting(room) {
     const share = room.invite_url || shareUrl(room.code);
     showLobby(
-      `<div class="ck-art">⏳</div>
-       <h1>Waiting for a friend</h1>
-       <p class="ck-tag">Send them the link, or hold a phone up to the code to scan it.</p>
+      `<h1>Waiting for a friend</h1>
+       <p class="ck-tag">Send the invitation, or let them scan this.</p>
        <div class="ck-code" data-ck="code">${room.code}</div>
        ${room.qr_url ? `<img class="ck-qr" alt="Join code" src="${room.qr_url}">` : ""}
        <div class="ck-spinner"></div>
-       <button class="ck-btn" type="button" data-ck="copy">📋 Copy invite link</button>
-       <button class="ck-btn ck-alt" type="button" data-ck="ai">🤖 Play the computer instead</button>
-       <button class="ck-btn ck-alt" type="button" data-ck="tv">📺 Show on a TV</button>
+       <button class="ck-btn" type="button" data-ck="copy">Send the invitation</button>
+       <div class="ck-row"><button class="ck-btn ck-alt" type="button" data-ck="ai">Play the computer</button>
+         <button class="ck-btn ck-alt" type="button" data-ck="tv">Show on a TV</button></div>
        <button class="ck-btn ck-ghost" type="button" data-ck="cancel">Cancel</button>
-       <div class="ck-sub" data-ck="status">Waiting…</div>`,
+`,
       (root) => {
         onTap(root.querySelector('[data-ck="copy"]'), async () => {
-          const ok = await copy(share);
-          kit.toast(ok ? "Invite link copied" : room.code, "#fff");
+          const how = await FK.share(share, "Checkers");
+          if (how === "copied") kit.toast("Invite link copied", "#fff");
+          else if (how === "failed") kit.toast(room.code, "#fff");
         });
         onTap(root.querySelector('[data-ck="ai"]'), () => addAi(room.code));
         onTap(root.querySelector('[data-ck="tv"]'), tvSheet.open);
@@ -390,7 +381,7 @@
     if (room.you) myColor = room.you.color;
 
     if (room.status === "playing") {
-      if (kit.state !== "playing") {
+      if (kit.state !== "playing" && kit.state !== "paused") {
         ended = false;
         // hide the lobby and hand control to the kit (calls onStart)
         hideLobby();
@@ -481,7 +472,7 @@
     ended = false;
     selected = null;
     anim = null;
-    if (!code) { showStart(); return; }
+    if (!code) { const go = way || showStart; way = null; go(); return; }
     if (state && state.status === "finished") {
       post(`/api/checkers/rooms/${code}/reset`, { player_id: pid }).then((res) => {
         if (res && res.success && res.room) applyState(res.room);
@@ -515,7 +506,7 @@
     const c = Math.floor((x - x0) / sq);
     const r = Math.floor((y - y0) / sq);
     if (r < 0 || r > 7 || c < 0 || c > 7) return -1;
-    return r * 8 + c;
+    return myColor === BLACK ? 63 - (r * 8 + c) : r * 8 + c;
   }
 
   kit.pointer(null, {
@@ -586,23 +577,37 @@
     }
   }
 
-  function squareCenter(i) {
+  // Your own pieces always stand nearest to you, whichever colour you play.
+  function squareCenter(square) {
     const { x0, y0, sq } = boardRect;
+    const i = myColor === BLACK ? 63 - square : square;
     const r = Math.floor(i / 8), c = i % 8;
     return { x: x0 + c * sq + sq / 2, y: y0 + r * sq + sq / 2 };
   }
 
   /* ---------------- board layout & drawing ---------------- */
+  // Before a game the pieces stand ready behind the title.
+  const SETUP = Array.from({ length: 64 }, (_, i) => {
+    const row = Math.floor(i / 8);
+    return (row + i) % 2 === 1 && row !== 3 && row !== 4 ? (row < 3 ? -1 : 1) : 0;
+  });
+  const PLATE = 58;
+  let plates = [];  // [yours, the other player's]
   function computeBoard() {
     const ins = insets();
     const hudBottom = Math.max(hudEl ? hudEl.getBoundingClientRect().bottom : 0, 54 + ins.top);
-    const infoH = 62 + ins.bottom;
-    const top = hudBottom + 10;
-    const availW = view.w - 20 - ins.left - ins.right;
-    const availH = Math.max(120, view.h - infoH - 8 - top);
-    const size = Math.max(160, Math.min(availW, availH));
-    const x0 = ins.left + 10 + (availW - size) / 2;
-    const y0 = top + (availH - size) / 2;
+    // Upright: the other player above the board, you below it. On its side: left and right of it.
+    const w = view.w - ins.left - ins.right, h = view.h - hudBottom - ins.bottom;
+    const wide = w > h * 1.25;
+    const size = Math.max(160, wide ? Math.min(view.h - ins.top - ins.bottom - 20, w - 340) : Math.min(w - 20, h - 2 * (PLATE + 14) - 12));
+    const x0 = ins.left + (w - size) / 2;
+    const y0 = wide ? ins.top + (view.h - ins.top - ins.bottom - size) / 2 : hudBottom + (h - size) / 2;
+    if (wide) {
+      const pw = Math.min(210, x0 - ins.left - 24);
+      plates = [{ x: x0 - pw - 16, y: y0 + size - PLATE, w: pw }, { x: x0 + size + 16, y: y0 + size - PLATE, w: pw }];
+    } else {
+      plates = [{ x: x0, y: y0 + size + 14, w: size }, { x: x0, y: y0 - 14 - PLATE, w: size }];
+    }
     boardRect = { x0, y0, size, sq: size / 8 };
   }
 
@@ -615,23 +620,29 @@
     ctx.shadowBlur = 22;
     ctx.shadowOffsetY = 8;
     roundRect(ctx, x0 - 6, y0 - 6, size + 12, size + 12, 14);
-    ctx.fillStyle = "#4a3324";
+    const frame = ctx.createLinearGradient(x0, y0, x0 + size, y0 + size);
+    frame.addColorStop(0, "#8a5a36"); frame.addColorStop(0.5, "#5b3820"); frame.addColorStop(1, "#7a4d2c");
+    ctx.fillStyle = frame;
     ctx.fill();
     ctx.restore();
     // squares
     for (let r = 0; r < 8; r++) {
       for (let c = 0; c < 8; c++) {
         const dark = (r + c) % 2 === 1;
-        ctx.fillStyle = dark ? "#6b4a34" : "#e8cfa9";
-        ctx.fillRect(x0 + c * sq, y0 + r * sq, sq + 0.5, sq + 0.5);
+        const x = x0 + c * sq, y = y0 + r * sq;
+        ctx.fillStyle = dark ? ["#71482e", "#694229", "#774d32"][(r * 5 + c * 3) % 3] : ["#efd8b2", "#e9cfa5", "#f3dfbd"][(r * 3 + c * 7) % 3];
+        ctx.fillRect(x, y, sq + 0.5, sq + 0.5);
+        // the grain of the wood, a different piece on every square
+        ctx.fillStyle = dark ? "rgba(30, 14, 4, .13)" : "rgba(140, 90, 40, .11)";
+        for (let k = 0; k < 3; k++) ctx.fillRect(x, y + sq * (((r * 7 + c * 5 + k * 11) % 10) / 10 + 0.03), sq, Math.max(1, sq * 0.03));
       }
     }
     // last-move trail
     if (state && state.last_move && !anim) {
       for (const idx of [state.last_move.path[0], state.last_move.path[state.last_move.path.length - 1]]) {
-        const r = Math.floor(idx / 8), c = idx % 8;
+        const { x, y } = squareCenter(idx);
         ctx.fillStyle = "rgba(255, 216, 120, .28)";
-        ctx.fillRect(x0 + c * sq, y0 + r * sq, sq, sq);
+        ctx.fillRect(x - sq / 2, y - sq / 2, sq, sq);
       }
     }
     // legal destinations for the selected piece (gentle pulse so tap targets stand out)
@@ -656,7 +667,7 @@
       }
     }
     // pieces
-    const board = anim ? anim.from : (state ? state.board : null);
+    const board = anim ? anim.from : (state ? state.board : SETUP);
     // Movable pieces halo on your turn (bright gold when a compulsory jump is required)
     const movable = new Set();
     let mustJump = false;
@@ -690,9 +701,9 @@
     }
     // selected ring
     if (selected != null) {
-      const r = Math.floor(selected / 8), c = selected % 8;
+      const { x, y } = squareCenter(selected);
       ctx.save();
-      roundRect(ctx, x0 + c * sq + 2, y0 + r * sq + 2, sq - 4, sq - 4, sq * 0.18);
+      roundRect(ctx, x - sq / 2 + 2, y - sq / 2 + 2, sq - 4, sq - 4, sq * 0.18);
       ctx.lineWidth = Math.max(3, sq * 0.07);
       ctx.strokeStyle = "rgba(255, 236, 150, .95)";
       ctx.stroke();
@@ -772,53 +783,37 @@
   }
 
   function drawInfoBar(ctx) {
-    if (!boardRect || !state) return;
-    const ins = insets();
-    const h = 54;
-    const y = view.h - h - 6 - ins.bottom;
-    const m = ins.left + 10;
-    const w = view.w - ins.left - ins.right - 20;
-    const gap = 8;
-    const plateW = (w - gap) / 2;
-    const plates = [
-      { color: RED, x: m },
-      { color: BLACK, x: m + plateW + gap },
-    ];
-    for (const pl of plates) {
-      const seat = state.players[pl.color];
-      const active = state.status === "playing" && state.turn === pl.color;
-      const you = pl.color === myColor;
-      roundRect(ctx, pl.x, y, plateW, h, 14);
-      ctx.fillStyle = active ? "rgba(255, 210, 74, .22)" : "rgba(0, 0, 0, .28)";
+    if (!boardRect || !state || !plates.length) return;
+    [myColor, other(myColor)].forEach((color, k) => {
+      const { x, y, w } = plates[k], h = PLATE, cy = y + h / 2;
+      const seat = state.players[color];
+      const active = state.status === "playing" && state.turn === color;
+      const glow = active ? 0.72 + (RM ? 0.2 : 0.2 * Math.sin(clock * 4)) : 0;
+      roundRect(ctx, x, y, w, h, 18);
+      ctx.fillStyle = active ? "rgba(255, 210, 74, .2)" : "rgba(0, 0, 0, .32)";
       ctx.fill();
-      ctx.lineWidth = active ? 3 : 1;
-      ctx.strokeStyle = active ? "rgba(255, 210, 74, .9)" : "rgba(255,255,255,.12)";
-      roundRect(ctx, pl.x, y, plateW, h, 14);
+      ctx.lineWidth = active ? 3 : 1.5;
+      ctx.strokeStyle = active ? `rgba(255, 210, 74, ${glow})` : "rgba(255,255,255,.14)";
       ctx.stroke();
-      // chip
-      const cx = pl.x + 22, cy = y + h / 2;
-      ctx.beginPath();
-      ctx.arc(cx, cy, 12, 0, Math.PI * 2);
-      ctx.fillStyle = pl.color === RED ? "#e0533d" : "#33373f";
-      ctx.fill();
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = "rgba(255,255,255,.35)";
-      ctx.stroke();
-      const name = (seat && seat.name) || (pl.color === RED ? "Red" : "Black");
-      const captured = state.captured ? state.captured[pl.color] : 0;
+      pieceAt(ctx, x + 32, cy - 2, 19, color === RED ? 1 : -1, 1);
+      const taken = state.captured ? state.captured[color] || 0 : 0;
+      const name = k === 0 ? "You" : (seat && seat.name) || (color === RED ? "Red" : "Black");
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       ctx.fillStyle = "#fff";
-      ctx.font = `800 ${Math.min(17, plateW * 0.11)}px ${FONT}`;
-      const label = (you ? "You" : trunc(name, 10));
-      ctx.fillText(label, cx + 20, cy - 8);
-      ctx.fillStyle = "rgba(255,255,255,.7)";
-      ctx.font = `700 ${Math.min(13, plateW * 0.09)}px ${FONT}`;
-      ctx.fillText(`captured ${captured}`, cx + 20, cy + 10);
-    }
+      ctx.font = `800 19px ${FONT}`;
+      const room = w - 62 - 12;
+      let label = name;
+      while (label.length > 3 && ctx.measureText(label).width > room) label = `${label.slice(0, -2).trimEnd()}.`;
+      const row = w > 260;  // wide: what was taken lies beside the name, else under it
+      ctx.fillText(label, x + 62, row || !taken ? cy + 1 : cy - 11);
+      // the pieces this player has taken, as they would lie beside a real board
+      const step = row ? 11 : Math.min(11, (room - 14) / 12);
+      for (let n = 0; n < taken; n++) {
+        pieceAt(ctx, row ? x + w - 18 - (taken - 1 - n) * step : x + 70 + n * step, row ? cy - 1 : cy + 13, row ? 9 : 7, color === RED ? -1 : 1, 1);
+      }
+    });
   }
-
-  function trunc(s, n) { return s.length > n ? s.slice(0, n - 1) + "…" : s; }
 
   function update(dt) {
     clock += dt;
@@ -893,18 +888,6 @@
   function storeGet(k) { try { return localStorage.getItem(k); } catch (_) { return null; } }
   function storeSet(k, v) { try { localStorage.setItem(k, v); } catch (_) { /* blocked */ } }
   function storeRemove(k) { try { localStorage.removeItem(k); } catch (_) { /* blocked */ } }
-  async function copy(text) {
-    try { await navigator.clipboard.writeText(text); return true; }
-    catch (_) {
-      try {
-        const ta = document.createElement("textarea");
-        ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
-        document.body.appendChild(ta); ta.select();
-        const ok = document.execCommand("copy"); ta.remove();
-        return ok;
-      } catch (e) { return false; }
-    }
-  }
   function escapeHtml(s) {
     return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }

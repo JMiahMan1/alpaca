@@ -25,8 +25,12 @@
     --teal: #2ed3b7;
     --violet: #7c5cff;
     --dim: #fff0b8;
-    --font: ui-rounded, "SF Pro Rounded", "Nunito", "Segoe UI Rounded", "Segoe UI", system-ui, sans-serif;
+    --font: "Baloo", ui-rounded, "SF Pro Rounded", "Nunito", "Segoe UI Rounded", "Segoe UI", system-ui, sans-serif;
   }
+  /* One row to swipe through, every look large enough for a finger. */
+  .gw-card .gw-avatars { display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 9px; padding: 4px 2px 8px; margin: 0 -4px; touch-action: pan-x; scrollbar-width: none; }
+  .gw-card .gw-avatars::-webkit-scrollbar { display: none; }
+  .gw-card .gw-avatars .gw-av { flex: 0 0 52px; width: 52px; height: 52px; font-size: 30px; }
   #fk-overlay { display: none !important; }
   #fk-hud [data-fk="pause"], #fk-hud [data-fk="best"] { display: none !important; }
   #fk-hud .fk-pill small { font-size: 12px; }
@@ -294,13 +298,13 @@
   const kit = FamilyKit.create({
     slug: "good-word",
     title: "Parable Party",
-    tagline: "Join on your phone. Watch it on the TV.",
+    tagline: "Write it, vote for it, laugh about it.",
     emoji: "📜",
     accent: "#ffc83d",
     accent2: "#7c5cff",
     bg: "#120a2e",
     scoreLabel: "Points",
-    howTo: ["Join with the room code on the TV.", "Write answers, vote for favourites, dodge the Scribe's Trap."],
+    howTo: ["Join with the room code or the invitation.", "Write answers, vote for favourites, dodge the Scribe's Trap."],
     onStart() {}
   });
   const stage = kit.canvas();
@@ -532,7 +536,7 @@
     const field = $("gw-name");
     const name = cleanName(field ? field.value : myName);
     if (!name) { toast("Type your name first!"); if (field) field.focus(); return; }
-    if (!create && !cleanCode(targetCode)) { toast("Type the room code from the TV."); return; }
+    if (!create && !cleanCode(targetCode)) { toast("Type the room code."); return; }
     myName = name; store.set("name", name); store.set("avatar", myAvatar);
     busy = true; render();
     const ask = (more) => api("/api/party/rooms", Object.assign({
@@ -561,7 +565,7 @@
         fresh: () => { newId(); busy = true; render(); ask({ as_new: true }).then(enter).catch(failed); },
         done: (why) => { if (why) toast(why); }
       })) return;
-      toast(e.status === 404 ? "No room called " + cleanCode(targetCode) + ". Check the code on the TV." : (e.message || "Could not join."));
+      toast(e.status === 404 ? "No room called " + cleanCode(targetCode) + ". Check the code." : (e.message || "Could not join."));
     };
     ask().then(enter).catch(failed);
   }
@@ -778,14 +782,14 @@
       .map((r) => `<button type="button" class="gw-btn small teal" data-open="${esc(r.code)}">Join ${esc(r.code)} · ${esc(r.host_name)} · ${r.player_count} in</button>`).join("");
     // Everything a player needs is on the first screen of a small phone: who
     // you are, then the two ways in (host, or join with a code) side by side.
-    return `${logo()}<div class="gw-tag gw-tall-only">The TV is the stage. Your phone is your pen.</div>
+    return `${logo()}<div class="gw-tag gw-tall-only">Write it, vote for it, laugh about it. All you need is a phone.</div>
       <div class="gw-card gw-enter">
         <label class="gw-label" for="gw-name">Your name</label>
         <input id="gw-name" class="gw-field" maxlength="20" autocomplete="nickname" placeholder="Name" value="${esc(myName)}">
         <label class="gw-label" style="margin-top:12px">Pick your look</label>
         <div class="gw-avatars">${avatars}</div>
         <div class="gw-ways">
-          <button type="button" class="gw-btn violet" id="gw-host" ${busy ? "disabled" : ""}>Host a new game</button>
+          <button type="button" class="gw-btn violet" id="gw-host" ${busy ? "disabled" : ""}>New game</button>
           <div class="gw-join-row">
             <input id="gw-code" class="gw-field gw-code-field" maxlength="8" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="CODE" aria-label="Room code" value="${esc(code)}">
             <button type="button" class="gw-btn coral" id="gw-join" ${busy ? "disabled" : ""}>Join</button>
@@ -798,7 +802,7 @@
   function howToCard() {
     return `<div class="gw-card"><div class="gw-label">How to play</div>
       <ol style="margin:6px 0 0;padding-left:20px;font-weight:700;line-height:1.45">
-        <li>A Bible-story prompt shows on the TV (and here).</li>
+        <li>A Bible-story prompt comes up, on every phone at once.</li>
         <li>Write a funny or wise answer. Stuck? Play the Scribe's Decoy.</li>
         <li>Vote for your favourite, not your own. Every vote you get is points!</li>
         <li>Careful: the Scribe's Trap is hiding in the answers (sometimes two!). Voting for one costs points.</li></ol></div>`;
@@ -807,17 +811,18 @@
     const humans = humansOf(r).length;
     const host = (r.players || []).find((p) => p.is_host);
     let h = `<div class="gw-roomcode gw-enter"><div class="k">ROOM CODE</div><div class="v">${esc(r.code)}</div></div>
-      <div class="gw-tag">Friends join by scanning the TV, or with this code.</div>
+      <div class="gw-tag">Friends join with this code, or with your invitation.</div>
       ${playersGrid(r)}`;
     if (r.you_are_host) {
       const tv = tvSheet.active || (r.stage_connected ? { name: "a TV" } : null);
-      h += `<div class="gw-card">
-          <h2>📺 The big screen</h2>
+      h += `<button type="button" class="gw-btn teal" id="gw-invite">Invite somebody</button>
+        <button type="button" class="gw-btn coral" id="gw-start" ${busy ? "disabled" : ""}>${humans >= 3 ? "Everybody's in, start!" : "Start with AI scribes"}</button>
+        <div class="gw-card">
+          <h2>📺 Got a TV? (optional)</h2>
           <span class="gw-chip ${tv ? "" : "off"}">${tv ? "Live on " + esc(tv.name) : "Not on a TV yet"}</span>
           <div class="gw-note">Put the game on a TV so everyone watches together. It plays the sound; answers stay private on phones.</div>
           <div style="margin-top:12px"><button type="button" class="gw-btn teal small" id="gw-tv-open">${tv ? "Change TV" : "Show on a TV"}</button></div>
         </div>
-        <button type="button" class="gw-btn coral" id="gw-start" ${busy ? "disabled" : ""}>${humans >= 3 ? "Everybody's in, start!" : "Start (AI scribes fill seats)"}</button>
         <div class="gw-card">
           <h2>⚙️ Settings</h2>
           <label class="gw-label" for="gw-voice">Announcer voice</label>
@@ -828,7 +833,7 @@
         </div>` + howToCard();
     } else {
       h += `<div class="gw-card gw-wait">Waiting for ${esc(host ? host.name : "the host")} to start<span class="gw-dots"><span>.</span><span>.</span><span>.</span></span>
-        <div class="gw-note" style="font-weight:800">${r.stage_connected ? "📺 The game is on the TV." : "Get comfy. You'll write your answers here."}</div></div>`;
+        <div class="gw-note" style="font-weight:800">${r.stage_connected ? "📺 The game is on the TV." : "Everything happens right here on your phone."}</div></div>`;
       h += howToCard();
       if (r.joke) h += `<div class="gw-card"><div class="gw-label">😄 Dad joke while you wait</div><p style="font-weight:800;margin:6px 0 4px">${esc(r.joke.setup)}</p><p style="font-weight:900;color:var(--teal);margin:0">${esc(r.joke.punch)}</p></div>`;
     }
@@ -1166,6 +1171,11 @@
     on("gw-send", () => { if (freshTap()) submitAnswer(false); });
     on("gw-decoy", () => { if (freshTap()) submitAnswer(true); });
     on("gw-tv-open", tvSheet.open);
+    on("gw-invite", async () => {
+      const how = await FamilyKit.share(`${location.origin}/play/family-good-word#room=${room.code}`, "Parable Party");
+      if (how === "copied") toast("Invitation link copied.");
+      else if (how === "failed") toast("Tell them the code " + room.code + ".");
+    });
     document.querySelectorAll("[data-lag]").forEach((b) => b.addEventListener("click", () => {
       if (!room) return;
       tap();

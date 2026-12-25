@@ -853,6 +853,34 @@ def play(slug):
     )
 
 
+@app.route("/play/<slug>/app.webmanifest", methods=["GET"])
+def play_manifest(slug):
+    """What a phone needs to put one family game on its home screen and open it full screen, like an app."""
+    if _game_dir(slug) is None or not _is_playable(slug) or not family.is_family(slug):
+        return jsonify({"error": "game not found"}), 404
+    card = _game_card(slug)
+    page = f"/play/{slug}"
+    resp = jsonify({
+        "id": page, "name": card["title"], "short_name": card["title"], "start_url": page, "scope": page,
+        "display": "fullscreen", "display_override": ["fullscreen", "standalone"],
+        "background_color": "#120a2e", "theme_color": "#120a2e", "categories": ["games", "kids"],
+        "icons": [{"src": f"{page}/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": purpose}
+                  for purpose in ("any", "maskable")],
+    })
+    resp.mimetype = "application/manifest+json"
+    return resp
+
+
+@app.route("/play/<slug>/icon.svg", methods=["GET"])
+def play_icon(slug):
+    """A family game's own icon: its picture on its colours."""
+    d = _game_dir(slug)
+    if d is None or not _is_playable(slug) or not family.is_family(slug):
+        return jsonify({"error": "game not found"}), 404
+    return Response(family.icon_svg(_read_json(d / "meta.json", {})), mimetype="image/svg+xml",
+                    headers={"Cache-Control": "public, max-age=3600"})
+
+
 @app.route("/game/<slug>/index.html", methods=["GET"])
 def serve_game(slug):
     d = _game_dir(slug)
