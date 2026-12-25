@@ -27,6 +27,14 @@ A model's `.profile.json` next to `models.ini` holds its own `extra_args` and `i
 |---|---|---|
 | Qwen-Image-Edit Rapid AIO | `--llm_vision <mmproj>` | 6 steps, cfg 1 |
 | Qwen-Image-Edit 2511 | `--llm_vision <mmproj> --model-args qwen_image_zero_cond_t=true` | 20 steps, cfg 2.5 |
+| FLUX.3 Image Klein | `--vae-tiling` | 16 steps, cfg 1 |
+
+FLUX.3 Image Klein (`flux3-image-klein:q8_0`) needs `"vae": "flux2-vae.safetensors"` and
+`"llm": "Qwen3VL-4B-Instruct-Q8_0.gguf"` in its profile, both in `companions/`. At 1216x832 it draws in about
+37 seconds where Qwen-Image 2.1 needs about 100, and with cleaner lettering. Set `DEFAULT_IMAGE_MODEL` to it.
+
+`"reads_photos": <number>` in a profile says that the model reads up to that many photos, so it is offered for
+edits; `0` says that it reads none. Without it the name decides (`-edit-`).
 
 `qwen_image_zero_cond_t` belongs to 2511 only. On the Rapid model it draws dark outlines around everything and
 instructions about light are ignored.
