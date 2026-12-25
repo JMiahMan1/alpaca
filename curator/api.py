@@ -2276,7 +2276,6 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         """
         from .model_stats import (
             MIN_JOBS_TO_WIN,
-            UNKNOWN,
             model_stats,
             period_days,
             winners,

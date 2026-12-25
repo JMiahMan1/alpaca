@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from curator.api import CuratorAPI
 from curator.model_stats import MIN_JOBS_TO_WIN, UNKNOWN
-from curator.scoring import REVIEW_FAILED, REVIEW_PASSED
+from curator.scoring import REVIEW_PASSED
 from curator.server import create_app
 from curator.store import Store
 from tests.curator_fakes import FakeHarness, seed_route
