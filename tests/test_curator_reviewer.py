@@ -930,9 +930,7 @@ def test_a_pre_existing_hide_rule_in_context_is_not_reported_as_lost():
  .decision-buttons { visibility: hidden; }
  .wrapper { color: red; }
 """
-    lost = find_lost_tests(diff)
-    # No hide rule was ADDED, only a recolored change
-    assert "hidden:" not in " ".join(lost) or "decision-buttons" not in str(lost)
+    assert find_lost_tests(diff) == []
 
 
 def test_a_hide_added_under_selector_above_hunk_is_reported_and_matchable():

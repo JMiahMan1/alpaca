@@ -875,8 +875,9 @@ in its own session. When it was cut off (time limit, provider limit), the next r
 instead of reading everything again (`AI_REVIEW_CONTINUED`), unless the session is too large for its model.
 Sessions of an earlier round are never continued: they judged other code.
 **Lost abilities detection:** The review prompt includes any "Lost tests" (test functions removed from the diff) or
-"Hidden page parts" (new `display:none` or `visibility:hidden` CSS rules). If an approval does not mention each such
-entry, the same reviewer is asked once more to justify or address it before acceptance.
+new `display:none` / `visibility:hidden` CSS rules with their selectors (a hide declaration added by the diff, not
+one already present). If an approval does not mention each such entry, the same reviewer is asked once more in its
+own session to justify or address it before acceptance.
 
 ### 11.2 Merge and deployment
 

@@ -47,7 +47,7 @@ class FakeHarness:
         self.messages: dict[str, dict[str, Any]] = {}
         self.interrupted: list[str] = []
         self.deleted: list[str] = []
-        self.probes: list[tuple[str, str]] = []
+        self.probes: list[tuple[str, str, str]] = []
         self.api_gets: list[str] = []
         self.api_posts: list[dict[str, Any]] = []
         self.synthetic: list[dict[str, Any]] = []

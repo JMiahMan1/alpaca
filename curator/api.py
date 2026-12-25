@@ -3517,30 +3517,6 @@ class CuratorAPI(WorkTallyMixin):
             return parse_review_verdict("")
         return parse_review_verdict(str(getattr(result, "stdout", result)))
 
-    def _reask_reviewer(
-        self, reviewer_route: dict[str, Any], question: str, cwd: str, session_id: str = ""
-    ) -> dict[str, Any]:
-        """Ask the same reviewer once more, in its session when there is one."""
-        if self.review_executor is not None:
-            try:
-                return parse_review_verdict(str(self.review_executor(reviewer_route, cwd, question) or ""))
-            except Exception:
-                return parse_review_verdict("")
-        model = self._reviewer_route_model(reviewer_route)
-        try:
-            with self._local_probe_guard(reviewer_route):
-                if session_id:
-                    result = self.harness.probe(
-                        model, question, cwd=cwd, timeout=FINISH_TIMEOUT_S, session_id=session_id
-                    )
-                else:
-                    from .probes import harness_executor
-
-                    result = harness_executor(self.harness, cwd)(model, question, RESTATE_TIMEOUT_S, cwd)
-        except (OSError, subprocess.TimeoutExpired, LocalProbeBusy, RuntimeError):
-            return parse_review_verdict("")
-        return parse_review_verdict(str(getattr(result, "stdout", result)))
-
     def learn_from_reviews(self, questions: int = 2) -> dict[str, Any]:
         """Let a free online model turn the next reviews into lessons; never a local model."""
         import tempfile
