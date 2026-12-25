@@ -9,6 +9,9 @@ would become the base branch. Only that green commit is pushed there, and never 
 the base moved on in the meantime, the merge and the checks start again. One job at a time per
 repository, because a push to the base stops the checks that still run there.
 
+A job that was sent back and finishes without a new commit is not finished: it goes back again with
+the same points, whatever its review said, and a person looks at it after the third time.
+
 Off unless ``CURATOR_LANDING`` names a repository and its base: ``owner/name:branch, ...``.
 Workflow files never land by themselves: they decide what "green" means.
 """
@@ -40,6 +43,10 @@ _RED = {"failure", "timed_out", "cancelled", "action_required", "startup_failure
 _AGAINST = ("rejected", "ai_issues_found", "sent_back", "needs_fixes")
 _FINISHED = ("accepted_with_fixes", "committed_and_pushed")
 _PROTECTED = ".github/workflows/"
+#: The same commit goes back this often; then a person looks at it.
+SAME_WORK_BACK = 3
+
+_UNCHANGED = ", and nothing was changed since"
 
 Fetch = Callable[[str], Any]
 SendBack = Callable[[dict[str, Any], str, list[str]], None]
@@ -106,6 +113,33 @@ class Landing:
             " ORDER BY r.created_at", (since,),
         ):
             self.approve(str(row["job_id"]), str(row["diff_sha"]))
+        self._find_unchanged()
+
+    def _find_unchanged(self) -> None:
+        """A job that was sent back and finished without a new commit did not do the work, whatever its review said.
+
+        The same commit is never landed twice, so without this it would stay "done" for ever and never land.
+        """
+        for row in self.store.fetchall(
+            "SELECT l.*, r.round AS approved_round FROM landings l JOIN jobs j ON j.id=l.job_id AND j.state='done'"
+            " JOIN reviews r ON r.job_id=l.job_id AND r.diff_sha=l.sha AND r.decision='ai_reviewed_committed'"
+            " AND r.round=(SELECT MAX(x.round) FROM reviews x WHERE x.job_id=l.job_id) WHERE l.state='sent back'"
+        ):
+            before = [event for event in self._events(row["job_id"])
+                      if event.get("state") == "sent back" and event.get("sha") == row["sha"]]
+            if not before or int(before[-1].get("round") or 0) >= int(row["approved_round"]):
+                continue
+            if len(before) >= SAME_WORK_BACK:
+                self._stop(row, f"it was sent back {len(before)} times and nothing was changed: {row['detail']}")
+                continue
+            points = before[-1].get("points") or [f"The merge was stopped: {row['detail']}. Find the cause and repair it."]
+            unchanged = "You finished without a new commit, so this is still open. Repair it and commit the change. "
+            why = row["detail"].removesuffix(_UNCHANGED) + _UNCHANGED
+            self._back({**row, "merged_sha": ""}, why, [unchanged + point.removeprefix(unchanged) for point in points])
+
+    def _events(self, job_id: str) -> list[dict[str, Any]]:
+        return [json.loads(row["payload_json"]) for row in self.store.fetchall(
+            "SELECT payload_json FROM job_events WHERE job_id=? AND type='LANDING' ORDER BY sequence", (job_id,))]
 
     # One pass ---------------------------------------------------------------
 
@@ -250,13 +284,13 @@ class Landing:
         except GitError as exc:
             log.info("land branch of %s stays: %s", row["job_id"], str(exc)[:200])
 
-    def _set(self, row: dict[str, Any], state: str, detail: str, **more: Any) -> None:
+    def _set(self, row: dict[str, Any], state: str, detail: str, note: dict[str, Any] | None = None, **more: Any) -> None:
         columns = {"state": state, "detail": detail, "updated_at": utc_now_iso(), **more}
         self.store.execute(
             f"UPDATE landings SET {', '.join(name + '=?' for name in columns)} WHERE job_id=?",
             (*columns.values(), row["job_id"]),
         )
-        self.store.append_event(row["job_id"], "LANDING", {"state": state, "detail": detail, "sha": row["sha"]})
+        self.store.append_event(row["job_id"], "LANDING", {"state": state, "detail": detail, "sha": row["sha"], **(note or {})})
         log.info("landing of %s: %s, %s", row["job_id"], state, detail)
 
     def _done(self, row: dict[str, Any], sha: str, detail: str) -> None:
@@ -267,7 +301,8 @@ class Landing:
     def _back(self, row: dict[str, Any], why: str, points: list[str]) -> None:
         if row.get("merged_sha"):
             self._remove_branch(row, self._folder(row))
-        self._set(row, "sent back", why)
+        latest = self.store.fetchone("SELECT MAX(round) AS n FROM reviews WHERE job_id=?", (row["job_id"],)) or {}
+        self._set(row, "sent back", why, {"points": points, "round": latest.get("n") or 0})
         self.send_back(dict(self.store.fetchone("SELECT * FROM jobs WHERE id=?", (row["job_id"],)) or {}), why, points)
 
     def _stop(self, row: dict[str, Any], why: str) -> None:

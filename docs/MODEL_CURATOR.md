@@ -1656,6 +1656,8 @@ recorded session ids. OpenCode session behavior is unchanged.
   The reviewed commit is merged with the newest base in a folder of its own, pushed to `land/<job id>`, and CI checks
   that exact commit. Green: it is pushed to the base, never by force. The base moved meanwhile: merged and checked again.
   Red: one more run, then the same job gets the failing checks back. A conflict goes back to the same job too.
+  Sent back and finished again without a new commit counts as not done: it goes back with the same points, and after
+  the third time a person looks at it.
   Changes to `.github/workflows` always wait for a person. One job at a time per repository. Work approved before landing
   was switched on is left alone, and so is work a person finished (`accepted_with_fixes`). Deploying is not part of it.
 - **AI review** runs once per finished job, skips reviewers that are cooling down, and records
