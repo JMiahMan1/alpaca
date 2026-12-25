@@ -6422,7 +6422,7 @@ class LLMModelBenchmark:
                 {
                     k: v
                     for k, v in r.items()
-                    if k not in ("tries_results", "code_score_median", "code_score_best")
+                    if k not in ("tries_results", "code_score_median", "code_score_best", "response")
                 }
             )
             for r in all_test_results

@@ -107,3 +107,14 @@ class TestBenchmarkTriesAggregation:
         assert base2["score"] >= 50
         assert base2["success"] is False
         assert base2["functional_pass"] is False
+
+    def test_long_output_kept_once_not_per_try(self, bm):
+        test = {"id": "test_long", "type": "code"}
+        all_test_results = self._scored_tries(bm, test, [(100, 1.0), (80, 0.5), (60, 0.0)])
+        long_out = "LONG_OUTPUT_MARKER_" + ("X" * 2000)
+        for r in all_test_results:
+            r["response"] = long_out
+        base = LLMModelBenchmark._aggregate_tries(all_test_results, "code")
+        serialized = json.dumps(base)
+        # Long output is kept once, not once per try.
+        assert serialized.count("LONG_OUTPUT_MARKER_") == 1
