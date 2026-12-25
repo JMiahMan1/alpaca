@@ -11,11 +11,13 @@ Divided into two distinct execution phases:
 import ast
 import asyncio
 import configparser
+import copy
 import hashlib
 import json
 import logging
 import os
 import re
+import statistics
 import sys
 import time
 import unicodedata
@@ -5859,77 +5861,44 @@ class LLMModelBenchmark:
                     if ttype in ("code", "ui"):
                         self._normalize_code_result(test_result)
 
-                    # Score every try with the unified 0-100 score before
-                    # aggregation so median/best reflect real per-try results.
+                    # Rubric evaluation BEFORE scoring so per-try score reflects
+                    # prompt-required feature delivery.
+                    if ttype in ("code", "ui") and resp_text:
+                        try:
+                            extracted = (
+                                extract_clean_code(resp_text, (test.get("lang") or ""))
+                                if test.get("lang")
+                                else extract_clean_code(resp_text)
+                            )
+                        except Exception:  # pragma: no cover - extraction infra
+                            extracted = ""
+                        test_result["rubric"] = self._evaluate_rubric(test, resp_text, extracted)
+                    else:
+                        test_result["rubric"] = {
+                            "score": 100,
+                            "fraction": 1.0,
+                            "total_points": 0,
+                            "earned_points": 0,
+                            "criteria": [],
+                        }
+
+                    # Lint/empty-response normalization BEFORE scoring so the
+                    # score reflects whether code actually ran.
+                    if ttype in ("code", "ui") and not resp_text and not test.get("review_only"):
+                        test_result["lint_passed"] = False
+                        test_result.setdefault("code_ran", False)
+                        test_result["code_error"] = test_result.get("code_error") or "No code generated (empty response)"
+                    else:
+                        test_result.setdefault("lint_passed", True)
+
+                    # Score every try with the unified 0-100 score AFTER rubric
+                    # and lint normalization so per-try results reflect the full
+                    # lifecycle before aggregation.
                     test_result["score"] = self._score_test(test, test_result)
 
                     all_test_results.append(test_result)
 
-                if num_tries > 1:
-                    # Use the unified 0-100 score, not just code_score
-                    scores = [float(r.get("score") or 0) for r in all_test_results]
-                    import statistics
-                    test_result = all_test_results[0]
-                    median_score = float(statistics.median(scores))
-                    test_result["code_score_median"] = median_score
-                    test_result["code_score_best"] = float(max(scores))
-                    # The reported score is the aggregate median
-                    test_result["score"] = int(median_score)
-                    # Also keep code_score as secondary field for backwards compatibility
-                    code_scores = [float(r.get("code_score") or 0) for r in all_test_results]
-                    test_result["code_score"] = float(statistics.median(code_scores))
-                    # Store per-try snapshots without circular references
-                    test_result["tries_results"] = [
-                        {k: v for k, v in r.items() if k != "tries_results"}
-                        for r in all_test_results
-                    ]
-                else:
-                    test_result = all_test_results[0]
-
-
-                # Rubric compliance: score the response against the benchmark's
-                # prompt-required, easily-checkable features (persistent high-score
-                # board, name entry, score reset, etc.) plus the default code rubric.
-                # The per-criterion results feed the dashboard breakdown so we can
-                # see exactly which requested features each model delivered or
-                # missed, and which categories models struggle with.
-                if ttype in ("code", "ui") and resp_text:
-                    try:
-                        extracted = (
-                            extract_clean_code(resp_text, (test.get("lang") or ""))
-                            if test.get("lang")
-                            else extract_clean_code(resp_text)
-                        )
-                    except Exception:  # pragma: no cover - extraction infra
-                        extracted = ""
-                    test_result["rubric"] = self._evaluate_rubric(test, resp_text, extracted)
-                else:
-                    test_result["rubric"] = {
-                        "score": 100,
-                        "fraction": 1.0,
-                        "total_points": 0,
-                        "earned_points": 0,
-                        "criteria": [],
-                    }
-
-                # Non-code/non-UI tests have nothing to lint; only executed code
-                # can fail the syntax gate. Default to True so stats are consistent.
-                # BUT a code/UI test that produced NO output at all has nothing that
-                # passed a compile/syntax check - an empty generation must not be
-                # reported as a green lint, or the dashboard would show "Lint/Compile
-                # 'passed' for a model that generated zero tokens.
-                if ttype in ("code", "ui") and not resp_text and not test.get("review_only"):
-                    test_result["lint_passed"] = False
-                    test_result.setdefault("code_ran", False)
-                    test_result["code_error"] = test_result.get("code_error") or "No code generated (empty response)"
-                else:
-                    test_result.setdefault("lint_passed", True)
-
-                # Unified 0-100 score across ALL benchmark types.
-                # For single-try runs, recompute with rubric; for multi-try,
-                # the score was already set to the aggregate median above.
-                if num_tries == 1:
-                    test_result["score"] = self._score_test(test, test_result)
+                test_result = self._aggregate_tries(all_test_results, ttype) if num_tries > 1 else all_test_results[0]
 
                 # For review-type tests, "pass" means the model actually caught
                 # the issues; align the success flag with the review score so the
@@ -6431,6 +6400,41 @@ class LLMModelBenchmark:
         if test.get("expected") is not None:
             return "knowledge"
         return "open"
+
+    @staticmethod
+    def _aggregate_tries(all_test_results: list[dict], ttype: str = "") -> dict:
+        """Collapse per-try results into the reported record for a multi-try test.
+
+        Snapshots of every try's final score/rubric/code fields are taken
+        BEFORE the base record (try 0) is mutated, so each entry in
+        tries_results retains its own score and the structure stays
+        JSON-serializable (no self-reference). The reported score, success
+        and (when present) functional_pass are then derived from the
+        aggregate median; review tests keep the same score >= 50 rule.
+        code_score is kept as a secondary aggregated field.
+        """
+        scores = [float(r.get("score") or 0) for r in all_test_results]
+        code_scores = [float(r.get("code_score") or 0) for r in all_test_results]
+        median_score = float(statistics.median(scores)) if scores else 0.0
+        base = all_test_results[0]
+        base["tries_results"] = [
+            copy.deepcopy(
+                {
+                    k: v
+                    for k, v in r.items()
+                    if k not in ("tries_results", "code_score_median", "code_score_best")
+                }
+            )
+            for r in all_test_results
+        ]
+        base["code_score_median"] = median_score
+        base["code_score_best"] = float(max(scores)) if scores else 0.0
+        base["score"] = int(median_score)
+        base["code_score"] = float(statistics.median(code_scores)) if code_scores else 0.0
+        base["success"] = base["score"] >= 50
+        if "functional_pass" in base:
+            base["functional_pass"] = base["success"]
+        return base
 
     def _score_test(self, test: dict, result: dict) -> int:
         """Return a unified 0-100 score for any test type.
