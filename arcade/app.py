@@ -2030,11 +2030,20 @@ def api_tv_home_rooms():
     """Return active rooms for the TV home page to poll."""
     rooms = []
     seen_codes = set()
-    for r in jubilee.list_open_rooms() + party.list_active_rooms():
+    for r in jubilee.list_open_rooms():
         code = r.get("code", "")
         if code and code not in seen_codes:
             seen_codes.add(code)
-            rooms.append(r)
+            entry = dict(r)
+            entry["game"] = "jubilee"
+            rooms.append(entry)
+    for r in party.list_active_rooms():
+        code = r.get("code", "")
+        if code and code not in seen_codes:
+            seen_codes.add(code)
+            entry = dict(r)
+            entry["game"] = "party"
+            rooms.append(entry)
     return jsonify({"rooms": rooms})
 
 
