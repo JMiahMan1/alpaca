@@ -927,3 +927,17 @@ assert.match(html, /data-continue-job="job_9"/);
 assert.match(html, /Fix it, keep the work/);
 """
     )
+
+
+def test_a_provider_with_one_answering_model_counts_as_answering():
+    run_node(
+        """
+const status = { providers: [
+  { provider: 'a', free_routes: 3, status: 'degraded', states: { ok: 1, rate_limited: 2 } },
+  { provider: 'b', free_routes: 2, status: 'exhausted', states: { quota_exhausted: 2 } },
+  { provider: 'paid', free_routes: 0, status: 'ok', states: { ok: 4 } },
+] };
+assert.deepEqual(c.answeringProviders(status), { answering: 1, free: 2 });
+assert.deepEqual(c.answeringProviders(null), { answering: 0, free: 0 });
+"""
+    )

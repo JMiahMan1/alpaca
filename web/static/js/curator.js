@@ -239,6 +239,13 @@ function reviewBadge(health) {
     return { count, age_s: ageS, level };
 }
 
+// How many free providers can take a job now. One model that answers is enough,
+// also when others of the same provider are used up.
+function answeringProviders(providerStatus) {
+    const rows = providerRows(providerStatus).filter((row) => row.free > 0);
+    return { answering: rows.filter((row) => row.ok > 0).length, free: rows.length };
+}
+
 // The provider health rows: one per provider with its status, route counts,
 // problem badges, and vision caveat. Problem states surface as badges.
 function providerRows(providerStatus) {
@@ -796,6 +803,7 @@ function pricingForModel(pricingSummary, modelName) {
 }
 
 if (typeof module !== 'undefined' && module.exports) module.exports = {
+    answeringProviders,
     shortModel,
     formatDuration,
     formatUsd,
@@ -1587,8 +1595,7 @@ if (typeof document !== 'undefined') {
             const totalTokens = (cost && cost.total_tokens) || {};
             const totalTok = Number(totalTokens.total) || 0;
             const totalWould = Number(cost && cost.total_would_have_cost_usd) || 0;
-            const providers = (providerStatus && providerStatus.providers) || [];
-            const healthyProviders = providers.filter((p) => String((p && p.state) || '').toLowerCase() === 'ok').length;
+            const { answering, free: freeProviders } = answeringProviders(providerStatus);
             const totalJobs = (jobs || []).length;
             const runningSub = breakdown.running.length
                 ? breakdown.running.map((r) => `${escapeHtml(r.provider)}: ${r.count}`).join(' · ')
@@ -1624,8 +1631,8 @@ if (typeof document !== 'undefined') {
                 </div>
                 <div class="curator-kpi">
                     <span class="curator-kpi-label">Providers</span>
-                    <span class="curator-kpi-value">${healthyProviders}/${providers.length}</span>
-                    <span class="curator-kpi-sub">Healthy</span>
+                    <span class="curator-kpi-value">${answering}/${freeProviders}</span>
+                    <span class="curator-kpi-sub">Free ones answering now</span>
                 </div>
             </div>`;
         }
