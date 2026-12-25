@@ -237,3 +237,38 @@ def test_a_trade_and_the_winner_are_shown_big_enough_for_the_whole_room(arcade_s
     small = page.evaluate("() => [...document.querySelectorAll('.finish *')].filter(e => !e.children.length && e.textContent.trim() && parseFloat(getComputedStyle(e).fontSize) < innerHeight * .022).map(e => e.textContent)")
     main = page.evaluate("() => { const m = document.querySelector('#tv-main'); return m.scrollHeight - m.clientHeight }")
     assert (wide, small, errors) == ([], [], []) and main <= 1, (wide, small, errors, main)
+
+
+@pytest.mark.parametrize("people", [2, 4, 5, 8])
+def test_the_code_to_come_back_is_square_and_whole(arcade_server, browser, people):
+    _, base = arcade_server
+    made = jubilee.create_room({"name": "Annabelle", "token": "ark"})
+    code = made["room"]["code"]
+    for i in range(1, people):
+        jubilee.join_room(code, {"name": ["", "Christopher", "Cara", "Dan", "Elizabeth", "Finn", "Ruth", "Hal"][i]})
+    jubilee.start_match(code, made["player_id"])
+    jubilee._rooms[code]["players"][1]["last_seen"] = time.time() - 300
+    page = browser.new_page(viewport={"width": 1920, "height": 1080})
+    page.goto(f"{base}/jubilee/tv/{code}")
+    page.wait_for_selector(".fJoin.on img", timeout=8000)
+    page.wait_for_timeout(500)
+    wide, high, bottom = page.evaluate("""() => { const q = document.querySelector('.fJoin.on img').getBoundingClientRect();
+        return [q.width, q.height, document.querySelector('.fJoin').getBoundingClientRect().bottom]; }""")
+    assert abs(wide - high) < 1 and high >= 90 and bottom <= 1081
+
+
+def test_nothing_lies_over_the_winners_name(arcade_server, browser):
+    _, base = arcade_server
+    made = jubilee.create_room({"name": "Ann"})
+    code = made["room"]["code"]
+    others = [jubilee.join_room(code, {"name": n})["player_id"] for n in ("Ben", "Cara")]
+    jubilee.start_match(code, made["player_id"])
+    page = browser.new_page(viewport={"width": 1920, "height": 1080})
+    page.goto(f"{base}/jubilee/tv/{code}")
+    page.wait_for_selector(".tvZoom > svg text", timeout=8000)
+    jubilee.leave_room(code, others[0])
+    page.wait_for_selector(".tvHd.bankrupt", timeout=8000)
+    jubilee.leave_room(code, others[1])
+    page.wait_for_selector(".stRow.winner", timeout=8000)
+    page.wait_for_timeout(700)
+    assert page.locator(".tvHd").count() == 0

@@ -135,10 +135,10 @@
   /* Two whole lines, then an ellipsis: never half a line cut off. */
   .fLog { font-size: .24rem; font-weight: 700; color: #d9d0ff; line-height: 1.3; margin-top: .08rem; overflow: hidden;
     display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
-  .fJoin { margin-top: auto; display: flex; flex-direction: column; align-items: center; text-align: center; font-size: .24rem; font-weight: 700; color: var(--dim); }
-  .fJoin img { display: none; width: 1.7rem; height: 1.7rem; background: #fff; border-radius: .14rem; padding: .08rem; box-sizing: border-box; margin-bottom: .06rem; }
+  .fJoin { margin-top: auto; flex-shrink: 0; display: flex; flex-direction: column; align-items: center; text-align: center; font-size: .24rem; font-weight: 700; color: var(--dim); }
+  .fJoin img { display: none; flex-shrink: 0; width: 1.7rem; height: 1.7rem; background: #fff; border-radius: .14rem; padding: .08rem; box-sizing: border-box; margin-bottom: .06rem; }
   .fJoin .code { font-size: .38rem; color: var(--gold2); letter-spacing: .12em; }
-  .players.many + .fJoin.on img { width: .9rem; height: .9rem; } .players.many + .fJoin.on { line-height: 1.1; } .players.many + .fJoin.on .code { display: none; }
+  .players.full + .fJoin.on img { width: .9rem; height: .9rem; } .players.full + .fJoin.on { line-height: 1.1; } .players.full + .fJoin.on .code { display: none; }
   .fJoin.on img { display: block; } .fJoin.on span { color: #fff8e7; } .fJoin.on span b { display: block; font-size: .3rem; color: var(--gold2); }
   /* The middle of the board: a scene, as on the phone. */
   .tvCenter { position: absolute; box-sizing: border-box; overflow: hidden; color: #fff8e7; }
@@ -845,6 +845,7 @@
       if (e.kind === "jubilee") jubileeOn(room, e); else hd.queue.push(e);
     }
     hd.seen = top;
+    if (room.status === "finished") $("tv-herald").innerHTML = "";
     heraldNext();
   }
   function heraldShow(e) {
@@ -874,6 +875,8 @@
       + '<div class="dlG b">' + dealSide(room, d.ask) + '</div><div class="dlS">' + who(b) + '</div></div></div>';
   }
   function heraldNext() {
+    // The winner's page tells how it ended; a notice still waiting would lie over the winner's name.
+    if (lastRoom && lastRoom.status === "finished") hd.queue = [];
     if (hd.busy || !hd.queue.length) return;
     var e = hd.queue.shift(), box = $("tv-herald");
     hd.busy = true;
@@ -1645,7 +1648,7 @@
   }
   function centerHtml(room) {
     var p = room.players && room.players[room.turn];
-    var many = room.players.length > 5 ? " many" : "";
+    var many = room.players.length > 5 ? " many full" : "";
     var left = '<div class="players' + many + '">' + playerRows(room) + '</div>';
     var pills = '<span class="pill">ROUND ' + (room.round || 1) + '</span>';
     if (room.jubilee) pills += '<span class="pill">🎺 JUBILEE IN ' + room.jubilee.in_rounds + '</span>';
@@ -1773,7 +1776,7 @@
       }
       board.left.appendChild(board.joinEl);
       // Four players and the way back in: names beside their pieces when the column would run over.
-      if (board.left.scrollHeight > board.left.clientHeight + 2) board.left.firstChild.className = "players many";
+      if (board.left.scrollHeight > board.left.clientHeight + 2) board.left.firstChild.className += " many";
       renderAuction(room);
       board.nowEl.innerHTML = parts.now; fitTurn(); board.pillsEl.innerHTML = parts.pills; board.eventEl.innerHTML = parts.event; fitEvents();
       if (!board.diceShown && room.last_roll && room.last_roll.d1) showDice(room.last_roll, false);
