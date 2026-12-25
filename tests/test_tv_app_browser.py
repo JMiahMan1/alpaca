@@ -65,3 +65,20 @@ def test_checkers_shows_its_board_and_both_players(base, page):
     page.wait_for_function("document.querySelectorAll('#board .chip').length === 24")
     seats = page.inner_text("#side")
     assert "Ann" in seats and "Ben" in seats and page.problems == []
+
+
+def test_parable_party_fills_the_screen_and_counts_on_after_the_podium(base, page):
+    names = ["Annabelle", "Ben", "Christopher James", "Dorothea", "Elizabeth", "Finn", "Ruth", "Hal"]
+    players = [{"player_id": f"p{i}", "name": n, "avatar": "*", "score": 900 - i * 100, "is_bot": False} for i, n in enumerate(names)]
+    room = {"code": "RUTH", "match_id": "m1", "round": 1, "total_rounds": 7, "players": players, "options": [],
+            "prompt": {"title": "Proverbs", "prompt": "King Solomon asked for wisdom, but what he wanted most was a quiet ______."}}
+    page.route("**/api/party/rooms/RUTH*", lambda r: r.fulfill(json={"success": True, "room": room}))
+    for phase, count in (("lobby", 8), ("writing", 2), ("writing", 8), ("finished", 8)):
+        room.update(phase=phase, status=phase, players=players[:count])
+        page.goto(f"{base}/tv/RUTH")
+        page.wait_for_selector(".fitbox .player, .fitbox .podium")
+        page.wait_for_timeout(600)
+        top, bottom, wide = page.evaluate("""() => { const m = document.getElementById('main').getBoundingClientRect(),
+            b = document.querySelector('.fitbox').getBoundingClientRect(); return [b.top - m.top, m.bottom - b.bottom, b.width / m.width]; }""")
+        assert top >= -1 and bottom >= -1 and wide > 0.97, (phase, count, top, bottom, wide)
+    assert "4." in page.inner_text(".board .line") and page.problems == []
