@@ -1869,6 +1869,8 @@ def create_app(
         if env_disabled("CURATOR_SELF_RECOVERY"):
             return done
         now = curator.clock()
+        for job_id in self_recovery.close_finished_by_another(curator.store):
+            log.info("job %s is closed: a later job finished the same task", job_id)
         for job in curator.store.fetchall(
             "SELECT * FROM jobs WHERE state IN ('needs_human', 'failed') ORDER BY priority, updated_at"
         ):
