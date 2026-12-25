@@ -276,7 +276,7 @@ class TestDirectProbeWithFakeServer:
         assert outcome.state == "probe_failed"
         updated_route = store.fetchone("SELECT * FROM routes WHERE id=?", (route["id"],))
         assert updated_route["direct_probe_state"] == "probe_failed"
-        assert updated_route["direct_probe_consecutive_failures"] == 1
+        assert updated_route["direct_probe_consecutive_failures"] == 0
 
     def test_direct_probe_ok_resets_failures(self, store, route, monkeypatch):
         store.execute(

@@ -55,6 +55,8 @@ REVIEWER_MIN_TIMEOUT_S = 300.0
 REVIEWER_PACE_MIN_COUNT = 5
 #: A reviewer that failed this often in a day, and more often than it answered, is asked last.
 REVIEWER_FAILS_MIN = 4
+#: Asked this often without one usable review, a model is not asked any more.
+REVIEWER_USELESS_MIN = 3
 #: Time for a reviewer to restate its prose review as JSON, and how much it gets.
 RESTATE_TIMEOUT_S = 120.0
 RESTATE_MAX_CHARS = 20_000
@@ -100,6 +102,23 @@ def failing_reviewers(store: Any) -> set[str]:
         (epoch_to_iso(time.time() - 86400),),
     )
     return {str(r["model"]) for r in rows if r["failed"] >= REVIEWER_FAILS_MIN and r["failed"] > r["answered"]}
+
+
+def useless_reviewers(store: Any) -> set[str]:
+    """Models that were asked for reviews in the last two weeks and never gave one.
+
+    Each of them costs a waiting job up to a quarter of an hour, so they are not asked at all. After two
+    weeks they get another chance.
+    """
+    rows = store.fetchall(
+        "SELECT json_extract(payload_json, '$.reviewer_model') AS model FROM job_events"
+        " WHERE type IN ('AI_REVIEW_FALLBACK', 'AI_REVIEW_APPROVED', 'AI_REVIEW_FINDINGS', 'AI_REVIEW_WEAK')"
+        " AND created_at>=? AND COALESCE(json_extract(payload_json, '$.reason'), '')"
+        " NOT IN ('OSError', 'FileNotFoundError', 'LocalProbeBusy', 'rate_limited', 'capacity_limited', 'quota_exhausted')"
+        " GROUP BY model HAVING SUM(type='AI_REVIEW_FALLBACK') >= ? AND SUM(type<>'AI_REVIEW_FALLBACK') = 0",
+        (epoch_to_iso(time.time() - 14 * 86400), REVIEWER_USELESS_MIN),
+    )
+    return {str(row["model"]) for row in rows}
 
 
 def _native_id(route: Any) -> str:
@@ -269,19 +288,21 @@ def _author_model(curator: Any, job: dict[str, Any]) -> str:
 
 
 def author_models(curator: Any, job: dict[str, Any]) -> set[str]:
-    """Every model that worked on this job, read from its events.
+    """Every model that worked on this job since another one last reviewed it, read from its events.
 
     The jobs table has no model column and several models may take turns on one
     job, so the single name of :func:`_author_model` missed them (Dec 2026: a
-    model approved its own work).
+    model approved its own work). What an earlier review has seen is no longer unread work: with every
+    model of every round counted, a long job had no good reviewer left and waited for weak ones.
     """
     models = {_author_model(curator, job)} - {""}
     store = getattr(curator, "store", None)
     if store is not None and job.get("id"):
         rows = store.fetchall(
             "SELECT DISTINCT json_extract(payload_json, '$.native_id') AS native_id FROM job_events"
-            " WHERE job_id=? AND type IN ('HEARTBEAT', 'DONE')",
-            (job["id"],),
+            " WHERE job_id=? AND type IN ('HEARTBEAT', 'DONE') AND sequence > COALESCE((SELECT MAX(sequence)"
+            " FROM job_events WHERE job_id=? AND type='AI_REVIEW_FINDINGS'), 0)",
+            (job["id"], job["id"]),
         )
         models |= {str(row["native_id"]) for row in rows if row["native_id"]}
     return models
@@ -352,6 +373,11 @@ def rank_reviewer_routes(
             r for r in routes
             if str(r.get("privacy_class") or "") != "local" or _native_id(r).split("/", 1)[-1] in household
         ]
+
+    # The household's own model is the last resort: it is still tried.
+    if privacy != "private":
+        useless = useless_reviewers(curator.store)
+        routes = [r for r in routes if _native_id(r) not in useless or str(r.get("privacy_class") or "") == "local"]
 
     # One probe-state pass for everything: the policy call, the health helpers,
     # and the verified/unknown boost all read this single dict. A route without
