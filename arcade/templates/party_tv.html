@@ -14,6 +14,8 @@
   reads has no answers until voting, and no authors until the reveal.
 -->
 <style>
+  @font-face { font-family: "Baloo"; font-weight: 100 700; src: url("/static/fonts/baloo2-600.woff2") format("woff2"); font-display: swap; }
+  @font-face { font-family: "Baloo"; font-weight: 800 900; src: url("/static/fonts/baloo2-800.woff2") format("woff2"); font-display: swap; }
   :root { --gold: #fbbf24; --gold2: #fde68a; --violet: #8b5cf6; --mint: #34d399; --rose: #fb7185; --ink: #f8fafc; --dim: #c4b5fd; }
   * { box-sizing: border-box; }
   /* One unit for the whole stage: 1rem is a tenth of a 16:9 frame's height. The page script
@@ -24,7 +26,7 @@
   body { font-size: .148rem; }
   #frame { position: absolute; left: 50%; top: 50%; width: 17.778rem; height: 10rem; margin-left: -8.889rem; margin-top: -5rem; }
   html, body { margin: 0; height: 100%; background: #0d0720; color: var(--ink); overflow: hidden;
-    font-family: "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+    font-family: "Baloo", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
   body { background: radial-gradient(ellipse at 50% 0%, #2a1460 0%, #140a33 45%, #08041a 100%); }
   #stage { position: absolute; top: .45rem; bottom: .45rem; left: .8rem; right: .8rem; display: flex; flex-direction: column; }
   .top { display: flex; align-items: center; justify-content: space-between; height: .9rem; flex: 0 0 auto; }
