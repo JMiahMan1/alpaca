@@ -74,6 +74,7 @@ from .router import (
     rotate_after_throttle,
 )
 from .scheduler import JobView, LaneScheduler, LeaseManager, urgency
+from .scoring import job_track_record, local_is_faster
 from .self_recovery import restart_sequence
 from .session_notes import NOTES_DIR, notes_reminder, write_session_notes
 from .sessions import interrupt_active_in_worktree, list_sessions, verify_no_writer
@@ -2511,6 +2512,7 @@ class Supervisor:
         strong_route = remaining[0] if remaining else None
         strong_route_waited = False
 
+        track = job_track_record(self.store)
         passed_over: list[PlanEntry] = []  # online models that could not take the job on the first round
         rechecked = False
 
@@ -2660,7 +2662,9 @@ class Supervisor:
             # local vision model, and the model the job asks for by name.
             named = entry.native_id == requested
             if is_local_route and not named and not (job.get("needs_vision") and entry.route.get("vision")):
-                if any(str(e.route.get("privacy_class") or "") != "local" for e in remaining):
+                # A model our own jobs show to be faster than the next online one stays in front.
+                online = next((e for e in remaining if str(e.route.get("privacy_class") or "") != "local"), None)
+                if online is not None and not local_is_faster(track, entry.native_id, online.native_id):
                     self.router.release(entry)
                     remaining.append(entry)
                     continue

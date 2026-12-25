@@ -173,3 +173,36 @@ def test_one_verdict_decides_little_and_none_decides_nothing():
     assert -10 < review_points(track["b"], average) < 0
     assert review_points(TrackRecord("new"), average) == 0.0
     assert review_reference({}) == 0.5
+
+
+def _routes_with_a_local_one():
+    return [route("a", "one/laguna-xs-2.1:free"), route("b", "two/laguna-s-2.1:free"),
+            {**route("home", "alpaca-local/home-model"), "privacy_class": "local"}]
+
+
+def _order(track):
+    return [c.route["id"] for c in rank_candidates(_routes_with_a_local_one(), {}, kind="backend_agentic", track=track)]
+
+
+def test_a_local_model_goes_before_the_online_ones_it_beats():
+    online = {"laguna-xs-2.1": TrackRecord("laguna-xs-2.1", minutes=100, jobs=10, finished=10, judged=10, passed=8),
+              "laguna-s-2.1": TrackRecord("laguna-s-2.1", minutes=900, jobs=10, finished=10, judged=10, passed=8)}
+    first, second = _order(online)[:2]
+    assert _order(online)[-1] == "home", "without a record it stays behind the online ones"
+    home = TrackRecord("home-model", minutes=200, jobs=10, finished=10, judged=10, passed=8)
+    order = _order({**online, "home-model": home})
+    assert order.index("home") < order.index("b"), "faster than this one"
+    if first == "a":
+        assert order == ["a", "home", "b"], "but not than that one"
+    assert second
+
+
+@pytest.mark.parametrize(("changes", "why"), [
+    ({"finished": 2}, "two jobs prove nothing"),
+    ({"passed": 0, "judged": 40}, "quick work that is always sent back is not quick"),
+    ({"minutes": 9000}, "it is slower"),
+])
+def test_a_local_model_stays_behind_when(changes, why):
+    online = {name: TrackRecord(name, minutes=300, jobs=10, finished=10, judged=10, passed=8) for name in ("laguna-xs-2.1", "laguna-s-2.1")}
+    home = TrackRecord("home-model", **{"minutes": 100, "jobs": 10, "finished": 10, "judged": 10, "passed": 8, **changes})
+    assert _order({**online, "home-model": home})[-1] == "home", why

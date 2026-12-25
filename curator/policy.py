@@ -827,7 +827,8 @@ def select(
         )
 
     # LOCAL_LAST: local GPU models are only used when all remote free routes
-    # are truly exhausted (quota, outage), not just at capacity or cooling down.
+    # are truly exhausted (quota, outage), not just at capacity or cooling down,
+    # or when our own finished jobs show that the local one is faster.
     # Controlled by CURATOR_LOCAL_LAST=1 (default). Quick vision questions are the exception.
     import os
     local_last = os.environ.get("CURATOR_LOCAL_LAST", "1").strip().lower() not in {"0", "false", "no"}
