@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from ._brief_utils import extract_numbered_points
 from .checks import (
     detect_test_failure_in_report,
     match_checks,
@@ -47,7 +48,6 @@ from .harness import (
     session_directory,
 )
 from .harness import session_id as raw_session_id
-from ._brief_utils import extract_numbered_points
 from .lessons import job_lessons
 from .look import add_ui_job_instructions, household_chat_models
 from .own_changes import comparison_point, own_commits, project_from_worktree
