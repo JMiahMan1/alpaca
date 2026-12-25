@@ -6,7 +6,7 @@
   "art": { "from": "#e0533d", "to": "#3a7bd5" },
   "genre": "board",
   "ages": "5+",
-  "players": "2",
+  "players": "1-2",
   "version": 1,
   "metric": "points",
   "higher_is_better": true,

@@ -85,3 +85,27 @@ def test_checkers_pause_holds_and_end_ends_it(client):
             browser.close()
     finally:
         server.shutdown()
+
+
+def test_all_games_are_on_one_phone_page_and_lead_back_to_it(client):
+    page = client.get("/games").get_data(as_text=True)
+    assert re.findall(r'href="/play/family-([a-z-]+)\?home=1"', page) and set(re.findall(r'href="/play/family-([a-z-]+)\?home=1"', page)) == set(GAMES)
+    assert "home=1" in client.get(f"/play/family-{GAMES[0]}?home=1").get_data(as_text=True)
+    app = client.get("/games/app.webmanifest").get_json()
+    assert app["start_url"] == "/games" and app["scope"] == "/"
+    assert client.get("/games/icon.svg").mimetype == "image/svg+xml"
+    family.set_state(f"family-{GAMES[0]}", "testing")
+    assert f"family-{GAMES[0]}?" not in client.get("/games").get_data(as_text=True)
+
+
+def test_one_box_takes_the_code_of_every_game(client, monkeypatch):
+    monkeypatch.setattr(arcade_app, "_TV_LIMITS", {})
+    from arcade import checkers, party, tv_games
+
+    code = checkers.create_room(name="Ann", initials="AN", device_id="a1")["room"]["code"]
+    assert client.get(f"/api/games/by-code/{code.lower()}").get_json()["url"] == f"/join/checkers/{code}"
+    waiting = party.presence.open_table(tv_games.GAMES["jubilee"].slug, party.ROOM_WORDS)
+    assert client.get(f"/api/games/by-code/{waiting}").get_json()["url"] == f"/join/jubilee/{waiting}"
+    assert client.get("/api/games/by-code/QQQQ").status_code == 404
+    checkers._rooms.pop(code, None)
+    assert [client.get("/api/games/by-code/QQQQ").status_code for _ in range(20)][-1] == 429, "no guessing"

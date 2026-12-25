@@ -180,6 +180,21 @@ def test_tv_home_ended_room(page, arcade_server):
             party.end_room(code, admin=True)
 
 
+def test_checkers_on_two_phones_does_not_hold_back_a_party(page, arcade_server):
+    from arcade import checkers, party
+
+    board = checkers.create_room(name="Ann", initials="AN", device_id="a1")["room"]["code"]
+    checkers.join_room(board, name="Ben", initials="BE", device_id="b2")
+    code = party.create_or_join_room(name="test-player", initials="TP")["room"]["code"]
+    try:
+        page.goto(arcade_server + "/tv-home")
+        page.wait_for_selector("#game")
+        assert code in page.locator("#game").get_attribute("src")
+    finally:
+        party.end_room(code, admin=True)
+        checkers._rooms.pop(board, None)
+
+
 # ---- IPK build tests ----
 
 APP_ID = "com.alpaca.familygames"

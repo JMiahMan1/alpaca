@@ -45,6 +45,10 @@ class TvGame:
     def join_url(self, base: str, code: str) -> str:
         return f"{base.rstrip('/')}{self.join}{code}"
 
+    def has_room(self, code: object) -> bool:
+        with self.engine._lock:
+            return self.engine._clean_code(code) in self.engine._rooms
+
     def seated(self, code: object, player_id: str) -> bool:
         """A real person sitting in a live room of this game."""
         with self.engine._lock:
