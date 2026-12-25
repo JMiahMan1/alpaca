@@ -206,6 +206,7 @@
     return c;
   };
   S.soundBlocked = function () { return !!actx && actx.state === "suspended"; };
+  S.level = 1;   // a sound heard again and again is played softer (steps.js)
   S.tone = function (freq, dur, type, vol, delay, slide) {
     var c = S.wake();
     if (!c) return;
@@ -214,7 +215,7 @@
     o.frequency.setValueAtTime(freq, t0);
     if (slide) o.frequency.exponentialRampToValueAtTime(slide, t0 + dur);
     g.gain.setValueAtTime(0.0001, t0);
-    g.gain.exponentialRampToValueAtTime(vol || 0.2, t0 + Math.min(0.015, dur / 4));
+    g.gain.exponentialRampToValueAtTime((vol || 0.2) * S.level, t0 + Math.min(0.015, dur / 4));
     g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
     o.connect(g);
     g.connect(master);
@@ -235,7 +236,7 @@
     f.type = filter;
     f.frequency.value = freq;
     if (q) f.Q.value = q;
-    g.gain.value = vol;
+    g.gain.value = vol * S.level;
     src.connect(f);
     f.connect(g);
     g.connect(master);

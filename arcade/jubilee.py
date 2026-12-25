@@ -3360,6 +3360,7 @@ def _snapshot_unlocked(room: dict[str, Any], player_id: Any = None, stage: bool 
             "passed": list(a["passed"]),
             "you_passed": seat is not None and seat in a["passed"],
             "ends_in": max(0, round(_auction_deadline(a) - time.time())),
+            "ends_at": _auction_deadline(a),
         }
 
     pending = None
