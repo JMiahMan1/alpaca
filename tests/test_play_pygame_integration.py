@@ -57,6 +57,18 @@ for i in range(10):
 sys.exit(0)
 """
 
+# 4b. Pure update+flip per loop (no clock): 10 loops = 10 frames
+UPDATE_FLIP_GAME = """
+import pygame, sys
+pygame.init()
+screen = pygame.display.set_mode((100, 100))
+for i in range(10):
+    pygame.event.pump()
+    pygame.display.update()
+    pygame.display.flip()
+sys.exit(0)
+"""
+
 # 5. Tick-only game: no flip/update at all, frames must come from tick()
 TICK_ONLY_GAME = """
 import pygame, sys
@@ -128,6 +140,12 @@ def test_play_pygame_branches(tmp_path):
     assert res4["error"] == "", f"Clock game should have no error, got: {res4.get('error', '')}"
     assert res4["ended"] is True, "Clock game should have ended"
     assert res4["frames"] == 10, f"Clock game should have 10 frames (one per loop), got {res4['frames']}"
+
+    # Test 4b: Pure update+flip per loop (no clock) - 10 loops = 10 frames
+    res4b = _run_test_game(tmp_path, UPDATE_FLIP_GAME, "update_flip_game")
+    assert res4b["error"] == "", f"Update+flip game should have no error, got: {res4b.get('error', '')}"
+    assert res4b["ended"] is True, "Update+flip game should have ended"
+    assert res4b["frames"] == 10, f"Update+flip game should have 10 frames (one per loop), got {res4b['frames']}"
 
     # Test 5: Tick-only game proves frames are counted by tick(), not flip/update
     res5 = _run_test_game(tmp_path, TICK_ONLY_GAME, "tick_only_game")

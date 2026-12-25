@@ -8281,7 +8281,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     triesInfo.style.marginTop = '0.15rem';
                     const median = test.score_median != null ? test.score_median.toFixed(0) : '-';
                     const best = test.score_best != null ? test.score_best.toFixed(0) : '-';
-                    triesInfo.textContent = `tries: ${test.tries_results.length} · median: ${median} · best: ${best}`;
+                    triesInfo.textContent = `tries: ${test.tries_results.length} | median: ${median} | best: ${best}`;
                     tdScore.appendChild(triesInfo);
                 } else {
                     tdScore.textContent = (test.score !== undefined && test.score !== null) ? `${test.score}` : '-';

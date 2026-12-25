@@ -83,6 +83,7 @@ def run(
         "clock_used": False,
         "present_since_tick": 0,
         "last_present": None,
+        "cycle_counted": False,
     }
     _PRESENT_PARTNER = {"update": "flip", "flip": "update"}
     held: dict[int, int] = {}
@@ -139,9 +140,11 @@ def run(
             if frame_state["present_since_tick"] > 0:
                 frame_state["present_since_tick"] = 0
                 frame_state["last_present"] = None
+                frame_state["cycle_counted"] = False
             else:
                 _count_frame()
                 frame_state["last_present"] = None
+                frame_state["cycle_counted"] = False
             frame_state["present_since_tick"] = 0
             return int(1000 / (framerate or 60))
 
@@ -213,13 +216,16 @@ def run(
     def _present(source: str) -> None:
         """Record one presented (rendered) frame, exactly once per cycle."""
         _check_deadline()
-        # The partner of the previous presentation belongs to the same cycle,
-        # so update() then flip() counts once. Two calls of the same source are
-        # two separate presentations.
-        if frame_state["last_present"] == _PRESENT_PARTNER[source]:
-            frame_state["last_present"] = source
+        # A presentation pair (update then flip, or flip then update) is the
+        # same rendered cycle: count once. Two calls of the same source are two
+        # separate presentations. After a partner-merge we keep last_present as
+        # the original source so the next cycle's first call still counts.
+        if frame_state["cycle_counted"] and frame_state["last_present"] == _PRESENT_PARTNER[source]:
+            # Partner call for the cycle we already counted - same frame, no count.
+            frame_state["cycle_counted"] = False
             return
         frame_state["last_present"] = source
+        frame_state["cycle_counted"] = True
         frame_state["present_since_tick"] += 1
         _count_frame()
 
