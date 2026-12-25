@@ -2009,6 +2009,57 @@ def party_tv_page(code: str = ""):
     return Response(html, mimetype="text/html", headers={"Cache-Control": "no-store"})
 
 
+@app.route("/tv-home", methods=["GET"])
+def tv_home_page():
+    """TV home page meant to be left open on a TV.
+
+    With no game running it shows a beautiful waiting screen: what can be played
+    and a code to scan with a phone. As soon as a room of Parable Party or Jubilee
+    is active it shows that game's TV page by itself in a full-screen frame, and
+    goes back to waiting when the game ends. More than one active room: a list to
+    choose from with the arrow keys and OK. It comes back by itself after the
+    network was away. Sizes as in party_tv.html (rem from the largest 16:9 frame);
+    plain JavaScript that a 2018 TV browser runs (no optional chaining, no :has).
+    """
+    html = (Path(__file__).parent / "templates" / "tv_home.html").read_text(encoding="utf-8")
+    return Response(html, mimetype="text/html", headers={"Cache-Control": "no-store"})
+
+
+@app.route("/api/tv-home/rooms", methods=["GET"])
+def api_tv_home_rooms():
+    """Return active rooms for the TV home page to poll."""
+    rooms = []
+    seen_codes = set()
+    for r in jubilee.list_open_rooms():
+        code = r.get("code", "")
+        if code and code not in seen_codes:
+            seen_codes.add(code)
+            entry = dict(r)
+            entry["game"] = "jubilee"
+            rooms.append(entry)
+    for r in party.list_active_rooms():
+        code = r.get("code", "")
+        if code and code not in seen_codes:
+            seen_codes.add(code)
+            entry = dict(r)
+            entry["game"] = "party"
+            rooms.append(entry)
+    return jsonify({"rooms": rooms, "join_url": _public_base_url()})
+
+
+@app.route("/api/tv-home/join.svg", methods=["GET"])
+def api_tv_home_join_qr():
+    """QR code pointing at this arcade, so a phone can scan and start a game."""
+    try:
+        import segno
+    except ImportError:
+        return Response(status=404)
+    url = _public_base_url()
+    buf = io.BytesIO()
+    segno.make(url, error="m").save(buf, kind="svg", scale=10, border=2, dark="#120a26", light="#ffffff", xmldecl=False)
+    return Response(buf.getvalue(), mimetype="image/svg+xml", headers={"Cache-Control": "no-store"})
+
+
 @app.route("/join/<code>", methods=["GET"])
 def party_join_page(code: str):
     """Where the TV's QR code points: straight into the room on a phone."""
