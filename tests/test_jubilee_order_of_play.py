@@ -71,3 +71,10 @@ def test_every_sign_an_old_tv_cannot_draw_has_its_picture():
             if f"{ord(sign):x}" not in pictures:
                 missing.add(sign)
     assert not missing
+
+
+def test_tv_pages_keep_their_spacing_on_old_tvs():
+    """LG's 2020 browser ignores ``gap`` in a flex box: neighbours would touch."""
+    for name in ("jubilee_tv.html", "checkers_tv.html", "party_tv.html", "tv_home.html"):
+        page = (ROOT / "arcade" / "templates" / name).read_text(encoding="utf-8")
+        assert not re.findall(r"display: (?:inline-)?flex;[^}]*[ ;]gap:", page), name
