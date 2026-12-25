@@ -1355,6 +1355,38 @@ def _ask_song_engine(req: dict):
     return samples, rate, details
 
 
+#: A piece shorter than this part of what was asked for is composed again, with the next seed.
+SONG_LONG_ENOUGH = 0.85
+SONG_TRIES = 3
+
+
+def _song_as_long_as_asked(req: dict):
+    """Like ``_ask_song_engine``, without silence at the end and not much shorter than asked for.
+
+    The engine sometimes brings a piece to its end early: a jingle of 10 seconds lasted 5.7 (Dec 2026).
+    """
+    import music_song
+
+    best, order = None, dict(req)
+    for _ in range(SONG_TRIES):
+        try:
+            samples, rate, details = _ask_song_engine(order)
+        except _SongEngineAway:
+            if best is None:
+                raise
+            break
+        if req.get("loop"):
+            return samples, rate, details
+        samples = music_song.without_empty_end(samples, rate)
+        if best is None or len(samples) > len(best[0]):
+            best = (samples, rate, details)
+        if len(samples) >= SONG_LONG_ENOUGH * req["duration_s"] * rate:
+            break
+        seed = order.get("seed") if order.get("seed") is not None else details.get("seed")
+        order["seed"] = int(seed) + 1 if seed is not None else None
+    return best
+
+
 async def _song_from_engine(job: dict) -> None:
     import music_song
 
@@ -1362,20 +1394,18 @@ async def _song_from_engine(job: dict) -> None:
     started = time.perf_counter()
     job["progress"] = {"done": 0, "total": 1, "section": "composing"}
     try:
-        samples, rate, details = await asyncio.to_thread(_ask_song_engine, req)
+        samples, rate, details = await asyncio.to_thread(_song_as_long_as_asked, req)
     except _SongEngineAway as error:
         # A restart in between (Dec 2026) is over in seconds. The other engine is no match for this one.
         logger.warning(f"[audio] song engine: {error}; asked once more in {SONG_ENGINE_AGAIN_S:g} s")
         await asyncio.sleep(SONG_ENGINE_AGAIN_S)
-        samples, rate, details = await asyncio.to_thread(_ask_song_engine, req)
+        samples, rate, details = await asyncio.to_thread(_song_as_long_as_asked, req)
     loop_meta: dict = {}
     if req.get("loop"):
         import audio_loops
 
         samples, info = await asyncio.to_thread(audio_loops.loop_to_bars, samples, rate)
         loop_meta = {"loop": True, **info.to_dict()}
-    else:
-        samples = await asyncio.to_thread(music_song.without_empty_end, samples, rate)
     samples = await asyncio.to_thread(music_song.evenly_loud, samples, rate)
     wav = await asyncio.to_thread(_wav_bytes, samples, rate, False)
     elapsed, duration = time.perf_counter() - started, len(samples) / rate

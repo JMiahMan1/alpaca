@@ -115,3 +115,21 @@ def test_singing_without_the_engine_is_refused(monkeypatch):
     monkeypatch.setattr(audio, "SONG_ENGINE_URL", "")
     with TestClient(audio.app) as client:
         assert client.post("/api/music", json={"prompt": "folk", "lyrics": "auto"}).status_code == 400
+
+
+def test_a_piece_that_ends_far_too_early_is_composed_again(monkeypatch):
+    """A jingle of 10 seconds lasted 5.7. The next seed is tried, and the longest piece is kept."""
+    lengths, seeds = {5: 5.7, 6: 4.0, 7: 9.5}, []
+
+    def engine(order):
+        seeds.append(order["seed"])
+        piece = np.zeros((10 * RATE, 2), dtype=np.float32)
+        piece[: int(lengths[order["seed"]] * RATE)] = 0.3
+        return piece, RATE, {"seed": order["seed"]}
+
+    monkeypatch.setattr(audio, "_ask_song_engine", engine)
+    samples, rate, details = audio._song_as_long_as_asked({"duration_s": 10, "seed": 5})
+    assert seeds == [5, 6, 7] and details["seed"] == 7 and len(samples) >= 9.5 * rate
+    lengths[7], seeds[:] = 3.0, []
+    samples, rate, details = audio._song_as_long_as_asked({"duration_s": 10, "seed": 5})
+    assert len(seeds) == audio.SONG_TRIES and details["seed"] == 5, "nothing longer came: the first is kept"
