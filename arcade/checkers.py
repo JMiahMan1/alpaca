@@ -79,6 +79,24 @@ MAX_NO_PROGRESS = 80
 AI_TIME_BUDGET = 1.6
 AI_MAX_DEPTH = 6
 
+# AI difficulty levels: easy lets a child win; strong looks several moves ahead.
+AI_EASY = "easy"
+AI_MEDIUM = "medium"
+AI_STRONG = "strong"
+AI_LEVELS = (AI_EASY, AI_MEDIUM, AI_STRONG)
+
+# How long and how many moves deep each of them thinks.
+AI_TIME_LIMITS = {
+    AI_EASY: 0.3,
+    AI_MEDIUM: 1.0,
+    AI_STRONG: 1.6,
+}
+AI_MAX_DEPTHS = {
+    AI_EASY: 2,
+    AI_MEDIUM: 4,
+    AI_STRONG: 6,
+}
+
 _CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 _lock = threading.Lock()
@@ -295,6 +313,12 @@ def _search(board: list[int], color: str, depth: int, alpha: int, beta: int) -> 
     return best
 
 
+def clean_level(level: Any) -> str:
+    """How strong the computer plays: easy, medium or strong; anything else is medium."""
+    level = str(level or "").strip().lower()
+    return level if level in AI_LEVELS else AI_MEDIUM
+
+
 def choose_move(
     board: list[int],
     color: str,
@@ -383,13 +407,15 @@ def _new_player(name: Any, initials: Any, device_id: Any = None) -> dict[str, An
     return player
 
 
-def _ai_player() -> dict[str, Any]:
+def _ai_player(*, level: str | None = None) -> dict[str, Any]:
+    level = level or AI_STRONG
     now = time.time()
     return {
         "id": "ai",
-        "name": "Alpaca AI",
+        "name": "Computer",
         "initials": "CPU",
         "is_ai": True,
+        "ai_level": level,
         "joined_at": now,
         "last_seen": now,
     }
@@ -433,7 +459,7 @@ def _public_id(room: dict[str, Any], player: dict[str, Any] | None) -> str | Non
     return party.public_id(room, player["id"])
 
 
-def _new_room(code: str, creator: dict[str, Any], *, ai: bool) -> dict[str, Any]:
+def _new_room(code: str, creator: dict[str, Any], *, ai: bool, ai_level: str = AI_STRONG) -> dict[str, Any]:
     now = time.time()
     board = initial_board()
     room: dict[str, Any] = {
@@ -444,6 +470,7 @@ def _new_room(code: str, creator: dict[str, Any], *, ai: bool) -> dict[str, Any]
         "turn": RED,
         "seats": {RED: creator, BLACK: None},
         "ai": None,
+        "ai_level": ai_level if ai else None,
         "status": "waiting",
         "winner": None,
         "result": None,
@@ -456,7 +483,7 @@ def _new_room(code: str, creator: dict[str, Any], *, ai: bool) -> dict[str, Any]
     }
     _bump_position(room)
     if ai:
-        room["seats"][BLACK] = _ai_player()
+        room["seats"][BLACK] = _ai_player(level=ai_level)
         room["ai"] = BLACK
         room["status"] = "playing"
     return room
@@ -477,6 +504,8 @@ def _finish(room: dict[str, Any], winner: str | None, result: str) -> None:
     room["status"] = "finished"
     room["winner"] = winner
     room["result"] = result
+    if room.get("two"):
+        return  # nobody knows whose hand moved which colour: no score for either
     results.record("checkers", f"{room['code']}:{room['created_at']}:{room.get('match_no', 1)}", [
         {**p, "computer": p.get("is_ai"), "won": seat == winner, "score": 12 - count(room["board"], other(seat))}
         for seat, p in room["seats"].items() if p])
@@ -519,6 +548,8 @@ def _maybe_ai_unlocked(room: dict[str, Any]) -> bool:
     color = room.get("ai")
     moved = False
     guard = 0
+    ai_level = room.get("ai_level") or AI_STRONG
+    rng = random.Random()
     while (
         color
         and room["status"] == "playing"
@@ -526,7 +557,15 @@ def _maybe_ai_unlocked(room: dict[str, Any]) -> bool:
         and guard < 4
     ):
         guard += 1
-        move = choose_move(room["board"], color)
+        moves = legal_moves(room["board"], color)
+        if not moves:
+            _finish(room, other(color), "no-piece-moves")
+            break
+        if ai_level == AI_EASY and rng.random() < (1 / 3):
+            # Easy lets a child win: one move in three is any legal move.
+            move = rng.choice(moves)
+        else:
+            move = choose_move(room["board"], color, max_depth=AI_MAX_DEPTHS[ai_level], time_budget=AI_TIME_LIMITS[ai_level], rng=rng)
         if not move:
             _finish(room, other(color), "no-piece-moves")
             break
@@ -554,6 +593,13 @@ def _prune_unlocked(now: float) -> None:
 
 
 def _touch(room: dict[str, Any], color: str | None) -> None:
+    if room.get("two"):
+        # Both seats belong to this phone: one poll keeps both present.
+        for c in COLORS:
+            p = room["seats"].get(c)
+            if p and not p.get("is_ai"):
+                p["last_seen"] = time.time()
+        return
     if color:
         p = room["seats"].get(color)
         if p and not p.get("is_ai"):
@@ -562,13 +608,19 @@ def _touch(room: dict[str, Any], color: str | None) -> None:
 
 def create_room(
     *, mode: str = "friend", name: Any = None, initials: Any = None,
-    player_id: Any = None, device_id: Any = None,
+    player_id: Any = None, device_id: Any = None, ai_level: str = AI_STRONG,
 ) -> dict[str, Any]:
-    """Open a room: ``friend`` waits for a second person, ``ai`` seats the computer."""
+    """Open a room: ``friend`` waits for a second person, ``ai`` seats the computer,
+    ``two`` creates a room with both seats held by this device (two on one phone)."""
     with _lock:
         _prune_unlocked(time.time())
         creator = _new_player(name, initials, device_id)
-        room = _new_room(_pick_code_unlocked(), creator, ai=(mode == "ai"))
+        room = _new_room(_pick_code_unlocked(), creator, ai=(mode == "ai"), ai_level=clean_level(ai_level))
+        if mode == "two":
+            # One phone holds both seats; the players are their colours, whoever has the phone.
+            room["two"] = True
+            room["seats"] = {RED: {**creator, "name": "Red", "initials": "RED"}, BLACK: {**creator, "name": "Black", "initials": "BLK"}}
+            room["status"] = "playing"
         _rooms[room["code"]] = room
         return {"player_id": creator["id"], "room": snapshot_unlocked(room, creator["id"])}
 
@@ -638,6 +690,15 @@ def join_room(
             return {"player_id": creator["id"], "room": snapshot_unlocked(room, creator["id"])}
         if room is None:
             raise KeyError(clean)
+        if room.get("two"):
+            # Two on one phone: nobody can join, take over or be seated in it;
+            # only the phone that holds both seats may come back.
+            seat = _find_seat(room, player_id)
+            if seat is None:
+                raise presence.SeatsTaken("that game has already begun", room["seats"])
+            _touch(room, seat)
+            room["updated_at"] = time.time()
+            return {"player_id": player_id, "room": snapshot_unlocked(room, player_id)}
         seat = presence.seat_of(room, room["seats"], player_id=player_id, device_id=_clean_device(device_id),
                                 take_seat=take_seat, begun=room["status"] == "playing")
         if seat:
@@ -660,7 +721,7 @@ def join_room(
         return {"player_id": player["id"], "room": snapshot_unlocked(room, player["id"])}
 
 
-def add_ai(code: Any, player_id: Any) -> dict[str, Any]:
+def add_ai(code: Any, player_id: Any, *, ai_level: str = AI_STRONG) -> dict[str, Any]:
     """Seat the computer in a waiting room's empty seat."""
     clean = _clean_code(code)
     with _lock:
@@ -673,7 +734,8 @@ def add_ai(code: Any, player_id: Any) -> dict[str, Any]:
         empty = next((c for c in COLORS if room["seats"].get(c) is None), None)
         if empty is None:
             raise ValueError("the room is already full")
-        room["seats"][empty] = _ai_player()
+        room["ai_level"] = clean_level(ai_level)
+        room["seats"][empty] = _ai_player(level=room["ai_level"])
         room["ai"] = empty
         room["status"] = "playing"
         room["updated_at"] = time.time()
@@ -726,7 +788,11 @@ def submit_move(code: Any, player_id: Any, path: Any) -> dict[str, Any]:
             raise PermissionError("you are not a player in this room")
         if room["status"] != "playing":
             raise ValueError("the game is not in play")
-        if room["turn"] != seat:
+        if room.get("two"):
+            # Two on one phone: the same player holds both seats, so the move
+            # is played for whichever side's turn it is.
+            seat = room["turn"]
+        elif room["turn"] != seat:
             raise ValueError("it is not your turn")
         legal = legal_moves(room["board"], seat)
         match = next((m for m in legal if m["path"] == wanted), None)
@@ -778,7 +844,9 @@ def leave_room(code: Any, player_id: Any) -> dict[str, Any] | None:
         seat = _find_seat(room, player_id)
         if seat is None:
             return snapshot_unlocked(room, player_id)
-        if room["status"] == "playing":
+        if room.get("two"):
+            room["seats"] = dict.fromkeys(COLORS)  # one phone, both players: the game is over for both
+        elif room["status"] == "playing":
             _finish(room, other(seat), "forfeit")
         room["seats"][seat] = None
         if not any(p and not p.get("is_ai") for p in room["seats"].values()):
@@ -867,13 +935,16 @@ def snapshot_unlocked(room: dict[str, Any], player_id: Any = None) -> dict[str, 
             "name": p["name"],
             "initials": p["initials"],
             "is_ai": bool(p.get("is_ai")),
+            "ai_level": p.get("ai_level"),
             "present": bool(p.get("is_ai")) or (now - float(p.get("last_seen") or 0) < PRESENCE_SECONDS),
         }
     legal: list[dict[str, Any]] = []
-    if room["status"] == "playing" and seat is not None and seat == room["turn"]:
+    mover = room["turn"]
+    if room["status"] == "playing" and seat is not None and (room.get("two") or seat == mover):
+        # Two on one phone: the seat holder sees the moves of the side to move.
         legal = [
             {"path": m["path"], "captures": m["captures"], "promotes": m["promotes"]}
-            for m in legal_moves(room["board"], seat)
+            for m in legal_moves(room["board"], mover)
         ]
     you = None
     captured = {}
@@ -888,12 +959,14 @@ def snapshot_unlocked(room: dict[str, Any], player_id: Any = None) -> dict[str, 
             "initials": p["initials"],
             "captured": captured[seat],
             "match_no": room.get("match_no", 1),
+            "ai_level": p.get("ai_level"),
         }
     return {
         "moved": presence.has_moved(room, player_id),
         "code": room["code"],
         "status": room["status"],
         "turn": room["turn"],
+        "two": bool(room.get("two")),
         "board": list(room["board"]),
         "winner": room["winner"],
         "result": room["result"],
@@ -908,6 +981,7 @@ def snapshot_unlocked(room: dict[str, Any], player_id: Any = None) -> dict[str, 
         "stage_connected": presence.stage_connected(room, now),
         "captured": captured,
         "ai": room.get("ai"),
+        "ai_level": room.get("ai_level"),
         "server_time": now,
         "updated_at": room.get("updated_at"),
     }

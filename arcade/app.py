@@ -1723,11 +1723,12 @@ def api_checkers_rooms():
             out = checkers.quick_match(name=name, initials=initials, player_id=player_id, device_id=device_id)
         else:
             out = checkers.create_room(
-                mode="ai" if mode == "ai" else "friend",
+                mode=mode if mode in ("ai", "two") else "friend",
                 name=name,
                 initials=initials,
                 player_id=player_id,
                 device_id=device_id,
+                ai_level=body.get("ai_level"),
             )
     except KeyError:
         return jsonify({"success": False, "error": "that game was not found"}), 404
@@ -1766,7 +1767,7 @@ def api_checkers_move(code):
 def api_checkers_ai(code):
     body = request.get_json(silent=True) or {}
     try:
-        out = checkers.add_ai(code, body.get("player_id"))
+        out = checkers.add_ai(code, body.get("player_id"), ai_level=body.get("ai_level"))
     except KeyError:
         return jsonify({"success": False, "error": "room not found"}), 404
     except PermissionError as exc:

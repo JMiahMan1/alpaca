@@ -252,7 +252,8 @@ def test_adding_the_computer_starts_a_single_player_game():
     assert room["status"] == "playing"
     assert room["ai"] == BLACK
     assert room["players"][BLACK]["is_ai"] is True
-    assert room["players"][BLACK]["name"] == "Alpaca AI"
+    assert room["players"][BLACK]["name"] == "Computer"
+    assert room["players"][BLACK]["ai_level"] == "strong"
 
 
 def test_only_a_player_may_add_the_computer():

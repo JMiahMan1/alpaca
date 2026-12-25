@@ -54,6 +54,10 @@
   }
   .ck-sub { font-size: 14px; font-weight: 700; color: #f2d9c6; }
   .ck-row { display: flex; gap: 10px; margin-top: 12px; }
+  .ck-levels { display: flex; gap: 10px; margin-top: 14px; }
+  .ck-levels .ck-btn { flex: 1; min-width: 0; margin: 0; padding: 12px 6px; }
+  .ck-levels b, .ck-levels span { display: block; }
+  .ck-levels span { margin-top: 3px; font-size: 13px; font-weight: 700; line-height: 1.2; opacity: .85; }
   .ck-row .ck-btn { margin-top: 0; padding: 0 8px; font-size: 17px; line-height: 1.1; }
   .ck-inputs { display: flex; gap: 10px; margin-top: 14px; }
   .ck-inputs input {
@@ -121,7 +125,8 @@
       <path d="M42 38V12l10 11 8-17 8 17 10-11v26c-8 5-28 5-36 0z" fill="#ffd24a" stroke="#b97a00" stroke-width="2" stroke-linejoin="round"/></svg>`,
     titleHtml: () => nameField(),
     choices: [
-      ["▶ Play the computer", () => { way = () => createRoom("ai"); }],
+      ["▶ Play the computer", () => { way = () => showAiStrength(); }],
+      ["Two on this phone", () => { way = () => createRoom("two"); }],
       ["Invite a friend", () => { way = () => createRoom("friend"); }],
       ["Quick match", () => { way = () => quickMatch(); }],
       ["Join with a code", () => { way = showJoin; }],
@@ -214,6 +219,30 @@
     );
   }
 
+  const AI_LEVELS = [["easy", "Easy", "Makes mistakes"], ["medium", "Medium", "Looks ahead"], ["strong", "Strong", "Hard to beat"]];
+
+  function showAiStrength() {
+    showLobby(
+      `<div class="ck-art">🤖</div>
+       <h1>How strong?</h1>
+       <div class="ck-levels">${AI_LEVELS.map(([id, label, about]) =>
+         `<button class="ck-btn${id === getStoredAiLevel() ? "" : " ck-alt"}" type="button" data-level="${id}"><b>${label}</b><span>${about}</span></button>`).join("")}</div>
+       <div class="ck-row"><button class="ck-btn ck-ghost" type="button" data-ck="back">Back</button></div>
+       <div class="ck-err" data-ck="err"></div>`,
+      (root) => {
+        for (const button of root.querySelectorAll("[data-level]")) {
+          onTap(button, () => { storeSet("ck:ai-level", button.dataset.level); createRoom("ai", button.dataset.level); });
+        }
+        onTap(root.querySelector('[data-ck="back"]'), showStart);
+      },
+    );
+  }
+
+  function getStoredAiLevel() {
+    const saved = storeGet("ck:ai-level");
+    return AI_LEVELS.some(([id]) => id === saved) ? saved : "medium";
+  }
+
   function showWaiting(room) {
     const share = room.invite_url || shareUrl(room.code);
     showLobby(
@@ -255,10 +284,10 @@
   }
 
   /* ---------------- room lifecycle ---------------- */
-  async function createRoom(mode) {
+  async function createRoom(mode, aiLevel = getStoredAiLevel()) {
     const name = readName();
     showLobby(`<div class="ck-art">🔴</div><h1>Starting…</h1><div class="ck-spinner"></div>`);
-    const res = await post("/api/checkers/rooms", { mode, name, initials: initialsFor(name), device_id: deviceId });
+    const res = await post("/api/checkers/rooms", { mode, ai_level: aiLevel, name, initials: initialsFor(name), device_id: deviceId });
     if (!res.success || !res.room) { showError(res.error || "Could not start a game"); showStart(); return; }
     enterRoom(res.player_id, res.room);
   }
@@ -291,9 +320,10 @@
     });
   }
 
-  async function addAi(roomCode) {
-    const res = await post(`/api/checkers/rooms/${roomCode}/ai`, { player_id: pid });
+  async function addAi(roomCode, aiLevel = getStoredAiLevel()) {
+    const res = await post(`/api/checkers/rooms/${roomCode}/ai`, { player_id: pid, ai_level: aiLevel });
     if (!res.success || !res.room) { showError(res.error || "Could not start the computer"); return; }
+    storeSet(`ck:ai-level`, aiLevel);
     applyState(res.room);
   }
 
@@ -408,12 +438,20 @@
 
   function updateHud(room) {
     if (room.status === "playing") {
-      const mine = room.turn === myColor;
-      const oppName = (room.players[other(myColor)] || {}).name || "Opponent";
-      kit.setExtra(
-        `<span style="font-size:14px">${mine ? "🟢 Your turn" : "⏳ " + escapeHtml(oppName) + "…"}</span>`,
-      );
-      if (mine && lastTurnToast !== room.history_len) {
+      if (twoMode()) {
+        // Two on one phone: the bars say whose turn it is, nobody is "you".
+        kit.setExtra(
+          `<span style="font-size:14px">${room.turn === RED ? "Red's turn" : "Black's turn"}</span>`,
+        );
+      } else {
+        const mine = room.turn === myColor;
+        const oppName = (room.players[other(myColor)] || {}).name || "Opponent";
+        kit.setExtra(
+          `<span style="font-size:14px">${mine ? "🟢 Your turn" : "⏳ " + escapeHtml(oppName) + "…"}</span>`,
+        );
+      }
+      const turnBeep = twoMode() || room.turn === myColor;
+      if (turnBeep && lastTurnToast !== room.history_len) {
         lastTurnToast = room.history_len;
         if (kit.playing) kit.sound.tone(700, 0.06, { type: "triangle", vol: 0.1 });
       }
@@ -424,7 +462,8 @@
 
   /* ---------------- finishing ---------------- */
   function finishGame(room) {
-    const won = room.winner === myColor;
+    const two = twoMode();
+    const won = !two && room.winner === myColor;
     const draw = !room.winner;
     const mine = room.you ? room.you.captured : 0;
     const theirs = room.captured ? room.captured[other(myColor)] : 0;
@@ -432,11 +471,18 @@
     const oppSeat = room.players[other(myColor)];
     if (room.result === "forfeit") oppGone = true;
 
-    const score = mine * 50 + (won ? 300 : 0) + (draw ? 120 : 0);
+    const score = two ? mine * 50 + (draw ? 120 : 0) : mine * 50 + (won ? 300 : 0) + (draw ? 120 : 0);
     kit.setScore(score, { quiet: true });
 
     let title, reason, emoji;
-    if (won) {
+    if (two) {
+      // Two on one phone: a side wins, not "you".
+      title = room.winner ? (room.winner === RED ? "Red wins!" : "Black wins!") : "It's a draw";
+      emoji = room.winner === RED ? "🔴" : room.winner === BLACK ? "⚫" : "🤝";
+      reason = room.winner
+        ? `${room.winner === RED ? "Black" : "Red"} has no move left.`
+        : "Nobody could force a win.";
+    } else if (won) {
       title = "You win!";
       emoji = "🏆";
       reason = oppGone ? "Your opponent left the game." : "You captured every last piece.";
@@ -491,19 +537,24 @@
   }
 
   /* ---------------- input ---------------- */
+  // Two on one phone: both seats are this device's, so the board never turns
+  // around and either side may be moved on its turn.
+  const twoMode = () => !!(state && state.two);
+  const flipped = () => !twoMode() && myColor === BLACK;
+
   function squareAt(x, y) {
     if (!boardRect) return -1;
     const { x0, y0, sq } = boardRect;
     const c = Math.floor((x - x0) / sq);
     const r = Math.floor((y - y0) / sq);
     if (r < 0 || r > 7 || c < 0 || c > 7) return -1;
-    return myColor === BLACK ? 63 - (r * 8 + c) : r * 8 + c;
+    return flipped() ? 63 - (r * 8 + c) : r * 8 + c;
   }
 
   kit.pointer(null, {
     down(p) {
       if (!state || state.status !== "playing") return;
-      if (state.turn !== myColor) return;
+      if (state.turn !== myColor && !twoMode()) return;
       const legal = state.legal || [];
       const sq = squareAt(p.x, p.y);
       if (sq < 0) return;
@@ -529,16 +580,51 @@
     const path = (room.last_move && room.last_move.path) || [];
     if (path.length < 2 || RM) { anim = null; return; }
     const segs = path.length - 1;
+    const promotes = !!(room.last_move && room.last_move.promotes);
+    const captures = (room.last_move.captures || []).slice();
+    // Nothing lasts longer than half a second in all.
+    const dur = captures.length || promotes ? 0.5 : Math.min(0.5, Math.max(0.24, 0.13 * segs));
+    // A promoting move lands at 0.7 of the time and the crown drops after it.
+    const moveEnd = promotes ? 0.7 : 1;
     anim = {
       from: prev.board.slice(),
       path: path.slice(),
-      captures: (room.last_move.captures || []).slice(),
+      captures,
       by: room.last_move.by,
       t: 0,
-      dur: Math.min(0.6, Math.max(0.24, 0.13 * segs)),
-      seg: 0,
-      lit: [],
+      dur,
+      moveEnd,
+      promotes,
+      flying: [],
+      crown: null,
     };
+    // Each captured piece flies from its square to the capturing player's bar.
+    const plateIdx = anim.by === myColor ? 0 : 1;
+    const plate = plates[plateIdx];
+    if (plate && anim.captures.length) {
+      const destX = plate.x + plate.w / 2;
+      const destY = plate.y + PLATE / 2;
+      for (let i = 0; i < anim.captures.length; i++) {
+        const cap = anim.captures[i];
+        const { x, y } = squareCenter(cap);
+        anim.flying.push({
+          square: cap,
+          p: anim.from[cap],
+          sx: x, sy: y,
+          dx: destX, dy: destY,
+          delay: moveEnd * (i + 0.5) / segs,  // the flight starts as the jump passes over it
+          started: false,
+          progress: 0,
+          done: false,
+        });
+      }
+    }
+    // Crown drop for a promotion.
+    if (promotes && path.length >= 2) {
+      const dest = path[path.length - 1];
+      const { x, y } = squareCenter(dest);
+      anim.crown = { x, y, progress: 0 };
+    }
     if (anim.captures.length) kit.sound.play("pop", 0.8);
   }
 
@@ -546,19 +632,25 @@
     if (!anim) return;
     anim.t += dt;
     const frac = clamp(anim.t / anim.dur, 0, 1);
-    const segLen = 1 / (anim.path.length - 1);
-    const seg = Math.min(anim.path.length - 2, Math.floor(frac / segLen + 1e-6));
-    // pop captured pieces as each segment completes
-    for (let i = anim.lit.length; i < seg; i++) {
-      const cap = anim.captures[i];
-      if (cap != null) {
-        const { x, y } = squareCenter(cap);
+    // captured pieces pop and fly as the jump passes over them
+    for (const f of anim.flying) {
+      if (f.done) continue;
+      if (!f.started) {
+        if (frac < f.delay) continue;
+        f.started = true;
+        const { x, y } = squareCenter(f.square);
         kit.fx.ring(x, y, "#ffd24a", boardRect.sq * 0.72, { width: 4, life: 0.4 });
         kit.fx.burst(x, y, ["#ffd24a", "#ff8a5c", "#ffe7b8"], 12, { shape: "spark", size: 5, speed: 190 });
         kit.sound.play("tap");
         kit.haptic(10);
       }
-      anim.lit.push(i);
+      const flight = Math.max(0.05, Math.min(1 - f.delay, 0.5));
+      f.progress = clamp((frac - f.delay) / flight, 0, 1);
+      if (f.progress >= 1) f.done = true;
+    }
+    // the crown drops onto the piece once it has landed
+    if (anim.crown) {
+      anim.crown.progress = clamp((frac - anim.moveEnd) / Math.max(0.05, 1 - anim.moveEnd), 0, 1);
     }
     if (frac >= 1) {
       anim = null;
@@ -569,9 +661,10 @@
   }
 
   // Your own pieces always stand nearest to you, whichever colour you play.
+  // In a two-on-one-phone room the board stays upright for both players.
   function squareCenter(square) {
     const { x0, y0, sq } = boardRect;
-    const i = myColor === BLACK ? 63 - square : square;
+    const i = flipped() ? 63 - square : square;
     const r = Math.floor(i / 8), c = i % 8;
     return { x: x0 + c * sq + sq / 2, y: y0 + r * sq + sq / 2 };
   }
@@ -669,7 +762,7 @@
       }
     }
     if (board) {
-      const litSet = anim ? new Set(anim.lit.map((i) => anim.captures[i])) : null;
+      const litSet = anim ? new Set(anim.flying.filter((f) => f.started).map((f) => f.square)) : null;
       const hintPulse = 0.55 + (RM ? 0.35 : 0.35 * Math.sin(clock * 5));
       for (let i = 0; i < 64; i++) {
         const p = board[i];
@@ -689,6 +782,8 @@
         drawPiece(ctx, i, p, 1);
       }
       if (anim) drawMovingPiece(ctx);
+      if (anim) drawFlyingPieces(ctx);
+      if (anim) drawCrownDrop(ctx);
     }
     // selected ring
     if (selected != null) {
@@ -773,6 +868,34 @@
     pieceAt(ctx, x, y, boardRect.sq * 0.38, p, 1);
   }
 
+  function drawFlyingPieces(ctx) {
+    if (!anim.flying.length) return;
+    const { sq } = boardRect;
+    const rad = sq * 0.28;
+    for (const f of anim.flying) {
+      if (!f.done && f.progress < 1) {
+        const e = easeOutCubic(f.progress);
+        const x = lerp(f.sx, f.dx, e);
+        const y = lerp(f.sy, f.dy, e) - Math.sin(f.progress * Math.PI) * sq * 0.15;
+        pieceAt(ctx, x, y, rad, f.p, 1);
+      }
+    }
+  }
+
+  function drawCrownDrop(ctx) {
+    if (!anim.crown) return;
+    const { sq } = boardRect;
+    const rad = sq * 0.22;
+    const e = easeOutCubic(anim.crown.progress);
+    // crown falls from above and lands
+    const y = anim.crown.y - (1 - e) * sq * 0.6;
+    const alpha = clamp(anim.crown.progress, 0, 1);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    drawCrown(ctx, anim.crown.x, y, rad);
+    ctx.restore();
+  }
+
   function drawInfoBar(ctx) {
     if (!boardRect || !state || !plates.length) return;
     [myColor, other(myColor)].forEach((color, k) => {
@@ -788,7 +911,10 @@
       ctx.stroke();
       pieceAt(ctx, x + 32, cy - 2, 19, color === RED ? 1 : -1, 1);
       const taken = state.captured ? state.captured[color] || 0 : 0;
-      const name = k === 0 ? "You" : (seat && seat.name) || (color === RED ? "Red" : "Black");
+      // Two on one phone: both bars name their colour; otherwise yours says "You".
+      const name = twoMode()
+        ? (color === RED ? "Red" : "Black")
+        : (k === 0 ? "You" : (seat && seat.name) || (color === RED ? "Red" : "Black"));
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       ctx.fillStyle = "#fff";
@@ -798,6 +924,13 @@
       while (label.length > 3 && ctx.measureText(label).width > room) label = `${label.slice(0, -2).trimEnd()}.`;
       const row = w > 260;  // wide: what was taken lies beside the name, else under it
       ctx.fillText(label, x + 62, row || !taken ? cy + 1 : cy - 11);
+      // The computer's strength stands small beside its name.
+      if (seat && seat.is_ai && seat.ai_level) {
+        const labelW = ctx.measureText(label).width;
+        ctx.font = `700 12px ${FONT}`;
+        ctx.fillStyle = "rgba(255,236,150,.9)";
+        ctx.fillText((AI_LEVELS.find(([id]) => id === seat.ai_level) || [])[1] || "", x + 68 + labelW, row || !taken ? cy + 2 : cy - 11);
+      }
       // the pieces this player has taken, as they would lie beside a real board
       const step = row ? 11 : Math.min(11, (room - 14) / 12);
       for (let n = 0; n < taken; n++) {
