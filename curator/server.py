@@ -1884,7 +1884,7 @@ def create_app(
                     job_id, "RECOVERY_EXHAUSTED",
                     {"job_id": job_id, "tries": decision.tries, "reason": decision.reason,
                      "question": "It stopped again after every automatic try. Change the brief, split it, or drop it?"},
-                    dedupe=f"recovery_exhausted:{job_id}:{decision.tries}",
+                    dedupe=f"recovery_exhausted:{job_id}:{self_recovery.round_start(curator.store, job_id)}:{decision.tries}",
                 )
                 done["asked"].append(job_id)
             elif decision.action == "continue":

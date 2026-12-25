@@ -125,9 +125,24 @@ def decide(store: Store, job: dict[str, Any], now: float, *, alive: Callable[[di
     return Decision("continue", stop["reason"], tries)
 
 
+def round_start(store: Store, job_id: str) -> int:
+    """Sequence of the last time a person sent the job on, or 0."""
+    row = store.fetchone(
+        "SELECT COALESCE(MAX(sequence), 0) AS s FROM job_events WHERE job_id=? AND type='REVIEW_VERDICT'", (job_id,)
+    )
+    return int(row["s"]) if row else 0
+
+
 def recovery_try(store: Store, job_id: str) -> int:
-    """Automatic tries this job already used (JOB_RECOVERED events)."""
-    row = store.fetchone("SELECT COUNT(*) AS n FROM job_events WHERE job_id=? AND type='JOB_RECOVERED'", (job_id,))
+    """Automatic tries this job already used since a person last sent it on.
+
+    A new round is a new task: with the old tries counted, a job sent back and stopped by a leftover
+    session a minute later waited two hours for its next try.
+    """
+    row = store.fetchone(
+        "SELECT COUNT(*) AS n FROM job_events WHERE job_id=? AND type='JOB_RECOVERED' AND sequence>?",
+        (job_id, round_start(store, job_id)),
+    )
     return int(row["n"]) if row else 0
 
 
@@ -161,7 +176,8 @@ def stop_status(
     if str(job.get("state")) not in STOPPED_STATES:
         return {"recovery_try": tries, "continues_at": None, "asks_person": False}
     exhausted = store.fetchone(
-        "SELECT 1 FROM job_events WHERE job_id=? AND type='RECOVERY_EXHAUSTED' LIMIT 1", (job_id,)
+        "SELECT 1 FROM job_events WHERE job_id=? AND type='RECOVERY_EXHAUSTED' AND sequence>? LIMIT 1",
+        (job_id, round_start(store, job_id)),
     )
     decision = decide(store, job, now, alive=alive)
     if decision.action in ("wait", "continue"):
