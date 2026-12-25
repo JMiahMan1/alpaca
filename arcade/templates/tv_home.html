@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Family Games</title>
+  <style>
+    html,body{width:100%;height:100%;margin:0;background:#101524;color:#fff;font-family:Arial,sans-serif;overflow:hidden}
+    body{display:flex;align-items:center;justify-content:center;text-align:center}
+    main{padding:4rem;max-width:70rem}
+    h1{font-size:5rem;margin:0 0 1.5rem}
+    p{font-size:2rem;line-height:1.4}
+    #room-list{font-size:2rem;list-style:none;padding:0}
+    #room-list li{padding:.5rem}
+    #room-list li.selected{outline:3px solid #fff}
+    iframe{position:fixed;inset:0;width:100%;height:100%;border:0;background:#000}
+    [hidden]{display:none!important}
+  </style>
+</head>
+<body>
+  <main id="waiting">
+    <h1>Family Games</h1>
+    <p>Play Parable Party or Jubilee. Scan the code with your phone to get started.</p>
+    <p id="join-code">Loading…</p>
+    <ul id="room-list" hidden></ul>
+  </main>
+  <iframe id="game" title="Game on TV" hidden></iframe>
+</body>
+</html>
