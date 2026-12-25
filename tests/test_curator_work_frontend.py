@@ -99,8 +99,8 @@ def test_long_titles_wrap_and_nothing_overflows(work):
                               has_text="A very long feature title").first
     long_title.scroll_into_view_if_needed()
     wrapped = long_title.evaluate(
-        "() => { const s = getComputedStyle(this);"
-        " return this.clientHeight >= parseFloat(s.lineHeight) * 1.9; }")
+        "(el) => { const s = getComputedStyle(el);"
+        " return el.clientHeight >= parseFloat(s.lineHeight) * 1.9; }")
     assert wrapped, f"{name}: the long title is clipped to one line"
     clipped = page.evaluate(
         """() => [...document.querySelectorAll('.work-item-title, .work-stat-value, .work-verdict')]
