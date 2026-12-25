@@ -954,11 +954,37 @@ function ui(name, cls) {
 /* ---------- tiny helpers ---------- */
 function $(id) { return document.getElementById(id); }
 function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); }
+/* A button acts when the finger lifts where it went down: a swipe through the pieces or down a list
+   of lands presses nothing. The screen is drawn anew every second, also under a finger: a button that
+   is gone by then hears no pointerup, but still its own touchend. */
 function tap(el, fn) {
   if (!el) return;
   el.addEventListener("pointerdown", function (e) {
     var t = e.target;
     if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+    e.preventDefault();
+    function done() {
+      window.removeEventListener("pointerup", lift, true);
+      window.removeEventListener("pointercancel", lift, true);
+      t.removeEventListener("touchend", touchLift);
+    }
+    function at(up) {
+      done();
+      if (Math.hypot(up.clientX - e.clientX, up.clientY - e.clientY) > 24) return;
+      kit.oneTapOnce(up);
+      fn(e);
+    }
+    function lift(up) {
+      if (up.pointerId !== e.pointerId) return;
+      if (up.type === "pointerup") at(up); else done();
+    }
+    function touchLift(up) { if (!t.isConnected && up.changedTouches[0]) at(up.changedTouches[0]); }
+    window.addEventListener("pointerup", lift, true);
+    window.addEventListener("pointercancel", lift, true);
+    t.addEventListener("touchend", touchLift);
+  });
+  el.addEventListener("keydown", function (e) {
+    if (e.target !== el || (e.key !== "Enter" && e.key !== " ")) return;
     e.preventDefault();
     fn(e);
   });
@@ -1296,7 +1322,7 @@ $('jb-exit').innerHTML = ui('close');
   var nameInput = $('jb-name');
   nameInput.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); nameInput.blur(); } });
   $('jb-code-in').addEventListener('keydown', function (e) {
-    if (e.key === 'Enter') { e.preventDefault(); $('jb-code-in').blur(); $('jb-join').dispatchEvent(new Event('pointerdown', { cancelable: true })); }
+    if (e.key === 'Enter') { e.preventDefault(); $('jb-code-in').blur(); $('jb-join').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true })); }
   });
   nameInput.value = launchName || store.get('name') || '';
   nameInput.addEventListener('input', function () { store.set('name', nameInput.value.trim()); });
