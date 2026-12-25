@@ -271,3 +271,27 @@ def test_a_person_who_sends_the_job_back_meanwhile_is_not_overruled(work, said):
     assert len(asked) == 1 and work.queued == []
     assert work.store.fetchone("SELECT state FROM jobs WHERE id='job_x'")["state"] == "running"
     assert work.store.fetchall("SELECT * FROM reviews WHERE job_id='job_x'") == []
+
+
+def small(severity="low"):
+    return json.dumps({"verdict": "needs_fixes", "summary": "tidy", "issues": [{"severity": severity, "file": "a.py", "detail": "unused"}]})
+
+
+def test_small_remarks_after_serious_ones_are_one_more_turn_and_no_reason_to_stop(work):
+    work.said = {"strong-model": RuntimeError("throttled"), "other-model": RuntimeError("throttled")}
+    work.review(5, max_fixup_rounds=9)
+    work.curator.review_executor = lambda *_a: small()
+    assert work.review(max_fixup_rounds=2)["status"] == "fixup_queued"
+    assert "unused" in work.queued[-1][0]
+    assert work.review()["status"] == "approved", "its author had a turn at them"
+    decisions = [row["decision"] for row in work.store.fetchall("SELECT decision FROM reviews WHERE job_id='job_x' ORDER BY round")]
+    assert decisions[-2:] == ["ai_issues_found", "ai_reviewed_committed"], "what is left stays on the record"
+
+
+def test_a_serious_fault_is_never_waved_through_as_small(work):
+    work.curator.review_executor = lambda *_a: small()
+    assert work.review()["status"] == "fixup_queued"
+    work.curator.review_executor = lambda *_a: small("medium")
+    assert work.review()["status"] == "fixup_queued"
+    work.curator.review_executor = lambda *_a: small("")
+    assert work.review()["status"] != "approved"
