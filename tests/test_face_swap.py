@@ -182,14 +182,11 @@ def test_both_heads_are_cut_out_alike(base, face):
     for mark in old:
         assert mask[int(mark.imag), int(mark.real)]
     assert 0.05 < mask.mean() < 0.6
-    # In the photo to edit there is no face left that the model could keep by mistake.
-    before, shown = pixels(swap.target), pixels(swap.shown)
-    x, y, r = int(sum(old).real / 3), int(sum(old).imag / 3), int(abs(old[1] - old[0]) * 0.6)
-
-    def detail(picture):
-        return np.abs(np.diff(picture[y - r:y + r, x - r:x + r], axis=1)).mean()
-
-    assert detail(shown) < 0.4 * detail(before)
+    # The photo the model reads shows the new face already, so that both pictures tell it the same.
+    before, shown, face_ = pixels(swap.target), pixels(swap.shown), pixels(swap.face)
+    x, y, r = int(sum(old).real / 3), int(sum(old).imag / 3), int(abs(old[1] - old[0]) * 0.4)
+    spot = np.s_[y - r:y + r, x - r:x + r]
+    assert np.abs(shown[spot] - face_[spot]).mean() < 0.2 * np.abs(shown[spot] - before[spot]).mean()
     assert np.abs(shown[mask == 0] - before[mask == 0]).mean() < 0.5
     # The model does not get to see the hair of the second photo, nor what is behind it.
     assert (np.asarray(pictures[1])[5, 5] == 128).all()
@@ -305,3 +302,27 @@ def test_a_head_that_fills_the_photo_is_not_cut_off():
     same = pixels(face_swap.put_back(swap, swap.target))
     assert same.shape == np.asarray(near).shape
     assert np.abs(same - np.asarray(near).astype(np.float32)).mean() < 1.5
+
+
+def test_a_beard_is_found_only_on_a_face_that_has_one():
+    """Dark hairs of the old beard were left beside the new jaw."""
+    found = {}
+    for name in ("park", "office"):
+        picture = Image.open(BytesIO(photo(name))).convert("RGB")
+        marks = face_swap.find_face(picture)
+        found[name] = face_swap._beard(np.asarray(picture), marks).sum() / abs(marks[1] - marks[0]) ** 2
+    assert found["park"] > 0.3 and found["office"] == 0
+
+
+def test_the_new_tone_fades_out_where_the_photo_goes_on_below():
+    """A dark face on a fair neck ended in a straight line across the chest."""
+    whole = Image.open(BytesIO(photo("office"))).convert("RGB")
+    longer = Image.new("RGB", (whole.width, whole.height + 900), whole.getpixel((whole.width // 2, whole.height - 1)))
+    longer.paste(whole, (0, 0))
+    data = BytesIO()
+    longer.save(data, "PNG")
+    swap = face_swap.prepare_swap(data.getvalue(), photo("park"))
+    assert swap.box[1] + swap.box[2] < longer.height
+    assert swap.share[-1].max() < 0.03
+    target, shown = (np.asarray(Image.open(BytesIO(p)).convert("RGB")).astype(int) for p in (swap.target, swap.shown))
+    assert np.abs(target[-20:] - shown[-20:]).max() <= 1
