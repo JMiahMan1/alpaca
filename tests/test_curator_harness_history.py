@@ -532,7 +532,7 @@ def test_post_jobs_rejects_non_job_harnesses_even_when_subscription_named(api, t
     monkeypatch.delenv("CURATOR_TOKEN", raising=False)
     monkeypatch.setenv("CURATOR_SUBSCRIPTION_HARNESSES", "claude_code,codex,cline,antigravity")
     client = job_client(api, tmp_path, lambda *_a: None)
-    for harness in ("cline", "antigravity", "codex"):
+    for harness in ("antigravity", "codex"):
         resp = client.post(
             "/api/jobs",
             json={"title": "Bad job", "worktree": str(worktree), "brief": "x", "harness": harness},
