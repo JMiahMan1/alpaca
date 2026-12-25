@@ -86,14 +86,14 @@ def test_tv_home_with_party_room(page, arcade_server):
 
 
 def test_tv_home_with_jubilee_room(page, arcade_server):
-    """With one active Jubilee room, the room code should appear."""
+    """With one active Jubilee room, the page opens it on the Jubilee TV page."""
     result = jubilee.create_room({"name": "test-player", "initials": "TP", "token": "ark"})
     code = result["room"]["code"]
     try:
         page.goto(arcade_server + "/tv-home")
-        page.wait_for_selector("#room-list li")
-        codes = page.locator("#room-list li").all_inner_texts()
-        assert code in codes or any(code in c for c in codes), f"Expected {code} in {codes}"
+        # Auto-open should navigate to the Jubilee TV page.
+        page.wait_for_selector("#game")
+        assert page.locator("#game").is_visible()
     finally:
         jubilee._clear_rooms()
 
@@ -102,7 +102,8 @@ def test_tv_home_multiple_rooms(page, arcade_server):
     """With multiple active rooms, a list should be shown."""
     from arcade import party
 
-    party.create_or_join_room(name="p1", initials="P1")
+    party_result = party.create_or_join_room(name="p1", initials="P1")
+    party_code = party_result["room"]["code"]
     jubilee.create_room({"name": "j1", "initials": "J1", "token": "ark"})
     try:
         page.goto(arcade_server + "/tv-home")
@@ -111,12 +112,12 @@ def test_tv_home_multiple_rooms(page, arcade_server):
         assert lis.count() >= 2, f"Expected at least 2 rooms, got {lis.count()}"
     finally:
         with contextlib.suppress(Exception):
-            party.end_room("p1", admin=True)
+            party.end_room(party_code, admin=True)
         jubilee._clear_rooms()
 
 
 def test_tv_home_ended_room(page, arcade_server):
-    """With an ended room, the waiting screen should return."""
+    """With an ended room, the page returns to waiting automatically."""
     from arcade import party
 
     result = party.create_or_join_room(name="test-player", initials="TP")
@@ -125,11 +126,10 @@ def test_tv_home_ended_room(page, arcade_server):
         page.goto(arcade_server + "/tv-home")
         page.wait_for_selector("#room-list li")
 
-        # End the room
+        # End the room - the poll should auto-return to waiting without reload.
         party.end_room(code, admin=True)
 
-        # Refresh and check waiting screen returns
-        page.reload()
+        # Wait for the waiting screen to reappear automatically.
         page.wait_for_selector("#waiting")
         assert page.locator("#waiting").is_visible()
         assert page.locator("#game").is_hidden()
