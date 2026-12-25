@@ -123,7 +123,7 @@ from .harness import OpenCodeClient
 from .history_reader import IMPORTED_HARNESSES, find_harness_session
 from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
-from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
+from .policy import NOT_A_CHAT_MODEL, Constraints, is_chat_model, is_denied, route_vision_caveat
 from .probes import DIRECT_PROBE_MAX_CONCURRENT
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route, write_fixup_brief
 from .router import MAX_COOLDOWN_S
@@ -1686,7 +1686,7 @@ def create_app(
             provider = str(route.get("provider_id") or "")
             if not route.get("free") or str(route.get("privacy_class") or "") == "local":
                 continue
-            if not route.get("enabled", 1) or NOT_A_CHAT_MODEL.search(native):
+            if not route.get("enabled", 1) or not is_chat_model(route):
                 continue
             if is_denied(native, provider, "", str(route.get("quota_group") or "")):
                 continue
@@ -1987,6 +1987,8 @@ def create_app(
             for row in curator.store.fetchall("SELECT route_id, cooldown_until FROM route_health WHERE cooldown_until IS NOT NULL")
         }
         for route in curator.catalog.routes():
+            if not is_chat_model(route):
+                continue
             route_id = str(route["id"])
             if not (route.get("free") or route.get("free_tier")) or route.get("tombstoned"):
                 continue

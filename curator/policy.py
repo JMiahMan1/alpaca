@@ -434,6 +434,22 @@ NOT_A_CHAT_MODEL = re.compile(
 )
 
 
+def is_chat_model(route: dict[str, Any]) -> bool:
+    """A model that answers in writing.
+
+    The name tells for most others; for the rest the provider's own card does:
+    a song model (Lyria, 2026-12-25) reads and writes text too, so it looked like
+    a free assistant, although every song costs money and every job sent to it failed.
+    """
+    if NOT_A_CHAT_MODEL.search(str(route.get("native_id") or "")):
+        return False
+    try:
+        writes = ((json.loads(route.get("card_json") or "{}") or {}).get("architecture") or {}).get("output_modalities")
+    except (AttributeError, TypeError, ValueError):
+        return True
+    return not (isinstance(writes, list) and {"audio", "image", "video"} & {str(kind).lower() for kind in writes})
+
+
 def health_of(probe_states: dict[str, RouteProbeState], route_id: str) -> RouteProbeState:
     return probe_states.get(route_id, RouteProbeState(route_id=route_id))
 
@@ -469,9 +485,9 @@ def eligible_free_routes(
         if route.get("tombstoned"):
             excluded.append(Excluded(route_id, native, provider, "tombstoned", "route disappeared from discovery"))
             continue
-        if NOT_A_CHAT_MODEL.search(native):
+        if not is_chat_model(route):
             excluded.append(
-                Excluded(route_id, native, provider, "not_a_chat_model", "a classifier or embedding model, not an assistant")
+                Excluded(route_id, native, provider, "not_a_chat_model", "made for another task (classifying, pictures, sound), not an assistant")
             )
             continue
         if not route.get("enabled", 1):

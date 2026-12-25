@@ -41,11 +41,11 @@ from .history_reader import list_harness_sessions, read_harness_messages
 from .lessons import LessonBook
 from .own_changes import comparison_point, own_commits
 from .policy import (
-    NOT_A_CHAT_MODEL,
     Constraints,
     FreeExhaustionCertificate,
     Selection,
     active_approvals,
+    is_chat_model,
     is_denied,
     is_free_route,
     select,
@@ -956,7 +956,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         accounts: dict[str, list[tuple[float, int, dict[str, Any]]]] = {}
         for route in self.catalog.routes():
             native, provider = str(route.get("native_id") or ""), str(route.get("provider_id") or "")
-            if not is_free_route(route) or not route.get("enabled", 1) or NOT_A_CHAT_MODEL.search(native):
+            if not is_free_route(route) or not route.get("enabled", 1) or not is_chat_model(route):
                 continue
             if str(route.get("privacy_class") or "") == "local" or is_denied(
                 native, provider, "", str(route.get("quota_group") or "")
@@ -1019,7 +1019,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 or str(route.get("access_type") or "") == "local"
             ):
                 continue
-            if not route.get("enabled", 1) or NOT_A_CHAT_MODEL.search(native):
+            if not route.get("enabled", 1) or not is_chat_model(route):
                 continue
             if is_denied(native, provider, "", str(route.get("quota_group") or "")):
                 continue
