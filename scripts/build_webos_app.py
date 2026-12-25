@@ -135,7 +135,7 @@ def main():
     .try-again{margin-top:2rem;padding:1rem;background:#1e293b;border:1px solid #475569;border-radius:.5rem}
     a{color:#fbbf24;text-decoration:none}
     a:hover{text-decoration:underline}
-    #tvframe{width:100%;height:100%;border:none;background:#000}
+    #tvframe{position:fixed;left:0;top:0;width:100%;height:100%;border:none;background:#000}
     [hidden]{display:none!important}
   </style>
 </head>
