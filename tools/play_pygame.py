@@ -83,7 +83,8 @@ def run(
         "clock_used": False,
         "present_since_tick": 0,
         "last_present": None,
-        "cycle_counted": False,
+        "frame_token": 0,
+        "counted_token": -1,
     }
     _PRESENT_PARTNER = {"update": "flip", "flip": "update"}
     held: dict[int, int] = {}
@@ -140,11 +141,12 @@ def run(
             if frame_state["present_since_tick"] > 0:
                 frame_state["present_since_tick"] = 0
                 frame_state["last_present"] = None
-                frame_state["cycle_counted"] = False
+                frame_state["counted_token"] = frame_state["frame_token"]
             else:
+                frame_state["frame_token"] += 1
+                frame_state["counted_token"] = frame_state["frame_token"]
                 _count_frame()
                 frame_state["last_present"] = None
-                frame_state["cycle_counted"] = False
             frame_state["present_since_tick"] = 0
             return int(1000 / (framerate or 60))
 
@@ -213,19 +215,25 @@ def run(
             info["error"] = f"wall clock deadline exceeded ({max_wall_s:g}s)"
             _finish_now(0)
 
+    def _begin_frame(source: str) -> None:
+        """Bump frame identity for a new presentation cycle."""
+        frame_state["frame_token"] += 1
+
     def _present(source: str) -> None:
         """Record one presented (rendered) frame, exactly once per cycle."""
         _check_deadline()
-        # A presentation pair (update then flip, or flip then update) is the
-        # same rendered cycle: count once. Two calls of the same source are two
-        # separate presentations. After a partner-merge we keep last_present as
-        # the original source so the next cycle's first call still counts.
-        if frame_state["cycle_counted"] and frame_state["last_present"] == _PRESENT_PARTNER[source]:
-            # Partner call for the cycle we already counted - same frame, no count.
-            frame_state["cycle_counted"] = False
+        partner = _PRESENT_PARTNER[source]
+        # Partner call for an already-counted cycle (update+flip or flip+update)
+        # is the same rendered frame: do not count, but close the cycle so the
+        # next call starts a fresh frame.
+        if frame_state["counted_token"] == frame_state["frame_token"] and frame_state["last_present"] == partner:
+            frame_state["last_present"] = source
+            frame_state["counted_token"] = -2
             return
+        # New cycle: first call, same-source repeat, or after a closed pair.
+        _begin_frame(source)
         frame_state["last_present"] = source
-        frame_state["cycle_counted"] = True
+        frame_state["counted_token"] = frame_state["frame_token"]
         frame_state["present_since_tick"] += 1
         _count_frame()
 

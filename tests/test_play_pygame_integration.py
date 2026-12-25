@@ -97,6 +97,19 @@ for i in range(10):
 sys.exit(0)
 """
 
+# 7. Tick once then flip for many loops: tick owns the count.
+TICK_ONCE_THEN_FLIP_GAME = """
+import pygame, sys
+pygame.init()
+screen = pygame.display.set_mode((100, 100))
+clock = pygame.time.Clock()
+clock.tick(60)
+for i in range(30):
+    pygame.event.pump()
+    pygame.display.flip()
+sys.exit(0)
+"""
+
 _PLAY_PYGAME = Path(__file__).resolve().parent.parent / "tools" / "play_pygame.py"
 
 
@@ -159,3 +172,9 @@ def test_play_pygame_branches(tmp_path):
     assert res6["error"] == "", f"Clock-owns game should have no error, got: {res6.get('error', '')}"
     assert res6["ended"] is True, "Clock-owns game should have ended"
     assert res6["frames"] == 10, f"Clock-owns game should have 10 frames (one per loop), got {res6['frames']}"
+
+    # Test 7: Tick once then flip for many loops - tick owns the count.
+    res7 = _run_test_game(tmp_path, TICK_ONCE_THEN_FLIP_GAME, "tick_once_then_flip_game")
+    assert res7["error"] == "", f"Tick-once-then-flip game should have no error, got: {res7.get('error', '')}"
+    assert res7["ended"] is True, "Tick-once-then-flip game should have ended"
+    assert res7["frames"] == 1, f"Tick-once-then-flip game should have 1 frame (tick owns count), got {res7['frames']}"
