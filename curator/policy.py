@@ -18,6 +18,7 @@ from typing import Any
 from .compact import compact_selection_row
 from .probes import RouteProbeState
 from .provider_status import provider_vision_caveat
+from .router import MAX_COOLDOWN_S
 from .scoring import (
     KINDS,
     SCORING_VERSION,
@@ -443,6 +444,7 @@ def eligible_free_routes(
     constraints: Constraints,
     *,
     purpose: str = "agent_job",
+    now_epoch: float | None = None,
 ) -> tuple[list[dict[str, Any]], list[Excluded]]:
     """Hard filters, then a free/paid partition. Local routes are never off-box.
 
@@ -527,6 +529,11 @@ def eligible_free_routes(
                 Excluded(route_id, native, provider, "tool_incompatible", "text ok, tool-call payload rejected")
             )
             continue
+        checked_at = state.tool_at if required_tier == "tool_call" else state.text_at
+        if tier_state in {"quota_exhausted", "capacity_limited", "unavailable"} and (
+            checked_at is None or (time.time() if now_epoch is None else now_epoch) - checked_at > MAX_COOLDOWN_S
+        ):
+            tier_state = "unknown"  # Old news: such a refusal passes, so the model is tried again.
         if tier_state in {"quota_exhausted", "capacity_limited", "paid_only", "safety_blocked", "too_large", "unavailable"}:
             excluded.append(Excluded(route_id, native, provider, "not_healthy", tier_state))
             continue
@@ -693,7 +700,7 @@ def select(
     if constraints.privacy not in ("private", "dev"):
         raise ValueError(f"unknown privacy: {constraints.privacy}")
 
-    eligible, excluded = eligible_free_routes(routes, probe_states, constraints, purpose=purpose)
+    eligible, excluded = eligible_free_routes(routes, probe_states, constraints, purpose=purpose, now_epoch=now_epoch)
 
     # Capability floor: for substantive kinds, exclude weak/small/local models
     # unless small_fix is set. An explicitly requested model is allowed for the
@@ -701,6 +708,7 @@ def select(
     # Local routes for private privacy must also meet the capability floor
     # for substantive kinds (no silent bypass for weak local models).
     kind_for_floor = constraints.kind if constraints.kind != "auto" else "backend_agentic"
+    last_choice: dict[str, str] = {}
     if kind_for_floor in CAPABILITY_FLOOR_KINDS and not constraints.small_fix:
         floor_eligible: list[dict[str, Any]] = []
         requested = constraints.requested_native_id
@@ -750,16 +758,9 @@ def select(
                 return f"none of its {record.judged} reviewed results passed in the last {HOPELESS_WINDOW_DAYS} days"
             return ""
 
-        if any(not hopeless(route) and not is_local_route(route) for route in floor_eligible):
-            for route in [route for route in floor_eligible if hopeless(route)]:
-                floor_eligible.remove(route)
-                excluded.append(Excluded(
-                    str(route.get("id") or ""),
-                    str(route.get("native_id") or ""),
-                    str(route.get("provider_id") or route.get("provider") or ""),
-                    "below_capability_floor",
-                    hopeless(route),
-                ))
+        # Such a model goes to the end of the line, not off it: it is asked only when no
+        # better one can run the job now, so that the job never waits for one.
+        last_choice = {str(route.get("id")): hopeless(route) for route in floor_eligible if hopeless(route)}
         eligible = floor_eligible
 
     # If no eligible routes remain after capability floor, fail early with clear reason.
@@ -822,11 +823,18 @@ def select(
         needs_vision=constraints.needs_vision,
     )
     ranked, caveat_notes = demote_caveated_vision(ranked, constraints)
+    late = [c for c in ranked if c.tier == "free" and str(c.route.get("id")) in last_choice and not is_local_route(c.route)]
+    if late:
+        ranked = [candidate for candidate in ranked if candidate not in late]
+        # Behind every other free online model; a local one still comes last.
+        place = max((i + 1 for i, c in enumerate(ranked) if c.tier == "free" and not is_local_route(c.route)), default=0)
+        ranked[place:place] = late
     free_ranked = [candidate for candidate in ranked if candidate.tier == "free"]
     paid_ranked = [candidate for candidate in ranked if candidate.tier == "paid"]
 
     requested = constraints.requested_native_id
     reasons: list[str] = list(caveat_notes)
+    reasons += [f"{c.route.get('native_id')} asked last: {last_choice[str(c.route.get('id'))]}" for c in late]
     if requested:
         # A caller may request a native model, but a paid first model and the
         # Cline Kimi ban still bite.

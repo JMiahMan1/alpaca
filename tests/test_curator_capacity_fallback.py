@@ -483,19 +483,19 @@ def test_active_jobs_reserve_only_preferred_group_so_fallback_capacity_stays_fre
 
 @pytest.mark.parametrize(
     ("remote_state", "local_runs"),
-    [("full", False), ("cooling_1_min", False), ("cooling_6_h", True), ("local_ranked_first", False)],
+    [("full", True), ("cooling_1_min", True), ("cooling_6_h", True), ("local_ranked_first", True), ("free", False)],
 )
-def test_a_local_model_runs_only_when_every_remote_route_is_spent(
+def test_a_job_never_waits_for_a_remote_route(
     store, tmp_path, monkeypatch, remote_state, local_runs
 ):
-    """Busy is not exhausted: a full or shortly cooling remote route is waited for."""
+    """Full or cooling down, for a minute or for hours: the local model takes the job at once."""
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     worktree = init_worktree(tmp_path / "wt")
     launched: list[str] = []
 
     def launcher(*args, **kwargs):
-        launched.append("run")
+        launched.append(next(a.native_id for a in (*args, *kwargs.values()) if hasattr(a, "native_id")))
         raise RuntimeError("stop here: only the choice of route is under test")
 
     leases = LeaseManager(store)
@@ -507,7 +507,7 @@ def test_a_local_model_runs_only_when_every_remote_route_is_spent(
     seed_route(store, local["id"], native_id=CAPABLE_LOCAL)
     if remote_state in ("full", "local_ranked_first"):
         assert leases.acquire("account:provA", "other_job") is not None
-    else:
+    elif remote_state != "free":
         wait_s = 60 if remote_state == "cooling_1_min" else 6 * 3600
         monkeypatch.setattr(
             "curator.router.PlanEntry.is_cooling",
@@ -521,10 +521,46 @@ def test_a_local_model_runs_only_when_every_remote_route_is_spent(
     with contextlib.suppress(RuntimeError):
         supervisor.run(job_id, selection_for(routes))
     started = [e for e in store.events(job_id) if e["type"] == "ATTEMPT_STARTED"]
-    assert bool(launched or started) is local_runs
-    if not local_runs:
-        assert supervisor.job(job_id)["state"] == "queued"
+    assert launched or started
+    ran_first = (started[0]["payload"]["native_id"] if started else launched[0])
+    assert ran_first == (CAPABLE_LOCAL if local_runs else REQ)
     assert store.fetchall("SELECT * FROM leases WHERE owner_id=?", (job_id,)) == []
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_every_free_model_is_asked_again_before_the_local_one(store, tmp_path, monkeypatch, answers):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    worktree = init_worktree(tmp_path / "wt")
+    launched: list[str] = []
+
+    def launcher(*args, **kwargs):
+        launched.append(next(a.native_id for a in (*args, *kwargs.values()) if hasattr(a, "native_id")))
+        raise RuntimeError("stop here: only the choice of route is under test")
+
+    leases = LeaseManager(store)
+    leases.set_capacity("local:single-gpu", 1)
+    remote = route_row(REQ, concurrency_group="account:provA")
+    local = local_route_row(CAPABLE_LOCAL, concurrency_group="local:single-gpu")
+    seed_route(store, remote["id"], native_id=REQ)
+    seed_route(store, local["id"], native_id=CAPABLE_LOCAL)
+    monkeypatch.setattr("curator.supervisor.is_route_cooling", lambda _store, route_id, _now: (
+        route_id == remote["id"] and not asked) or (route_id == remote["id"] and not answers))
+    supervisor = SupervisorFor(store, FakeHarness(worktree=worktree), launcher, clock, leases)
+    asked: list[str] = []
+
+    def answering_now(routes):
+        asked.extend(route["id"] for route in routes)
+        return {route["id"] for route in routes} if answers else set()
+
+    supervisor.answering_now = answering_now
+    brief = tmp_path / "brief.md"
+    brief.write_text("fix the parser\n", encoding="utf-8")
+    job_id = supervisor.create_job(worktree=worktree, brief_path=str(brief), kind="backend_agentic")
+    with contextlib.suppress(RuntimeError):
+        supervisor.run(job_id, selection_for([remote, local]))
+    assert asked == [remote["id"]]
+    assert launched[0] == (REQ if answers else CAPABLE_LOCAL)
 
 
 @pytest.mark.parametrize(("in_memory", "asked", "runs"), [
@@ -582,7 +618,7 @@ def test_a_job_whose_routes_all_cool_down_for_hours_waits_and_does_not_fail(stor
     assert supervisor.job(job_id)["state"] == "queued"
 
 
-def test_a_model_that_never_finishes_anything_gets_no_more_work(store):
+def test_a_model_that_never_finishes_anything_is_asked_last(store):
     from curator.policy import HOPELESS_MIN_JOBS
     from curator.store import utc_now_iso
 
@@ -604,12 +640,12 @@ def test_a_model_that_never_finishes_anything_gets_no_more_work(store):
                        bootstrap_scores(store, routes))
         return [candidate.route["native_id"] for candidate in found.ranked]
 
-    assert names("frontend_ui") == [REQ]
-    assert names("backend_agentic") == [REQ]
+    assert names("frontend_ui") == [REQ, FALLBACK]
+    assert names("backend_agentic") == [REQ, FALLBACK]
 
 
-@pytest.mark.parametrize(("passed", "expected"), [(0, [REQ]), (1, [REQ, FALLBACK])])
-def test_a_model_whose_work_never_passes_review_rests(store, passed, expected):
+@pytest.mark.parametrize(("passed", "expected"), [(0, [REQ, FALLBACK]), (1, None)])
+def test_a_model_whose_work_never_passes_review_is_asked_last(store, passed, expected):
     from curator.policy import HOPELESS_MIN_REVIEWS
     from curator.store import utc_now_iso
 
@@ -625,14 +661,13 @@ def test_a_model_whose_work_never_passes_review_rests(store, passed, expected):
             " VALUES (?,?,?,1,?,?,'ok')", (f"a{index}", f"j{index}", bad["id"], now, now))
         store.execute("INSERT INTO reviews (job_id, round, decision, created_at) VALUES (?,1,?,?)",
                       (f"j{index}", "ai_reviewed_committed" if index < passed else "ai_issues_found", now))
-    routes = [good, bad]
-
     def ranked(kind, given):
         found = select(store, Constraints(kind=kind, privacy="dev"), given, probe_states_for(given),
                        bootstrap_scores(store, given))
         return [candidate.route["native_id"] for candidate in found.ranked]
 
-    assert sorted(ranked("backend_agentic", routes)) == sorted(expected)
+    found = ranked("backend_agentic", [bad, good])
+    assert found == expected if expected else sorted(found) == sorted([REQ, FALLBACK])
     # With nothing better free, a weak model is still better than none.
     assert ranked("backend_agentic", [bad]) == [FALLBACK]
 
