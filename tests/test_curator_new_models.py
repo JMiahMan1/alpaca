@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -104,3 +105,20 @@ def test_the_sweep_probes_untried_free_models_first(store, tmp_path, monkeypatch
     # The strongest known family is probed before an unknown new one.
     assert probed == ["strong", "new"]
     assert result["probed"]["opencode/tinsel-alpha-free"] == "ok"
+
+
+def test_a_song_model_that_also_writes_text_gets_no_job():
+    """Lyria (2026-12-25): token price 0, answers "text and audio", paid per song, and was picked for coding."""
+    from curator.policy import Constraints, eligible_free_routes
+
+    def route(native, writes):
+        card = {"architecture": {"input_modalities": ["text", "image"], "output_modalities": writes}}
+        return {"id": native, "native_id": native, "provider_id": "openrouter", "free": 1, "enabled": 1,
+                "card_json": json.dumps(card)}
+
+    asked = [route("openrouter/google/lyria-4", ["text", "audio"]), route("openrouter/some/new-model:free", ["text"]),
+             {**route("openrouter/no/card:free", []), "card_json": "null"}]
+    _, excluded = eligible_free_routes(asked, {}, Constraints(), purpose="chat")
+    why = {one.native_id: one.reason for one in excluded}
+    assert why.get("openrouter/google/lyria-4") == "not_a_chat_model"
+    assert "not_a_chat_model" not in {why.get("openrouter/some/new-model:free"), why.get("openrouter/no/card:free")}
