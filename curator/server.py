@@ -1898,11 +1898,13 @@ def create_app(
                 queue_fixup(job, str(path), 0, "self-recovery")
                 done["continued"].append(job_id)
         if auto_ai_review:
+            with ai_review_lock:
+                running = set(ai_review_in_progress)
             for job in curator.store.fetchall("SELECT * FROM jobs WHERE state='awaiting_review' ORDER BY updated_at"):
-                if self_recovery.needs_review(curator.store, job, now):
+                if str(job["id"]) not in running and self_recovery.needs_review(curator.store, job, now):
                     trigger_auto_ai_review(str(job["id"]))
                     done["reviews"].append(str(job["id"]))
-                    break  # one at a time: a review holds a provider slot
+                    break  # one more each pass: a slow review holds up no other, and they do not all ask at once
         return done
 
     app.state.self_recovery_once = self_recovery_once

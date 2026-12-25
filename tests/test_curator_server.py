@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from curator.api import CuratorAPI
 from curator.catalog import Catalog, RefreshReport
 from curator.server import JobQueue, create_app
-from curator.store import Store, utc_now_iso
+from curator.store import Store, epoch_to_iso, utc_now_iso
 from tests.curator_fakes import FakeHarness, init_worktree, local_route_row, seed_probe_ok, seed_route
 
 LOCAL = "qwen3-30b--q4_k_m"
@@ -2331,3 +2331,33 @@ def test_a_start_frees_the_reviews_of_the_run_before_it(store, tmp_path):
     api = CuratorAPI(store, harness=FakeHarness())
     with TestClient(create_app(api, brief_dir=tmp_path / "briefs")):
         assert store.is_review_locked("j") == (False, None)
+
+
+def test_a_slow_review_holds_up_no_other(api, tmp_path, monkeypatch):
+    """Five finished jobs waited behind one reviewer that took a quarter of an hour."""
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    monkeypatch.setenv("CURATOR_AUTO_AI_REVIEW", "1")
+    release, asked = threading.Event(), []
+
+    def slow(job_id, **_options):
+        asked.append(job_id)
+        release.wait(20)
+        return {"status": "reviewer_failed"}
+
+    monkeypatch.setattr(api, "ai_review_job", slow)
+    app = create_app(api, brief_dir=tmp_path / "briefs")
+    old = epoch_to_iso(time.time() - 3600)
+    for name in ("job_one", "job_two"):
+        folder = tmp_path / name
+        folder.mkdir()
+        api.store.execute(
+            "INSERT INTO jobs (id, state, worktree, privacy, brief_path, created_at, updated_at)"
+            " VALUES (?, 'awaiting_review', ?, 'dev', '', ?, ?)", (name, str(folder), old, old))
+        api.store.append_event(name, "ATTEMPT_STARTED", {})
+    try:
+        app.state.self_recovery_once()
+        app.state.self_recovery_once()
+        assert wait_for(lambda: sorted(asked) == ["job_one", "job_two"])
+        assert app.state.self_recovery_once()["reviews"] == [], "nothing is reviewed twice"
+    finally:
+        release.set()

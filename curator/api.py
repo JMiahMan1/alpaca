@@ -529,6 +529,9 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         self.wait_reason_for: Callable[[str], str | None] | None = None
         # Set by a server that reviews finished jobs itself.
         self.server_reviews_jobs = False
+        #: The provider each running review asks right now.
+        self._reviewing: dict[str, str] = {}
+        self._reviewing_lock = threading.Lock()
         # Optional callback that returns a structured queued reason dict for a
         # queued job, or None when not queued. Set by the HTTP service.
         self.queued_reason_for: Callable[[str], dict[str, Any] | None] | None = None
@@ -3834,6 +3837,20 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             "summary": summary,
         }
 
+    def _next_reviewer(self, job: dict[str, Any], ranked: list[dict[str, Any]]) -> dict[str, Any]:
+        """Take the next reviewer from the ranking: of those that count alike, one at a provider no other review uses.
+
+        Reviews run side by side. All asking the same model at once would only use up its limit.
+        """
+        job_id = str(job["id"])
+        counts = {id(route): approval_counts(self, job, route) for route in ranked}
+        with self._reviewing_lock:
+            busy = {provider for other, provider in self._reviewing.items() if other != job_id}
+            chosen = min(ranked, key=lambda r: (not counts[id(r)], str(r.get("provider") or "") in busy))
+            self._reviewing[job_id] = str(chosen.get("provider") or "")
+        ranked.remove(chosen)
+        return chosen
+
     def ai_review_job(
         self,
         job_id: str,
@@ -4024,7 +4041,9 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             # One review is one session: whoever cannot go on leaves what it read to the next.
             review_began = time.time()
             session_id = ""
-            for candidate in ranked:
+            open_to_ask = list(ranked)
+            while open_to_ask:
+                candidate = self._next_reviewer(job, open_to_ask)
                 reviewer_model = self._reviewer_route_model(candidate)
                 if not reviewer_model:
                     continue
@@ -4134,6 +4153,8 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             )
             return {"status": "reviewer_failed", "reviewer_model": None, "tried": tried}
         finally:
+            with self._reviewing_lock:
+                self._reviewing.pop(job_id, None)
             try:
                 self.store.release_review_lock(job_id, lock_owner)
             except Exception:
