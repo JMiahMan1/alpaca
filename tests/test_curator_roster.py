@@ -9,7 +9,7 @@ import pytest
 
 from curator.reviewer import approval_counts, is_strong_reviewer, rank_reviewer_routes
 from curator.roster import create_roster
-from curator.store import Store, epoch_to_iso, utc_now_iso
+from curator.store import Store, utc_now_iso
 from tests.curator_fakes import FakeHarness, local_route_row, route_row, seed_catalog, seed_probe_ok
 
 
@@ -268,8 +268,8 @@ def test_reviewer_never_picks_author(tmp_path):
             assert card.model_id != author_model_id
 
 
-def test_reviewer_waits_when_none_stronger(tmp_path):
-    """Test when no stronger reviewer is available, returns empty (waits)."""
+def test_the_author_never_reviews_its_own_work(tmp_path):
+    """With the author as the only model there is nobody to ask."""
     store = Store(tmp_path / "curator.db")
     harness = FakeHarness()
 
@@ -288,12 +288,12 @@ def test_reviewer_waits_when_none_stronger(tmp_path):
     job = {"kind": "backend_agentic", "privacy": "dev", "model": author_native_id}
     ranked = rank_reviewer_routes(curator, job, limit=5)
 
-    # Should return empty (wait) not a weaker model
     assert not ranked
 
 
-def test_reviewer_drops_below_author(tmp_path):
-    """Test models rated below author for review are dropped."""
+def test_with_the_best_reviewer_as_author_the_others_are_asked(tmp_path, monkeypatch):
+    """Nobody is rated like the author: the review goes to the household's own model first, not to nobody."""
+    monkeypatch.setattr("curator.reviewer.household_chat_models", lambda: None)
     store = Store(tmp_path / "curator.db")
     harness = FakeHarness()
     routes = make_routes_with_variety()
@@ -308,21 +308,13 @@ def test_reviewer_drops_below_author(tmp_path):
 
     # Author is flint (highest review rating) - use native_id
     author_native_id = "opencode/flint-40b-free"
-    author_model_id = "model_opencode_flint-40b-free"
     job = {"kind": "backend_agentic", "privacy": "dev", "model": author_native_id}
     ranked = rank_reviewer_routes(curator, job, limit=5)
 
-    # All returned reviewers should have review rating >= author (not below)
-    author_card = curator.roster.get_model_card(author_model_id)
-    author_review = author_card.get_rating("review") if author_card else 0
-
-    for route in ranked:
-        native = route.get("native_id")
-        card = next((c for c in curator.roster.get_all_cards().values() if c.native_id == native), None)
-        if card:
-            # Should not be below author (>= author)
-            assert card.get_rating("review") >= author_review, \
-                f"Reviewer {card.model_id} rating {card.get_rating('review')} < author {author_review}"
+    offered = [route["native_id"] for route in ranked]
+    assert offered
+    assert author_native_id not in offered
+    assert offered[0] in {route["native_id"] for route in local_routes}
 
 
 def test_orchestrator_card_created(tmp_path):
@@ -766,50 +758,55 @@ if __name__ == "__main__":
     pytest.main([__file__, "-v", "-x"])
 
 
-def _two_hosted_models(tmp_path, wait_minutes: int):
-    """An author and one independent model, for a job that waits since ``wait_minutes``."""
+def _two_hosted_models(tmp_path, *more_routes):
+    """An author and one independent model."""
     store = Store(tmp_path / "curator.db")
     routes = [
         route_row("opencode/north-mini-free", free=1, context_tokens=131072, family="north-mini"),
         route_row("opencode/flint-40b-free", free=1, context_tokens=131072, family="flint"),
+        *more_routes,
     ]
     seed_catalog(store, routes)
     curator = FakeCurator(store, FakeHarness(), routes)
     curator.set_roster(create_roster(store, curator, None))
-    now = time.time()
-    curator.clock = lambda: now
     store.execute(
         "INSERT INTO jobs (id, repo_id, worktree, state, created_at, updated_at) VALUES ('j1', 'local', '/r', 'awaiting_review', ?, ?)",
         (utc_now_iso(), utc_now_iso()),
     )
-    return store, curator, {"id": "j1", "privacy": "dev", "updated_at": epoch_to_iso(now - wait_minutes * 60)}
+    return store, curator, {"id": "j1", "privacy": "dev", "updated_at": utc_now_iso()}
 
 
-def test_a_long_wait_changes_nothing_while_a_good_reviewer_is_there(tmp_path):
-    store, curator, job = _two_hosted_models(tmp_path, wait_minutes=45)
+def test_a_good_reviewer_is_asked_alone(tmp_path):
+    _store, curator, job = _two_hosted_models(tmp_path)
     ranked = rank_reviewer_routes(curator, {**job, "model": "opencode/north-mini-free"})
     assert [r["native_id"] for r in ranked] == ["opencode/flint-40b-free"]
-    assert not store.fetchall("SELECT 1 FROM job_events WHERE type='REVIEWER_SELECTED_AFTER_WAIT'")
 
 
-@pytest.mark.parametrize(("wait_minutes", "expected"), [(5, []), (45, ["opencode/north-mini-free"])])
-def test_a_reviewer_below_the_author_is_taken_only_after_the_wait(tmp_path, wait_minutes, expected):
-    store, curator, job = _two_hosted_models(tmp_path, wait_minutes)
+def test_a_review_never_waits_for_a_better_model(tmp_path, monkeypatch):
+    """Two finished jobs lay there with "no reviewer open" while the household's model had nothing to do."""
+    monkeypatch.setattr("curator.reviewer.household_chat_models", lambda: None)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    _store, curator, job = _two_hosted_models(tmp_path / "a")
     ranked = rank_reviewer_routes(curator, {**job, "model": "opencode/flint-40b-free"})
-    assert [r["native_id"] for r in ranked] == expected
-    assert len(store.fetchall("SELECT 1 FROM job_events WHERE type='REVIEWER_SELECTED_AFTER_WAIT'")) == len(expected)
+    assert [r["native_id"] for r in ranked] == ["opencode/north-mini-free"]
+
+    own = route_row("alpaca-local/qwen4-own", free=1, context_tokens=131072, family="qwen4", privacy_class="local")
+    _store, curator, job = _two_hosted_models(tmp_path / "b", own)
+    ranked = rank_reviewer_routes(curator, {**job, "model": "opencode/flint-40b-free"})
+    assert [r["native_id"] for r in ranked] == ["alpaca-local/qwen4-own", "opencode/north-mini-free"]
 
 
 def test_reviews_still_finish_when_no_model_has_been_measured_yet(tmp_path):
     """Asking for a proven reviewer would stop every job of a new installation for good."""
-    _store, curator, job = _two_hosted_models(tmp_path, wait_minutes=0)
+    _store, curator, job = _two_hosted_models(tmp_path)
     flint = curator.catalog.routes()[1]
     assert approval_counts(curator, {**job, "model": "opencode/north-mini-free"}, flint)
 
 
 def test_a_strong_proven_reviewer_goes_first_even_when_the_author_is_rated_higher(tmp_path):
     """The best rated reviewer writes most of the code; each of its jobs waited for nobody."""
-    _store, curator, job = _two_hosted_models(tmp_path, wait_minutes=0)
+    _store, curator, job = _two_hosted_models(tmp_path)
     for card in curator.roster.get_all_cards().values():
         rating = card.get_rating_detail("review")
         rating.update(samples=40, score=90.0 if card.native_id == "opencode/north-mini-free" else 60.0)
