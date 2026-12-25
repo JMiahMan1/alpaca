@@ -70,7 +70,7 @@ def work(browser, harness, request):
 def test_the_tab_opens_with_calmed_numbers_on_every_screen(work):
     page, name, _scheme, _problems = work
     cards = page.locator(f"{PANEL} .work-summary-card .work-summary-label").all_inner_texts()
-    assert [c.strip() for c in cards] == ["Today", "This week"]
+    assert [c.strip() for c in cards] == ["TODAY", "THIS WEEK"]
 
     values = page.locator(f"{PANEL} .work-stat-value").all_inner_texts()
     assert len(values) == 8
