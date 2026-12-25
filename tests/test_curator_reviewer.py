@@ -1413,3 +1413,12 @@ def test_create_app_uses_roster_for_reviewer_selection(tmp_path, monkeypatch):
     # north-mini should be dropped (below author's rating of 50)
     assert all(r["native_id"] != "opencode/north-mini-free" for r in ranked), \
         "north-mini should be dropped as below author's review rating"
+
+
+def test_writer_and_reviewer_are_told_about_reformatted_files():
+    """A job of some 300 lines came back as 2,000: whole files had gone through a formatter."""
+    from curator.reviewer import build_review_prompt
+    from curator.supervisor import AUTONOMY_NOTE
+
+    assert "Never run a formatter" in AUTONOMY_NOTE
+    assert "differ only in layout" in build_review_prompt({"brief": "b", "lessons": "LESSONS"}).split("## Brief")[0]
