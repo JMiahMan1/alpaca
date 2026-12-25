@@ -870,14 +870,204 @@ function sortRatingsModels(models, column, asc) {
 function ratingsWinnerSummary(kind, winner) {
     if (!winner || !winner.model) return null;
     const metric = ratingsMetricKey(kind);
+    const jobsRaw = winner.jobs;
+    const jobsNum = Number(jobsRaw);
+    const jobs = (jobsRaw === 'unknown' || jobsRaw === null || jobsRaw === undefined || jobsRaw === '' || !Number.isFinite(jobsNum))
+        ? 'unknown'
+        : Math.round(jobsNum);
     return {
         kind,
         title: ratingsWinnerTitle(kind),
         model: winner.model,
         value: ratingsFormatValue(winner[metric], metric),
-        jobs: Number(winner.jobs) || 0,
+        jobs: jobs,
         metricLabel: ratingsMetricText(kind),
     };
+}
+
+function ratingsMinJobsValue(value) {
+    if (value === 'unknown' || value === null || value === undefined || value === '') return 'unknown';
+    const num = Number(value);
+    return Number.isFinite(num) ? Math.round(num) : 'unknown';
+}
+
+function ratingsIsRated(jobsWorked, minJobs) {
+    const jobsNum = Number(jobsWorked);
+    if (!Number.isFinite(jobsNum)) return false;
+    if (minJobs === 'unknown') return jobsNum > 0;
+    return jobsNum >= minJobs;
+}
+
+function ratingsJobsText(jobs) {
+    if (jobs === 'unknown') return 'unknown jobs';
+    const n = Number(jobs);
+    if (!Number.isFinite(n)) return 'unknown jobs';
+    return n + ' job' + (n === 1 ? '' : 's');
+}
+
+function ratingsSortLabel(column) {
+    return {
+        model: 'Model',
+        tokens_per_second: 'Speed',
+        median_time_to_finish_s: 'Time to finish',
+        jobs_worked: 'Jobs finished',
+        accuracy: 'Accuracy',
+        completeness: 'Completeness',
+        findings_confirmed: 'Confirmed findings',
+    }[column] || column;
+}
+
+function ratingsPeriodLabel(value) {
+    if (value === '7') return '7 days';
+    if (value === '30') return '30 days';
+    return 'All time';
+}
+
+function ratingsPeriodValue(value) {
+    const raw = String(value || '30').trim().toLowerCase();
+    if (raw === '7' || raw === '7d') return '7';
+    if (raw === 'all') return 'all';
+    return '30';
+}
+
+function renderRatingsLoading() {
+    return `<div class="curator-card">
+                <div class="curator-card-title">Model ratings</div>
+                <div style="display:flex; align-items:center; justify-content:center; min-height:120px; color:#64748b;">
+                    <svg class="animate-spin -ml-1 mr-3 h-8 w-8 text-sky-400" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                    </svg>
+                    <span>Loading ratings...</span>
+                </div>
+            </div>`;
+}
+
+function renderRatingsError(message) {
+    return `<div class="curator-card">
+                <div class="curator-card-title">Model ratings</div>
+                <div class="curator-error">The ratings could not be loaded: ${escapeHtml(message)}</div>
+                <div style="margin-top:0.75rem"><button type="button" class="btn btn-primary" data-ratings-retry>Try again</button></div>
+            </div>`;
+}
+
+function renderRatingsPanelHtml(data, state) {
+    const models = Array.isArray(data && data.models) ? data.models : [];
+    const winners = (data && data.winners) || {};
+    const minJobs = ratingsMinJobsValue(data ? data.min_jobs_to_win : undefined);
+    const period = ratingsPeriodValue((data && data.period) || (state && state.period) || '30');
+    const sortColumn = (state && state.sortColumn) || 'accuracy';
+    const sortAsc = !!(state && state.sortAsc);
+
+    const periods = ['7', '30', 'all'];
+    const periodButtons = periods.map((p) => {
+        const active = period === p;
+        return `<button type="button" class="curator-subtab ${active ? 'active' : ''}" aria-pressed="${active}" data-ratings-period="${p}">${ratingsPeriodLabel(p)}</button>`;
+    }).join('');
+
+    const winnerKinds = ['writer', 'reviewer', 'fastest', 'allround'];
+    const winnerCards = winnerKinds.map((kind) => {
+        const summary = ratingsWinnerSummary(kind, winners[kind]);
+        if (!summary) {
+            return `<div class="curator-kpi curator-ratings-winner">
+                        <span class="curator-kpi-label">${escapeHtml(ratingsWinnerTitle(kind))}</span>
+                        <span class="curator-kpi-value curator-ratings-winner-name">No winner yet</span>
+                        <span class="curator-kpi-sub">Not enough rated jobs</span>
+                    </div>`;
+        }
+        return `<div class="curator-kpi curator-ratings-winner">
+                    <span class="curator-kpi-label">${escapeHtml(summary.title)}</span>
+                    <span class="curator-kpi-value curator-ratings-winner-name" title="${escapeHtml(summary.model)}">${escapeHtml(summary.model)}</span>
+                    <span class="curator-kpi-sub"><strong>${escapeHtml(summary.value)}</strong> ${escapeHtml(summary.metricLabel.toLowerCase())} | ${escapeHtml(ratingsJobsText(summary.jobs))}</span>
+                </div>`;
+    }).join('');
+
+    const sorted = sortRatingsModels(models, sortColumn, sortAsc);
+    const columns = [
+        { key: 'model', label: 'Model' },
+        { key: 'tokens_per_second', label: 'Speed' },
+        { key: 'median_time_to_finish_s', label: 'Time to finish' },
+        { key: 'jobs_worked', label: 'Jobs finished' },
+        { key: 'accuracy', label: 'Accuracy' },
+        { key: 'completeness', label: 'Completeness' },
+        { key: 'findings_confirmed', label: 'Confirmed findings' },
+    ];
+    const heading = (col) => {
+        const active = sortColumn === col.key;
+        const stateName = active ? (sortAsc ? 'ascending' : 'descending') : 'none';
+        const arrow = active ? (sortAsc ? ' (asc)' : ' (desc)') : '';
+        return `<th aria-sort="${stateName}"><button type="button" class="curator-sort-btn" data-ratings-sort="${col.key}">${col.label}${arrow}</button></th>`;
+    };
+    const sortOptions = columns.map((col) => `<option value="${col.key}"${sortColumn === col.key ? ' selected' : ''}>${col.label}</option>`).join('');
+    const sortDirLabel = sortAsc ? 'Ascending' : 'Descending';
+    const sortBar = `
+                    <div class="curator-ratings-sortbar" aria-label="Sort models">
+                        <label class="curator-ratings-sortlabel">Sort by
+                            <select class="curator-ratings-sortselect" data-ratings-sort-select>${sortOptions}</select>
+                        </label>
+                        <button type="button" class="btn btn-secondary curator-ratings-sortdir" data-ratings-sort-dir aria-pressed="${sortAsc ? 'true' : 'false'}">${sortDirLabel}</button>
+                    </div>`;
+    const rows = sorted.map((m) => {
+        const rated = ratingsIsRated(m.jobs_worked, minJobs);
+        const name = escapeHtml(String(m.model || ''));
+        const status = rated ? '' : '<span class="curator-pill curator-unknown">Not rated yet</span>';
+        return `<tr>
+                    <td data-label="Model"><div class="curator-ratings-model">${status ? status + ' ' : ''}<span class="curator-ratings-model-name" title="${name}">${name}</span></div></td>
+                    <td data-label="Speed" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.tokens_per_second, 'tokens_per_second'))}</td>
+                    <td data-label="Time to finish" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.median_time_to_finish_s, 'median_time_to_finish_s'))}</td>
+                    <td data-label="Jobs finished" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.jobs_worked, 'jobs_worked'))}</td>
+                    <td data-label="Accuracy" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.accuracy, 'accuracy'))}</td>
+                    <td data-label="Completeness" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.completeness, 'completeness'))}</td>
+                    <td data-label="Confirmed findings" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.findings_confirmed, 'findings_confirmed'))}</td>
+                </tr>`;
+    }).join('');
+
+    const cards = sorted.map((m) => {
+        const rated = ratingsIsRated(m.jobs_worked, minJobs);
+        const name = escapeHtml(String(m.model || ''));
+        const status = rated ? '<span class="curator-pill curator-ok">Rated</span>' : '<span class="curator-pill curator-unknown">Not rated yet</span>';
+        const line = (label, value) => `<div class="curator-ratings-card-row"><span class="curator-ratings-card-label">${label}</span><span class="curator-ratings-card-value">${escapeHtml(value)}</span></div>`;
+        return `<article class="curator-ratings-card" aria-label="${name}">
+                    <div class="curator-ratings-card-head">
+                        <div class="curator-ratings-model-name" title="${name}">${name}</div>
+                        ${status}
+                    </div>
+                    ${line('Speed', ratingsFormatValue(m.tokens_per_second, 'tokens_per_second'))}
+                    ${line('Time to finish', ratingsFormatValue(m.median_time_to_finish_s, 'median_time_to_finish_s'))}
+                    ${line('Jobs finished', ratingsFormatValue(m.jobs_worked, 'jobs_worked'))}
+                    ${line('Accuracy', ratingsFormatValue(m.accuracy, 'accuracy'))}
+                    ${line('Completeness', ratingsFormatValue(m.completeness, 'completeness'))}
+                    ${line('Confirmed findings', ratingsFormatValue(m.findings_confirmed, 'findings_confirmed'))}
+                </article>`;
+    }).join('');
+
+    const empty = !sorted.length ? `<div class="curator-empty">No model ratings yet. Ratings appear after jobs finish.</div>` : '';
+    const minJobsText = minJobs === 'unknown' ? 'enough' : `at least ${minJobs}`;
+
+    return `
+                <div class="curator-card curator-ratings">
+                    <div class="curator-costs-head">
+                        <div>
+                            <div class="curator-card-title">Model ratings</div>
+                            <div class="curator-muted">Winners are picked from models with ${minJobsText} finished jobs.</div>
+                        </div>
+                    </div>
+                    <div class="curator-subtabs" role="group" aria-label="Ratings period">${periodButtons}</div>
+                    <div class="curator-kpi-grid curator-ratings-winners" aria-label="Winners">
+                        ${winnerCards}
+                    </div>
+                    ${empty || `
+                    ${sortBar}
+                    <div class="curator-table-wrap curator-ratings-table-wrap">
+                        <table class="curator-table curator-ratings-table">
+                            <thead><tr>${columns.map(heading).join('')}</tr></thead>
+                            <tbody>${rows}</tbody>
+                        </table>
+                    </div>
+                    <div class="curator-ratings-cards" aria-label="Model ratings list">
+                        ${cards}
+                    </div>`}
+                </div>`;
 }
 
 if (typeof module !== 'undefined' && module.exports) module.exports = {
@@ -920,6 +1110,15 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {
     ratingsSortValue,
     sortRatingsModels,
     ratingsWinnerSummary,
+    ratingsMinJobsValue,
+    ratingsIsRated,
+    ratingsJobsText,
+    ratingsSortLabel,
+    ratingsPeriodLabel,
+    ratingsPeriodValue,
+    renderRatingsLoading,
+    renderRatingsError,
+    renderRatingsPanelHtml,
     providerOf,
     providerBadge,
     providerBreakdown,
@@ -1968,18 +2167,6 @@ if (typeof document !== 'undefined') {
             }
         }
 
-        function ratingsPeriodLabel(value) {
-            if (value === '7') return '7 days';
-            if (value === '30') return '30 days';
-            return 'All time';
-        }
-
-        function ratingsPeriodValue(value) {
-            const raw = String(value || '30').trim().toLowerCase();
-            if (raw === '7' || raw === '7d') return '7';
-            if (raw === 'all') return 'all';
-            return '30';
-        }
 
         async function loadRatings(showLoading = true) {
             const root = document.getElementById(ROOT_ID);
@@ -2001,132 +2188,9 @@ if (typeof document !== 'undefined') {
             container.removeAttribute('aria-busy');
         }
 
-        function renderRatingsLoading() {
-            return `<div class="curator-card">
-                <div class="curator-card-title">Model ratings</div>
-                <div style="display:flex; align-items:center; justify-content:center; min-height:120px; color:#64748b;">
-                    <svg class="animate-spin -ml-1 mr-3 h-8 w-8 text-sky-400" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                    </svg>
-                    <span>Loading ratings...</span>
-                </div>
-            </div>`;
-        }
-
-        function renderRatingsError(message) {
-            return `<div class="curator-card">
-                <div class="curator-card-title">Model ratings</div>
-                <div class="curator-error">The ratings could not be loaded: ${escapeHtml(message)}</div>
-                <div style="margin-top:0.75rem"><button type="button" class="btn btn-primary" data-ratings-retry>Try again</button></div>
-            </div>`;
-        }
-
         function renderRatingsPanel(container, data) {
-            const models = Array.isArray(data.models) ? data.models : [];
-            const winners = (data && data.winners) || {};
-            const minJobs = Number(data.min_jobs_to_win) || 3;
-            const period = ratingsPeriodValue(data.period || ratingsState.period);
-            ratingsState.period = period;
-
-            const periods = ['7', '30', 'all'];
-            const periodButtons = periods.map((p) => {
-                const active = period === p;
-                return `<button type="button" class="curator-subtab ${active ? 'active' : ''}" aria-pressed="${active}" data-ratings-period="${p}">${ratingsPeriodLabel(p)}</button>`;
-            }).join('');
-
-            const winnerKinds = ['writer', 'reviewer', 'fastest', 'allround'];
-            const winnerCards = winnerKinds.map((kind) => {
-                const summary = ratingsWinnerSummary(kind, winners[kind]);
-                if (!summary) {
-                    return `<div class="curator-kpi curator-ratings-winner">
-                        <span class="curator-kpi-label">${escapeHtml(ratingsWinnerTitle(kind))}</span>
-                        <span class="curator-kpi-value curator-ratings-winner-name">No winner yet</span>
-                        <span class="curator-kpi-sub">Not enough rated jobs</span>
-                    </div>`;
-                }
-                return `<div class="curator-kpi curator-ratings-winner">
-                    <span class="curator-kpi-label">${escapeHtml(summary.title)}</span>
-                    <span class="curator-kpi-value curator-ratings-winner-name" title="${escapeHtml(summary.model)}">${escapeHtml(summary.model)}</span>
-                    <span class="curator-kpi-sub"><strong>${escapeHtml(summary.value)}</strong> ${escapeHtml(summary.metricLabel.toLowerCase())} · ${summary.jobs} job${summary.jobs === 1 ? '' : 's'}</span>
-                </div>`;
-            }).join('');
-
-            const sorted = sortRatingsModels(models, ratingsState.sortColumn, ratingsState.sortAsc);
-            const columns = [
-                { key: 'model', label: 'Model' },
-                { key: 'tokens_per_second', label: 'Speed' },
-                { key: 'median_time_to_finish_s', label: 'Time to finish' },
-                { key: 'jobs_worked', label: 'Jobs finished' },
-                { key: 'accuracy', label: 'Accuracy' },
-                { key: 'completeness', label: 'Completeness' },
-                { key: 'findings_confirmed', label: 'Confirmed findings' },
-            ];
-            const heading = (col) => {
-                const active = ratingsState.sortColumn === col.key;
-                const state = active ? (ratingsState.sortAsc ? 'ascending' : 'descending') : 'none';
-                const arrow = active ? (ratingsState.sortAsc ? ' ▲' : ' ▼') : '';
-                return `<th aria-sort="${state}"><button type="button" class="curator-sort-btn" data-ratings-sort="${col.key}">${col.label}${arrow}</button></th>`;
-            };
-            const rows = sorted.map((m) => {
-                const rated = Number(m.jobs_worked) >= minJobs;
-                const name = escapeHtml(String(m.model || ''));
-                const status = rated ? '' : '<span class="curator-pill curator-unknown">Not rated yet</span>';
-                return `<tr>
-                    <td data-label="Model"><div class="curator-ratings-model">${status ? status + ' ' : ''}<span class="curator-ratings-model-name" title="${name}">${name}</span></div></td>
-                    <td data-label="Speed" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.tokens_per_second, 'tokens_per_second'))}</td>
-                    <td data-label="Time to finish" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.median_time_to_finish_s, 'median_time_to_finish_s'))}</td>
-                    <td data-label="Jobs finished" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.jobs_worked, 'jobs_worked'))}</td>
-                    <td data-label="Accuracy" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.accuracy, 'accuracy'))}</td>
-                    <td data-label="Completeness" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.completeness, 'completeness'))}</td>
-                    <td data-label="Confirmed findings" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.findings_confirmed, 'findings_confirmed'))}</td>
-                </tr>`;
-            }).join('');
-
-            const cards = sorted.map((m) => {
-                const rated = Number(m.jobs_worked) >= minJobs;
-                const name = escapeHtml(String(m.model || ''));
-                const status = rated ? '<span class="curator-pill curator-ok">Rated</span>' : '<span class="curator-pill curator-unknown">Not rated yet</span>';
-                const line = (label, value) => `<div class="curator-ratings-card-row"><span class="curator-ratings-card-label">${label}</span><span class="curator-ratings-card-value">${escapeHtml(value)}</span></div>`;
-                return `<article class="curator-ratings-card" aria-label="${name}">
-                    <div class="curator-ratings-card-head">
-                        <div class="curator-ratings-model-name" title="${name}">${name}</div>
-                        ${status}
-                    </div>
-                    ${line('Speed', ratingsFormatValue(m.tokens_per_second, 'tokens_per_second'))}
-                    ${line('Time to finish', ratingsFormatValue(m.median_time_to_finish_s, 'median_time_to_finish_s'))}
-                    ${line('Jobs finished', ratingsFormatValue(m.jobs_worked, 'jobs_worked'))}
-                    ${line('Accuracy', ratingsFormatValue(m.accuracy, 'accuracy'))}
-                    ${line('Completeness', ratingsFormatValue(m.completeness, 'completeness'))}
-                    ${line('Confirmed findings', ratingsFormatValue(m.findings_confirmed, 'findings_confirmed'))}
-                </article>`;
-            }).join('');
-
-            const empty = !sorted.length ? `<div class="curator-empty">No model ratings yet. Ratings appear after jobs finish.</div>` : '';
-
-            container.innerHTML = `
-                <div class="curator-card curator-ratings">
-                    <div class="curator-costs-head">
-                        <div>
-                            <div class="curator-card-title">Model ratings</div>
-                            <div class="curator-muted">Winners are picked from models with at least ${minJobs} finished jobs.</div>
-                        </div>
-                    </div>
-                    <div class="curator-subtabs" role="group" aria-label="Ratings period">${periodButtons}</div>
-                    <div class="curator-kpi-grid curator-ratings-winners" aria-label="Winners">
-                        ${winnerCards}
-                    </div>
-                    ${empty || `
-                    <div class="curator-table-wrap curator-ratings-table-wrap">
-                        <table class="curator-table curator-ratings-table">
-                            <thead><tr>${columns.map(heading).join('')}</tr></thead>
-                            <tbody>${rows}</tbody>
-                        </table>
-                    </div>
-                    <div class="curator-ratings-cards" aria-label="Model ratings list">
-                        ${cards}
-                    </div>`}
-                </div>`;
+            ratingsState.period = ratingsPeriodValue((data && data.period) || ratingsState.period);
+            container.innerHTML = renderRatingsPanelHtml(data, ratingsState);
 
             container.querySelectorAll('[data-ratings-period]').forEach((btn) => {
                 btn.addEventListener('click', () => {
@@ -2146,6 +2210,22 @@ if (typeof document !== 'undefined') {
                     renderRatingsPanel(container, data);
                 });
             });
+            const sortSelect = container.querySelector('[data-ratings-sort-select]');
+            if (sortSelect) {
+                sortSelect.addEventListener('change', () => {
+                    const column = sortSelect.value || 'accuracy';
+                    ratingsState.sortColumn = column;
+                    ratingsState.sortAsc = column === 'model';
+                    renderRatingsPanel(container, data);
+                });
+            }
+            const sortDir = container.querySelector('[data-ratings-sort-dir]');
+            if (sortDir) {
+                sortDir.addEventListener('click', () => {
+                    ratingsState.sortAsc = !ratingsState.sortAsc;
+                    renderRatingsPanel(container, data);
+                });
+            }
         }
 
         function parseCostsUrlParams() {

@@ -94,11 +94,81 @@ assert.deepEqual(c.sortRatingsModels([], 'accuracy', false), []);
 def test_failed_answer_shape_has_no_winners():
     run_node(
         """
-// A failed/empty payload should leave winner cards empty without throwing.
 const data = {period:'30', count:0, min_jobs_to_win:3, models:[], winners:{writer:null, reviewer:null, fastest:null, allround:null}};
 assert.deepEqual(c.sortRatingsModels(data.models, 'accuracy', false), []);
 for (const kind of ['writer','reviewer','fastest','allround']) {
   assert.equal(c.ratingsWinnerSummary(kind, data.winners[kind]), null);
 }
+"""
+    )
+
+
+def test_unknown_jobs_and_threshold_never_become_zero():
+    run_node(
+        """
+const summary = c.ratingsWinnerSummary('writer', {model: 'alpha', jobs: 'unknown', accuracy: 0.9});
+assert.equal(summary.jobs, 'unknown');
+assert.equal(c.ratingsJobsText(summary.jobs), 'unknown jobs');
+assert.equal(c.ratingsMinJobsValue('unknown'), 'unknown');
+assert.equal(c.ratingsMinJobsValue(undefined), 'unknown');
+assert.equal(c.ratingsMinJobsValue(''), 'unknown');
+assert.equal(c.ratingsMinJobsValue(3), 3);
+assert.equal(c.ratingsIsRated('unknown', 'unknown'), false);
+assert.equal(c.ratingsIsRated(1, 'unknown'), true);
+assert.equal(c.ratingsIsRated(2, 3), false);
+const html = c.renderRatingsPanelHtml({
+  period:'30', count:1, min_jobs_to_win:'unknown',
+  models:[{model:'m1', tokens_per_second:'unknown', median_time_to_finish_s:'unknown', finished_jobs:1, jobs:1, jobs_worked:1, accuracy:'unknown', completeness:'unknown', findings_confirmed:0, all_round_score:'unknown'}],
+  winners:{writer:{model:'m1', jobs:'unknown', accuracy:'unknown'}, reviewer:null, fastest:null, allround:null}
+}, {period:'30', sortColumn:'accuracy', sortAsc:false});
+assert.match(html, /unknown jobs/);
+assert.doesNotMatch(html, /\b0 jobs\b/);
+assert.match(html, /enough finished jobs/);
+assert.doesNotMatch(html, /at least 3 finished jobs/);
+"""
+    )
+
+
+def test_empty_panel_shows_empty_state_text():
+    run_node(
+        """
+const html = c.renderRatingsPanelHtml({
+  period:'30', count:0, min_jobs_to_win:3, models:[],
+  winners:{writer:null, reviewer:null, fastest:null, allround:null}
+}, {period:'30', sortColumn:'accuracy', sortAsc:false});
+assert.match(html, /No model ratings yet/);
+assert.match(html, /Ratings appear after jobs finish/);
+"""
+    )
+
+
+def test_failed_answer_renders_retry_control():
+    run_node(
+        """
+const html = c.renderRatingsError('The ratings service could not be reached.');
+assert.match(html, /The ratings could not be loaded/);
+assert.match(html, /The ratings service could not be reached/);
+assert.match(html, /data-ratings-retry/);
+assert.match(html, /Try again/);
+"""
+    )
+
+
+def test_not_rated_model_appears_in_mobile_card_list():
+    run_node(
+        """
+const html = c.renderRatingsPanelHtml({
+  period:'30', count:2, min_jobs_to_win:3,
+  models:[
+    {model:'openrouter/rated-model', tokens_per_second:24.5, median_time_to_finish_s:95, finished_jobs:6, jobs:6, jobs_worked:6, accuracy:0.92, completeness:1.0, findings_confirmed:0, all_round_score:84.2},
+    {model:'openrouter/new-model', tokens_per_second:'unknown', median_time_to_finish_s:'unknown', finished_jobs:1, jobs:1, jobs_worked:1, accuracy:'unknown', completeness:'unknown', findings_confirmed:0, all_round_score:'unknown'}
+  ],
+  winners:{writer:null, reviewer:null, fastest:null, allround:null}
+}, {period:'30', sortColumn:'accuracy', sortAsc:false});
+assert.match(html, /curator-ratings-cards/);
+assert.ok(html.includes('openrouter/new-model'));
+assert.match(html, /Not rated yet/);
+assert.match(html, /data-ratings-sort-select/);
+assert.match(html, /data-ratings-sort-dir/);
 """
     )

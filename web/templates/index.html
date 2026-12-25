@@ -1685,6 +1685,11 @@
                          #view-curator .curator-sort-btn:hover { color:#f1f5f9; }
                          #view-curator .curator-sort-btn:focus-visible { outline:2px solid #38bdf8; outline-offset:2px; border-radius:4px; }
                          #view-curator .curator-ratings .curator-subtab { min-height:44px; }
+                         #view-curator .curator-ratings-sortbar { display:none; gap:0.6rem; align-items:end; margin:0.75rem 0 0.25rem; flex-wrap:wrap; }
+                         #view-curator .curator-ratings-sortlabel { display:flex; flex-direction:column; gap:0.25rem; color:#94a3b8; font-size:0.82rem; flex:1 1 180px; }
+                         #view-curator .curator-ratings-sortselect { min-height:44px; padding:0 0.7rem; border-radius:8px; border:1px solid rgba(148,163,184,0.25); background:rgba(2,6,23,0.6); color:#f8fafc; font:inherit; width:100%; }
+                         #view-curator .curator-ratings-sortdir { min-height:44px; min-width:44px; }
+                         #view-curator .curator-ratings-sortselect:focus-visible, #view-curator .curator-ratings-sortdir:focus-visible { outline:2px solid #38bdf8; outline-offset:2px; }
                          #view-curator .curator-ratings-cards { display:none; }
                          #view-curator .curator-ratings-card { background:rgba(15,23,42,0.55); border:1px solid rgba(148,163,184,0.16); border-radius:12px; padding:0.9rem; margin-top:0.75rem; }
                          #view-curator .curator-ratings-card-head { display:flex; justify-content:space-between; align-items:flex-start; gap:0.75rem; margin-bottom:0.75rem; }
@@ -1710,6 +1715,7 @@
                              #view-curator .curator-costs .curator-costs-num:not(.curator-costs-main)::before { content:attr(data-label) " "; color:#94a3b8; }
                              #view-curator .curator-ratings-winners { grid-template-columns:1fr; }
                              #view-curator .curator-ratings-table-wrap { display:none; }
+                             #view-curator .curator-ratings-sortbar { display:flex; }
                              #view-curator .curator-ratings-cards { display:block; }
                              #view-curator .curator-ratings .curator-subtabs { display:flex; flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; }
                              #view-curator .curator-ratings .curator-subtab { flex:1 0 auto; justify-content:center; min-height:44px; }
