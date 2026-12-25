@@ -146,7 +146,7 @@ from .store import (
     new_id,
     utc_now_iso,
 )
-from .supervisor import TERMINAL_STATES
+from .supervisor import TERMINAL_STATES, resolve_step_size
 from .task_files import (
     ITEM_STATUSES,
     register_task_file,
@@ -1313,9 +1313,22 @@ def create_app(
             model=model,
         )
         job_id = job["id"]
+        # A new verdict means a new brief: reset the step and the findings
+        # index so every finding in the new brief is handed over from the start.
+        # Progress inside one brief stays on step (advanced by the supervisor).
+        from ._brief_utils import count_numbered_points
+
+        total_findings = count_numbered_points(brief_path)
+        # Clear any stale index when the new brief carries no numbered points so
+        # the supervisor cannot treat it as a continuation of a previous brief.
+        findings_json = (
+            json.dumps({"total": total_findings, "handled": 0})
+            if total_findings > 0
+            else None
+        )
         curator.store.execute(
-            "UPDATE jobs SET brief_path=?, state='queued', updated_at=? WHERE id=?",
-            (brief_path, utc_now_iso(), job_id),
+            "UPDATE jobs SET brief_path=?, state='queued', step=1, findings_json=?, updated_at=? WHERE id=?",
+            (brief_path, findings_json, utc_now_iso(), job_id),
         )
         is_local, group = classify_job(curator, fixup_run)
         groups = eligible_groups(curator, fixup_run)
@@ -2328,6 +2341,10 @@ def create_app(
 
     def submit_job_payload(body: dict[str, Any]) -> dict[str, Any]:
         run = run_request_from(body, curator.known_kinds(), briefs)
+        # Step size resolved once from the settings/config store or
+        # CURATOR_STEP_SIZE env and stored on the job row so the shared
+        # create path honours step splitting for every job start.
+        step_size = resolve_step_size(curator.store)
         job_id = curator.supervisor.create_job(
             worktree=run.worktree,
             brief_path=run.brief_path,
@@ -2343,6 +2360,8 @@ def create_app(
             owner_scope=run.owner_scope,
             harness=run.harness,
             title=run.title,
+            step=1,
+            step_size=step_size,
         )
         # Explicit queued state: the job is submitted to the scheduler but is
         # not executing yet. It turns 'running' atomically when a worker

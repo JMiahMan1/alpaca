@@ -1058,9 +1058,29 @@ def parse_review_verdict(raw_output: str) -> dict[str, Any]:
     }
 
 
+def _sort_findings_by_severity(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sort findings by severity, highest first.
+
+    Severity order (high to low): critical, high, medium, low, info.
+    Unknown severities are placed after known ones.
+    """
+    severity_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+    def severity_key(issue: dict[str, Any]) -> tuple[int, str]:
+        s = (issue.get("severity") or "info").lower()
+        return (severity_order.get(s, 5), issue.get("file", "") or "")
+    return sorted(issues, key=severity_key)
+
+
 def build_fixup_brief(job: dict[str, Any], reviewer_model: str, verdict: dict[str, Any]) -> str:
-    """Write a crisp ASCII markdown fixup brief citing the original brief and every issue."""
+    """Write a crisp ASCII markdown fixup brief citing the original brief and every issue.
+
+    Findings are written as numbered points, most serious first, all of them.
+    The step loop hands them over three at a time in one session; no finding is
+    dropped. The numbered points come before "## Original brief" so the step
+    splitter counts only the findings, not the original brief's old numbers.
+    """
     issues = verdict.get("issues") or []
+    sorted_issues = _sort_findings_by_severity(issues)
     lines: list[str] = []
     lines.append("# AI fixup brief")
     lines.append("")
@@ -1068,6 +1088,22 @@ def build_fixup_brief(job: dict[str, Any], reviewer_model: str, verdict: dict[st
     lines.append(f"Verdict: {verdict.get('verdict')}")
     lines.append(f"Summary: {verdict.get('summary')}")
     lines.append("")
+
+    if not issues:
+        lines.append("## Issues to fix")
+        lines.append("No issues were noted.")
+        lines.append("")
+    else:
+        # All findings as numbered points, most serious first. A new verdict
+        # comes from a new review of the current code, so every finding in it
+        # is still open and must appear in the brief. The step loop hands them
+        # over a step's worth at a time in one session; none is dropped.
+        for index, issue in enumerate(sorted_issues, start=1):
+            lines.append(
+                f"{index}. [{issue.get('severity')}] {issue.get('file')}: {issue.get('detail')}"
+            )
+        lines.append("")
+
     lines.append("## Original brief")
     brief = job.get("brief") or ""
     if not brief:
@@ -1078,12 +1114,6 @@ def build_fixup_brief(job: dict[str, Any], reviewer_model: str, verdict: dict[st
             except OSError:
                 brief = ""
     lines.append(brief[:BRIEF_MAX_CHARS])
-    lines.append("")
-    lines.append("## Issues to fix")
-    if not issues:
-        lines.append("No issues were noted.")
-    for issue in issues:
-        lines.append(f"- [{issue.get('severity')}] {issue.get('file')}: {issue.get('detail')}")
     lines.append("")
     lines.append("## Instructions")
     lines.append("- Keep all prior commits; do not rewrite history.")

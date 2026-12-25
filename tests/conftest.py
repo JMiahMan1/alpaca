@@ -44,6 +44,10 @@ os.environ["PROXY_URL"] = "http://127.0.0.1:9"
 # (Dec 2026: 2,000 interrupts in an hour, and every reviewer seemed to refuse).
 os.environ["OPENCODE_BIN"] = "/nonexistent/opencode"
 
+# Step size is a required setting (no silent fallback). Tests run with the
+# documented default unless a test overrides it explicitly.
+os.environ.setdefault("CURATOR_STEP_SIZE", "3")
+
 # Facilities a test file can be skipped on, reported in the header so a skipped
 # count is never mistaken for coverage.
 OPTIONAL_FACILITIES: dict[str, tuple[str, str]] = {

@@ -92,7 +92,7 @@ from .router import ROUTE_COOLDOWN_STATES, Router
 from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
 from .store import Store, env_flag, epoch_to_iso, iso_to_epoch, record_route_failure, utc_now_iso
-from .supervisor import Supervisor, SupervisorConfig, worker_report_path
+from .supervisor import Supervisor, SupervisorConfig, resolve_step_size, worker_report_path
 from .turned_back import (
     TurnedBackMixin,
     diagnosis_at,
@@ -4484,6 +4484,11 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         """Create the job (unless one is given), select routes under policy, and supervise the run."""
         supervisor = self.supervisor
         if job_id is None:
+            # Step size is resolved once from the settings/config store or
+            # CURATOR_STEP_SIZE env and stored on the job row so the shared
+            # create path honours step splitting for every job start,
+            # including the API/service path.
+            step_size = resolve_step_size(self.store)
             job_id = supervisor.create_job(
                 worktree=request.worktree,
                 brief_path=request.brief_path,
@@ -4497,6 +4502,8 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 needs_vision=request.needs_vision,
                 small_fix=request.small_fix,
                 owner_scope=request.owner_scope,
+                step=1,
+                step_size=step_size,
             )
         artifact = job_artifact_dir(job_id)
         report_path = artifact / "report.json"

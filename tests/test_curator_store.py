@@ -56,6 +56,8 @@ def test_migrations_apply_in_order_and_record_version(tmp_path):
         "work_stats_backfilled",
         "plan_item",
         "project",
+        "step",
+        "step_size",
     ):
         assert column in job_columns
     store.close()

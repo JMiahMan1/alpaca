@@ -27,12 +27,20 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from ._brief_utils import (
+    DEFAULT_STEP_SIZE,
+    STEP_SIZE_ENV,
+    STEP_SIZE_SETTING_KEY,
+    extract_numbered_points,
+    format_step_points,
+)
 from .checks import (
     detect_test_failure_in_report,
     match_checks,
     read_checks_file,
     run_checks_concurrently,
 )
+from .findings_index import findings_state_from_job, findings_total_for_brief, record_findings_index
 from .harness import (
     CommandResult,
     HarnessClient,
@@ -286,6 +294,161 @@ CONTEXT_LIMIT_RE = re.compile(
     r"compress(?:ion)? (?:failed|error)",
     re.IGNORECASE,
 )
+
+
+
+
+def resolve_step_size(store: Any = None) -> int:
+    """Resolve the brief step size from configuration.
+
+    Resolution order: settings/config store (maintenance_state key
+    ``curator.step_size``) then CURATOR_STEP_SIZE environment variable.
+    Logs the source it used. Fails fast when unavailable; the documented
+    default is DEFAULT_STEP_SIZE and belongs in configuration, not as an
+    inline fallback.
+    """
+    source = None
+    raw = ""
+    if store is not None:
+        try:
+            stored = store.maintenance_get(STEP_SIZE_SETTING_KEY)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not read step size setting {STEP_SIZE_SETTING_KEY!r} from the settings store: {exc}"
+            ) from exc
+        if stored is not None and str(stored).strip():
+            raw = str(stored).strip()
+            source = f"settings store key {STEP_SIZE_SETTING_KEY}"
+    if not raw:
+        env_raw = os.environ.get(STEP_SIZE_ENV, "").strip()
+        if env_raw:
+            raw = env_raw
+            source = f"env {STEP_SIZE_ENV}"
+    if not raw or source is None:
+        raise RuntimeError(
+            f"Step size is not configured. Set settings store key {STEP_SIZE_SETTING_KEY!r} "
+            f"or env {STEP_SIZE_ENV} to a positive integer (documented default {DEFAULT_STEP_SIZE})."
+        )
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Step size from {source} is not a valid integer: {raw!r}; "
+            f"expected a positive integer (documented default {DEFAULT_STEP_SIZE})."
+        ) from exc
+    if value <= 0:
+        raise RuntimeError(
+            f"Step size from {source} must be a positive integer, got {value!r} "
+            f"(documented default {DEFAULT_STEP_SIZE})."
+        )
+    log.info("step_size resolved from %s value=%d", source, value)
+    return value
+
+
+def _resolve_job_step_size(job: dict[str, Any], store: Any = None) -> int:
+    """Return a job's step size, failing fast when it is missing.
+
+    When a store is provided and the job row has no step_size (legacy row or
+    a path that did not persist it), resolve from config, persist it, and use it.
+    """
+    raw = job.get("step_size")
+    if raw is None or raw == "":
+        if store is not None:
+            resolved = resolve_step_size(store)
+            job_id = str(job.get("id") or "")
+            if job_id:
+                store.execute(
+                    "UPDATE jobs SET step_size=?, updated_at=? WHERE id=? AND (step_size IS NULL OR step_size='')",
+                    (int(resolved), utc_now_iso(), job_id),
+                )
+                job["step_size"] = int(resolved)
+                log.info("job step_size backfilled job_id=%s step_size=%s", job_id, int(resolved))
+            return int(resolved)
+        raise RuntimeError(
+            f"job {job.get('id')!r} has no step_size. "
+            f"Set {STEP_SIZE_ENV} (documented default {DEFAULT_STEP_SIZE}) or settings store key "
+            f"{STEP_SIZE_SETTING_KEY!r} and create jobs through a path that resolves and stores step_size."
+        )
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"job {job.get('id')!r} has invalid step_size={raw!r}; step_size must be a positive integer."
+        ) from exc
+    if value <= 0:
+        raise RuntimeError(f"job {job.get('id')!r} has invalid step_size={value!r}; must be positive.")
+    return value
+
+
+def _step_window(job: dict[str, Any], step_size: int | None = None, store: Any = None) -> dict[str, int] | None:
+    """Compute the exact step window for a job.
+
+    Returns None when the brief has no numbered points. Otherwise returns the
+    window the current step instruction issues: step, total, step_start/end
+    (1-based inclusive point numbers), num_points, step_size. This is the single
+    source of truth used both for the prompt and for recording handled findings.
+    """
+    brief_path = str(job.get("brief_path") or "")
+    points = extract_numbered_points(brief_path) if brief_path else []
+    num_points = len(points)
+    if num_points == 0:
+        return None
+    resolved = _resolve_job_step_size(job, store=store) if step_size is None else int(step_size)
+    if resolved <= 0:
+        raise RuntimeError(f"step_size must be positive, got {resolved!r}")
+    try:
+        step = int(job.get("step") or 1)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"job {job.get('id')!r} has invalid step={job.get('step')!r}") from exc
+    total = (num_points + resolved - 1) // resolved
+    step = max(1, min(step, total))
+    step_start = (step - 1) * resolved + 1  # 1-based
+    step_end = min(step * resolved, num_points)
+    return {
+        "step": step,
+        "total": total,
+        "step_start": step_start,
+        "step_end": step_end,
+        "num_points": num_points,
+        "step_size": resolved,
+    }
+
+
+def _total_steps(job: dict[str, Any], step_size: int | None = None, store: Any = None) -> int:
+    """Compute the total number of steps for a job based on its brief and step_size.
+
+    Returns the ceiling of (number of numbered points / step_size).
+    If the brief has no numbered points, returns 1.
+    """
+    window = _step_window(job, step_size=step_size, store=store)
+    if window is None:
+        return 1
+    return window["total"]
+
+
+def _step_instruction(brief_path: str, job: dict[str, Any] | None, store: Any = None) -> str:
+    """The "do points X to Y now, only these" instruction for a step-split job.
+
+    Returns "" when the job is not step-split (a brief with no numbered points,
+    or every point fitting in one step): such a job works exactly as before. For
+    a multi-step job it names the points of the job's current step and notes how
+    many more come next, so the worker does only this step's points.
+    """
+    if job is None or not brief_path:
+        return ""
+    window = _step_window(job, store=store)
+    if window is None or window["total"] <= 1:
+        return ""
+    points = extract_numbered_points(brief_path)
+    return format_step_points(
+        points,
+        step=window["step"],
+        total_steps=window["total"],
+        step_start=window["step_start"],
+        step_end=window["step_end"],
+    )
+
+
 #: Checklist statuses that are the absence of evidence, not evidence.
 _NOT_DONE_STATUSES = frozenset(
     {"", "no", "false", "not done", "pending", "todo", "failed", "skipped", "incomplete", "blocked"}
@@ -1502,6 +1665,8 @@ class Supervisor:
         harness: str = "opencode",
         title: str | None = None,
         continues_job_id: str | None = None,
+        step: int = 1,
+        step_size: int | None = None,
     ) -> str:
         """Create a durable job row with its brief hash and supervisor identity.
 
@@ -1511,6 +1676,11 @@ class Supervisor:
         resumed run runs on the harness the interrupted one did.
         ``continues_job_id`` links a follow-up job to the rejected job whose
         worktree and session it goes on in.
+
+        Step splitting is determined here (shared start path): step_size is
+        resolved from configuration once and stored with the job, and so is
+        the resolved step/step_size so every start path (CLI, API, service)
+        uses the same stored value.
         """
         brief = Path(brief_path)
         # A rejected job in this worktree carries a reason the next worker must
@@ -1555,12 +1725,15 @@ class Supervisor:
         # The repository this job belongs to, saved at creation so the work
         # tally can group by it even after the worktree folder is cleaned up.
         project = project_from_worktree(canonical(worktree))
+        resolved_step_size = step_size if step_size is not None else resolve_step_size(self.store)
+        if resolved_step_size <= 0:
+            raise RuntimeError(f"step_size must be a positive integer, got {resolved_step_size!r}")
         self.store.execute(
             "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
             " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
             " supervisor_version, supervisor_hash, requested_model, min_context, needs_vision, small_fix,"
-            " owner_scope, harness, title, continues_job_id, project)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " owner_scope, harness, title, continues_job_id, project, step, step_size)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 job_id,
                 "local",
@@ -1590,7 +1763,15 @@ class Supervisor:
                 (title or "").strip()[:120] or None,
                 continues_job_id or None,
                 project,
+                int(step),
+                int(resolved_step_size),
             ),
+        )
+        log.info(
+            "job step configured job_id=%s step=%s step_size=%s",
+            job_id,
+            int(step),
+            int(resolved_step_size),
         )
         return job_id
 
@@ -2538,6 +2719,77 @@ class Supervisor:
                         # Record the success (and clear any stale cooldown) so
                         # the next job sees this route as healthy.
                         self._persist_route_outcome(job_id, entry, outcome, ok=True)
+
+                        # Check if there are more steps to advance to
+                        job_row = self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+                        if job_row is not None:
+                            current_step = int(job_row.get("step") or 1)
+                            step_size = _resolve_job_step_size(job_row, store=self.store)
+                            total_steps = _total_steps(job_row, step_size, store=self.store)
+                            # Persist findings progress together with the step
+                            # so a re-review or restart resumes from the index
+                            # instead of renumbering the findings from 1. Derive the
+                            # handled count from the exact window _step_instruction
+                            # issued for the attempt that succeeded.
+                            window = _step_window(job_row, step_size=step_size, store=self.store)
+                            total_findings = findings_total_for_brief(job_row)
+                            if window is None:
+                                local_handled = total_findings
+                            else:
+                                local_handled = min(window["step_end"], total_findings)
+                            existing_findings = findings_state_from_job(job_row)
+                            if existing_findings is not None and existing_findings["total"] > total_findings:
+                                # Continuation round: this brief holds only remaining findings.
+                                base = existing_findings["total"] - total_findings
+                                total = existing_findings["total"]
+                                handled = min(base + local_handled, total)
+                            else:
+                                total = total_findings
+                                handled = local_handled
+                            record_findings_index(self.store, job_id, total, handled)
+                            if current_step < total_steps:
+                                # More steps remain: increment step and continue in same session.
+                                # Persist the step before carrying the session forward so a crash
+                                # between the DB update and the next attempt resumes at this step.
+                                new_step = current_step + 1
+                                commit_sha = str(outcome.terminal.evidence.get("commit_sha") or "")
+                                self.store.execute(
+                                    "UPDATE jobs SET step=?, updated_at=? WHERE id=? AND step=?",
+                                    (new_step, utc_now_iso(), job_id, current_step),
+                                )
+                                persisted = self.store.fetchone("SELECT step FROM jobs WHERE id=?", (job_id,))
+                                persisted_step = int((persisted or {}).get("step") or current_step)
+                                if persisted_step != new_step:
+                                    # Another worker advanced it or the row is unexpected; re-read.
+                                    job_row = self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,)) or job_row
+                                    persisted_step = int(job_row.get("step") or current_step)
+                                self.emit(
+                                    job_id,
+                                    "STEP_ADVANCED",
+                                    {
+                                        "job_id": job_id,
+                                        "new_step": persisted_step,
+                                        "old_step": current_step,
+                                        "total_steps": total_steps,
+                                        "commit_sha": commit_sha,
+                                    },
+                                )
+                                # The next step goes on in the same session on the
+                                # same route: this step's points are committed and
+                                # their tests passed. Carry the session this step
+                                # just used and launch the next attempt right here.
+                                carry_session = str(outcome.terminal.evidence.get("session_id") or "")
+                                if not carry_session:
+                                    last = self._last_session.get(entry.route_id)
+                                    carry_session = str(last[0]) if last else ""
+                                carry_why = (
+                                    f"step {current_step} of {total_steps} is committed"
+                                    + (f" ({commit_sha[:12]})" if commit_sha else "")
+                                    + f"; continue with step {persisted_step}"
+                                )
+                                job = self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,)) or job
+                                job["step"] = persisted_step
+                                continue
                         self._set_state(job_id, "awaiting_review")
                         self.emit(
                             job_id,
@@ -3819,12 +4071,16 @@ class Supervisor:
                     brief_text = Path(brief_path).read_text(encoding="utf-8", errors="replace")
             vision_helper = (add_ui_job_instructions(kind, brief_text) or "") + add_studio_instructions(brief_text)
 
+        # The step-splitting instruction for a multi-step job ("" when the whole
+        # brief fits one step): it names this step's points, so the worker does
+        # only these and the rest comes in a later step of the same session.
+        step_info = _step_instruction(brief_path, job, store=getattr(self, "store", None))
         if nudge:
-            return nudge_prompt(brief_path, nudge) + report + vision_helper
+            return nudge_prompt(brief_path, nudge) + step_info + report + vision_helper
         if loop_steer:
-            return loop_prompt(brief_path, loop_steer) + report + vision_helper
+            return loop_prompt(brief_path, loop_steer) + step_info + report + vision_helper
         if fixup_reasons:
-            return fixup_prompt(brief_path, fixup_reasons, in_session=fixup_in_session) + report + vision_helper
+            return fixup_prompt(brief_path, fixup_reasons, in_session=fixup_in_session) + step_info + report + vision_helper
         if not brief_path:
             return "Read the instructions in the brief and carry them out." + report + vision_helper
         instruction = f"Read the instructions in {brief_path} and carry them out."
@@ -3833,21 +4089,21 @@ class Supervisor:
                 f"This is the next job in the worktree you already worked in. {instruction} You know this code from"
                 " earlier in this session: use that, but the new instructions come first. Run git status and"
                 " git log --oneline -5 before you start, and commit after each working step."
-            ) + report + vision_helper
+            ) + step_info + report + vision_helper
         if continued:
             return (
                 f"Continue carrying out the instructions in {brief_path} from where this session stopped:"
                 f" {continued_why or 'the work was interrupted'}. First run git status and"
                 " git log --oneline -5 in this worktree, keep what is right, do not redo finished steps,"
                 " and commit after each working step."
-            ) + report + vision_helper
+            ) + step_info + report + vision_helper
         if resume:
             instruction = (
                 f"{instruction} Another session already worked on this and could not go on: first run git status,"
                 " git log --oneline -5 and git diff --stat in this worktree to see what the previous session"
                 " already did, keep what is right, and continue from there. Commit after each working step."
             )
-        return instruction + report + vision_helper
+        return instruction + step_info + report + vision_helper
 
     def _resolve_session(self, worktree: str, state: AttemptState | None = None) -> str:
         """This attempt's session: the one it continues, else the newest in the
