@@ -69,8 +69,8 @@ def run(
 
     random.seed(4)
     shot_set = set(shots)
-    n = 0  # Frame count, incremented by step()
-    frame_id = -1  # Incremented by flip/update, counts distinct frames
+    n = 0  # Frame count, incremented once per rendered frame
+    frame_state: dict[str, Any] = {"counted": False, "id": -1}  # Single frame token per cycle
     held: dict[int, int] = {}
     info: dict[str, Any] = {
         "frames": 0,
@@ -80,7 +80,6 @@ def run(
     }
     last: bytes | None = None
     start_time = time.monotonic()
-    last_counted_frame_id = -1  # Guard: one frame increment per distinct frame identity
 
     def _finish_now(exit_code: int = 0) -> None:
         _emit_json(info)
@@ -119,6 +118,7 @@ def run(
 
     class _FakeClock:
         def tick(self, framerate: float = 60) -> int:
+            frame_state["counted"] = False
             return int(1000 / (framerate or 60))
 
         def tick_busy_loop(self, framerate: float = 60) -> int:
@@ -181,20 +181,25 @@ def run(
         return pygame.image.tobytes(small, "RGB")
 
     def step(fid: int = -1) -> None:
-        nonlocal n, last, last_counted_frame_id, held
-        # Guard: one frame increment per distinct frame.
-        # flip/update wrappers pass the current frame_id, which is only incremented
-        # when a new frame begins. event wrappers pass -1 and don't count as frames.
-        # Track the last counted frame_id so subsequent calls with the same id are no-ops.
-        if fid >= 0 and fid <= last_counted_frame_id:
-            return
+        nonlocal n, last, frame_state, held
+        # One frame counted per distinct flip/update cycle.
+        # flip/update wrappers pass the current frame id; step() no-ops if that
+        # id was already counted this cycle. Event wrappers pass -1 and never
+        # increment n.
+        if fid >= 0:
+            if frame_state["counted"]:
+                return
+            frame_state["counted"] = True
+        # Timeout check applies to every step() call.
         if max_wall_s > 0 and (time.monotonic() - start_time) >= max_wall_s:
             info["timed_out"] = True
             info["error"] = f"wall clock deadline exceeded ({max_wall_s:g}s)"
             _finish_now(0)
+        if fid < 0:
+            # Event wrapper - don't count as a frame, just check timeout above
+            return
         n += 1
-        if fid >= 0:
-            last_counted_frame_id = fid
+        frame_state["id"] = fid
         info["frames"] = n
         need_pic = (n % SAMPLE_EVERY == 0) or (n in shot_set)
         s = picture() if need_pic else pygame.display.get_surface()
@@ -241,23 +246,24 @@ def run(
             _finish_now(0)
 
     def _flip() -> None:
-        nonlocal n, frame_id
-        frame_id += 1
-        step(frame_id)
         real_flip()
+        if not frame_state["counted"]:
+            frame_state["id"] += 1
+            step(frame_state["id"])
 
     def _update(*args: Any, **kwargs: Any) -> None:
-        nonlocal n, frame_id
         real_update(*args, **kwargs)
-        frame_id += 1
-        step(frame_id)
+        if not frame_state["counted"]:
+            frame_state["id"] += 1
+            step(frame_state["id"])
 
     pygame.display.flip = _flip
     pygame.display.update = _update
 
     def _polled(real: Any) -> Any:
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
-            # Event wrappers don't count as frames - pass -1 to skip frame count
+            # Event wrappers reset the cycle flag and never increment n
+            frame_state["counted"] = False
             step(-1)
             return real(*args, **kwargs)
 
@@ -265,10 +271,12 @@ def run(
 
     pygame.event.get = _polled(pygame.event.get)
     pygame.event.poll = _polled(pygame.event.poll)
+    pygame.event.pump = _polled(pygame.event.pump)
     real_wait = pygame.event.wait
 
     def _wait(*args: Any, **kwargs: Any) -> Any:
         while not pygame.event.peek():
+            frame_state["counted"] = False
             step(-1)  # Don't count as frames
         return real_wait(*args, **kwargs)
 
