@@ -1020,7 +1020,16 @@ function renderRatingsPanelHtml(data, state) {
                         </label>
                         <button type="button" class="btn btn-secondary curator-ratings-sortdir" data-ratings-sort-dir aria-pressed="${sortAsc ? 'true' : 'false'}">${sortDirLabel}</button>
                     </div>`;
-    const rows = sorted.map((m) => {
+    const unrated = sorted.filter((m) => !ratingsIsRated(m.jobs_worked, minJobs)).length;
+    // With nothing rated yet there is nothing to show instead, so the list stays open.
+    const canFold = unrated > 0 && unrated < sorted.length;
+    const folded = canFold && !(state && state.showUnrated);
+    const displayedModels = folded ? sorted.filter((m) => ratingsIsRated(m.jobs_worked, minJobs)) : sorted;
+    const foldButton = canFold
+        ? `<button type="button" class="btn btn-secondary curator-ratings-fold" data-ratings-fold aria-expanded="${folded ? 'false' : 'true'}">${folded ? `Show ${unrated} ${unrated === 1 ? 'model that is' : 'models that are'} not rated yet` : 'Show fewer'}</button>`
+        : '';
+
+    const rows = displayedModels.map((m) => {
         const rated = ratingsIsRated(m.jobs_worked, minJobs);
         const name = escapeHtml(String(m.model || ''));
         const status = rated ? '' : '<span class="curator-pill curator-unknown">Not rated yet</span>';
@@ -1035,7 +1044,7 @@ function renderRatingsPanelHtml(data, state) {
                 </tr>`;
     }).join('');
 
-    const cards = sorted.map((m) => {
+    const cards = displayedModels.map((m) => {
         const rated = ratingsIsRated(m.jobs_worked, minJobs);
         const name = escapeHtml(String(m.model || ''));
         const status = rated ? '<span class="curator-pill curator-ok">Rated</span>' : '<span class="curator-pill curator-unknown">Not rated yet</span>';
@@ -1079,7 +1088,8 @@ function renderRatingsPanelHtml(data, state) {
                     </div>
                     <div class="curator-ratings-cards" aria-label="Model ratings list">
                         ${cards}
-                    </div>`}
+                    </div>
+                    ${foldButton}`}
                 </div>`;
 }
 
@@ -2122,6 +2132,7 @@ if (typeof document !== 'undefined') {
             period: '30',
             sortColumn: 'accuracy',
             sortAsc: false,
+            showUnrated: false,
         };
         let ratingsRequest = 0;
         const COSTS_PALETTE = [
@@ -2230,6 +2241,12 @@ if (typeof document !== 'undefined') {
                 btn.addEventListener('click', () => {
                     ratingsState.period = ratingsPeriodValue(btn.getAttribute('data-ratings-period'));
                     loadRatings(true);
+                });
+            });
+            container.querySelectorAll('[data-ratings-fold]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    ratingsState.showUnrated = !ratingsState.showUnrated;
+                    renderRatingsPanel(container, data);
                 });
             });
             container.querySelectorAll('[data-ratings-sort]').forEach((btn) => {

@@ -426,10 +426,13 @@ def over_budget(route: dict[str, Any], max_cost_microusd: int) -> bool:
 # 2026-12-12: image generators and editors (qwen-image, qwen-image-edit),
 # translators (riva-translate, north-small-translate), image captioners
 # (paligemma, aya-vision) and instrument calibration (ising-calibration).
+# Tool pickers, summarizers and extractors: one that can only name the next tool,
+# never write a word, had 103 turns at jobs by 2026-12-25, looped and left 2 commits.
 # Chat models that also read images (the -vl ones) are not excluded.
 NOT_A_CHAT_MODEL = re.compile(
     r"(content-safety|safety-guard|safeguard|guard-|-guard|embed|rerank|reward"
-    r"|[-_/]image\b|image[-_]edit|image[-_][0-9]|translate|paligemma|aya-vision|calibration|deep-research|robotics)",
+    r"|[-_/]image\b|image[-_]edit|image[-_][0-9]|translate|paligemma|aya-vision|calibration|deep-research|robotics"
+    r"|[-/](?:toolcall|summarize|extract)\b)",
     re.IGNORECASE,
 )
 

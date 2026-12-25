@@ -164,7 +164,7 @@ const html = c.renderRatingsPanelHtml({
     {model:'openrouter/new-model', tokens_per_second:'unknown', median_time_to_finish_s:'unknown', finished_jobs:1, jobs:1, jobs_worked:1, accuracy:'unknown', completeness:'unknown', findings_confirmed:0, all_round_score:'unknown'}
   ],
   winners:{writer:null, reviewer:null, fastest:null, allround:null}
-}, {period:'30', sortColumn:'accuracy', sortAsc:false});
+}, {period:'30', sortColumn:'accuracy', sortAsc:false, showUnrated:true});
 assert.match(html, /curator-ratings-cards/);
 assert.ok(html.includes('openrouter/new-model'));
 assert.match(html, /Not rated yet/);

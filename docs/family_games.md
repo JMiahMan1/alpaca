@@ -120,10 +120,10 @@ The `.ipk` is a real ar archive (`!<arch>` magic, 60-byte headers: debian-binary
 
 Installing on webOS via Developer Mode:
 
-1. Enable Developer Mode on the LG TV (Settings > General > About This TV > OK five times > Developer Mode app).
-2. Connect over the network: `ares-setup-device --add webos-tv <TV_IP>` (port `9922`).
-3. Set the device to user `prisoner` (the webOS Developer Mode account).
-4. Extend the Developer Mode time limit; if it expires, LG removes the app.
+1. On the TV open LG's app store, install the app **Developer Mode**, sign in with a free LG developer account and press **Dev Mode Status**. The TV restarts.
+2. Open the Developer Mode app again and press **Key Server**. Note the TV's address and the six-character passphrase.
+3. On a computer in the same network: `ares-setup-device`, choose "add": name `webos-tv`, the TV's address, port `9922`, user `prisoner`, no password. Then `ares-novacom --device webos-tv --getkey` asks for the passphrase.
+4. Press **EXTEND** in the Developer Mode app before **Remain Session** runs out; when it runs out, LG removes the app.
 5. Install: `ares-install --device webos-tv data/family-games.ipk`
 6. Launch: `ares-launch --device webos-tv com.alpaca.familygames`
 

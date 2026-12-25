@@ -122,3 +122,13 @@ def test_a_song_model_that_also_writes_text_gets_no_job():
     why = {one.native_id: one.reason for one in excluded}
     assert why.get("openrouter/google/lyria-4") == "not_a_chat_model"
     assert "not_a_chat_model" not in {why.get("openrouter/some/new-model:free"), why.get("openrouter/no/card:free")}
+
+
+def test_a_model_that_only_picks_tools_gets_no_jobs():
+    """2026-12-25: 103 turns of a model that never writes a word; it called the same tool until it was stopped."""
+    from curator.policy import is_chat_model
+
+    for name in ("openrouter/scaledown/toolcall:free", "openrouter/scaledown/toolcall-fast:free", "openrouter/scaledown/extract"):
+        assert not is_chat_model({"native_id": name})
+    for name in ("openrouter/some/toolcaller-70b", "openrouter/some/extractor-chat", "nvidia/qwen/qwen4-35b-a3b"):
+        assert is_chat_model({"native_id": name})
