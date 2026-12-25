@@ -1713,3 +1713,47 @@ def test_a_change_that_git_cannot_read_is_never_judged(tmp_path, monkeypatch):
     assert asked == []
     said = [e["payload"] for e in store.events(job_id) if e["type"] == "AI_REVIEW_FALLBACK"]
     assert "git could not read" in str(said)
+
+
+def test_after_refusals_the_models_not_asked_yet_are_asked_at_once(tmp_path, monkeypatch):
+    import curator.api as api_mod
+    from curator.api import ReviewerRefused
+
+    store = make_store(tmp_path)
+    wt = init_worktree(tmp_path / "wt")
+    base = git_head(wt)
+    commit_file(wt, "change.txt", "changed\n", "change it")
+    job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=str(wt))
+    store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
+    routes = [FakeRoute(f"reviewer-{n}--q4_k_m", rating=9.0 - n, privacy_class="hosted", free=True) for n in range(8)]
+    # Like the real ranking: only the first few, and more when more are wanted.
+    monkeypatch.setattr(api_mod, "rank_reviewer_routes", lambda curator, job, *, limit=MAX_REVIEWER_ATTEMPTS: routes[:limit])
+    calls = []
+    refusals = [ReviewerRefused("quota_exhausted", "Free usage limit reached.") for _ in range(7)]
+    curator = CuratorAPI(store, harness=FakeHarness(worktree=str(wt)))
+    curator.review_executor = _scripted_executor(calls, [*refusals, '{"verdict": "approved", "summary": "good", "issues": []}'])
+
+    result = curator.ai_review_job(job_id, auto_fixup=False)
+
+    assert result["status"] == "approved"
+    assert result["reviewer_model"] == "reviewer-7--q4_k_m"
+    assert len(calls) == 8
+
+
+def test_answers_that_cannot_be_used_do_count_as_attempts(tmp_path, monkeypatch):
+    import curator.api as api_mod
+
+    store = make_store(tmp_path)
+    wt = init_worktree(tmp_path / "wt")
+    base = git_head(wt)
+    commit_file(wt, "change.txt", "changed\n", "change it")
+    job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=str(wt))
+    store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
+    routes = [FakeRoute(f"reviewer-{n}--q4_k_m", rating=9.0 - n, privacy_class="hosted", free=True) for n in range(12)]
+    monkeypatch.setattr(api_mod, "rank_reviewer_routes", lambda curator, job, *, limit=MAX_REVIEWER_ATTEMPTS: routes[:limit])
+    calls = []
+    curator = CuratorAPI(store, harness=FakeHarness(worktree=str(wt)))
+    curator.review_executor = _scripted_executor(calls, ["not json"] * 12)
+
+    assert curator.ai_review_job(job_id, auto_fixup=False)["status"] == "reviewer_failed"
+    assert len(calls) == MAX_REVIEWER_ATTEMPTS
