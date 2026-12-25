@@ -1,0 +1,7 @@
+Package: family-games
+Version: 1.0
+Section: games/published
+Priority: optional
+Architecture: mips64el
+Maintainer: Alpaca <alpaca@example.com>
+Description: Family Games TV - Parable Party and Jubilee!
