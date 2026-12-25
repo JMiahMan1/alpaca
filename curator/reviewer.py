@@ -775,6 +775,54 @@ def bounded_diff(diff: str, base: str, target: str, limit: int = DIFF_MAX_CHARS)
     )
 
 
+def _belongs_with(path: str) -> str:
+    """The name a file and its tests share: ``curator/x.py``, ``tests/test_x.py`` and ``tests/test_curator_x.py``."""
+    name = Path(path).name
+    name = re.sub(r"\.(test|spec)(?=\.)", "", name)
+    name = re.sub(r"^test_(curator_)?", "", name)
+    return name.split(".", 1)[0]
+
+
+def files_in_diff(diff: str) -> list[str]:
+    """The changed files of a diff, by their new name."""
+    return [head.rsplit(" b/", 1)[-1].strip('"') for head in re.findall(r"(?m)^diff --git .*$", diff)]
+
+
+def split_for_review(diff: str, base: str, target: str, limit: int = DIFF_MAX_CHARS) -> list[dict[str, Any]]:
+    """A change too large for one review as parts that each fit one; ``[]`` when it fits as it is.
+
+    A file stays with its tests. A single file that is too large on its own is read by the reviewer in the job's
+    folder (:func:`bounded_diff` gives the command). ``key`` changes when the text of the part does.
+    """
+    if len(diff) <= limit:
+        return []
+    groups: dict[str, list[str]] = {}
+    for block in re.split(r"(?m)^(?=diff --git )", diff):
+        if block.strip():
+            groups.setdefault(_belongs_with((files_in_diff(block) or [""])[0]), []).append(block)
+    texts: list[str] = []
+    for blocks in groups.values():
+        text = "".join(blocks)
+        if texts and len(texts[-1]) + len(text) <= limit:
+            texts[-1] += text
+        else:
+            texts.append(text)
+    every = files_in_diff(diff)
+    parts = []
+    for text in texts:
+        files = files_in_diff(text)
+        parts.append({"key": hashlib.sha256(text.encode()).hexdigest(), "diff": bounded_diff(text, base, target, limit),
+                      "files": files, "other_files": [f for f in every if f not in files]})
+    return parts if len(parts) > 1 else []
+
+
+def lost_in_part(lost: Sequence[str], diff: str, files: Sequence[str]) -> list[str]:
+    """The lost entries that the changes to these files took away."""
+    blocks = [b for b in re.split(r"(?m)^(?=diff --git )", diff) if (files_in_diff(b) or [""])[0] in files]
+    removed_or_hidden = "\n".join(blocks)
+    return [entry for entry in lost if all(word in removed_or_hidden for word in _lost_key(entry))]
+
+
 def collect_review_context(
     worktree: str,
     base_sha: str,
@@ -784,6 +832,7 @@ def collect_review_context(
     commit_sha: str | None = None,
     repo_dir: str | None = None,
     checks: list[dict[str, Any]] | None = None,
+    part: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Read the brief, the committed diff, recent commits, and the worker report.
 
@@ -791,7 +840,7 @@ def collect_review_context(
     otherwise ``repo_dir`` (a repo copy in CURATOR_WORKTREE_ROOTS containing
     ``commit_sha``). When ``base_sha`` is empty or the diff is empty and
     ``commit_sha`` is present, fall back to ``git show --patch <commit_sha>`` so
-    we never send an empty diff with ``..HEAD`` to the LLM.
+    we never send an empty diff with ``..HEAD`` to the LLM. ``part`` (:func:`split_for_review`) shows only that part.
     """
     brief = ""
     try:
@@ -842,14 +891,17 @@ def collect_review_context(
 
     return {
         "brief": brief,
-        "diff": bounded_diff(diff, base_sha or f"{target}~1", target),
+        "diff": part["diff"] if part else bounded_diff(diff, base_sha or f"{target}~1", target),
+        "whole_diff": diff,
+        "parts": split_for_review(diff, base_sha or f"{target}~1", target),
+        "part": part,
         "log": log,
         "report": report,
         "base_sha": base_sha,
         "commit_sha": commit_sha or "",
         "test_failure_flags": test_failure_flags,
         "checks": checks or [],
-        "lost": lost_tests,
+        "lost": lost_in_part(lost_tests, diff, part["files"]) if part else lost_tests,
         "unreadable": not diff and bool(commit_sha) and git_dir is not None and not _can_read(git_dir, str(commit_sha)),
     }
 
@@ -869,6 +921,17 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
             result_status = "passed" if passed is True else ("failed" if passed is False else "unavailable")
             checks_block += f"- **{name}**: {result_status} ({seconds}s)\n"
         checks_block += "\n"
+
+    part = ctx.get("part")
+    part_block = ""
+    if part:
+        listing = "\n".join(f"- {name}" for name in part["other_files"][:60])
+        part_block = (
+            "## Only a part of a larger change\n"
+            "The change is too large for one review. Judge only the files in the diff below. Others review the rest, so"
+            " nothing is missing because it is not shown. These files changed as well; read them in the folder when"
+            f" the part depends on them:\n{listing}\n\n"
+        )
 
     # Build lost tests warning block
     lost = ctx.get("lost") or []
@@ -899,6 +962,7 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
         f"## Test-failure signals from the worker report\n{flags_block}\n\n"
         f"{checks_block}"
         f"{lost_block}"
+        f"{part_block}"
         f"## Worker report\n{json.dumps(ctx.get('report', {}), sort_keys=True)}\n"
     )
     # Before the brief: a long diff cuts the end of the prompt off.
