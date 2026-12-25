@@ -5870,7 +5870,6 @@ class LLMModelBenchmark:
                     scores = [float(r.get("score") or 0) for r in all_test_results]
                     import statistics
                     test_result = all_test_results[0]
-                    test_result["tries_results"] = all_test_results
                     median_score = float(statistics.median(scores))
                     test_result["code_score_median"] = median_score
                     test_result["code_score_best"] = float(max(scores))
@@ -5879,8 +5878,11 @@ class LLMModelBenchmark:
                     # Also keep code_score as secondary field for backwards compatibility
                     code_scores = [float(r.get("code_score") or 0) for r in all_test_results]
                     test_result["code_score"] = float(statistics.median(code_scores))
-                    # Ensure tries_results is a copy so modifying it doesn't affect originals
-                    test_result["tries_results"] = [dict(r) for r in all_test_results]
+                    # Store per-try snapshots without circular references
+                    test_result["tries_results"] = [
+                        {k: v for k, v in r.items() if k != "tries_results"}
+                        for r in all_test_results
+                    ]
                 else:
                     test_result = all_test_results[0]
 

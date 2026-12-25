@@ -70,7 +70,7 @@ def run(
     random.seed(4)
     shot_set = set(shots)
     n = 0  # Frame count, incremented once per rendered frame
-    frame_state: dict[str, Any] = {"counted": False, "id": -1}  # Single frame token per cycle
+    frame_state: dict[str, Any] = {"counted": False, "id": -1, "clock_used": False}  # Single frame token per cycle
     held: dict[int, int] = {}
     info: dict[str, Any] = {
         "frames": 0,
@@ -118,10 +118,22 @@ def run(
 
     class _FakeClock:
         def tick(self, framerate: float = 60) -> int:
+            # Count frame in Clock.tick() when the game has a clock.
+            # If no frame was counted since the last tick, bump the token and step().
+            # Then reset the cycle flag so flip/update within the ticked frame do not also count.
+            if not frame_state["counted"]:
+                frame_state["id"] += 1
+                step(frame_state["id"])
+            frame_state["clock_used"] = True
             frame_state["counted"] = False
             return int(1000 / (framerate or 60))
 
         def tick_busy_loop(self, framerate: float = 60) -> int:
+            if not frame_state["counted"]:
+                frame_state["id"] += 1
+                step(frame_state["id"])
+            frame_state["clock_used"] = True
+            frame_state["counted"] = False
             return int(1000 / (framerate or 60))
 
         def get_fps(self) -> float:
@@ -247,13 +259,15 @@ def run(
 
     def _flip() -> None:
         real_flip()
-        if not frame_state["counted"]:
+        # Count in flip only if clock is not being used as the frame counter.
+        if not frame_state["clock_used"] and not frame_state["counted"]:
             frame_state["id"] += 1
             step(frame_state["id"])
 
     def _update(*args: Any, **kwargs: Any) -> None:
         real_update(*args, **kwargs)
-        if not frame_state["counted"]:
+        # Count in update only if clock is not being used as the frame counter.
+        if not frame_state["clock_used"] and not frame_state["counted"]:
             frame_state["id"] += 1
             step(frame_state["id"])
 

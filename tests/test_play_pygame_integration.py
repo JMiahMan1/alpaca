@@ -41,6 +41,20 @@ for i in range(50):
 sys.exit(0)
 """
 
+# 4. Clock-based game: update + flip + tick per loop, 10 loops = 10 frames
+CLOCK_GAME = """
+import pygame, sys
+pygame.init()
+screen = pygame.display.set_mode((100, 100))
+clock = pygame.time.Clock()
+for i in range(10):
+    pygame.event.pump()
+    pygame.display.update()
+    pygame.display.flip()
+    clock.tick(60)
+sys.exit(0)
+"""
+
 _PLAY_PYGAME = Path(__file__).resolve().parent.parent / "tools" / "play_pygame.py"
 
 
@@ -78,3 +92,9 @@ def test_play_pygame_branches(tmp_path):
     assert res3["ended"] is True, "Ending game should have ended"
     assert res3["error"] == "", f"Ending game should have no error, got: {res3.get('error', '')}"
     assert res3["frames"] == 50, f"Ending game should have 50 frames, got {res3['frames']}"
+
+    # Test 4: Clock-based game - update+flip+tick per loop, 10 loops = 10 frames
+    res4 = _run_test_game(tmp_path, CLOCK_GAME, "clock_game")
+    assert res4["error"] == "", f"Clock game should have no error, got: {res4.get('error', '')}"
+    assert res4["ended"] is True, "Clock game should have ended"
+    assert res4["frames"] == 10, f"Clock game should have 10 frames (one per loop), got {res4['frames']}"
