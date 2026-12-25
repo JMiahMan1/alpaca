@@ -537,8 +537,6 @@ def _antigravity_read_messages(session_id: str) -> list[dict[str, Any]]:
 def _antigravity_messages(path: Path) -> Iterable[dict[str, Any]]:
     return (message for row in _iter_jsonl_lines(path) if (message := _antigravity_message(row)) is not None)
 
-
-
 # ---------------------------------------------------------------------------
 # Transport factory: resolve harness -> list_sessions function
 # ---------------------------------------------------------------------------
