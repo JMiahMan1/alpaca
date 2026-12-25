@@ -30,6 +30,7 @@ def test_every_taxonomy_state_is_classifiable():
         ("capacity limited, retry shortly", 1, "text", "capacity_limited"),
         ("Purchase pre-paid credits to continue", 1, "text", "paid_only"),
         ("Request too large for this model", 1, "text", "too_large"),
+        ("This prompt is longer than the free tier allows for a single request. Shorten it, or add credits", 1, "text", "too_large"),
         ("content safety screening rejected the input", 1, "text", "safety_blocked"),
         ("fetch failed", 1, "text", "transport_error"),
         ("ECONNRESET: socket connection was closed", 1, "text", "transport_error"),
