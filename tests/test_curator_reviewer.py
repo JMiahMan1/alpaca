@@ -892,6 +892,23 @@ def test_a_new_css_rule_that_hides_a_page_part_is_reported_with_its_selector():
     assert len(lost) == 2
 
 
+def test_a_hide_rule_added_inside_an_existing_selector_is_still_reported():
+    diff = """diff --git a/web/static/app.css b/web/static/app.css
+--- a/web/static/app.css
++++ b/web/static/app.css
+@@ -10,5 +10,6 @@
+ .question {
+   color: red;
++  display: none;
+ }
+ .decision-buttons { visibility: hidden; }
+ .wrapper { color: red; }
+"""
+    lost = find_lost_tests(diff)
+    assert "hidden: .question (web/static/app.css)" in lost
+    assert "hidden: .decision-buttons (web/static/app.css)" in lost
+
+
 def test_the_review_prompt_asks_a_lost_test_to_be_justified():
     prompt = build_review_prompt({"brief": "b", "diff": "d", "lost": ["test: test_gone_for_good"]})
     assert "test: test_gone_for_good" in prompt

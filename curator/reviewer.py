@@ -1005,37 +1005,6 @@ def build_takeover_prompt() -> str:
     )
 
 
-def build_lost_list_prompt(lost: list[str]) -> str:
-    """Ask the same reviewer once more, with exactly the lost list its approval did not mention."""
-    lines = "\n".join(f"- {entry}" for entry in lost)
-    return (
-        "Your approval did not mention these abilities this diff removed or hid. Each entry must be justified by the"
-        " task, otherwise it is a high finding; a feature is repaired, never taken out or hidden to pass a test."
-        " Address every entry and give your verdict again. STRICT JSON only, nothing else:\n"
-        + VERDICT_FORM
-        + "\n\n## Lost\n"
-        + lines
-        + "\n"
-    )
-
-
-def mentions_lost(review_text: str, lost: list[str]) -> bool:
-    """Whether the review text mentions every entry of the lost list.
-
-    The identifying part of an entry is what the reviewer can name: the test
-    name for ``test: <name>``, the selector for ``hidden: <selector> (file)``.
-    An entry mentioned nowhere means the approval ignored the list.
-    """
-    text = review_text or ""
-    for entry in lost:
-        marker = entry.split(": ", 1)[-1] if ": " in entry else entry
-        if entry.startswith("hidden: ") and " (" in marker:
-            marker = marker.rsplit(" (", 1)[0]
-        if marker and marker not in text:
-            return False
-    return True
-
-
 def parse_review_verdict(raw_output: str) -> dict[str, Any]:
     """Extract a review verdict from raw output, handling fences and prose.
 
